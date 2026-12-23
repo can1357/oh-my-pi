@@ -172,23 +172,6 @@ export function clampVeracity(raw: unknown, context = "veracity"): Veracity {
 	console.warn(`${context} received unknown veracity ${JSON.stringify(rawForLog)}; clamping to 'unknown'`);
 	return "unknown";
 }
-export function aggregateVeracity(sourceVeracities: readonly string[] | null | undefined): Veracity {
-	if (sourceVeracities === null || sourceVeracities === undefined || sourceVeracities.length === 0) return "unknown";
-	const valid = sourceVeracities.filter(isVeracity);
-	if (valid.length === 0) return "unknown";
-	const nonUnknown = valid.filter(v => v !== "unknown");
-	const candidates = nonUnknown.length === 0 ? valid : nonUnknown;
-	const counts = new Map<Veracity, number>();
-	for (const value of candidates) counts.set(value, (counts.get(value) ?? 0) + 1);
-	let max = 0;
-	for (const count of counts.values()) if (count > max) max = count;
-	let winner: Veracity | null = null;
-	for (const [value, count] of counts) {
-		if (count !== max) continue;
-		if (winner === null || VERACITY_WEIGHTS[value] < VERACITY_WEIGHTS[winner]) winner = value;
-	}
-	return winner ?? "unknown";
-}
 export class VeracityConsolidator {
 	readonly conn: Database;
 	readonly dbPath: DatabasePath;
@@ -402,26 +385,6 @@ export class VeracityConsolidator {
 		}));
 	}
 
-	getConsolidatedFacts(subject?: string | null, minConfidence = 0.5): ConsolidatedFact[] {
-		const rows =
-			subject !== undefined && subject !== null
-				? (this.conn
-						.query(`
-							SELECT * FROM consolidated_facts
-							WHERE subject = ? AND confidence >= ? AND superseded_by IS NULL
-							ORDER BY confidence DESC, mention_count DESC
-						`)
-						.all(subject, minConfidence) as ConsolidatedFactRow[])
-				: (this.conn
-						.query(`
-							SELECT * FROM consolidated_facts
-							WHERE confidence >= ? AND superseded_by IS NULL
-							ORDER BY confidence DESC, mention_count DESC
-						`)
-						.all(minConfidence) as ConsolidatedFactRow[]);
-		return rows.map(rowToConsolidatedFact);
-	}
-
 	/**
 	 * Active facts whose subject equals one of `subjects`, ignoring ASCII case, so a
 	 * lower-case query word finds `PostgreSQL` or `Alice`.
@@ -438,49 +401,6 @@ export class VeracityConsolidator {
 			`)
 			.all(...lowered, minConfidence) as ConsolidatedFactRow[];
 		return rows.map(rowToConsolidatedFact);
-	}
-
-	getHighConfidenceSummary(subject: string, threshold = 0.8): string {
-		const facts = this.getConsolidatedFacts(subject, threshold);
-		if (facts.length === 0) return `No high-confidence facts about ${subject}.`;
-		const lines = [`High-confidence facts about ${subject}:`];
-		for (const fact of facts) {
-			lines.push(
-				`  - ${fact.subject} ${fact.predicate} ${fact.object} (conf: ${fact.confidence.toFixed(2)}, mentions: ${fact.mention_count})`,
-			);
-		}
-		return lines.join("\n");
-	}
-
-	runConsolidationPass(): void {
-		this.serializedWrite(() => {
-			const primaryRows = this.conn
-				.query(`
-					SELECT * FROM consolidated_facts
-					WHERE mention_count > 2 AND superseded_by IS NULL
-					ORDER BY mention_count DESC
-				`)
-				.all() as ConsolidatedFactRow[];
-			for (const row of primaryRows) {
-				const conflicts = this.conn
-					.query(`
-						SELECT * FROM consolidated_facts
-						WHERE subject = ? AND predicate = ? AND object != ? AND superseded_by IS NULL
-					`)
-					.all(row.subject, row.predicate, row.object) as ConsolidatedFactRow[];
-				for (const conflict of conflicts) {
-					if (row.confidence > conflict.confidence) this.resolveConflictByFacts(row.id, conflict.id);
-				}
-			}
-		});
-	}
-
-	resolveConflictByFacts(winningId: string, losingId: string): void {
-		this.serializedWrite(() => {
-			this.conn
-				.query("UPDATE consolidated_facts SET superseded_by = ?, updated_at = ? WHERE id = ?")
-				.run(winningId, nowIso(), losingId);
-		});
 	}
 
 	getStats(): ConsolidationStats {

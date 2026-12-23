@@ -1,5 +1,6 @@
 auth "perplexity" {
     name "Perplexity (Pro/Max)"
+    connected-name "Perplexity"
     env "PERPLEXITY_API_KEY"
     login "custom" hook="perplexity"
     expiry "jwt-or-never"

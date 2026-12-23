@@ -24,7 +24,7 @@ describe("extension runtime setting overrides", () => {
 
 	beforeEach(() => {
 		state = beginSettingsTest();
-		tempDir = TempDir.createSync("@ext-setting-override-");
+		tempDir = TempDir.createSync("ext-setting-override-");
 	});
 
 	afterEach(() => {

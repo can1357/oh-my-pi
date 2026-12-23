@@ -90,11 +90,26 @@ describe("McpProtocolHandler", () => {
 		await expect(router.resolve("mcp://test://resource")).rejects.toThrow("No MCP manager");
 	});
 
-	it("requires resource URI in mcp URL", async () => {
-		const manager = createMockManager({ servers: ["server-a"] });
+	it("lists every connected server's resources and templates for a bare mcp:// once their catalogs load", async () => {
+		const resources = new Map<string, Catalog>();
+		const manager = createMockManager({
+			servers: ["docs", "items"],
+			resources,
+			ensureResources: async name => {
+				resources.set(
+					name,
+					name === "docs"
+						? catalog(["docs://guide.md"])
+						: catalog(["example://items/open"], ["example://items/{id}"]),
+				);
+			},
+		});
 		MCPManager.setInstance(manager);
-		const router = InternalUrlRouter.instance();
-		await expect(router.resolve("mcp://")).rejects.toThrow("mcp:// URL requires a resource URI");
+
+		const output = readText(await read("mcp://"));
+		expect(output).toContain("docs://guide.md (docs)");
+		expect(output).toContain("example://items/open (items)");
+		expect(output).toContain("example://items/{id} (items, template)");
 	});
 
 	it("returns error listing available resources when no server matches", async () => {
@@ -112,6 +127,26 @@ describe("McpProtocolHandler", () => {
 
 		await expect(router.resolve("mcp://example://missing")).rejects.toThrow("example://items/open");
 		await expect(router.resolve("mcp://example://missing")).rejects.toThrow("example://items/{id}");
+	});
+
+	it("hides other servers' resources from an agent scoped by `mcp:`", async () => {
+		serveText("my-server", "test://doc", "hello world");
+		const outside = new ReadTool({ ...createToolSession(), mcpServers: ["other"] });
+		await expect(outside.execute("scoped-out", { path: "mcp://test://doc" })).rejects.toThrow(
+			/No MCP server has resource/,
+		);
+
+		const inside = new ReadTool({ ...createToolSession(), mcpServers: ["my-server"] });
+		expect(readText(await inside.execute("scoped-in", { path: "mcp://test://doc" }))).toContain("hello world");
+	});
+
+	it("answers an `mcp: none` agent without waiting on MCP startup", async () => {
+		serve({ "my-server": catalog() }, { waitForPendingConnections: () => new Promise<void>(() => {}) });
+		const none = new ReadTool({ ...createToolSession(), mcpServers: [] });
+
+		await expect(
+			withTimeout(none.execute("no-mcp", { path: "mcp://test://doc" }), 2_000, "waited on MCP startup"),
+		).rejects.toThrow("This agent has no MCP servers");
 	});
 
 	it("reads resource by exact URI match", async () => {
@@ -500,6 +535,12 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 		expect((await withTimeout(reading, 2_000, "connected catalog was blocked by another server")).content).toBe(
 			mcpText,
 		);
+	});
+
+	it("does not fall back to MCP resources for an `mcp: none` agent", async () => {
+		MCPManager.setInstance(figmaManager());
+		const none = new ReadTool({ ...createToolSession(), mcpServers: [] });
+		await expect(none.execute("no-mcp-skill", { path: skillUri })).rejects.toThrow("Unknown skill: figma");
 	});
 
 	it("requires explicit MCP routing for skill URI templates", async () => {

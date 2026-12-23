@@ -1,3 +1,5 @@
+import * as path from "node:path";
+import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import type { TinyModelDtype } from "../tiny/dtype";
 
 /**
@@ -8,7 +10,7 @@ import type { TinyModelDtype } from "../tiny/dtype";
  *   `@huggingface/transformers` `automatic-speech-recognition` pipeline.
  * - `sherpa` — a sherpa-onnx (Next-gen Kaldi) offline or native streaming model,
  *   loaded by the native `sherpa-onnx-node` addon. Used for the Parakeet-family
- *   transducers (Fluid Speech Pro, Parakeet) and Nemotron.
+ *   transducers (Fluid Speech Pro, Parakeet), GigaAM, and Nemotron.
  *
  * The worker resolves the spec by key and loads the model lazily (kept warm
  * afterwards). Both engines run inside the hard-killed subprocess worker.
@@ -49,9 +51,19 @@ export interface SherpaSttModelSpec extends SttModelBase {
 	files: { encoder: string; decoder: string; joiner: string; tokens: string };
 	/** ONNX external-data weight files the graphs in `files` load by relative name; fetched alongside them. */
 	externalData: readonly string[];
+	/** Hub commit the files are fetched from (`main` when omitted); pinned files cache under `<repo>/<revision>`. */
+	revision?: string;
+	/** Longest waveform the graph accepts; longer audio decodes in consecutive windows of this length. */
+	maxInputSeconds?: number;
 }
 
 export type SttModelSpec = TransformersSttModelSpec | SherpaSttModelSpec;
+
+/** Local cache directory holding a model's files. */
+export function sttModelCacheDir(spec: SttModelSpec): string {
+	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
+	return spec.engine === "sherpa" && spec.revision ? path.join(repoDir, spec.revision) : repoDir;
+}
 
 /**
  * Speech models. Defaults to the multilingual {@link DEFAULT_STT_MODEL_KEY}.
@@ -127,6 +139,27 @@ export const STT_MODELS = [
 		sizeHint: "~650 MB",
 	},
 	{
+		key: "gigaam-multilingual-v2",
+		engine: "sherpa",
+		mode: "offline",
+		repo: "mercxry/sherpa-onnx-gigaam-multilingual-v2-e2e-int8",
+		modelType: "nemo_transducer",
+		files: {
+			encoder: "encoder.int8.onnx",
+			decoder: "decoder.onnx",
+			joiner: "joiner.onnx",
+			tokens: "tokens.txt",
+		},
+		externalData: [],
+		revision: "9a5fe011966fc4a9292e800bd00522a9ebb75de0",
+		maxInputSeconds: 30,
+		englishOnly: false,
+		label: "GigaAM Multilingual v2",
+		description:
+			"GigaAM Multilingual v2, 21 languages including Russian, Kazakh, Uzbek, Tatar and other CIS languages. Punctuated, cased output.",
+		sizeHint: "~800 MB",
+	},
+	{
 		key: "nemotron-streaming-en-0.6b",
 		engine: "sherpa",
 		mode: "online",
@@ -165,6 +198,7 @@ export const STT_MODEL_VALUES = [
 	"whisper-large-v3-turbo",
 	"fluid-speech-pro",
 	"parakeet-tdt-0.6b-v2",
+	"gigaam-multilingual-v2",
 	"nemotron-streaming-en-0.6b",
 ] as const satisfies readonly SttModelKey[];
 

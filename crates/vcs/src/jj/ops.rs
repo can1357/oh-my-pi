@@ -827,6 +827,7 @@ async fn render_numstat(
 			path: change.after_path.as_internal_file_string().to_owned(),
 			added,
 			removed,
+			skipped: false,
 		});
 	}
 	Ok(entries)
@@ -1144,6 +1145,7 @@ mod tests {
 			path:    "alpha.txt".to_owned(),
 			added:   Some(2),
 			removed: Some(0),
+			skipped: false,
 		}]);
 		assert_eq!(repo.ls_files(false, false).unwrap(), vec!["alpha.txt"]);
 		assert_eq!(repo.ls_files(true, true).unwrap(), Vec::<String>::new());
@@ -1179,6 +1181,7 @@ mod tests {
 			path:    "alpha.txt".to_owned(),
 			added:   Some(2),
 			removed: Some(0),
+			skipped: false,
 		}]);
 
 		let err = repo.diff_text(&capped).unwrap_err();

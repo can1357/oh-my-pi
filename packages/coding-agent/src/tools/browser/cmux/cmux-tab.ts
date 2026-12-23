@@ -53,10 +53,15 @@ import type {
 	NetworkRouteOptions,
 } from "../network";
 import { matchesRequest, normalizeLimit, redactCredentialHeaders, urlMatcher } from "../network";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
-import { normalizeSelectOptions, type SelectOptionInput } from "../select-options";
+import { extractReadableFromHtml, type ReadableFormat } from "../readable";
+import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
+import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "../select-options";
 import { readStorageInPage } from "../storage-state";
 import {
+	type ExtractOptions,
+	extractArgs,
+	filterObservation,
+	type ObserveOptions,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -87,8 +92,11 @@ import {
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
+	type PageScreenshotOptions,
+	pageScreenshotType,
 	type PdfOptions,
 	type ScreenshotOptions,
+	validatePageScreenshotOptions,
 	validateScreenshotOptions,
 } from "../screenshot";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
@@ -108,15 +116,9 @@ import {
 } from "./rpc";
 import type { CmuxSocketClient } from "./socket-client";
 
-interface PageScreenshotOptions extends ScreenshotOptions {
-	encoding?: "base64" | "binary";
-}
-
-interface ObserveOptions {
-	includeAll?: boolean;
-	viewportOnly?: boolean;
+interface CmuxPageScreenshotOptions extends PageScreenshotOptions {
+	/** Scroll this selector into view before capturing the viewport. */
 	selector?: string;
-	compact?: boolean;
 }
 
 type WaitUntil = "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
@@ -552,6 +554,14 @@ export class CmuxTab implements InProcessRunTab {
 		throw new ToolError("tab.devices() is not supported on the cmux backend");
 	}
 
+	async pageDialogs(): Promise<never> {
+		throw new ToolError("tab.pageDialogs() is not supported on the cmux backend");
+	}
+
+	onDialog(_listener: unknown): never {
+		throw new ToolError("tab.onDialog() is not supported on the cmux backend");
+	}
+
 	async clipboardRead(): Promise<ClipboardReadResult> {
 		throw new ToolError("tab.clipboardRead() is not supported on the cmux backend");
 	}
@@ -848,7 +858,7 @@ export class CmuxTab implements InProcessRunTab {
 		this.#lastUrl = observation.url;
 		this.#lastTitle = observation.title;
 		this.#rememberObservedElements(observation);
-		return observation;
+		return filterObservation(observation, opts?.filter);
 	}
 
 	async ariaSnapshot(
@@ -886,7 +896,10 @@ export class CmuxTab implements InProcessRunTab {
 		return new CmuxElementHandle(this, selector);
 	}
 
-	async click(selector: string, options?: { button?: string; count?: number }): Promise<void> {
+	async click(
+		selector: string,
+		options?: { button?: string; count?: number; waitUnobscured?: number },
+	): Promise<void> {
 		const quoted = JSON.stringify(selector);
 		refuseUnpressableClick(`tab.click(${quoted}, `, `tab.dblclick(${quoted})`, options);
 		await this.#selectorAction(selector, "click");
@@ -1064,13 +1077,20 @@ export class CmuxTab implements InProcessRunTab {
 		await this.#selectorAction(selector, "scrollIntoView");
 	}
 
-	async select(selector: string, ...values: SelectOptionInput[]): Promise<string[]> {
+	async select(selector: string, ...values: SelectOptionInput[]): Promise<SelectResult> {
 		const choices = normalizeSelectOptions(values, { coercePrimitives: true });
-		return await this.#selectorAction<string[]>(selector, "select", { values: choices });
+		return await this.#selectorAction<SelectResult>(selector, "select", { values: choices });
 	}
 
-	async extract(formatArg?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string> {
-		const format = formatArg ?? "markdown";
+	/** Summarize the form `selector` names or sits in, that element's controls, or every form; see {@link FORM_SUMMARY_SOURCE}. */
+	async form(selector?: string): Promise<FormSummary | FormSummary[] | null> {
+		if (selector === undefined) return await this.evaluate<FormSummary[], []>(`(${FORM_SUMMARY_SOURCE})(null)`);
+		if ((await this.count(selector)) === 0) return null;
+		return await this.evaluateOnSelector<FormSummary>(selector, FORM_SUMMARY_SOURCE, []);
+	}
+
+	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
+		const { format, opts } = extractArgs(formatArg, optsArg);
 		const result = (await this.#request("browser.snapshot", { interactive: false })) as CmuxSnapshotResult;
 		const html = typeof result.page?.html === "string" ? result.page.html : "";
 		const url =
@@ -1213,6 +1233,11 @@ export class CmuxTab implements InProcessRunTab {
 		bytes: number;
 	}> {
 		throw new ToolError("tab.waitForDownload() is not supported on the cmux backend");
+	}
+
+	/** Saving a response body from the page needs Chromium's page protocol. */
+	async fetchFile(_url: string, _opts?: { timeout?: number; dir?: string; filename?: string }): Promise<never> {
+		throw new ToolError("tab.fetchFile() is not supported on the cmux backend");
 	}
 
 	/** Download history requires the Chromium browser CDP domain. */
@@ -1748,10 +1773,32 @@ export class CmuxTab implements InProcessRunTab {
 		return await this.#evalScript<string>("document.documentElement.outerHTML");
 	}
 
-	async pageScreenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+	async pageScreenshot(opts: CmuxPageScreenshotOptions = {}): Promise<Buffer | string> {
+		validatePageScreenshotOptions(opts, "cmux", "selector");
+		if (opts.fullPage) {
+			throw new ToolError(
+				"page.screenshot() fullPage is not supported on the cmux backend; it captures the viewport",
+			);
+		}
+		const dest =
+			opts.path === undefined
+				? undefined
+				: resolveToCwd(opts.path, this.#requireRunContext("page.screenshot()").session.cwd);
+		const format = pageScreenshotType(dest, opts.type);
+		if (format !== "png") {
+			throw new ToolError(
+				`page.screenshot() type "${format}" is not supported on the cmux backend; it captures PNG`,
+			);
+		}
+		if (opts.quality !== undefined) {
+			throw new ToolError("page.screenshot() quality is not supported on the cmux backend; it captures PNG");
+		}
 		if (opts.selector) await this.scrollIntoView(opts.selector);
-		const result = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
-		return opts.encoding === "base64" ? result.png_base64 : Buffer.from(result.png_base64, "base64");
+		const { png_base64: png } = await this.#captureScreenshotPng(this.#runContext?.timeoutMs ?? 30_000);
+		if (opts.encoding === "base64" && dest === undefined) return png;
+		const bytes = Buffer.from(png, "base64");
+		if (dest !== undefined) await Bun.write(dest, bytes, { createPath: false });
+		return opts.encoding === "base64" ? png : bytes;
 	}
 
 	async waitForFunction(
@@ -1946,7 +1993,10 @@ export class CmuxTab implements InProcessRunTab {
 					else element.selectedIndex = wanted[0].index;
 					inputEvent(element);
 					// The handlers may have reset the choice or replaced the options.
-					return Array.from(element.options).filter(option => option.selected).map(option => option.value);
+					const chosen = Array.from(element.options)
+						.filter(option => option.selected)
+						.map(option => ({ value: option.value, label: option.label, index: option.index }));
+					return element.multiple ? chosen : (chosen[0] ?? null);
 				}
 				case "uploadFile": {
 					const transfer = new DataTransfer();
@@ -2201,8 +2251,11 @@ class CmuxResponse {
 function refuseUnpressableClick(
 	call: string,
 	dblclick: string,
-	options: { button?: string; count?: number } | undefined,
+	options: { button?: string; count?: number; waitUnobscured?: number } | undefined,
 ): void {
+	if (options?.waitUnobscured !== undefined) {
+		throw new ToolError(`${call}{ waitUnobscured }) is not supported in a cmux browser`);
+	}
 	if (options?.button !== undefined && options.button !== "left") {
 		throw new ToolError(
 			`${call}{ button: ${JSON.stringify(options.button)} }) is not supported in a cmux browser, which only left-clicks elements`,
@@ -2224,7 +2277,7 @@ class CmuxElementHandle {
 		this.#selector = selector;
 	}
 
-	async click(options?: { button?: string; count?: number }): Promise<void> {
+	async click(options?: { button?: string; count?: number; waitUnobscured?: number }): Promise<void> {
 		refuseUnpressableClick("handle.click(", "handle.dblclick()", options);
 		await this.#tab.click(this.#selector);
 	}
@@ -2257,7 +2310,7 @@ class CmuxElementHandle {
 		await this.#tab.press(key, { selector: this.#selector });
 	}
 
-	async select(...values: SelectOptionInput[]): Promise<string[]> {
+	async select(...values: SelectOptionInput[]): Promise<SelectResult> {
 		return await this.#tab.select(this.#selector, ...values);
 	}
 
@@ -2437,7 +2490,7 @@ class CmuxPageFacade {
 		return await this.#tab.waitForResponse(pattern, opts);
 	}
 
-	async screenshot(opts: PageScreenshotOptions = {}): Promise<Buffer | string> {
+	async screenshot(opts: CmuxPageScreenshotOptions = {}): Promise<Buffer | string> {
 		return await this.#tab.pageScreenshot(opts);
 	}
 }

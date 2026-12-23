@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentOptions } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, Message, ThinkingContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, ThinkingContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { withThinkingLoopGuard } from "@oh-my-pi/pi-ai/utils/thinking-loop";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
@@ -21,9 +21,9 @@ const RECOVERED = [{ type: "text", text: "Recovered after retry." }];
 
 type StreamFn = NonNullable<AgentOptions["streamFn"]>;
 
-/** Thinking streamed in repeated chunks, so the loop guard itself trips mid-stream. */
-const chunkedThinkingLoop: StreamFn = (model, _context, options) =>
-	withThinkingLoopGuard(model, options, () => {
+/** Thinking streamed in repeated chunks on every request, so the loop guard trips mid-stream and its continuation loops too. */
+const chunkedThinkingLoop: StreamFn = (model, context, options) =>
+	withThinkingLoopGuard(model, context, options, (_context, attemptOptions) => {
 		const inner = new AssistantMessageEventStream();
 		queueMicrotask(() => {
 			const thinking: ThinkingContent = { type: "thinking", thinking: "" };
@@ -31,7 +31,7 @@ const chunkedThinkingLoop: StreamFn = (model, _context, options) =>
 			inner.push({ type: "start", partial });
 			inner.push({ type: "thinking_start", contentIndex: 0, partial });
 			for (let index = 0; index < 12; index++) {
-				if (options?.signal?.aborted) return;
+				if (attemptOptions?.signal?.aborted) return;
 				const delta = `**Confirming Safety ${index}**\n\n${LOOP_PARAGRAPHS[index % LOOP_PARAGRAPHS.length]}\n\n\n`;
 				thinking.thinking += delta;
 				inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial });
@@ -108,25 +108,7 @@ async function promptThroughLoops(failure: StreamFn, loops: number) {
 	expect(assistants[0].errorMessage).toBeUndefined();
 	expect(retryStarts).toHaveLength(loops);
 	for (const event of retryStarts) expect(AIError.is(event.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-	return {
-		contexts,
-		retryEnds,
-		redirects: messages.filter(
-			(message): message is CustomMessage =>
-				message.role === "custom" && message.customType === "thinking-loop-redirect",
-		),
-	};
-}
-
-function redirectNotices(context: Context): Message[] {
-	return context.messages.filter(
-		message =>
-			message.role === "developer" &&
-			(typeof message.content === "string"
-				? message.content
-				: message.content.map(part => (part.type === "text" ? part.text : "")).join("")
-			).includes("thinking_loop_detected"),
-	);
+	return { contexts, retryEnds };
 }
 
 describe("AgentSession thinking-loop retry", () => {
@@ -143,18 +125,10 @@ describe("AgentSession thinking-loop retry", () => {
 		expect(retryEnds[0].retryErrors).toBeArray();
 	});
 
-	it.each([1, 2])(
-		"retries an errorId-only thinking loop %i time(s), injecting a redirect notice per retry",
-		async loops => {
-			const { contexts, redirects } = await promptThroughLoops(errorIdOnlyThinkingLoop, loops);
-			expect(contexts).toHaveLength(loops + 1);
-			expect(redirectNotices(contexts[loops])).toHaveLength(loops);
-			expect(redirects).toHaveLength(loops);
-			for (const redirect of redirects) {
-				expect(redirect).toMatchObject({ display: false, attribution: "agent" });
-				expect(redirect.content).toBeString();
-				expect(redirect.content).toContain("thinking_loop_detected");
-			}
-		},
-	);
+	it("retries an errorId-only thinking loop on the unchanged context", async () => {
+		// Loop recovery (cut, notice, continue) is pi-ai's; the session only re-runs the turn.
+		const { contexts } = await promptThroughLoops(errorIdOnlyThinkingLoop, 1);
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1].messages).toEqual(contexts[0].messages);
+	});
 });

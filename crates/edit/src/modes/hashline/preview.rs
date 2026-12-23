@@ -8,7 +8,6 @@ use super::{
 	block::{Unresolved, resolve_block_edits},
 	clipboard::resolve_clipboard_edits,
 	input::{Patch, PatchSection, contains_recognizable_hashline_operations},
-	parser::parse_patch_streaming,
 	patcher::{apply_with_recovery, mismatch, recover_target},
 	types::{Cursor, Edit, FileOp},
 };
@@ -38,7 +37,9 @@ fn streaming_diff(
 	normalized: &str,
 	clipboard: &mut Clipboard,
 ) -> Result<StreamingDiff, String> {
-	let parsed = parse_patch_streaming(&section.diff).map_err(|error| error.to_string())?;
+	let parsed = section
+		.parse_body(true)
+		.map_err(|error| error.to_string())?;
 	let block_resolved = resolve_block_edits(
 		&parsed.edits,
 		normalized,
@@ -144,7 +145,8 @@ fn preview_section(
 			// hides the last section while more payload may arrive.
 			Err(err) if err.is_invalid_utf8() => {
 				let is_delete = !streaming
-					|| parse_patch_streaming(&target.diff)
+					|| target
+						.parse_body(true)
 						.is_ok_and(|parsed| !parsed.edits.is_empty() || parsed.file_op.is_some());
 				let is_delete = is_delete
 					&& target.parse().is_ok_and(|parsed| {

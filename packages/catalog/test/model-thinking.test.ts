@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	clampThinkingLevelForModel,
 	defaultSupportedEffort,
@@ -189,6 +190,11 @@ describe("derived thinking metadata", () => {
 			completions("qwen3.8-27b", "vllm", VLLM, { thinking: th("effort", "minimal low medium high") }),
 			th("effort", "minimal low medium high", { requiresEffort: true }),
 		],
+		// Qwen4 template: low/high/xhigh, and `medium` raises (#22030).
+		...(["llama.cpp", "lm-studio", "vllm"] satisfies Provider[]).map((provider): Row => [
+			completions("Qwen4-35B-A3B-Q4_K_M.gguf", provider, VLLM),
+			th("effort", "low high xhigh", { requiresEffort: true }),
+		]),
 	];
 	for (const [model, expected] of rows) it(label(model), () => expect(model.thinking).toEqual(expected));
 });
@@ -202,6 +208,8 @@ describe("effort ladder and wire map", () => {
 		map?: Record<string, string>,
 	): Row[] => ids.map(id => [build(id), tiers, map]);
 	const deepseekV4 = { mode: "effort" as const, efforts: efforts("low high max") };
+	// DeepSeek V4 folds the unserved medium/xhigh into high instead of clamping down.
+	const deepseekFold = { medium: "high", xhigh: "high" };
 	const rows: Row[] = [
 		[completions("glm-5.1", "fireworks", FIREWORKS), MIN_TO_XHIGH, { minimal: "none" }],
 		[completions("qwen/qwen3-32b", "groq", "https://api.groq.com/openai/v1"), "low medium high"],
@@ -211,7 +219,7 @@ describe("effort ladder and wire map", () => {
 				compat: { reasoningEffortMap: { max: "max-plus" } },
 			}),
 			"low high max",
-			{ max: "max-plus" },
+			{ max: "max-plus", ...deepseekFold },
 		],
 		// OpenRouter-hosted Anthropic models carry wire-exact adaptive ladders.
 		[completions("anthropic/claude-opus-4.7", "openrouter", OPENROUTER), LOW_TO_MAX],
@@ -228,16 +236,22 @@ describe("effort ladder and wire map", () => {
 			["deepseek-v4-flash", "deepseek-v4-flash:0731", "deepseek-v4-pro"],
 			id => mk(id, "ollama-chat", "ollama-cloud", { baseUrl: OLLAMA }),
 			"low high max",
+			deepseekFold,
 		),
 		[mk("deepseek-v3.2", "ollama-chat", "ollama-cloud", { baseUrl: OLLAMA }), "high max"],
 		// #9134: the ladder is a model property, also on the Responses transport.
-		[mk("deepseek-v4-flash", "openai-responses", "opencode-go", { baseUrl: GO }), "low high max"],
-		[completions("deepseek-v4-pro", "opencode-go", GO), "low high max"],
+		[mk("deepseek-v4-flash", "openai-responses", "opencode-go", { baseUrl: GO }), "low high max", deepseekFold],
+		[completions("deepseek-v4-pro", "opencode-go", GO), "low high max", deepseekFold],
 		[completions("space-bunny-free", "opencode-go", GO), LOW_TO_MAX],
 		// #8517: the discovered dated SKU keeps its ladder (route suffix too); the undated route stays high-only.
-		[openRouter("deepseek/deepseek-v4-pro-0813", { thinking: deepseekV4 }), "low high max"],
-		[openRouter("deepseek/deepseek-v4-pro-0813:nitro", { thinking: deepseekV4 }), "low high max"],
-		[openRouter("deepseek/deepseek-v4-pro"), "high"],
+		[openRouter("deepseek/deepseek-v4-pro-0813", { thinking: deepseekV4 }), "low high max", deepseekFold],
+		[openRouter("deepseek/deepseek-v4-pro-0813:nitro", { thinking: deepseekV4 }), "low high max", deepseekFold],
+		[openRouter("deepseek/deepseek-v4-pro"), "high", deepseekFold],
+		// The fold only aliases: a host that publishes medium keeps sending it.
+		[
+			openRouter("deepseek/deepseek-v4-flash", { thinking: th("effort", "minimal low medium high xhigh") }),
+			"minimal low medium high xhigh",
+		],
 		// #10543: Gemini 3.7+ Flash drops minimal only on direct google-level transports.
 		[mk("gemini-3.7-flash", "google-vertex", "google-vertex"), "low medium high"],
 		[mk("gemini-3.8-flash", "google-generative-ai", "google"), "low medium high"],
@@ -457,13 +471,13 @@ describe("thinking-related compat", () => {
 			}),
 			{ thinkingFormat: "chat-template", reasoningDisableMode: "chat-template-thinking-false" },
 		],
-		// Qwen 3.8 template ladder: local llama.cpp/vLLM only; vLLM reads only chat_template_kwargs.
+		// Qwen 3.8 template ladder: local llama.cpp/vLLM only; vLLM keeps its engine chat-template dialect.
 		[qwenLlamaCpp, { qwenTemplateReasoningEffort: true }],
 		[
 			completions("qwen3.8-27b", "vllm", VLLM),
 			{
-				thinkingFormat: "qwen-chat-template",
-				reasoningDisableMode: "qwen-template-false",
+				thinkingFormat: "chat-template",
+				reasoningDisableMode: "chat-template-thinking-false",
 				qwenTemplateReasoningEffort: true,
 			},
 		],
@@ -483,9 +497,16 @@ describe("thinking-related compat", () => {
 
 describe("Gemini 4", () => {
 	it("drives every line with its thinkingLevel ladder on direct Google transports, whatever discovery says", () => {
-		// Google documents LOW/MEDIUM/HIGH: thinkingBudget and THINKING_LEVEL_MINIMAL both 400.
-		for (const id of ["gemini-4-argon", "gemini-4-argon-cyber-permissive", "gemini-4-hydrogen"]) {
-			const ladder = id === "gemini-4-hydrogen" ? "low medium high xhigh" : "low medium high";
+		// Google documents LOW/MEDIUM/HIGH for Argon/Carbon, xhigh for Hydrogen, and minimal..xhigh for Helium.
+		const expectedLadders = {
+			"gemini-4-argon": "low medium high",
+			"gemini-4-argon-cyber-permissive": "low medium high",
+			"gemini-4-hydrogen": "low medium high xhigh",
+			"gemini-helium": MIN_TO_XHIGH,
+			"gemini-4-helium": MIN_TO_XHIGH,
+		} as const;
+		for (const id in expectedLadders) {
+			const ladder = expectedLadders[id as keyof typeof expectedLadders];
 			for (const [provider, api] of [
 				["google-vertex", "google-vertex"],
 				["google", "google-generative-ai"],
@@ -563,6 +584,15 @@ describe("model thinking runtime helpers", () => {
 		["climbs down past a missing tier", oxAlpha, Effort.Medium, Effort.Low],
 		["climbs down from xhigh on a gapped ladder", oxAlpha, Effort.XHigh, Effort.High],
 		["clamps max onto xhigh", bedrock("xai.grok-4.6"), Effort.Max, Effort.XHigh],
+		["never ranks persistent above max", gateway("low high max", {}), Effort.Persistent, undefined],
+		[
+			"uses the declared default when persistent is unavailable",
+			completions("example", "example", VLLM, {
+				thinking: th("effort", "low high max", { defaultLevel: Effort.High }),
+			}),
+			Effort.Persistent,
+			Effort.High,
+		],
 		["clamps from explicit metadata instead of the id", customReasoner, Effort.Minimal, Effort.Medium],
 		// Qwen 3.8: xhigh is a deliberate opt-in, so high floors to medium.
 		["keeps xhigh opt-in on the Qwen 3.8 ladder", qwenLlamaCpp, Effort.High, Effort.Medium],
@@ -586,6 +616,12 @@ describe("model thinking runtime helpers", () => {
 			Effort.High,
 		],
 		[
+			"folds medium into high on the bundled DeepSeek V4 ladder",
+			getBundledModel("stencil", "deepseek/deepseek-v4.1-flash"),
+			Effort.Medium,
+			Effort.High,
+		],
+		[
 			"climbs down when the alias names an unserved tier",
 			gateway("low high", { medium: "max" }),
 			Effort.Medium,
@@ -603,6 +639,14 @@ describe("model thinking runtime helpers", () => {
 		it(`clampThinkingLevelForModel ${name}`, () =>
 			expect(clampThinkingLevelForModel(model, requested)).toBe(expected));
 	}
+
+	it("does not copy Codex persistent mode to another Responses provider", () => {
+		const model = mk("gpt-6.3-astra", "openai-responses", "openai", {
+			thinking: th("effort", "low high persistent", { effortMap: { persistent: "disabled" } }),
+		});
+		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
+		expect(model.thinking?.effortMap).toBeUndefined();
+	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {
 		const codexMini = mk("gpt-5.1-codex-mini", "openai-codex-responses", "openai-codex");

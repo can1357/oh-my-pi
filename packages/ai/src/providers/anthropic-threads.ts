@@ -37,6 +37,7 @@ import { $flag } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Model } from "../types";
 import { normalizeExtraBetas } from "./anthropic-headers";
+import { claudeBillingHeaderPrefix } from "./claude-code-fingerprint";
 import type {
 	CacheControlEphemeral,
 	ContentBlockParam,
@@ -349,7 +350,7 @@ function isThreadable(params: MessageCreateParamsStreaming): boolean {
 function fingerprintOf(params: MessageCreateParamsStreaming, betaHeader: string): ThreadFingerprint {
 	return {
 		model: params.model,
-		system: params.system,
+		system: fixedSystem(params.system),
 		tools: params.tools,
 		tool_choice: params.tool_choice,
 		thinking: params.thinking,
@@ -358,6 +359,16 @@ function fingerprintOf(params: MessageCreateParamsStreaming, betaHeader: string)
 		fallbacks: (params.fallbacks?.length ?? 0) > 0,
 		betas: [...new Set(normalizeExtraBetas(betaHeader))].sort().join(","),
 	};
+}
+
+/**
+ * `system` minus Claude Code's billing block. Its attribution (`cch`, `cc_prev_req`,
+ * prompt and turn ids) changes every request, and threaded Claude Code traffic
+ * sends it so: the API reads the billing line apart from the thread's fixed system.
+ */
+function fixedSystem(system: MessageCreateParamsStreaming["system"]): MessageCreateParamsStreaming["system"] {
+	if (!Array.isArray(system) || !system[0]?.text.startsWith(claudeBillingHeaderPrefix)) return system;
+	return system.slice(1);
 }
 
 /** Thread error code of a pre-stream failure: `error.details.error_code`, or a codeless thread 400. */

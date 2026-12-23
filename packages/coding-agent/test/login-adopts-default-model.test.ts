@@ -19,7 +19,7 @@ async function loginWith(provider: string, initial?: Model, refreshed: string[] 
 	const saved = aws.map(key => process.env[key]);
 	restoreEnvValue("AWS_ACCESS_KEY_ID", "test-ambient-access");
 	restoreEnvValue("AWS_SECRET_ACCESS_KEY", "test-ambient-secret");
-	using dir = TempDir.createSync("@omp-login-adopt-");
+	using dir = TempDir.createSync("omp-login-adopt-");
 	const auth = createInMemoryAuthStorage();
 	const registry = new ModelRegistry(auth, dir.join("models.yml"));
 	// Discovery is network-bound; the bundled catalog already lists the provider's models.

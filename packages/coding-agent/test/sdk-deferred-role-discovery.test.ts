@@ -105,7 +105,7 @@ describe("startup role resolution against providers outside the startup catalog"
 	});
 
 	it.each(CASES)("$issue", async ({ providers, routes = {}, keys, role: [role, target], options }) => {
-		kit = new LeanSessionKit("@pi-sdk-role-discovery-", {
+		kit = new LeanSessionKit("pi-sdk-role-discovery-", {
 			keys,
 			registry: (authStorage, modelsPath) => {
 				if (providers) fs.writeFileSync(modelsPath, JSON.stringify({ providers }));

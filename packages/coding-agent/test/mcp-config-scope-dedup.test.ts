@@ -66,7 +66,7 @@ describe("MCP scope filtering precedes connection-equivalence deduplication", ()
 	);
 
 	test("effective extension roots survive scopeless MCP rediscovery", async () => {
-		await using extension = await TempDir.create("@omp-mcp-extension-");
+		await using extension = await TempDir.create("omp-mcp-extension-");
 		const extensionDir = extension.path();
 		await fs.writeFile(
 			path.join(extensionDir, ".mcp.json"),

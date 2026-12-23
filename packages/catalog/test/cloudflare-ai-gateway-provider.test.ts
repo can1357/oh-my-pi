@@ -7,7 +7,7 @@ test("mirrors active tool-capable Workers AI chat models into the gateway provid
 		{
 			"cloudflare-workers-ai": {
 				models: {
-					"@cf/zai-org/glm-5.3-flash": {
+					"@cf/zai-org/glm-5.3": {
 						tool_call: true,
 						reasoning: true,
 						modalities: { input: ["text", "image"] },
@@ -22,7 +22,7 @@ test("mirrors active tool-capable Workers AI chat models into the gateway provid
 	expect(models).toMatchObject([
 		{
 			provider: "cloudflare-ai-gateway",
-			id: "workers-ai/@cf/zai-org/glm-5.3-flash",
+			id: "workers-ai/@cf/zai-org/glm-5.3",
 			api: "openai-completions",
 			baseUrl: CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
 			reasoning: true,

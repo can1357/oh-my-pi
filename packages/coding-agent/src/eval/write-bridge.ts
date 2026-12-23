@@ -7,10 +7,13 @@
  * it to the agent instead of listing it as Unrecorded.
  */
 import * as path from "node:path";
+import { TouchSession } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { readSnapshot } from "../commit/selective/journal";
+import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
+import type { FileChange } from "../tools/file-changes";
+import { type CellTouchLog, recordEvalChange } from "./touch-log";
 
 /** Synthetic bridge name reserved for the `write` helper across both runtimes. */
 export const EVAL_WRITE_BRIDGE_NAME = "__write__";
@@ -20,17 +23,29 @@ export const EVAL_WRITE_BRIDGE_NAME = "__write__";
  *
  * Throws on malformed arguments (non-string content, relative path) and on filesystem errors.
  */
-export async function runEvalWrite(args: unknown, options: { session: ToolSession }): Promise<string> {
+export async function runEvalWrite(
+	args: unknown,
+	options: {
+		session: ToolSession;
+		touchLog?: CellTouchLog;
+		/** The change, for the eval card; the session's journal records it either way. */
+		onFileChange?: (change: FileChange) => void;
+	},
+): Promise<string> {
 	if (!isRecord(args) || typeof args.path !== "string" || typeof args.content !== "string") {
 		throw new ToolError("write() expects a path and string content");
 	}
 	const { path: file, content } = args;
 	if (!path.isAbsolute(file)) throw new ToolError(`write() bridge expects an absolute path: ${file}`);
-	const { session } = options;
-	const before = session.recordFileChange ? await readSnapshot(file) : undefined;
+	const { session, onFileChange, touchLog } = options;
+	const snapshot = touchLog
+		? await touchLog.beforeWrite(file)
+		: session.recordFileChange || onFileChange
+			? await TouchSession.snapshot(file, getFileChangePrivacy({ session }))
+			: undefined;
 	await Bun.write(file, content);
-	if (before) {
-		session.recordFileChange?.({ path: path.normalize(file), tool: "eval", before: before.text, after: content });
+	if (snapshot) {
+		for (const change of await snapshot.close()) recordEvalChange(change, session, onFileChange);
 	}
 	return file;
 }

@@ -15,7 +15,7 @@ import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-
 
 it("live resize settings take effect on the next terminal resize", async () => {
 	initTheme();
-	using dir = TempDir.createSync("@omp-resize-scrollback-");
+	using dir = TempDir.createSync("omp-resize-scrollback-");
 	const state = beginSettingsTest();
 	await Settings.init({ inMemory: true, cwd: dir.path() });
 	const auth = createInMemoryAuthStorage();

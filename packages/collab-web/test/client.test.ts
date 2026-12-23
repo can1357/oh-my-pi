@@ -171,6 +171,52 @@ it("publishes streaming updates once per animation frame or early with an immedi
 	expect(commits).toBe(2);
 });
 
+it("announces the method that ran and ends progress on warnings, skips and cancellation", () => {
+	const { event, snap } = guest();
+	event({ type: "auto_compaction_start", action: "snapcompact", reason: "overflow" });
+	event({
+		type: "auto_compaction_end",
+		action: "snapcompact",
+		aborted: false,
+		willRetry: false,
+		result: { summary: "Archived", firstKeptEntryId: "a", tokensBefore: 240, details: { method: "remote" } },
+		errorMessage: "Freed fewer tokens than expected",
+	});
+	event({ type: "auto_compaction_end", action: "shake", aborted: false, skipped: true, willRetry: false });
+	event({ type: "auto_compaction_end", action: "spotlight", aborted: true, willRetry: false });
+	event({ type: "auto_compaction_end", action: "soft", aborted: false, willRetry: false, errorMessage: "Timed out" });
+	event({ type: "auto_compaction_end", action: "shake", aborted: false, willRetry: false });
+	expect(snap().notices).toMatchObject([
+		{ compaction: "running", message: "📸 Snapcompacting (overflow)" },
+		{ compaction: "ended", level: "warning", message: "☁️ Server compacted: Freed fewer tokens than expected" },
+		{ compaction: "ended", level: "info", message: "🫨 Shake skipped" },
+		{ compaction: "ended", level: "info", message: "🔦 Spotlight cancelled" },
+		{ compaction: "ended", level: "error", message: "🪶 Soft compaction: Timed out" },
+		{ compaction: "ended", level: "info", message: "🫨 Shaken" },
+	]);
+});
+
+it("uses the current pass's committed marker for an opaque context-full action, never a previous pass's", () => {
+	const { event, entry, snap } = guest();
+	event({ type: "auto_compaction_start", action: "context-full", reason: "idle" });
+	entry({
+		type: "custom_message",
+		id: "marker",
+		parentId: null,
+		timestamp: TIMESTAMP,
+		customType: "idle-compaction-marker",
+		content: "Old label",
+		display: true,
+		details: { method: "soft", tokensBefore: 90, trigger: "cold-resume" },
+	});
+	const end = { type: "auto_compaction_end", action: "context-full", aborted: false, willRetry: false } as const;
+	event(end);
+	expect(snap().notices.at(-1)?.message).toBe("🪶 Soft compacted ❄️");
+	event({ type: "auto_compaction_start", action: "context-full", reason: "threshold" });
+	event({ ...end, skipped: true });
+	expect(snap().notices.at(-1)?.message).toBe("📦 Compaction skipped");
+});
+
 it("keeps progress that outruns its agent listing, then prunes it after two unlisted frames", () => {
 	const { apply, snap } = guest();
 	const payload: SubagentProgressPayload = {

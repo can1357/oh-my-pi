@@ -159,6 +159,14 @@ export class BlockStoreHealth {
 	}
 }
 
+/** One live usage-limit block of a stored credential, as {@link CredentialBlocks.usageLimitBlocks} lists it. */
+export interface UsageLimitBlock {
+	credentialId: number;
+	/** The one model the provider limited; undefined for an account-wide limit. */
+	modelId?: string;
+	blockedUntilMs: number;
+}
+
 /** Dependencies for persisted rate-limit blocks and usage-report healing. */
 export interface CredentialBlocksDeps {
 	store: AuthCredentialStore;
@@ -404,6 +412,35 @@ export class CredentialBlocks implements BlocksApi {
 	isScopeBlocked(provider: string, providerKey: string, credentialIndex: number, blockScope: string): boolean {
 		const credentialId = this.#deps.pool.entries(provider)[credentialIndex]?.id;
 		return credentialId !== undefined && this.#exactBlockedUntil(credentialId, providerKey, blockScope) !== undefined;
+	}
+
+	/**
+	 * Live usage-limit blocks of every stored `provider` credential: the
+	 * unscoped (account-wide) and {@link modelUsageLimitBlockScope} scopes,
+	 * merged across this process and the persisted store. Auth, policy and
+	 * service-tier refusals are left out: they say nothing about quota.
+	 */
+	usageLimitBlocks(provider: string): UsageLimitBlock[] {
+		const blocks: UsageLimitBlock[] = [];
+		for (const { id, credential } of this.#deps.pool.entries(provider)) {
+			const providerKey = providerTypeKey(provider, credential.type);
+			const persisted = this.#readPersistedCredentialBlockScopes(id, providerKey);
+			const scopes = new Set<string>(persisted?.keys());
+			scopes.add("");
+			const scopedPrefix = `${providerKey}\0`;
+			for (const key of this.#credentialBackoff.keys()) {
+				if (key.startsWith(scopedPrefix)) scopes.add(key.slice(scopedPrefix.length));
+			}
+			for (const scope of scopes) {
+				const modelId = scope.startsWith(MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX)
+					? scope.slice(MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX.length)
+					: undefined;
+				if (scope !== "" && modelId === undefined) continue;
+				const blockedUntilMs = this.#exactBlockedUntil(id, providerKey, scope, persisted);
+				if (blockedUntilMs !== undefined) blocks.push({ credentialId: id, modelId, blockedUntilMs });
+			}
+		}
+		return blocks;
 	}
 
 	/** Explain a restricted pool with an org rejection and no unblocked account. */

@@ -6,7 +6,7 @@ Stream is independent from [Collab](collab.md). Collab replicates the session it
 
 ## Quick start
 
-Streaming needs a stencil.so account. Sign in once from any omp session with `/login` → **Stencil (invite only)**; the credential is stored with your other logins and refreshed automatically. For scripts and local development, `STENCIL_API_KEY=<token>` overrides the stored credential; `STENCIL_AUTH_URL` re-bases the sign-in (`auth.stencil.so`) and `STENCIL_BASE_URL` the Stencil API (`api.stencil.so`) at a local server.
+Streaming needs a stencil.so account. Sign in once from any omp session with `/login` → **Stencil**; the credential is stored with your other logins and refreshed automatically. For scripts and local development, `STENCIL_API_KEY=<token>` overrides the stored credential; `STENCIL_AUTH_URL` re-bases the sign-in (`auth.stencil.so`) and `STENCIL_BASE_URL` the Stencil API (`api.stencil.so`) at a local server.
 
 Your Stencil username is the channel. The server derives it from the bearer token, so `omp stream` takes no channel argument.
 

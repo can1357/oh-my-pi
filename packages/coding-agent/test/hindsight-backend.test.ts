@@ -40,7 +40,7 @@ let agentDir: TempDir;
 let originalAgentDir: string;
 beforeEach(() => {
 	originalAgentDir = getAgentDir();
-	agentDir = TempDir.createSync("@hindsight-backend-");
+	agentDir = TempDir.createSync("hindsight-backend-");
 	setAgentDir(agentDir.path());
 	resetSettingsForTest();
 	vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
@@ -93,7 +93,8 @@ function makeFakeSession(deps: FakeSessionDeps) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
 		},
-		refreshBaseSystemPrompt: vi.fn().mockResolvedValue(undefined),
+		proposeHeadRefresh: vi.fn().mockResolvedValue(undefined),
+		forceHeadFold: vi.fn().mockResolvedValue(undefined),
 		emitNotice: () => {},
 		settleMemoryBackend: async () => {},
 		getHindsightSessionState: () => hindsightState,
@@ -287,6 +288,22 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 	});
 
+	it("consumes the first turn when recall fails, so a later success cannot rewrite the system prompt (#21424)", async () => {
+		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": false }), {
+			sessionId: "s-failed-recall",
+		});
+		vi.spyOn(HindsightApi.prototype, "recall")
+			.mockRejectedValueOnce(new Error("recall request timed out after 30s"))
+			.mockResolvedValue({ results: [{ id: "0", text: "The deploy host is alpha-7." }] } as never);
+
+		const first = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "first prompt");
+		expect(first?.context).toBeUndefined();
+		expect(first?.commit()).toBe(true);
+
+		// The first request went out without <memories>; adding them now would change its cached prefix.
+		expect(await hindsightBackend.beforeAgentStartPrompt?.(session as never, "second prompt")).toBeUndefined();
+	});
+
 	it("places the <mental_models> block above the <memories> recall block in developer instructions", async () => {
 		const settings = hsSettings({ "hindsight.mentalModelsEnabled": true });
 		const session = await startSession(settings, { sessionId: "s-order" });
@@ -308,7 +325,7 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(st.mentalModelsSnippet).toBeUndefined();
 		const staleLoadedAt = st.mentalModelsLoadedAt! - 1000;
 		st.mentalModelsLoadedAt = staleLoadedAt;
-		const callsBefore = session.refreshBaseSystemPrompt.mock.calls.length;
+		const callsBefore = session.proposeHeadRefresh.mock.calls.length;
 
 		listSpy.mockResolvedValue({
 			items: [
@@ -318,7 +335,7 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(await reloadMentalModelsForSession(session as never)).toBe(true);
 		expect(st.mentalModelsSnippet).toMatch(/# User Preferences[\s\S]*prefers concise prose/);
 		expect(st.mentalModelsLoadedAt).toBeGreaterThan(staleLoadedAt);
-		expect(session.refreshBaseSystemPrompt.mock.calls.length).toBeGreaterThan(callsBefore);
+		expect(session.proposeHeadRefresh.mock.calls.length).toBeGreaterThan(callsBefore);
 	});
 });
 

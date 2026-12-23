@@ -7,7 +7,7 @@ import { resumeThroughCli, writeSessionFile } from "./helpers/Ucodingagen27";
 
 describe("--resume <path> (#13928)", () => {
 	it("reports a missing path with nonzero exit and does not create it", async () => {
-		using temp = TempDir.createSync("@omp-resume-missing-");
+		using temp = TempDir.createSync("omp-resume-missing-");
 		const missing = temp.join("ghost.jsonl");
 		const { exitCodes, stderr } = await resumeThroughCli(temp, missing);
 		expect(exitCodes).toEqual([1]);
@@ -17,7 +17,7 @@ describe("--resume <path> (#13928)", () => {
 	}, 20_000);
 
 	it("restores the existing file and its prior turn", async () => {
-		using temp = TempDir.createSync("@omp-resume-existing-");
+		using temp = TempDir.createSync("omp-resume-existing-");
 		const file = await writeSessionFile(temp, "019ea530-0000-7000-0000-000000000000");
 		const parsed = parseArgs(["--resume", file]);
 		parsed.sessionDir = temp.path();

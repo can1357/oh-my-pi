@@ -12,11 +12,13 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 - Tab helpers:
   - Navigation: `url`, `title`, `goto`, `back`, `forward`, `reload`.
   - Look: `observe({selector?, viewportOnly?, includeAll?})` lists interactive elements with ids;
-    `text(selector?)`, `extract(format?)`, `value`, `attr`, `count`, `isVisible`,
+    `text(selector?)`, `extract("markdown"|"text"?, {selector?, outline?, filter?})`, `value`, `attr`, `count`, `isVisible`,
+    `form(selector?)` (a form's fields with labels and current values, hidden inputs, submit buttons; no raw HTML),
     `screenshot({selector?, fullPage?})`. `text()` without a selector reads `<body>`.
-  - Act: `click(selector, {button?, count?})`, `dblclick`, `hover`, `check`, `uncheck`,
+    By default, `extract()` returns the main article if it contains most of the page's text, otherwise the whole visible page.
+  - Act: `click(selector, {button?, count?, waitUnobscured?})` (`waitUnobscured: ms` waits for an overlay to clear), `dblclick`, `hover`, `check`, `uncheck`,
     `fill(selector, text)`, `type(selector, text)`, `press(key, {selector?})`,
-    `select(selector, …values)` (for `<select>`; `fill` does not handle them), `uploadFile(selector, …paths)`,
+    `select(selector, …values)` (for `<select>`; `fill` does not handle them; returns the chosen `{value, label, index}`), `uploadFile(selector, …paths)`,
     `scroll(dx, dy)`, `drag(from, to)`, `clickAt(x, y)`.
   - Wait: `waitFor`, `waitForSelector`, `waitForUrl`, `waitForText`; they resolve as soon as the condition holds.
     After a click or navigation wait for the expected text, URL or selector instead of a fixed sleep.

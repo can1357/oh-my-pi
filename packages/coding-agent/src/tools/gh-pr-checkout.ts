@@ -101,25 +101,6 @@ export function selectPrCloneUrl(originUrl: string | undefined, repo: Pick<GhRep
 	return normalizeOptionalString(repo.sshUrl) ?? normalizeOptionalString(repo.url) ?? "";
 }
 
-export async function getRemoteUrls(repoRoot: string, signal?: AbortSignal): Promise<Map<string, string>> {
-	const repo = vcs.requireGit(repoRoot);
-	const remotes = await repo.remoteList(signal);
-	const urls = new Map<string, string>();
-	for (const remoteName of remotes) {
-		const remoteUrl = await repo.remoteUrl(remoteName, signal);
-		if (remoteUrl) urls.set(remoteName, remoteUrl);
-	}
-	return urls;
-}
-
-export async function ensurePrRemote(
-	repoRoot: string,
-	data: GhPrViewData,
-	signal?: AbortSignal,
-): Promise<{ name: string; url: string }> {
-	return ensurePrRemoteWithRepo(repoRoot, data, vcs.requireGit(repoRoot), signal);
-}
-
 async function ensurePrRemoteWithRepo(
 	repoRoot: string,
 	data: GhPrViewData,

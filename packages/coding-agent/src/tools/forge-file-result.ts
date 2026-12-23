@@ -1,6 +1,6 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { BINARY_SNIFF_BYTES, formatBytes, isProbablyBinaryHeader, parseImageMetadata } from "@oh-my-pi/pi-utils";
-import { cfgImagesAutoResize } from "../modes/settings";
+import { cfgImagesNoAutoResize } from "../modes/settings";
 import { webpExclusionForModel } from "../utils/image-input";
 import { loadImageAttachmentInput } from "../utils/image-loading";
 import type { ToolSession } from ".";
@@ -29,7 +29,7 @@ export async function forgeFileContentResult<TDetails extends GhToolDetails | Gl
 			image: { type: "image", data: encoded, mimeType: imageMetadata.mimeType },
 			label: filePath,
 			uri: sourceUrl,
-			autoResize: cfgImagesAutoResize.get(session.settings),
+			autoResize: !cfgImagesNoAutoResize.get(session.settings),
 			excludeWebP: webpExclusionForModel(session.getActiveModel?.()),
 		}));
 	if (imageMetadata && image) {

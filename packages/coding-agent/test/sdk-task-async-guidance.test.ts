@@ -35,7 +35,7 @@ const taskWrapper: ExtensionFactory = pi => {
 };
 
 beforeEach(() => {
-	kit = new LeanSessionKit("@pi-task-guidance-", { keys: ["mock"] });
+	kit = new LeanSessionKit("pi-task-guidance-", { keys: ["mock"] });
 	AgentRegistry.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
 });
@@ -104,7 +104,6 @@ async function harness(
 	const session = await kit.start({
 		model: mock,
 		settings: Settings.isolated({
-			"async.enabled": true,
 			"task.batch": false,
 			inlineToolDescriptors: inline,
 			"compaction.enabled": false,

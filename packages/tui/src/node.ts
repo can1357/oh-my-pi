@@ -44,11 +44,14 @@ export interface UiHandlers {
 	onToggle?: (collapsed: boolean, event: Extract<UiEvent, { type: "toggle" }>) => void;
 	onSelect?: (item: string, event: Extract<UiEvent, { type: "select" }>) => void;
 	onActivate?: (item: string, event: Extract<UiEvent, { type: "activate" }>) => void;
+	/** A windowed picker asks for entries `from … to - 1` of its list (see `TspPickerProps.window`). */
+	onRange?: (from: number, to: number, event: Extract<UiEvent, { type: "range" }>) => void;
 	onAction?: (act: string, event: Extract<UiEvent, { type: "action" }>) => void;
 	onChange?: (event: Extract<UiEvent, { type: "change" }>) => void;
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
 	onUndo?: (event: Extract<UiEvent, { type: "undo" }>) => void;
 	onSend?: (text: string, event: Extract<UiEvent, { type: "send" }>) => void;
+	onHold?: (event: Extract<UiEvent, { type: "hold" }>) => void;
 	onFocus?: (event: Extract<UiEvent, { type: "focus" }>) => void;
 	/** Any UI event not taken by a typed handler on the same node. */
 	onEvent?: (event: UiEvent) => void;
@@ -62,11 +65,13 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onToggle: true,
 	onSelect: true,
 	onActivate: true,
+	onRange: true,
 	onAction: true,
 	onChange: true,
 	onEdit: true,
 	onUndo: true,
 	onSend: true,
+	onHold: true,
 	onFocus: true,
 	onEvent: true,
 	onKey: true,
@@ -278,20 +283,25 @@ type DerivedSource<K extends UiKind> = Pick<UiNode<K>, "props" | "children" | "k
 
 /**
  * A view of `node` with its props mapped by `map` (a transient mark laid on a block built
- * elsewhere): a node of its own with `node`'s kind, key and children, and `handlers` (default:
- * `node`'s) on the event path. Describe one or the other, never both under one surface.
+ * elsewhere): its kind and key stay the same; the view may supply its own children, reveal
+ * placement and event handlers. Describe one or the other, never
+ * both under one surface.
  */
 export function derivedNode<K extends UiKind>(
 	node: UiNode<K>,
 	map: (props: Readonly<UiProps<K>>) => Readonly<UiProps<K>>,
-	handlers: UiHandlers = node.handlers,
+	{
+		handlers = node.handlers,
+		children = node.children,
+		reveal = node.reveal,
+	}: Partial<Pick<UiNode<K>, "handlers" | "children" | "reveal">> = {},
 ): UiNode<K> {
 	const props = computed(() => map(node.props()), { equals: shallowEqual });
 	return new UiNode(node.kind, handlers as Props, undefined, {
 		props,
-		children: node.children,
+		children,
 		key: node.key,
-		reveal: node.reveal,
+		reveal,
 		scroll: node.scroll,
 		...(node.fieldSelection ? { fieldSelection: node.fieldSelection } : {}),
 	});
@@ -303,4 +313,14 @@ const CANVAS_FN_PROPS: Readonly<Record<string, true>> = { paint: true, onMouse: 
 /** Whether `value` is a {@link UiNode}. */
 export function isUiNode(value: unknown): value is UiNode {
 	return value instanceof UiNode;
+}
+
+/**
+ * Whether `node` is a shown modal `overlay`: Tern keeps the pointer from what it covers, and the
+ * shell's overlay stack holds focus requests for what it covers until it closes.
+ */
+export function isModalOverlay(node: UiNode): boolean {
+	if (node.kind !== "overlay") return false;
+	const props = node.props();
+	return "modal" in props && props.modal === true && !props.hidden;
 }

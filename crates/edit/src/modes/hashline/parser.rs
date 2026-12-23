@@ -200,6 +200,16 @@ impl Executor {
 		}
 	}
 
+	/// End the open hunk where an authored section ended: at a file header, or
+	/// where a merged same-path section began.
+	fn close_section(&mut self) -> Result<(), ParseFailure> {
+		if self.terminated {
+			return Ok(());
+		}
+		self.consume_comments()?;
+		self.flush_pending()
+	}
+
 	fn consume_comments(&mut self) -> Result<(), ParseFailure> {
 		let comments = std::mem::take(&mut self.skippable_comments);
 		for (line_num, text) in comments {
@@ -223,10 +233,7 @@ impl Executor {
 				self.terminated = true;
 				Ok(())
 			},
-			Token::Header { .. } => {
-				self.consume_comments()?;
-				self.flush_pending()
-			},
+			Token::Header { .. } => self.close_section(),
 			Token::Blank { line_num } => {
 				self.consume_comments()?;
 				self.handle_blank("", line_num);
@@ -375,7 +382,7 @@ impl Executor {
 				return fail_at(line_num, message);
 			}
 			if is_header_shaped(text) {
-				return fail_at(line_num, &messages::malformed_header_row_message(text));
+				return fail_at(line_num, &messages::malformed_header_row_message(text, true));
 			}
 			let minus = text.trim_start().starts_with('-');
 			if !minus {
@@ -413,10 +420,13 @@ impl Executor {
 			self.warn_once(SNAPSHOT_ROWS_AUTO_PUT_WARNING);
 			return Ok(());
 		}
+		if is_header_shaped(text) {
+			return fail_at(line_num, &messages::malformed_header_row_message(text, false));
+		}
 		fail_at(
 			line_num,
 			&format!(
-				"payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT \
+				"payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT \
 				 <N:`/`PUT >N:` above the body. Got {}.",
 				messages::json_quote(text)
 			),
@@ -889,22 +899,44 @@ fn literal_value(text: &str) -> bool {
 
 /// Parse a complete hashline section body.
 pub fn parse_patch(diff: &str) -> Result<Parsed, ParseFailure> {
-	parse_impl(diff, false)
+	parse_section_body(diff, &[], false)
 }
 /// Parse a partial body while dropping the trailing incomplete operation.
 pub fn parse_patch_streaming(diff: &str) -> Result<Parsed, ParseFailure> {
-	parse_impl(diff, true)
+	parse_section_body(diff, &[], true)
 }
-fn parse_impl(diff: &str, streaming: bool) -> Result<Parsed, ParseFailure> {
+/// Parse a section body; each ascending 1-indexed row in `boundaries` began
+/// its own authored section, so no hunk continues across it.
+pub fn parse_section_body(
+	diff: &str,
+	boundaries: &[u32],
+	streaming: bool,
+) -> Result<Parsed, ParseFailure> {
 	let mut tokenizer = Tokenizer::new();
 	let mut executor = Executor::new();
-	for token in tokenizer
+	let mut tokens = tokenizer
 		.feed(diff)
-		.map_err(|error| ParseFailure::Other(error.to_string()))?
-	{
-		executor.feed(token)?;
+		.map_err(|error| ParseFailure::Other(error.to_string()))?;
+	tokens.extend(tokenizer.end());
+	// While streaming, a merged section with no op header yet is still
+	// arriving: drop it as `preview_patch` drops a trailing incomplete section.
+	if streaming && let Some(&last) = boundaries.last() {
+		let start = tokens.partition_point(|token| token.line_num() < last);
+		if !tokens[start..]
+			.iter()
+			.any(|token| matches!(token, Token::OpBlock { .. }))
+		{
+			tokens.truncate(start);
+		}
 	}
-	for token in tokenizer.end() {
+	let mut boundaries = boundaries.iter().peekable();
+	for token in tokens {
+		if boundaries
+			.next_if(|&&line| line <= token.line_num())
+			.is_some()
+		{
+			executor.close_section()?;
+		}
 		executor.feed(token)?;
 	}
 	executor.finish(streaming)

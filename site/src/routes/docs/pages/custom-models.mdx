@@ -1,0 +1,263 @@
+---
+group: Models & accounts
+slug: custom-models
+title: Custom & local models
+lede: Run omp on a local model server, a company gateway, or any endpoint that speaks a supported API.
+---
+
+omp ships with a catalog of hosted providers. This page is for everything outside it: a model running on your own machine, an OpenAI-compatible server on your network, a company gateway in front of a hosted provider, or a model omp does not list.
+
+For local engines you usually need no configuration. For everything else you describe the endpoint once in a file named `models.yml`. To sign in to a built-in provider, see [Providers](/docs/providers) instead.
+
+## Use a local engine
+
+Start the server, then open `/model` in omp. omp looks for these engines on their default ports and lists the models they serve:
+
+| Engine | Where omp looks | Change the address with |
+|---|---|---|
+| Ollama | `http://127.0.0.1:11434` | `OLLAMA_BASE_URL` or `OLLAMA_HOST` |
+| llama.cpp | `http://127.0.0.1:8080`, then `http://127.0.0.1:9931` | `LLAMA_CPP_BASE_URL` |
+| LM Studio | `http://127.0.0.1:1234/v1` | `LM_STUDIO_BASE_URL` |
+| Apple Foundation Models | On-device, on Apple silicon Macs with Apple Intelligence enabled | Not applicable |
+
+No key is needed. Pick a model in `/model`, or start omp on one directly:
+
+```sh
+omp --model ollama/qwen3-coder:30b
+```
+
+From a shell, check what omp found:
+
+```sh
+omp models ollama
+```
+
+Notes on each engine:
+
+- **Ollama.** omp reads each model's context size from Ollama. Set `OLLAMA_CONTEXT_LENGTH` to tell omp a different size. This does not change the context Ollama actually loads the model with; configure that in Ollama.
+- **LM Studio and llama.cpp.** omp reads the context size the model was loaded with, and refreshes it after the first response loads the model.
+- **Apple Foundation Models.** The model appears as `apple/on-device`. omp never selects it for you, because its context window can be smaller than omp's own instructions. Choose it deliberately.
+- **Other OpenAI-compatible local servers.** A server that is not LM Studio but serves `/v1/models` can use the LM Studio slot: set `LM_STUDIO_BASE_URL` to its address.
+
+If your server needs a key, run `/login` and pick the engine, for example **Ollama (Local OpenAI-compatible)**, then paste the key.
+
+### vLLM
+
+vLLM is not probed automatically. Use one of these:
+
+- Run `/login`, choose **vLLM (Local OpenAI-compatible)**, and leave the key empty for a server without authentication. omp uses `http://127.0.0.1:8000/v1`.
+- For a server at another address, add it to `models.yml`:
+
+```yaml
+providers:
+  vllm:
+    baseUrl: http://192.168.5.3:8085/v1
+    auth: none
+```
+
+omp lists the models the server reports and uses the context size vLLM advertises.
+
+> **Note:** Small local models often struggle with omp's tools and long instructions. If a model answers in chat but fails at coding tasks, try a larger model before changing configuration.
+
+## Add a custom provider
+
+Create `~/.omp/agent/models.yml`. This is the smallest setup for a server that implements the OpenAI Chat Completions API and needs no key:
+
+```yaml
+providers:
+  lab:
+    baseUrl: http://127.0.0.1:8000/v1
+    api: openai-completions
+    auth: none
+    models:
+      - id: Qwen/Qwen2.5-Coder-32B-Instruct
+```
+
+- `lab` is the provider name. You choose it.
+- `id` is the exact model ID the server expects.
+- `api` says which protocol the server speaks. See [API types](#api-types).
+
+Check that omp loaded it, then send one prompt:
+
+```sh
+omp models lab
+omp -p --model lab/Qwen/Qwen2.5-Coder-32B-Instruct "Reply with only OK"
+```
+
+To use the model every day, open `/model` and assign it to a role. See [Models & roles](/docs/roles).
+
+### Let omp discover the model list
+
+If the server lists its models, skip the `models` section and ask omp to fetch the list:
+
+```yaml
+providers:
+  lab:
+    baseUrl: http://127.0.0.1:8000/v1
+    api: openai-completions
+    auth: none
+    discovery:
+      type: openai-models-list
+```
+
+Run `omp models refresh lab` to fetch the list now.
+
+| `discovery.type` | Use it for |
+|---|---|
+| `openai-models-list` | Any OpenAI-compatible server with a `/v1/models` endpoint. |
+| `ollama` | An Ollama server at a non-default address. |
+| `llama.cpp` | A llama.cpp server at a non-default address. |
+| `lm-studio` | An LM Studio server at a non-default address. |
+| `litellm` | A LiteLLM gateway. |
+| `openrouter` | A gateway that serves OpenRouter's API under its own URL. |
+| `proxy` | A proxy that serves both OpenAI-style and Anthropic-style models. |
+
+Do not use `ollama` for a generic OpenAI-compatible server. Ollama discovery calls Ollama's own endpoints.
+
+A slow or remote server may need more time. Set `discovery.timeoutMs` to a larger number of milliseconds.
+
+### Add a key
+
+Point `apiKey` at an environment variable:
+
+```yaml
+providers:
+  myco:
+    baseUrl: https://llm.internal.example/v1
+    api: openai-completions
+    apiKey: MYCO_LLM_API_KEY
+    models:
+      - id: myco-large
+        name: MyCo Large
+        reasoning: true
+        input: [text, image]
+        contextWindow: 200000
+        maxTokens: 32000
+```
+
+omp reads `apiKey` in this order:
+
+1. A value that starts with `!` is a shell command. Its output is the key, for example `apiKey: "!op read op://team/llm/key"`.
+2. Otherwise omp looks for an environment variable with that name.
+3. If no such variable is set, omp uses the text itself as the key.
+
+> **Warning:** Because of rule 3, a misspelled or unset variable name is sent to the server as the key. If you get a 401, check that the variable is exported in the shell that starts omp.
+
+| `auth` | Meaning |
+|---|---|
+| `apiKey` (default) | The provider needs `apiKey`. |
+| `none` | No key. Use this for local servers without authentication. |
+
+Some gateways want the key in an `Authorization: Bearer` header no matter which API they speak. Add `authHeader: true` for those. Add any other fixed headers under `headers`.
+
+### Describe the model
+
+Only `id` is required. omp fills in defaults for the rest, but the defaults are guesses. Set the real values so the context meter, compaction, and cost display are right.
+
+| Field | What it does |
+|---|---|
+| `id` | The model ID the server expects. Required. |
+| `name` | Label shown in `/model`. Defaults to the ID. |
+| `contextWindow` | Total tokens the model accepts. |
+| `maxTokens` | Most tokens the model may output in one reply. |
+| `input` | `[text]` or `[text, image]`. |
+| `reasoning` | `true` if the model supports thinking levels. |
+| `cost` | Price per million tokens: `input`, `output`, `cacheRead`, `cacheWrite`. |
+| `maxContextWindow` | A larger window the endpoint also accepts. `/extended-context on` switches to it. |
+| `api`, `baseUrl`, `headers` | Override the provider's values for this model. |
+
+If you do not say whether a model supports thinking and omp cannot tell from the model's name, omp finds out the first time you use a thinking level. It sends a few small test requests, which contain a fixed arithmetic question and nothing from your conversation, and remembers the result.
+
+## Change a built-in provider
+
+A provider entry without `models` adjusts a provider omp already knows. Use it to route a built-in provider through a company gateway, or to correct one model's details:
+
+```yaml
+providers:
+  openai:
+    baseUrl: https://gateway.internal.example/v1
+    apiKey: COMPANY_OPENAI_KEY
+    headers:
+      X-Team: coding
+    modelOverrides:
+      gpt-5.4:
+        contextWindow: 400000
+```
+
+`modelOverrides` takes the same fields as a model entry, except `id`, and changes only the fields you list.
+
+## API types
+
+| `api` | The endpoint speaks |
+|---|---|
+| `openai-completions` | OpenAI Chat Completions (`/v1/chat/completions`). The most common choice for local and third-party servers. |
+| `openai-responses` | OpenAI Responses (`/v1/responses`). |
+| `azure-openai-responses` | Azure OpenAI Responses. |
+| `anthropic-messages` | Anthropic Messages (`/v1/messages`). |
+| `google-generative-ai` | Google Gemini API. |
+| `google-vertex` | Gemini on Vertex AI. |
+| `bedrock-converse-stream` | Amazon Bedrock Converse. |
+
+Set `api` on the provider, or on each model when one provider mixes protocols. An endpoint that speaks none of these needs an extension; see [Authoring extensions](/docs/extension-authoring).
+
+## Fix compatibility problems
+
+"OpenAI-compatible" servers differ in small ways. omp detects most differences on its own. When a request fails with a 400, find the matching row and add the option under `compat`, on the provider or on one model:
+
+```yaml
+providers:
+  lab:
+    baseUrl: http://127.0.0.1:8000/v1
+    api: openai-completions
+    auth: none
+    compat:
+      maxTokensField: max_tokens
+      supportsDeveloperRole: false
+    models:
+      - id: my-model
+```
+
+| The server | Set |
+|---|---|
+| Rejects `max_completion_tokens` | `compat.maxTokensField: max_tokens` |
+| Rejects the `developer` role | `compat.supportsDeveloperRole: false` |
+| Rejects `tool_choice` | `compat.supportsToolChoice: false` |
+| Rejects `store` | `compat.supportsStore: false` |
+| Rejects `stream_options`, or reports no token usage | `compat.supportsUsageInStreaming: false` |
+| Rejects `reasoning_effort` | `compat.supportsReasoningEffort: false` |
+| Expects thinking in another shape | `compat.thinkingFormat`: `openai`, `openrouter`, `zai`, `qwen`, or `qwen-chat-template` |
+| Returns thinking in another field | `compat.reasoningContentField`: `reasoning_content`, `reasoning`, or `reasoning_text` |
+| Needs extra fields in every request | `compat.extraBody`, a map merged into the request body |
+| Speaks the Anthropic API but rejects `strict` on tools | `disableStrictTools: true` on the provider (not under `compat`) |
+| Runs locally and cannot decode WebP images | `imageInputDecoder: stb` on the model (not under `compat`) |
+
+Change one option at a time, and only for an error you have seen. A `compat` block copied from somewhere else can turn off features your server supports.
+
+A model's `compat` is merged over its provider's. A key omp does not know produces a warning that names the key, and the rest of the file still loads.
+
+## Limits
+
+- `models.yml` is a per-user file. There is no project-level `models.yml`.
+- It configures endpoints, not sign-in flows. A provider that needs a browser sign-in must be built in or come from an extension.
+- Role assignments and other settings do not belong here. They go in `config.yml`; see [Settings](/docs/settings).
+- Discovered details are only as good as what the server reports. If the context meter looks wrong, set `contextWindow` and `maxTokens` yourself, in the model entry or in `modelOverrides`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| **Warning: models.yml validation failed — custom providers disabled** | The file has an error. Built-in providers keep working. Run `omp models` to see which field failed. A provider with `models` needs `baseUrl`, an `api`, and either `apiKey` or `auth: none`. |
+| A local engine's models are missing from `/model`. | Check the server is running on the default port, or set the address variable from the table above. Then run `omp models refresh`. |
+| Your provider does not appear. | Run `omp models <provider>`. Check that the top-level key is `providers` and the file is `~/.omp/agent/models.yml`. |
+| Requests return 401 or 403. | The key did not resolve. Check that the variable named in `apiKey` is exported. If the gateway expects a Bearer header, add `authHeader: true`. |
+| Requests return 404. | `api` and `baseUrl` do not match the server. `openai-completions` needs a Chat Completions endpoint, and the base URL usually ends in `/v1`. |
+| Discovery returns no models. | Confirm the server is up and the `discovery.type` matches it, then run `omp models refresh <provider>`. Raise `discovery.timeoutMs` for a slow server. |
+| Tool calls or thinking fail with a 400. | See [Fix compatibility problems](#fix-compatibility-problems). |
+| The model runs out of context early, or the meter is wrong. | Set the real `contextWindow` and `maxTokens`. For Ollama, also raise the context size in Ollama itself. |
+
+## Related
+
+- [Providers](/docs/providers): sign in to built-in providers and gateways
+- [Models & roles](/docs/roles): assign your custom model to `default`, `smol`, and other roles
+- [Environment variables](/docs/env): every variable omp reads, including the local engine addresses
+- [What leaves your machine](/docs/privacy): what a local model keeps on your machine and what still goes out

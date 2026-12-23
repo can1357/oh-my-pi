@@ -35,7 +35,7 @@ Current tool input:
 }
 ```
 
-The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. The tool is `concurrency = "exclusive"` for foreground scheduling. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
+The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. Foreground calls wait for the earlier `eval` calls of their batch. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
 
 ## Kernel lifecycle
 
@@ -117,7 +117,7 @@ Unknown magic names raise `NameError: UsageError: ...` inside the cell.
 - `session` (default)
    - Reuses kernel sessions keyed by namespaced eval session id plus normalized cwd and interpreter.
    - Multiple owners can share the same retained kernel for that key.
-   - Foreground calls through the tool use exclusive scheduling; background cells and kernel-defined tool requests are separate.
+   - Foreground calls through the tool run in batch order; background cells and kernel-defined tool requests are separate.
    - A dead retained subprocess is replaced before execution.
    - If the subprocess dies during execution, the cell is not replayed because completion is uncertain. The next call starts a fresh kernel.
 - `per-call`
@@ -133,7 +133,7 @@ If a cell fails, definitions and mutations completed before the error can remain
 
 The host reapplies the session cwd before each cell and puts it first on `sys.path`. `%cd` or `os.chdir()` affects the rest of that cell, not the starting cwd of the next tool call. File-backed `%load` also sets `__file__` and adds the script directory to `sys.path`.
 
-Cells support top-level `await`, `async for`, and `async with` on a persistent asyncio event loop. Use top-level `await` rather than `asyncio.run()`, which cannot start a second loop in that thread. The last non-`None` expression is echoed like printing its `repr`, with the same images and views as `print`.
+Cells support top-level `await`, `async for`, and `async with` on a persistent asyncio event loop. `asyncio.run(...)` also works: the cell blocks while a worker thread runs the coroutine on a fresh event loop, then gets back its result or exception. Main-thread-only APIs such as `loop.add_signal_handler()` and `signal.signal()` fail inside that coroutine. Interrupting the cell cancels the coroutine, and the cell settles only once the call has stopped: a coroutine still running a second later gets `KeyboardInterrupt` raised in it, again every second, which also stops code that never yields to its event loop. The cleanup `asyncio.run()` does after the coroutine is never interrupted, so the cell also waits for jobs the coroutine started with `asyncio.to_thread()` or `run_in_executor(None, …)`; if one is still running 5 s after the interrupt, the host shuts the kernel down. The last non-`None` expression is echoed like printing its `repr`, with the same images and views as `print`.
 
 ## Environment filtering and runtime resolution
 
@@ -165,6 +165,8 @@ The tool's session-scoped schema lists only enabled runtimes. If Python prefligh
 
 Python prelude helpers include `agent(prompt, *, agent=None, label=None, schema=None, schema_mode=None, isolated=None, apply=None, merge=None, tools=None, model=None)`, which registers a background subagent job and returns an `AgentHandle` (`.id`, `.handle` = `agent://<id>`, `.status`, `.done()`, `.wait(timeout=None)`, `.send()`, `.cancel()`, `.output()`, awaitable); `model` is the [per-call model](./task-agent-discovery.md#per-call-model): one exact operator-approved `provider/model-id[@upstream][:level]` string, accepted only when `task.perCallModel` is not `off`. `@upstream` pins an aggregator route and is part of the model identity. `completion(...)` likewise returns a `CompletionHandle` (plus `.attempts`, the fallback candidates tried so far). `wait(handles, timeout=None, raise_errors=True)` barriers over handles in input order. `workpool(agent=None, *, name=None, context=None, tools=None, model=None)` returns a `WorkPool` (`push`, `status`, `peek`, `close`); its name is the aggregate async-job id; results auto-deliver, and the zero-argument `wait` tool blocks only when nothing else remains to do. `tool.<name>(args)` is a coroutine (`await tool.read({...})`); `@tool` registers a kernel-local function as a tool for subagents (schema inferred from type hints) when `eval.tools.enabled` is on.
 
+Images from `tool.<name>()` attach to the Eval result when the call returns, even without printing, and the returned dictionary's `images` field holds only a placeholder.
+
 The runner accepts a `{"type": "tool", "id", "op": "describe"|"call", ...}` request alongside cell requests. It is served on a dedicated daemon thread (POSIX; between cells on Windows) against the kernel's `__omp_tools__` registry, replies with a `reply` frame (`{ok, tools, missing}` or `{ok, value}`), and reports a raising tool as an `error` frame without touching the running cell. See [Eval tool](./tools/eval.md) for the caller-facing contract.
 
 ## Execution flow and cancellation/timeout
@@ -177,13 +179,13 @@ The pause/resume events are the sole mechanism that suspends the budget; `%pip` 
 
 ### Auto-backgrounding
 
-`eval.autoBackground.enabled` (default `false`) allows a cell to become a managed eval job after `eval.autoBackground.thresholdMs` (default 60,000 ms), or earlier when a steering message arrives. A cell that finishes within the foreground wait returns normally. At job-manager capacity, execution stays foreground. Backgrounding does not extend or disable the cell watchdog.
+By default, a cell still running after 60 seconds returns a job ID and continues running. A shorter timeout or an incoming steering message can end the foreground wait sooner. At the job limit, the cell stays in the foreground. Use `wait` before relying on the cell’s result; backgrounding does not extend its timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless you pass `--wait-async`.
 
 ### Kernel execution cancellation
 
 On abort/timeout:
 
-- The host sends `kill("SIGINT")` to the runner subprocess.
+- The host writes `{"type":"interrupt","id":…}` naming the cell, then interrupts it. On POSIX it sends `kill("SIGINT")` to the runner subprocess. On Windows, where Bun's `kill("SIGINT")` terminates the process, it sets a named auto-reset event (passed to the runner as `PI_PYTHON_INTERRUPT_EVENT`) that a runner thread turns into an in-process `SIGINT`.
 - The runner's exec-time signal handler raises `KeyboardInterrupt` inside the user code.
 - Result includes `cancelled=true`; a kernel timeout is annotated as `[timed out after <n>s; kernel interrupted, state kept]`, or `[timed out after <n>s; kernel killed, state gone]` when the kernel ignored the interrupt.
 - Between requests the runner installs `SIG_IGN` for SIGINT so a stray cancel does not tear down the kernel.

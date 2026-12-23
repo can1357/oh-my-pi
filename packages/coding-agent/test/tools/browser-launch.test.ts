@@ -33,7 +33,10 @@ function probeEnv(): Record<string, string | undefined> {
 	for (const key in env) {
 		if (key.startsWith("XDG_") || key.startsWith("PUPPETEER_")) delete env[key];
 	}
-	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE"]) delete env[key];
+	// PI_TEST_RUNTIME (set by the CI runner) would make the probe skip the cache updates these tests observe.
+	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_TEST_RUNTIME"]) {
+		delete env[key];
+	}
 	return env;
 }
 
@@ -228,7 +231,7 @@ describe("browser executable selection", () => {
 	it.skipIf(process.platform !== "linux")(
 		"rejects executable wrappers that are not Chromium-family browsers",
 		async () => {
-			const tempDir = TempDir.createSync("@browser-probe-");
+			const tempDir = TempDir.createSync("browser-probe-");
 			try {
 				const wrapper = path.join(tempDir.path(), "google-chrome");
 				const chromium = path.join(tempDir.path(), "chromium");
@@ -251,7 +254,7 @@ describe("browser executable selection", () => {
 
 	it("does not launch the candidate to probe its version off Linux (#8445)", async () => {
 		for (const platform of ["win32", "darwin"] as const) {
-			const tempDir = TempDir.createSync(`@browser-probe-${platform}-`);
+			const tempDir = TempDir.createSync(`browser-probe-${platform}-`);
 			try {
 				const marker = path.join(tempDir.path(), "gui-launched");
 				const fakeChrome = path.join(tempDir.path(), "chrome.exe");
@@ -276,7 +279,7 @@ describe("browser executable selection", () => {
 	});
 
 	it("honors PUPPETEER_EXECUTABLE_PATH before a detected Windows system Chrome", async () => {
-		const tempDir = TempDir.createSync("@browser-executable-");
+		const tempDir = TempDir.createSync("browser-executable-");
 		try {
 			const override = path.join(tempDir.path(), "chrome-headless-shell.exe");
 			const systemChrome = path.join(tempDir.path(), "Google\\Chrome\\Application\\chrome.exe");
@@ -302,7 +305,7 @@ describe("browser executable selection", () => {
 	it.skipIf(process.platform === "win32")(
 		"prefers Chrome for Testing over system Chrome on macOS (#8673)",
 		async () => {
-			const dir = TempDir.createSync("@browser-macos-cft-");
+			const dir = TempDir.createSync("browser-macos-cft-");
 			try {
 				const platform = os.arch() === "arm64" ? BrowserPlatform.MAC_ARM : BrowserPlatform.MAC;
 				const { env, executable } = await seedChromeForTesting(dir, platform);
@@ -318,10 +321,122 @@ describe("browser executable selection", () => {
 		},
 	);
 
+	// XDG_CACHE_HOME does not relocate the Puppeteer cache on Windows.
+	it.skipIf(process.platform === "win32")(
+		"keeps the installed Chrome for Testing for the session and takes up a newer Stable in the next one",
+		async () => {
+			const dir = TempDir.createSync("browser-cft-update-");
+			try {
+				const platform = os.arch() === "arm64" ? BrowserPlatform.MAC_ARM : BrowserPlatform.MAC;
+				const { env, executable: pinned } = await seedChromeForTesting(dir, platform);
+				const update = computeExecutablePath({
+					buildId: "999.0.0.0",
+					cacheDir: path.join(env.XDG_CACHE_HOME, APP_NAME, "puppeteer"),
+					platform,
+				});
+				const probe = (awaitInstall?: string) =>
+					runExecutableProbe({
+						...env,
+						OMP_BROWSER_PROBE_PLATFORM: "darwin",
+						OMP_BROWSER_PROBE_STABLE: "999.0.0.0",
+						OMP_BROWSER_PROBE_INSTALLS: "1",
+						OMP_BROWSER_PROBE_AWAIT_INSTALL: awaitInstall,
+						PUPPETEER_EXECUTABLE_PATH: "",
+					});
+				expect(probe("1")).toBe(pinned);
+				expect(fs.existsSync(update)).toBeTrue();
+				expect(probe()).toBe(update);
+				expect(fs.existsSync(pinned)).toBeFalse();
+			} finally {
+				await dir.remove();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"resolves the replacement when another session deleted the build this one resolved",
+		async () => {
+			const dir = TempDir.createSync("browser-cft-replaced-");
+			try {
+				const platform = os.arch() === "arm64" ? BrowserPlatform.MAC_ARM : BrowserPlatform.MAC;
+				const { env } = await seedChromeForTesting(dir, platform);
+				const replacement = computeExecutablePath({
+					buildId: "999.0.0.0",
+					cacheDir: path.join(env.XDG_CACHE_HOME, APP_NAME, "puppeteer"),
+					platform,
+				});
+				expect(
+					runExecutableProbe({
+						...env,
+						OMP_BROWSER_PROBE_PLATFORM: "darwin",
+						OMP_BROWSER_PROBE_REPLACE: "999.0.0.0",
+						PUPPETEER_EXECUTABLE_PATH: "",
+					}),
+				).toBe(replacement);
+			} finally {
+				await dir.remove();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("installs the current Stable on first use", async () => {
+		const dir = TempDir.createSync("browser-cft-first-");
+		try {
+			const platform = os.arch() === "arm64" ? BrowserPlatform.MAC_ARM : BrowserPlatform.MAC;
+			const { env } = await seedChromeForTesting(dir, platform);
+			const cacheDir = path.join(env.XDG_CACHE_HOME, APP_NAME, "puppeteer");
+			fs.rmSync(path.join(cacheDir, "chrome"), { recursive: true });
+			const stable = computeExecutablePath({ buildId: "999.0.0.0", cacheDir, platform });
+			expect(
+				runExecutableProbe({
+					...env,
+					OMP_BROWSER_PROBE_PLATFORM: "darwin",
+					OMP_BROWSER_PROBE_STABLE: "999.0.0.0",
+					OMP_BROWSER_PROBE_INSTALLS: "1",
+					PUPPETEER_EXECUTABLE_PATH: "",
+				}),
+			).toBe(stable);
+		} finally {
+			await dir.remove();
+		}
+	});
+
+	// Fixed system paths would be found before the emulated empty PATH; Windows cannot run the sh stand-in.
+	it.skipIf(
+		process.platform === "win32" ||
+			systemChromiumCandidatesForTest("linux", "/nonexistent", () => undefined).some(p => fs.existsSync(p)),
+	)("uses a PATH Chromium on linux/arm64 and fails without one instead of downloading", async () => {
+		const dir = TempDir.createSync("browser-linux-arm64-");
+		try {
+			const bin = dir.join("bin");
+			fs.mkdirSync(bin);
+			const env = {
+				...probeEnv(),
+				HOME: dir.join("home"),
+				PATH: bin,
+				XDG_CACHE_HOME: dir.join("cache"),
+				OMP_BROWSER_PROBE_PLATFORM: "linux-arm64",
+			};
+			const missing = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], { env, stdout: "pipe", stderr: "pipe" });
+			const stderr = new TextDecoder().decode(missing.stderr);
+			expect(missing.exitCode).not.toBe(0);
+			expect(stderr).toContain("Chrome for Testing ships no linux/arm64 build");
+			expect(stderr).toContain("apt-get install chromium");
+			expect(stderr).not.toContain("must not download");
+
+			const chromium = path.join(bin, "chromium");
+			await Bun.write(chromium, "#!/bin/sh\necho 'Chromium 140.0.7339.80'\n");
+			fs.chmodSync(chromium, 0o755);
+			expect(runExecutableProbe(env)).toBe(chromium);
+		} finally {
+			await dir.remove();
+		}
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"uses Chrome for Testing, not Edge, for sign-in windows (#16141)",
 		async () => {
-			const dir = TempDir.createSync("@browser-signin-edge-");
+			const dir = TempDir.createSync("browser-signin-edge-");
 			try {
 				const platform = detectBrowserPlatform();
 				if (!platform) throw new Error("Expected a Chrome for Testing platform");

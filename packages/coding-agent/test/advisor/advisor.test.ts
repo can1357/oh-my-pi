@@ -3003,6 +3003,28 @@ describe("advisor", () => {
 			expect(h.sent()).toContain("quota-turn");
 		});
 
+		it("keeps a session transition paused when quota recovers, then drains the queued review", async () => {
+			const ready = Promise.withResolvers<() => void>();
+			const { h } = quotaAdvisor(call => (call === 1 ? QUOTA_ERROR : undefined), {
+				watchQuotaRecovery: resume => {
+					ready.resolve(resume);
+					return () => {};
+				},
+			});
+			h.turn();
+			const resume = await ready.promise;
+			await h.runtime.pauseForSessionTransition();
+			resume();
+			await Promise.resolve();
+			expect(h.inputs).toHaveLength(1);
+			expect(h.runtime.backlog).toBe(1);
+
+			h.runtime.resumeAfterSessionTransition();
+			expect(await h.runtime.waitForCatchup(1000, 1, undefined, { waitThroughRecovery: true })).toBe(true);
+			expect(h.inputs).toHaveLength(2);
+			expect(h.sent(1)).toContain("quota-turn");
+		});
+
 		it("renders the quota-requeued batch against the advisor regex values it was prepared under", async () => {
 			// Rendering after the seen-state clear would mint a friendly prefix that collides
 			// with a previously delivered replace-regex value.

@@ -1,7 +1,7 @@
 /**
  * `^` model mention completion in the prompt: picker-ranked model candidates
- * for the token after `^`, effort-level rows (`^model:high`), and applying the
- * picked selector.
+ * for the token after `^`, effort and speed rows (`^model:high`, `^model:high:fast`),
+ * and applying the picked selector.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -14,9 +14,16 @@ import {
 	type ModelBrowserSource,
 	ModelItemRanker,
 } from "../modes/view-model/overlays/model-browser";
-import { modelMentionDisplayName, modelMentionName } from "../session/model-mention-syntax";
+import { supportedModelSpeeds } from "../config/service-tier";
+import {
+	type ModelMentionModifiers,
+	modelMentionDisplayName,
+	modelMentionName,
+	withMentionModifiers,
+} from "../session/model-mention-syntax";
 import type { AutocompleteItem, ModelMentionCompletion } from "./autocomplete";
-
+import { splitModelSuffix } from "./mentions/parse";
+import type { MentionModelSuffix } from "./mentions/types";
 import { MODEL_MENTION_CONTEXT_RE } from "./tokens";
 
 const MAX_MODEL_MENTION_SUGGESTIONS = 20;
@@ -43,6 +50,44 @@ export function isModelMentionPrefix(prefix: string): boolean {
 	return prefix.startsWith("^");
 }
 
+/** One modifier completion for a model: its canonical selector, modifiers, and the keyword that completed the typed fragment. */
+export interface ModelSuffixCompletion {
+	readonly selector: string;
+	readonly modifiers: ModelMentionModifiers;
+	readonly keyword: string;
+}
+
+/**
+ * Efforts, then speeds, of the model at `selector` that complete `suffix.typed`, keeping the
+ * kind `suffix.fixed` already names. Drops rows whose selector, or the `:<effort>` selector they
+ * dispatch, is an `available` model id: the mention would resolve to that literal model instead.
+ */
+export function modelSuffixCompletions(
+	model: Model,
+	selector: string,
+	suffix: MentionModelSuffix,
+	available: ReadonlySet<string> | undefined,
+): ModelSuffixCompletion[] {
+	const { typed, fixed } = suffix;
+	const completions: ModelSuffixCompletion[] = [];
+	const add = (keyword: string, modifiers: ModelMentionModifiers) => {
+		if (!keyword.startsWith(typed)) return;
+		const canonical = withMentionModifiers(selector, modifiers);
+		const dispatch = withMentionModifiers(selector, { effort: modifiers.effort });
+		if (available?.has(canonical) || (dispatch !== selector && available?.has(dispatch))) return;
+		completions.push({ selector: canonical, modifiers, keyword });
+	};
+	if (fixed?.kind !== "effort") {
+		const speed = fixed?.speed;
+		for (const effort of getSupportedEfforts(model)) add(effort, { effort, speed });
+	}
+	if (fixed?.kind !== "speed") {
+		const effort = fixed?.effort;
+		for (const speed of supportedModelSpeeds(model)) add(speed, { effort, speed });
+	}
+	return completions;
+}
+
 function mentionRow(value: string, description: string): AutocompleteItem {
 	return { value, label: value, description, icon: currentTheme().symbols.symbol("mention.model"), iconName: "model" };
 }
@@ -52,15 +97,14 @@ function mentionRow(value: string, description: string): AutocompleteItem {
  * so literal matches are listed before level rows.
  */
 function mentionRows(query: string, candidates: ModelMentionCandidateSource): AutocompleteItem[] {
-	const colon = query.lastIndexOf(":");
-	if (colon > 0) {
-		const typed = query.slice(colon + 1).toLowerCase();
+	const { base, suffix } = splitModelSuffix(query);
+	if (suffix) {
+		const available = candidates.availableModelIds?.();
 		const levelRows: AutocompleteItem[] = [];
-		for (const { selector, model } of candidates(query.slice(0, colon)).slice(0, MAX_EFFORT_CANDIDATE_MODELS)) {
-			for (const effort of getSupportedEfforts(model)) {
-				if (!effort.startsWith(typed)) continue;
+		for (const { selector, model } of candidates(base).slice(0, MAX_EFFORT_CANDIDATE_MODELS)) {
+			for (const completion of modelSuffixCompletions(model, selector, suffix, available)) {
 				levelRows.push(
-					mentionRow(`${selector}:${effort}`, modelMentionName(modelMentionDisplayName(model), effort)),
+					mentionRow(completion.selector, modelMentionName(modelMentionDisplayName(model), completion.modifiers)),
 				);
 			}
 		}
@@ -74,11 +118,7 @@ function mentionRows(query: string, candidates: ModelMentionCandidateSource): Au
 				}
 			}
 			const literalValues = new Set(literalRows.map(row => row.value));
-			const available = candidates.availableModelIds?.();
-			return [
-				...literalRows,
-				...levelRows.filter(row => !literalValues.has(row.value) && !available?.has(row.value)),
-			];
+			return [...literalRows, ...levelRows.filter(row => !literalValues.has(row.value))];
 		}
 	}
 	return candidates(query)

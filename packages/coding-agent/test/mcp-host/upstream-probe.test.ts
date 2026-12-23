@@ -4,8 +4,9 @@ import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
 import { MCP_LEGACY_TTL_MS } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCP_PROTOCOL_VERSION, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
-import { INSTRUCTIONS, PROTOCOL_VERSION } from "../fixtures/modern-mcp";
+import { DUAL_ERA_INSTRUCTIONS } from "../fixtures/dual-era-mcp";
 import { SERVER_INSTRUCTIONS } from "../fixtures/instructions-mcp";
+import { INSTRUCTIONS, PROTOCOL_VERSION } from "../fixtures/modern-mcp";
 import { FIXTURES, isAlive, realDeps, stdioSpec } from "./upstream-support";
 
 describe("era probe of a subprocess server", () => {
@@ -44,7 +45,18 @@ describe("era probe of a subprocess server", () => {
 
 		expect(result.era).toBe("legacy");
 		expect(result.discover?._meta?.[MCPMeta.serverInfo]).toEqual({ name: "strict-fixture", version: "1.0.0" });
-		expect(isAlive(deps.pids[0])).toBe(false);
+		expect(deps.pids.some(isAlive)).toBe(false);
+	});
+
+	it("classifies a server that pins its era to the first request as modern, from a discover-first process", async () => {
+		const deps = realDeps();
+		const result = await mcpUpstreams.probe(stdioSpec(path.join(FIXTURES, "dual-era-mcp.ts")), deps);
+
+		expect(result.era).toBe("modern");
+		expect(result.discover?.supportedVersions).toEqual([PROTOCOL_VERSION]);
+		expect(result.discover?.instructions).toBe(DUAL_ERA_INSTRUCTIONS);
+		expect(deps.pids).toHaveLength(2);
+		expect(deps.pids.some(isAlive)).toBe(false);
 	});
 
 	it("treats an ordinary method-not-found answer to server/discover as legacy", async () => {

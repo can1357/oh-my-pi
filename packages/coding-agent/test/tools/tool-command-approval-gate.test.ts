@@ -10,6 +10,8 @@ import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createAcpToolApprovals } from "@oh-my-pi/pi-coding-agent/session/acp-tool-approvals";
+import type { ClientBridgePermissionOutcome } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import {
@@ -102,7 +104,7 @@ let authStorage: AuthStorage;
 let modelRegistry: ModelRegistry;
 
 beforeAll(async () => {
-	root = TempDir.createSync("@pi-tool-command-approval-");
+	root = TempDir.createSync("pi-tool-command-approval-");
 	authStorage = await AuthStorage.create(path.join(root.path(), "testauth.db"));
 	modelRegistry = new ModelRegistry(authStorage);
 });
@@ -187,4 +189,100 @@ it.each([
 	expect(dispatch).toMatchObject({ tool: COMMENT_TOOL, exitCode: denied ? 1 : 0, tier });
 	if (!denied) expect(dispatch).toMatchObject({ mode: "execute" });
 	expect(executed).toEqual(denied ? [] : [args]);
+});
+
+describe("ACP tool-command approval inside a bash run", () => {
+	function acpRunner(
+		sessionManager: SessionManager,
+		request: (signal: AbortSignal | undefined) => Promise<ClientBridgePermissionOutcome>,
+	): ExtensionRunner {
+		const runner = runnerWith(sessionManager, async () => undefined);
+		runner.acpToolApprovals = createAcpToolApprovals(
+			{
+				agent: { getInterruptMode: () => "immediate" } as never,
+				steeringArrivalSignal: () => new AbortController().signal,
+				steeringArrivalPromote: () => false,
+				waitForUser: dialog => dialog(),
+			},
+			{
+				capabilities: { requestPermission: true },
+				requestPermission: (_call, _options, signal) => request(signal),
+			},
+		);
+		return runner;
+	}
+
+	it("cancels the ACP permission dialog when its bash run is cancelled", async () => {
+		const manager = SessionManager.inMemory(root.path());
+		const executed: unknown[] = [];
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+		let dialogSignal: AbortSignal | undefined;
+		const runner = acpRunner(manager, async signal => {
+			dialogSignal = signal;
+			opened.resolve();
+			return await answer.promise;
+		});
+		const state = commandState(runner, mountedTool(COMMENT_TOOL, executed, "exec"));
+		const settings = { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } };
+		const bash = new BashTool(
+			toolSession(root.path(), {
+				settings: Settings.isolated(),
+				toolCommands: state,
+				isToolActive: name => name === "bash",
+			}),
+		);
+		const abort = new AbortController();
+		const run = bash.execute(
+			"acp-cancel",
+			{ command: `${COMMENT_TOOL} --body hi`, timeout: 0 },
+			abort.signal,
+			undefined,
+			context(manager, settings),
+		);
+		try {
+			await opened.promise;
+			abort.abort();
+			await run.catch(() => undefined);
+			expect(dialogSignal?.aborted).toBe(true);
+			expect(executed).toEqual([]);
+		} finally {
+			answer.resolve({ outcome: "cancelled" });
+		}
+	});
+});
+
+describe("tool-command approval inside a bash run", () => {
+	it("pauses the run's deadline while the approval dialog is open (#22214)", async () => {
+		const sessionManager = SessionManager.inMemory(root.path());
+		// The user answers after the run's 1 s timeout would have passed. Real time: the native shell's
+		// deadline runs on the platform clock, which fake timers do not drive.
+		const select = vi.fn(async (_title: string, options: string[]) => {
+			await Bun.sleep(1_500);
+			return options[0];
+		});
+		const executed: unknown[] = [];
+		const state = commandState(runnerWith(sessionManager, select), mountedTool(COMMENT_TOOL, executed, "exec"));
+		const settings = { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } };
+		const bash = new BashTool(
+			toolSession(root.path(), {
+				settings: Settings.isolated(),
+				toolCommands: state,
+				isToolActive: name => name === "bash",
+			}),
+		);
+
+		const result = await bash.execute(
+			"call",
+			{ command: `${COMMENT_TOOL} --body hi && echo done`, timeout: 1 },
+			undefined,
+			undefined,
+			context(sessionManager, settings),
+		);
+
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(executed).toEqual([{ body: "hi" }]);
+		expect(resultText(result)).toContain("done");
+		expect(result.details?.timedOut).toBeUndefined();
+	});
 });

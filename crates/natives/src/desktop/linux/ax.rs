@@ -143,6 +143,40 @@ fn state_enabled(states: StateSet) -> bool {
 	states.contains(State::Enabled) || states.contains(State::Sensitive)
 }
 
+/// The refusal of a press or value write on an element that reports itself
+/// disabled: GTK 3 and Chromium answer a disabled control's action with
+/// success and do nothing, while GTK and Qt take a disabled field's text or
+/// value.
+const DISABLED: &str = "the element reports itself disabled, so nothing was sent: wait for it to \
+                        become enabled, or do what enables it first";
+
+/// How long a press or value write waits for the element's states before it
+/// goes ahead without them, under the request's own deadline.
+const STATE_READ: Duration = Duration::from_millis(500);
+
+/// The states of an element still in its application: `None` when they
+/// cannot be read within [`STATE_READ`] or include `Defunct` (Chrome reports
+/// only that for a node that left the page).
+async fn live_states(accessible: &AccessibleProxy<'_>) -> Option<StateSet> {
+	tokio::time::timeout(STATE_READ, accessible.get_state())
+		.await
+		.ok()?
+		.ok()
+		.filter(|states| !states.contains(State::Defunct))
+}
+
+/// Refuses a value write to an element that reports itself disabled, read
+/// right before the write.
+async fn refuse_disabled(accessible: &AccessibleProxy<'_>) -> CoreResult<()> {
+	if live_states(accessible)
+		.await
+		.is_some_and(|states| !state_enabled(states))
+	{
+		return Err(DesktopError::ax_failed(DISABLED));
+	}
+	Ok(())
+}
+
 fn unanswered(who: &str, within: Duration) -> DesktopError {
 	DesktopError::timeout(format!(
 		"AT-SPI: {who} did not answer within {} s. An app answers no accessibility request while it \
@@ -906,6 +940,7 @@ impl AtSpiAx {
 			title: title.ok().filter(|s| !s.is_empty()),
 			value,
 			description: description.ok().filter(|s| !s.is_empty()),
+			url: None,
 			enabled: state.is_some_and(state_enabled),
 			focused: state
 				.as_ref()
@@ -917,8 +952,8 @@ impl AtSpiAx {
 			partial: false,
 			label_complete: false,
 			selected: state
-				.as_ref()
-				.is_some_and(|states| states.contains(State::Selected)),
+				.filter(|states| states.contains(State::Selectable) || states.contains(State::Selected))
+				.map(|states| states.contains(State::Selected)),
 			role_name: None,
 			unread_children,
 		};
@@ -1310,6 +1345,7 @@ async fn write_text(
 		CoreResult::Ok(read().await)
 	};
 	let old = read().await;
+	refuse_disabled(accessible).await?;
 	let actual = replace(value).await?;
 	if actual.as_deref() == Some(value) {
 		return Ok(());
@@ -1717,6 +1753,10 @@ async fn resolve_action(
 }
 
 impl AxBackend for AtSpiAx {
+	fn paste_bus(&self) -> Option<(&tokio::runtime::Runtime, &atspi::zbus::Connection)> {
+		Some((&self.rt, &self.connection))
+	}
+
 	fn window_root(&mut self, win: &DesktopWindow) -> CoreResult<AxHandle> {
 		self.frames = FrameCache::default();
 		let failed = |err: String| DesktopError::ax_failed(format!("AT-SPI window root: {err}"));
@@ -1859,6 +1899,22 @@ impl AxBackend for AtSpiAx {
 						return Err(self.combo_press_refusal(&object).await?);
 					}
 				}
+				// Qt drops `Visible` and `Showing` from a control in a hidden part
+				// of its window and still runs its action; a control scrolled out
+				// of view stays `Visible`.
+				if action.eq_ignore_ascii_case("press")
+					&& let Some(states) = live_states(&accessible).await
+				{
+					if !state_enabled(states) {
+						return Err(DesktopError::ax_failed(DISABLED));
+					}
+					if !states.contains(State::Visible) && !states.contains(State::Showing) {
+						return Err(DesktopError::ax_failed(
+							"the element is not shown, so a person could not click it and nothing was \
+							 sent: read the window again",
+						));
+					}
+				}
 				proxy
 					.do_action(index)
 					.await
@@ -1943,6 +1999,7 @@ impl AxBackend for AtSpiAx {
 				if !numeric.is_finite() {
 					return Err(DesktopError::ax_failed("AT-SPI numeric value must be finite"));
 				}
+				refuse_disabled(&accessible).await?;
 				write_value(&self.connection, &name, &object, numeric).await
 			})
 			.map_err(|error| text_write_error(unconfirmed(error), emptied))
@@ -4855,7 +4912,10 @@ mod tests {
 
 			fn get_state(&self) -> Vec<u32> {
 				let state = if self.enabled {
-					State::Enabled as u64 | State::Sensitive as u64
+					State::Enabled as u64
+						| State::Sensitive as u64
+						| State::Visible as u64
+						| State::Showing as u64
 				} else {
 					0
 				};
@@ -5141,6 +5201,96 @@ mod tests {
 			assert!(disabled.contains("disabled"), "{disabled}");
 			assert!(performed(&log).is_empty());
 		}
+
+		/// A slider reporting `states`, or never answering their read (`None`).
+		struct Slider(Option<u64>);
+		#[allow(clippy::unused_self, reason = "every fake slider has one role and interface set")]
+		#[interface(name = "org.a11y.atspi.Accessible")]
+		impl Slider {
+			fn get_role(&self) -> u32 {
+				Role::Slider as u32
+			}
+
+			fn get_interfaces(&self) -> Vec<&'static str> {
+				vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Action", "org.a11y.atspi.Value"]
+			}
+
+			async fn get_state(&self) -> Vec<u32> {
+				let Some(states) = self.0 else {
+					return std::future::pending().await;
+				};
+				vec![states as u32, (states >> 32) as u32]
+			}
+		}
+
+		struct SliderValue(Arc<Mutex<f64>>);
+		#[interface(name = "org.a11y.atspi.Value")]
+		impl SliderValue {
+			#[zbus(property)]
+			fn current_value(&self) -> f64 {
+				*self.0.lock().unwrap()
+			}
+
+			#[zbus(property)]
+			fn set_current_value(&self, value: f64) {
+				*self.0.lock().unwrap() = value;
+			}
+		}
+
+		#[test]
+		fn only_an_enabled_control_a_person_could_see_is_pressed_or_written() {
+			const ENABLED: u64 = State::Enabled as u64 | State::Sensitive as u64;
+			let slider = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/slider"));
+			for (states, refusal) in [
+				(Some(State::Visible as u64 | State::Showing as u64), Some("disabled")),
+				(Some(ENABLED), Some("not shown")),
+				(Some(ENABLED | State::Visible as u64), None),
+				(None, None),
+			] {
+				let log = ComboLog::default();
+				let served = log.clone();
+				let value = Arc::new(Mutex::new(20.0));
+				let stored = value.clone();
+				let (mut ax, _server) = backend(Duration::from_secs(60), move |server| {
+					server
+						.serve_at("/slider", Slider(states))
+						.unwrap()
+						.serve_at("/slider", SliderValue(stored))
+						.unwrap()
+						.serve_at("/slider", ComboAction {
+							names:   &["click"],
+							title:   "Slide",
+							applies: false,
+							log:     served,
+						})
+						.unwrap()
+				});
+				let pressed = ax.perform(&slider, "press");
+				let wrote = ax
+					.set_value(&slider, "50")
+					.map(|()| value.lock().unwrap().to_string());
+				let Some(reason) = refusal else {
+					pressed.unwrap();
+					assert_eq!(*log.performed.lock().unwrap(), ["Slide"]);
+					assert_eq!(wrote.unwrap(), "50");
+					continue;
+				};
+				let error = pressed.unwrap_err();
+				assert_eq!(error.code, ErrorCode::AxFailed, "{}", error.message);
+				assert!(error.message.contains(reason), "{}", error.message);
+				assert!(log.performed.lock().unwrap().is_empty());
+				// A hidden control's value is written; a named action goes to both.
+				if reason == "disabled" {
+					let refused = wrote.unwrap_err();
+					assert_eq!((refused.code, refused.message), (error.code, error.message));
+					assert_eq!(value.lock().unwrap().to_string(), "20");
+				} else {
+					assert_eq!(wrote.unwrap(), "50");
+				}
+				ax.perform(&slider, "click").unwrap();
+				assert_eq!(*log.performed.lock().unwrap(), ["Slide"]);
+			}
+		}
 	}
 
 	#[test]
@@ -5234,10 +5384,10 @@ mod tests {
 								.unwrap();
 						},
 						"GetState" => {
-							let state = if path == "/button" {
-								State::Selected as u64
-							} else {
-								0
+							let state = match path.as_str() {
+								"/button" => State::Selected as u64,
+								"/text" => State::Selectable as u64,
+								_ => 0,
 							};
 							server
 								.reply(&header, &vec![state as u32, (state >> 32) as u32])
@@ -5393,12 +5543,12 @@ mod tests {
 			(role.to_owned(), Some(title.to_owned()), value.map(str::to_owned), actions, selected)
 		};
 		assert_eq!(reads, [
-			read("textfield", "notes.txt", Some("hello"), &[], false),
-			read("button", "New", None, &["press"], true),
-			read("textfield", "notes.txt", Some("hello"), &["press"], false),
-			read("button", "New", None, &["press"], true),
-			read("textfield", "notes.txt", None, &["press"], false),
-			read("slider", "New", Some("37.5"), &[], false),
+			read("textfield", "notes.txt", Some("hello"), &[], Some(false)),
+			read("button", "New", None, &["press"], Some(true)),
+			read("textfield", "notes.txt", Some("hello"), &["press"], None),
+			read("button", "New", None, &["press"], Some(true)),
+			read("textfield", "notes.txt", None, &["press"], None),
+			read("slider", "New", Some("37.5"), &[], None),
 		]);
 		assert_eq!(batches.into_inner().unwrap(), expected);
 	}

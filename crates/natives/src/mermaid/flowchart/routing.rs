@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-	AsciiGraph, Dir, EdgeId, GridCoord, LayoutDirection,
+	AsciiEdge, AsciiGraph, Dir, EdgeId, GridCoord, LayoutDirection,
 	grid::get_node_subgraph,
-	pathfinder::{get_path, get_path_avoiding, merge_path},
+	pathfinder::{get_path, get_path_avoiding, is_staircase, merge_path, path_cells, straighten},
 };
 use crate::mermaid::text::display_width;
 
@@ -228,6 +228,41 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 	}
 }
 
+/// Flatten the staircases of every routed edge without a label or bundle.
+///
+/// See [`straighten`]. It runs once all edges are routed, so ports stay as
+/// routing chose them, and new cells stay clear of boxes and of every other
+/// route's cells. Edges go in declaration order, and an earlier edge's new
+/// cells can block a later edge, so the result depends on that order.
+pub fn straighten_routes(graph: &mut AsciiGraph) {
+	let eligible = |edge: &AsciiEdge| {
+		edge.bundle.is_none() && edge.text.is_empty() && edge.path.array_windows().any(is_staircase)
+	};
+	if !graph.edges.iter().any(eligible) {
+		return;
+	}
+	let mut taken: HashMap<GridCoord, u32> = HashMap::new();
+	for cell in graph.edges.iter().flat_map(|edge| path_cells(&edge.path)) {
+		*taken.entry(cell).or_default() += 1;
+	}
+	for edge in &mut graph.edges {
+		if !eligible(edge) {
+			continue;
+		}
+		for cell in path_cells(&edge.path) {
+			if let Some(count) = taken.get_mut(&cell) {
+				*count -= 1;
+			}
+		}
+		let path = std::mem::take(&mut edge.path);
+		let taken_by_others = |cell: GridCoord| taken.get(&cell).is_some_and(|&count| count > 0);
+		edge.path = straighten(&graph.grid, path, taken_by_others);
+		for cell in path_cells(&edge.path) {
+			*taken.entry(cell).or_default() += 1;
+		}
+	}
+}
+
 /// Every grid cell crossed by the routed edges other than `edge`.
 fn all_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
 	let mut cells = HashSet::new();
@@ -282,22 +317,6 @@ fn route_rank(path: &[GridCoord], cells: &HashSet<GridCoord>) -> (bool, usize, u
 		shared += usize::from(cells.contains(&cell));
 	}
 	(shared == total, shared, path.len())
-}
-
-/// Expand a merged path back into the cells its segments cross. Diagonal jumps
-/// (unroutable fallbacks) walk both axes until each reaches its end.
-fn path_cells(path: &[GridCoord]) -> impl Iterator<Item = GridCoord> + '_ {
-	path
-		.first()
-		.copied()
-		.into_iter()
-		.chain(path.array_windows().flat_map(|&[from, to]| {
-			let (span_x, span_y) = ((to.x - from.x).abs(), (to.y - from.y).abs());
-			let (dx, dy) = ((to.x - from.x).signum(), (to.y - from.y).signum());
-			(1..=span_x.max(span_y)).map(move |step| {
-				GridCoord::new(from.x + dx * step.min(span_x), from.y + dy * step.min(span_y))
-			})
-		}))
 }
 
 fn calculate_line_width(graph: &AsciiGraph, line: [GridCoord; 2]) -> i32 {

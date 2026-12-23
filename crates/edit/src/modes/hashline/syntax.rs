@@ -32,6 +32,21 @@ struct SyntaxCache {
 
 static CACHE: LazyLock<Mutex<SyntaxCache>> = LazyLock::new(|| Mutex::new(SyntaxCache::default()));
 
+/// Largest source, in bytes, the edit engine parses with tree-sitter.
+///
+/// One edit parses its file several times (validity before and after, echo and
+/// boundary checks, diff block context), each pass linear in the file, and a
+/// tree this large is never retained by the parse cache. Past this size the
+/// engine treats the file as having no grammar: syntax checks are skipped and
+/// diff context falls back to the lexical bracket scan.
+pub(crate) const MAX_PARSED_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether `lines`, joined with `\n`, exceed [`MAX_PARSED_SOURCE_BYTES`];
+/// measured without building the joined text.
+pub(crate) fn exceeds_parse_budget(lines: &[&str]) -> bool {
+	lines.iter().map(|line| line.len() + 1).sum::<usize>() > MAX_PARSED_SOURCE_BYTES + 1
+}
+
 fn key(text: &str, path: &str, start: u32, end: u32) -> Key {
 	(xxh64(text.as_bytes(), 0), text.len(), path.to_owned(), start, end)
 }
@@ -48,6 +63,9 @@ fn insert_fifo<T>(map: &mut HashMap<Key, T>, order: &mut VecDeque<Key>, key: Key
 
 /// Named-node chain containing a 1-indexed line, innermost first.
 pub fn node_chain(lines: &[&str], path: &str, line: u32) -> Vec<NodeSpan> {
+	if exceeds_parse_budget(lines) {
+		return Vec::new();
+	}
 	let text = lines.join("\n");
 	let cache_key = key(&text, path, line, line);
 	if let Ok(cache) = CACHE.lock()
@@ -73,6 +91,9 @@ pub fn node_chain(lines: &[&str], path: &str, line: u32) -> Vec<NodeSpan> {
 
 /// Syntax block boundaries enclosing a line range.
 pub fn enclosing_boundaries(lines: &[&str], path: &str, start: u32, end: u32) -> Vec<u32> {
+	if exceeds_parse_budget(lines) {
+		return Vec::new();
+	}
 	let text = lines.join("\n");
 	let cache_key = key(&text, path, start, end);
 	if let Ok(cache) = CACHE.lock()
@@ -98,7 +119,9 @@ pub fn enclosing_boundaries(lines: &[&str], path: &str, start: u32, end: u32) ->
 
 /// Whether text parses cleanly for the supplied path language.
 pub fn parses_cleanly(path: Option<&str>, text: &str) -> bool {
-	let Some(path) = path.filter(|path| has_syntax_oracle(path)) else {
+	let Some(path) =
+		path.filter(|path| text.len() <= MAX_PARSED_SOURCE_BYTES && has_syntax_oracle(path))
+	else {
 		return false;
 	};
 	let cache_key = key(text, path, 0, 0);
@@ -116,10 +139,12 @@ pub fn parses_cleanly(path: Option<&str>, text: &str) -> bool {
 }
 
 /// 1-indexed line spans of the syntax errors (`ERROR` and `MISSING` nodes) in
-/// `text`, in document order. Empty when the text parses cleanly or `path` has
-/// no syntax oracle.
+/// `text`, in document order. Empty when the text parses cleanly, `path` has
+/// no syntax oracle, or `text` exceeds [`MAX_PARSED_SOURCE_BYTES`].
 pub fn syntax_error_spans(path: Option<&str>, text: &str) -> Vec<(u32, u32)> {
-	let Some(path) = path.filter(|path| has_syntax_oracle(path)) else {
+	let Some(path) =
+		path.filter(|path| text.len() <= MAX_PARSED_SOURCE_BYTES && has_syntax_oracle(path))
+	else {
 		return Vec::new();
 	};
 	let Some(language) = SupportLang::from_path(Path::new(path)) else {

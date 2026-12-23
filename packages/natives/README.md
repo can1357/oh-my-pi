@@ -12,7 +12,7 @@ Native Rust functionality via N-API.
 - **File locking**: Process-owned cross-process locks with in-memory kernel names on Windows, open-file-description lock sidecars on Linux and `flock(2)` sidecars on other Unix platforms
 - **Local IPC**: `IpcServer`/`IpcConnection` over Unix sockets and Windows named pipes — owner-only access, single-instance binding with stale-endpoint takeover, newline or raw framing; `ipcEndpoint(dir, name)` names endpoints per platform
 - **PDF**: In-memory PDF-to-Markdown extraction with OCR-page classification via `pdf-inspector`
-- **Binary patches**: `applyBinaryPatch(oldPath, patchPath, outPath)` applies an HDiffPatch single-stream patch (HDIFFSF20, zstd or uncompressed), streaming from files; callers verify digests
+- **Binary patches**: `applyBinaryPatch(oldPath, patchPath, outPath, expectedSize)` applies an HDiffPatch single-stream patch (HDIFFSF20, zstd or uncompressed), streaming from files and refusing a result of any other size before writing; callers verify digests
 
 General-purpose image processing (decode/resize/encode for files and buffers)
 lives in [`Bun.Image`](https://bun.com/docs/runtime/image) on the JS side; this
@@ -107,6 +107,10 @@ Import `expandWindowsLongPath` and `getWindowsShortPath` from
 The addon loads only when a helper is called on Windows; other platforms preserve
 the input path without loading it. These helpers change long/8.3 spellings without
 resolving symlinks or junctions.
+
+`msysTmpAlias(path)` from the same module returns the system temp-dir path a
+POSIX `/tmp/x` names on Windows, as the embedded shell resolves it, and `null`
+for any other path or platform.
 
 ## Building
 

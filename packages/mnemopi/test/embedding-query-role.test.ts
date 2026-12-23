@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-import { embed, embedQuery, resetEmbeddingProviderForTests } from "@oh-my-pi/pi-mnemopi/core/embeddings";
+import {
+	EMBEDDING_PROBE_TEXT,
+	embed,
+	embedQuery,
+	resetEmbeddingProviderForTests,
+} from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import {
 	type EmbeddingRequestFailure,
 	type ResolvedMnemopiEmbeddingRuntimeOptions,
@@ -34,6 +39,8 @@ describe("query conditioning for asymmetric embedding endpoints", () => {
 		]);
 		expect(server.requests).toEqual([
 			{ model: MODEL, input: [QUERY] },
+			// The 400 is checked against a probe input; refused too, so the endpoint is what failed.
+			{ model: MODEL, input: [EMBEDDING_PROBE_TEXT] },
 			{ model: MODEL, input: [`query: ${QUERY}`], input_type: "query" },
 			{ model: MODEL, input: ["the project uses bun"], input_type: "passage" },
 		]);

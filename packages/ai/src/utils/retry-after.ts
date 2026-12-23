@@ -16,7 +16,13 @@ export function extractProviderRetryHint(
 const RETRY_AFTER_HINT = "retry-after-ms=";
 
 export function errorMessageText(error: unknown): string {
+	if (error == null) return "";
 	return error instanceof Error ? error.message : JSON.stringify(error);
+}
+
+/** `message` without the hint {@link appendRetryAfterHint} adds at its end. */
+export function stripRetryAfterHint(message: string): string {
+	return message.replace(/ retry-after-ms=\d+(?:\.\d+)?$/, "");
 }
 
 export function appendRetryAfterHint(message: string, headers: HeadersLike): string {

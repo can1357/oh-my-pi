@@ -3,7 +3,7 @@
  * Only host-owned --gemini-dir directories are read/written here. The encrypted
  * omp credential store remains the durable owner of exported OAuth grants.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
@@ -131,7 +131,7 @@ export function agyCredentialKey(apiKey: string): string {
 			? `sub:${credentials.accountId}`
 			: undefined;
 	if (!account) throw invalid("Antigravity CLI credentials have no account identity; sign in again");
-	return createHash("sha256").update(account).digest("hex");
+	return Bun.SHA256.hash(account, "hex");
 }
 
 /** Revision of the credential source cached by agy; native grants refresh in-process. */
@@ -141,7 +141,7 @@ export function agyCredentialVersion(apiKey: string): string {
 		credentials.refresh === REMOTE_REFRESH_SENTINEL
 			? [credentials.refresh, credentials.access, credentials.expires]
 			: [credentials.refresh];
-	return createHash("sha256").update(JSON.stringify(source)).digest("hex");
+	return Bun.SHA256.hash(JSON.stringify(source), "hex");
 }
 
 /**

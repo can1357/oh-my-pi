@@ -40,6 +40,7 @@ log = "0.4"
 memchr = "2.8.3"
 omp-vcs.workspace = true
 parking_lot.workspace = true
+hayro.workspace = true
 pdf-inspector.workspace = true
 phf.workspace = true
 flume.workspace = true
@@ -75,7 +76,7 @@ ashpd = { version = "=0.13.13", default-features = false, features = ["remote_de
 atspi = { version = "=0.30.0", default-features = false, features = ["proxies", "tokio", "wrappers", "zbus"] }
 memmap2 = "0.9.12"
 reis = { version = "=0.7.1", features = ["tokio"] }
-x11rb = { version = "=0.13.2", features = ["composite", "randr", "render", "screensaver", "shape", "xinput", "xkb", "xtest"] }
+x11rb = { version = "=0.13.2", features = ["composite", "randr", "render", "res", "screensaver", "shape", "xinput", "xkb", "xtest"] }
 xkeysym = "=0.2.1"
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
@@ -88,6 +89,7 @@ zbus = { version = "5.19", default-features = false, features = ["p2p"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "=0.6.2"
+mach2 = "=0.4.3"
 objc2-app-kit = "=0.3.2"
 objc2 = "=0.6.5"
 objc2-core-graphics = "=0.3.2"
@@ -100,9 +102,57 @@ unicode-bidi = "=0.3.18"
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 xcap = { version = "=0.9.10", default-features = false }
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem"] }
-windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_Packaging_Appx", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = [
+   "Foundation_Metadata",
+   "Graphics_Capture",
+   "Graphics_DirectX_Direct3D11",
+   "Win32_Foundation",
+   "Win32_Graphics_Direct3D",
+   "Win32_Graphics_Direct3D11",
+   "Win32_Graphics_Dxgi_Common",
+   "Win32_Graphics_Gdi",
+   "Win32_Storage_EnhancedStorage",
+   "Win32_Storage_FileSystem",
+   "Win32_System_Com",
+   "Win32_System_Com_StructuredStorage",
+   "Win32_System_DataExchange",
+   "Win32_System_Memory",
+   "Win32_System_Ole",
+   "Win32_System_Variant",
+   "Win32_System_WinRT_Direct3D11",
+   "Win32_System_WinRT_Graphics_Capture",
+   "Win32_UI_Accessibility",
+   "Win32_UI_Controls_RichEdit",
+   "Win32_UI_Shell",
+   "Win32_UI_Shell_Common",
+   "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-sys = { workspace = true, features = [
+   "Wdk_Foundation",
+   "Wdk_Storage_FileSystem",
+   "Win32_Foundation",
+   "Win32_Graphics_Dwm",
+   "Win32_Graphics_Gdi",
+   "Win32_Security",
+   "Win32_Security_Authorization",
+   "Win32_Storage_Packaging_Appx",
+   "Win32_System_Diagnostics_ToolHelp",
+   "Win32_System_Environment",
+   "Win32_System_Performance",
+   "Win32_System_Pipes",
+   "Win32_System_Power",
+   "Win32_System_Registry",
+   "Win32_System_RemoteDesktop",
+   "Win32_System_StationsAndDesktops",
+   "Win32_System_Threading",
+   "Win32_UI_Controls",
+   "Win32_UI_HiDpi",
+   "Win32_UI_Input_KeyboardAndMouse",
+   "Win32_UI_Shell",
+   "Win32_UI_WindowsAndMessaging",
+] }
 clipboard-win.workspace = true
 uiautomation = "=0.25.3"
 winreg.workspace = true

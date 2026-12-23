@@ -55,7 +55,7 @@ describe("prewarmModelConnection", () => {
 			extraBetas: [],
 		});
 		expect(calls).toHaveLength(1);
-		expect(calls[0].url).toBe("https://api.anthropic.com");
+		expect(calls[0].url).toBe("https://api.anthropic.com/api/hello");
 		expect(calls[0].init.method).toBe("HEAD");
 		expect(calls[0].init.tls).toEqual(real.fetchOptions?.tls);
 		const headers = new Headers(calls[0].init.headers);
@@ -82,7 +82,7 @@ describe("prewarmModelConnection", () => {
 		await prewarmModelConnection(COPILOT, { fetch });
 
 		expect(calls.map(call => call.url)).toEqual([
-			"https://api.anthropic.com",
+			"https://api.anthropic.com/api/hello",
 			"https://api.business.githubcopilot.com",
 		]);
 	});

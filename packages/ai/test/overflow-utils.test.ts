@@ -25,6 +25,16 @@ function createErrorMessage(errorMessage: string): AssistantMessage {
 }
 
 describe("context overflow evidence", () => {
+	it.each([429, 500])("treats an exact %i-step rejection as provider-directed overflow, not an HTTP error", steps => {
+		const message = createErrorMessage(`Rebuilding this conversation would require ${steps} hidden seed steps.`);
+		message.errorRequiresCompaction = true;
+		const ambiguous = AIError.create(AIError.Flag.PayloadRejected | AIError.Flag.ContextOverflow);
+		expect(isContextOverflow(message, 128_000)).toBe(true);
+		expect(AIError.isTextAmbiguousContextOverflow(ambiguous, message, 128_000)).toBe(false);
+		message.errorId = AIError.create(AIError.Flag.Transient | AIError.Flag.UsageLimit);
+		expect(AIError.classifyMessage(message)).toBe(AIError.create(AIError.Flag.ContextOverflow));
+	});
+
 	it.each([
 		"prompt (105522 tokens) + max tokens (25571) exceeds the context (131072); requests are never truncated",
 		"prompt (131072 tokens) leaves no room to answer in the context (131072); requests are never truncated",
@@ -130,6 +140,8 @@ describe("overflow and payload rejection wording (#9235)", () => {
 		["413 Payload too large: maximum context length is 100 tokens", true, false, undefined],
 		["entity too large: exceeds the limit of 200000 tokens", true, false, undefined],
 		["Request exceeds the maximum size allowed by this model", false, true, undefined],
+		// Vertex AI's 30 MB request cap, relayed by OpenRouter for Muse Spark.
+		["invalid_prompt: The message size (33281689 bytes) exceeds 30.000MB limit.", false, true, 400],
 		["413 Forbidden", false, false, undefined],
 		["400 (no body)", true, false, undefined],
 		['400 status code: {"error":"Error from inference backend: 400 status code (no body)"}', true, false, undefined],

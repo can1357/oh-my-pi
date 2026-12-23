@@ -16,7 +16,7 @@ const tempDirs: string[] = [];
 
 /** A fresh temp directory (real path), removed by `cleanupTempDirs`. */
 export async function tempDir(prefix = "omp-t38-"): Promise<string> {
-	const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
+	const dir = await fs.realpath(await fs.mkdtemp(path.resolve(os.tmpdir(), prefix)));
 	tempDirs.push(dir);
 	return dir;
 }

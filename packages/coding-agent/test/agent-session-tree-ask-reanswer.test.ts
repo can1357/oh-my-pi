@@ -244,7 +244,7 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		expect(capturedEntryIds[0]).not.toContain(askCallEntryId);
 	});
 
-	it("deobfuscates recovered ask arguments when secret obfuscation is active", async () => {
+	it("keeps recovered ask arguments masked when secret obfuscation is active", async () => {
 		const SECRET = "SUPER_SECRET_TOKEN_12345";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: SECRET }]);
 		const plainQuestion = `Deploy using token ${SECRET}?`;
@@ -257,7 +257,9 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 
 		const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
 
-		expect(result.reopenAsk?.html).toBe(ORIGINAL_HTML.replace("Which deploy target?", () => plainQuestion));
+		// Secrets stay masked on every surface; only tool execution sees plaintext.
+		expect(result.reopenAsk?.html).toBe(html);
+		expect(result.reopenAsk?.html).not.toContain(SECRET);
 	});
 
 	it("coalesces concurrent continuation sources instead of calling a busy agent", async () => {

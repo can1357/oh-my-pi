@@ -8,8 +8,8 @@
  * links, and metadata are the host filesystem's own. Other schemes are
  * read-only files holding their rendered resource bytes (or directories, for
  * enumerable containers). Writes reach mutable file-written schemes (`local://`)
- * natively and handler-written schemes (`proc://`, `agent://`, `cfg://`,
- * `out://`, …) through write-only handles whose bytes become one handler write
+ * natively and handler-written schemes (`proc://`, `agent://`, `cfg://`, …)
+ * through write-only handles whose bytes become one handler write
  * when the handle closes, all within the tier the command was approved at.
  *
  * Node types never depend on the operation: a bare `skill://<name>` is the
@@ -37,6 +37,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
 import { UrlContainmentError } from "./filesystem-resource";
@@ -201,19 +202,14 @@ interface VirtualNode {
 type FsNode = NativeNode | HostNode | VirtualNode;
 
 /**
- * Write-only handle on a handler-written URL (`proc://<id>/kill`, `agent://<id>`, `out://`, …):
+ * Write-only handle on a handler-written URL (`proc://<id>/kill`, `agent://<id>`, …):
  * bytes buffer until close, then reach the scheme's `write()` as one payload.
  */
 interface WriteSink {
 	kind: "sink";
 	url: string;
-	/** A reply URL (`out://`): blank text is dropped, and delivered text also reaches the run's reply sink. */
-	reply: boolean;
 	chunks: Uint8Array[];
 	size: number;
-	/** The scheme's `write.maxBytes`; writes past it fail with EFBIG and discard the payload. */
-	maxBytes: number;
-	overflowed: boolean;
 }
 
 /** A handler's answer to one write a shell command made to a handler-written URL other than a reply. */
@@ -317,11 +313,6 @@ export interface InternalUrlFilesystemOptions {
 	/** Approval tier the shell command ran under; schemes whose read or write tier exceeds it are refused. */
 	tier: ToolTier;
 	/**
-	 * Receives the text a command wrote to a reply URL (`out://`) once its handle closes, after
-	 * the scheme's handler accepted it. Absent: reply URLs refuse writes (EROFS).
-	 */
-	onReply?: (text: string) => void;
-	/**
 	 * Receives the handler's answer to each write a command made to another handler-written URL
 	 * (`proc://<id>/kill`, `agent://<id>`, …), including refusals: on Unix the shell
 	 * reports only the errno, so this is where the reason surfaces. Absent: such URLs refuse writes
@@ -329,7 +320,7 @@ export interface InternalUrlFilesystemOptions {
 	 */
 	onWrite?: (report: UrlWriteReport) => void;
 	/**
-	 * Receives each host text file git would track that a command changed itself, with its
+	 * Receives each eligible host text file a command changed, with its
 	 * content before and after: a builtin's write, rename or removal (`sed -i`, `cp`, `mv`, `rm`)
 	 * and a redirection's target, once the command is done with it. Absent: changes are not tracked.
 	 */
@@ -353,7 +344,6 @@ export class InternalUrlFilesystem {
 	readonly #router: InternalUrlRouter;
 	readonly #context: ResolveContext;
 	readonly #tier: ToolTier;
-	readonly #onReply: ((text: string) => void) | undefined;
 	readonly #onWrite: ((report: UrlWriteReport) => void) | undefined;
 	readonly #onFileChange: ((change: ShellFileChange) => void) | undefined;
 	readonly #onAccess: ((access: ShellAccess) => void) | undefined;
@@ -372,7 +362,6 @@ export class InternalUrlFilesystem {
 		// Directory nodes never serve their rendered listing, so handlers skip building it.
 		this.#context = { ...options.context, skipDirectoryListing: true };
 		this.#tier = options.tier;
-		this.#onReply = options.onReply;
 		this.#onWrite = options.onWrite;
 		this.#onFileChange = options.onFileChange;
 		this.#onAccess = options.onAccess;
@@ -387,6 +376,7 @@ export class InternalUrlFilesystem {
 			handler: (error, request) =>
 				error ? Promise.resolve({ error: { code: "EIO", message: error.message } }) : this.handle(request),
 			nativeLocalPaths: true,
+			changePrivacy: onFileChange ? getFileChangePrivacy(this.#context) : undefined,
 			onFileChange:
 				onFileChange &&
 				((error, change) => {
@@ -507,17 +497,6 @@ export class InternalUrlFilesystem {
 				const file = this.#handle(request.handle);
 				if (file.kind !== "sink") throw new UrlFsError("EBADF", "File is not open for writing");
 				const data = requireField(request.data, "data", op);
-				if (file.overflowed || file.size + data.length > file.maxBytes) {
-					const error = new UrlFsError(
-						"EFBIG",
-						`${schemeOf(file.url)}:// writes are capped at ${file.maxBytes} bytes`,
-					);
-					if (file.overflowed) throw error;
-					// A truncated payload would read as complete; none of it is delivered.
-					file.overflowed = true;
-					file.chunks = [];
-					throw this.#refuseSink(file, error);
-				}
 				// The native side may reuse its buffer once the write is acknowledged.
 				file.chunks.push(Uint8Array.from(data));
 				file.size += data.length;
@@ -636,8 +615,8 @@ export class InternalUrlFilesystem {
 	}
 
 	/**
-	 * Write-only handle on a handler-written URL. Refused without a consumer for the write (a reply
-	 * sink for `out://`, {@link InternalUrlFilesystemOptions.onWrite} otherwise), for reads, where
+	 * Write-only handle on a handler-written URL. Refused without a consumer for the write
+	 * ({@link InternalUrlFilesystemOptions.onWrite}), for reads, where
 	 * the gate denies the write, and for appends to targets whose content a handler write replaces.
 	 */
 	#openSink(url: string, spec: SchemeSpec, open: OpenRequest): ShellFsResponse {
@@ -645,20 +624,14 @@ export class InternalUrlFilesystem {
 		const sink: WriteSink = {
 			kind: "sink",
 			url,
-			reply: spec.write?.scope === "reply",
 			chunks: [],
 			size: 0,
-			maxBytes: spec.write?.maxBytes ?? Number.POSITIVE_INFINITY,
-			overflowed: false,
 		};
-		if (sink.reply && !this.#onReply) {
-			throw new UrlFsError("EROFS", `${scheme}:// replies reach the user only from a foreground command: ${url}`);
-		}
-		if (!sink.reply && !this.#onWrite) throw this.#readOnly({ url, spec });
+		if (!this.#onWrite) throw this.#readOnly({ url, spec });
 		if (open.read === true) {
 			throw this.#refuseSink(sink, new UrlFsError("EACCES", `${scheme}:// write handles are write-only: ${url}`));
 		}
-		// Reply, process and message channels hold no content, so appending to one is writing to it.
+		// Process and message channels hold no content, so appending to one is writing to it.
 		if (open.truncate !== true && spec.backing !== "device" && spec.write?.scope !== "coordination") {
 			throw this.#refuseSink(
 				sink,
@@ -676,12 +649,11 @@ export class InternalUrlFilesystem {
 	}
 
 	/**
-	 * Hand a closed sink's bytes to its scheme's handler as one write. A reply drops blank text and
-	 * then reaches the run's reply sink; any other write reports the handler's answer, and a
-	 * refusal fails the close. An overflowed sink or a cancelled run delivers nothing.
+	 * Hand a closed sink's bytes to its scheme's handler as one write, reporting the handler's
+	 * answer; a refusal fails the close. A cancelled run delivers nothing.
 	 */
 	async #deliver(sink: WriteSink): Promise<void> {
-		if (sink.overflowed || this.#context.signal?.aborted) return;
+		if (this.#context.signal?.aborted) return;
 		let text: string;
 		try {
 			text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(sink.chunks));
@@ -694,12 +666,6 @@ export class InternalUrlFilesystem {
 		// A handler write's tier is resolved from its payload, which the sink holds only once it closes.
 		const refusal = this.#tierRefusal(sink.url, text);
 		if (refusal) throw this.#refuseSink(sink, refusal);
-		if (sink.reply) {
-			if (text.trim().length === 0) return;
-			await this.#router.write(sink.url, text, this.#writeContext());
-			this.#onReply?.(text);
-			return;
-		}
 		let result: InternalWriteResult | void;
 		try {
 			result = await this.#router.write(sink.url, text, this.#writeContext());
@@ -715,9 +681,9 @@ export class InternalUrlFilesystem {
 		this.#onWrite?.({ url: sink.url, text: answer, failed: false });
 	}
 
-	/** `error`, after reporting it as the refusal of a non-reply sink's write. */
+	/** `error`, after reporting it as the refusal of the sink's write. */
 	#refuseSink(sink: WriteSink, error: UrlFsError): UrlFsError {
-		if (!sink.reply) this.#onWrite?.({ url: sink.url, text: error.message, failed: true });
+		this.#onWrite?.({ url: sink.url, text: error.message, failed: true });
 		return error;
 	}
 

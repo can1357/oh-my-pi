@@ -22,11 +22,11 @@ function session(cwd: string): ToolSession {
 }
 
 async function cursorEval(args: Record<string, unknown>): Promise<{ isError: boolean; text: string }> {
-	using tmp = TempDir.createSync("@eval-input-");
+	using tmp = TempDir.createSync("eval-input-");
 	const ownerId = `eval-input-${crypto.randomUUID()}`;
 	const context: ToolSession = {
 		...session(tmp.path()),
-		settings: Settings.isolated({ "eval.autoBackground.enabled": false }),
+		settings: Settings.isolated(),
 		getEvalSessionId: () => ownerId,
 		getEvalKernelOwnerId: () => ownerId,
 	};
@@ -88,7 +88,7 @@ describe("eval argument validation", () => {
 
 describe("eval percent commands", () => {
 	it("re-reads quoted script paths on each explicit load", async () => {
-		using tmp = TempDir.createSync("@eval-source-");
+		using tmp = TempDir.createSync("eval-source-");
 		const file = path.join(tmp.path(), "setup file.ts");
 		await Bun.write(file, "const value = 1;");
 		const first = await prepareEvalSource({ language: "js", code: '%load "setup file.ts"' }, session(tmp.path()));
@@ -100,7 +100,7 @@ describe("eval percent commands", () => {
 	});
 
 	it("loads Python scripts at the host so the runner gets their filename", async () => {
-		using tmp = TempDir.createSync("@eval-source-py-");
+		using tmp = TempDir.createSync("eval-source-py-");
 		const file = path.join(tmp.path(), "setup.py");
 		await Bun.write(file, "value = 1");
 		expect(await prepareEvalSource({ language: "py", code: "%load setup.py" }, session(tmp.path()))).toEqual({
@@ -110,7 +110,7 @@ describe("eval percent commands", () => {
 	});
 
 	it("loads local URLs from the calling session artifact root instead of the host session", async () => {
-		using tmp = TempDir.createSync("@eval-local-source-");
+		using tmp = TempDir.createSync("eval-local-source-");
 		const context = session(tmp.path());
 		context.getArtifactsDir = () => path.join(tmp.path(), "artifacts");
 		const sourcePath = path.join(tmp.path(), "artifacts", "local", "setup.ts");

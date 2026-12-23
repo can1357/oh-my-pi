@@ -1,4 +1,7 @@
-/** `omp.app.live`: the call panel, a box around a two-row energy spectrum and the transcript, status and hints on its bottom edge. */
+/**
+ * `omp.app.live`: the call panel, a box around a two-row energy spectrum and the transcript, the voice
+ * model on its top edge, status and hints on its bottom edge.
+ */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -50,7 +53,15 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 		? theme.symbols.box
 		: { topLeft: "┌", topRight: "┐", bottomLeft: "└", bottomRight: "┘", horizontal: "─", vertical: "│" };
 	const right = width > 1;
-	const rows = [border(`${box.topLeft}${box.horizontal.repeat(width - 2)}${right ? box.topRight : ""}`)];
+	const edge = width - 2;
+	const model = facts?.model ? ` ${facts.model} ` : "";
+	// The name with at least one cell of edge on either side of it, or a plain edge.
+	const lead = edge - visibleWidth(model) - 1;
+	const top =
+		model !== "" && lead >= 1
+			? `${border(box.horizontal.repeat(lead))}${theme.fg("muted", model)}${border(box.horizontal)}`
+			: border(box.horizontal.repeat(edge));
+	const rows = [`${border(box.topLeft)}${top}${right ? border(box.topRight) : ""}`];
 	for (const row of body) {
 		rows.push(
 			round
@@ -61,10 +72,11 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const frames = theme.symbols.spinnerFrames;
 	const icon = phase === "working" && frames.length > 0 ? frames[frame % frames.length] : PHASE_ICONS[phase];
 	const status = `${icon} ${phase}`;
-	const edge = width - 2;
-	const full = ` ${status} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;
+	const basic = ` ${status} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;
+	const switching = facts?.model ? `${basic}· ${keyLabel(theme, "m")} model ` : basic;
+	const full = `${switching}· ${keyLabel(theme, "i")} mic · ${keyLabel(theme, "o")} speaker `;
 	const short = ` ${status} `;
-	const label = edge >= visibleWidth(full) + 1 ? full : edge >= visibleWidth(short) + 1 ? short : "";
+	const label = [full, switching, basic, short].find(candidate => edge >= visibleWidth(candidate) + 1) ?? "";
 	const corner = right ? box.bottomRight : "";
 	if (label === "") rows.push(border(`${box.bottomLeft}${box.horizontal.repeat(edge)}${corner}`));
 	else {

@@ -45,6 +45,7 @@ export function applyFinalizeResult(output: AssistantMessage, result: FinalizeRe
 	output.errorStatus = result.status;
 	output.errorId = result.id;
 	output.errorMessage = result.message;
+	if (result.modelScoped) output.errorModelScoped = true;
 }
 
 /**

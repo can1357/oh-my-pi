@@ -185,3 +185,18 @@ describe("resolveEquivalentPath", () => {
 		}
 	});
 });
+
+describe.skipIf(process.platform !== "win32")("resolveEquivalentPath extended-length prefix", () => {
+	it("resolves drive and UNC spellings like the plain path and keeps other device paths rooted", () => {
+		const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-extlen-")));
+		try {
+			expect(resolveEquivalentPath(`\\\\?\\${temp}`)).toBe(resolveEquivalentPath(temp));
+			expect(resolveEquivalentPath("\\\\?\\unc\\server\\share\\x")).toBe("\\\\server\\share\\x");
+			// No plain spelling: stripping would make it relative to the cwd.
+			const volume = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x";
+			expect(resolveEquivalentPath(volume).startsWith("\\\\?\\Volume{")).toBe(true);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+});

@@ -204,10 +204,17 @@ export class CleanseRun implements CleanseStatusBoard {
 	}
 	/** The run ended. */
 	finish(ending: CleanseEnding): void {
-		if (!this.#closed) this.ending$.set(ending);
+		if (this.#closed) return;
+		this.phase$.set(undefined);
+		this.checkers$.set([]);
+		this.repair$.set(undefined);
+		this.ending$.set(ending);
 	}
 	markError(message: string): void {
 		if (this.#closed) return;
+		this.phase$.set(undefined);
+		this.checkers$.set([]);
+		this.repair$.set(undefined);
 		this.error$.set(sanitizeDisplayText(message));
 		this.ending$.set("error");
 	}
@@ -336,7 +343,7 @@ export function CleansePanel(props: CleansePanelProps): JSXNode {
 					</col>
 				)
 			}
-			<CleanseLive run={run} />
+			{() => !run.ending$() && <CleanseLive run={run} />}
 			{() => run.ending$() === "error" && <text key="error" wrap="word" spans={[{ s: "error", t: run.error$() }]} />}
 			{() => {
 				const end = ending();

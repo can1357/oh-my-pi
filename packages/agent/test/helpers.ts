@@ -1,3 +1,4 @@
+import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -15,6 +16,25 @@ export function createHarmonyMitigationModel(): Model<"openai-codex-responses"> 
 		contextWindow: 272000,
 		maxTokens: 128000,
 	});
+}
+
+/** A tool context carrying the loop's call context as `toolCall`, the field hosts (coding-agent) declare. */
+interface HostToolContext extends AgentToolContext {
+	toolCall?: ToolCallContext;
+}
+
+/** `getToolContext` handing each tool its loop call context, as hosts do. */
+export function withToolCall(toolCall?: ToolCallContext): AgentToolContext {
+	const context: HostToolContext = { toolCall };
+	return context;
+}
+
+/** The `earlierSettled` of the call a tool runs for; the loop config must use {@link withToolCall}. */
+export function earlierSettledOf(context: AgentToolContext | undefined) {
+	const host: HostToolContext | undefined = context;
+	const earlierSettled = host?.toolCall?.earlierSettled;
+	if (!earlierSettled) throw new Error("the loop config must hand tools their call context (withToolCall)");
+	return earlierSettled;
 }
 
 /** Creates a timestamped user message for agent-loop tests. */

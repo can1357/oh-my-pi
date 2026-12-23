@@ -47,11 +47,11 @@ The broker is the only writer of OAuth refresh tokens. Clients (including the ga
 ### CLI
 
 ```
-omp auth-broker serve     [--bind=host:port] [--trust-proxy-headers]  # boot the broker
+omp auth-broker serve     [--bind=host:port] [--trust-proxy-headers] [-e <path>]... [--no-extensions]  # boot the broker
 omp auth-broker token     [--regenerate] [--json]               # print or rotate the bearer token
-omp auth-broker login     [<provider>] [--via=user@host] [--dry-run]
+omp auth-broker login     [<provider>] [--via=user@host] [--dry-run] [-e <path>]... [--no-extensions]
 omp auth-broker logout    [<provider>]
-omp auth-broker list      [--json]
+omp auth-broker list      [--json] [-e <path>]... [--no-extensions]
 omp auth-broker import    <file|dir> [--provider=<id>] [--include-disabled] [--dry-run] [--json]
 omp auth-broker migrate   --from-local [--include-oauth] [--include-env] [--dry-run] [--json]
 omp auth-broker status    [--json]
@@ -61,12 +61,12 @@ omp auth-broker status    [--json]
 - On SIGTERM or SIGINT `serve` stops listening, then exits 0 once a refresh still in flight has saved its rotated token, waiting up to 125 s. Give a process supervisor a stop timeout above that wait (systemd `TimeoutStopSec=130` or more); a kill during the wait leaves the store with a spent refresh token.
 - Logs attribute requests to the socket peer address. Behind a trusted reverse proxy, pass `--trust-proxy-headers` to use `X-Forwarded-For` / `X-Real-IP` for authenticated requests; unauthorized requests are always logged with the socket peer, and paths outside the broker's routes are logged as `<unrouted>`.
 - `token` prints the stored bearer or generates a new one. `--regenerate` replaces the token file; restart a running broker to load the replacement into its in-memory allow-list.
-- `login [<provider>]` runs the registered sign-in flow locally (OAuth or a provider's API-key login). With no provider it shows an interactive numbered picker. `--via=user@host` runs login on the remote host and forwards the callback port over SSH; the credential stays on the remote host. `--via` requires a provider, and `--dry-run` prints the remote command. Default ports: `anthropic:54545`, `openai-codex:1455`, `gitlab-duo:8080`, `devin:59653`, `openrouter:54549`, `stencil:54547`. For Anthropic, set `PI_ANTHROPIC_OAUTH_CALLBACK_PORT` on the machine starting SSH to use a different fixed port; the remote listener uses the forwarded port. `gitlab-duo-agent` and `zai-coding-plan` use non-loopback/manual callbacks; run those flows on the host directly.
+- `login [<provider>]` runs the registered sign-in flow locally (OAuth or a provider's API-key login). With no provider it shows an interactive numbered picker. `--via=user@host` runs login on the remote host and forwards the callback port over SSH; the credential stays on the remote host. `--via` requires a provider, and `--dry-run` prints the remote command. The remote host loads its own extensions; `--no-extensions` is passed on to it, and `-e` cannot be combined with `--via`. Default ports: `anthropic:54545`, `openai-codex:1455`, `gitlab-duo:8080`, `devin:59653`, `openrouter:54549`, `stencil:54547`. For Anthropic, set `PI_ANTHROPIC_OAUTH_CALLBACK_PORT` on the machine starting SSH to use a different fixed port; the remote listener uses the forwarded port. `gitlab-duo-agent` and `zai-coding-plan` use non-loopback/manual callbacks; run those flows on the host directly.
 - `logout [<provider>]` disables the provider's active rows with cause `logged out by user`; disabled tombstones remain available through the broker API. With no argument it shows an interactive numbered picker of stored providers.
 - `list` enumerates the sign-in providers returned by `getOAuthProviders()` (visible built-ins plus `registerOAuthProvider` custom providers), not the stored accounts. `--json` emits an array of `{ id, name }`.
 - `import <file|dir>` imports CLIProxyAPI-style JSON credentials into the local SQLite store. Maps `type` field → omp provider (`claude → anthropic`, `codex → openai-codex`).
 - `migrate --from-local` uploads local SQLite credentials to the configured broker (`POST /v1/credential`). Local API keys are included by default; local OAuth rows are skipped unless `--include-oauth` is set; environment-derived API keys are skipped unless `--include-env` is set. Re-runs are idempotent against the broker snapshot.
-- `status` health-pings the configured remote broker.
+- `status` health-pings the configured remote broker and flags a broker version that differs from the local omp; `--json` adds `clientVersion`.
 
 ### Endpoints
 
@@ -127,6 +127,10 @@ Every `200`, `304`, and `499` snapshot response carries a quoted generation
 `Vary: OMP-Auth-Broker-Capabilities`. A disconnect response uses the generation
 captured before waiting.
 
+### Version skew
+
+Every client request carries `x-omp-version`, and every broker response carries `OMP-Auth-Broker-Version`. A client logs one warning each time the broker version it sees changes to one unlike its own; nothing is refused. The broker logs the client version on `snapshot served` and `stream opened`, and stores it on the install's `clients` row when a client posts its own `/v1/usage/observed` report. An auth-gateway relays its callers' reports without the header, so they leave the row's version untouched. The row is per install, which every app sharing a config root shares (`omp`, `robomp`), so its version is the last one any of them reported.
+
 ### Codex block-scope compatibility
 
 Clients that understand per-meter Codex blocks send `OMP-Auth-Broker-Capabilities: codex-meter-block-scopes`. Snapshot responses then carry the canonical `chat` and `spark` scopes. Without that capability, the broker projects those rows to the legacy `shared` scope on the wire.
@@ -146,12 +150,14 @@ Capability-dependent responses include `Vary: OMP-Auth-Broker-Capabilities` so i
 
 The CLI broker refresh hook also handles managed `mcp_oauth:*` credentials using their stored MCP token endpoint/client metadata; it does not need to load the MCP manager.
 
+Extension discovery in `serve`, `login` and `list` is off by default; set `auth.broker.extensions: true` in `config.yml` to discover installed extensions (plugins and `extensions/` directories) as a session does, so the broker logs in to, refreshes and reports usage for an extension provider's accounts through the extension's own `oauth` and `usage` hooks. The broker does not run an extension's `!command` API key: it warns, and the `usage` hook then gets the stored accounts or, when there are none, the API key from the provider's environment variable. Install the extension on the broker host as well as on its clients. The extensions run in the broker process, which registers only their logins and usage hooks and never discovers models. As for `omp usage`, `-e <path>` / `--extension <path>` (repeatable) loads an explicit extension file even when discovery is off, and `--no-extensions` skips extension discovery so that only those files load. An extension that cannot be read or loaded, a plugin with a malformed manifest, or a provider with an invalid configuration is skipped with a warning instead of stopping the broker or the gateway. If the gateway still cannot build its first catalog with the remaining extensions, it starts without them. A malformed `plugin-overrides.json` is ignored, while a malformed `package.json` or `omp-plugins.lock.json` in a plugins directory skips every plugin installed there.
+
 ## auth-gateway
 
 ### CLI
 
 ```
-omp auth-gateway serve   [--bind=host:port] [--no-auth] [--trust-proxy-headers] [--clients=<file>]
+omp auth-gateway serve   [--bind=host:port] [--no-auth] [--trust-proxy-headers] [--clients=<file>] [-e <path>]... [--no-extensions]
 omp auth-gateway stdio
 omp auth-gateway token   [--regenerate] [--json]
 omp auth-gateway status  [--json]
@@ -159,6 +165,7 @@ omp auth-gateway check   [--strict] [--json]
 ```
 
 - `serve` requires `OMP_AUTH_BROKER_URL` (or `auth.broker.url` in `config.yml`) — the gateway is itself a broker client. It fetches a live snapshot, wraps it in `RemoteAuthCredentialStore`, and constructs `AuthStorage` with the configured account pool and account policies. Unlike normal client discovery, gateway startup does not use the encrypted snapshot cache. Default bind is `127.0.0.1:4000`. The gateway token is stored at `<config-dir>/auth-gateway.token` (`0600`); `--no-auth` disables the bearer check entirely. Use that flag only on trusted loopback listeners; it does not enforce a loopback bind.
+- `serve` ignores the host's `models.yml`; set `auth.gateway.extensions: true` in `config.yml` (or pass `-e <path>`) to load extension providers so an extension provider the broker holds a login for is listed and routed like a bundled one. `-e <path>` / `--extension <path>` and `--no-extensions` choose the extensions as for `omp auth-broker serve`.
 - Logs attribute requests to the socket peer address. Behind a trusted reverse proxy, pass `--trust-proxy-headers` to use `X-Forwarded-For` / `X-Real-IP` for authenticated requests; unauthorized requests are always logged with the socket peer. An authenticated request that also carries the gateway token, or its own client token, in its URL or in a forwarded, logged, or identity header is rejected with `400` before any credential lookup. Each `auth-gateway request` log line carries the broker `credentialId` the request started on, and `client` for a [client token](#client-tokens).
 - `token` manages the token file; `--regenerate` requires a running gateway to restart before accepting the replacement. `status` checks the local token file and an authenticated broker snapshot; it does not probe the gateway listener.
 - `check` constructs its own broker-backed store and probes the credentials the gateway would use, without calling a running gateway. Without `--strict` it uses provider usage probes. `--strict` additionally tries suitable bundled chat models and can consume quota; providers with no suitable candidate (including pi-native forwarding, Bedrock, Vertex, and Cursor transports) cannot be completion-probed.
@@ -201,6 +208,7 @@ omp auth-gateway check   [--strict] [--json]
 
 - The first output line is `{"ready": true, "version": …}`. `method` defaults to `POST` when the request has a `body`, else `GET`; every route in [Endpoints](#endpoints-1) except `/healthz` is served.
 - Requests run concurrently and answer in completion order; `id` (string or number) matches them up. A line that is not a request answers `400` with its `id` when it had one.
+- For `/v1/spotlight`, either send the usual JSON object in `body`, or send `{"id":1,"path":"/v1/spotlight","encoding":"zstd+base64","body":"…"}` with the compressed bytes as one standard, padded base64 string. Use `"gzip+base64"` for gzip instead. The 32 MiB wire limit applies to the compressed bytes, not their base64 representation.
 - A JSON response body is embedded as JSON; a text body (the SSE of a `stream: true` request) as one string once the stream ends; anything else (audio, video) as base64 with `"encoding": "base64"`.
 - `model` accepts the same selectors as `--model`: exact `provider/id`, fuzzy names, roles (`@smol`), and comma lists. The first comma entry that resolves wins; a role `modelRoles` does not set resolves to its built-in default, as `--model` does. An attempt with a status above `400`, except `499`, moves to the next fallback, and fallbacks come only from configured `retry.fallbackChains`: a role uses its own entry (even when `modelRoles` does not set the role), else a chat role inherits the `default` chain; a role's built-in priority list never adds fallbacks, so a retry cannot move to a model you did not select. An empty role chain (`[]`) disables those fallbacks. More specific model-keyed and wildcard chains keep their precedence, and fallback models can have their own chains. The response's `model` names the model that answered.
 - The process serves until stdin ends, answers what is in flight, and exits.
@@ -212,20 +220,21 @@ omp auth-gateway check   [--strict] [--json]
 | `GET`  | `/healthz`                 | none   | Liveness + version                                                                                                                               |
 | `GET`  | `/v1/usage`                | bearer | Aggregate `UsageReport[]` (proxied through `AuthStorage`)                                                                                        |
 | `GET`  | `/v1/models`               | bearer | Registry catalog filtered to providers with credentials                                                                                          |
-| `GET`  | `/v1/pi/models`            | bearer | The `/v1/models` catalog as omp model specs (limits, thinking ladder, pricing); pi-native clients load their provider rosters from it            |
+| `GET`  | `/v1/pi/models`            | bearer | The `/v1/models` catalog as omp model specs (limits, thinking ladder, pricing, side-turn and handoff policy); pi-native clients load their provider rosters from it            |
 | `GET`  | `/v1/credentials/check`    | bearer | Per-credential auth health probe                                                                                                                 |
 | `POST` | `/v1/chat/completions`     | bearer | OpenAI Chat Completions wire format                                                                                                              |
 | `POST` | `/v1/messages`             | bearer | Anthropic Messages wire format                                                                                                                   |
 | `POST` | `/v1/responses`            | bearer | OpenAI Responses wire format                                                                                                                     |
 | `POST` | `/v1/pi/stream`            | bearer | Native `pi-ai` stream wire format                                                                                                                |
+| `GET`  | `/v1/tunnel`               | bearer | Delta tunnel (WebSocket, `omp-tunnel.v1`): carries POSTs to the inference routes above, each uploading only what changed since the session's previous request |
 | `POST` | `/v1/systemone`            | bearer | TypeSafe System One judgments (`judge` models, e.g. `typesafe/jev-latest`); `/alpha/decisions` is the OpenRouter Decisions alias                 |
 | `POST` | `/v1/images/generations`   | bearer | Image generation, OpenAI Images JSON wire; `/v1/images` is the OpenRouter alias (`image` models)                                                 |
 | `POST` | `/v1/images/edits`         | bearer | Image edits: OpenAI multipart or OpenRouter JSON input images                                                                                    |
-| `POST` | `/v1/audio/speech`         | bearer | Text-to-speech, OpenAI/OpenRouter JSON wire; answers raw audio bytes (`tts` models: `xai-tts`, `openai-speech`)                                  |
+| `POST` | `/v1/audio/speech`         | bearer | Text-to-speech, OpenAI/OpenRouter JSON wire; answers raw audio bytes (`tts` models: `xai-tts`, `openai-speech`, `xiaomi-tts`)                                  |
 | `POST` | `/v1/audio/transcriptions` | bearer | Speech-to-text, OpenAI multipart `file` or OpenRouter JSON `input_audio` base64 (`stt` models on `openai-transcriptions`/`xai-stt`; 25 MiB cap). `xai-stt` models reject `prompt` and `temperature` with a 400 |
 | `POST` | `/v1/embeddings`           | bearer | Embeddings, OpenAI wire (`embedding` models on `openai-embeddings`; OpenAI + OpenRouter; 8 MiB cap)                                              |
 | `POST` | `/v1/rerank`               | bearer | Rerank, OpenRouter wire (`rerank` models on `openrouter-rerank`)                                                                                 |
-| `POST` | `/v1/spotlight`            | bearer | Stencil Spotlight ranking, forwarded to `https://cloud.stencil.so/v1/spotlight` under the gateway's `stencil` credential (8 MiB cap); Cloud's status, error code, `Retry-After` and `stencil-cost-usd` come back unchanged |
+| `POST` | `/v1/spotlight`            | bearer | Stencil Spotlight ranking, forwarded to Stencil Cloud's `/v1/spotlight` (under the gateway host's `STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) under the gateway's `stencil` credential; Cloud's status, error code, `Retry-After` and `stencil-cost-usd` come back unchanged |
 | `POST` | `/v1/videos`               | bearer | Submit a video generation job, OpenRouter wire (`video` models on `openrouter-video`); answers `202` with gateway-rewritten polling/content URLs |
 | `GET`  | `/v1/videos/:id`           | bearer | Poll a video job. `:id` is gateway-issued and stateless: it encodes provider, model, and upstream job id                                         |
 | `GET`  | `/v1/videos/:id/content`   | bearer | Stream the finished video bytes with the upstream content type                                                                                   |
@@ -234,7 +243,7 @@ For `POST /v1/systemone`, TypeSafe models accept TypeSafe's inline `assets` form
 
 Image inputs to `POST /v1/images/generations` (and its `/v1/images` alias) and `POST /v1/images/edits` must contain non-empty canonical base64 data (padding may be omitted) and a syntactically valid image MIME type. Data-URL inputs reject MIME types containing `#`, which data URLs cannot carry; multipart file types may contain it, but providers that receive images as data URLs reject such inputs. After gateway bearer authentication, malformed input returns `400 invalid_request_error` before provider credential lookup or refresh. Supported image formats remain provider-specific.
 
-The model id is read from the top-level `model` field for foreign wire formats and from the pi-native request body for `/v1/pi/stream`. It may be provider-qualified (`typesafe/jev-latest`) or bare (`jev-latest`). The gateway resolves it against the served catalog — every registry model of a kind the gateway has a route for (`chat`, `judge`, `image`, `tts`, `stt`, `embedding`, `rerank`, `video`), scoped to providers the broker holds credentials for — parses the inbound wire format, resolves the provider credential from broker-backed `AuthStorage`, dispatches through the matching `pi-ai` client (`streamSimple()` for chat, `NativeJudge` for judgments (translated to the resolved model's own judgment API, e.g. OpenAI Decisions), `generateImage` / `synthesizeSpeech` / `transcribeAudio` / `embed` / `rerank` / `submitVideo` for the modality routes), and re-encodes the result to the inbound format (SSE for streamed chat responses).
+The model id is read from the top-level `model` field for foreign wire formats and from the pi-native request body for `/v1/pi/stream`. It may be provider-qualified (`typesafe/jev-latest`), bare (`jev-latest`), or a role selector as `--model` accepts (`@smol`). A role selector resolves to the first served model of the role's chain that the route admits, in this order: the `modelRoles` value, then `retry.fallbackChains.<role>`, else the role's built-in priority list. A provider-qualified entry matches only that provider's served model, so an entry naming a `models.yml` provider (which `serve` never routes) is skipped; give such a role a fallback chain that names a served route. Thinking suffixes (`:low`) are ignored; the client sends its own reasoning effort. Roles are read per request, and `GET /v1/models` lists no role entries. The gateway resolves the id against the served catalog — every registry model of a kind the gateway has a route for (`chat`, `judge`, `image`, `tts`, `stt`, `embedding`, `rerank`, `video`), scoped to providers the broker holds credentials for — parses the inbound wire format, resolves the provider credential from broker-backed `AuthStorage`, dispatches through the matching `pi-ai` client (`streamSimple()` for chat, `NativeJudge` for judgments (translated to the resolved model's own judgment API, e.g. OpenAI Decisions), `generateImage` / `synthesizeSpeech` / `transcribeAudio` / `embed` / `rerank` / `submitVideo` for the modality routes), and re-encodes the result to the inbound format (SSE for streamed chat responses).
 
 Chat routes reject non-chat models with a `400` that names the route to use instead (`Model typesafe/jev-latest is a judge model; use POST /v1/systemone`). `GET /v1/models` marks such rows with `kind` (`judge` | `image` | `tts` | `stt` | `embedding` | `rerank` | `video`); absent means chat.
 
@@ -247,6 +256,10 @@ Inference routes record observed usage against `x-omp-install-id`, `x-omp-hostna
 TypeSafe clients using the default base-URL resolver can set `TYPESAFE_BASE_URL=http://gateway:4000` with `TYPESAFE_API_KEY=<gateway token>`. omp's catalog-backed `judge` role passes the model's explicit `baseUrl`, which takes precedence over that environment fallback; configure the TypeSafe provider's `baseUrl` and `apiKey` in `models.yml` to use the gateway. OpenAI-SDK-style clients use `http://gateway:4000/v1`.
 
 A credential-free omp ranks with Spotlight through the gateway by setting `spotlight.url` (`STENCIL_SPOTLIGHT_URL`) to `http://gateway:4000/v1/spotlight` and `STENCIL_API_KEY` to the gateway token. `POST /v1/spotlight` sends the body to Stencil Cloud as it is, so the request's `model` names a Spotlight model rather than a catalog model, and `GET /v1/models` does not list it. Without a `stencil` credential on the gateway (`omp auth-broker login stencil`, or `STENCIL_API_KEY` in the gateway's environment) it answers `401`, and omp falls back to its unranked shaping rules.
+
+omp checks Spotlight access with `GET` on the same URL. The gateway applies the same client scope and forwards the check to Cloud. A `204 No Content` confirms access without running a ranking or recording inference usage. A custom ranking server can implement the same check; omp does not send dummy rankings if `GET` is unsupported.
+
+Spotlight accepts JSON with no `Content-Encoding`, `identity`, or a single `zstd` or `gzip` coding. omp keeps small requests plain and sends larger requests with zstd when that reduces their size. Both the HTTP body and the decoded JSON may be at most 32 MiB each (`413` otherwise). The gateway checks the wire size and forwards the bytes and their encoding unchanged; Cloud checks the decoded size. Unsupported or stacked content codings return `415`; malformed compressed data or JSON returns `400`.
 
 There is no raw provider passthrough path. All supported model routes go through `pi-ai` provider logic so credential-specific request shaping, OAuth refresh-on-auth-error, and provider quirks stay centralized.
 
@@ -373,7 +386,7 @@ That ranking picks the account for a **new** session. A running session remember
 
 - Anthropic pins go cold after an hour without a request; other providers' pins stay warm indefinitely. A cold or blocked pin re-ranks.
 - A warm automatic pin moves away from a bad account: when the pinned account enters its reserve and another account is measured outside its own reserve, or when its allowance is spent and an unblocked sibling still has allowance.
-- A warm automatic pin moves back to a recovered account only through `reclaimAbovePct`: when the sibling the ranking would pick next has a higher `priority` than the pinned account and has at least its `reclaimAbovePct` left. This is checked on every request, against the quota the provider counts for the requested model (for Anthropic, the shared windows plus that model family's own), from a usage report refreshed about every five minutes; while a usage fetch fails, the last good report stands in. Without `reclaimAbovePct`, new sessions use the recovered account and running ones stay where they are until one of the cases above applies.
+- A warm automatic pin moves back to a recovered account only through `reclaimAbovePct`: when the sibling the ranking would pick next has a higher `priority` than the pinned account and has at least its `reclaimAbovePct` left. This is checked on every request, against the quota the provider counts for the requested model (for Anthropic, the shared windows plus that model family's own; an account whose plan includes no usage, such as a usage-billed Enterprise seat, is measured by its Extra Usage spend limit instead), from a usage report refreshed about every five minutes; while a usage fetch fails, the last good report stands in. Without `reclaimAbovePct`, new sessions use the recovered account and running ones stay where they are until one of the cases above applies.
 - An account the user chose explicitly for a session is never moved by ranking, reserve or reclaim. It is still skipped while blocked, after a failed token refresh, or when it fails a required plan check; the session then falls through to a sibling.
 - Pins are saved with the session. A resumed session restores its pin with its original last-use time, and subagents start on their parent's pins. When a parked subagent is revived in the same session, its saved pin wins over the parent's automatic affinity; an explicit parent pin still wins, subject to the child's account pool.
 

@@ -1593,7 +1593,7 @@ mod watching {
 			stdout.try_clone().expect("stdout"),
 			stderr.try_clone().expect("stderr"),
 		);
-		let argv = std::iter::once("entr").chain(argv.iter().copied()).map(str::to_owned).collect();
+		let argv = std::iter::once("entr").chain(argv.iter().copied()).map(std::ffi::OsString::from).collect();
 		let mut invocation = Invocation::new(argv, cwd.to_path_buf(), filesystem);
 		invocation.env = vars;
 		invocation.stdio = [Fd::File(stdin), Fd::File(stdout), Fd::File(stderr)];

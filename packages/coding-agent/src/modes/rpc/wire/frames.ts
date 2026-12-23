@@ -119,6 +119,10 @@ export const frameDefs = {
 		{ type: "'dictation_transcript'", captureId: "string", text: "string" },
 		"Full accumulated draft preview; replaces the previous preview for this capture.",
 	),
+	DictationLevelsEvent: doc(
+		{ type: "'dictation_levels'", captureId: "string", level: "number" },
+		"Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.",
+	),
 	DictationEndEvent: doc(
 		{ type: "'dictation_end'", captureId: "string", text: "string", "error?": "string" },
 		"Exactly one terminal frame per capture; text is the accumulated result.",
@@ -128,10 +132,21 @@ export const frameDefs = {
 		"Text appended to the running side question's latest answer.",
 	),
 	BtwRecordEvent: doc(
-		{ type: "'btw_record'", record: "BtwHistoryRecord" },
+		{
+			type: "'btw_record'",
+			record: "BtwHistoryRecord",
+			"inject?": doc(
+				"string",
+				"Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.",
+			),
+		},
 		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
+	LoopUpdatedEvent: doc(
+		{ type: "'loop_updated'", loop: "LoopState | null" },
+		"Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).",
+	),
 	SessionInfoUpdateEvent: doc(
 		{ type: "'session_info_update'", "title?": "string", sessionId: "string" },
 		"A builtin slash command changed the session title.",
@@ -175,6 +190,19 @@ export const frameDefs = {
 		"markableCount?": doc(
 			"number.integer",
 			"Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.",
+		),
+		"approval?": doc(
+			"boolean",
+			"The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.",
+		),
+		"toolCallId?": doc("string", "On a tool approval: the id of the tool call it gates."),
+		"parentToolCallId?": doc(
+			"string",
+			"On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.",
+		),
+		"planFilePath?": doc(
+			"string",
+			"Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.",
 		),
 		"timeout?": "number.integer",
 	},

@@ -505,6 +505,44 @@ describe("beam recall free functions", () => {
 		expect(clipRecallContent(row, 60, "host").content).toContain("deploy_hosts");
 	});
 
+	it.each([
+		["plain", "alpha ALPHA", 0.82],
+		["repeat", "alpha ALPHA alpha", 0.87],
+	] as const)("ranks %s first, then rewards only uncovered query words", async (first, prefix, importance) => {
+		using beam = makeBeam();
+		insertWorking(beam, "plain", "alpha beta gamma notes notes notes", { importance: 0.9 });
+		insertWorking(beam, "repeat", `${prefix} beta gamma`, { importance: 0.84 });
+		insertWorking(beam, "novel", "alpha beta delta", { importance });
+		insertWorking(beam, "private", "alpha alpha beta gamma delta", {
+			importance: 1,
+			scope: "session",
+			sessionId: "s2",
+		});
+		beam.db.run("UPDATE working_memory SET veracity = 'true'");
+		const hits = await recall(beam, "alpha beta gamma delta", 2, {
+			queryTime: "2026-05-30T12:00:00.000Z",
+			queryEmbedding: null,
+			useSynonyms: false,
+			vecWeight: 0,
+			ftsWeight: 0,
+			importanceWeight: 1,
+		});
+		expect(hits.map(hit => hit.id)).toEqual([first, "novel"]);
+	});
+
+	it("counts the window a long row previews, not its head, when covering the query", async () => {
+		using beam = makeBeam();
+		const filler = "Steady background detail. ".repeat(30);
+		// Both short rows score above `long-c` (importance), so by score alone they would fill the top two.
+		insertWorking(beam, "short-a", "Deploy host notes for the team.", { importance: 0.9 });
+		insertWorking(beam, "short-b", "Deploy host summary for the team.", { importance: 0.8 });
+		insertWorking(beam, "long-c", `${filler}The region zone layout is fixed. ${filler}`, { importance: 0.5 });
+		// The coverage pass puts `long-c` in place of `short-b`: its window covers the query words the short rows lack.
+		// Its head alone covers none of them, and without the pass the order is the scores'.
+		const hits = await recall(beam, "region zone deploy host", 2, { queryEmbedding: null });
+		expect(hits.map(hit => hit.id)).toEqual(["short-a", "long-c"]);
+	});
+
 	it("never cuts a preview window inside a surrogate pair", () => {
 		const tail = clipRecallContent(`${"😀".repeat(40)}the deploy host`, 21, "deploy host").content;
 		expect(tail).toEndWith("the deploy host");

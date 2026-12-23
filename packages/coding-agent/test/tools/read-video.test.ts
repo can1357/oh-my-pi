@@ -26,7 +26,7 @@ function makeSession(testDir: string, textOnlyModel = false): ToolSession {
 		getArtifactsDir: () => sessionFile.slice(0, -6),
 		getSessionSpawns: () => null,
 		getActiveModel: () => model,
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 	} as unknown as ToolSession;
 }
 

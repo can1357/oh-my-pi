@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
-import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { getClientForFile, getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { configCache, getConfig, getServersForFile } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { LspClient } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
@@ -20,7 +20,7 @@ let dir: TempDir;
 let cwd: string;
 
 beforeEach(async () => {
-	dir = await TempDir.create("@omp-lsp-nested-clients-");
+	dir = await TempDir.create("omp-lsp-nested-clients-");
 	cwd = await fs.realpath(dir.path());
 	await Bun.write(
 		path.join(cwd, ".omp", "lsp.json"),
@@ -81,6 +81,30 @@ test("starts one server per nested project, rooted at that project", async () =>
 
 	expect(await serverRoot("alpha")).toBe(fileToUri(path.join(cwd, "alpha")));
 	expect(await serverRoot("beta")).toBe(fileToUri(path.join(cwd, "beta")));
+});
+
+test("activates the project's own venv for its server", async () => {
+	const venv = path.join(cwd, "alpha", ".venv");
+	await Bun.write(path.join(venv, "pyvenv.cfg"), "home = /usr/bin\n");
+
+	const state = await sendRequest(await projectClient("alpha"), "test/state", {});
+	expect(state).toMatchObject({ env: { VIRTUAL_ENV: venv } });
+});
+
+test("roots a worktree inside a nested project at the worktree", async () => {
+	const gitDir = path.join(cwd, "alpha", ".git");
+	const worktree = path.join(cwd, "alpha", ".worktrees", "feature");
+	for (const sub of ["objects", "refs/heads"]) await fs.mkdir(path.join(gitDir, sub), { recursive: true });
+	await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+	await Bun.write(path.join(gitDir, "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
+	await Bun.write(path.join(gitDir, "worktrees", "feature", "commondir"), "../..\n");
+	await Bun.write(path.join(worktree, ".git"), `gitdir: ${path.join(gitDir, "worktrees", "feature")}\n`);
+	const target = path.join(worktree, `main${EXT}`);
+	await Bun.write(target, "target\n");
+
+	const [[, serverConfig]] = getServersForFile(getConfig(cwd), target);
+	const state = await sendRequest(await getClientForFile(serverConfig, cwd, target), "test/state", {});
+	expect(state).toMatchObject({ rootUri: fileToUri(worktree) });
 });
 
 test("keeps nested project servers usable after reload *", async () => {

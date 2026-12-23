@@ -7,6 +7,7 @@ import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
+import { userMessage } from "./helpers/agent-session-8";
 
 const chain = (count: number): SessionEntry[] =>
 	Array.from({ length: count }, (_, index) => ({
@@ -50,8 +51,8 @@ describe("RPC durable history (persisted SessionManager)", () => {
 	// Guards Orca's delta sync: reordered append-history, dropped branch siblings, or lost
 	// IDs/parentage across close/reopen break `get_entries(since)` consumers.
 	test("linear history, branch siblings, and resume preserve IDs/parentage/tree/leaf", async () => {
-		await using cwdDir = await TempDir.create("@rpc-durable-cwd-");
-		await using sessionsDir = await TempDir.create("@rpc-durable-sessions-");
+		await using cwdDir = await TempDir.create("rpc-durable-cwd-");
+		await using sessionsDir = await TempDir.create("rpc-durable-sessions-");
 		type TreeShape = { id: string; children: TreeShape[] };
 		const shape = (nodes: SessionTreeNode[]): TreeShape[] =>
 			nodes.map(node => ({ id: node.entry.id, children: shape(node.children) }));
@@ -114,8 +115,13 @@ interface RpcServer {
 	close(): Promise<void>;
 }
 
-async function startRpcServer(): Promise<RpcServer> {
-	const temp = await TempDir.create("@rpc-compatible-primitives-");
+/**
+ * Starts an RPC-mode CLI in a throwaway home.
+ * @param sessionArgs CLI flags choosing the session; defaults to no persisted session.
+ * @returns The server handle.
+ */
+async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise<RpcServer> {
+	const temp = await TempDir.create("rpc-compatible-primitives-");
 	const child = Bun.spawn(
 		[
 			process.execPath,
@@ -125,7 +131,7 @@ async function startRpcServer(): Promise<RpcServer> {
 			"--no-extensions",
 			"--no-skills",
 			"--no-tools",
-			"--no-session",
+			...sessionArgs,
 			"--provider",
 			"anthropic",
 			"--model",
@@ -173,6 +179,47 @@ async function startRpcServer(): Promise<RpcServer> {
 		},
 	};
 }
+
+describe("RPC local handoff (live server)", () => {
+	test("saves the brief of a persisted session and returns its path without changing the session", async () => {
+		// Seed a session file with one recorded task.
+		using dir = TempDir.createSync("rpc-local-handoff-");
+		const seed = SessionManager.create(dir.path(), dir.join("sessions"));
+		seed.appendMessage(userMessage("Fix the path resolver."));
+		await seed.ensureOnDisk();
+		const sessionFile = seed.getSessionFile()!;
+		await seed.close();
+
+		// Run the local handoff over RPC and read the brief it reports.
+		const server = await startRpcServer(["--session", sessionFile]);
+		try {
+			const request = (frame: object) => {
+				server.send(frame);
+				return server.next();
+			};
+			const before = await request({ type: "get_entries", id: "before" });
+			const response = await request({ type: "handoff", id: "local", local: true });
+			expect(response).toMatchObject({ id: "local", command: "handoff", success: true });
+			const { savedPath } = response.data as { savedPath: string };
+			expect(JSON.parse(await Bun.file(savedPath).text())).toMatchObject({
+				requests: ["Fix the path resolver."],
+			});
+			expect(await request({ type: "get_entries", id: "after" })).toEqual({ ...before, id: "after" });
+
+			// A focus would be dropped by the local brief, so the combination is refused.
+			expect(
+				await request({ type: "handoff", id: "focus", local: true, customInstructions: "parser only" }),
+			).toMatchObject({
+				id: "focus",
+				command: "handoff",
+				success: false,
+				error: "Local handoff does not take custom instructions",
+			});
+		} finally {
+			await server.close();
+		}
+	}, 60000);
+});
 
 describe("RpcWordPredictor", () => {
 	const answer = (suffix: string | null): TextPrediction => ({
@@ -272,6 +319,17 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 			succeeded("clear", "clear_context", { droppedCount: 0 }),
 		);
 		expect(await request({ type: "get_state", id: "clear-after" })).toMatchObject({ data: { messageCount: 0 } });
+	}, 60000);
+
+	test("local handoff with no recorded task returns null and leaves the session alone", async () => {
+		const before = await request({ type: "get_entries", id: "handoff-before" });
+		expect(await request({ type: "handoff", id: "handoff-local", local: true })).toEqual(
+			succeeded("handoff-local", "handoff", null),
+		);
+		expect(await request({ type: "get_entries", id: "handoff-after" })).toEqual({
+			...before,
+			id: "handoff-after",
+		});
 	}, 60000);
 
 	test("get_entries, get_tree, thinking levels, and command-discovery dialect", async () => {

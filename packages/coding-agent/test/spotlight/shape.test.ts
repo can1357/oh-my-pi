@@ -271,13 +271,14 @@ describe("spotlight shaping", () => {
 	});
 
 	it("reports each file line of a cut outline with its Spotlight score and whether the agent was shown it", async () => {
-		// The outline scores the file's own lines, the cut its prefixed view; both land on the same window lines.
+		// The outline scores the file's own lines; the window reuses those scores on its prefixed view.
 		const lines = requestHandlers(100);
 		const first = 301;
 		const out = await shape(readOf("src/big.ts", lines, { firstLine: first, header: true }), {
 			rank: item => (item.includes("Number42(") ? 1 : 0.2),
 		});
 		expect(out.steps).toEqual(["outline", "window"]);
+		expect(out.stats.spotlightCalls).toBe(1);
 		const report = out.lines;
 		if (!report) throw new Error("a changed read reports its lines");
 		expect(report.scores).toHaveLength(lines.length);
@@ -537,10 +538,15 @@ describe("spotlight shaping", () => {
 	});
 
 	it("falls back to head + tail when Spotlight does not answer, and still cuts to the budget", async () => {
-		const lines = rows(150);
+		const lines = rows(650);
 		const out = await shape(bash("ls -la /data/rows", lines.join("\n")));
 		expect(out.steps).toContain("window");
-		expect(out.stats.fallbacks).toBe(1);
+		expect(out.stats).toMatchObject({
+			spotlightCalls: 1,
+			spotlightItems: lines.length,
+			spotlightFailures: 1,
+			fallbacks: 1,
+		});
 		const shown = out.text.split("\n");
 		// One contiguous middle run hidden; the head and the tail stay.
 		const gaps = shown.filter(l => /^… \[\d+-\d+\]$/.test(l));
@@ -576,11 +582,9 @@ describe("spotlight shaping", () => {
 		const first = migrations(5);
 		await shape(bash("bin/migrate --dry-run", first.join("\n")), { state });
 		const input = bash("bin/migrate", ["Applying migrations to staging", ...first, "Done: 5 applied"].join("\n"));
-		const collapsed = [
-			"Applying migrations to staging",
-			"… [5 lines as shown before: read local://1.log:2-6]",
-			"Done: 5 applied",
-		].join("\n");
+		const collapsed = ["Applying migrations to staging", "↺ :2-6", "Done: 5 applied", "[cut: local://1.log]"].join(
+			"\n",
+		);
 		// The collapse would save tokens, just not enough.
 		expect(countTokens(collapsed)).toBeLessThan(countTokens(input.text));
 		expect(countTokens(input.text) - countTokens(collapsed)).toBeLessThan(MIN_SAVED_TOKENS);
@@ -628,51 +632,62 @@ describe("spotlight shaping", () => {
 		const first = migrations(14);
 		const state = await sawDryRun(first);
 		const again = ["Applying migrations to staging", ...first, "Done: 14 applied, 0 failed"];
-		const out = await shape(bash("bin/migrate", again.join("\n")), { rank: 0.5, state });
+		const store = sink();
+		const out = await shape(bash("bin/migrate", again.join("\n")), { rank: 0.5, state, store });
 		expect(out.steps).toEqual(["seen"]);
 		expect(out.text).toBe(
-			[
-				"Applying migrations to staging",
-				"… [14 lines as shown before: read local://1.log:2-15]",
-				"Done: 14 applied, 0 failed",
-			].join("\n"),
+			["Applying migrations to staging", "↺ :2-15", "Done: 14 applied, 0 failed", "[cut: local://1.log]"].join("\n"),
 		);
 		// The fourteen lines are hidden as seen before, under the marker; nothing decided on the two around them.
 		const trace = traceOf(out, again);
 		expect(trace.why.join("")).toBe(`-${"r".repeat(14)}-`);
-		expect(trace.map).toEqual([1, [2, 15], 16]);
+		expect(trace.map).toEqual([1, [2, 15], 16, null]);
+		expect(store.saved.get("local://1.log")).toBe(again.join("\n"));
 		expect(trace.rank).toBeUndefined();
 	});
 
-	it("collapses seen lines only in the order the agent saw them: a dropped or changed line splits the marker", async () => {
-		const state = newShapeState();
-		const first = migrations(20);
-		await shape(bash("bin/migrate --dry-run", [...first.slice(0, 14), "took 41ms", ...first.slice(14)].join("\n")), {
-			rank: 0.5,
-			state,
-		});
-		// Migration 6 is gone and the short timing line changed: every long line was seen, but not in this order.
+	it.each(["bash", "board"])("merges adjacent seen runs across syntax but not changed text in %s", async tool => {
+		const first = migrations(36);
+		const state = await sawDryRun([...first.slice(0, 28), "took 41ms", ...first.slice(28)]);
+		// Dropping migration 6 breaks a witnessed pair; `},` and `if (root) {` are new, isolated syntax.
 		const again = [
 			"Applying migrations to staging",
 			...first.slice(0, 6),
 			...first.slice(7, 14),
+			"},",
+			...first.slice(14, 21),
+			"if (root) {",
+			...first.slice(21, 28),
 			"took 52ms",
-			...first.slice(14),
-			"Done: 19 applied, 0 failed",
+			...first.slice(28),
+			"Done: 35 applied, 0 failed",
 		];
+		const out = await shape({ tool, command: "bin/migrate", text: again.join("\n") }, { state });
 
-		const out = await shape(bash("bin/migrate", again.join("\n")), { rank: 0.5, state });
+		expect(out.text.split("\n")).toEqual([
+			again[0],
+			"↺ :2-30",
+			"took 52ms",
+			"↺ :32-39",
+			again[39],
+			"[cut: local://1.log]",
+		]);
+		expect(traceOf(out, again).map).toEqual([1, [2, 30], 31, [32, 39], 40, null]);
+	});
 
-		expect(out.text).toBe(
-			[
-				"Applying migrations to staging",
-				"… [6 lines as shown before: read local://1.log:2-7]",
-				"… [7 lines as shown before: read local://1.log:8-14]",
-				"took 52ms",
-				"… [6 lines as shown before: read local://1.log:16-21]",
-				"Done: 19 applied, 0 failed",
-			].join("\n"),
-		);
+	it("attaches a hidden commit's hash and subject after the seen range", async () => {
+		const commit = ["commit 0123456789abcdef0123456789abcdef01234567", "    fix(auth): refresh the token"];
+		const first = [...commit, ...migrations(20)];
+		const state = await sawDryRun(first);
+		const lines = [...first, "End of history"];
+		const out = await shape(bash("git log --stat", lines.join("\n")), { state });
+
+		expect(out.text.split("\n")).toEqual([
+			'↺ :1-22 (1 commit: 0123456 "fix(auth): refresh the token")',
+			"End of history",
+			"[cut: local://1.log]",
+		]);
+		expect(traceOf(out, lines).map).toEqual([[1, 22], 23, null]);
 	});
 
 	it("keeps the last line of output that repeats an earlier run but stops short of it", async () => {
@@ -683,9 +698,66 @@ describe("spotlight shaping", () => {
 		const out = await shape(bash("bin/migrate", first.slice(0, 25).join("\n")), { rank: 0.5, state, store });
 
 		const lines = out.text.split("\n");
-		expect(lines[0]).toBe("… [24 lines as shown before: read local://1.log:1-24]");
+		expect(lines[0]).toBe("↺ :1-24");
 		expect(lines[1]).toBe(first[24]);
 		expect(store.saved.get("local://1.log")?.split("\n").slice(0, 24)).toEqual(first.slice(0, 24));
+	});
+
+	it("keeps a witnessed run that doesn't pay for its marker even beside a run that pays for the cut", async () => {
+		const cheap = ["stage 1: done", "stage 2: done", "stage 3: done", "stage 4: done"];
+		const paid = migrations(20);
+		const state = await sawDryRun([...cheap, "Running the old migration plan", ...paid]);
+		const lines = [...cheap, "Running the new migration plan", ...paid, "Done"];
+		const out = await shape(bash("bin/migrate", lines.join("\n")), { state });
+
+		expect(out.text.split("\n")).toEqual([...lines.slice(0, 5), "↺ :6-25", "Done", "[cut: local://1.log]"]);
+	});
+
+	it("shows a sed retry of a file-addressed collapse whole exactly once", async () => {
+		const lines = migrations(20);
+		const state = await sawDryRun(lines);
+		const store = sink();
+		const file = readOf("staging.log", lines, { firstLine: 201, header: true });
+
+		const cut = await shape(file, { state, store });
+		expect(cut.text).toBe("[staging.log#ab12]\n↺ :201-220");
+		expect(store.saved.size).toBe(0);
+		const trace = traceOf(cut, file.shown);
+		expect(trace.map).toEqual([null, [1, 20]]);
+		expect(trace.why.join("")).toBe("r".repeat(20));
+
+		// No N| prefixes in sed; the file read collapsed 20 lines but sed requests only the first 15.
+		const sed = bash("sed -n '201,215p' staging.log", lines.slice(0, 15).join("\n"));
+		expect((await shape(sed, { state })).text).toBe(sed.text);
+		expect((await shape(sed, { state })).text.split("\n")).toEqual(["↺ :1-14", lines[14], "[cut: local://1.log]"]);
+	});
+
+	it("does not bypass on a would-be collapse that was held out", async () => {
+		const lines = migrations(20);
+		const state = await sawDryRun(lines);
+		const input = bash("bin/migrate", [...lines, "Done"].join("\n"));
+
+		const held = await shapeResult(input, context(), scorer(null), state, sink(), undefined, true);
+		expect(held.steps).toEqual(["seen"]);
+		expect((await shape(input, { state })).text).toContain("↺ :1-20");
+	});
+
+	it("still collapses when a retry repeats only a minority of its candidate lines", async () => {
+		const lines = migrations(30);
+		const state = await sawDryRun(lines);
+		const run = (n: number) => shape(bash("bin/migrate", [...lines.slice(0, n), "Done"].join("\n")), { state });
+
+		expect((await run(14)).text).toContain("↺ :1-14");
+		expect((await run(30)).text).toContain("↺ :1-30");
+	});
+
+	it("does not treat many copies of one collapsed line as a distinct-line retry", async () => {
+		const lines = Array<string>(15).fill(
+			"WARN rolling deployment: still waiting for the worker to release its lease",
+		);
+		const state = await sawDryRun(lines);
+		const input = bash("./status", [...lines, "Done"].join("\n"));
+		for (let i = 0; i < 2; i++) expect((await shape(input, { state })).text).toContain("↺ :1-15");
 	});
 
 	it("cuts output repeating one line shape to the lines that differ and its ends, naming the shape it hid", async () => {
@@ -727,6 +799,59 @@ describe("spotlight shaping", () => {
 		const out = await shape(bash("cat scripts.txt", text), { ctx: { intent: "the gen:rpc script" }, rank: 0.2 });
 
 		expect(out.text).toContain('"gen:rpc": "bun scripts/gen-rpc/index.ts"');
+	});
+
+	it("cuts per-case tables to the hot rows, each under its title and column names, within the window", async () => {
+		// Every table repeats the same long column names, which hold every word the intent names.
+		const columns =
+			"| framework | fps | CPU / frame (ms) | CPU (% of a core) | X server CPU / frame (ms) | interval p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | GPU busy (%) | > 1.5× p50 (%) | > 25 ms (%) | peak PSS (MiB) | launch → first frame (ms) | processes | threads | valid / runs | noisy |";
+		const rule = `| --- |${" ---: |".repeat(17)}`;
+		const cases = ["list", "list-idiomatic", "text", "grid", "anim"];
+		const tables = cases.map((name, c) => ({
+			name,
+			rows: ["StencilKit", "Electron", "GPUI", "Rune"].map((framework, k) => {
+				const cells = Array.from({ length: 17 }, (_, v) => {
+					const x = ((c * 131 + k * 17 + v * 7) % 900) + 10;
+					return `${x}.${v % 10} [${x - 1}–${x + 1}]`;
+				});
+				return `| ${framework} | ${cells.join(" | ")} |`;
+			}),
+		}));
+		const text = [
+			"# ui-bench 2026-12-19 on xeon.internal (unthrottled)",
+			"",
+			"Median [p25–p75] over the valid measured runs; warmups excluded.",
+			"",
+			...tables.flatMap(t => [`## ${t.name}`, "", columns, rule, ...t.rows, ""]),
+		].join("\n");
+		const hot = tables[3].rows[3];
+
+		const out = await shape(bash("cat results.md", text), {
+			ctx: {
+				intent: "Pull the results and read the per-case tables (fps, CPU/frame, memory, launch, noisy/valid flags)",
+			},
+			rank: item => (item === hot ? 1 : item === columns ? 0.9 : item.startsWith("| ") ? 0.5 : 0.1),
+		});
+
+		const shown = out.text.split("\n");
+		expect(shown).toContain(hot);
+		let titled = 0;
+		for (const t of tables) {
+			const rows = t.rows.map(row => shown.indexOf(row)).filter(at => at >= 0);
+			if (!rows.length) continue;
+			titled++;
+			for (const at of rows) {
+				const title = shown.lastIndexOf(`## ${t.name}`, at);
+				expect(title).toBeGreaterThanOrEqual(0);
+				const above = shown.slice(title + 1, at);
+				expect(above.filter(line => line.startsWith("## "))).toEqual([]);
+				expect(above).toContain(columns);
+				expect(above).toContain(rule);
+			}
+		}
+		// Column names never show on their own, and what they cost stays inside the window.
+		expect(shown.filter(line => line === columns)).toHaveLength(titled);
+		expect(out.text.length).toBeLessThan(3_200);
 	});
 
 	it("counts the lines that differ in uniform output by their own shapes", async () => {
@@ -904,8 +1029,9 @@ describe("spotlight shaping", () => {
 		);
 		expect(out.text.split("\n")).toEqual([
 			"Applying migrations to staging",
-			"… [30 lines as shown before: read local://42.log:2-31]",
+			"↺ :2-31",
 			"Done: 30 applied, 0 failed",
+			"[cut: local://42.log]",
 		]);
 		expect(store.saved.size).toBe(0);
 	});
@@ -923,7 +1049,7 @@ describe("spotlight shaping", () => {
 		});
 
 		expect(out.text).toContain("317|item317|on_hold");
-		expect(out.text).not.toContain("as shown before");
+		expect(out.text).not.toContain("↺ :");
 		expect(cutGaps(out.text).gaps.length).toBeGreaterThan(0);
 	});
 
@@ -959,24 +1085,51 @@ describe("spotlight shaping", () => {
 		expect(listing.text.length).toBeLessThan(code.join("\n").length / 2);
 	});
 
-	it("shows a re-ask of lines a cut hid whole", async () => {
-		const state = newShapeState();
-		const lines = Array.from(
-			{ length: 300 },
-			(_, i) =>
-				`2026-10-29T10:${String(i % 60).padStart(2, "0")} job-${i} finished status=${["ok", "retried", "skipped", "deferred", "merged"][i % 5]}`,
-		);
-		const first = await shape(bash("cat logs/jobs.log", lines.join("\n")), {
-			rank: item => (item.includes("job-1 ") ? 1 : 0),
-			state,
+	it("shows a narrow retry of a window gap without collapsing seen lines and consumes only what was displayed", async () => {
+		const known = migrations(20);
+		const state = await sawDryRun(known);
+		const lines = workerLog().map(line => `${line}; audit recipient: staging/service-operations`);
+		const cut = await shape(bash("cat logs/worker.log", lines.join("\n")), { state });
+		const [gap] = cutGaps(cut.text).gaps.sort((a, b) => b.to - b.from - (a.to - a.from));
+		const a = lines.slice(gap.from - 1, gap.from + 19);
+		const b = lines.slice(gap.from + 19, gap.from + 39);
+		expect(gap.to - gap.from + 1).toBeGreaterThanOrEqual(40);
+		const ask = (hidden: string[]) => bash("show-worker-history", [...known, ...hidden].join("\n"));
+
+		// The tool gathered both halves but its plain preview displayed only the first.
+		const plain = ask(a).text;
+		const full = ask([...a, ...b]);
+		expect(full.text.length).toBeGreaterThan(3_900);
+		const retry = await shapeResult(full, context(), scorer(null), state, sink(), undefined, false, {
+			text: plain,
+			tokens: countTokens(plain),
 		});
-		expect(first.steps).toEqual(["window"]);
-		const [gap] = cutGaps(first.text).gaps.sort((a, b) => b.to - b.from - (a.to - a.from));
-		const reask = lines.slice(gap.from - 1, gap.to).join("\n");
-		expect(reask.length).toBeGreaterThan(3_900);
-		const out = await shape(bash(`sed -n '${gap.from},${gap.to}p' logs/jobs.log`, reask), { rank: 0.5, state });
-		expect(out.text).toBe(reask);
-		expect(out.stats.reasks).toBe(1);
+		expect(retry.text).toBe(full.text);
+		expect(retry.stats.reasks).toBe(1);
+		expect((await shape(ask(a), { state })).text).toContain("↺ :");
+		// A non-overlapping call rules out bypass of the immediately previous seen-collapse.
+		await shape(bash("date", "Monday"), { state });
+		expect((await shape(ask(b), { state })).text).toBe(ask(b).text);
+	});
+
+	it("recovers a folded body despite already seen text and consumes only the displayed part of its span", async () => {
+		const lines = retryHandlers(10, (j, k) => `backoff step ${j} of handler ${k}, jittered`);
+		// These exact body lines were already shown by a different tool before the file was outlined.
+		const state = await sawDryRun(lines.slice(1, 21));
+		const file = "src/retry.ts";
+		const cut = await shape(readOf(file, lines), { state });
+		expect(cut.text).toContain("… [lines 2-21]");
+		const part = (from: number, to: number) => readOf(file, lines.slice(from - 1, to), { firstLine: from });
+		const first = part(2, 11);
+		const second = part(12, 21);
+		const retry = await shapeResult(part(2, 21), context(), scorer(null), state, sink(), undefined, false, {
+			text: first.text,
+			tokens: countTokens(first.text),
+		});
+
+		expect(retry.steps).toEqual(["none"]);
+		expect((await shape(first, { state })).text).toBe("  ↺ :2-11");
+		expect((await shape(second, { state })).text).toBe(second.text);
 	});
 
 	it("cuts a test run to its failures and summary, gaps pointing into the saved log", async () => {
@@ -1057,5 +1210,198 @@ describe("spotlight shaping", () => {
 			expect(out.text).toContain("9007199254740993|1.0|item-60");
 			expect(out.text).not.toContain("9007199254740992");
 		}
+	});
+
+	it("keeps an empty cell in its column when a fixed-width table becomes delimited rows", async () => {
+		// 42 rows of four 2-character cells at offsets 0, 24, 48, 72; row 02 leaves its second cell blank.
+		const row = (cells: string[]) => cells.map((c, k) => (k < cells.length - 1 ? c.padEnd(24) : c)).join("");
+		const table = Array.from({ length: 42 }, (_, i) => {
+			const id = String(i + 1).padStart(2, "0");
+			return row([id, i === 1 ? "" : "aa", "bb", "cc"]);
+		});
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("01|aa|bb|cc");
+		expect(shown).toContain("02||bb|cc");
+		expect(shown).toContain("42|aa|bb|cc");
+	});
+
+	it("keeps a leading empty cell when every row's first field is blank", async () => {
+		// 42 rows of four 24-character fields whose first cell is blank on every row.
+		const row = " ".repeat(24) + "aa".padEnd(24) + "bb".padEnd(24) + "cc";
+		const table = Array.from({ length: 42 }, () => row);
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("|aa|bb|cc");
+		expect(shown).not.toContain("aa|bb|cc");
+	});
+
+	it("does not shift cells when one row overflows its fixed-width column", async () => {
+		// 41 aligned rows plus one name longer than its 26-column field, which pushes the rest of that row right.
+		const aligned = "file0.txt".padEnd(26) + "aa".padEnd(12) + "bb".padEnd(12) + "cc";
+		const overflow = "a_much_longer_name_than_width.txt  aa          bb          cc";
+		const table = [...Array.from({ length: 41 }, () => aligned), overflow];
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("file0.txt|aa|bb|cc");
+		expect(shown).toContain("a_much_longer_name_than_width.txt|aa|bb|cc");
+		expect(shown.filter(line => line.endsWith("aa|bb|cc|"))).toEqual([]);
+	});
+
+	it("does not split a fixed-width column at padding its header and values do not share", async () => {
+		// COUNT is left-aligned in its 24-column field while the values are right-aligned, so the blank runs above
+		// and below the digits are intra-column padding, not column boundaries.
+		const pad = (text: string, width: number) => text + " ".repeat(Math.max(0, width - text.length));
+		const header = pad("ID", 24) + pad("NAME", 24) + pad("COUNT", 24) + "STATE";
+		const rows = Array.from({ length: 42 }, (_, i) => {
+			const id = String(i + 1).padStart(2, "0");
+			return pad(id, 24) + pad("aa", 24) + String(i % 10).padStart(22) + "  ok";
+		});
+		const out = await shape(bash("./report.sh", [header, ...rows].join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("ID|NAME|COUNT|STATE");
+		expect(shown).toContain("01|aa|0|ok");
+		expect(shown).not.toContain("ID|NAME|COUNT||STATE");
+		expect(shown).not.toContain("01|aa||0|ok");
+	});
+
+	it("does not read a row's empty first cell as a value in the first column", async () => {
+		// 41 rows start with a 46-character value that overflows its 22-column field, so the shared edges sit past the
+		// empty-first row's columns; that row must keep its empty first cell rather than shift its values left.
+		const long = "x".repeat(46);
+		const row = (cells: string[]) => cells.map(c => c.padEnd(22)).join("  ");
+		const table = Array.from({ length: 42 }, (_, i) =>
+			row(i === 1 ? ["", "aa", "bb", "cc"] : [long, "aa", "bb", "cc"]),
+		);
+		const out = await shape(bash("./report.sh", table.join("\n")));
+		expect(out.steps).toEqual(["dump"]);
+		const shown = out.text.split("\n");
+		expect(shown).toContain("|aa|bb|cc");
+		expect(shown).not.toContain("aa|bb|cc|");
+	});
+
+	it("shows a :raw read exactly up to ~12k chars, and a wider multi-line one as its verbatim head with the range that reads on", async () => {
+		const lines = Array.from({ length: 120 }, (_, i) => `const entry_${i} = "${"x".repeat(450)}"; // row ${i}`);
+		const state = newShapeState();
+		// 20 rows of ~480 chars: past the ~3k a picked range stays whole up to, still exact under `:raw`.
+		const rows = lines.slice(40, 60);
+		const exact = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:41-60:raw",
+				raw: true,
+				text: rows.join("\n"),
+				read: { path: "src/wide.ts", lines: rows, shown: rows, firstLine: 41, selected: true },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: 0.1 },
+		);
+		expect(exact.text).toBe(rows.join("\n"));
+		expect(exact.steps).toEqual(["none"]);
+
+		const head = await shape(
+			{
+				tool: "read",
+				path: "src/wide.ts:raw",
+				raw: true,
+				text: lines.join("\n"),
+				read: { path: "src/wide.ts", lines, shown: lines, firstLine: 1, selected: false },
+				cwd: "/nonexistent",
+			},
+			{ state, rank: 0.1 },
+		);
+		// 24 rows fit in 12k chars (4,789 for rows 0-9, 481 each after); the next 24 fit again.
+		expect(head.steps).toEqual(["raw-truncated"]);
+		expect(head.text).toBe(
+			`${lines.slice(0, 24).join("\n")}\n[:raw truncated at 12000 chars: lines 1-24 of 1-120 shown verbatim. Read on with src/wide.ts:25-48:raw.]`,
+		);
+	});
+
+	it("keeps skills and instruction docs whole on first load and collapses them as seen when reloaded", async () => {
+		const doc = Array.from(
+			{ length: 120 },
+			(_, i) => `- Rule ${i + 1}: validate header token_${i} before writing cache entry ${i * 7}.`,
+		).join("\n");
+		for (const target of ["skill://native-app-design", "AGENTS.md"]) {
+			const state = newShapeState();
+			const input: ShapeInput = { tool: "read", path: target, text: doc, cwd: "/nonexistent" };
+			const first = await shape(input, { state, rank: 0.2 });
+			expect(first.text).toBe(doc);
+			expect(first.steps).toEqual(["none"]);
+			expect(first.stats.wholeReads).toBe(1);
+
+			const second = await shape(input, { state, rank: 0.2 });
+			expect(second.steps).toContain("seen");
+			expect(second.text).toContain("↺ :");
+			expect(second.outTokens).toBeLessThan(first.outTokens / 4);
+		}
+	});
+
+	it("folds long ordinary Markdown reads past ~6k chars via docs while keeping shorter ones whole", async () => {
+		const section = (title: string, n: number) => [
+			`# ${title}`,
+			...Array.from(
+				{ length: n },
+				(_, i) => `Detail line ${i} for ${title}: check shard ${i % 5} latency and backoff.`,
+			),
+		];
+		const longDoc = [...section("Overview", 45), ...section("Retry Policy", 45), ...section("Appendix", 45)];
+		const input = readOf("docs/design.md", longDoc, { header: true });
+		expect(input.text.length).toBeGreaterThan(6_000);
+		const out = await shape(input, {
+			ctx: { intent: "Retry Policy" },
+			rank: item => (item.includes("Retry Policy") ? 1 : 0.05),
+		});
+		expect(out.steps).toContain("docs");
+		expect(out.text).toContain("# Overview");
+		expect(out.text).toContain("# Retry Policy");
+		expect(out.text).toContain("# Appendix");
+		expect(out.text.length).toBeLessThan(input.text.length / 2);
+	});
+
+	it("uses the tighter ~2.6k search valve for grep and bash rg/find without cutting diffs", async () => {
+		const hits = Array.from(
+			{ length: 42 },
+			(_, i) => `src/engine/pass_${i % 6}.ts:${100 + i * 11}:    const match_${i} = resolveTarget(ctx, token_${i});`,
+		).join("\n");
+		expect(hits.length).toBeGreaterThan(2_600);
+		expect(hits.length).toBeLessThan(3_900);
+
+		const grepOut = await shape({ tool: "grep", path: "src", text: hits, cwd: "/nonexistent" }, { rank: 0.1 });
+		expect(grepOut.steps).toContain("window");
+		expect(grepOut.text.length).toBeLessThan(hits.length);
+
+		const rgOut = await shape(bash('rg -n "resolveTarget" src', hits), { rank: 0.1 });
+		expect(rgOut.steps).toContain("window");
+		expect(rgOut.text.length).toBeLessThan(hits.length);
+
+		// A regular non-search bash output of the same ~3.2k size still waits for 3.9k.
+		const plainBash = await shape(bash("./status.sh", hits), { rank: 0.1 });
+		expect(plainBash.steps).toEqual(["none"]);
+		expect(plainBash.text).toBe(hits);
+	});
+
+	it("keeps a clean outlined ranged source read up to ~9k chars intact without double-cutting with window", async () => {
+		// 24 functions of 12 body lines each (~288 lines): outlined skeleton + opened body is ~4.5k chars (>3k, <9k).
+		const lines: string[] = [];
+		for (let k = 0; k < 24; k++) {
+			lines.push(`export function processBatchItem${k}(ctx: Context, record: RecordRow): Result {`);
+			for (let j = 0; j < 11; j++) {
+				lines.push(`  const step_${j} = ctx.computeOffset(record.id, ${k}, ${j}); // compute stage ${j}`);
+			}
+			lines.push("  return ctx.finish();", "}", "");
+		}
+		const input = readOf("src/batch.ts", lines, { firstLine: 101, header: true, selected: true });
+		const out = await shape(input, {
+			ctx: { said: "Inspect processBatchItem5 for offset skew." },
+			rank: item => (item.includes("processBatchItem5") ? 1 : 0.1),
+		});
+		expect(out.steps).toEqual(["outline"]);
+		expect(out.text).toContain("export function processBatchItem0");
+		expect(out.text).toContain("export function processBatchItem23");
 	});
 });

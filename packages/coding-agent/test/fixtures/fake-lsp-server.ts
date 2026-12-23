@@ -112,6 +112,7 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 				processId,
 				initializationOptions,
 				rootUri,
+				env: { VIRTUAL_ENV: process.env.VIRTUAL_ENV ?? null, PATH: process.env.PATH ?? null },
 				didOpen: { ...didOpen },
 				didChange: didChangeSnapshot,
 				didClose: [...didClose],

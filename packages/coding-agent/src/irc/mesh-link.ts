@@ -97,9 +97,10 @@ export class AgentMesh {
 	constructor(projectDir: string, session: AgentSession) {
 		this.#projectDir = projectDir;
 		this.#session = session;
-		// A rename or a switch to another session retitles this instance for its peers.
+		// A rename, a switch to another session or a `/move` changes what peers see of this instance.
 		this.#unsubscribeSession = [
 			session.sessionManager.onSessionNameChanged(() => this.#schedulePublish()),
+			session.sessionManager.onLocationChanged(() => this.#schedulePublish()),
 			session.registerSessionChangeCallback(() => this.#schedulePublish()),
 		];
 		this.#rejoin();
@@ -278,7 +279,9 @@ export class AgentMesh {
 		if (!this.#tunnel || project === undefined) return;
 		const registry = AgentRegistry.global();
 		const main = registry.get(MAIN_AGENT_ID);
-		const sessionFile = main?.sessionFile ?? null;
+		const sessionManager = this.#session.sessionManager;
+		// The live session, not the registry ref: `/resume`, `/new` and `/move` repoint it without re-registering.
+		const sessionFile = sessionManager.getSessionFile() ?? null;
 		const agents: MeshSubagent[] = [];
 		if (sessionFile) {
 			for (const ref of registry.list()) {
@@ -292,9 +295,12 @@ export class AgentMesh {
 			state: {
 				project,
 				sessionFile,
+				sessionId: sessionManager.getSessionId(),
+				cwd: sessionManager.getCwd(),
 				status: main?.status ?? "unknown",
+				lastActivity: main?.lastActivity,
 				agents,
-				title: this.#session.sessionManager.getSessionName(),
+				title: sessionManager.getSessionName(),
 			},
 		});
 	}

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as authenticators from "../../src/tools/browser/relay/chrome/authenticators";
+import * as natives from "@oh-my-pi/pi-natives";
 import {
 	authenticator,
 	authenticatorSamples,
@@ -148,9 +148,11 @@ describe("authenticatorSamples", () => {
 });
 
 const browser = {
+	id: "chrome",
 	name: "Google Chrome",
 	dir: "/nonexistent",
 	executable: "/nonexistent/chrome",
+	linuxExe: "chrome",
 	keychain: "Chrome Safe Storage",
 	resourceDirs: [],
 } satisfies ChromiumBrowser;
@@ -163,7 +165,7 @@ describe("registerUnpackedExtension", () => {
 	test("writes a loadable record with an authenticator and refreshed super authenticators", async () => {
 		// The profile's authenticators were made on the machine DEVICE names; Chrome reads its id from the host (empty
 		// on Linux), and macOS's encrypted hashes need the login keychain's Chrome Safe Storage key.
-		vi.spyOn(authenticators, "deviceId").mockResolvedValue(DEVICE);
+		vi.spyOn(natives, "chromiumDeviceId").mockReturnValue(DEVICE);
 		vi.spyOn(oscrypt, "encryptString").mockImplementation((_service, data) => data.toString("base64"));
 		await withTempDir(async dir => {
 			const extensionDir = path.join(dir, "extension");

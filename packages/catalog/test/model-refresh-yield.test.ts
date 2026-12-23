@@ -43,7 +43,7 @@ const names = (models: readonly Model[]) => models.map(model => model.name);
 
 /** Temp cache db plus write/read helpers bound to it. */
 async function cacheDb() {
-	const temp = await TempDir.create("@model-refresh-");
+	const temp = await TempDir.create("model-refresh-");
 	const path = temp.join("models.db");
 	return {
 		path,

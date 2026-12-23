@@ -45,6 +45,28 @@ fn present(trace: &RunTrace, options: &Options) -> Value {
 	serde_json::from_str(&trace.presentation_json(options).unwrap()).unwrap()
 }
 
+/// The values `watches` (a JSON array, or absent) bind to `name`, in order.
+fn bound(watches: &Value, name: &str) -> Vec<String> {
+	watches
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|watch| watch["name"] == name)
+		.map(|watch| watch["value"].as_str().unwrap().to_owned())
+		.collect()
+}
+
+/// Per row annotating `name`, the values it shows.
+fn annotations(p: &Value, name: &str) -> Vec<Vec<String>> {
+	p["rows"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|row| bound(&row["annotations"], name))
+		.filter(|values| !values.is_empty())
+		.collect()
+}
+
 fn rows(p: &Value) -> Vec<(String, &Value)> {
 	p["rows"]
 		.as_array()
@@ -432,16 +454,10 @@ async fn executed_script_files_are_drawn_by_their_command() {
 	                    true \"$@\"\nfi\n";
 	let root = tempfile::tempdir().unwrap();
 	let shim = root.path().join("shim");
-	if cfg!(windows) {
-		std::fs::write(&shim, format!("#!/bin/sh\n{SHIM}")).unwrap();
-	} else {
-		std::fs::write(&shim, SHIM).unwrap();
-	}
+	#[cfg(windows)]
+	std::fs::write(&shim, format!("#!/bin/sh\n{SHIM}")).unwrap();
 	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-	}
+	crate::testkit::program::write(&shim, SHIM, 0o755);
 	let shell = Shell::new(None);
 	let command = format!("'{}' --version", shim.display());
 	let trace = run(&shell, &command).await;
@@ -677,6 +693,71 @@ async fn dynamic_local_setter_does_not_invent_binding_ownership_from_function_en
 	let restored: Value =
 		serde_json::from_str(&stored.presentation_json(&Options::default()).unwrap()).unwrap();
 	assert_eq!(live, restored);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_setter_runs_annotate_their_row_once_with_the_latest_value() {
+	let shell = Shell::new(None);
+	let script = "for i in 1 2 3; do native_viz_env=$i true; done; native_viz_g() { \
+	              native_viz_sub=$1; }; (native_viz_g a); (native_viz_g b)";
+	let trace = run(&shell, script).await;
+	let live = present(&trace, &Options::default());
+	assert_eq!(bound(&live["watches"], "native_viz_env"), ["1", "2", "3"], "each run binds anew");
+	assert_eq!(bound(&live["watches"], "native_viz_sub"), ["a", "b"], "each subshell binds anew");
+	assert_eq!(annotations(&live, "native_viz_env"), [["3"]]);
+	assert_eq!(annotations(&live, "native_viz_sub"), [["b"]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_setters_sharing_a_raw_row_keep_their_own_annotations() {
+	let shell = Shell::new(None);
+	let trace = run(&shell, "native_viz_raw=one true; native_viz_raw=two true").await;
+	let raw = present(&trace, &Options { view: View::Raw, ..Options::default() });
+	assert_eq!(annotations(&raw, "native_viz_raw"), [["one", "two"]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_local_bindings_note_their_row_once() {
+	let shell = Shell::new(None);
+	let script = "native_viz_l() { local native_viz_la=$1 native_viz_lb=$1; }; (native_viz_l a); \
+	              (native_viz_l b)";
+	let trace = run(&shell, script).await;
+	let live = present(&trace, &Options::default());
+	assert_eq!(annotations(&live, "native_viz_la"), [["b"]]);
+	assert_eq!(annotations(&live, "native_viz_lb"), [["b"]]);
+	let row = live["rows"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| !bound(&row["annotations"], "native_viz_la").is_empty())
+		.unwrap();
+	let detail = row["detail"].as_str().unwrap();
+	assert_eq!(detail.matches("Local binding identity unavailable").count(), 1, "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undrawn_setter_row_shows_its_latest_binding() {
+	let shell = Shell::new(None);
+	let dir = tempfile::tempdir().unwrap();
+	let lib = dir.path().join("lib.sh");
+	std::fs::write(&lib, "native_viz_src() { native_viz_sv=$1; }\n").unwrap();
+	// Each subshell binds anew; at the root both calls would share one global
+	// binding.
+	let script = format!(". '{}'; (native_viz_src one); (native_viz_src two)", lib.display());
+	let trace = run(&shell, &script).await;
+	let raw = present(&trace, &Options { view: View::Raw, ..Options::default() });
+	let setters: Vec<_> = rows(&raw)
+		.into_iter()
+		.filter(|(_, row)| {
+			row["id"]
+				.as_str()
+				.is_some_and(|id| id.starts_with("setter-"))
+		})
+		.collect();
+	assert_eq!(setters.len(), 1, "{raw}");
+	let (text, row) = &setters[0];
+	assert_eq!(text, "native_viz_sv = two");
+	assert_eq!(bound(&row["annotations"], "native_viz_sv"), ["two"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

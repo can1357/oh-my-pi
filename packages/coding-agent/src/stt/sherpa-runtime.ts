@@ -13,6 +13,30 @@ export const SHERPA_PACKAGE = "sherpa-onnx-node";
 /** Pinned speech runtime version shared by installation and cache paths. */
 export const SHERPA_VERSION = "2.0.3";
 
+/**
+ * `sherpa-onnx-node@2.0.3`'s per-platform optional dependencies, which carry the
+ * native addon; bun installs only the one matching this host.
+ */
+const SHERPA_PLATFORM_PACKAGES = new Set([
+	"sherpa-onnx-darwin-arm64",
+	"sherpa-onnx-darwin-x64",
+	"sherpa-onnx-linux-arm64",
+	"sherpa-onnx-linux-x64",
+	"sherpa-onnx-win-arm64",
+	"sherpa-onnx-win-ia32",
+	"sherpa-onnx-win-x64",
+]);
+
+/**
+ * Packages whose manifests mark the runtime complete: the wrapper plus this host's
+ * native package, so a partial install missing the addon reinstalls instead of
+ * being trusted. Hosts without a published native package probe the wrapper only.
+ */
+function sherpaProbePackages(): string[] {
+	const native = `sherpa-onnx-${process.platform === "win32" ? "win" : process.platform}-${process.arch}`;
+	return SHERPA_PLATFORM_PACKAGES.has(native) ? [SHERPA_PACKAGE, native] : [SHERPA_PACKAGE];
+}
+
 interface SherpaOfflineResult {
 	text?: string;
 }
@@ -89,7 +113,7 @@ export async function loadSherpaRuntime(onPhase?: (phase: RuntimeInstallPhase) =
 	const runtimeDir = await ensureRuntimeInstalled({
 		runtimeDir: path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `sherpa-${SHERPA_VERSION}`),
 		install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
-		probePackage: SHERPA_PACKAGE,
+		probePackage: sherpaProbePackages(),
 		onPhase,
 	});
 	const nodeModules = path.join(runtimeDir, "node_modules");

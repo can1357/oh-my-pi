@@ -155,7 +155,7 @@ describe("cmux run lifetime (#4499)", () => {
 
 describe("cmux screenshot results", () => {
 	it.each([false, true])("saves locally and ignores the daemon path (configured dir: %s)", async configured => {
-		using temp = TempDir.createSync("@omp-cmux-shot-");
+		using temp = TempDir.createSync("omp-cmux-shot-");
 		const png = encodeRawPng(new Uint8Array(3), 1, 1, 3).toBase64();
 		const daemonPath = "/workspace/screenshots/daemon-owned.png";
 		mockCmux({

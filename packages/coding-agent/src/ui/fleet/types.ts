@@ -23,10 +23,24 @@ export interface AgentThread {
 /** A background job's run as a wait card's console shows it. */
 export interface JobRun {
 	readonly status: JobSnapshot["status"];
-	/** What it printed: its output so far while it runs, then its result (a failure's error). */
+	/** The traced shell step for the wait console, never the job's clipped label. */
+	readonly step?: string;
+	/**
+	 * What it printed: its output so far while it runs, then its result (a failure's error); or the
+	 * tail of the pipe or redirected file it writes instead, as the jobs sheet follows it (`source`).
+	 */
 	readonly output: string;
+	/** The pipe (`producer | consumer`) or redirected file `output` comes from; absent for the job's own output. */
+	readonly source?: string;
+
 	readonly exitCode?: number;
 	readonly durationMs: number;
+}
+
+/** Markdown with its fleet references shortened to chips: the text an `md` node draws and its marks, in text order. */
+export interface FleetMentions {
+	readonly text: string;
+	readonly marks: readonly TspSpan[];
 }
 
 export interface FleetView {
@@ -34,8 +48,11 @@ export interface FleetView {
 	status(id: string): TspTrayStatus | undefined;
 	/** Agent `id`'s thread while it is unfolded (reactive). */
 	thread(id: string): AgentThread | undefined;
-	/** The fleet marks of prose `text`: one span per known agent or job name it mentions (reactive). */
-	marks(text: string): readonly TspSpan[] | undefined;
+	/**
+	 * Markdown `text` with each prose `agent://<id>` / `proc://<id>` reference to a known agent or job
+	 * drawn as its chip, the text's own `taken` marks kept (reactive); undefined when it references none.
+	 */
+	mentions(text: string, taken?: readonly TspSpan[]): FleetMentions | undefined;
 	/** Open item `ref` for a mention chip's click (`fleet.thread`): an agent's chat, else its thread. */
 	openMention(ref: string): void;
 	/** Job `id`'s run as the session's job manager holds it now (reactive); undefined once it is gone. */

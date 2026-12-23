@@ -35,7 +35,7 @@ function makeClient(): LspClient {
 		status: "ready",
 		lastActivity: Date.now(),
 		writeQueue: Promise.resolve(),
-		activeProgressTokens: new Set(),
+		activeProgressTokens: new Map(),
 		projectLoaded: Promise.resolve(),
 		resolveProjectLoaded: () => {},
 	};

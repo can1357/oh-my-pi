@@ -4,6 +4,7 @@
  * judgment is spent.
  */
 import * as natives from "@oh-my-pi/pi-natives";
+import { ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { countOccurrences } from "./text";
 
 export interface GrepIndex {
@@ -13,6 +14,8 @@ export interface GrepIndex {
 	perFileKw: Map<string, number[]>;
 	/** Files the walk offered for scanning, including oversized ones. */
 	filesScanned: number;
+	/** The scan budget expired; only batches delivered before it fired are counted. */
+	partial?: boolean;
 }
 
 /** Regex-escape a literal keyword for the native grep alternation. */
@@ -26,6 +29,8 @@ export interface GrepIndexOptions {
 	filesystem: natives.ShellFilesystem;
 	signal?: AbortSignal;
 	timeoutMs?: number;
+	/** Stop indexing early and keep streamed counts, unlike caller cancellation. */
+	budgetMs?: number;
 }
 
 /**
@@ -45,7 +50,8 @@ export async function grepIndex(
 	const index: GrepIndex = { keywords, perFileKw: new Map(), filesScanned: 0 };
 	if (keywords.length === 0) return index;
 	const { perFileKw } = index;
-	const result = await natives.grep({
+	const signal = ptree.combineSignals(options.signal, options.budgetMs);
+	const scan = natives.grep({
 		pattern: keywords.map(escapeRegex).join("|"),
 		path: root,
 		ignoreCase: true,
@@ -53,9 +59,11 @@ export async function grepIndex(
 		gitignore: true,
 		mode: natives.GrepOutputMode.Content,
 		filesystem: options.filesystem,
-		signal: options.signal,
+		signal,
 		timeoutMs: options.timeoutMs,
 		onMatches: matches => {
+			// Native delivery may already have queued another batch on abort.
+			if (signal?.aborted) return;
 			for (const match of matches) {
 				let counts = perFileKw.get(match.path);
 				if (!counts) {
@@ -69,7 +77,13 @@ export async function grepIndex(
 			}
 		},
 	});
-	index.filesScanned = result.filesSearched + (result.skippedOversized ?? 0);
+	try {
+		const result = await untilAborted(signal, scan);
+		index.filesScanned = result.filesSearched + (result.skippedOversized ?? 0);
+	} catch (error) {
+		if (!signal?.aborted || options.signal?.aborted) throw error;
+		index.partial = true;
+	}
 	return index;
 }
 

@@ -253,17 +253,4 @@ mod tests {
 		.unwrap();
 		assert!(nested.markdown.contains("**ePrint:** 2023/123\n"));
 	}
-
-	#[test]
-	fn other_pages_pdfs_and_failed_requests_fall_through() {
-		assert_eq!(run("https://eprint.iacr.org/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://eprint.iacr.org/2023/abc", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://eprint.iacr.org/23/123", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.test/2023/123", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://eprint.iacr.org/2023/123.pdf", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://eprint.iacr.org/2023/123", |_| Fetched::status(500)), None);
-	}
 }

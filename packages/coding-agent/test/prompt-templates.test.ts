@@ -356,6 +356,20 @@ describe("yield_schema", () => {
 	});
 });
 
+describe("subagent working directory prompt", () => {
+	const templatePath = path.resolve(import.meta.dir, "../src/prompts/system/subagent-system-prompt.md");
+
+	test("tells a non-isolated subagent where relative paths resolve; an isolated one gets its tree", async () => {
+		const templateSource = await fs.readFile(templatePath, "utf-8");
+		const shared = prompt.render(templateSource, { agent: "a", worktree: "", cwd: "/repo/main" });
+		expect(shared).toContain("relative paths against `/repo/main`");
+		expect(shared).toContain("Use absolute paths");
+		const isolated = prompt.render(templateSource, { agent: "a", worktree: "/repo/wt", cwd: "/repo/wt" });
+		expect(isolated).toContain("isolated working tree at `/repo/wt`");
+		expect(isolated).not.toContain("# Working Directory");
+	});
+});
+
 describe("subagent peer roster prompt", () => {
 	const templatePath = path.resolve(import.meta.dir, "../src/prompts/system/subagent-system-prompt.md");
 

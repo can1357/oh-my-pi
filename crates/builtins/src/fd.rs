@@ -451,23 +451,26 @@ struct Filter {
 }
 
 impl Filter {
-	/// The walk's verdict on `entry`: kept when it matches; pruned with its
-	/// subtree when an `--ignore-file` ignores it, `--exclude` matches it, it
-	/// holds an `--ignore-contain` name, or it matches under `--prune`.
+	/// The walk's verdict on `entry`: kept when it matches, a matching
+	/// directory's subtree pruned under `--prune`; dropped with its subtree
+	/// when an `--ignore-file` ignores it, `--exclude` matches it, or it holds
+	/// an `--ignore-contain` name.
 	fn decide(&self, worker: &mut Worker<'_>, entry: &Entry<'_>) -> Action {
 		let is_dir = entry.file_type == FileType::Dir;
 		let path = worker.abs(entry);
 		if self.ignored(path, is_dir) || self.excludes.matches(path, &self.base_dir) {
 			return if is_dir { Action::SkipDir } else { Action::Skip };
 		}
-		let target = match_target(path, &self.base_dir, self.full_path);
-		if is_dir && (self.holds_marker(path) || (self.prune && self.matcher.matches(&target))) {
+		if is_dir && self.holds_marker(path) {
 			return Action::SkipDir;
 		}
-		if entry.depth >= self.min_depth && self.accepts(entry, &target) {
-			Action::Continue
-		} else {
+		let target = match_target(path, &self.base_dir, self.full_path);
+		if entry.depth < self.min_depth || !self.accepts(entry, &target) {
 			Action::Skip
+		} else if self.prune && is_dir {
+			Action::Prune
+		} else {
+			Action::Continue
 		}
 	}
 
@@ -1501,6 +1504,35 @@ mod tests {
 		assert_eq!(found(&["--exact", "a.txt"]).await, ["a.txt"]);
 		assert!(found(&["--exact", "A.txt"]).await.is_empty());
 		assert_eq!(found(&["--exact", "-i", "A.TXT"]).await, ["a.txt"]);
+	}
+
+	/// Failure mode: `fd --prune` printed nothing, dropping each matching
+	/// directory instead of listing it and skipping only its contents.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn prune_lists_matching_directories_but_not_their_contents() {
+		let tree = Builder::new().prefix("fd-prune").tempdir().expect("tempdir");
+		for path in ["p/node_modules/dep/node_modules/inner.js", "q/src/node_modules/z.js"] {
+			let path = tree.path().join(path);
+			fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+			fs::write(path, "").expect("write");
+		}
+		let found = async |args: &[&str]| {
+			let (code, capture) = run_async_util::<FdCli>(args, "", tree.path()).await;
+			assert_eq!(code, 0, "{args:?}: {:?}", capture.stderr());
+			let mut lines = capture.out().lines().map(str::to_owned).collect::<Vec<_>>();
+			lines.sort();
+			lines
+		};
+		assert_eq!(found(&["-u", "-t", "d", "--prune", "^node_modules$"]).await, [
+			"p/node_modules/",
+			"q/src/node_modules/"
+		]);
+		// Only a match is pruned: a directory the pattern names but `-t f`
+		// rejects is still searched.
+		assert_eq!(found(&["-u", "-t", "f", "--prune", r"^(node_modules|.*\.js)$"]).await, [
+			"p/node_modules/dep/node_modules/inner.js",
+			"q/src/node_modules/z.js"
+		]);
 	}
 
 	/// `a.txt`, `-dash/c.md`, and `sub/b.tar.gz` under a canonical root, so

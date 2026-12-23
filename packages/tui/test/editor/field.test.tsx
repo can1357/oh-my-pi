@@ -227,6 +227,11 @@ describe("editing", () => {
 		f.press("delete");
 		expect(f.text()).toBe("");
 	});
+	test("paste drops control characters and escape sequences but keeps tabs and newlines", () => {
+		const f = field("editor", "");
+		f.paste("a\tb\x1b[49;5u\r\nc\x07\x1b[31md");
+		expect(f.text()).toBe("a\tb\ncd");
+	});
 	test("rows: up/down keep a column, past the edges go to line start/end", () => {
 		const f = field("editor", "first\nsecond\nx", 14);
 		f.rows(20);

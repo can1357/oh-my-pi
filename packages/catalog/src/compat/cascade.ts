@@ -3,7 +3,7 @@
  * for one structured model target from the compiled rule tree.
  *
  * Faithful port of the o2 reference resolver (`cascade.rs`): rules are
- * conjunctions over `(class, provider, api, upstream, family, revision, models)`; per axis
+ * conjunctions over `(class, provider, api, family, revision, models)`; per axis
  * the matching rule with the greatest `(model-selector exactness,
  * constrained-dimension count, priority)` tuple wins, and an equal-tuple
  * same-axis contest throws {@link AmbiguousOverlapError}. Declaration and
@@ -146,7 +146,6 @@ function indexCompiledRule(compiled: CompiledRule, order: number, layer: number)
 		Number(compiled.class !== undefined) +
 		Number(compiled.providers !== undefined) +
 		Number(compiled.apis !== undefined) +
-		Number(compiled.upstreams !== undefined) +
 		Number(compiled.family !== undefined) +
 		Number(compiled.revision !== undefined) +
 		Number(compiled.models !== undefined);
@@ -298,7 +297,6 @@ function identityKey(target: ResolveTarget): string {
 	return (
 		keyPart(target.provider) +
 		keyPart(target.api) +
-		keyPart(target.upstream) +
 		keyPart(target.class) +
 		keyPart(target.family) +
 		keyPart(target.revision)
@@ -358,11 +356,6 @@ function identityMatches(rule: IndexedRule, prepared: PreparedTarget): boolean {
 	const { compiled } = rule;
 	const { target } = prepared;
 	if (compiled.apis !== undefined && !compiled.apis.includes(target.api)) return false;
-	if (
-		compiled.upstreams !== undefined &&
-		(target.upstream === undefined || !compiled.upstreams.includes(target.upstream))
-	)
-		return false;
 	if (compiled.family !== undefined && compiled.family !== target.family) return false;
 	if (rule.revision !== undefined) {
 		const revision = targetRevision(prepared);
@@ -532,7 +525,6 @@ function targetKey(target: ResolveTarget): string {
 	return (
 		keyPart(target.provider) +
 		keyPart(target.api) +
-		keyPart(target.upstream) +
 		keyPart(target.class) +
 		keyPart(target.family) +
 		keyPart(target.revision) +
@@ -582,6 +574,11 @@ export function resolveCascadeCatalog(target: ResolveTarget): Record<string, unk
 /** One caller-owned catalog assignment, without cloning unrelated policy. */
 export function resolveCascadeCatalogAxis(target: ResolveTarget, axis: string): unknown {
 	return cloneAxisValue(canonicalAxes(target).catalog[axis]);
+}
+
+/** One caller-owned wire assignment, without cloning unrelated policy. */
+export function resolveCascadeWireAxis(target: ResolveTarget, axis: string): unknown {
+	return cloneAxisValue(canonicalAxes(target).wire[axis]);
 }
 
 /** The cached canonical graph is private; every public lookup copies the part it exposes. */

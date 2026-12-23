@@ -74,6 +74,36 @@ export function stringifyJson(value: unknown, space?: string | number): string |
 	}
 }
 
+/**
+ * Characters `JSON.stringify` leaves raw that `str.splitlines()`-style line readers
+ * (Python, httpx `iter_lines`) treat as line breaks: NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR.
+ */
+const JSON_LINE_BREAKERS = /[\u0085\u2028\u2029]/g;
+
+/**
+ * Rewrite U+0085, U+2028 and U+2029 in serialized JSON as `\u` escapes so one JSON
+ * document stays one line for every line reader. JSON emits these characters only
+ * inside string literals, where the escape decodes to the same value. Returns `json`
+ * itself when none is present.
+ */
+export function escapeJsonLineBreakers(json: string): string {
+	return json.replace(JSON_LINE_BREAKERS, char =>
+		char === "\u0085" ? "\\u0085" : char === "\u2028" ? "\\u2028" : "\\u2029",
+	);
+}
+
+/**
+ * Serialize one JSON-lines record (without the trailing newline): `JSON.stringify(value)`
+ * with the line breakers {@link escapeJsonLineBreakers} rewrites. Use for every
+ * newline-delimited JSON stream another process reads, so a tool result containing NEL
+ * cannot split a record for consumers that read lines with `str.splitlines()` semantics.
+ */
+export function stringifyJsonLine(value: unknown): string {
+	const json = JSON.stringify(value);
+	if (json === undefined) throw new TypeError("Value is not JSON-serializable");
+	return escapeJsonLineBreakers(json);
+}
+
 function stableJsonClone(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(stableJsonClone);
 	if (value !== null && typeof value === "object") {

@@ -24,16 +24,19 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
-import { resolveModelReference } from "../identity/reference";
+import { SNAPSHOT_SUFFIX_PATTERN } from "../identity/metrics";
+import { costReference, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
+import { datedCost } from "../pricing";
 import {
 	KIND_API_KINDS,
 	MODEL_KINDS,
+	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
 	type Model,
@@ -69,8 +72,12 @@ import {
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
 import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
+import { bedrockRuntimeReference } from "./amazon-bedrock";
+import { bedrockFoundationName, bedrockProfileName } from "./bedrock-profiles";
+import { ollamaJudgeSpec } from "./ollama";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
+import { readCatalogCopy, writeCatalogCopy } from "./catalog-copy";
 import { getClinePassModelMetadata } from "./cline-pass";
 import type { ModelManagerConfig } from "./descriptor-types";
 import { filterModelsDevCatalogRows } from "./models-dev-policies";
@@ -86,6 +93,13 @@ const MODELS_DEV_URL = "https://catalog.stencil.so/models.json.zstd";
 
 /** Little-endian magic number opening every zstd frame (RFC 8878). */
 const ZSTD_MAGIC = 0xfd2fb528;
+
+/**
+ * Marks a session's first catalog request (value `new`). The server logs one
+ * row per session, so it counts that request's 304 (a copy kept from an
+ * earlier session is still current) in place of the download it saved.
+ */
+const CATALOG_SESSION_HEADER = "Catalog-Session";
 
 const ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 const ANTHROPIC_OAUTH_BETA =
@@ -193,33 +207,70 @@ function fetchRevalidatedWellKnownModelsWithTimeout(
 	return withOpenAICompatibleDiscoveryTimeout(timeoutMs, signal => fetchRevalidatedWellKnownModels(fetchImpl, signal));
 }
 
+/**
+ * Revalidates the session's payload, or on its first request the copy an
+ * earlier session kept; downloads the catalog when neither is current.
+ */
 async function fetchCatalogPayload(
 	fetchImpl: FetchImpl,
 	session: CatalogSession,
 	signal?: AbortSignal,
 ): Promise<unknown> {
+	if (session.hasPayload) {
+		const response = await requestCatalog(fetchImpl, { etag: session.etag, signal });
+		return response.status === 304 ? session.payload : acceptCatalog(session, response);
+	}
+	const copy = await readCatalogCopy();
+	const response = await requestCatalog(fetchImpl, { etag: copy?.etag, sessionStart: true, signal });
+	if (response.status !== 304 || !copy) return acceptCatalog(session, response);
+	try {
+		return keepCatalog(session, await decodeCatalog(copy.body), copy.etag);
+	} catch (error) {
+		logger.debug("models catalog copy unusable; downloading it again", { error: String(error) });
+		return acceptCatalog(session, await requestCatalog(fetchImpl, { signal }));
+	}
+}
+
+function requestCatalog(
+	fetchImpl: FetchImpl,
+	options: { etag?: string | null; sessionStart?: boolean; signal?: AbortSignal },
+): Promise<Response> {
 	const headers: Record<string, string> = {
 		Accept: "application/zstd, application/json",
 		"User-Agent": USER_AGENT,
 	};
-	if (session.hasPayload && session.etag) headers["If-None-Match"] = session.etag;
-	const response = await fetchImpl(MODELS_DEV_URL, { method: "GET", headers, signal });
-	if (response.status === 304 && session.hasPayload) return session.payload;
+	if (options.etag) headers["If-None-Match"] = options.etag;
+	if (options.sessionStart) headers[CATALOG_SESSION_HEADER] = "new";
+	return fetchImpl(MODELS_DEV_URL, { method: "GET", headers, signal: options.signal });
+}
+
+/** Decodes a full catalog response and keeps it for the session and, given an ETag, for later sessions. */
+async function acceptCatalog(session: CatalogSession, response: Response): Promise<unknown> {
 	if (!response.ok) throw new Error(`models catalog fetch failed: ${response.status}`);
-	const bytes = new Uint8Array(await response.arrayBuffer());
-	const isZstd = bytes.length >= 4 && new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
-	const text = new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(bytes) : bytes);
-	const payload: unknown = JSON.parse(text);
+	const body = new Uint8Array(await response.arrayBuffer());
+	const payload = await decodeCatalog(body);
+	const etag = response.headers.get("etag");
+	if (etag) await writeCatalogCopy({ etag, body });
+	return keepCatalog(session, payload, etag);
+}
+
+function keepCatalog(session: CatalogSession, payload: unknown, etag: string | null): unknown {
 	session.payload = payload;
-	session.etag = response.headers.get("etag");
+	session.etag = etag;
 	session.hasPayload = true;
 	return payload;
+}
+
+/** Parses a catalog body served zstd-compressed or as plain JSON. */
+async function decodeCatalog(body: Uint8Array): Promise<unknown> {
+	const isZstd = body.length >= 4 && new DataView(body.buffer, body.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
+	return JSON.parse(new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(body) : body));
 }
 
 /** The wire values (any array) that name omp effort tiers, in canonical order; `undefined` when none do. */
 function knownEffortLadder(values: unknown): Effort[] | undefined {
 	if (!Array.isArray(values)) return undefined;
-	const ladder = THINKING_EFFORTS.filter(effort => values.includes(effort));
+	const ladder = STANDARD_EFFORTS.filter(effort => values.includes(effort));
 	return ladder.length > 0 ? ladder : undefined;
 }
 
@@ -387,11 +438,17 @@ function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record
 	};
 }
 
+/** Input modalities from a `/v1/models` row's `capabilities`. */
+function anthropicInputCapabilities(capabilities: unknown): ("text" | "image")[] {
+	const imageInput = isRecord(capabilities) ? capabilities.image_input : undefined;
+	return isRecord(imageInput) && imageInput.supported === true ? ["text", "image"] : ["text"];
+}
+
 function buildAnthropicReferenceMap(
 	modelsDevModels: readonly ModelSpec<"anthropic-messages">[],
 ): Map<string, ModelSpec<"anthropic-messages">> {
 	const merged = new Map(modelsDevModels.map(model => [model.id, model]));
-	// /v1/models carries no token limits: bundled metadata stays canonical; models.dev fills new ids.
+	// Bundled metadata stays canonical; models.dev fills new ids.
 	for (const model of getBundledModels("anthropic")) {
 		if (model.api === "anthropic-messages") merged.set(model.id, toModelSpec(model as Model<"anthropic-messages">));
 	}
@@ -496,11 +553,14 @@ function normalizeOllamaBaseUrl(baseUrl?: string): string {
 	return toAnthropicDiscoveryBaseUrl(normalizeAnthropicBaseUrl(baseUrl, "http://127.0.0.1:11434"));
 }
 
+/** A local Ollama row: a chat model, or a decision model served as a judge. */
+type OllamaModelSpec = ModelSpec<"openai-responses"> | ModelSpec<"ollama-systemone">;
+
 async function fetchOllamaNativeModels(
 	baseUrl: string,
 	resolveMetadata: (modelId: string) => Promise<OllamaResolvedMetadata>,
 	fetchImpl: FetchImpl = discoveryFetch(),
-): Promise<ModelSpec<"openai-responses">[] | null> {
+): Promise<OllamaModelSpec[] | null> {
 	let response: Response;
 	try {
 		response = await fetchImpl(`${withoutV1Suffix(baseUrl)}/api/tags`, {
@@ -513,11 +573,11 @@ async function fetchOllamaNativeModels(
 	if (!response.ok) return null;
 	const payload = (await response.json()) as { models?: Array<{ name?: string; model?: string }> };
 	const resolved = await Promise.all(
-		(payload.models ?? []).map(async (entry): Promise<ModelSpec<"openai-responses"> | null> => {
+		(payload.models ?? []).map(async (entry): Promise<OllamaModelSpec | null> => {
 			const id = entry.model ?? entry.name;
 			if (!id) return null;
 			const metadata = await resolveMetadata(id);
-			return {
+			const model: ModelSpec<"openai-responses"> = {
 				id,
 				name: entry.name ?? id,
 				api: "openai-responses",
@@ -529,10 +589,11 @@ async function fetchOllamaNativeModels(
 				contextWindow: metadata.contextWindow,
 				maxTokens: metadata.maxTokens,
 			};
+			return metadata.capabilities?.includes("decision") ? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl)) : model;
 		}),
 	);
 	return resolved
-		.filter((m): m is ModelSpec<"openai-responses"> => m !== null)
+		.filter((m): m is OllamaModelSpec => m !== null)
 		.sort((left, right) => left.id.localeCompare(right.id));
 }
 
@@ -634,6 +695,12 @@ export interface ProviderConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** Fetch for the shared models.dev catalog; defaults to `fetch`. Kept apart so a provider-scoped proxy stays off it. */
+	catalogFetch?: FetchImpl;
+}
+
+function catalogFetchOf(config: ProviderConfig | undefined): FetchImpl | undefined {
+	return config?.catalogFetch ?? config?.fetch;
 }
 type SimpleProviderConfig = ProviderConfig & { headers?: SimpleProviderDiscoveryHeaders };
 
@@ -725,7 +792,7 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 		...((!requireApiKey || apiKey) && {
 			fetchDynamicModels: skipPublishedEffortLadders
 				? fetchModels
-				: async () => applyPublishedEffortLadders(await fetchModels(), providerId, config?.fetch),
+				: async () => applyPublishedEffortLadders(await fetchModels(), providerId, catalogFetchOf(config)),
 		}),
 	};
 }
@@ -1280,7 +1347,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image")[] =
+	const input: ("text" | "image" | "audio")[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -1310,11 +1377,19 @@ function mapCoralbricksModel(
 	};
 }
 
-/** CoralBricks: `/v1/models` is key-protected; with a key, live rows are authoritative over the bundle. */
-export function coralbricksModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+/**
+ * CoralBricks: `/v1/models` is key-protected; with a key, live rows are
+ * authoritative over the bundle. The subscription plan shares the gateway and
+ * mapping, so it reuses this manager under its own provider id and cache
+ * namespace.
+ */
+export function coralbricksModelManagerOptions(
+	config?: ProviderConfig,
+	providerId: "coralbricks" | "coralbricks-subscription" = "coralbricks",
+): ModelManagerOptions<"openai-completions"> {
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
-		providerId: "coralbricks",
+		providerId,
 		defaultBaseUrl: CORALBRICKS_BASE_URL,
 		config,
 		requireApiKey: true,
@@ -1508,7 +1583,7 @@ function createSiliconFlowModelManagerOptions(
 				});
 				const modelsDevReferences = createModelsDevReferenceMap<"openai-completions">(
 					await withOpenAICompatibleDiscoveryTimeout(5_000, signal =>
-						loadModelsDevModels([descriptor], config?.fetch, signal),
+						loadModelsDevModels([descriptor], catalogFetchOf(config), signal),
 					),
 				);
 				return fetchOpenAICompatibleModels({
@@ -1619,7 +1694,7 @@ async function fetchFireworksServerlessModels(
 	config?: ProviderConfig,
 ): Promise<ModelSpec<"openai-completions">[] | null> {
 	// Both loaders share one in-flight models.dev request.
-	const fetch = config?.fetch;
+	const fetch = catalogFetchOf(config);
 	const [modelsDevReferences, fireworksRows] = await Promise.all([
 		loadModelsDevReferences<"openai-completions">(fetch),
 		loadModelsDevModels(FIREWORKS_MODELS_DEV_DESCRIPTORS, fetch),
@@ -1742,6 +1817,124 @@ export function fireworksModelManagerOptions(config?: ProviderConfig): ModelMana
 /** Fire Pass `fpk_…` keys do not authorize `/v1/models`, so the bundled catalog is canonical. */
 export function firepassModelManagerOptions(_config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	return { providerId: "firepass" };
+}
+
+/** `/v1/serverless/models` prices a row per SKU, in USD per 1M tokens; undefined when the row lists no token price. */
+function fireworksSkuCost(pricing: unknown): TokenCost | undefined {
+	if (!Array.isArray(pricing)) return undefined;
+	const cost: TokenCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	for (const price of pricing) {
+		if (!isRecord(price)) continue;
+		const amount = toNumber(price.amount) ?? 0;
+		if (price.sku === "LLM input tokens (uncached)") cost.input = amount;
+		else if (price.sku === "LLM input tokens (cached)") cost.cacheRead = amount;
+		else if (price.sku === "LLM output tokens") cost.output = amount;
+	}
+	return cost.input > 0 || cost.output > 0 ? cost : undefined;
+}
+
+/** Id suffix of each Nexus serving lane → its label. Lane rows reuse the base model's display name. */
+const FIREWORKS_NEXUS_LANES: Readonly<Record<string, string>> = {
+	ultrafast: "Ultrafast",
+	fast: "Fast",
+	flex: "Flex",
+	us: "US",
+};
+
+/**
+ * The models the key's plan may call (Pro/Team: the `auto` router; Ultra/Enterprise:
+ * open models and their serving lanes too). A lane with its own router id is its own
+ * model; Priority is a request flag, so its row folds into the row sharing its id.
+ */
+async function fetchFireworksNexusModels(
+	baseUrl: string,
+	apiKey: string,
+	referenceFor: (id: string) => ModelSpec<"openai-completions"> | undefined,
+	fetch: FetchImpl | undefined,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	const origin = URL.parse(baseUrl)?.origin;
+	if (!origin) return null;
+	const priority = new Map<string, { model: ModelSpec<"openai-completions">; cost: TokenCost | undefined }>();
+	const models = await fetchOpenAICompatibleModels({
+		api: "openai-completions",
+		provider: "fireworks-nexus",
+		baseUrl: `${origin}/v1/serverless`,
+		apiKey,
+		fetch,
+		mapModel: (entry: OpenAICompatibleModelRecord & Record<string, unknown>, defaults) => {
+			// Nexus plans get 403 on the spot lanes (`spot`, `flex-spot`).
+			if (typeof entry.serverless_mode === "string" && entry.serverless_mode.endsWith("spot")) return null;
+			// Embedding, rerank and media rows cannot run on `/chat/completions`.
+			if (Array.isArray(entry.output_modalities) && !entry.output_modalities.includes("text")) return null;
+			const wireId = typeof entry.usage_identifier === "string" ? entry.usage_identifier : defaults.id;
+			const id = toFireworksPublicModelId(wireId);
+			if (isExcludedModel("fireworks-nexus", id)) return null;
+
+			const suffix = id.slice(id.lastIndexOf("-") + 1);
+			const lane = Object.hasOwn(FIREWORKS_NEXUS_LANES, suffix) ? FIREWORKS_NEXUS_LANES[suffix] : undefined;
+			const baseId = lane ? id.slice(0, -suffix.length - 1) : id;
+			const ownReference = referenceFor(id) ?? referenceFor(baseId);
+			// A dated snapshot has its undated model's capabilities, but must not take its name.
+			const reference = ownReference ?? referenceFor(baseId.replace(SNAPSHOT_SUFFIX_PATTERN, ""));
+			const name = toModelName(entry.display_name, ownReference?.name ?? id);
+			const cost = fireworksSkuCost(entry.pricing);
+			const model: ModelSpec<"openai-completions"> = {
+				...defaults,
+				id,
+				...(wireId !== id && { requestModelId: wireId }),
+				name: lane && !name.endsWith(lane) && !name.endsWith(`(${lane})`) ? `${name} (${lane})` : name,
+				baseUrl,
+				// The list has no reasoning bit; an unknown model must not get a made-up effort ladder.
+				reasoning: reference?.reasoning ?? false,
+				input: Array.isArray(entry.input_modalities)
+					? entry.input_modalities.includes("image")
+						? ["text", "image"]
+						: ["text"]
+					: (reference?.input ?? defaults.input),
+				cost: cost ?? reference?.cost ?? defaults.cost,
+				contextWindow: toPositiveNumber(entry.context_length, reference?.contextWindow ?? null),
+				maxTokens: reference?.maxTokens ?? null,
+				...(reference?.tokenizer && { tokenizer: reference.tokenizer }),
+				...(toBoolean(entry.supports_tools) === false && { supportsTools: false }),
+			};
+			if (entry.service_tier !== "priority") return model;
+			priority.set(id, { model, cost });
+			return null;
+		},
+	});
+	if (!models) return null;
+	for (const model of models) {
+		const lane = priority.get(model.id);
+		if (!lane) continue;
+		priority.delete(model.id);
+		model.serviceTiers = ["priority"];
+		if (lane.cost && model.cost.input > 0) {
+			model.serviceTierCost = { priority: lane.cost.input / model.cost.input };
+		}
+	}
+	// A model served on Priority alone is already listed at its Priority price.
+	for (const { model } of priority.values()) models.push({ ...model, serviceTiers: ["priority"] });
+	return models;
+}
+
+export function fireworksNexusModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("fireworks-nexus")!;
+	const staticModels = seedModels<"openai-completions">("fireworks-nexus");
+	const referenceFor = createReferenceResolver(() => {
+		const references = createBundledReferenceMap<"openai-completions">("fireworks");
+		for (const seed of staticModels) references.set(seed.id, seed);
+		return references;
+	});
+	return {
+		providerId: "fireworks-nexus",
+		staticModels,
+		dynamicModelsAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("fireworks-nexus", { apiKey, baseUrl }),
+		...(apiKey && {
+			fetchDynamicModels: () => fetchFireworksNexusModels(baseUrl, apiKey, referenceFor, config?.fetch),
+		}),
+	};
 }
 
 const CLINEPASS_FALLBACK_CONTEXT_WINDOW = 128_000;
@@ -1868,15 +2061,16 @@ function buildClinePassSubscriptionModel(
 	const baseLimitsAreFallback =
 		base.contextWindow === CLINEPASS_FALLBACK_CONTEXT_WINDOW && base.maxTokens === CLINEPASS_FALLBACK_MAX_TOKENS;
 	if (upstream) {
+		const cost = costReference(id, upstream)?.cost ?? base.cost;
 		// Known to the bundle with real limits: overlay the list price only; otherwise enrich fully.
 		return references.has(id) && !baseLimitsAreFallback
-			? { ...base, cost: upstream.cost }
+			? { ...base, cost }
 			: {
 					...base,
 					name: references.has(id) ? base.name : upstream.name,
 					reasoning: upstream.reasoning,
 					input: upstream.input,
-					cost: upstream.cost,
+					cost,
 					contextWindow: upstream.contextWindow,
 					maxTokens: upstream.maxTokens,
 					...(upstream.reasoning ? {} : { thinking: undefined }),
@@ -2082,8 +2276,14 @@ export function mistralModelManagerOptions(config?: ProviderConfig): ModelManage
 		},
 	});
 }
-const OPENCODE_ZEN_BASE_PATH = "https://opencode.ai/zen";
+/** OpenCode Console (formerly Zen) pay-as-you-go gateway; the legacy `/zen` path is superseded. */
+const OPENCODE_ZEN_BASE_PATH = "https://opencode.ai/inference";
 const OPENCODE_ZEN_GOOGLE_BASE_URL = "https://opencode.ai/inference/google/v1beta";
+
+/** Console's System One endpoint under an OpenCode base path (`/inference` → `/inference/systemone`). */
+function openCodeSystemOneBaseUrl(basePath: string): string {
+	return `${basePath}/systemone`;
+}
 
 function withoutV1Suffix(url: string): string {
 	return url.endsWith("/v1") ? url.slice(0, -3) : url;
@@ -2158,7 +2358,7 @@ function openCodeModelManagerOptions(
 			...(providerId === "opencode-zen" ? OPENCODE_ZEN_CACHE_MIGRATION_MODEL_IDS : []),
 		],
 		modelsDev: {
-			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(config?.fetch),
+			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(catalogFetchOf(config)),
 			map: payload => {
 				if (!isRecord(payload)) return [];
 				return mapModelsDevToModels(payload, OPENCODE_MODELS_DEV_DESCRIPTORS)
@@ -2187,12 +2387,14 @@ function openCodeModelManagerOptions(
 								...defaults,
 								name,
 								api: "typesafe",
-								baseUrl: basePath,
+								baseUrl: openCodeSystemOneBaseUrl(basePath),
 								kind: "judge",
 								reasoning: false,
 								supportsTools: false,
 							};
 						}
+						// Media, speech, embedding, and realtime rows answer only on their own endpoints.
+						if (typeof entry.type === "string" && entry.type !== "chat") return null;
 						const api = resolveApi(defaults.id, defaults.api);
 						const baseUrl = openCodeBaseUrlForApi(api, basePath);
 						const lineage = museSparkLineageSpec(defaults.id);
@@ -2224,9 +2426,13 @@ function openCodeModelManagerOptions(
 				});
 				if (!discovered) return null;
 				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.
-				const seeds = seedModels(providerId).map(seed =>
-					seed.baseUrl === defaultBasePath ? { ...seed, baseUrl: basePath } : seed,
-				);
+				const defaultSystemOne = openCodeSystemOneBaseUrl(defaultBasePath);
+				// Chat seeds only fill the bundle: the live listing decides which chat models are served.
+				const seeds = seedModels(providerId)
+					.filter(seed => seed.api === "typesafe")
+					.map(seed =>
+						seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
+					);
 				const seedIds = new Set(seeds.map(seed => seed.id));
 				return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
 			},
@@ -2242,7 +2448,9 @@ export function opencodeGoModelManagerOptions(config?: ProviderConfig): ModelMan
 	return openCodeModelManagerOptions("opencode-go", config);
 }
 
-export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-responses"> {
+export function ollamaModelManagerOptions(
+	config?: ProviderConfig,
+): ModelManagerOptions<"openai-responses" | "ollama-systemone"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = normalizeOllamaBaseUrl(config?.baseUrl);
 	const references = createBundledReferenceMap<"openai-responses">("ollama");
@@ -2269,8 +2477,8 @@ export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManager
 				fetch: config?.fetch,
 			});
 			if (openAiCompatible && openAiCompatible.length > 0) {
-				await Promise.all(
-					openAiCompatible.map(async model => {
+				return Promise.all(
+					openAiCompatible.map(async (model): Promise<OllamaModelSpec> => {
 						const metadata = await resolveMetadata(model.id);
 						model.contextWindow = metadata.contextWindow;
 						if (metadata.reasoning !== undefined) {
@@ -2279,9 +2487,11 @@ export function ollamaModelManagerOptions(config?: ProviderConfig): ModelManager
 							model.thinking = undefined;
 						}
 						if (metadata.input) model.input = metadata.input;
+						return metadata.capabilities?.includes("decision")
+							? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl))
+							: model;
 					}),
 				);
-				return openAiCompatible;
 			}
 			const nativeFallback = await fetchOllamaNativeModels(baseUrl, resolveMetadata, config?.fetch);
 			return nativeFallback && nativeFallback.length > 0 ? nativeFallback : openAiCompatible;
@@ -2383,9 +2593,11 @@ export function fetchOpenRouterChatModels(
 				},
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
-				...(!params.includes("tool_choice") && {
-					compat: { ...baseModel.compat, supportsToolChoice: false },
-				}),
+				compat: {
+					...baseModel.compat,
+					...(!params.includes("tool_choice") && { supportsToolChoice: false }),
+					samplingParameters: SAMPLING_PARAMETER_NAMES.filter(parameter => params.includes(parameter)),
+				},
 			};
 		},
 		fetch: options.fetch,
@@ -3206,15 +3418,50 @@ function museSparkLineageSpec(id: string): ModelSpec<"openai-responses"> | undef
 	return { ...lineage, id, name: contributor ? `Muse Spark ${revision} (C)` : `Muse Spark ${revision}` };
 }
 
-const BEDROCK_MANTLE_BASE_URL = "https://bedrock-mantle.{region}.api.aws/openai/v1";
+const BEDROCK_MANTLE_APIS = ["anthropic-messages", "openai-completions", "openai-responses"] as const;
+/** Mantle's endpoint per wire; `api-routes` in `runtime/behavior.kdl` picks each model's wire. */
+const BEDROCK_MANTLE_BASE_URLS: Record<(typeof BEDROCK_MANTLE_APIS)[number], string> = {
+	"anthropic-messages": "https://bedrock-mantle.{region}.api.aws/anthropic",
+	"openai-completions": "https://bedrock-mantle.{region}.api.aws/v1",
+	"openai-responses": "https://bedrock-mantle.{region}.api.aws/openai/v1",
+};
 const BEDROCK_MANTLE_MODEL_BY_ID = new Map(
 	seedModels<"openai-responses">("bedrock-mantle").map(model => [model.id, model]),
 );
 
-export function bedrockMantleModelManagerOptions(
-	config: ModelManagerConfig = {},
-): ModelManagerOptions<"openai-responses"> {
-	const discoveryBaseUrl = (config.baseUrl ?? BEDROCK_MANTLE_BASE_URL).replace(/\/openai\/v1\/?$/, "/v1");
+/**
+ * Mantle `/v1/models` rows carry only ids. Mantle is a second front door to
+ * Bedrock's own models and rates, so an id without a Mantle seed borrows the
+ * intrinsic facts (name, modalities, limits, price) of the same foundation
+ * model's Bedrock Runtime row; wire policy (thinking, caching) re-derives for
+ * the Mantle route. Ids Bedrock Runtime does not list stay unpriced, not free.
+ */
+function mapBedrockMantleModel(entry: OpenAICompatibleModelRecord, defaults: ModelSpec<Api>): ModelSpec<Api> | null {
+	// The roster also lists models the account cannot invoke (`status: "unavailable"`).
+	if (entry.status !== undefined && entry.status !== "available") return null;
+	const api = routedApi("bedrock-mantle", defaults.id, BEDROCK_MANTLE_APIS);
+	if (!api) return null;
+	const routed: ModelSpec<Api> = { ...defaults, api, baseUrl: BEDROCK_MANTLE_BASE_URLS[api] };
+	const seed = BEDROCK_MANTLE_MODEL_BY_ID.get(defaults.id);
+	if (seed) return mapWithBundledReference(entry, routed, seed);
+	const runtime = bedrockRuntimeReference(defaults.id);
+	if (!runtime) return { ...routed, pricingStatus: "unknown" };
+	return {
+		...routed,
+		name: bedrockFoundationName(runtime.name),
+		reasoning: runtime.reasoning,
+		input: runtime.input,
+		cost: runtime.cost,
+		contextWindow: runtime.contextWindow,
+		maxTokens: runtime.maxTokens,
+	};
+}
+
+export function bedrockMantleModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
+	const discoveryBaseUrl = (config.baseUrl ?? BEDROCK_MANTLE_BASE_URLS["openai-responses"]).replace(
+		/\/openai\/v1\/?$/,
+		"/v1",
+	);
 	return {
 		providerId: "bedrock-mantle",
 		staticModels: seedModels<"openai-responses">("bedrock-mantle"),
@@ -3222,17 +3469,12 @@ export function bedrockMantleModelManagerOptions(
 		dynamicModelsAuthoritative: true,
 		...(config.authenticated && {
 			fetchDynamicModels: () =>
-				fetchOpenAICompatibleModels({
-					api: "openai-responses",
+				fetchOpenAICompatibleModels<Api>({
+					api: "openai-completions",
 					provider: "bedrock-mantle",
 					baseUrl: discoveryBaseUrl,
 					fetch: config.fetch,
-					mapModel: (entry, defaults) =>
-						mapWithBundledReference(
-							entry,
-							{ ...defaults, baseUrl: BEDROCK_MANTLE_BASE_URL },
-							BEDROCK_MANTLE_MODEL_BY_ID.get(defaults.id),
-						),
+					mapModel: mapBedrockMantleModel,
 				}),
 		}),
 	};
@@ -3386,10 +3628,11 @@ function parseWireEfforts(value: unknown): Effort[] {
 		: [];
 }
 
-/** ai& rows carry capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
+/** ai& rows carry a blurb, capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
 function mapAiandModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
 ): ModelSpec<"openai-completions"> {
 	const capabilities: unknown[] = Array.isArray(entry.capabilities) ? entry.capabilities : [];
 	const reasoning = Array.isArray(entry.capabilities) ? capabilities.includes("reasoning") : defaults.reasoning;
@@ -3408,7 +3651,8 @@ function mapAiandModel(
 	const usd = typeof entry.currency !== "string" || entry.currency === "usd";
 	return {
 		...defaults,
-		name: description ?? toModelName(entry.name, defaults.name),
+		name: toModelName(entry.name, reference?.name ?? defaults.name),
+		...(description && { description }),
 		reasoning,
 		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],
 		cost: {
@@ -3800,7 +4044,7 @@ function getLiteLLMMetadataValue(entry: LiteLLMRichModelEntry, key: string): unk
 function getLiteLLMEffortLevels(entry: LiteLLMRichModelEntry): LiteLLMEffortLevels | undefined {
 	const levels = getLiteLLMMetadataValue(entry, "reasoning_effort_levels");
 	if (!Array.isArray(levels) || levels.length === 0) return undefined;
-	return { efforts: THINKING_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
+	return { efforts: STANDARD_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
 }
 
 /**
@@ -3961,20 +4205,23 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		? supportedOpenAIParams.some(param => ["tools", "tool_choice", "functions", "function_call"].includes(param))
 		: undefined;
 	const supportsTools = reportedFunctionCalling ?? reportedToolParams ?? reference?.supportsTools;
-	// Only provider-independent effort hints come from the reference: it resolves against the global
-	// catalog, so a colliding proxy alias must not inherit another provider's transport compat (#9938).
+	// Only effort hints come from the reference: it resolves against the global catalog, so a
+	// colliding proxy alias must not inherit another provider's transport compat (#9938). The effort
+	// map travels with the inherited ladder; whether `reasoning_effort` is sent at all is a host
+	// contract, so only a same-provider reference lends that.
 	const referenceCompat = reference?.compat as OpenAICompat | undefined;
+	const sameProviderCompat = reference?.provider === options.provider ? referenceCompat : undefined;
 	const compat: OpenAICompat = {
 		supportsStore: false,
 		supportsDeveloperRole: false,
 		...(supportedOpenAIParams !== undefined
 			? { supportsReasoningEffort: supportedOpenAIParams.includes("reasoning_effort") }
-			: referenceCompat?.supportsReasoningEffort !== undefined
-				? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort }
+			: sameProviderCompat?.supportsReasoningEffort !== undefined
+				? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
 				: {}),
 		...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
-		...(referenceCompat?.omitReasoningEffort !== undefined
-			? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
+		...(sameProviderCompat?.omitReasoningEffort !== undefined
+			? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
 			: {}),
 		// The deployment's own vision declaration outranks id-keyed text-only class guards (#11982).
 		...(supportsVision === true ? { stripImageInput: false } : {}),
@@ -4003,7 +4250,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 			thinking: reference?.thinking,
 			cost:
 				reportedCost.input === undefined && reportedCost.output === undefined
-					? (reference?.cost ?? UNKNOWN_PROXY_COST)
+					? (costReference(id, reference)?.cost ?? UNKNOWN_PROXY_COST)
 					: { ...UNKNOWN_PROXY_COST, ...reportedCost },
 			...(supportsTools !== undefined ? { supportsTools } : {}),
 			compat: compat as ModelSpec<TApi>["compat"],
@@ -4350,7 +4597,7 @@ export function litellmModelManagerOptions(config?: ProviderConfig): ModelManage
 		cacheProviderId: resolveModelCacheProviderId("litellm", { apiKey, baseUrl }),
 		// Authenticated /v1/models is the selectable roster; management endpoints only add metadata for those ids.
 		fetchDynamicModels: async () => {
-			const modelsDevReferences = await loadModelsDevReferences<Api>(config?.fetch);
+			const modelsDevReferences = await loadModelsDevReferences<Api>(catalogFetchOf(config));
 			const resolveReference = createReferenceResolver(modelsDevReferences);
 			const scopedModels = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
@@ -4497,37 +4744,139 @@ function copilotTierContextMax(tier: unknown): number | undefined {
 }
 
 /**
- * Only models the account can select: `policy.state: "disabled"` blocks (#16199), while
- * `model_picker_enabled: false` does not (opencode#57955); only `type: "chat"` rows are usable.
+ * What a Copilot `/models` row serves the account, or `undefined` when it is unusable:
+ * `policy.state: "disabled"` blocks (#16199), while `model_picker_enabled: false` does not
+ * (opencode#57955). `type: "chat"` (or untyped) rows are chat models and `type: "decisions"`
+ * rows judges; other types (embeddings) are skipped.
  */
-function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
-	if (isRecord(entry.policy) && entry.policy.state === "disabled") return false;
+function copilotModelKind(entry: OpenAICompatibleModelRecord): "chat" | "judge" | undefined {
+	if (isRecord(entry.policy) && entry.policy.state === "disabled") return undefined;
 	const type = isRecord(entry.capabilities) ? entry.capabilities.type : undefined;
-	return typeof type !== "string" || type === "chat";
+	if (typeof type !== "string" || type === "chat") return "chat";
+	return type === "decisions" ? "judge" : undefined;
+}
+
+/** Round per-1M token USD costs to 9 decimal places to avoid binary-float drift and `-0`. */
+function roundCopilotCost(value: number): number {
+	return Math.round(value * 1e9) / 1e9 || 0;
+}
+
+/** Convert a Copilot `token_prices` figure (cents per `batch_size` tokens, default 1M) to USD per 1M tokens. */
+function copilotPriceToPerMillion(price: number, batchSize: number | undefined): number {
+	const raw =
+		batchSize === undefined || batchSize === 1_000_000 ? price / 100 : (price * 1_000_000) / (batchSize * 100);
+	return roundCopilotCost(raw);
 }
 
 /**
- * Price a Copilot tier (hundredths of a dollar per 1M tokens). Omitted cache legs are unknown, not free:
- * they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
+ * Price a Copilot tier (hundredths of a dollar per `batch_size` tokens, default 1M).
+ * `batch_size <= 0` marks an unpriced sentinel row (e.g. `gpt-5.4-nano`, legacy `gpt-4o`) and
+ * returns `undefined` so the bundled/reference price survives. Omitted cache legs are unknown,
+ * not free: they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
  */
 function copilotTierCost(
 	tier: unknown,
 	inherited: ModelSpec<Api>["cost"],
 	scaleCacheWithInput: boolean,
-): ModelSpec<Api>["cost"] | undefined {
+	batchSize: number | undefined,
+): TokenCost | undefined {
+	if (batchSize !== undefined && batchSize <= 0) return undefined;
 	if (!isRecord(tier)) return undefined;
 	const inputPrice = toNumber(tier.input_price);
 	const outputPrice = toNumber(tier.output_price);
-	const cachePrice = toNumber(tier.cache_price);
+	const cacheReadPrice = toNumber(tier.cache_read_price) ?? toNumber(tier.cache_price);
+	const cacheWritePrice = toNumber(tier.cache_write_price);
 	if (inputPrice === undefined || outputPrice === undefined) return undefined;
-	const input = inputPrice / 100;
+	const input = copilotPriceToPerMillion(inputPrice, batchSize);
 	const ratio = scaleCacheWithInput && inherited.input > 0 ? input / inherited.input : 1;
 	return {
 		input,
-		output: outputPrice / 100,
-		cacheRead: cachePrice !== undefined ? cachePrice / 100 : inherited.cacheRead * ratio,
-		cacheWrite: inherited.cacheWrite * ratio,
+		output: copilotPriceToPerMillion(outputPrice, batchSize),
+		cacheRead:
+			cacheReadPrice !== undefined
+				? copilotPriceToPerMillion(cacheReadPrice, batchSize)
+				: roundCopilotCost(inherited.cacheRead * ratio),
+		cacheWrite:
+			cacheWritePrice !== undefined
+				? copilotPriceToPerMillion(cacheWritePrice, batchSize)
+				: roundCopilotCost(inherited.cacheWrite * ratio),
 	};
+}
+
+/**
+ * Wrap a Copilot list-price card with its `billing.promo` discount and expiry timestamp so
+ * active sessions bill the promo rate now and automatically revert to list price after `ends_at`.
+ */
+function applyCopilotPromo(cost: TokenCost, promo: unknown): ModelSpec<Api>["cost"] {
+	if (!isRecord(promo)) return cost;
+	const discountPercent = toNumber(promo.discount_percent);
+	if (discountPercent === undefined || discountPercent <= 0 || discountPercent > 100) return cost;
+	const endsAt = typeof promo.ends_at === "string" ? Date.parse(promo.ends_at) : Number.NaN;
+	if (!Number.isFinite(endsAt)) return cost;
+	const factor = (100 - discountPercent) / 100;
+	const discounted: TokenCost = {
+		input: roundCopilotCost(cost.input * factor),
+		output: roundCopilotCost(cost.output * factor),
+		cacheRead: roundCopilotCost(cost.cacheRead * factor),
+		cacheWrite: roundCopilotCost(cost.cacheWrite * factor),
+	};
+	return datedCost(discounted, [{ effectiveFrom: endsAt, ...cost }]);
+}
+
+/** Preferred request API advertised by Copilot's `supported_endpoints` array, if present. */
+function copilotEndpointApi(entry: OpenAICompatibleModelRecord): Api | undefined {
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : undefined;
+	if (!endpoints || endpoints.length === 0) return undefined;
+	const supported = new Set(endpoints.filter((ep): ep is string => typeof ep === "string"));
+	if (supported.has("/v1/messages")) return "anthropic-messages";
+	if (supported.has("/responses")) return "openai-responses";
+	if (supported.has("/chat/completions")) return "openai-completions";
+	return undefined;
+}
+
+/** Judgment API a Copilot decision row's `supported_endpoints` array names, if any. */
+function copilotJudgmentApi(entry: OpenAICompatibleModelRecord): Api | undefined {
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : undefined;
+	if (endpoints?.includes("/v1/decisions")) return "openai-decisions";
+	if (endpoints?.includes("/v1/systemone")) return "typesafe";
+	return undefined;
+}
+
+/**
+ * One Copilot decision row (`capabilities.type: "decisions"`) as a judge on the judgment API its
+ * `supported_endpoints` names, or `null` on a route no judgment wire speaks. The row keeps the
+ * path-less Copilot host discovery used, like chat rows, so provider overrides and per-credential plan hosts apply
+ * unchanged; the `judgment-base-path` rule supplies any route prefix below it.
+ */
+function mapCopilotDecisionModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<Api>,
+	requestBaseUrl: string,
+): ModelSpec<Api> | null {
+	const api = copilotJudgmentApi(entry);
+	if (!api) return null;
+	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const listCost = copilotTierCost(tokenPrices.default, defaults.cost, false, toNumber(tokenPrices.batch_size));
+	const promo = isRecord(entry.billing) ? entry.billing.promo : undefined;
+	return {
+		...defaults,
+		name: typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : defaults.name,
+		api,
+		baseUrl: requestBaseUrl,
+		headers: mergeCopilotApiHeaders(),
+		input: toBoolean(supports.vision) === true ? ["text", "image"] : ["text"],
+		contextWindow: toPositiveNumber(limits.max_context_window_tokens, defaults.contextWindow),
+		cost: listCost && promo ? applyCopilotPromo(listCost, promo) : (listCost ?? defaults.cost),
+		kind: "judge",
+		reasoning: false,
+		supportsTools: false,
+	};
+}
+
+function copilotLongContextLabel(tokens: number): string {
+	return tokens >= 1_000_000 ? `${Math.floor(tokens / 1_000_000)}M` : `${Math.round(tokens / 1_000)}K`;
 }
 
 /**
@@ -4539,6 +4888,7 @@ function createCopilotLongContextVariant(
 	fullContextWindow: number | null,
 	maxTokens: number | null,
 	longContext: unknown,
+	batchSize: number | undefined,
 ): ModelSpec<Api> | undefined {
 	const longContextMax = copilotTierContextMax(longContext);
 	if (longContextMax === undefined || longContextMax <= 0 || fullContextWindow === null || maxTokens === null) {
@@ -4550,7 +4900,7 @@ function createCopilotLongContextVariant(
 		...base,
 		id: `${base.id}-1m`,
 		requestModelId: base.id,
-		name: `${base.name} (1M)`,
+		name: `${base.name} (${copilotLongContextLabel(variantWindow)})`,
 		contextWindow: variantWindow,
 		contextPromotionTarget: undefined,
 	};
@@ -4566,7 +4916,7 @@ function createCopilotLongContextVariant(
 		});
 		return undefined;
 	}
-	const longCost = copilotTierCost(longContext, base.cost, scaleCache);
+	const longCost = copilotTierCost(longContext, base.cost, scaleCache, batchSize);
 	if (longCost) variant.cost = longCost;
 	return variant;
 }
@@ -4581,6 +4931,7 @@ function mapCopilotModel(
 	variants: ModelSpec<Api>[],
 ): ModelSpec<Api> {
 	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
 	const maxPromptTokens = toNumber(limits.max_prompt_tokens);
 	// The total window wins; max_prompt_tokens is only Copilot's prompt budget.
 	const contextWindow =
@@ -4593,19 +4944,36 @@ function mapCopilotModel(
 		toPositiveNumber(limits.max_non_streaming_output_tokens, reference?.maxTokens ?? defaults.maxTokens);
 	const name =
 		typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : (reference?.name ?? defaults.name);
-	const routedApi = apiRouteFor("github-copilot", defaults.id)?.api;
+	// Reviewed KDL routes own known Copilot model families; live `supported_endpoints` applies only when no explicit route matched.
+	const route = apiRouteFor("github-copilot", defaults.id);
+	const routedApi = route && !route.isDefault ? route.api : (copilotEndpointApi(entry) ?? route?.api);
 	const api: Api =
 		routedApi === "anthropic-messages" || routedApi === "openai-responses" ? routedApi : "openai-completions";
-	const supportsVision = toBoolean(nestedRecord(entry, "capabilities", "supports").vision);
+	const supportsVision = toBoolean(supports.vision);
 	const input: ModelSpec<Api>["input"] =
 		supportsVision === true
 			? ["text", "image"]
 			: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
 				? ["text"]
 				: (reference?.input ?? defaults.input);
+	const adaptiveThinking = toBoolean(supports.adaptive_thinking);
+	const maxThinkingBudget = toNumber(supports.max_thinking_budget);
+	const discoveredEfforts = parseWireEfforts(supports.reasoning_effort);
+	const advertisesReasoning =
+		adaptiveThinking === true ||
+		(maxThinkingBudget !== undefined && maxThinkingBudget > 0) ||
+		discoveredEfforts.length > 0;
+	// Real Copilot `/models` rows always include `streaming` or `tool_calls` in `capabilities.supports`;
+	// only unreferenced rows without reasoning flags are marked non-reasoning so reviewed/bundled reasoning
+	// models never lose their KDL thinking ladders when an account omits capability flags.
+	const advertisesCapabilities = supports.streaming !== undefined || supports.tool_calls !== undefined;
 	// Cap the base row to the default price tier (the long tier is the `-1m` sibling); on
 	// tiered legacy rows max_prompt_tokens may be tighter than the billed default (#13912).
-	const { default: defaultTier, long_context: longContext } = nestedRecord(entry, "billing", "token_prices");
+	const billing = isRecord(entry.billing) ? entry.billing : undefined;
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const batchSize = toNumber(tokenPrices.batch_size);
+	const { default: defaultTier, long_context: longContext } = tokenPrices;
+	const multiplier = billing ? toNumber(billing.multiplier) : undefined;
 	const billedDefaultMax = copilotTierContextMax(defaultTier);
 	const tieredPromptBudget = (copilotTierContextMax(longContext) ?? 0) > 0 ? (maxPromptTokens ?? 0) : 0;
 	const defaultContextMax =
@@ -4621,7 +4989,17 @@ function mapCopilotModel(
 		api === "openai-completions"
 			? { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false }
 			: undefined;
-	const served = { api, baseUrl: requestBaseUrl, name, input, contextWindow: defaultTierWindow, maxTokens };
+	const served = {
+		api,
+		baseUrl: requestBaseUrl,
+		name,
+		input,
+		contextWindow: defaultTierWindow,
+		maxTokens,
+		// Re-derived only if the synthesized `-1m` sibling resolves below.
+		contextPromotionTarget: undefined,
+		...(multiplier !== undefined && multiplier >= 0 && { premiumMultiplier: multiplier }),
+	};
 	const unreferencedIdentity =
 		reference === undefined && api === "anthropic-messages"
 			? classifyModel("github-copilot", defaults.id, { lenient: true })
@@ -4647,6 +5025,24 @@ function mapCopilotModel(
 					}),
 				...(completionsCompat && { compat: completionsCompat }),
 			};
+	if (advertisesReasoning) {
+		base.reasoning = true;
+	} else if (advertisesCapabilities && reference === undefined) {
+		base.reasoning = false;
+	}
+	if (discoveredEfforts.length > 0) {
+		const identity = classifyModel("github-copilot", defaults.id, { lenient: true });
+		const reviewedMode =
+			(reference?.provider === "github-copilot" ? base.thinking?.mode : undefined) ??
+			(identity.class !== "unknown"
+				? resolveModelPolicy({ ...base, thinking: undefined }).thinking?.mode
+				: undefined);
+		const mode =
+			reviewedMode ?? (api === "anthropic-messages" && adaptiveThinking === true ? "anthropic-adaptive" : "effort");
+		// Metadata baked for the reference's transport (effort map, routing, budgets) stays only on the
+		// same transport; a different mode starts bare so `buildModel` re-derives it from KDL.
+		base.thinking = { ...(base.thinking?.mode === mode && base.thinking), mode, efforts: discoveredEfforts };
+	}
 	// Cross-provider references carry wire routing (`requestModelId`, effort routing) that
 	// must not transfer; clone `thinking` so the shared reference keeps its routing.
 	if (reference && reference.provider !== "github-copilot") {
@@ -4656,12 +5052,23 @@ function mapCopilotModel(
 			delete base.thinking.effortRouting;
 		}
 	}
-	const defaultCost = copilotTierCost(defaultTier, base.cost, false);
-	if (defaultCost) base.cost = defaultCost;
-	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext);
+	// Price both tiers from undiscounted list prices first so inherited cache legs are never discounted twice.
+	const defaultCost = copilotTierCost(defaultTier, base.cost, false, batchSize);
+	if (defaultCost) {
+		base.cost = defaultCost;
+	} else if (batchSize !== undefined && batchSize <= 0 && reference?.provider !== "github-copilot") {
+		// An unpriced sentinel keeps only Copilot's own bundled price; another host's list price is not a Copilot charge.
+		base.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	}
+	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext, batchSize);
+	const promo = billing?.promo;
+	if (defaultCost && promo) {
+		base.cost = applyCopilotPromo(defaultCost, promo);
+	}
 	if (variant) {
+		if (defaultCost && promo) variant.cost = applyCopilotPromo(variant.cost, promo);
 		variants.push(variant);
-		base.contextPromotionTarget ??= `github-copilot/${variant.id}`;
+		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	}
 	return base;
 }
@@ -4704,17 +5111,23 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 					baseUrl: requestBaseUrl,
 					apiKey,
 					headers: COPILOT_DISCOVERY_HEADERS,
-					mapModel: (entry, defaults) =>
-						isCopilotSelectableModel(entry)
-							? mapCopilotModel(
+					mapModel: (entry, defaults) => {
+						switch (copilotModelKind(entry)) {
+							case "chat":
+								return mapCopilotModel(
 									entry,
 									defaults,
 									resolveReference(defaults.id),
 									getProviderReferences().get(defaults.id),
 									requestBaseUrl,
 									longContextVariants,
-								)
-							: null,
+								);
+							case "judge":
+								return mapCopilotDecisionModel(entry, defaults, requestBaseUrl);
+							default:
+								return null;
+						}
+					},
 					fetch: fetchImpl,
 				});
 				if (models === null) return null;
@@ -4741,28 +5154,40 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 	return {
 		providerId: "anthropic",
 		modelsDev: {
-			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(config?.fetch),
+			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(catalogFetchOf(config)),
 			map: payload => mapAnthropicModelsDev(payload, baseUrl),
 		},
 		...(apiKey && {
 			fetchDynamicModels: async () => {
-				const modelsDevModels = await fetchWellKnownModels(config?.fetch)
+				const modelsDevModels = await fetchWellKnownModels(catalogFetchOf(config))
 					.then(payload => mapAnthropicModelsDev(payload, baseUrl))
 					.catch(() => []);
 				const references = buildAnthropicReferenceMap(modelsDevModels);
+				const bundledIds = new Set(getBundledModels("anthropic").map(model => model.id));
 				return fetchOpenAICompatibleModels({
 					api: "anthropic-messages",
 					provider: "anthropic",
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
-					mapModel: (entry, defaults) => ({
-						...(references.get(defaults.id) ?? defaults),
-						id: defaults.id,
-						name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
-						api: "anthropic-messages",
-						provider: "anthropic",
-						baseUrl,
-					}),
+					mapModel: (entry, defaults) => {
+						// A model released after this build has no reference row, or a partial one, until models.dev completes it.
+						const known = references.get(defaults.id) ?? defaults;
+						return {
+							...known,
+							id: defaults.id,
+							name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
+							api: "anthropic-messages",
+							provider: "anthropic",
+							baseUrl,
+							// A bundled row states its modalities; models.dev may have left them out.
+							input:
+								bundledIds.has(defaults.id) || known.input.includes("image")
+									? known.input
+									: anthropicInputCapabilities(entry.capabilities),
+							contextWindow: known.contextWindow ?? toPositiveNumber(entry.max_input_tokens, null),
+							maxTokens: known.maxTokens ?? toPositiveNumber(entry.max_tokens, null),
+						};
+					},
 					fetch: config?.fetch,
 				});
 			},
@@ -4954,9 +5379,9 @@ function openCodeModelsDevDescriptor(
 
 const OPENCODE_GO_BASE_PATH = "https://opencode.ai/inference/go";
 
-/** OpenCode Go endpoint for one request API; the generator re-bases retained rows with it. */
-export function openCodeGoBaseUrlForApi(api: Api): string {
-	return openCodeBaseUrlForApi(api, OPENCODE_GO_BASE_PATH);
+/** OpenCode Go or Console endpoint for one request API; the generator re-bases retained rows with it. */
+export function openCodeProviderBaseUrlForApi(providerId: "opencode-go" | "opencode-zen", api: Api): string {
+	return openCodeBaseUrlForApi(api, providerId === "opencode-go" ? OPENCODE_GO_BASE_PATH : OPENCODE_ZEN_BASE_PATH);
 }
 
 const COPILOT_BASE_URL = "https://api.githubcopilot.com";
@@ -5053,7 +5478,7 @@ function resolveGoogleVertexApi(modelId: string, raw: ModelsDevModel): { api: Ap
 	return { api: "google-vertex", baseUrl: GOOGLE_VERTEX_BASE_URL };
 }
 
-const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<Effort, number>> = {
+const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<StandardEffort, number>> = {
 	[Effort.Minimal]: 0.1,
 	[Effort.Low]: 0.2,
 	[Effort.Medium]: 0.5,
@@ -5077,9 +5502,9 @@ function buildClinePassThinking(raw: ModelsDevModel, model: ModelSpec<Api>): Thi
 	const scale = Math.min(modelMaxTokens, maximum);
 	return {
 		mode: "budget",
-		efforts: THINKING_EFFORTS,
+		efforts: STANDARD_EFFORTS,
 		effortBudgets: Object.fromEntries(
-			THINKING_EFFORTS.map(effort => [
+			STANDARD_EFFORTS.map(effort => [
 				effort,
 				Math.min(Math.max(Math.floor(scale * CLINEPASS_REASONING_BUDGET_RATIOS[effort]), minimum), maximum),
 			]),
@@ -5113,22 +5538,17 @@ export const MODELS_DEV_PROVIDER_DESCRIPTORS: readonly ModelsDevProviderDescript
 		{
 			// Undrivable SKUs are rule-owned (`runtime/behavior.kdl` exclude-models).
 			filterModel: (id, m) => m.tool_call === true && !isExcludedModel("amazon-bedrock", id),
-			transformModel: (model, modelId, m) => {
-				const crossRegionId = bedrockCrossRegionId(modelId);
-				const bedrockModel: ModelSpec<Api> = {
+			transformModel: (model, modelId) => {
+				const profile = (id: string): ModelSpec<Api> => ({
 					...model,
-					id: crossRegionId,
-					name: toModelName(m.name, crossRegionId),
-				};
+					id,
+					name: bedrockProfileName(id, model.name),
+				});
+				const bedrockModel = profile(bedrockCrossRegionId(modelId));
 				// Bare `anthropic.` ids also get EU and GovCloud (`us-gov.`) geo profiles; without
 				// them GovCloud ids are rejected or misrouted onto commercial geos.
 				if (modelId.split(".", 1)[0] !== "anthropic") return bedrockModel;
-				const displayName = toModelName(m.name, modelId);
-				return [
-					bedrockModel,
-					{ ...bedrockModel, id: `eu.${modelId}`, name: `${displayName} (EU)` },
-					{ ...bedrockModel, id: `us-gov.${modelId}`, name: `${displayName} (GovCloud)` },
-				];
+				return [bedrockModel, profile(`eu.${modelId}`), profile(`us-gov.${modelId}`)];
 			},
 		},
 	),
@@ -5401,7 +5821,7 @@ export function charmHyperModelManagerOptions(config?: ProviderConfig): ModelMan
 				? reasoning.effort_levels.map(level => (isRecord(level) ? level.value : undefined))
 				: [];
 			// `none` is the disable state, not a rung, so it never joins the ladder.
-			const efforts = THINKING_EFFORTS.filter(effort => wireEfforts.includes(effort));
+			const efforts = STANDARD_EFFORTS.filter(effort => wireEfforts.includes(effort));
 			const defaultLevel = efforts.find(effort => effort === reasoning.default_effort_level);
 			const thinking: ThinkingConfig | undefined =
 				efforts.length > 0
@@ -5587,7 +6007,7 @@ function modalThinkingConfig(entry: OpenAICompatibleModelRecord): ThinkingConfig
 	for (const option of entry.reasoning_options) {
 		if (!isRecord(option) || option.type !== "effort" || !Array.isArray(option.values)) continue;
 		const efforts = option.values.filter((value): value is Effort =>
-			THINKING_EFFORTS.some(effort => effort === value),
+			STANDARD_EFFORTS.some(effort => effort === value),
 		);
 		if (efforts.length === 0) continue;
 		const thinking: ThinkingConfig = { mode: "effort", efforts };
@@ -5799,6 +6219,72 @@ function mapArkaneCloudModel(
 	};
 }
 
+function mapNeuralwattModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+): ModelSpec<"openai-completions"> | null {
+	const architecture = isRecord(entry.architecture) ? entry.architecture : {};
+	const outputs = architecture.output_modalities;
+	if (Array.isArray(outputs) && !outputs.includes("text")) return null;
+	const metadata = isRecord(entry.metadata) ? entry.metadata : {};
+	const limits = isRecord(metadata.limits) ? metadata.limits : {};
+	const pricing = isRecord(metadata.pricing) ? metadata.pricing : {};
+	const capabilities = isRecord(metadata.capabilities) ? metadata.capabilities : {};
+	const controls = isRecord(metadata.reasoning) ? metadata.reasoning : {};
+	const reasoning = capabilities.reasoning === true;
+	const efforts = controls.supported_efforts;
+	const canDisable = Array.isArray(efforts) && efforts.includes("none");
+	const thinking = reasoning ? toAdvertisedEffortThinking(efforts, controls.default_effort, false) : undefined;
+	// Published both ways so an identity default cannot override the row.
+	if (thinking) thinking.requiresEffort = !canDisable;
+	const contextWindow = toPositiveNumber(limits.max_context_length, toPositiveNumber(entry.max_model_len, null));
+	const inputCost = toPositiveNumber(pricing.input_per_million, 0);
+	return {
+		...defaults,
+		name: toModelName(metadata.display_name, defaults.name),
+		reasoning,
+		...(thinking && { thinking }),
+		...(reasoning && {
+			compat: thinking
+				? { reasoningDisableMode: canDisable ? "none-effort" : "lowest-effort" }
+				: { supportsReasoningEffort: false, reasoningDisableMode: "omit" },
+		}),
+		input: toInputCapabilities(architecture.input_modalities),
+		...(capabilities.tools === false && { supportsTools: false }),
+		cost: {
+			input: inputCost,
+			output: toPositiveNumber(pricing.output_per_million, 0),
+			// Without a published cache rate, cached tokens bill as ordinary input.
+			cacheRead: toNumber(pricing.cached_input_per_million) ?? inputCost,
+			cacheWrite: 0,
+		},
+		contextWindow,
+		// A null output cap means only the context window bounds the reply.
+		maxTokens: toPositiveNumber(limits.max_output_tokens, contextWindow),
+	};
+}
+
+/** Neuralwatt: `/v1/models` is the whole per-key catalog; decision models (no text output) are dropped. */
+export function neuralwattModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = (config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("neuralwatt")!).replace(/\/+$/, "");
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "neuralwatt",
+		baseUrl,
+		apiKey,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		cacheProviderId: resolveModelCacheProviderId("neuralwatt", { apiKey, baseUrl }),
+		dynamicCostAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicModelsAuthoritative: true,
+		mapModel: mapNeuralwattModel,
+	});
+}
+
 /** ArkaneCloud: `/api/v2/models` is the whole per-key catalog; only `type: "text"` rows are kept. */
 export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
@@ -5817,5 +6303,82 @@ export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): Mod
 		dynamicReasoningAuthoritative: true,
 		dynamicModelsAuthoritative: true,
 		mapModel: mapArkaneCloudModel,
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Sarvam
+// ---------------------------------------------------------------------------
+
+/**
+ * Sarvam's `/v2/models` reasoning block: `{ efforts, can_disable, default_effort }`. `none` is
+ * the wire off switch rather than a tier, so it never enters the ladder; the
+ * row's `can_disable` decides whether thinking-off is allowed. A row that says
+ * nothing usable leaves the KDL rules and the generic fallback in charge.
+ */
+function extractSarvamAdvertisedReasoning(value: unknown): AdvertisedReasoning | undefined {
+	if (value === false) return { kind: "none" };
+	if (!isRecord(value)) return undefined;
+	const efforts = knownEffortLadder(value.efforts);
+	if (!efforts) return undefined;
+	const defaultLevel = knownEffortLadder([value.default_effort])?.[0];
+	return {
+		kind: "ladder",
+		efforts,
+		acceptsNone: Array.isArray(value.efforts) && value.efforts.includes("none"),
+		...(defaultLevel ? { defaultLevel } : {}),
+		...(typeof value.can_disable === "boolean" ? { requiresEffort: !value.can_disable } : {}),
+	};
+}
+
+/**
+ * Sarvam model manager: OpenAI-compatible chat completions at
+ * `api.sarvam.ai/v2` (Sarvam Token Factory). `/v2/models` is public and also
+ * lists Provisioned Throughput rows, which need a dedicated deployment, and
+ * non-chat rows (decision, embedding); only serverless (`access: "standard"`)
+ * chat rows are kept, and rows that omit both fields (a plain OpenAI proxy)
+ * are kept too. The kept roster is the whole callable catalog, so a
+ * successful fetch is authoritative and prunes retired rows. Each row's
+ * `modalities.input` is authoritative for image input; the authored seed in
+ * `providers/sarvam.kdl` supplies names, prices, limits and reasoning for the
+ * rows it covers. The roster does not vary by key, so its cache is scoped by
+ * endpoint only.
+ */
+export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("sarvam")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "sarvam",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("sarvam", { baseUrl: config?.baseUrl ?? defaultBaseUrl }),
+		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) =>
+			(entry.type === undefined || entry.type === "chat") &&
+			(entry.access === undefined || entry.access === "standard") &&
+			!isExcludedModel("sarvam", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const modalities = isRecord(entry.modalities) ? entry.modalities : undefined;
+			const mapped: ModelSpec<"openai-completions"> = {
+				...model,
+				name: reference ? model.name : toModelName(entry.display_name, model.name),
+				input: modalities ? toInputCapabilities(modalities.input) : model.input,
+				// A Sarvam reasoning block marks a reasoning row; otherwise keep the generic
+				// parser's flag (`reasoning: true` / `supports_reasoning: true` from a proxy).
+				reasoning: reference ? model.reasoning : isRecord(entry.reasoning) || model.reasoning === true,
+			};
+			// Seeded ids keep the reviewed KDL ladder; a row the rules do not cover
+			// publishes its own ladder and off switch, so live discovery does not
+			// need a new exact-ID rule for every model.
+			if (reference || hasModelScopedEffortLadder(mapped)) return mapped;
+			return withAdvertisedEfforts(
+				mapped,
+				extractSarvamAdvertisedReasoning(entry.reasoning),
+				false,
+			) as ModelSpec<"openai-completions">;
+		},
 	});
 }

@@ -14,6 +14,7 @@
 //! 1992-1997 Paul Falstad and the zsh development group).
 
 use std::{
+	borrow::Cow,
 	sync::Arc,
 	task::{Context, Poll},
 };
@@ -208,7 +209,7 @@ fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BStr
 	if vp.fds.get(fd).and_then(FdRef::kind) != Some(FileKind::Regular) {
 		return;
 	}
-	let Some(tap) = cx.host.pipe_tap() else {
+	let Some(tap) = cx.host.pipe_tap(vp.lineage.unit) else {
 		return;
 	};
 	let path = absolute(&vp.cwd, target);
@@ -222,11 +223,13 @@ fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BStr
 		node: node.map(|node| NodeRef { unit: unit.id, node: AstNodeId(node) }),
 		text: BStr::new(text),
 	};
-	tap.file(site, BStr::new(&path));
+	tap.file(site, BStr::new(&path), matches!(r.op, RedirKind::Append | RedirKind::AppendErr));
 }
 
 /// Node of the command redirection target word `w` belongs to: the smallest
-/// statement around the word.
+/// statement around the word. A simple command shares its span with the
+/// pipeline and list around it; ids number parents first, so the last of
+/// equal spans is the command itself, the execution node a step selects.
 fn command_node(unit: &Unit, w: usize) -> Option<u32> {
 	let word = unit
 		.words
@@ -236,6 +239,7 @@ fn command_node(unit: &Unit, w: usize) -> Option<u32> {
 		.nodes
 		.iter()
 		.enumerate()
+		.rev()
 		.filter(|(_, n)| {
 			!matches!(n.kind, NodeKind::Word | NodeKind::Assign) && n.lo <= word.lo && word.hi <= n.hi
 		})
@@ -467,13 +471,17 @@ fn assign_fd_var(
 /// The fd number a `{var}` holds, if it holds one (through namerefs).
 fn var_fd(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, name: &[u8]) -> Option<i32> {
 	let (base, index) = builtins::split_subscript(name);
-	let (base, index): (BString, Option<BString>) =
+	let (base, index): (Cow<'_, [u8]>, Option<Cow<'_, [u8]>>) =
 		match state::deref(&k.root, cx.store, vp, base).ok()? {
-			state::Deref::Plain => (base.into(), index.map(BString::from)),
-			state::Deref::To { name, index: to } => (name, to.or_else(|| index.map(BString::from))),
+			state::Deref::Plain => (Cow::Borrowed(base), index.map(Cow::Borrowed)),
+			state::Deref::To { name, index: to } => (
+				Cow::Owned(name.into()),
+				to.map(|t| Cow::Owned(t.into()))
+					.or_else(|| index.map(Cow::Borrowed)),
+			),
 			state::Deref::Circular => return None,
 		};
-	let index = index.as_deref().map(|i| i.as_slice());
+	let index = index.as_deref();
 	// zsh `{1}>&-`: a positional parameter (a `zle -F` handler closing the
 	// fd it was given).
 	if index.is_none() && !base.is_empty() && base.iter().all(u8::is_ascii_digit) {
@@ -482,19 +490,19 @@ fn var_fd(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, name: &[u8]) -> Optio
 		let text = args.get(n.checked_sub(1)?)?;
 		return std::str::from_utf8(text).ok()?.trim().parse().ok();
 	}
-	let var = state::lookup(&k.root, cx.store, vp, &base)
-		.ok()
-		.flatten()?
-		.clone();
-	let text = match index {
-		None => BString::from(var.as_scalar()?),
-		Some(key) if matches!(var.value, VarValue::Assoc(_)) => BString::from(var.key(key)?),
+	let parse = |text: &[u8]| -> Option<i32> { std::str::from_utf8(text).ok()?.trim().parse().ok() };
+	let var = state::lookup(&k.root, cx.store, vp, &base).ok().flatten()?;
+	match index {
+		None => parse(var.as_scalar()?),
+		Some(key) if matches!(var.value, VarValue::Assoc(_)) => parse(var.key(key)?),
 		Some(sub) => {
+			// The subscript's evaluation may change the variable; the
+			// element is read from the value it had before.
+			let var = var.clone();
 			let i = arith_value(k, cx, vp, sub).ok()?;
-			BString::from(var.index(i)?)
+			parse(var.index(i)?)
 		},
-	};
-	std::str::from_utf8(&text).ok()?.trim().parse().ok()
+	}
 }
 
 fn install(

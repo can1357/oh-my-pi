@@ -49,6 +49,7 @@ pub enum Key {
 	Files,
 	Path,
 	Image,
+	RetainedPrompts,
 }
 
 /// JS spelling of each [`Key`], in declaration order.
@@ -74,9 +75,10 @@ const KEY_NAMES: [&str; KEY_COUNT] = [
 	"files",
 	"path",
 	"image",
+	"retainedPrompts",
 ];
 
-const KEY_COUNT: usize = Key::Image as usize + 1;
+const KEY_COUNT: usize = Key::RetainedPrompts as usize + 1;
 
 /// Longest discriminant [`Js::tag`] decodes (`anthropicServerTool` is 19).
 const TAG_MAX: usize = 24;

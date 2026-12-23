@@ -68,7 +68,7 @@ function entryKind(entry: RawEntry): string {
 const readKinds = (file: string) => readEntries(file).map(entryKind);
 
 function createFileSession(storage?: FileSessionStorage) {
-	const dir = TempDir.createSync("@pi-immediate-persist-");
+	const dir = TempDir.createSync("pi-immediate-persist-");
 	tempDirs.push(dir);
 	const cwd = dir.path();
 	const sessionDir = path.join(cwd, "sessions");

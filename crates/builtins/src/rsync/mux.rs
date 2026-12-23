@@ -2898,26 +2898,52 @@ mod tests {
 		assert_eq!(*lock(&calls), [false]);
 	}
 
-	/// `--timeout=2`: keepalives go out every second (lull 1), so the idle check at
-	/// each second sees at most 1 s of silence. (At `--timeout=1` lull equals the
-	/// timeout and upstream itself times out on the second check, because a queued
-	/// keepalive stamps `last_io_out` only once it is written.)
-	#[test]
-	fn blocked_sender_sends_keepalives_instead_of_timing_out() {
-		let (mut r, _tx, cancel) = blocking_reader(Some(Duration::from_secs(2)));
-		let sink = Sink::default();
-		let w = writer(&sink, WriteConfig { timeout: Some(Duration::from_secs(2)), ..WriteConfig::default() });
-		w.start_multiplex().unwrap();
-		r.set_role(Role::Sender);
-		r.link_writer(w);
-		let flag = Arc::clone(&cancel);
+	/// Reads from a blocked sender until two keepalives (8 bytes) reach `sent`,
+	/// then cancels the read and asserts it ended with the signal exit. The
+	/// read is cancelled on that event, not at a fixed time, so a slow CPU
+	/// makes the test longer but cannot end the read before the second
+	/// keepalive. Only the deadline, four timeouts, cancels it otherwise, so a
+	/// sender that sends none fails the test rather than hanging it.
+	fn read_until_two_keepalives(
+		r: &mut MuxReader,
+		cancel: &Arc<AtomicBool>,
+		sent: &Arc<Mutex<Vec<u8>>>,
+		timeout: Duration,
+	) {
+		let ended = Arc::new(AtomicBool::new(false));
+		let (flag, read_ended, sent) = (Arc::clone(cancel), Arc::clone(&ended), Arc::clone(sent));
 		let t = thread::spawn(move || {
-			thread::sleep(Duration::from_millis(2300));
+			let deadline = Instant::now() + 4 * timeout;
+			while lock(&sent).len() < 8 && !read_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+				thread::sleep(Duration::from_millis(10));
+			}
 			flag.store(true, Ordering::Relaxed);
 		});
 		let err = r.read(&mut [0u8; 1]).unwrap_err();
+		ended.store(true, Ordering::Relaxed);
 		t.join().unwrap();
-		assert_eq!(RsyncError::from_io(&err, RERR_STREAMIO).code, RERR_SIGNAL);
+		assert_eq!(RsyncError::from_io(&err, RERR_STREAMIO).code, RERR_SIGNAL, "{err}");
+	}
+
+	/// `--timeout=10`: keepalives go out every 5 s (lull 5), so the idle check
+	/// at each 5 s sees at most 5 s of silence, half the timeout. (At
+	/// `--timeout=1` lull equals the timeout and upstream itself times out on the
+	/// second check, because a queued keepalive stamps `last_io_out` only once it
+	/// is written.)
+	///
+	/// The timeout is large against a stall of the reading thread: the product
+	/// times out, rightly, once a stall passes half the timeout (at `--timeout=2`
+	/// a 1.5 s stall did).
+	#[test]
+	fn blocked_sender_sends_keepalives_instead_of_timing_out() {
+		let timeout = Duration::from_secs(10);
+		let (mut r, _tx, cancel) = blocking_reader(Some(timeout));
+		let sink = Sink::default();
+		let w = writer(&sink, WriteConfig { timeout: Some(timeout), ..WriteConfig::default() });
+		w.start_multiplex().unwrap();
+		r.set_role(Role::Sender);
+		r.link_writer(w);
+		read_until_two_keepalives(&mut r, &cancel, &sink.bytes, timeout);
 		let out = sink.take();
 		assert!(out.len() >= 8 && out.chunks(4).all(|c| c == [0, 0, 0, 7]), "{out:?}");
 	}
@@ -2962,19 +2988,7 @@ mod tests {
 		w.start_multiplex().unwrap();
 		r.set_role(Role::Sender);
 		r.link_writer(w);
-		let ended = Arc::new(AtomicBool::new(false));
-		let (flag, read_ended, sent) = (Arc::clone(&cancel), Arc::clone(&ended), Arc::clone(&sink.bytes));
-		let t = thread::spawn(move || {
-			let deadline = Instant::now() + 4 * timeout;
-			while lock(&sent).len() < 8 && !read_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
-				thread::sleep(Duration::from_millis(10));
-			}
-			flag.store(true, Ordering::Relaxed);
-		});
-		let err = r.read(&mut [0u8; 1]).unwrap_err();
-		ended.store(true, Ordering::Relaxed);
-		t.join().unwrap();
-		assert_eq!(RsyncError::from_io(&err, RERR_STREAMIO).code, RERR_SIGNAL, "{err}");
+		read_until_two_keepalives(&mut r, &cancel, &sink.bytes, timeout);
 		let out = sink.take();
 		assert!(out.len() >= 8 && out.chunks(4).all(|c| c == [0, 0, 0, 7]), "{out:?}");
 		let write_ends = lock(&write_ends).clone();

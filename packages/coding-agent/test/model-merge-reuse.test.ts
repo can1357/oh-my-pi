@@ -14,7 +14,7 @@ const fixtureModel = (id = "merge-fixture") =>
 	testModel({ id, provider: "openai", baseUrl: OPENAI_URL, contextWindow: 8192, maxTokens: 1024 });
 
 describe("model merge reuse", () => {
-	const fx = useRegistryFixture("@model-merge-reuse-");
+	const fx = useRegistryFixture("model-merge-reuse-");
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});

@@ -90,6 +90,12 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(files.map(f => f.path)).toEqual(["real.txt"]);
 	});
 
+	test("excludes unresolved secret references and preserves explicit paths", () => {
+		const mentions = extractFileMentions(`Use @s:unknown, @S:unknown, @s: and @"s:unknown" with @real.txt.`);
+		expect(mentions).toEqual(["real.txt"]);
+		expect(extractFileMentions("Read @./s:unknown as a path.")).toEqual(["./s:unknown"]);
+	});
+
 	test("resolves quoted paths containing spaces", async () => {
 		const cwd = await createTempDir();
 		await fs.mkdir(path.join(cwd, "My Folder"), { recursive: true });

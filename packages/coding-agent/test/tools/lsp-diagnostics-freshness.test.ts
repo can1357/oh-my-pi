@@ -66,7 +66,7 @@ function createClient(cwd: string, config: ServerConfig): LspClient {
 		lastActivity: Date.now(),
 		startedAt: Date.now(),
 		writeQueue: Promise.resolve(),
-		activeProgressTokens: new Set(),
+		activeProgressTokens: new Map(),
 		projectLoaded: Promise.resolve(),
 		resolveProjectLoaded: () => {},
 	};
@@ -170,7 +170,7 @@ describe("LSP diagnostics freshness", () => {
 	const file = (name: string) => path.join(cwd, name);
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-lsp-freshness-");
+		tempDir = TempDir.createSync("omp-lsp-freshness-");
 		cwd = tempDir.path();
 	});
 
@@ -611,7 +611,7 @@ describe("LSP diagnostics freshness", () => {
 		// A marker that cannot exist above the OS temp dir: real markers like package.json are common in home
 		// directories, which would make the "orphan" file look like it belongs to a project.
 		const server: ServerConfig = { ...TEST_SERVER, rootMarkers: ["omp-lsp-orphan-test-root.marker"] };
-		const orphanDir = TempDir.createSync("@omp-lsp-orphan-");
+		const orphanDir = TempDir.createSync("omp-lsp-orphan-");
 		try {
 			const filePath = path.join(orphanDir.path(), "scratch.ts");
 			const client = mockLspServer(cwd, (mockClient, uri) => {

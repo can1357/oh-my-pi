@@ -16,7 +16,7 @@ const prewarmedAt = new Map<string, number>();
 
 /**
  * Where a warm-up for {@link model} goes, or `undefined` when it must not be
- * probed. First-party Anthropic resolves its effective endpoint (following
+ * probed. First-party Anthropic probes Claude Code's `/api/hello` on its effective endpoint (following
  * `ANTHROPIC_BASE_URL`/Foundry reroutes) and TLS options up front. Every
  * other model warms only the origin its last inference request actually
  * reached, so credential endpoints (Copilot plans), env overrides
@@ -26,14 +26,14 @@ const prewarmedAt = new Map<string, number>();
  * catalog provider id routed to a gateway, proxy, or local server, is never
  * probed.
  */
-function resolvePrewarmTarget(model: Model<Api>): { origin: string; init: RequestInit } | undefined {
+function resolvePrewarmTarget(model: Model<Api>): { url: string; origin: string; init: RequestInit } | undefined {
 	if (model.provider === "anthropic") {
 		const target = resolveAnthropicPrewarmTarget(model);
-		return target && { origin: new URL(target.url).origin, init: target.init };
+		return target && { url: target.url, origin: new URL(target.url).origin, init: target.init };
 	}
 	const origin = lastDispatchOrigin(model);
 	if (!origin || !isCatalogEndpointUrl(model, origin)) return undefined;
-	return { origin, init: {} };
+	return { url: origin, origin, init: {} };
 }
 
 /**
@@ -57,7 +57,7 @@ export async function prewarmModelConnection(model: Model<Api>, options?: { fetc
 		const last = prewarmedAt.get(origin);
 		if (last !== undefined && now - last < PREWARM_INTERVAL_MS) return;
 		prewarmedAt.set(origin, now);
-		const response = await transportFetch(model, options?.fetch)(origin, {
+		const response = await transportFetch(model, options?.fetch)(target.url, {
 			...target.init,
 			method: "HEAD",
 			headers: {},

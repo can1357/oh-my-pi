@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { GlobToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/glob";
 import { postProcessToolResult } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { FileType } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/tools";
 import { GlobTool, type GlobToolInput } from "../../src/tools/glob";
@@ -172,6 +174,59 @@ describe("GlobTool.execute", () => {
 	});
 });
 
+describe("GlobTool `!glob` exclusions", () => {
+	function workspace(files: string[]): { root: TempDir; tool: GlobTool } {
+		const root = TempDir.createSync("pi-glob-exclude-");
+		for (const file of files) {
+			fs.mkdirSync(path.dirname(path.join(root.path(), file)), { recursive: true });
+			fs.writeFileSync(path.join(root.path(), file), "");
+		}
+		const session: ToolSession = {
+			cwd: root.path(),
+			hasUI: false,
+			settings: Settings.isolated({}),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		};
+		return { root, tool: new GlobTool(session) };
+	}
+
+	const FILES = ["src/a.ts", "src/a.test.ts", "src/gen/b.ts", "gen/c.ts", "docs/x.md"];
+
+	test.each([
+		{ path: "**/*.ts;!**/*.test.ts", files: ["gen/c.ts", "src/a.ts", "src/gen/b.ts"] },
+		{ path: "**/*.ts !**/*.test.ts", files: ["gen/c.ts", "src/a.ts", "src/gen/b.ts"] },
+		// A slashless name matches at any depth; `./gen` is anchored to cwd and leaves `src/gen` alone.
+		{ path: "**/*.ts;!gen", files: ["src/a.test.ts", "src/a.ts"] },
+		{ path: "**/*.ts;!./gen", files: ["src/a.test.ts", "src/a.ts", "src/gen/b.ts"] },
+		// Rebased onto a deeper search root.
+		{ path: "src/**/*.ts;!src/gen", files: ["src/a.test.ts", "src/a.ts"] },
+		// Only exclusions: the whole workspace minus them.
+		{ path: "!src;!gen", files: ["docs/", "docs/x.md"] },
+	])("$path", async ({ path: searchPath, files }) => {
+		const { root, tool } = workspace(FILES);
+		using _root = root;
+		const result = await tool.execute("glob-exclude", { path: searchPath });
+		expect(result.details?.files?.toSorted()).toEqual([...files]);
+	});
+
+	test("an absolute exclusion applies to the roots it lies under", async () => {
+		const { root, tool } = workspace(FILES);
+		using _root = root;
+		const result = await tool.execute("glob-exclude-abs", {
+			path: `**/*.ts;!${path.join(root.path(), "src", "gen")}`,
+		});
+		expect(result.details?.files?.toSorted()).toEqual(["gen/c.ts", "src/a.test.ts", "src/a.ts"]);
+	});
+
+	test("an existing path whose name starts with `!` is globbed, not excluded", async () => {
+		const { root, tool } = workspace(["!keep/a.md", "b.md"]);
+		using _root = root;
+		const result = await tool.execute("glob-bang-dir", { path: "!keep" });
+		expect(result.details?.files).toEqual(["!keep/a.md"]);
+	});
+});
+
 describe("GlobTool hard-cap limit notice", () => {
 	const files230 = Array.from({ length: 230 }, (_, i) => `file-${String(i).padStart(3, "0")}.txt`);
 
@@ -229,6 +284,41 @@ describe("GlobTool hard-cap limit notice", () => {
 });
 
 describe("GlobTool custom backend contract", () => {
+	test("keeps an explicit path when the pattern has no glob entries", async () => {
+		for (const pattern of ["", "   ", "; ;"]) {
+			const searchRoots: string[] = [];
+			const tool = globTool({
+				operations: {
+					exists: () => true,
+					glob: (_pattern, cwd) => {
+						searchRoots.push(cwd);
+						return [];
+					},
+				},
+			});
+
+			const args = { path: "src", pattern };
+			const result = await tool.execute("glob-empty-pattern-scope", args);
+
+			expect(searchRoots).toEqual([path.join(process.cwd(), "src")]);
+			expect(result.details?.scopePath).toBe("src");
+		}
+	});
+
+	test("rejects a pattern with no glob entries when no path is supplied", async () => {
+		const tool = globTool({
+			operations: {
+				exists: () => true,
+				glob: () => [],
+			},
+		});
+
+		const args = { hidden: true, pattern: "; ;" };
+		await expect(tool.execute("glob-empty-pattern-no-path", args)).rejects.toThrow(
+			"`path` must contain non-empty globs or paths",
+		);
+	});
+
 	test.each([
 		// A custom backend is third-party code that can hang forever, in glob() or in exists() (a cold SSH round
 		// trip): the call must return at the deadline, and an unanswered exists() must not read as a missing root.

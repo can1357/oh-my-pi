@@ -70,7 +70,7 @@ impl Shell {
 			let found: Vec<Vpid> = self
 				.procs
 				.iter()
-				.filter(|p| p.parent == Some(parent) && !p.lineage.detached)
+				.filter(|p| p.parent == Some(parent) && !p.lineage.detached && p.lineage.unit.is_none())
 				.map(|p| p.vpid)
 				.filter(|v| !self.orphans.contains(v))
 				.collect();

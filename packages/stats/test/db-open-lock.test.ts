@@ -4,9 +4,10 @@ import * as db from "@oh-my-pi/omp-stats/db";
 import { refreshRollups } from "@oh-my-pi/omp-stats/rollup";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import { getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { whileLocked, withBusyTimeout } from "./helpers/open-lock";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-open-lock-");
+installStatsTestIsolation("pi-stats-open-lock-");
 
 function request(entryId: string, timestamp: number): MessageStats {
 	return {
@@ -31,19 +32,6 @@ function request(entryId: string, timestamp: number): MessageStats {
 		},
 		agentType: "main",
 	};
-}
-
-/** Hold the write lock from another connection while `fn` runs. */
-async function whileLocked<T>(fn: () => Promise<T> | T): Promise<T> {
-	const writer = new Database(getStatsDbPath());
-	writer.run("BEGIN IMMEDIATE");
-	writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('open-lock-test', 'held')");
-	try {
-		return await fn();
-	} finally {
-		writer.run("ROLLBACK");
-		writer.close();
-	}
 }
 
 /** Run `fn` in a whole-hour timezone, where daily activity reads the hourly rollup. */
@@ -133,9 +121,7 @@ describe("opening the stats database", () => {
 		raw.run("DELETE FROM meta WHERE key = 'cost_no_cache_input_v1'");
 		raw.close();
 
-		const prevTimeout = process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
-		process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = "25";
-		try {
+		await withBusyTimeout(25, async () => {
 			await expect(whileLocked(() => db.initDb())).rejects.toThrow(/locked|busy/i);
 			// Failed init must close its handle and leave the singleton unset so retry re-runs migrations.
 			expect(db.currentDb()).toBeNull();
@@ -154,9 +140,6 @@ describe("opening the stats database", () => {
 				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'cost_no_cache_input_v1'")
 				.get();
 			expect(backfillSentinel?.value).toBe("complete");
-		} finally {
-			if (prevTimeout === undefined) delete process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
-			else process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = prevTimeout;
-		}
+		});
 	}, 20_000);
 });

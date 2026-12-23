@@ -76,6 +76,7 @@ async function commitsAcrossRelease(
 			keepAlive: true,
 			isolated: true,
 			agentIdleTtlMs: 0,
+			maxIdleAgents: 0,
 			reviveSession: async () => session,
 			onRelease: options.onRelease,
 		});

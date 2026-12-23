@@ -2,6 +2,7 @@ import { type AnswerFor, type ChoiceQuestion, judgeQuestions, renderQuestion } f
 import { stripRetentionProtocolMarkers } from "../hindsight/content";
 import type { ChainJudge } from "../judgment";
 import questionFile from "../prompts/judge/memory-relevance.json" with { type: "json" };
+import guidance from "./relevance-guide.md" with { type: "text" };
 
 const QUESTION = judgeQuestions(questionFile).relevance;
 
@@ -28,7 +29,7 @@ export async function filterRelevantMemories<T extends { content: string }>(
 ): Promise<T[]> {
 	signal?.throwIfAborted();
 	if (!task.trim() || candidates.length === 0) return [];
-	const state: Record<string, string> = { task };
+	const state: Record<string, string> = { guidance, task };
 	const questions: Record<string, ChoiceQuestion> = {};
 	for (const [index, candidate] of candidates.entries()) {
 		const key = `candidate_${index}`;
@@ -49,7 +50,7 @@ export async function filterRelevantMemories<T extends { content: string }>(
 				if (timeout.aborted) break;
 				try {
 					const result = await candidate.judge(
-						{ state: { task, [key]: state[key] }, questions: { [key]: questions[key] } },
+						{ state: { guidance, task, [key]: state[key] }, questions: { [key]: questions[key] } },
 						request,
 					);
 					answered[key] = result.answers[key];

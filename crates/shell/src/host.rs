@@ -11,6 +11,8 @@
 
 use std::{
 	cell::OnceCell,
+	collections::HashMap,
+	future::Future,
 	hash::{BuildHasher, RandomState},
 	io,
 	sync::{
@@ -28,16 +30,24 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal, SpawnFuture,
-		SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict,
+		JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage, ResolveCtx, Resolved,
+		Rlimit, RunId, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer,
+		TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
 	},
 	commands::{self, SessionCommands},
 	output_decode,
-	sys::{End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnConfig, StdFile},
+	sys::{
+		End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnChanges, SpawnConfig,
+		StdFile,
+	},
+	taps::PipeTaps,
 	tools::{SpawnLog, ToolConfig},
+	units::{Admission, Units},
 };
 
 mod loopback;
+mod python;
+mod touch;
 mod urls;
 
 /// Time between TERM and KILL when a running external is abandoned (a cancel
@@ -52,7 +62,7 @@ pub trait SpawnObserver: Send + Sync {
 	/// `pid` was spawned; it leads its own session and process group, so
 	/// its process group id is `pid` too (Unix). `detached`: it runs in a
 	/// detached (`nohup`) tree ([`crate::bash::Lineage::detached`]).
-	fn spawned(&self, pid: u32, detached: bool);
+	fn spawned(&self, pid: u32, lineage: Lineage);
 	/// `pid`'s exit was observed, or the engine abandoned it (the spawner
 	/// then terminates it in the background).
 	fn released(&self, pid: u32);
@@ -293,29 +303,214 @@ impl File for StreamFile {
 	}
 }
 
+/// One inherited output slot rebound to a unit's pipe. Only text sinks that
+/// need platform decoding withhold their OS handle to request a decoding relay.
+struct UnitFile {
+	inner:  Box<dyn File>,
+	fd:     StdFd,
+	decode: bool,
+	key:    usize,
+}
+
+impl File for UnitFile {
+	fn unit_output(&self) -> Option<StdFd> {
+		Some(self.fd)
+	}
+
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.inner.poll_read(cx, buf)
+	}
+
+	fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+		self.inner.poll_write(cx, buf)
+	}
+
+	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.inner.poll_flush(cx)
+	}
+
+	fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+		self.inner.seek(pos)
+	}
+
+	fn kind(&self) -> FileKind {
+		self.inner.kind()
+	}
+
+	fn os_handle(&self) -> Option<OsHandle> {
+		self.inner.os_handle()
+	}
+
+	fn os_output_handle(&self) -> Option<OsHandle> {
+		if self.decode {
+			None
+		} else {
+			self.inner.os_output_handle()
+		}
+	}
+
+	fn output_key(&self) -> Option<(usize, i32)> {
+		Some((self.key, -1))
+	}
+
+	fn dup(&self) -> io::Result<Box<dyn File>> {
+		Ok(Box::new(Self {
+			inner:  self.inner.dup()?,
+			fd:     self.fd,
+			decode: self.decode,
+			key:    self.key,
+		}))
+	}
+}
+
+/// The last reader closes stream zero, even when stdout and stderr were
+/// separate pipes.
+struct UnitDrain(std::sync::Weak<dyn PipeMirror>);
+impl Drop for UnitDrain {
+	fn drop(&mut self) {
+		if let Some(m) = self.0.upgrade() {
+			m.close();
+		}
+	}
+}
+
+/// A request to the pump of a unit pipe forwarding to a run or an enclosing
+/// unit: pass on the bytes already in the pipe, then answer `ack`; with
+/// `stop`, forward nothing after them to that destination, only to the unit.
+struct Boundary {
+	ack:  tokio::sync::oneshot::Sender<()>,
+	stop: bool,
+}
+
+type Cut = tokio::sync::mpsc::UnboundedSender<Boundary>;
+
+/// The filesystem and session commands of one run ([`PiHost::bind_run`]).
+struct RunBinding {
+	filesystem: Option<omp_vfs::Fs>,
+	commands:   Option<SessionCommands>,
+}
+
+/// The pumps reading one unit's output, and the flush a reap of the unit
+/// awaits ([`PiHost::poll_unit_output`]).
+#[derive(Default)]
+struct UnitPumps {
+	pumps:   Vec<Cut>,
+	flushes: Vec<tokio::sync::oneshot::Receiver<()>>,
+}
+
+async fn drain_unit(
+	mut reader: crate::sys::OsPipe,
+	drain: Arc<UnitDrain>,
+	mut forward: Option<FdRef>,
+	requests: tokio::sync::mpsc::UnboundedReceiver<Boundary>,
+) {
+	use std::future::poll_fn;
+	let mut buf = vec![0; 16 * 1024];
+	let mut requests = Some(requests);
+	let mut boundary: Option<Boundary> = None;
+	let mut left = 0;
+	loop {
+		if left == 0
+			&& let Some(Boundary { ack, stop }) = boundary.take()
+		{
+			if stop {
+				// The job still owns its stream. A later reap must flush it
+				// before reporting the job as settled.
+				forward = None;
+			}
+			let _ = ack.send(());
+		}
+		let want = if left > 0 {
+			left.min(buf.len())
+		} else {
+			buf.len()
+		};
+		let read = poll_fn(|cx| reader.poll_read(cx, &mut buf[..want]));
+		// One boundary at a time: later requests wait in the channel.
+		let read = if boundary.is_none()
+			&& let Some(rx) = &mut requests
+		{
+			tokio::select! {
+				biased;
+				request = rx.recv() => {
+					match request {
+						Some(request) => {
+							boundary = Some(request);
+							left = reader.available().unwrap_or(0);
+						},
+						None => requests = None,
+					}
+					continue;
+				},
+				r = read => r,
+			}
+		} else {
+			read.await
+		};
+		let n = match read {
+			Ok(0) => break,
+			Ok(n) => n,
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+			Err(_) => break,
+		};
+		left = left.saturating_sub(n);
+		if let Some(m) = drain.0.upgrade() {
+			m.write(&buf[..n]);
+		}
+		if let Some(sink) = &forward {
+			let mut off = 0;
+			while off < n {
+				match poll_fn(|cx| sink.poll_write(cx, &buf[off..n])).await {
+					Ok(0) | Err(_) => {
+						forward = None;
+						break;
+					},
+					Ok(count) => off += count,
+				}
+			}
+		}
+		tokio::task::consume_budget().await;
+	}
+}
+
 /// pi's [`crate::bash::Host`]: the given filesystem, a process-group spawner,
 /// per-command standard streams, and no OS signal, fd or terminal state of
 /// the host process.
 pub struct PiHost {
-	fs:       Box<dyn Fs + Send>,
+	fs:                   Box<dyn Fs + Send>,
+	pub(crate) units:     Units,
+	pub(crate) observing: Option<Admission>,
+	/// Forwarding ends with the destination: the run (`None`) or a
+	/// published parent job. Each pump also drains its own job's stream.
+	capture_cuts:         HashMap<Option<JobToken>, Vec<Cut>>,
+	/// The output pumps of each live unit.
+	unit_pumps:           HashMap<JobToken, UnitPumps>,
+	/// What each live run serves ([`PiHost::bind_run`]).
+	runs:                 HashMap<RunId, RunBinding>,
+	/// The run whose bindings the filesystem slot and the session commands
+	/// hold now; `None` once neither is known to.
+	entered:              Option<RunId>,
 	/// Launches externals; a spawn that waits on the filesystem provider
 	/// carries a clone.
-	launcher: Launcher,
+	launcher:             Launcher,
 	/// pi's commands that are host callouts ([`crate::tools`]).
-	tools:    ToolConfig,
-	runtime:  tokio::runtime::Handle,
-	start:    Instant,
-	random:   RandomState,
-	draws:    u64,
+	tools:                ToolConfig,
+	runtime:              tokio::runtime::Handle,
+	start:                Instant,
+	random:               RandomState,
+	draws:                u64,
 	/// [`crate::bash::Host::user`], read once.
-	user:     OnceCell<UserInfo>,
+	user:                 OnceCell<UserInfo>,
 	/// The omp-vfs filesystem behind `fs`, when there is one: what an
 	/// external's URL arguments and working directory alias.
-	vfs:      Option<crate::vfs::VfsFs>,
+	vfs:                  Option<crate::vfs::VfsFs>,
 	/// Mirrors the pipeline pipes of the command being run.
-	pipe_tap: Option<Arc<dyn crate::bash::PipeTap>>,
+	pipe_tap:             Option<Arc<dyn crate::bash::PipeTap>>,
 	/// Observes the events of the command being run.
-	events:   Option<Arc<dyn crate::bash::EventSink>>,
+	events:               Option<Arc<dyn crate::bash::EventSink>>,
+	/// Collectors for touch routes and the externals running under them
+	/// ([`touch`]).
+	touch_active:         Arc<touch::TouchActive>,
 }
 
 /// What launching an external needs of a [`PiHost`], owned and cheap to
@@ -362,7 +557,8 @@ impl Launcher {
 		match stdio {
 			StdioSpec::Inherit(os) => self.streams.is_text(*os).then_some(TextSink::Run),
 			StdioSpec::Pipe(fd) => {
-				(fd.is_capture() || fd.observes_output()).then(|| TextSink::Capture(fd.clone()))
+				(fd.is_capture() || fd.observes_output() || fd.unit_output().is_some())
+					.then(|| TextSink::Capture(fd.clone()))
 			},
 			StdioSpec::Null | StdioSpec::Closed | StdioSpec::File(_) => None,
 		}
@@ -402,6 +598,7 @@ impl Launcher {
 					TextSink::Run => true,
 					TextSink::Capture(fd) => {
 						fd.is_capture()
+							|| (fd.unit_output().is_some() && !fd.observes_output())
 							|| (fd.observes_output() && self.streams.text.load(Ordering::Acquire))
 					},
 				};
@@ -414,9 +611,19 @@ impl Launcher {
 		Ok(())
 	}
 
-	/// Start the external `spec` names, now. Text routing and the observer
-	/// see a spawn only once it succeeded.
-	fn launch(&self, mut spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+	/// Start the external `spec` names, now, with the agent's
+	/// `PYTHONUNBUFFERED` only for a Python launcher ([`python`]). Text
+	/// routing and the observer see a spawn only once it succeeded.
+	fn launch(
+		&self,
+		spec: SpawnSpec<'_>,
+		changes: Option<SpawnChanges>,
+	) -> io::Result<Box<dyn ExtProc>> {
+		let scoped = python::scoped_env(spec.path, spec.env);
+		let mut spec = match &scoped {
+			Some(env) => SpawnSpec { env, ..spec },
+			None => spec,
+		};
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))
@@ -427,10 +634,13 @@ impl Launcher {
 			self.route_text(&mut spec, relays, self.decoding.is_none())?;
 		}
 		let lineage = spec.lineage;
+		// Custody of observed work belongs to its controller. Dropping its
+		// native handle (including at external-host exit) is not cancellation.
+		spec.lineage.detached |= lineage.unit.is_some();
 		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured(spec)?
+			self.spawner.spawn_measured_tracked(spec, changes)?
 		} else {
-			self.spawner.spawn(spec)?
+			self.spawner.spawn_tracked(spec, changes)?
 		};
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
@@ -439,7 +649,7 @@ impl Launcher {
 		Ok(match &self.observer {
 			Some(observer) => {
 				let pid = child.pid();
-				observer.spawned(pid, lineage.detached);
+				observer.spawned(pid, lineage);
 				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
 			},
 			None => child,
@@ -474,6 +684,7 @@ impl PiHost {
 					// from waiter threads.
 					exits: Exits::Thread,
 					umask: None,
+					warm_python: sessions == Sessions::Detach,
 				}),
 				streams:  StdStreams::default(),
 				observer: None,
@@ -487,13 +698,59 @@ impl PiHost {
 			draws: 0,
 			user: OnceCell::new(),
 			vfs: None,
+			units: Units::default(),
+			observing: None,
+			capture_cuts: HashMap::new(),
+			unit_pumps: HashMap::new(),
+			runs: HashMap::new(),
+			entered: None,
 			pipe_tap: None,
 			events: None,
+			touch_active: Arc::default(),
 		}
 	}
 
-	/// Decode what externals write into a text sink with `decoding` instead
-	/// of the host default.
+	/// Wait for the flushes that reaps of ended units asked for, so the next
+	/// step reaps them. False when none was asked for.
+	pub(crate) async fn flush_ended_units(&mut self) -> bool {
+		let mut flushed = false;
+		for unit in self
+			.unit_pumps
+			.values_mut()
+			.filter(|u| !u.flushes.is_empty())
+		{
+			for done in unit.flushes.drain(..) {
+				let _ = done.await;
+			}
+			// Nothing is left to ask: `poll_unit_output` answers `Ready`.
+			unit.pumps.clear();
+			flushed = true;
+		}
+		flushed
+	}
+
+	/// Stop forwarding to the old run once bytes already in each unit pipe
+	/// reach its sink. Do not wait for outstanding writers to exit.
+	pub(crate) async fn finish_unit_capture(&mut self) {
+		let Some(cuts) = self.capture_cuts.remove(&None) else {
+			return;
+		};
+		let mut pending = Vec::new();
+		for cut in cuts {
+			let (ack, done) = tokio::sync::oneshot::channel();
+			if cut.send(Boundary { ack, stop: true }).is_ok() {
+				pending.push(done);
+			}
+		}
+		// Each pump forwards just its snapshot of bytes already written, not
+		// until EOF. Later writes go only to its unit, not the next run.
+		for done in pending {
+			let _ = done.await;
+		}
+	}
+
+	/// Decode external text output with `decoding` instead of the platform
+	/// default.
 	pub fn set_output_decoding(&mut self, decoding: Option<Arc<dyn OutputDecoding>>) {
 		self.launcher.decoding = decoding;
 	}
@@ -502,12 +759,20 @@ impl PiHost {
 	/// program or working directory the filesystem backs with a host file is
 	/// handed to the external as that file (see [`PiHost::spawn`]).
 	pub fn set_vfs(&mut self, vfs: Option<crate::vfs::VfsFs>) {
+		// Each route reports to the filesystem it was registered for.
+		self.touch_active.close_routes();
 		self.vfs = vfs;
 	}
 
 	/// The omp-vfs filesystem slot set by [`PiHost::set_vfs`].
 	pub const fn vfs(&self) -> Option<&crate::vfs::VfsFs> {
 		self.vfs.as_ref()
+	}
+
+	/// Retire every touch route; idle ones unregister at once, busy ones when
+	/// their last external exits.
+	pub fn close_touch_routes(&self) {
+		self.touch_active.close_routes();
 	}
 
 	/// Mirror the pipeline pipes of the commands run from now on to `tap`
@@ -540,11 +805,21 @@ impl PiHost {
 		self.tools.speech.set(speech);
 	}
 
-	/// Resolve the names of `commands` for the commands run from now on,
-	/// after pi's extras and before shell functions, aliases and `PATH`;
-	/// `None`: no session commands.
-	pub fn set_commands(&self, commands: Option<SessionCommands>) {
-		self.tools.commands.set(commands);
+	/// What run `run` and the vprocs descended from it see: `filesystem`
+	/// (`None`: the session's own) and `commands`, resolved after pi's extras
+	/// and before shell functions, aliases and `PATH` (`None`: no session
+	/// commands). Kept until the engine releases the run
+	/// ([`crate::bash::Host::run_released`]), so a job the run leaves keeps
+	/// them after it returned.
+	pub fn bind_run(
+		&mut self,
+		run: RunId,
+		filesystem: Option<omp_vfs::Fs>,
+		commands: Option<SessionCommands>,
+	) {
+		self.runs.insert(run, RunBinding { filesystem, commands });
+		self.entered = None;
+		crate::bash::Host::enter_run(self, run);
 	}
 
 	/// The standard streams the shell's fds 0, 1 and 2 forward to.
@@ -686,6 +961,9 @@ impl crate::bash::Host for PiHost {
 	/// the spawn's descriptors, and launches (routing, observer and all)
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
+	///
+	/// While the environment names a touch route, the filesystem reports what
+	/// the externals changed once the last of them exits ([`touch`]).
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
 		// Every external launches through here: the filesystem's sink hears
 		// that the run left the process.
@@ -693,19 +971,43 @@ impl crate::bash::Host for PiHost {
 			vfs.filesystem()
 				.note_access(omp_vfs::FileAccess::Execute, None);
 		}
+		let log = self
+			.vfs
+			.as_ref()
+			.and_then(|vfs| touch::TouchLog::start(spec.env, vfs.filesystem(), &self.touch_active));
+		// Use one baseline when a pipeline mixes syscalls and daemon-reported
+		// writes. The ovnfs CLI can auto-start a daemon that would inherit
+		// seccomp for its lifetime; its worktree mutations come through the touch
+		// channel instead.
+		let changes = if crate::sys::has_seccomp_tracking() && !touch::starts_ovnfs(&spec) {
+			match &log {
+				Some(log) => Some(SpawnChanges::Shared(log.collector())),
+				None => self
+					.vfs
+					.as_ref()
+					.and_then(|vfs| vfs.filesystem().change_collector())
+					.map(SpawnChanges::Child),
+			}
+		} else {
+			None
+		};
+		let logged = move |child: io::Result<Box<dyn ExtProc>>| match log {
+			Some(log) => child.map(|child| log.watch(child)),
+			None => child,
+		};
 		let Some(fs) = self
 			.vfs
 			.as_ref()
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			return Box::pin(std::future::ready(self.launcher.launch(spec)));
+			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, changes))));
 		};
 		let launcher = self.launcher.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			rest.launch(&hosted, |spec| launcher.launch(spec))
+			logged(rest.launch(&hosted, |spec| launcher.launch(spec, changes)))
 		})
 	}
 
@@ -743,8 +1045,177 @@ impl crate::bash::Host for PiHost {
 		}
 	}
 
-	fn pipe_tap(&mut self) -> Option<Arc<dyn crate::bash::PipeTap>> {
-		self.pipe_tap.clone()
+	fn pipe_tap(&mut self, unit: Option<JobToken>) -> Option<Arc<dyn crate::bash::PipeTap>> {
+		match unit {
+			Some(token) => self
+				.units
+				.streams(token)
+				.map(|s| s as Arc<dyn crate::bash::PipeTap>),
+			None => self.pipe_tap.clone(),
+		}
+	}
+
+	fn unit_started(&mut self, unit: &UnitStart<'_>) -> UnitAdmission {
+		if unit.parent.is_none() && self.observing.is_none() {
+			return UnitAdmission::Untracked;
+		}
+		let origin = match self.units.admission(unit, self.observing) {
+			Ok(Some(a)) => a,
+			Ok(None) => return UnitAdmission::Untracked,
+			Err(message) => return UnitAdmission::Refused { message },
+		};
+		let streams = Arc::new(PipeTaps::new());
+		let output = streams.open_output();
+		let drain = Arc::new(UnitDrain(Arc::downgrade(&output)));
+		let mut unit_pumps = UnitPumps::default();
+		let mut make = |fd, inherited: &FdRef| -> io::Result<UnitFile> {
+			let (reader, writer) = crate::sys::pump_pipe(false)?;
+			// Preserve the inherited route through the parent pipe, including
+			// when the foreground run has already returned.
+			let parent = unit.parent.filter(|_| inherited.unit_output().is_some());
+			let sink = if parent.is_some() {
+				Some(inherited.dup()?)
+			} else if self.observing.is_some_and(|a| a.run == origin.run) {
+				// Forward to the run without attributing the job's output to
+				// the command that spawned it.
+				Some(FdRef::from_file(self.streams().file(fd, self.events.clone(), self.start)))
+			} else {
+				None
+			};
+			let file = StdFile::new(writer);
+			let key = Arc::as_ptr(&drain).addr();
+			let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
+			if sink.is_some() {
+				let cuts = self.capture_cuts.entry(parent).or_default();
+				if cuts.len() == cuts.capacity() {
+					cuts.retain(|tx| !tx.is_closed());
+				}
+				cuts.push(tx.clone());
+			}
+			unit_pumps.pumps.push(tx);
+			self
+				.runtime
+				.spawn(drain_unit(reader, drain.clone(), sink, requests));
+			Ok(UnitFile {
+				inner: Box::new(file),
+				fd,
+				decode: origin.text && self.launcher.decoding.is_some(),
+				key,
+			})
+		};
+		let captured = (|| -> io::Result<UnitIo> {
+			let stdout = unit.std_out.map(|f| make(StdFd::Stdout, f)).transpose()?;
+			let stderr = if unit.std_err.is_some()
+				&& origin.text
+				&& let Some(out) = &stdout
+			{
+				Some(UnitFile {
+					inner:  out.inner.dup()?,
+					fd:     StdFd::Stderr,
+					decode: out.decode,
+					key:    out.key,
+				})
+			} else {
+				unit.std_err.map(|f| make(StdFd::Stderr, f)).transpose()?
+			};
+			Ok(UnitIo {
+				stdout: stdout.map(|f| Box::new(f) as Box<dyn File>),
+				stderr: stderr.map(|f| Box::new(f) as Box<dyn File>),
+			})
+		})();
+		match captured {
+			Ok(io) => match self.units.start(unit, origin, streams, output) {
+				Ok(Some(token)) => {
+					if !unit_pumps.pumps.is_empty() {
+						self.unit_pumps.insert(token, unit_pumps);
+					}
+					UnitAdmission::Tracked { token, io }
+				},
+				Ok(None) => UnitAdmission::Untracked,
+				Err(message) => UnitAdmission::Refused { message },
+			},
+			Err(e) => UnitAdmission::Refused {
+				message: format!("omp: could not capture background job: {e}").into(),
+			},
+		}
+	}
+
+	fn unit_identified(
+		&mut self,
+		token: JobToken,
+		number: Option<u32>,
+		pid: Option<u32>,
+		detached: bool,
+	) {
+		self.units.identify(token, number, pid, detached);
+	}
+
+	fn poll_unit_output(&mut self, token: JobToken, cx: &mut Context<'_>) -> Poll<()> {
+		let Some(unit) = self.unit_pumps.get_mut(&token) else {
+			return Poll::Ready(());
+		};
+		if unit.flushes.is_empty() {
+			for pump in &unit.pumps {
+				let (ack, done) = tokio::sync::oneshot::channel();
+				if pump.send(Boundary { ack, stop: false }).is_ok() {
+					unit.flushes.push(done);
+				}
+			}
+		}
+		// A pump that ended (its pipe at EOF) answers by dropping `ack`.
+		unit
+			.flushes
+			.retain_mut(|done| std::pin::Pin::new(done).poll(cx).is_pending());
+		if unit.flushes.is_empty() {
+			self.unit_pumps.remove(&token);
+			Poll::Ready(())
+		} else {
+			Poll::Pending
+		}
+	}
+
+	fn unit_ended(&mut self, token: JobToken, status: i32) {
+		self.unit_pumps.remove(&token);
+		let published = self.units.ended(token, status);
+		// An unpublished group's pipe can still carry a live descendant's
+		// output to the enclosing job. Only cut at a public job boundary.
+		if let Some(cuts) = self.capture_cuts.remove(&Some(token))
+			&& published
+		{
+			for cut in cuts {
+				let (ack, _) = tokio::sync::oneshot::channel();
+				let _ = cut.send(Boundary { ack, stop: true });
+			}
+		}
+	}
+
+	fn enter_run(&mut self, run: RunId) {
+		if self.entered == Some(run) {
+			return;
+		}
+		self.entered = Some(run);
+		let binding = self.runs.get(&run);
+		self
+			.tools
+			.commands
+			.set(binding.and_then(|b| b.commands.clone()));
+		if let Some(vfs) = &self.vfs {
+			match binding.and_then(|b| b.filesystem.clone()) {
+				Some(fs) => vfs.set_filesystem(fs),
+				None => vfs.install_base(),
+			}
+		}
+	}
+
+	fn run_released(&mut self, run: RunId) {
+		// Dropping the binding drops its commands' lease and its filesystem.
+		if self.runs.remove(&run).is_some() && self.entered == Some(run) {
+			self.entered = None;
+			self.tools.commands.set(None);
+			if let Some(vfs) = &self.vfs {
+				vfs.install_base();
+			}
+		}
 	}
 
 	fn fs(&mut self) -> &mut dyn Fs {
@@ -970,6 +1441,10 @@ impl Observed {
 }
 
 impl ExtProc for Observed {
+	fn take_custody(&mut self) {
+		self.child.take_custody();
+	}
+
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}

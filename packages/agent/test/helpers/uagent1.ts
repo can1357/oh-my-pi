@@ -1,15 +1,6 @@
-import { type } from "@oh-my-pi/omptype";
 import { type ProxyAssistantMessageEvent, type ProxyStreamOptions, streamProxy } from "@oh-my-pi/pi-agent-core/proxy";
-import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
-import type {
-	AgentContext,
-	AgentLoopConfig,
-	AgentMessage,
-	AgentTool,
-	SpeculativeToolExecutionConfig,
-} from "@oh-my-pi/pi-agent-core/types";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, AssistantMessageEvent, Message, Model, ToolCall } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { expect } from "bun:test";
 
@@ -81,59 +72,3 @@ export function firstToolCall(message: AssistantMessage): ToolCall {
 /** Passes the standard LLM roles through unchanged. */
 export const llmMessages = (messages: AgentMessage[]): Message[] =>
 	messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
-
-export const pathSchema = type({ path: "string" });
-
-/**
- * A read tool eligible for finalized speculation as a local file read: the
- * speculative lane answers with `speculate(path)`, ordinary dispatch with `execute(path)`.
- */
-export function speculativeReadTool(
-	name: string,
-	speculate: (path: string) => string | Promise<string>,
-	execute: (path: string) => string,
-): AgentTool<typeof pathSchema> {
-	return {
-		name,
-		label: name,
-		description: `Speculative read ${name}`,
-		parameters: pathSchema,
-		speculation: {
-			finalized: {
-				assess: ({ args }) =>
-					typeof args.path === "string"
-						? {
-								eligible: true,
-								effect: {
-									kind: "local_read",
-									resources: [{ scheme: "file", path: args.path, access: "read" }],
-								},
-							}
-						: { eligible: false, reason: "path must be a string" },
-				async execute({ args }) {
-					const text = await speculate(String(args.path));
-					return { kind: "result", result: { content: [{ type: "text", text }] }, isError: false };
-				},
-			},
-		},
-		async execute(_toolCallId, args) {
-			return { content: [{ type: "text", text: execute(args.path) }] };
-		},
-	};
-}
-
-/** A coordinator serving `tool`, enabled with `config`, over a loop config extended by `loop`. */
-export function speculativeCoordinator(
-	tool: AgentTool,
-	config: Omit<SpeculativeToolExecutionConfig, "enabled">,
-	loop: Partial<AgentLoopConfig> = {},
-) {
-	const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-	const loopConfig: AgentLoopConfig = {
-		model: createMockModel({ responses: [] }).model,
-		convertToLlm: llmMessages,
-		...loop,
-	};
-	const coordinator = new SpeculativeOperationCoordinator({ enabled: true, ...config }, { context, loopConfig });
-	return { context, loopConfig, coordinator };
-}

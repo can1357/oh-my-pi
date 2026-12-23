@@ -8,4 +8,12 @@ describe("HTML export themes", () => {
 		expect(parseExportArgs("")).toEqual({ outputPath: undefined, useUserThemes: false });
 		expect(() => parseExportArgs("one.html two.html")).toThrow("Usage: /export [--themes] [path]");
 	});
+
+	it("keeps a quoted path with spaces, and Windows backslashes, as one path", () => {
+		expect(parseExportArgs('--themes "my export.html"')).toEqual({
+			outputPath: "my export.html",
+			useUserThemes: true,
+		});
+		expect(parseExportArgs("'C:\\Users\\me\\My Docs\\out.html'").outputPath).toBe("C:\\Users\\me\\My Docs\\out.html");
+	});
 });

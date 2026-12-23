@@ -64,6 +64,8 @@ export interface ModelHubProps {
 	readonly options?: ModelHubOptions;
 	/** Terminal height (the hub fills it; default 40 rows). */
 	readonly terminalRows?: () => number;
+	/** Terminal width: a wide one shows the frontier chart in the preview (default none). */
+	readonly terminalColumns?: () => number;
 	/** Receives the hub's state (hosts call `refreshAfterExternalMutation` after async writes). */
 	readonly onState?: (hub: ModelHubState) => void;
 }
@@ -520,7 +522,8 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 					: assigning.index === null
 						? "Adding fallback for"
 						: "Replacing fallback of";
-			return [{ t: `${verb} ` }, { s: "strong", t: info.tag ?? info.name ?? assigning.role }];
+			const scope = assigning.kind === "role" && hub.source.modelRoleStorage === "session" ? " (this session)" : "";
+			return [{ t: `${verb} ` }, { s: "strong", t: `${info.tag ?? info.name ?? assigning.role}${scope}` }];
 		}
 		if (hub.configError && entry.kind !== "provider") return [{ s: "error", t: hub.configError }];
 		if (entry.kind === "provider" && hub.isRefreshing(entry.providerId))
@@ -533,16 +536,21 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 				{ s: "muted", t: `F6 manages access at ${manageUrl}` },
 			];
 		}
-		const presets = rolesView ? hub.presets() : undefined;
-		if (presets && presets.names.length > 0)
+		if (!rolesView) return hub.scoped ? "--models scope" : undefined;
+		const roleHint =
+			hub.source.modelRoleStorage === "session"
+				? `Role edits: this session${hub.scoped ? " · --models scope" : ""}`
+				: hub.scoped
+					? "--models scope"
+					: "Cleared roles fall back to auto-selection";
+		const presets = hub.presets();
+		if (presets.names.length > 0)
 			return [
 				{ s: "muted", t: "Preset " },
 				presets.active ? { s: "strong", t: presets.active } : { s: "muted", t: "custom" },
-				{ s: "muted", t: hub.scoped ? " · --models scope" : " · Cleared roles fall back to auto-selection" },
+				{ s: "muted", t: ` · ${roleHint}` },
 			];
-		if (hub.scoped) return "--models scope";
-		if (rolesView) return "Cleared roles fall back to auto-selection";
-		return undefined;
+		return roleHint;
 	};
 	const base: TspPickerProps = {
 		title: "Models",
@@ -630,13 +638,44 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 	};
 }
 
-/** The side preview for the current view. */
-function hubPreview(hub: ModelHubState): JSXNode[] {
+/**
+ * Pane columns from which the hub draws the frontier chart in its preview. Tern keeps the preview
+ * beside the rows only on a sheet at least 980px wide (narrower, it moves under the rows, then
+ * hides): about 120 columns of a default-size font, so a narrower pane keeps the rows whole.
+ */
+const CHART_MIN_COLUMNS = 120;
+
+/** The side preview for the current view; on All models a wide pane leads it with the frontier chart. */
+function hubPreview(hub: ModelHubState, columns: number): JSXNode[] {
 	hub.version();
 	if (hub.rolesView()) return rolePreview(hub, hub.rolesRows[hub.roleIndex]);
 	if (hub.lockedView()) return lockedPreview(hub);
 	const selected = hub.browser.selected();
-	return selected ? modelPreview(hub.browser, selected, "full", hub.currentSelector) : [];
+	const facts = selected ? modelPreview(hub.browser, selected, "full", hub.currentSelector) : [];
+	return hub.activeEntry().kind === "all" && columns >= CHART_MIN_COLUMNS
+		? [...frontierPreview(hub, selected), ...facts]
+		: facts;
+}
+
+/** The scope's models' price vs Int, role holders tagged with their roles, the selected model ringed. */
+function frontierPreview(hub: ModelHubState, selected: ModelBrowserItem | undefined): JSXNode[] {
+	const chart = hub.frontierChart();
+	if (chart.points.length === 0) return [];
+	return [
+		<chart
+			key="frontier"
+			kind="scatter"
+			frontier="up-left"
+			size="lg"
+			xLog
+			xUnit="$"
+			xLabel="$/M"
+			yLabel="Int"
+			points={chart.points}
+			selected={selected ? chart.pointIds.get(selected.selector) : undefined}
+			onSelect={id => hub.selectFrontierPoint(id)}
+		/>,
+	];
 }
 
 export function ModelHub(props: ModelHubProps): JSXNode {
@@ -691,7 +730,7 @@ export function ModelHub(props: ModelHubProps): JSXNode {
 			onActivate={item => hub.handleEvent({ type: "activate", item })}
 			onAction={(act, event) => hub.handleEvent({ type: "action", act, value: event.value })}
 		>
-			{() => hubPreview(hub)}
+			{() => hubPreview(hub, props.terminalColumns?.() ?? 0)}
 		</picker>
 	);
 }

@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
-import { lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { isDirective, lexMarkdown } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import type { Token, Tokens } from "@oh-my-pi/pi-utils/marked";
 
 /** A runnable command found in the transcript. */
@@ -95,7 +95,7 @@ type TokenWithChildren = Token & { tokens?: Token[]; items?: Token[] };
 
 /**
  * Fenced code blocks of assistant markdown in document order (inside list
- * items too, never inside quotes), tokenized as the renderer does.
+ * items and rich blocks too, never inside quotes), tokenized as the renderer does.
  */
 function extractCodeBlocks(text: string): CodeBlock[] {
 	const blocks: CodeBlock[] = [];
@@ -105,7 +105,7 @@ function extractCodeBlocks(text: string): CodeBlock[] {
 				const code = token as Tokens.Code;
 				if (code.codeBlockStyle !== "indented") blocks.push({ lang: (code.lang ?? "").trim(), code: code.text });
 			} else if (token.type === "list") walk((token as Tokens.List).items);
-			else if (token.type === "list_item") walk((token as Tokens.ListItem).tokens);
+			else if (token.type === "list_item" || isDirective(token)) walk(token.tokens);
 		}
 	};
 	walk(lexMarkdown(text));
@@ -150,6 +150,7 @@ function extractLinks(text: string): LinkTarget[] {
 				for (const row of table.rows) for (const cell of row) walk(cell.tokens);
 				continue;
 			}
+			if (isDirective(token)) walk(token.titleTokens);
 			const node = token as TokenWithChildren;
 			walk(node.items);
 			walk(node.tokens);

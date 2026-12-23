@@ -5,6 +5,7 @@ import type {
 	ResetCreditTarget,
 	SessionRestrictionLease,
 	UsageReport,
+	UsageResetCredit,
 } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -25,7 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 const ACCOUNT_ID = "claude-account";
@@ -147,7 +148,7 @@ describe("Claude saved-reset trigger integration", () => {
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		sessions = [];
 		managers = [];
-		tempDir = TempDir.createSync("@pi-claude-reset-");
+		tempDir = TempDir.createSync("pi-claude-reset-");
 	});
 
 	afterEach(async () => {
@@ -366,6 +367,7 @@ describe("Claude saved-reset trigger integration", () => {
 	it("redeems the exact live Cedar grant on a blocked retry and immediately recovers", async () => {
 		const { session, targets, run } = buildSession({ report: claudeReport(1) });
 		mockSchedulerWaitWithClock();
+		const info = vi.spyOn(logger, "info");
 
 		await run("trigger a Claude usage limit");
 
@@ -375,6 +377,76 @@ describe("Claude saved-reset trigger integration", () => {
 			stopReason: "stop",
 			content: [{ type: "text", text: "recovered after Claude reset" }],
 		});
+		expect(info).toHaveBeenCalledWith(
+			"reset spend",
+			expect.objectContaining({
+				provider: "anthropic",
+				credentialId: CREDENTIAL_ID,
+				creditId: "cedar-grant-1",
+				trigger: "blocked",
+				reason: "blocked-account",
+				code: "reset",
+			}),
+		);
+	});
+
+	it("tells the user why it held the account's wider reset while it restores another account", async () => {
+		const farExpiry = new Date(Date.now() + 20 * 24 * HOUR).toISOString();
+		/** Blocked by the 5h window only; the weekly window has room. */
+		const fiveHourBlocked = (metadata: UsageReport["metadata"]): UsageReport => {
+			const report = claudeReport(0.5);
+			report.metadata = metadata;
+			for (const limit of report.limits) {
+				if (limit.id === "anthropic:5h") limit.amount = { usedFraction: 1, unit: "percent" };
+			}
+			return report;
+		};
+		const grant = (id: string, clears: string[]): UsageResetCredit => ({
+			id,
+			title: "Claude saved reset",
+			program: "cedar_ember",
+			remainingCount: 1,
+			usable: true,
+			requiresLimit: true,
+			clears,
+			blocking: ["anthropic:5h"],
+			usedFractions: { "anthropic:5h": 1 },
+			expiresAt: farExpiry,
+			status: "available",
+		});
+		const held: ResetCreditAccountStatus = {
+			...claudeStatus(true),
+			report: fiveHourBlocked({ accountId: ACCOUNT_ID, email: EMAIL, orgId: ORG_ID }),
+			nextCreditId: "wide-reset",
+			credits: [
+				grant("wide-reset", ["anthropic:5h", "anthropic:7d"]),
+				{ ...grant("five-hour-later", ["anthropic:5h"]), usable: false, status: "unavailable" },
+			],
+		};
+		const other: ResetCreditAccountStatus = {
+			...claudeStatus(true),
+			credentialId: 22,
+			accountId: "claude-other",
+			email: "other@example.com",
+			orgId: "org-other",
+			active: false,
+			report: fiveHourBlocked({ accountId: "claude-other", email: "other@example.com", orgId: "org-other" }),
+			nextCreditId: "five-hour-reset",
+			credits: [grant("five-hour-reset", ["anthropic:5h"])],
+		};
+		const { session, targets, run } = buildSession({ status: held });
+		vi.spyOn(authStorage.resets, "list").mockImplementation(async request =>
+			request?.provider === "anthropic" ? [held, other] : [],
+		);
+		const notices = vi.spyOn(session, "emitNotice");
+		mockSchedulerWaitWithClock();
+
+		await run("restore another account while this one's reset is held");
+
+		expect(targets.map(target => target.credentialId)).toEqual([22]);
+		expect(notices.mock.calls.some(([, message]) => message.includes(`anthropic/${CREDENTIAL_ID}:wide-reset`))).toBe(
+			true,
+		);
 	});
 
 	it.each([
@@ -599,9 +671,14 @@ describe("Claude saved-reset trigger integration", () => {
 				stdout += String(chunk);
 				return true;
 			});
+			const info = vi.spyOn(logger, "info");
 			await runUsageCommand({ action: "reset", target: `claude/${CREDENTIAL_ID}`, noExtensions: true });
 			expect(stdout).toContain("Reset applied");
 			expect(targets).toHaveLength(1);
+			expect(info).toHaveBeenCalledWith(
+				"reset spend",
+				expect.objectContaining({ credentialId: CREDENTIAL_ID, trigger: "manual", code: "reset" }),
+			);
 
 			Object.assign(status, { availableCount: 0, redeemableCount: 0, eligible: false });
 			const revalidate = vi.spyOn(authStorage.credentials, "revalidate");

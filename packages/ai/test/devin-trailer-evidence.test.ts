@@ -81,6 +81,23 @@ describe("streamDevin trailer evidence", () => {
 		expect(result.errorMessage).toContain("Devin stream error invalid_argument: boom");
 		expect(result.errorMessage).toContain("[details: grpc-status-details-bin]");
 	});
+	it("marks only a per-model rate limit model-scoped", async () => {
+		const perModel = await runTrailer({
+			code: "resource_exhausted",
+			message:
+				"You have reached the rate limit for this model. Please try again later or switch to a different model. Your limit will reset in 20 hours 2 minutes (at Nov 30 18:01 UTC).",
+		});
+		// Devin does not say whether this cap is per model or pooled across every
+		// free model on the login, so it blocks the whole login.
+		const freeModel = await runTrailer({
+			code: "resource_exhausted",
+			message:
+				"Reached free model rate limit. Please switch to a different model. Your limit will reset in 3 minutes (at 16:56 UTC).",
+		});
+
+		expect(perModel.errorModelScoped).toBe(true);
+		expect(freeModel.errorModelScoped).toBeUndefined();
+	});
 	it("uses a detail value when no debug rendering is available", async () => {
 		const result = await runTrailer({
 			code: "invalid_argument",

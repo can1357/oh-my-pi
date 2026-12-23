@@ -48,3 +48,62 @@ async fn streaming_preview_drops_an_unclosed_first_entry() {
 	assert!(preview.streaming);
 	assert!(preview.files.is_empty());
 }
+
+#[tokio::test]
+async fn crlf_patch_update_and_create_write_lf_content() {
+	let workspace = common::Workspace::new(EditMode::Patch);
+	workspace.write("patched.txt", "one\ntwo\n");
+	let writer = common::DiskWriter::default();
+
+	workspace
+		.apply_json(
+			&serde_json::json!({
+				"path": "patched.txt",
+				"edits": [{ "op": "update", "diff": "@@\r\n-two\r\n+2\r\n" }],
+			}),
+			&writer,
+		)
+		.await
+		.unwrap();
+	assert_eq!(workspace.read("patched.txt").as_deref(), Some("one\n2\n"));
+
+	workspace
+		.apply_json(
+			&serde_json::json!({
+				"path": "created.txt",
+				"edits": [{ "op": "create", "diff": "alpha\r\nbeta\r\n" }],
+			}),
+			&writer,
+		)
+		.await
+		.unwrap();
+	assert_eq!(workspace.read("created.txt").as_deref(), Some("alpha\nbeta\n"));
+}
+
+#[test]
+fn matcher_digest_strips_carriage_returns_from_crlf_diffs() {
+	let engine =
+		PatchEngine { allow_fuzzy: true, fuzzy_threshold: 0.95, first_match: false };
+	let args = ArgSnapshot {
+		path: Some("digest.txt".into()),
+		edits: vec![
+			omp_edit::stream_json::EditEntry {
+				op: Some("update".into()),
+				diff: Some("@@\r\n-old\r\n+new\r\n".into()),
+				closed: true,
+				..Default::default()
+			},
+			omp_edit::stream_json::EditEntry {
+				op: Some("create".into()),
+				diff: Some("alpha\r\nbeta\r\n".into()),
+				closed: true,
+				..Default::default()
+			},
+		],
+		has_edits: true,
+		complete: true,
+		..Default::default()
+	};
+	let inspection = engine.inspect(&args);
+	assert_eq!(inspection.entries, [("digest.txt".into(), "new\nalpha\nbeta\n".into())]);
+}

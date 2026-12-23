@@ -5,6 +5,7 @@
  */
 
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { type ElapsedJobTail, unseenTerminalOutput } from "./wait-output";
 
 import {
 	type AsyncJob,
@@ -22,10 +23,11 @@ import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
 import type { ToolSession } from "../tools";
 
-import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnapshot } from "../tools/details/wait";
 
 import { isWaitingPollDetails } from "../tools/details/wait";
+import { shellStep } from "../tools/shell-commands";
 
 /**
  * Resolve a list of job ids to job records visible to the calling agent.
@@ -43,20 +45,51 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 	return out;
 }
 
+/** Whether `job` is a settled wave member whose push its wave still holds at `now` (see {@link AsyncJob.deliveryGroup}). */
+export function waveHeld(job: Pick<AsyncJob, "waveHeldUntil">, now = Date.now()): boolean {
+	return job.waveHeldUntil !== undefined && job.waveHeldUntil > now;
+}
+
+/** One {@link leftWave} leg per running job, keyed by its abort signal so row copies share it. */
+const waveLegs = new WeakMap<AbortSignal, Promise<unknown>>();
+
+/**
+ * Settles once `job` stops holding its wave open: its run settles, or it is cancelled (which aborts it), even
+ * while that run still unwinds. Every wait polling the job shares one abort listener, detached once the leg settles.
+ */
+export function leftWave(job: AsyncJob): Promise<unknown> {
+	const { signal } = job.abortController;
+	if (job.status !== "running" || signal.aborted) return Promise.resolve();
+	let leg = waveLegs.get(signal);
+	if (!leg) {
+		const cancelled = Promise.withResolvers<void>();
+		const onAbort = () => cancelled.resolve();
+		signal.addEventListener("abort", onAbort, { once: true });
+		leg = Promise.race([job.promise, cancelled.promise]).finally(() => signal.removeEventListener("abort", onAbort));
+		waveLegs.set(signal, leg);
+	}
+	return leg;
+}
+
 /**
  * Settled jobs owned by `ownerId` whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
- * and currently watched results are excluded.
+ * and currently watched results are excluded, as are wave members their wave
+ * still holds (see {@link AsyncJob.deliveryGroup}).
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
+	const now = Date.now();
 	return manager
 		.getAllJobs({ ownerId })
 		.filter(
 			job =>
-				(job.status === "completed" || job.status === "failed") &&
+				(job.status === "completed" ||
+					job.status === "failed" ||
+					(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
 				!manager.isJobResultConsumed(job.id) &&
-				!manager.isDeliverySuppressed(job.id),
+				!manager.isDeliverySuppressed(job.id) &&
+				!waveHeld(job, now),
 		);
 }
 
@@ -148,6 +181,10 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 
 interface TrackedJobLike {
 	id: string;
+	/** See {@link AsyncJob.deliveryGroup}. */
+	deliveryGroup?: string;
+	/** See {@link AsyncJob.waveHeldUntil}. */
+	waveHeldUntil?: number;
 	type: AsyncJobType;
 	status: string;
 	label: string;
@@ -180,6 +217,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 		let cost: number | undefined;
 		let contextTokens: number | undefined;
 		let contextWindow: number | undefined;
+		let retry: JobSnapshot["retry"];
 		if (latest.type === "task") {
 			// A collided job id is suffixed (`Foo-2`) while its agent id stays `Foo`.
 			const progressRecord = agentProgress(latest.latestDetails, current?.agentId ?? latest.id);
@@ -212,15 +250,20 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 				cost = finiteNumber(progressRecord?.cost);
 				contextTokens = finiteNumber(progressRecord?.contextTokens);
 				contextWindow = finiteNumber(progressRecord?.contextWindow);
+				retry = retrySnapshot(progressRecord?.retryState, now);
 			}
 		}
-		const running = latest.status === "running";
+		const running =
+			latest.status === "running" ||
+			(current?.origin === "shellChild" && latest.status === "cancelled" && latest.endTime === undefined);
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
+		const step = shellStep(current?.process?.trace?.());
 		return {
 			id: latest.id,
 			type: latest.type,
-			status: latest.status as JobSnapshot["status"],
+			status: running ? "running" : (latest.status as JobSnapshot["status"]),
 			label: latest.label,
+			...(step ? { step } : {}),
 			...(latest.intent ? { intent: latest.intent } : {}),
 			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
 			...(live && running ? { startedAtMs: latest.startTime } : {}),
@@ -236,6 +279,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			...(cost !== undefined && running ? { cost } : {}),
 			...(contextTokens !== undefined && running ? { contextTokens } : {}),
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
+			...(retry && running ? { retry } : {}),
 			...(widget ? { widget } : {}),
 			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
 			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
@@ -251,10 +295,28 @@ function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+/** Snapshot the retry countdown without reporting a failure while recovery is in progress. */
+function retrySnapshot(state: unknown, now: number): JobSnapshot["retry"] {
+	if (!isRecord(state)) return undefined;
+	const attempt = finiteNumber(state.attempt);
+	const maxAttempts = finiteNumber(state.maxAttempts);
+	if (attempt === undefined || maxAttempts === undefined) return undefined;
+	const startedAtMs = finiteNumber(state.startedAtMs) ?? now;
+	const delayMs = finiteNumber(state.delayMs) ?? 0;
+	return {
+		attempt,
+		maxAttempts,
+		remainingMs: Math.max(0, startedAtMs + delayMs - now),
+	};
+}
+
 /**
  * Progress suffix for a running task row, e.g.
  * ` — 5h7m · 90 req · $18.40 · ctx 160K/1M · stage: implementing`, from the
  * fields {@link snapshotJobs} copies out of the task's latest progress record.
+ * A task in an automatic retry leads with it, so a row that is only
+ * re-sending a failed request does not read as work. Once the delay elapses,
+ * the row says the retry is due, not that the request has gone out.
  * Returns `""` for any other row and for a running task without progress
  * fields, so those rows keep their plain shape; duration alone never makes a
  * suffix. Pass `duration: false` where the row already shows the run time.
@@ -262,6 +324,14 @@ function finiteNumber(value: unknown): number | undefined {
 export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration: boolean }): string {
 	if (job.type !== "task" || job.status !== "running") return "";
 	const parts: string[] = [];
+	if (job.retry) {
+		const { attempt, maxAttempts, remainingMs } = job.retry;
+		parts.push(
+			remainingMs > 0
+				? `retrying ${attempt}/${maxAttempts} in ${formatDuration(remainingMs)}`
+				: `retry ${attempt}/${maxAttempts} due`,
+		);
+	}
 	if (job.requests !== undefined && job.requests > 0) parts.push(`${job.requests} req`);
 	if (job.cost !== undefined && job.cost > 0) parts.push(job.cost < 0.005 ? "<$0.01" : `$${job.cost.toFixed(2)}`);
 	if (job.contextTokens !== undefined && job.contextTokens > 0) {
@@ -283,7 +353,11 @@ export function settledJobIds(manager: AsyncJobManagerApi, ownerId: string | und
 	return new Set(
 		manager
 			.getAllJobs({ ownerId })
-			.filter(job => job.status !== "running")
+			.filter(
+				job =>
+					job.status !== "running" &&
+					!(job.origin === "shellChild" && job.status === "cancelled" && job.endTime === undefined),
+			)
 			.map(job => job.id),
 	);
 }
@@ -306,6 +380,14 @@ export interface JobResultOptions {
 	 * call a genuinely late result had settled.
 	 */
 	startedAtMs?: number;
+	/** Settled `wake: "all"` members a `wait` held with the rest of their wave; their push never left. */
+	heldAtEntry?: ReadonlySet<string>;
+	elapsedTails?: ReadonlyMap<string, ElapsedJobTail>;
+	/**
+	 * Leave out settled `wake: "all"` members their wave still holds (see {@link waveHeld}), judged from fresh rows:
+	 * a worker's row copies cannot hold a member the manager already released.
+	 */
+	holdOpenWaves?: boolean;
 }
 
 /**
@@ -342,6 +424,7 @@ function describeDelivery(
 	watchedByWait: boolean,
 ): string {
 	if (alreadyConsumed) return "Delivery: already delivered or recovered.";
+	if (options.heldAtEntry?.has(job.id)) return "Delivery: delivered by this wait with the rest of its wave.";
 	if (options.settledAtEntry === undefined) {
 		if (watchedByWait) return "Delivery: delivered directly to wait.";
 	} else if (!options.settledAtEntry.has(job.id)) {
@@ -380,7 +463,14 @@ export function buildJobResult(
 		seen.add(j.id);
 		return true;
 	});
-	const jobResults = snapshotJobs(session, uniqueJobs);
+	const now = Date.now();
+	const jobResults = snapshotJobs(session, uniqueJobs).filter(
+		(snapshot, index) =>
+			snapshot.status === "running" ||
+			!options.holdOpenWaves ||
+			uniqueJobs[index]!.deliveryGroup === undefined ||
+			!waveHeld(manager.getJob(snapshot.id) ?? uniqueJobs[index]!, now),
+	);
 	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
 	const watchedByWait = new Set(
 		op === "wait"
@@ -442,6 +532,10 @@ export function buildJobResult(
 			if (j.errorText) {
 				lines.push(`Error: ${j.errorText}`);
 			}
+			const job = manager.getJob(j.id);
+			const terminal =
+				job && !alreadyConsumed.has(j.id) && unseenTerminalOutput(job, session.getAgentId?.() ?? "", manager);
+			if (terminal) lines.push(terminal);
 			if (j.structured) {
 				const hasData = Object.hasOwn(j.structured, "data");
 				let header = `Structured output: ${structuredStatusLabel(j.structured.status)}`;
@@ -466,9 +560,31 @@ export function buildJobResult(
 		lines.push(`## Still Running (${running.length})\n`);
 		for (const j of running) {
 			const intent = j.intent ? `${j.intent} — ` : "";
-			lines.push(
-				`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${runningTaskProgressSuffix(j, { duration: true })}`,
-			);
+			// A terminal result beats an elapsed snapshot; don't show uncommitted tails beside it.
+			const tail = !completed.length ? options.elapsedTails?.get(j.id) : undefined;
+			let suffix = runningTaskProgressSuffix(j, { duration: true });
+			if (j.type === "bash") {
+				const job = manager.getJob(j.id);
+				const deadline = job?.deadlineAt;
+				let modified = tail?.lastOutputAt ?? job?.process?.outputModified?.();
+				// Outside an elapsed wait use cached watermarks, never index a redirected file to paint a row.
+				if (!tail && job?.process?.streams) {
+					for (const stream of job.process.streams.list()) {
+						if (stream.total > 0 && stream.modified > 0) modified = Math.max(modified ?? 0, stream.modified);
+					}
+				}
+				const now = Date.now();
+				suffix = ` — up ${formatDuration(j.durationMs)}; ${deadline === undefined ? "no deadline" : `deadline in ${formatDuration(Math.max(0, deadline - now))}`}`;
+				if (!tail?.quietText) {
+					if (modified !== undefined) suffix += `; last output ${formatDuration(Math.max(0, now - modified))} ago`;
+					else if (!tail?.block)
+						suffix += job?.outputs ? "; last output time unavailable" : "; no output since launch";
+				}
+			}
+			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${suffix}`);
+			if (tail?.block) lines.push(tail.block);
+			if (tail?.quietText) lines.push(tail.quietText);
+			if (tail?.alsoNew) lines.push(tail.alsoNew);
 		}
 	}
 
@@ -488,6 +604,9 @@ export function buildJobResult(
 		// The report is complete even when an individual job's raw capture failed.
 		meta: { source: { type: "report", value: "background jobs snapshot" } },
 		jobs: jobResults,
+		...(!completed.length && options.elapsedTails && running.some(job => options.elapsedTails?.get(job.id)?.block)
+			? { hasNewOutput: true }
+			: {}),
 		...(cancelOutcomes.length ? { cancelled: cancelOutcomes.map(({ id, status }) => ({ id, status })) } : {}),
 		...(agents.length ? { agents } : {}),
 	};

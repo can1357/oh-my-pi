@@ -2,8 +2,10 @@
  * Mental-model bootstrap, caching, and rendering for the Hindsight backend.
  *
  * Mental models are persisted, named summaries on the Hindsight server. They
- * are populated by a background reflect at create time and refreshed
- * automatically when consolidation runs (`refresh_after_consolidation: true`).
+ * are populated by a background reflect at create time, edited in `delta` mode
+ * when consolidation runs (`refresh_after_consolidation: true`), and rewritten
+ * from scratch weekly (`full_refresh_cron`) because `delta` edits do not hold
+ * the content to `max_tokens`.
  *
  * This module:
  *   1. **Seeds** a small, curated set of mental models on first session boot
@@ -41,13 +43,7 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { BankScope } from "./bank";
-import type {
-	HindsightClientApi,
-	MentalModelListResponse,
-	MentalModelMode,
-	MentalModelSummary,
-	MentalModelTrigger,
-} from "./client";
+import type { HindsightClientApi, MentalModelListResponse, MentalModelSummary, MentalModelTrigger } from "./client";
 import type { HindsightScoping } from "./config";
 import seedsData from "./seeds.json" with { type: "json" };
 
@@ -57,7 +53,7 @@ interface RawSeed {
 	source_query: string;
 	scopes: HindsightScoping[];
 	projectTagged: boolean;
-	trigger?: { mode?: MentalModelMode; refresh_after_consolidation?: boolean };
+	trigger?: MentalModelTrigger;
 	max_tokens?: number;
 	extra_tags?: string[];
 }

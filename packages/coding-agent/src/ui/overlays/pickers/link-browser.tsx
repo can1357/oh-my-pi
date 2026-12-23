@@ -7,7 +7,7 @@
  * `omp.overlay.linkBrowser` (`src/ui/styles/pickers/link-browser.ts`).
  */
 import { computed, type JSXNode, type KeyEvent, read, type Reactive, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { lexMarkdown, type Token, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { isDirective, lexMarkdown, type Token, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import "../../styles/pickers/link-browser";
 import { type LinkBrowserTerm, linkBrowserMeasure } from "../../styles/pickers/link-browser";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
@@ -56,6 +56,7 @@ export function extensionLinks(text: string, schemes: readonly string[]): Extens
 				for (const cell of [...table.header, ...table.rows.flat()]) visit(cell.tokens);
 				continue;
 			}
+			if (isDirective(token)) visit(token.titleTokens);
 			if ("tokens" in token && Array.isArray(token.tokens)) visit(token.tokens as Token[]);
 			if (token.type === "list") visit((token as Tokens.List).items);
 		}

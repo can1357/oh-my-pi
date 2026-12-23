@@ -1,4 +1,4 @@
-import type { Agent, AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, type Tokenizer, tokenizerEncodingForModel } from "@oh-my-pi/pi-agent-core";
 import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
@@ -12,6 +12,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -50,6 +51,43 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
+}
+
+export interface AuthoritativeServerOccupancy {
+	/** Server occupancy plus post-anchor additions, without local pruning deductions. */
+	readonly tokens: number;
+	readonly anchorMessage: AssistantMessage;
+}
+
+/** Whether this assistant has current server occupancy rather than billing or a local estimate. */
+export function isAuthoritativeServerAnchor(
+	message: AgentMessage | undefined,
+	model: Pick<Model, "provider" | "id">,
+): message is AssistantMessage & { usage: Usage & { contextTokens: number } } {
+	if (message?.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") {
+		return false;
+	}
+	if (message.provider !== model.provider || message.model !== model.id) return false;
+	const tokens = message.usage?.contextTokens;
+	return (
+		typeof tokens === "number" &&
+		Number.isFinite(tokens) &&
+		tokens > 0 &&
+		message.usage.contextTokensSource !== "estimate"
+	);
+}
+
+/** Count only messages the server has not already included in the anchor's usage. */
+export function countServerOccupancyTail(
+	tokenizer: Tokenizer,
+	messages: readonly AgentMessage[],
+	anchorIndex: number,
+): number {
+	let tokens = 0;
+	for (let index = usageTailStart(messages, anchorIndex); index < messages.length; index++) {
+		tokens += tokenizer.countMessage(messages[index]);
+	}
+	return tokens;
 }
 
 function correctedPromptTokens(assistant: AssistantMessage): number {
@@ -114,6 +152,20 @@ export class SessionStatsTracker {
 			sourceRevision: session.settings?.revision,
 			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
 		});
+	}
+
+	/**
+	 * Whether `assistant`'s provider-reported prompt tokens are in `tokenizer`'s
+	 * units. A turn billed under another encoding (o200k before a switch to a
+	 * Claude model) measures the same history in different tokens, often 1.5×
+	 * apart on code, so usage counts locally until the new model reports its own.
+	 * An unresolvable billing model keeps the anchor: unknown is not different.
+	 */
+	#sharesEncoding(assistant: AssistantMessage, tokenizer: Tokenizer): boolean {
+		const active = this.#host.agent.state.model;
+		if (assistant.provider === active?.provider && assistant.model === active.id) return true;
+		const billed = this.#host.modelRegistry.find(assistant.provider, assistant.model);
+		return billed === undefined || tokenizerEncodingForModel(billed) === tokenizer.encoding;
 	}
 
 	/**
@@ -197,6 +249,7 @@ export class SessionStatsTracker {
 		let committedCreditCost = 0;
 		let committedAcuCost = 0;
 		let hasCredits = false;
+		let tokensMissingCalls = 0;
 		const routedModels: Record<string, number> = {};
 		const editRejections: Record<string, number> = {};
 		const addUsage = (usage: Usage): void => {
@@ -208,6 +261,7 @@ export class SessionStatsTracker {
 			totalTokens += usage.totalTokens;
 			totalPremiumRequests += usage.premiumRequests ?? 0;
 			totalCost += usage.cost.total;
+			if (usage.tokensMissing) tokensMissingCalls++;
 			const credits = usage.credits;
 			if (credits !== undefined) {
 				hasCredits = true;
@@ -264,6 +318,7 @@ export class SessionStatsTracker {
 			},
 			cost: totalCost,
 			premiumRequests: totalPremiumRequests,
+			...(tokensMissingCalls > 0 ? { tokensMissingCalls } : undefined),
 			...(hasCredits
 				? {
 						credits: {
@@ -307,20 +362,23 @@ export class SessionStatsTracker {
 		let anchorAssistant: AssistantMessage | undefined;
 		if (anchorEntry?.message.role === "assistant") {
 			const assistant = anchorEntry.message;
-			anchorAssistant = assistant;
 			anchorIndex = activeMessages.indexOf(assistant);
 			if (anchorIndex === -1) {
 				anchorIndex = activeMessages.findIndex(
 					message => message.role === "assistant" && message.timestamp === assistant.timestamp,
 				);
 			}
+			// A branch-local shake may have credited this anchor without altering the journal row.
+			const projected = activeMessages[anchorIndex];
+			if (projected?.role === "assistant") anchorAssistant = projected;
 		}
 
 		const anchorEpoch = anchorAssistant?.contextSnapshot?.compactionEpoch ?? 0;
 		const useAnchor =
 			anchorAssistant !== undefined &&
 			anchorIndex !== -1 &&
-			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch));
+			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch)) &&
+			this.#sharesEncoding(anchorAssistant, tokenizer);
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
 			usedTokens = this.#anchoredUsedTokens(
@@ -347,7 +405,7 @@ export class SessionStatsTracker {
 
 		if (!anchored && !pending && branchEntries.length === 0) {
 			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
-			if (liveAnchor) {
+			if (liveAnchor && this.#sharesEncoding(liveAnchor.message, tokenizer)) {
 				usedTokens = this.#anchoredUsedTokens(
 					correctedPromptTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
@@ -364,6 +422,70 @@ export class SessionStatsTracker {
 			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
 		return { usedTokens, anchored };
+	}
+
+	/**
+	 * Resolve the newest persisted server report after the last compaction or reset, never a pending snapshot.
+	 * Aborted and failed turns carry no report, so they count as additions after the previous one. A newer
+	 * estimate, another model's turn, or a rejection demanding a shorter history voids it instead.
+	 */
+	getServerManagedOccupancy(
+		model: Pick<Model, "provider" | "id">,
+		pendingMessages?: readonly AgentMessage[],
+	): AuthoritativeServerOccupancy | undefined {
+		const branch = this.#host.sessionManager.getBranchView();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type === "compaction" || entry.type === "reset_boundary") break;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const anchorMessage = entry.message;
+			if (
+				anchorMessage.stopReason === "aborted" ||
+				(anchorMessage.stopReason === "error" && anchorMessage.errorRequiresCompaction !== true)
+			) {
+				continue;
+			}
+			if (!isAuthoritativeServerAnchor(anchorMessage, model)) return undefined;
+			const snapshot = anchorMessage.contextSnapshot;
+			// A reopened session's process-local epoch restarts at zero.
+			if (!((snapshot?.compactionEpoch ?? 0) >= this.#compactionEpoch)) return undefined;
+
+			const messages = this.#host.agent.state.messages;
+			let anchorIndex = messages.lastIndexOf(anchorMessage);
+			if (anchorIndex < 0) {
+				anchorIndex = messages.findLastIndex(
+					message =>
+						message.role === "assistant" &&
+						message.timestamp === anchorMessage.timestamp &&
+						message.model === anchorMessage.model &&
+						message.provider === anchorMessage.provider,
+				);
+			}
+			if (anchorIndex < 0) return undefined;
+
+			const tokenizer = this.#tokenizer;
+			let nonMessageGrowth = 0;
+			if (snapshot) {
+				const current = this.#currentNonMessageSnapshot(tokenizer);
+				if (snapshot.toolSchemaTokens === undefined) {
+					nonMessageGrowth = Math.max(0, current.nonMessageTokens - snapshot.nonMessageTokens);
+				} else {
+					const schemaDelta = current.toolSchemaTokens - snapshot.toolSchemaTokens;
+					nonMessageGrowth =
+						Math.max(0, schemaDelta) +
+						Math.max(0, current.nonMessageTokens - snapshot.nonMessageTokens - schemaDelta);
+				}
+			}
+			return {
+				anchorMessage,
+				tokens:
+					anchorMessage.usage.contextTokens +
+					nonMessageGrowth +
+					countServerOccupancyTail(tokenizer, messages, anchorIndex) +
+					(pendingMessages ? tokenizer.countMessages(pendingMessages) : 0),
+			};
+		}
+		return undefined;
 	}
 
 	/** Returns the current provider-context token breakdown. */
@@ -446,38 +568,20 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/**
-	 * Apply an estimated prompt-prefix reduction to the current provider anchor.
-	 *
-	 * History after the anchor is estimated live by {@link getContextBreakdown};
-	 * callers must pass only savings from entries already included in the
-	 * anchor's provider-reported prompt. Persisting the correction on the
-	 * assistant snapshot keeps reloads accurate, and the next successful
-	 * assistant response naturally replaces it with a fresh provider anchor.
-	 */
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
-		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
-
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			const assistant = entry.message;
-
-			if (!assistant.contextSnapshot) {
-				assistant.contextSnapshot = {
-					promptTokens: calculatePromptTokens(assistant.usage),
-					...this.#currentNonMessageSnapshot(),
-					compactionEpoch: this.#compactionEpoch,
-				};
-			}
-			const snapshot = assistant.contextSnapshot;
-			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
-			this.#contextUsageRevision++;
-			return;
-		}
+	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
+	shakeAnchorSnapshot(
+		assistant: AssistantMessage,
+		tokensRemoved: number,
+	): NonNullable<AssistantMessage["contextSnapshot"]> {
+		const snapshot = assistant.contextSnapshot ?? {
+			promptTokens: calculatePromptTokens(assistant.usage),
+			...this.#currentNonMessageSnapshot(),
+			compactionEpoch: this.#compactionEpoch,
+		};
+		return {
+			...snapshot,
+			historyRewriteTokensRemoved: (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved),
+		};
 	}
 
 	/** Sets or clears the in-flight context snapshot. */
@@ -506,15 +610,19 @@ export class SessionStatsTracker {
 		});
 	}
 
-	/** Records provider usage headers against the active session account. */
+	/** Records provider usage headers against the credential that signed the request. */
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
-		this.#host.modelRegistry.authStorage.usage.ingestHeaders(provider, response.headers, {
+		const { usage } = this.#host.modelRegistry.authStorage;
+		const options = {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
-		});
+			credentialId: response.credentialId,
+		};
+		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
+		else usage.ingestHeaders(provider, response.headers, options);
 	}
 }
 

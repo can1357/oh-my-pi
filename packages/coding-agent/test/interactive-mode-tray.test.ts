@@ -6,7 +6,6 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { JobWidgetRegistry } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -23,14 +22,13 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "@oh-my-pi/pi-coding-agent/task";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-widget";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createRoot, isUiNode, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { NATIVE_DOCK } from "../src/ui/shell/dock";
+import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
@@ -57,11 +55,11 @@ const nodesOf = (root: UiNode): UiNode[] => [root, ...root.children().flatMap(no
 const traySynced = () => Bun.sleep(120);
 
 /** The mode's dock in Tern's order, described as a Tern host receives it. */
-function describeDock(mode: InteractiveMode): NativeNode[] {
+function describeDock(mode: InteractiveMode, slots = NATIVE_DOCK): NativeNode[] {
 	const env = staticEnvironment(currentTheme());
 	return createRoot(dispose => {
 		try {
-			return NATIVE_DOCK.flatMap(name =>
+			return slots.flatMap(name =>
 				resolveChildren(mode.shell.dock.slot(name).view)().map(node => describeTree(node, env, 120) as NativeNode),
 			);
 		} finally {
@@ -69,15 +67,6 @@ function describeDock(mode: InteractiveMode): NativeNode[] {
 		}
 	});
 }
-
-const decode: JobWidgetView = {
-	title: "loadtest · decode",
-	headline: { text: "186 tok/s", label: "decode" },
-	stage: "warming up",
-	blocks: [{ kind: "spark", label: "tok/s", values: [150, 170, 186], min: 0, max: 220, last: "186 tok/s" }],
-	state: "live",
-	updatedAt: 2_000,
-};
 
 const task = { agent: "task", agentSource: "bundled", parentToolCallId: "tool-call", detached: true } as const;
 
@@ -121,6 +110,9 @@ describe("InteractiveMode tray", () => {
 	let term: ModeTerminal;
 	/** Whether the shell renders natively (on a tray host). */
 	const native = signal(true);
+	/** Whether the host advertises `tray` (Tern drops it while its Agents tray is off or an older Tern is attached). */
+	const trayFeature = signal(true);
+	const jobsFeature = signal(false);
 	const pending: Array<() => void> = [];
 	const sessions: AgentSession[] = [];
 	/** When TrayScan's current call started: 12s before {@link seed}, so the closer look times it. */
@@ -133,7 +125,9 @@ describe("InteractiveMode tray", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
 		native.set(true);
-		tempDir = TempDir.createSync("@pi-tray-");
+		trayFeature.set(true);
+		jobsFeature.set(false);
+		tempDir = TempDir.createSync("pi-tray-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		eventBus = new EventBus();
@@ -142,7 +136,8 @@ describe("InteractiveMode tray", () => {
 
 	afterEach(async () => {
 		for (const release of pending.splice(0)) release();
-		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext"]) AgentRegistry.global().unregister(id);
+		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
+			AgentRegistry.global().unregister(id);
 		for (const child of sessions.splice(0)) await child.dispose();
 		vi.restoreAllMocks();
 		mode.stop();
@@ -197,7 +192,9 @@ describe("InteractiveMode tray", () => {
 		}
 		term = createModeTerminal({ columns: 120, rows: 40 });
 		await term.start();
-		vi.spyOn(term.frame.shell.host!, "feature").mockImplementation(name => name === "tray");
+		vi.spyOn(term.frame.shell.host!, "feature").mockImplementation(
+			name => (name === "tray" && trayFeature()) || (name === "jobs" && jobsFeature()),
+		);
 		vi.spyOn(term.frame.shell, "native").mockImplementation(() => native());
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
@@ -228,8 +225,8 @@ describe("InteractiveMode tray", () => {
 
 	/**
 	 * A running agent mid-call, an agent that settled with its job's result
-	 * still undelivered, a finished agent with no card of its own, a job with a
-	 * widget and a job without one.
+	 * still undelivered, a finished agent with no card of its own, and two
+	 * background jobs (no cards).
 	 */
 	async function seed(): Promise<void> {
 		callStart = Date.now() - 12_000;
@@ -258,14 +255,6 @@ describe("InteractiveMode tray", () => {
 		}
 		manager.register("task", "review", async () => "reviewed", { id: "TrayReview", agentId: "TrayReview" });
 		await manager.getJob("TrayReview")?.promise;
-		manager.widgets = {
-			view: job => (job.id === "bg_1" ? decode : undefined),
-			caption: () => undefined,
-			requestCaption: () => {},
-			subscribe: () => () => {},
-			forget: () => {},
-			dispose: () => {},
-		} satisfies JobWidgetRegistry;
 		manager.register("bash", "loadtest", hold, { id: "bg_1" });
 		manager.register(
 			"bash",
@@ -331,18 +320,17 @@ describe("InteractiveMode tray", () => {
 		expect(mode.hud.pills.trayHost()).toBe(true);
 		// Idle main agent: the caption stands in for the status rows, with no counts.
 		expect(children(described[activity]).map(node => node.p)).toEqual([
-			expect.objectContaining({ role: "omp.tray.caption", text: "1 agent, 2 jobs in the background" }),
+			expect.objectContaining({ role: "omp.tray.caption", text: "1 agent in the background" }),
 		]);
 
 		const cards = children(described[trayAt]);
+		// Agents only: the two background jobs have no cards.
 		expect(cards.map(card => `${card.p?.item}:${card.p?.ref}`)).toEqual([
 			"agent:TrayScan",
-			"job:bg_1",
-			"job:bg_2",
 			"agent:TrayReview",
 			"done:done",
 		]);
-		const [scan, widgetJob, bareJob, review, done] = cards;
+		const [scan, review, done] = cards;
 
 		expect(scan!.p).toMatchObject({
 			role: "omp.tray.card",
@@ -351,12 +339,7 @@ describe("InteractiveMode tray", () => {
 			acted: callStart,
 			aria: "TrayScan, m2, running, Read app.toml, 3 tools",
 		});
-		expect([scan, widgetJob, bareJob].map(outline)).toEqual([
-			"card(head(dot name time tools(text icon)) doing(call) meta(model stats))",
-			// A running job offers its output.
-			"card(head(dot name id time) glance(omp.hud.glance omp.hud.spark stage) acts(button))",
-			"card(head(dot name id time) out acts(button))",
-		]);
+		expect(outline(scan!)).toBe("card(head(dot name time tools(text icon)) doing(call) meta(model stats))");
 		const [head, doing, meta] = children(scan);
 		// Its own name, not its type; the tool count beside the clock.
 		expect(children(head)[1]!.p).toMatchObject({ text: "TrayScan" });
@@ -377,8 +360,6 @@ describe("InteractiveMode tray", () => {
 		expect(children(children(review)[1])[0]!.p).toMatchObject({ spans: [{ t: "Cross-check regressions" }] });
 		expect(done!.p).toMatchObject({ status: "done" });
 		expect(JSON.stringify(children(done)[1]!.p)).toContain("TrayOld");
-
-		expect(children(bareJob)[1]!.p).toMatchObject({ text: "two\nthree", wrap: "none" });
 
 		// Unchanged cards stay put, and `acted` moves only when a new call starts.
 		const first = children(trayOf());
@@ -453,24 +434,43 @@ describe("InteractiveMode tray", () => {
 		expect(closed.p?.peek).toBeUndefined();
 		expect(nodes(closed).some(node => role(node) === "omp.tray.peek")).toBe(false);
 
-		// Opening a job card shows the jobs sheet on it, taking the keyboard.
+		// Opening a job (it has no card: from its line or the Tape) shows the jobs sheet on it, taking the keyboard.
 		spyOn(session, "getAsyncJobTree").mockImplementation(options => asyncJobTree(manager, undefined, options));
 		const show = spyOn(mode, "showJobsSheet");
 		trayAction("tray.open", "bg_2");
 		expect(show).toHaveBeenLastCalledWith("bg_2");
 		const sheet = mode.shell.overlays.top()!;
 		const described = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
-		expect(described.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
+		expect(described.find(node => node.k === "tabs")?.p?.active).toBe("bg_2");
 		const focused = mode.shell.focused();
 		expect(focused !== null && nodesOf(sheet.node).includes(focused)).toBe(true);
 	});
 
-	it("names the model a live agent's session runs on now, so a /switch shows on the next frame", async () => {
-		await open();
+	it("opens the jobs sheet on a main job from the main session's tree while a subagent whose tree lacks it is viewed", async () => {
+		const mode = await open();
+		await seed();
+		spyOn(session, "getAsyncJobTree").mockImplementation(options => asyncJobTree(manager, undefined, options));
+		const subagent = { getAsyncJobTree: () => ({ running: [], recent: [], agents: [] }) };
+		Object.defineProperty(mode, "viewSession", { get: () => subagent, configurable: true });
+		try {
+			mode.showJobsSheet("bg_2");
+			const sheet = mode.shell.overlays.top()!;
+			const listed = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
+			expect(listed.find(node => node.k === "tabs")?.p?.active).toBe("bg_2");
+		} finally {
+			Reflect.deleteProperty(mode, "viewSession");
+		}
+	});
+
+	it("switches the selected agents from one tray picker and refreshes their cards without changing the root", async () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		await open();
+		const rootModel = session.model;
 		const models = new ModelRegistry(authStorage);
 		const agent = childSession(models, ThinkingLevel.Low);
+		const other = childSession(models, ThinkingLevel.Low);
 		sub("TrayNext", { session: agent, status: "running" });
+		sub("TrayOther", { session: other, status: "running" });
 		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayNext", 0, "started", "Write the norm test"));
 		// Its run so far was answered by the model it started on.
 		eventBus.emit(
@@ -488,9 +488,18 @@ describe("InteractiveMode tray", () => {
 		};
 		expect(await label()).toBe("claude-sonnet-4-5 · low");
 
-		// The viewed agent switches before its new model has answered anything.
-		await agent.setModelTemporary(model(models, "claude-sonnet-4-6"), ThinkingLevel.High);
+		trayAction("tray.batch.model", JSON.stringify(["TrayNext", "TrayOther"]));
+		const picker = nodesOf(mode.shell.overlays.top()!.node).find(node => node.kind === "picker")!;
+		hostAction(picker, "level", ThinkingLevel.High);
+		const item = "anthropic/claude-sonnet-4-6";
+		picker.handlers.onActivate?.(item, { type: "activate", key: "", item });
+
+		// The cards reflect the switch before either agent has answered using its new model.
 		expect(await label()).toBe("claude-sonnet-4-6 · high");
+		expect(other.model?.id).toBe("claude-sonnet-4-6");
+		expect(other.thinkingLevel).toBe(ThinkingLevel.High);
+		expect(session.model).toBe(rootModel);
+		expect(mode.focusedAgentId).toBeUndefined();
 	});
 
 	it("names the viewed agent, its lineage and the way back in the composer's viewing header, which the host's tray reads", async () => {
@@ -523,7 +532,31 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.composer.focus")).toBeUndefined();
 	});
 
-	it("opens the Tape for /hub and moves the keys into the glance for /jobs, only on a tray host", async () => {
+	it("lists the main session's live background jobs as job lines, never a job that runs an agent, until they settle", async () => {
+		const mode = await open();
+		const { promise, resolve } = Promise.withResolvers<string>();
+		manager.register("bash", "loadtest", () => promise, { id: "bg_1" });
+		sub("TrayReview", { status: "running" });
+		manager.register("task", "review", hold, { id: "TrayReview", agentId: "TrayReview" });
+		await traySynced();
+		expect(mode.hud.jobs.lines().map(line => [line.id, line.name])).toEqual([["bg_1", "loadtest"]]);
+		jobsFeature.set(true);
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayReview");
+		expect(dockNode("omp.hud.job")?.p?.ref).toBe("bg_1");
+		trayFeature.set(false);
+		expect(trayOf().p?.hidden).toBe(true);
+		expect(dockNode("omp.tray.card")).toBeUndefined();
+		expect(dockNode("omp.hud.job")?.p?.ref).toBe("bg_1");
+		jobsFeature.set(false);
+		expect(dockNode("omp.hud.jobs")).toBeUndefined();
+
+		resolve("done");
+		await manager.getJob("bg_1")?.promise;
+		await traySynced();
+		expect(mode.hud.jobs.lines()).toEqual([]);
+	});
+
+	it("opens the Tape for /hub, only on a tray host", async () => {
 		const mode = await open();
 		await seed();
 		expect(mode.openFleetTape()).toBe(true);
@@ -537,13 +570,9 @@ describe("InteractiveMode tray", () => {
 		hostAction(tapeNode, "fleet.tape", "off");
 		expect(mode.shell.overlays.top()).toBeUndefined();
 
-		expect(mode.focusFleet()).toBe(true);
-		expect(trayOf().p).toMatchObject({ focus: 1 });
-
 		native.set(false);
 		await traySynced();
 		expect(mode.openFleetTape()).toBe(false);
-		expect(mode.focusFleet()).toBe(false);
 	});
 
 	it("sends no tray cards and keeps the pill and the hub off a native tray host; on one, the hub key focuses the tray", async () => {
@@ -575,10 +604,10 @@ describe("InteractiveMode tray", () => {
 		mode.showAgentHub({ trayFirst: true });
 		expect(hub).not.toHaveBeenCalled();
 		// Unless the tray's agents are turned off.
-		cfgDisplayPinnedAgents.override(Settings.instance, "off");
+		cfgDisplayPinnedAgents.override(mode.settings, "off");
 		mode.showAgentHub({ trayFirst: true });
 		expect(hub).toHaveBeenCalledTimes(1);
-		cfgDisplayPinnedAgents.clearOverride(Settings.instance);
+		cfgDisplayPinnedAgents.clearOverride(mode.settings);
 
 		sub("TrayScan", { displayName: "m2", status: "running" });
 		sub("TrayOld", { displayName: "m2" });
@@ -592,7 +621,7 @@ describe("InteractiveMode tray", () => {
 		registry.setStatus("TrayScan", "idle");
 		await traySynced();
 		const quiet = trayOf();
-		expect(quiet.p).toEqual({ role: "omp.tray", hub: true, quiet: true, main: "idle" });
+		expect(quiet.p).toMatchObject({ quiet: true, main: "idle" });
 		// Nothing grouped: each finished agent is its own card, in spawn order, no done card.
 		const cards = children(quiet);
 		expect(cards.map(card => `${card.p?.item}:${card.p?.ref}`)).toEqual(["agent:TrayScan", "agent:TrayOld"]);
@@ -622,6 +651,71 @@ describe("InteractiveMode tray", () => {
 		trayAction("tray.peek", "done");
 		const rows = children(children(children(trayOf()).at(-1))[1]);
 		expect(rows.map(row => row.p?.ref)).toEqual(["TrayOld", "TrayScan"]);
+	});
+
+	it("hides and restores existing cards when Pinned Agents changes without another agent event", async () => {
+		const mode = await open();
+		sub("TrayScan", { status: "running" });
+		await traySynced();
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayScan");
+
+		cfgDisplayPinnedAgents.override(mode.settings, "off");
+		await Promise.resolve();
+		expect(trayOf().p?.hidden).toBe(true);
+		expect(children(trayOf())).toEqual([]);
+		expect(dockNode("omp.hud.activity")).toBeUndefined();
+
+		cfgDisplayPinnedAgents.clearOverride(mode.settings);
+		await Promise.resolve();
+		expect(dockNode("omp.tray.card")?.p?.ref).toBe("TrayScan");
+	});
+
+	it("retires a running tangent's note when it finishes with the tray turned off", async () => {
+		const mode = await open();
+		const { promise, resolve } = Promise.withResolvers<string>();
+		manager.register("task", "scan", () => promise, { id: "tan_1", agentId: "TrayScan", request: "Scan configs" });
+		await traySynced();
+		const notes = () =>
+			describeDock(mode, NATIVE_TAIL)
+				.flatMap(nodes)
+				.find(node => role(node) === "omp.tan.notes");
+		trayFeature.set(false);
+		expect(notes()).toBeDefined();
+		resolve("done");
+		await manager.getJob("tan_1")?.promise;
+		await traySynced();
+		expect(notes()).toBeUndefined();
+	});
+
+	it("brings a card that settled while Tern had dropped the tray up to date once it is back, with no view opened", async () => {
+		await open();
+		const registry = AgentRegistry.global();
+		sub("TrayScan", { displayName: "m2", status: "running" });
+		await traySynced();
+		const status = () => children(trayOf()).map(card => `${card.p?.ref}:${card.p?.status}`);
+		expect(status()).toEqual(["TrayScan:running"]);
+
+		// Tern drops `tray`: the pills count the agents again, and the agent finishes meanwhile.
+		trayFeature.set(false);
+		expect(trayOf().p?.hidden).toBe(true);
+		expect(children(trayOf())).toEqual([]);
+		expect(dockNode("omp.hud.activity")).toBeUndefined();
+		expect(dockNode("omp.hud")?.p?.hidden).toBeUndefined();
+		// Closing the old view must not rebuild the withdrawn cards.
+		trayAction("tray.peek", "");
+		const agents = children(dockNode("omp.hud.pill")).find(seg => seg.key === "agents");
+		expect(agents?.p?.aria).toMatch(/^1 agent/);
+		registry.setStatus("TrayScan", "idle");
+		await traySynced();
+		expect(children(trayOf())).toEqual([]);
+
+		// Back on a tray host, the card says how the agent ended without a Tape or a closer look asking.
+		trayFeature.set(true);
+		expect(dockNode("omp.hud")?.p?.hidden).toBe(true);
+		expect(dockNode("omp.hud.pill")).toBeUndefined();
+		await traySynced();
+		expect(status()).toEqual(["TrayScan:done"]);
+		expect(trayOf().p?.quiet).toBe(true);
 	});
 
 	it("keeps every card in place and the tray quiet while the user opens finished agents, reviving them to view", async () => {

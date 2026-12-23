@@ -1,17 +1,53 @@
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Api, ImageContent, Model, TextContent } from "../types";
+import type { Api, AudioContent, ImageContent, Model, TextContent, UserContentBlock } from "../types";
 
 export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not support vision]";
+export const NON_AUDIO_PLACEHOLDER = "[audio omitted: model does not support audio]";
+export const NON_VIDEO_PLACEHOLDER = "[video omitted: model does not support video]";
+
+/**
+ * Replace unsupported media with fallbacks: video degrades to a contact sheet
+ * when available, and audio degrades to a note unless the caller handles it.
+ * Returns the original array if no blocks need replacing.
+ */
+export function flattenFallbackMediaBlocks(
+	content: ReadonlyArray<UserContentBlock>,
+): ReadonlyArray<TextContent | ImageContent>;
+export function flattenFallbackMediaBlocks(
+	content: ReadonlyArray<UserContentBlock>,
+	preserveAudio: true,
+): ReadonlyArray<TextContent | ImageContent | AudioContent>;
+export function flattenFallbackMediaBlocks(
+	content: ReadonlyArray<UserContentBlock>,
+	preserveAudio = false,
+): ReadonlyArray<TextContent | ImageContent | AudioContent> {
+	if (!content.some(block => block.type === "video" || (!preserveAudio && block.type === "audio"))) {
+		return content as ReadonlyArray<TextContent | ImageContent | AudioContent>;
+	}
+	const out: Array<TextContent | ImageContent | AudioContent> = [];
+	for (const block of content) {
+		if (block.type === "video") {
+			out.push(block.preview ?? { type: "text", text: NON_VIDEO_PLACEHOLDER });
+		} else if (block.type === "audio" && !preserveAudio) {
+			out.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+		} else {
+			out.push(block);
+		}
+	}
+	return out;
+}
+
 export function partitionVisionContent(
-	content: ReadonlyArray<TextContent | ImageContent>,
+	content: ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 ): {
 	textBlocks: TextContent[];
 	imageBlocks: ImageContent[];
 	omittedImages: boolean;
 } {
-	const textBlocks = content.filter((block): block is TextContent => block.type === "text");
-	const imageBlocks = content.filter((block): block is ImageContent => block.type === "image");
+	const flattened = flattenFallbackMediaBlocks(content);
+	const textBlocks = flattened.filter((block): block is TextContent => block.type === "text");
+	const imageBlocks = flattened.filter((block): block is ImageContent => block.type === "image");
 	return {
 		textBlocks,
 		imageBlocks: supportsImages ? imageBlocks : [],

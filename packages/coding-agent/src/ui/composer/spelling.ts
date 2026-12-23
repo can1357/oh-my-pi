@@ -3,7 +3,7 @@
  * misspelled prose words are underlined (`typo`) once the caret has left them,
  * a confident correction replaces a word when a space or punctuation completes
  * it, and the suggestions key lists replacement guesses for the word at the
- * caret in the completion popup.
+ * caret in the completion popup. Chips are not prose: none of the three touches one.
  */
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -61,6 +61,10 @@ export function attachSpelling(
 	const revision = signal(0);
 	service.onUpdate = () => revision.set(revision.peek() + 1);
 
+	/** Whether `from`..`to` overlaps one of `chips`. */
+	const inChip = (chips: readonly { readonly from: number; readonly to: number }[], from: number, to: number) =>
+		chips.some(chip => chip.from < to && chip.to > from);
+
 	const decorate = (text: string): ComposerDecoration[] => {
 		service.setFeatures(options.features());
 		revision();
@@ -68,11 +72,21 @@ export function attachSpelling(
 		const { lines, line, col } = position(text, composer.cursor());
 		const typing = typingWord(lines, line, col);
 		const out: ComposerDecoration[] = [];
+		const chips = composer.chipRanges();
 		lines.forEach((content, index) => {
 			if (content === "") return;
 			const offset = offsetOf(lines, index, 0);
-			for (const range of service.typoRanges(content, { editorText: text, lines, line: index, startCol: 0, typing }))
-				out.push({ from: offset + range.start, to: offset + range.start + range.length, s: "typo" });
+			for (const range of service.typoRanges(content, {
+				editorText: text,
+				lines,
+				line: index,
+				startCol: 0,
+				typing,
+			})) {
+				const from = offset + range.start;
+				const to = from + range.length;
+				if (!inChip(chips, from, to)) out.push({ from, to, s: "typo" });
+			}
 		});
 		return out;
 	};
@@ -86,7 +100,9 @@ export function attachSpelling(
 			replacement => {
 				// Typing on since the word ended leaves the correction stale.
 				if (!replacement || composer.text() !== text || composer.cursor() !== cursor) return;
-				composer.replaceRange(cursor - replacement.replaceLen, cursor, replacement.insert);
+				const from = cursor - replacement.replaceLen;
+				if (inChip(composer.chipRanges(), from, cursor)) return;
+				composer.replaceRange(from, cursor, replacement.insert);
 			},
 			() => {},
 		);
@@ -101,7 +117,8 @@ export function attachSpelling(
 			found => {
 				if (!found || composer.text() !== text || composer.cursor() !== cursor) return;
 				const from = offsetOf(lines, found.line, found.startCol);
-				composer.showReplacements(from, from + (found.endCol - found.startCol), found.items);
+				const to = from + (found.endCol - found.startCol);
+				if (!inChip(composer.chipRanges(), from, to)) composer.showReplacements(from, to, found.items);
 			},
 			() => {},
 		);

@@ -1,9 +1,10 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
-import { resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
+import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
+import type { CredentialSources } from "./sources";
 import type { AuthCredentialStore } from "./store";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
@@ -14,6 +15,7 @@ import type {
 	AuthCredentialSnapshotEntry,
 	AuthStorageData,
 	CredentialDisabledEvent,
+	CredentialSource,
 	CredentialsApi,
 	DisabledCredentialSummary,
 	OAuthCredential,
@@ -94,6 +96,8 @@ function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCred
 export interface CredentialPoolOptions {
 	policies: AccountPolicies;
 	blockHealth: BlockStoreHealth;
+	/** Lent logins, shared across store replacements; the store overlays them on its own rows. */
+	sources: CredentialSources;
 	/** Called whenever a provider's credential set changed locally. */
 	onReset: (provider: string) => void;
 }
@@ -121,6 +125,8 @@ export class CredentialPool implements CredentialsApi {
 	#generation = 1;
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#closed = false;
+	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
+	#externalReload: Promise<boolean> | undefined;
 
 	#store: AuthCredentialStore;
 	#options: CredentialPoolOptions;
@@ -150,16 +156,6 @@ export class CredentialPool implements CredentialsApi {
 		this.#options.onReset(provider);
 	}
 
-	/** Re-list one provider and adopt its persisted rows in memory. */
-	reloadProvider(provider: string): StoredAuthCredential[] {
-		const rows = this.#store.listAuthCredentials(provider);
-		this.replace(
-			provider,
-			rows.map(row => ({ id: row.id, credential: row.credential })),
-		);
-		return rows;
-	}
-
 	/** Persist a login-entered API key. */
 	async storeLoginApiKey(provider: string, key: string): Promise<void> {
 		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
@@ -185,10 +181,29 @@ export class CredentialPool implements CredentialsApi {
 	/**
 	 * Reload state after another process commits to the backing store, then
 	 * notify snapshot consumers even when only credential blocks changed.
+	 *
+	 * The store reports a commit once, to the first poll that asks. A poll made
+	 * while that poll is still reloading waits for its reload (and then polls
+	 * again) instead of returning `false` over a half-reloaded pool.
 	 */
 	async poll(): Promise<boolean> {
+		const inFlight = this.#externalReload;
+		if (inFlight) {
+			const reloaded = await inFlight;
+			return (await this.poll()) || reloaded;
+		}
 		const pollExternalChanges = this.#store.pollExternalChanges?.bind(this.#store);
 		if (!pollExternalChanges?.()) return false;
+		const reload = this.#reloadExternalCommit();
+		this.#externalReload = reload;
+		try {
+			return await reload;
+		} finally {
+			if (this.#externalReload === reload) this.#externalReload = undefined;
+		}
+	}
+
+	async #reloadExternalCommit(): Promise<boolean> {
 		const previousGeneration = this.#generation;
 		await this.reload();
 		if (this.#generation === previousGeneration) this.bump("external-store");
@@ -679,6 +694,14 @@ export class CredentialPool implements CredentialsApi {
 			?.id;
 	}
 
+	setSource(provider: string, source: CredentialSource): void {
+		this.#options.sources.set(provider, source);
+	}
+
+	removeSource(provider: string): void {
+		this.#options.sources.remove(provider);
+	}
+
 	/**
 	 * Remove credential for a provider.
 	 */
@@ -823,6 +846,32 @@ export class CredentialPool implements CredentialsApi {
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * Compare-and-set disable for the auth-broker `POST
+	 * /v1/credential/:id/disable-if-matches` route. `expectedWireData` is the
+	 * serialized credential a broker client mirrors, i.e. the
+	 * {@link redactCredentialForWire} form, so the row's redacted form is
+	 * compared first; the store CAS then runs against the raw row, so a rotation
+	 * landing between the two also wins.
+	 */
+	disableIfWireMatches(
+		id: number,
+		expectedWireData: string,
+		disabledCause: string,
+	): "disabled" | "mismatch" | "missing" {
+		this.#syncPause();
+		for (const [provider, entries] of this.#data) {
+			const index = entries.findIndex(entry => entry.id === id);
+			if (index === -1) continue;
+			const { credential } = entries[index]!;
+			if (!credentialDataMatches(provider, redactCredentialForWire(credential), expectedWireData)) return "mismatch";
+			return this.#tryDisableCredentialAtIfMatches(provider, index, credential, disabledCause)
+				? "disabled"
+				: "mismatch";
+		}
+		return "missing";
 	}
 
 	/**

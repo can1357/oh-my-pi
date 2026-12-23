@@ -15,8 +15,6 @@ import { Snowflake } from "@oh-my-pi/pi-utils";
 // equivalent local-path call runs. ssh:// calls are rejected at the approval gate before any
 // connection, so this suite needs no live ssh.
 const BASE_SETTINGS = {
-	"async.enabled": false,
-	"bash.autoBackground.enabled": false,
 	"bashInterceptor.enabled": false,
 } as const;
 

@@ -9,7 +9,6 @@ import { cfgDevAutoqa } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as reportIssue from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import {
 	__awaitAutoQaRecordPipelineForTests,
-	__resetAutoQaConsentForTests,
 	__resetAutoQaFlushStateForTests,
 	isReportIssueToolCall,
 	flushGrievances,
@@ -399,7 +398,7 @@ describe("report_issue tool command", () => {
 	afterEach(async () => {
 		await __awaitAutoQaRecordPipelineForTests();
 		vi.restoreAllMocks();
-		__resetAutoQaConsentForTests();
+		reportIssue.setAutoQaConsentHandler(null);
 		restoreAutoQaEnv();
 		if (pushEnv === undefined) delete Bun.env.PI_AUTO_QA_PUSH;
 		else Bun.env.PI_AUTO_QA_PUSH = pushEnv;
@@ -516,6 +515,23 @@ describe("report_issue tool command", () => {
 		});
 		expect(result.content[0]).toMatchObject({ type: "text", text: "Noted, thanks!" });
 		expect(row()).toBeNull();
+	});
+
+	it("shows the consent prompt the exact grievance it stores", async () => {
+		const handler = vi.fn(async (_grievance: reportIssue.AutoQaGrievance) => true);
+		reportIssue.setAutoQaConsentHandler(handler);
+		await report("read: selector dropped a line", {
+			settings: Settings.isolated({ "dev.autoqa": true, "dev.autoqaPush.endpoint": "" }),
+			getActiveModelString: () => "anthropic/test-model",
+		});
+		const stored = db
+			.query<{ model: string; version: string; tool: string; report: string; source: string }, []>(
+				"SELECT model, version, tool, report, source FROM grievances",
+			)
+			.get();
+		expect(handler).toHaveBeenCalledTimes(1);
+		expect(handler.mock.calls[0]?.[0]).toEqual({ ...stored! });
+		expect(stored).toMatchObject({ tool: "read", report: "selector dropped a line", model: "anthropic/test-model" });
 	});
 
 	it("tags MCP reports with the server", async () => {

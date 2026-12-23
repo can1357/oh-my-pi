@@ -1,7 +1,7 @@
 /**
  * Fleet threads: an agent unfolds at its task card's row (open, reveal, its tail, ask and
- * actions) and a background job at its own tool card; prose names of fleet items become
- * chips that follow the item's state; a main-owned background job that settles leaves one
+ * actions) and a background job at its own tool card; prose `agent://` / `proc://` references to
+ * fleet items become chips that follow the item's state; a main-owned background job that settles leaves one
  * receipt; a draft that starts with an agent's mention addresses that agent.
  */
 import { describe, expect, it, vi } from "bun:test";
@@ -14,16 +14,18 @@ import {
 	signal,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
-import type { AsyncJob, AsyncJobManagerApi } from "../../src/async/job-manager";
+import type { TspTrayStatus } from "@oh-my-pi/pi-wire";
+import type { PipeStreams } from "@oh-my-pi/pi-natives";
+import type { AsyncJob, AsyncJobManagerApi, AsyncJobProcess } from "../../src/async/job-manager";
 import { InputController } from "../../src/modes/controllers/input-controller";
-import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMarks } from "../../src/modes/fleet-threads";
+import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMentions } from "../../src/modes/fleet-threads";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import type { ObservableSession } from "../../src/task/session-observer-registry";
 import type { AgentProgress, TaskToolDetails } from "../../src/task/task-details";
 import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../src/tools/details/wait";
-import { addressTo, draftAddress } from "../../src/ui/composer/address";
+import { draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
-import type { TrayAgentItem, TrayItem } from "../../src/ui/dock/tray";
+import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
 import { FleetReceipt } from "../../src/ui/fleet/thread";
 import type { FleetView, Receipt } from "../../src/ui/fleet/types";
 import "../../src/ui/tools/task";
@@ -129,14 +131,16 @@ function jobManager(initial: AsyncJob[] = []) {
 	};
 }
 
-function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, ObservableSession> } = {}) {
+function fleet(overrides: Partial<FleetThreadsHost<ToolCall>> & { sessions?: Map<string, ObservableSession> } = {}) {
 	const items = signal<readonly TrayItem[]>([]);
+	const fleetJobs = signal<readonly TrayJob[]>([]);
 	const rows: FleetRow[] = [];
 	const acts: [string, string][] = [];
 	const sessions = overrides.sessions ?? new Map<string, ObservableSession>();
 	const observerListeners = new Set<() => void>();
 	const threads = new FleetThreads({
 		items,
+		fleetJobs,
 		observers: {
 			getSession: id => sessions.get(id),
 			onChange: listener => {
@@ -145,17 +149,20 @@ function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, O
 			},
 		},
 		jobs: () => undefined,
-		toolCalls: () => [],
+		transcript: () => [],
+		toolCall: call => call,
 		receipts: () => true,
 		record: row => rows.push(row),
+		openableMentions: refs => new Set(refs),
 		act: (act, ref) => acts.push([act, ref]),
+		isTangent: () => false,
 		now: () => 10_000,
 		...overrides,
 	});
 	const observed = () => {
 		for (const listener of observerListeners) listener();
 	};
-	return { threads, items, rows, acts, observed };
+	return { threads, items, fleetJobs, rows, acts, observed };
 }
 
 describe("unfolded agents", () => {
@@ -180,7 +187,7 @@ describe("unfolded agents", () => {
 				},
 			],
 		]);
-		const { threads, items } = fleet({ sessions, toolCalls: () => [card] });
+		const { threads, items } = fleet({ sessions, transcript: () => [card] });
 		items.set([agentItem("UxPhone", "running")]);
 		card.setRenderContext({ fleet: threads satisfies FleetView });
 		createRoot(dispose => {
@@ -216,7 +223,7 @@ describe("unfolded agents", () => {
 	});
 
 	it("find nothing to unfold when no card here spawned the agent", () => {
-		const { threads } = fleet({ toolCalls: () => [taskCall("call-1", ["UxDialogs"])] });
+		const { threads } = fleet({ transcript: () => [taskCall("call-1", ["UxDialogs"])] });
 		expect(threads.open("UxCharts")).toBe(false);
 	});
 
@@ -224,7 +231,7 @@ describe("unfolded agents", () => {
 		const card = new ToolCall({ id: "call-2", name: "bash", args: { command: "cargo build --release" } });
 		card.updateResult({ content: [{ type: "text", text: "" }], details: { async: { jobId: "bg_7" } } }, false);
 		const jobs = jobManager([job("bg_7", "running")]);
-		const { threads } = fleet({ toolCalls: () => [card], jobs: () => jobs.manager });
+		const { threads } = fleet({ transcript: () => [card], jobs: () => jobs.manager });
 		expect(threads.open("bg_7")).toBe(true);
 		expect(card.thread()).toMatchObject({ reveal: 1 });
 		expect(card.thread()?.buttons.map(button => button.act)).toEqual(["tray.stop=bg_7", "agent.fold=bg_7"]);
@@ -240,7 +247,7 @@ describe("unfolded agents", () => {
 	it("unfold a background subagent's job as the agent", () => {
 		const card = taskCall("call-3", ["UxMenus"]);
 		const jobs = jobManager([job("task-9", "running", { type: "task", agentId: "UxMenus" })]);
-		const { threads } = fleet({ toolCalls: () => [card], jobs: () => jobs.manager });
+		const { threads } = fleet({ transcript: () => [card], jobs: () => jobs.manager });
 		expect(threads.open("task-9")).toBe(true);
 		expect(threads.thread("UxMenus")).toBeDefined();
 	});
@@ -286,12 +293,145 @@ describe("wait cards", () => {
 		node.handlers.onAction?.(name, { type: "action", key: "", act: name, mods: [] });
 	}
 
+	it("puts a single job's name in the header and its live output directly in the disclosure", () => {
+		const jobs = jobManager([job("bg_1", "running", { progressText: "Compiling 3/9" })]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("bg_1", "bash", "running", { label: "Build Tern", step: "cargo build" })], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			const view = card.view();
+			expect(view?.label).toBe("Build Tern");
+			expect(view?.preview).toBe("none");
+			expect(byRole(view?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual(["Compiling 3/9"]);
+			expect(byRole(view?.body, "omp.job.tile")).toEqual([]);
+			expect(byRole(view?.body, "omp.wait.command")).toEqual([]);
+			jobs.set([job("bg_1", "running", { progressText: "Compiling 9/9" })]);
+			expect(byRole(card.view()?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual([
+				"Compiling 9/9",
+			]);
+			card.setRun({
+				waits: 2,
+				earlierMs: 1_000,
+				reports: [
+					{
+						id: "worker",
+						type: "service",
+						pattern: "ready",
+						lines: ["worker ready"],
+						omitted: 0,
+						running: true,
+						stopped: false,
+					},
+				],
+			});
+			const merged = card.view();
+			expect(merged?.preview).toBe("none");
+			expect(byRole(merged?.body, "omp.wait.output").map(node => propsOf(node).text)).toEqual([
+				"worker ready",
+				"Compiling 9/9",
+			]);
+			dispose();
+		});
+	});
+
+	/** A bash job's process redirecting into `/tmp/ship.log`, which holds `run.log`; `run.wrote` is its own last write. */
+	function shipProcess(run: { log: string; open: boolean; wrote?: number }): AsyncJobProcess {
+		const streams = {
+			list: () => [
+				{
+					id: 1,
+					kind: "file",
+					producer: "ship.py >/tmp/ship.log",
+					consumer: "/tmp/ship.log",
+					total: run.log.length,
+					open: run.open,
+					modified: 9_000,
+				},
+			],
+			read: () => ({ start: 0, end: run.log.length, data: Buffer.from(run.log), open: run.open }),
+		} as unknown as PipeStreams;
+		return {
+			command: "ship.py >/tmp/ship.log",
+			cwd: "/work",
+			pids: () => [],
+			streams,
+			outputModified: () => run.wrote,
+		};
+	}
+
+	/** What a single-job wait card's console shows: the source it names and its output. */
+	function consoleOf(card: ToolCall) {
+		const body = card.view()?.body;
+		return {
+			source: byRole(body, "omp.wait.source").map(node => (propsOf(node).spans as readonly { t: string }[])[0]?.t),
+			output: byRole(body, "omp.wait.output").map(node => propsOf(node).text),
+		};
+	}
+
+	it("shows the log a running job redirects into, read again on a poll, until its own output flows", () => {
+		vi.useFakeTimers();
+		const run: { log: string; open: boolean; wrote?: number } = { log: "tofu: plan 1 to add\n", open: true };
+		const process = shipProcess(run);
+		const jobs = jobManager([job("ship-prod", "running", { progressText: "", process })]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("ship-prod", "bash", "running", { step: "ship.py" })], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		try {
+			createRoot(dispose => {
+				expect(consoleOf(card)).toEqual({ source: ["/tmp/ship.log"], output: ["tofu: plan 1 to add"] });
+				// Writes to the file raise no job event: the poll reads them.
+				run.log += "tofu: rollout verified\n";
+				vi.advanceTimersByTime(500);
+				expect(consoleOf(card).output).toEqual(["tofu: plan 1 to add\ntofu: rollout verified"]);
+				run.wrote = 9_900;
+				jobs.set([job("ship-prod", "running", { progressText: "retrying push", process })]);
+				expect(consoleOf(card)).toEqual({ source: [], output: ["retrying push"] });
+				dispose();
+			});
+		} finally {
+			threads.dispose();
+			vi.useRealTimers();
+		}
+	});
+
+	it("shows a settled job's log over its no-output notice, but its result when it wrote output itself", () => {
+		const settled = (resultText: string, wrote?: number) =>
+			job("ship-prod", "completed", {
+				resultText,
+				endTime: 6_000,
+				process: shipProcess({ log: "tofu: rollout verified\n", open: false, wrote }),
+			});
+		const jobs = jobManager([settled("(no output, exit code 0)")]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall([snapshot("ship-prod", "bash", "completed")], []);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			expect(consoleOf(card)).toEqual({ source: ["/tmp/ship.log"], output: ["tofu: rollout verified"] });
+			jobs.set([settled("deployed", 5_000)]);
+			expect(consoleOf(card)).toEqual({ source: [], output: ["deployed"] });
+			dispose();
+		});
+	});
+
+	it("keeps a lone subagent's tile, which opens its chat, instead of a single-job disclosure", () => {
+		const card = waitCall([snapshot("GeminiRootCause", "task", "running", { agentUrlId: "Gemini" })], []);
+		const view = card.view();
+		expect(view?.preview).not.toBe("none");
+		expect(byRole(view?.body, "omp.job.tile").map(act)).toEqual(["fleet.open=Gemini"]);
+		expect(byRole(view?.body, "omp.wait.output")).toEqual([]);
+	});
+
 	it("show a command job's output under its tile, live while it runs; a task's tile and an agent row open its chat", () => {
 		const jobs = jobManager([job("bg_2", "running", { progressText: "compiling 3/9" })]);
 		const { threads } = fleet({ jobs: () => jobs.manager });
 		const card = waitCall(
 			[
-				snapshot("bg_1", "bash", "completed", { label: "cargo test", resultText: "test result: ok", exitCode: 0 }),
+				snapshot("bg_1", "bash", "completed", {
+					label: "cargo nextest run ...",
+					step: "just tern-shots",
+					resultText: "test result: ok",
+					exitCode: 0,
+				}),
 				snapshot("bg_2", "bash", "running", { label: "cargo build" }),
 				snapshot("Charts-2", "task", "running", { agentUrlId: "Charts" }),
 			],
@@ -302,6 +442,7 @@ describe("wait cards", () => {
 			const body = () => card.view()?.body;
 			const tile = (id: string) => byRole(body(), "omp.job.tile").find(node => tileId(node) === id)!;
 			const output = () => byRole(body(), "omp.wait.output").map(node => propsOf(node).text);
+			const command = () => byRole(body(), "omp.wait.command").map(node => propsOf(node).text);
 
 			// A subagent's tile and an agent row go on to the transcript, which opens the agent's chat.
 			expect(act(tile("Charts-2"))).toBe("fleet.open=Charts");
@@ -312,11 +453,13 @@ describe("wait cards", () => {
 			expect(output()).toEqual([]);
 			click(tile("bg_1"));
 			expect(output()).toEqual(["test result: ok"]);
+			expect(command()).toEqual(["just tern-shots"]);
 			expect(propsOf(tile("bg_1")).mark).toBe("pick");
 
 			// Another tile moves the console; a running job's output follows the manager.
 			click(tile("bg_2"));
 			expect(output()).toEqual(["compiling 3/9"]);
+			expect(command()).toEqual([]);
 			expect(propsOf(tile("bg_1")).mark).toBeUndefined();
 			jobs.set([job("bg_2", "running", { progressText: "compiling 3/9\ncompiling 9/9" })]);
 			expect(output()).toEqual(["compiling 3/9\ncompiling 9/9"]);
@@ -329,20 +472,59 @@ describe("wait cards", () => {
 	});
 });
 
-describe("mention marks", () => {
+describe("mention chips", () => {
 	const known = new Map([
 		["UxDialogs", { kind: "agent" as const, status: "running" as const }],
 		["bg_4", { kind: "job" as const, status: "failed" as const }],
 		["Main", { kind: "agent" as const, status: "running" as const }],
-		["Ux", { kind: "agent" as const, status: "done" as const }],
 	]);
+	const settings = (status: TspTrayStatus) => ({
+		text: "UxSettings finished the page",
+		marks: [{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status }],
+	});
 
-	it("mark whole-word names of known agents and jobs, never Main or a short id", () => {
-		expect(fleetMarks("UxDialogs is editing; bg_4 failed. Main and Ux wait.", known)).toEqual([
-			{ t: "UxDialogs", href: "agent://UxDialogs", status: "running" },
-			{ t: "bg_4", href: "job://bg_4", status: "failed" },
+	it("chip agent:// and proc:// references to known items as their ids, leaving bare names and unknown ids as written", () => {
+		const text =
+			"UxDialogs: agent://UxDialogs is editing; proc://bg_4 failed. Main, agent://Gone and agent://all wait.";
+		expect(fleetMentions(text, known)).toEqual({
+			text: "UxDialogs: UxDialogs is editing; bg_4 failed. Main, agent://Gone and agent://all wait.",
+			marks: [
+				{ t: "UxDialogs", from: 11, to: 20, href: "agent://UxDialogs", status: "running" },
+				{ t: "bg_4", from: 33, to: 37, href: "job://bg_4", status: "failed" },
+			],
+		});
+		expect(fleetMentions("UxDialogs is editing; bg_4 failed. Main waits.", known)).toBeUndefined();
+	});
+
+	it("chip a code span holding just a reference, leaving other code, links, longer URLs and resource paths as written", () => {
+		const agents = new Map([
+			["run", { kind: "agent" as const, status: "done" as const }],
+			["run.lint", { kind: "agent" as const, status: "running" as const }],
 		]);
-		expect(fleetMarks("UxDialogsX and xbg_4 and bg_40", known)).toBeUndefined();
+		const kept =
+			"`agent://run --help`, agent://run/output, x.dev/agent://run, [run](agent://run) and\n```sh\n`agent://run`\n```\n";
+		const shown = fleetMentions(`${kept}\`agent://run.lint\` ends after agent://run.`, agents);
+		const text = `${kept}run.lint ends after run.`;
+		expect(shown).toEqual({
+			text,
+			marks: [
+				{ t: "run.lint", from: kept.length, to: kept.length + 8, href: "agent://run.lint", status: "running" },
+				{ t: "run", from: text.length - 4, to: text.length - 1, href: "agent://run", status: "done" },
+			],
+		});
+	});
+
+	it("shift the text's own marks past shortened references, and leave a reference another mark holds", () => {
+		const agents = new Map([["Parent", { kind: "agent" as const, status: "running" as const }]]);
+		const own = [{ t: "#1", from: 20, to: 22, href: "file:///a.png" }];
+		expect(fleetMentions("agent://Parent sent #1", agents, own)).toEqual({
+			text: "Parent sent #1",
+			marks: [
+				{ t: "Parent", from: 0, to: 6, href: "agent://Parent", status: "running" },
+				{ t: "#1", from: 12, to: 14, href: "file:///a.png" },
+			],
+		});
+		expect(fleetMentions("see agent://Parent", agents, [{ t: "agent://Parent", from: 4, to: 18 }])).toBeUndefined();
 	});
 
 	it("follow the item's state, and keep a card that went at how its run ended", () => {
@@ -350,8 +532,8 @@ describe("mention marks", () => {
 		const { threads, items } = fleet({ sessions });
 		items.set([agentItem("UxSettings", "running")]);
 		createRoot(dispose => {
-			const marks = computed(() => threads.marks("UxSettings finished the page"));
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "running" }]);
+			const chips = computed(() => threads.mentions("agent://UxSettings finished the page"));
+			expect(chips()).toEqual(settings("running"));
 			sessions.set("UxSettings", {
 				id: "UxSettings",
 				kind: "subagent",
@@ -361,7 +543,57 @@ describe("mention marks", () => {
 			});
 			// Its result reached the parent: the card goes, the chip reads done.
 			items.set([]);
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "done" }]);
+			expect(chips()).toEqual(settings("done"));
+			dispose();
+		});
+	});
+
+	it("re-ask the tray when the shown transcript changes, where a thread unfolds", () => {
+		const transcript = signal<readonly ToolCall[]>([]);
+		const { threads, items } = fleet({
+			transcript,
+			openableMentions: (refs, canOpenThread) => new Set([...refs].filter(canOpenThread)),
+		});
+		items.set([agentItem("UxSettings", "running")]);
+		createRoot(dispose => {
+			const chips = computed(() => threads.mentions("agent://UxSettings finished the page"));
+			expect(chips()).toBeUndefined();
+			// The view swapped to a transcript holding its card.
+			const card = taskCall("call-1", ["UxSettings"]);
+			transcript.set([card]);
+			expect(chips()).toEqual(settings("running"));
+			card.updateResult({ content: [], details: { results: [], progress: [] } }, false);
+			expect(chips()).toBeUndefined();
+			const next = taskCall("call-2", ["UxSettings"]);
+			transcript.set([next, card]);
+			expect(threads.canOpen("UxSettings")).toBe(true);
+			transcript.set([card]);
+			expect(threads.canOpen("UxSettings")).toBe(false);
+			dispose();
+		});
+	});
+
+	it("mark an item only while the tray can open its mention, re-asked as the job manager changes", () => {
+		const jobs = jobManager([job("bench-1", "running")]);
+		// The tray opens a job's mention while the job manager holds it (its sheet lists it).
+		const { threads, fleetJobs } = fleet({
+			jobs: () => jobs.manager,
+			openableMentions: refs => new Set([...refs].filter(ref => jobs.manager.getJob(ref))),
+		});
+		fleetJobs.set([{ ref: "bench-1", status: "running" }]);
+		createRoot(dispose => {
+			const chips = computed(() => threads.mentions("proc://bench-1 reports a regression"));
+			const bench = (status: TspTrayStatus) => ({
+				text: "bench-1 reports a regression",
+				marks: [{ t: "bench-1", from: 0, to: 7, href: "job://bench-1", status }],
+			});
+			expect(chips()).toEqual(bench("running"));
+			jobs.set([job("bench-1", "completed", { endTime: 2_000 })]);
+			fleetJobs.set([{ ref: "bench-1", status: "done" }]);
+			expect(chips()).toEqual(bench("done"));
+			// Retention evicted it: its jobs sheet would say "no such job".
+			jobs.set([]);
+			expect(chips()).toBeUndefined();
 			dispose();
 		});
 	});
@@ -510,14 +742,16 @@ describe("receipts", () => {
 });
 
 describe("composer address", () => {
-	it("read a leading local agent mention as the address, and re-address a draft", () => {
-		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ id: "UxDialogs", bodyFrom: 18 });
-		expect(draftAddress("  agent://UxDialogs")).toEqual({ id: "UxDialogs", bodyFrom: 19 });
+	it("reads only a leading local agent mention as the address", () => {
+		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ ids: ["UxDialogs"], bodyFrom: 18 });
+		expect(draftAddress("  agent://UxDialogs")).toEqual({ ids: ["UxDialogs"], bodyFrom: 19 });
+		expect(draftAddress("agent://A + agent://B agent://C is the point")).toEqual({
+			ids: ["A", "B"],
+			bodyFrom: 22,
+		});
 		expect(draftAddress("ask agent://UxDialogs")).toBeUndefined();
 		expect(draftAddress("agent://4242/Worker hi")).toBeUndefined();
 		expect(draftAddress("agent://all hi")).toBeUndefined();
-		expect(addressTo("agent://UxMenus fix it", "UxDialogs")).toBe("agent://UxDialogs fix it");
-		expect(addressTo("  fix it", "UxDialogs")).toBe("agent://UxDialogs fix it");
 	});
 
 	it("show the addressee's state and drop the address, keeping the message", () => {
@@ -526,7 +760,7 @@ describe("composer address", () => {
 			id === "UxDialogs" ? { status: "running", doing: "running · Edit dialog.css" } : undefined,
 		);
 		composer.setText("agent://UxDialogs tighten the radius");
-		expect(composer.address()).toMatchObject({ id: "UxDialogs", status: "running" });
+		expect(composer.address()).toMatchObject({ ids: ["UxDialogs"], status: "running" });
 		const part = byRole(composer.node, "omp.composer.to")[0]!;
 		expect(propsOf(part)).toMatchObject({ ref: "UxDialogs", status: "running" });
 		composer.setText("agent://Nobody hi");
@@ -537,32 +771,44 @@ describe("composer address", () => {
 		expect(composer.clearAddress()).toBe(false);
 	});
 
-	it("send an addressed draft to the agent without touching the viewed session", async () => {
-		const prompt = vi.fn(async () => true);
-		const sendToAgent = vi.fn(async () => {});
-		const ctx = {
-			composer: new Composer(),
-			session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
-			viewSession: { isStreaming: false, prompt },
-			approvalOwnsComposer: false,
-			isAddressable: (id: string) => id === "UxDialogs",
-			sendToAgent,
-			showError: vi.fn(),
-			sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
-			locallySubmittedUserSignatures: new Set<string>(),
-		} as unknown as InteractiveModeContext;
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
+	it.each(["typed address", "address chip", "selected group"])(
+		"sends a %s to the agent without touching the viewed session",
+		async kind => {
+			const prompt = vi.fn(async () => true);
+			const sendToAgent = vi.fn<InteractiveModeContext["sendToAgent"]>(async () => {});
+			const recipients = kind === "selected group" ? ["UxDialogs", "UxMenus"] : ["UxDialogs"];
+			const ctx = {
+				composer: new Composer(),
+				session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
+				viewSession: { isStreaming: false, prompt },
+				approvalOwnsComposer: false,
+				isAddressable: (id: string) => recipients.includes(id),
+				sendToAgent,
+				showError: vi.fn(),
+				sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
+				locallySubmittedUserSignatures: new Set<string>(),
+			} as unknown as InteractiveModeContext;
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
 
-		ctx.composer.onSubmit?.("agent://UxDialogs tighten the radius");
-		await controller.waitForSubmissionDispatches();
-		expect(sendToAgent).toHaveBeenCalledWith("UxDialogs", "tighten the radius", undefined);
-		expect(prompt).not.toHaveBeenCalled();
+			if (kind === "typed address") ctx.composer.setText("agent://UxDialogs tighten the radius");
+			else {
+				ctx.composer.addressTo(recipients);
+				ctx.composer.insertText("tighten the radius");
+			}
+			ctx.composer.submit();
+			await controller.waitForSubmissionDispatches();
+			expect(sendToAgent.mock.calls).toEqual(
+				recipients.map(id => [id, "tighten the radius", undefined, ["tighten the radius"]]),
+			);
+			expect(prompt).not.toHaveBeenCalled();
 
-		// A bare address sends nothing and stays for the message.
-		ctx.composer.onSubmit?.("agent://UxDialogs ");
-		await controller.waitForSubmissionDispatches();
-		expect(sendToAgent).toHaveBeenCalledTimes(1);
-		expect(ctx.composer.text()).toBe("agent://UxDialogs ");
-	});
+			// A bare address sends nothing and stays for the message.
+			ctx.composer.addressTo(recipients);
+			ctx.composer.submit();
+			await controller.waitForSubmissionDispatches();
+			expect(sendToAgent).toHaveBeenCalledTimes(recipients.length);
+			expect(ctx.composer.expandedText()).toBe(`${recipients.map(id => `agent://${id}`).join(" + ")} `);
+		},
+	);
 });

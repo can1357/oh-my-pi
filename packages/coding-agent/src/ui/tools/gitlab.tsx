@@ -6,7 +6,6 @@
  */
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspTone } from "@oh-my-pi/pi-wire";
 import type {
 	GlPipelineWatchFailedLogDetails,
 	GlPipelineWatchJobDetails,
@@ -14,10 +13,10 @@ import type {
 	GlToolDetails,
 } from "../../tools/details/gitlab";
 import { sanitizeDisplayLines, sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
-import type { ToolPresenter, ToolView } from "./contract";
+import type { ToolPresenter, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import type { GithubState, GithubTerm, GithubTermFailedLog, GithubTermJob, GithubTermRun } from "./github";
-import { forgeOpTitle, label, outputLines, seconds } from "./github";
+import { forgeOpTitle, label, outputLines, seconds, STATE_TONE } from "./github";
 import { registerToolPresenter } from "./registry";
 
 export interface GitlabArgs {
@@ -64,13 +63,6 @@ const WORD_TITLES: Readonly<Record<string, string>> = { mr: "MR", mrs: "MRs", ci
 const SUCCESS_STATUSES = new Set(["success", "skipped", "manual"]);
 const FAILURE_STATUSES = new Set(["failed", "canceled"]);
 const RUNNING_STATUSES = new Set(["running"]);
-
-const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
-	success: "success",
-	running: "warning",
-	failure: "error",
-	pending: "muted",
-};
 
 /** `GitLab`, `GitLab MR Discussions`. */
 export function gitlabTitle(op: string | undefined): string {
@@ -120,10 +112,16 @@ function formatFailedLog(log: GlPipelineWatchFailedLogDetails): GithubTermFailed
 	return { jobName, context, tail: replaceTabs(sanitizeText(log.tail)).split("\n").filter(Boolean) };
 }
 
-function watchView(watch: GlPipelineWatchViewDetails, title: string, failed: boolean, rawText: string): ToolView {
+function watchView(
+	watch: GlPipelineWatchViewDetails,
+	title: string,
+	state: ToolViewState,
+	failed: boolean,
+	rawText: string,
+): ToolView {
 	const shortSha = watch.headSha?.slice(0, 12);
 	const subject = `${watch.pipelineId !== undefined ? `pipeline #${watch.pipelineId}` : "pipeline"} on ${watch.repo}${shortSha ? ` (${shortSha})` : ""}`;
-	const isWatching = watch.state === "watching";
+	const isWatching = watch.state === "watching" && state.isPartial && !state.cancelled;
 
 	if (!isWatching && watch.jobs.length === 0 && watch.pipelineId === undefined) {
 		const summary = sanitizeDisplayLines(shortenEmbeddedPaths(rawText)).join("\n").trim() || "No pipelines found.";
@@ -160,7 +158,11 @@ function watchView(watch: GlPipelineWatchViewDetails, title: string, failed: boo
 
 	const failedLogs = (watch.failedLogs ?? []).map(formatFailedLog);
 	const note = watch.note ? sanitizeText(watch.note) : undefined;
-	const emptyJobsText = isWatching ? "waiting for pipeline jobs..." : "no jobs reported.";
+	const emptyJobsText = isWatching
+		? "waiting for pipeline jobs..."
+		: state.cancelled
+			? "cancelled."
+			: "no jobs reported.";
 
 	return {
 		label: label(title, [subject]),
@@ -238,11 +240,11 @@ export const gitlabPresenter: ToolPresenter<GitlabArgs, GlToolDetails> = {
 			} satisfies GithubTerm,
 		};
 	},
-	result(result, _state, args): ToolView {
+	result(result, state, args): ToolView {
 		const title = gitlabTitle(args?.op);
 		const text = resultText(result);
 		const watch = result.details?.watch;
-		if (watch) return watchView(watch, title, result.isError === true, text);
+		if (watch) return watchView(watch, title, state, result.isError === true, text);
 		const parts = callSubject(args);
 		const subject = parts.length > 0 ? parts.join(" · ") : undefined;
 		if (result.isError) {

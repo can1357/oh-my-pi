@@ -5,6 +5,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type CustomTool, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -25,7 +26,7 @@ const mcpTool: CustomTool = {
 describe("/tan prompt-cache tool presentation", () => {
 	for (const toolCommands of [true, false]) {
 		it(`preserves the parent's request tools with tool commands ${toolCommands ? "enabled" : "disabled"}`, async () => {
-			using dir = TempDir.createSync("@omp-tan-tools-");
+			using dir = TempDir.createSync("omp-tan-tools-");
 			const cwd = dir.path();
 			const settings = Settings.isolated({ "tools.commands": toolCommands, "marketplace.autoUpdate": "off" });
 			const auth = createInMemoryAuthStorage();
@@ -61,6 +62,9 @@ describe("/tan prompt-cache tool presentation", () => {
 					mountedToolNames: parent.getMountedToolCommandNames(),
 					advertiseHeadlessAsk: parent.getActiveToolNames().includes("ask"),
 					parentTaskPrefix: "Tan-fixture",
+					// As the real /tan spawn: with an owner, the default `task.pendingJobs` (handoff)
+					// leaves the job scope as loose as the parent's, so `bash` reads the same.
+					parentAgentId: parent.getAgentId() ?? MAIN_AGENT_ID,
 					sessionManager: SessionManager.inMemory(cwd),
 				});
 				await child.setActiveToolPresentation(parent.getEnabledToolNames(), parent.getMountedToolCommandNames());

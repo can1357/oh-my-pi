@@ -9,6 +9,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
+import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -140,7 +141,7 @@ function fakeFrames() {
 		renderer: {
 			async framesFor(text: string, shape: snapcompact.Shape, maxFrames?: number): Promise<ImageContent[]> {
 				calls.push({ text, cellWidth: shape.cellWidth });
-				const count = Math.min(snapcompact.frames(text, { shape }), maxFrames ?? Number.POSITIVE_INFINITY);
+				const count = Math.min(await snapcompact.frames(text, { shape }), maxFrames ?? Number.POSITIVE_INFINITY);
 				return Array.from({ length: count }, () => ({ type: "image", data: "ZnJhbWU=", mimeType: "image/png" }));
 			},
 		},
@@ -186,7 +187,7 @@ describe("SnapcompactInlineTransformer", () => {
 		const model = makeModel();
 		const render = spyOn(snapcompact, "renderMany");
 		expect(await transformer(EVERYTHING).transform(context, model)).toBe(context);
-		expect(estimate(withTestShape(EVERYTHING), model, context).savedTokens).toBe(0);
+		expect((await estimate(withTestShape(EVERYTHING), model, context)).savedTokens).toBe(0);
 		expect(render).not.toHaveBeenCalled();
 	});
 
@@ -199,7 +200,7 @@ describe("SnapcompactInlineTransformer", () => {
 		for (const model of [makeModel({ input: ["text"] }), getBundledModel("fireworks", "deepseek-v4-flash")]) {
 			const context = makeContext();
 			expect(await transformer(EVERYTHING, sink).transform(context, model)).toBe(context);
-			const estimated = estimate(withTestShape(EVERYTHING), model, context);
+			const estimated = await estimate(withTestShape(EVERYTHING), model, context);
 			expect(estimated.visionCapable).toBe(false);
 			expect(estimated.savedTokens).toBe(0);
 			expect(estimated.systemPrompt).toBeUndefined();
@@ -212,7 +213,7 @@ describe("SnapcompactInlineTransformer", () => {
 		for (const baseUrl of ["https://api.business.githubcopilot.com", "https://copilot-api.ghe.example.com"]) {
 			const context = makeContext();
 			const model = makeModel({ provider: "github-copilot", baseUrl, input: ["text", "image"] });
-			expect(estimate(withTestShape(EVERYTHING), model, context).visionCapable).toBe(true);
+			expect((await estimate(withTestShape(EVERYTHING), model, context)).visionCapable).toBe(true);
 			expect(imageCount(await transformer(EVERYTHING).transform(context, model))).toBeGreaterThan(0);
 		}
 	});
@@ -269,6 +270,34 @@ describe("SnapcompactInlineTransformer", () => {
 		const haiku = await transformer().transform(context, makeModel({ id: "claude-haiku-5-5" }));
 		expect(haiku.messages[1]).toBe(context.messages[1]);
 		expect(haiku.messages.map(imaged)).toEqual([false, false, true]);
+		const carbonModel = getBundledModel("google-ai-ultra", "gemini-4-carbon")!;
+		const carbon = await transformer().transform(context, carbonModel);
+		expect(carbon.messages.map(imaged)).toEqual([false, true, true]);
+		// Same-API overrides changing baseUrl, transport, or model id keep `read` as text.
+		const customBaseUrl = await transformer().transform(context, {
+			...carbonModel,
+			baseUrl: "https://proxy.example.com/v1beta",
+		});
+		expect(customBaseUrl.messages[1]).toBe(context.messages[1]);
+		const piNative = await transformer().transform(context, { ...carbonModel, transport: "pi-native" });
+		expect(piNative.messages[1]).toBe(context.messages[1]);
+		const prefixedCarbon = await transformer().transform(context, { ...carbonModel, id: "acme/gemini-4-carbon" });
+		expect(prefixedCarbon.messages[1]).toBe(context.messages[1]);
+		const previousHooks = getProviderHooks(carbonModel.provider);
+		setProviderHooks(carbonModel.provider, {
+			stream: () => {
+				throw new Error("unused");
+			},
+		});
+		try {
+			const hooked = await transformer().transform(context, carbonModel);
+			expect(hooked.messages[1]).toBe(context.messages[1]);
+		} finally {
+			setProviderHooks(carbonModel.provider, previousHooks);
+		}
+		const neonModel = getBundledModel("google-ai-ultra", "gemini-4-neon")!;
+		const neon = await transformer().transform(context, neonModel);
+		expect(neon.messages[1]).toBe(context.messages[1]);
 	});
 
 	describe("read results", () => {
@@ -322,8 +351,8 @@ describe("SnapcompactInlineTransformer", () => {
 
 			// Planning counts frames on the encoded body, so /context and the image cap see the request.
 			const shape = snapcompact.resolveShape(opus, TEST_SHAPE);
-			expect(snapcompact.frames(raw, { shape })).toBeLessThan(frames.length);
-			const estimated = estimate(withTestShape(TOOLS_ONLY), opus, context);
+			expect(await snapcompact.frames(raw, { shape })).toBeLessThan(frames.length);
+			const estimated = await estimate(withTestShape(TOOLS_ONLY), opus, context);
 			expect(estimated.toolResults?.frames).toBe(frames.length);
 			// The header and legend still go out as text, so they are not counted as saved.
 			const tokenizer = new Tokenizer(opus);
@@ -457,7 +486,7 @@ describe("SnapcompactInlineTransformer", () => {
 		const { messages: originalMessages, systemPrompt: originalSystemPrompt } = context;
 		const model = makeModel();
 
-		const estimated = estimate(options, model, context);
+		const estimated = await estimate(options, model, context);
 		const result = await new SnapcompactInlineTransformer(options, undefined, frames.renderer).transform(
 			context,
 			model,
@@ -600,7 +629,7 @@ describe("SnapcompactInlineTransformer", () => {
 			],
 		};
 		const model = makeModel({ provider: "groq" });
-		const estimated = estimate(options, model, context);
+		const estimated = await estimate(options, model, context);
 		expect(estimated.toolResults).toMatchObject({ total: 2, swapped: 0, savedTokens: 0 });
 		expect(estimated.systemPrompt).toMatchObject({ applied: false, reason: "budget" });
 		expect(estimated.savedTokens).toBe(0);
@@ -632,6 +661,96 @@ describe("SnapcompactInlineTransformer", () => {
 			expect(retracted.prunedAt).toBe(6);
 			// A prefix-binding provider drops only the thinking minted against the frames.
 			expect(thinkingKept(after.messages)).toEqual({ 3: true, 5: false, 7: true });
+		});
+
+		describe("sent-form memory", () => {
+			/** Four frames on the test shape, still clearing the savings gate. */
+			const HUGE = denseText(Math.ceil((DEFAULT_CAPACITY * 3.4) / 7));
+			const screenshots = (timestamp: number): Message => ({
+				role: "user",
+				content: [{ type: "text", text: "go" }, screenshot, screenshot],
+				timestamp,
+			});
+			/** The same user turn after its screenshots left the context (pruned). */
+			const imagesGone = (timestamp: number): Message => ({ ...userMessage("go"), timestamp });
+			const withEpoch = (epoch: () => number) =>
+				new SnapcompactInlineTransformer(withTestShape(TOOLS_ONLY), undefined, undefined, epoch);
+
+			it("keeps a result sent as text when the cap was full after an earlier image leaves", async () => {
+				const stable = withEpoch(() => 0);
+				const tail: Message[] = [
+					{ ...toolResult("call_1", LARGE), timestamp: 2 },
+					{ ...toolResult("call_2", LARGE), timestamp: 3 },
+				];
+				const sent = await stable.transform({ messages: [screenshots(1), ...tail] }, groq);
+				// 2 screenshots + 2 frames leave no room for call_2's 2 frames under the cap of 5.
+				expect(imageCount({ messages: [sent.messages[1]!] })).toBe(2);
+				expect(sent.messages[2]).toBe(tail[1]);
+
+				const pruned: Context = { messages: [imagesGone(1), ...tail] };
+				// Planned afresh, call_2 now fits and would flip to frames.
+				expect(imageCount({ messages: [(await transformer().transform(pruned, groq)).messages[2]!] })).toBe(2);
+				const after = await stable.transform(pruned, groq);
+				expect(after.messages[1]).toEqual(sent.messages[1]);
+				expect(after.messages[2]).toBe(tail[1]);
+			});
+
+			it("keeps a framed result framed when an earlier image leaves", async () => {
+				const stable = withEpoch(() => 0);
+				const tail: Message[] = [
+					{ ...toolResult("call_big", HUGE), timestamp: 2 },
+					{ ...toolResult("call_2", LARGE), timestamp: 3 },
+				];
+				const sent = await stable.transform({ messages: [screenshots(1), ...tail] }, groq);
+				// call_big's 4 frames do not fit behind the screenshots; call_2's 2 do.
+				expect(sent.messages[1]).toBe(tail[0]);
+				expect(imageCount({ messages: [sent.messages[2]!] })).toBe(2);
+
+				const pruned: Context = { messages: [imagesGone(1), ...tail] };
+				// Planned afresh, call_big takes the room and call_2 flips back to text.
+				const fresh = await transformer().transform(pruned, groq);
+				expect(imageCount({ messages: [fresh.messages[1]!] })).toBe(4);
+				expect(fresh.messages[2]).toBe(tail[1]);
+				const after = await stable.transform(pruned, groq);
+				expect(after.messages[1]).toBe(tail[0]);
+				expect(after.messages[2]).toEqual(sent.messages[2]);
+			});
+
+			it("resends a cap retraction's stamp while the retracted result stays text", async () => {
+				const stable = withEpoch(() => 0);
+				const history: Message[] = [
+					{ ...userMessage("go"), timestamp: 1 },
+					{ ...toolResult("call_a", LARGE), timestamp: 2 },
+					thinkingTurn(3),
+					{ ...toolResult("call_b", LARGE), timestamp: 4 },
+					thinkingTurn(5),
+					paste(6),
+					thinkingTurn(7),
+				];
+				const first = await stable.transform({ messages: history }, groq);
+				expect((first.messages[3] as ToolResultMessage).prunedAt).toBe(6);
+
+				const next = await stable.transform({ messages: [...history, userMessage("more")] }, groq);
+				expect(next.messages.slice(0, history.length)).toEqual(first.messages);
+				expect(thinkingKept(next.messages)).toEqual({ 3: true, 5: false, 7: true });
+			});
+
+			it("plans afresh once the sent-form epoch moves", async () => {
+				let epoch = 0;
+				const stable = withEpoch(() => epoch);
+				const tail: Message[] = [
+					{ ...toolResult("call_1", LARGE), timestamp: 2 },
+					{ ...toolResult("call_2", LARGE), timestamp: 3 },
+				];
+				await stable.transform({ messages: [screenshots(1), ...tail] }, groq);
+				const pruned: Context = { messages: [imagesGone(1), ...tail] };
+				expect((await stable.transform(pruned, groq)).messages[2]).toBe(tail[1]);
+
+				epoch = 1;
+				const after = await stable.transform(pruned, groq);
+				expect(imageCount({ messages: [after.messages[1]!] })).toBe(2);
+				expect(imageCount({ messages: [after.messages[2]!] })).toBe(2);
+			});
 		});
 
 		it("stamps a result at the later crossing that retracted it, not the first", async () => {
@@ -805,6 +924,39 @@ describe("planInlineSwaps", () => {
 		expect(overCap.toolResults.map(swap => swap.id)).toEqual(["a"]);
 	});
 
+	it("retracts in quarter-cap steps so images arriving within a step retract nothing further", () => {
+		// Cap 20 → step 5; twenty 1-frame swaps fill it exactly.
+		const input = {
+			options: toolOnly,
+			shape,
+			imageLimit: 20,
+			existingImages: 0,
+			toolResults: Array.from({ length: 20 }, (_, index) => ({
+				id: `t${index}`,
+				textTokens: 5000,
+				frames: 1,
+				imagesThrough: 0,
+			})),
+			systemPrompt: undefined,
+			hasUserMessage: true,
+			imageReadResults: false,
+		};
+		const retractedFor = (existingImages: number) =>
+			planInlineSwaps({ ...input, existingImages }).retracted.toolResults.map(swap => swap.id);
+		const kept = (existingImages: number) =>
+			planInlineSwaps({ ...input, existingImages }).toolResults.map(swap => swap.id);
+
+		expect(retractedFor(0)).toEqual([]);
+		const firstStep = ["t19", "t18", "t17", "t16", "t15"];
+		// One image over retracts a whole step; the next four fit in the room it left.
+		for (const existing of [1, 2, 3, 4, 5]) {
+			expect(retractedFor(existing)).toEqual(firstStep);
+			expect(kept(existing)).toEqual(input.toolResults.slice(0, 15).map(swap => swap.id));
+		}
+		// The sixth crosses into the next step: exactly one more step comes back.
+		expect(retractedFor(6)).toEqual([...firstStep, "t14", "t13", "t12", "t11", "t10"]);
+	});
+
 	it("gates the system prompt on frame cap, savings margin, and a carrier user message", () => {
 		const base = {
 			options: promptOnly,
@@ -842,9 +994,9 @@ describe("planInlineSwaps", () => {
 describe("estimateInlineSavings", () => {
 	const promptOnly = { renderSystemPrompt: "all", renderToolResults: false, shape: TEST_SHAPE } as const;
 
-	it("assumes the next request carries a user message even with empty history", () => {
+	it("assumes the next request carries a user message even with empty history", async () => {
 		const model = makeModel();
-		const estimated = estimate(promptOnly, model, { systemPrompt: [LARGE], messages: [] });
+		const estimated = await estimate(promptOnly, model, { systemPrompt: [LARGE], messages: [] });
 		expect(estimated.visionCapable).toBe(true);
 		expect(estimated.systemPrompt).toMatchObject({ applied: true, frames: 2 });
 		// Anthropic wire, unclassified model: the high-res tier's 56² per 1568px frame.
@@ -857,8 +1009,8 @@ describe("estimateInlineSavings", () => {
 		expect(estimated.toolResults).toBeUndefined();
 	});
 
-	it("explains why a small system prompt stays text", () => {
-		const estimated = estimate(promptOnly, makeModel(), { systemPrompt: ["Be terse."], messages: [] });
+	it("explains why a small system prompt stays text", async () => {
+		const estimated = await estimate(promptOnly, makeModel(), { systemPrompt: ["Be terse."], messages: [] });
 		expect(estimated.systemPrompt).toMatchObject({ applied: false, reason: "margin" });
 		expect(estimated.savedTokens).toBe(0);
 	});
@@ -866,7 +1018,7 @@ describe("estimateInlineSavings", () => {
 	it("matches what the transform actually swaps on the same context", async () => {
 		const context = makeContext();
 		const model = makeModel();
-		const estimated = estimate(withTestShape(EVERYTHING), model, context);
+		const estimated = await estimate(withTestShape(EVERYTHING), model, context);
 		const result = await transformer(EVERYTHING).transform(context, model);
 
 		const imaged = result.messages.filter(

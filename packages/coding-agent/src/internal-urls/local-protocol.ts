@@ -426,6 +426,7 @@ async function locateLocalTarget(
  * URL forms:
  * - local:// - Lists files at the session local root
  * - local://<path> - Reads a file under the session local root
+ * - local://<N>.log - Reads a session spill with full-width lines
  */
 export class LocalProtocolHandler implements ProtocolHandler {
 	readonly scheme = "local";

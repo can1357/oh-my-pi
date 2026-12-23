@@ -85,8 +85,8 @@ describe("OAuth selector", () => {
 				source: id => (linked && id === subscription ? { kind: "oauth", concrete: true } : undefined),
 			},
 		};
-		const connected = spyOn(authRules, "providerConnectedName").mockImplementation(id =>
-			id === subscription ? connectedName : undefined,
+		const connected = spyOn(authRules, "providerDisplayName").mockImplementation(id =>
+			id === subscription ? connectedName : id,
 		);
 		const selected: string[] = [];
 		let cancelled = false;
@@ -105,7 +105,10 @@ describe("OAuth selector", () => {
 		);
 		try {
 			term.type(subscription);
-			expect(term.screen().join("\n")).toContain(group.label);
+			const root = term.screen().join("\n");
+			expect(root).toContain(group.label);
+			// The group row reports its linked member.
+			expect(root.includes("logged in")).toBe(linked);
 			term.press("enter");
 			const menu = term.screen().join("\n");
 			const label = linked ? connectedName : signInName;

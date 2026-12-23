@@ -6,7 +6,10 @@
  * or model lookup. The provider owns ranking, lookup and application.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { AutocompleteProvider as LiveProvider } from "../../autocomplete/autocomplete";
+import type {
+	AutocompleteItem as LiveItem,
+	AutocompleteProvider as LiveProvider,
+} from "../../autocomplete/autocomplete";
 import type {
 	MentionCategoryId,
 	MentionItem,
@@ -19,6 +22,7 @@ import {
 	findEmojiNameStart,
 	findLeadingSlashCommandStart,
 	findTrailingSlashCommandStart,
+	getMidPromptSlashArgument,
 	getPromptActionPrefix,
 	hasPromptTextBeforeSlash,
 	isExplicitFilePath,
@@ -27,7 +31,7 @@ import {
 } from "../../autocomplete/tokens";
 
 /** One proposal. */
-export interface AutocompleteItem {
+export interface AutocompleteItem extends Pick<LiveItem, "inlineAction"> {
 	/** What the provider inserts (and the popup item's key). */
 	readonly value: string;
 	readonly label?: string;
@@ -67,6 +71,7 @@ export interface AutocompleteResult {
 export interface AutocompleteProvider extends Pick<
 	LiveProvider,
 	| "trySyncSlashCompletion"
+	| "trySyncMidPromptSlashCompletion"
 	| "trySyncModelMentionCompletion"
 	| "trySyncInlineReplace"
 	| "getForceFileSuggestions"
@@ -139,7 +144,7 @@ export interface Completion {
 	readonly openedAt?: number;
 }
 
-/** Only a leading slash in the submitted prompt runs commands; later slash tokens look up skills. */
+/** A slash command that would run by submitting the whole draft. */
 export function inSubmittedSlashContext(before: string, lines: readonly string[], line: number): boolean {
 	const slash = findLeadingSlashCommandStart(before);
 	return slash !== null && !hasPromptTextBeforeSlash(lines, line, before, slash);
@@ -148,7 +153,13 @@ export function inSubmittedSlashContext(before: string, lines: readonly string[]
 /** All automatic sources, without inspecting models, skills, files, or the URL registry. */
 export function inCompletionContext(before: string, lines: readonly string[], line: number): boolean {
 	if (!before) return false;
-	if (inSubmittedSlashContext(before, lines, line) || findTrailingSlashCommandStart(before) !== null) return true;
+	if (
+		before.includes("/") &&
+		(inSubmittedSlashContext(before, lines, line) ||
+			findTrailingSlashCommandStart(before) !== null ||
+			getMidPromptSlashArgument(lines, line, before) !== null)
+	)
+		return true;
 	if (before.includes("@") && extractAtFilePrefix(before) !== null) return true;
 	if (before.includes("^") && MODEL_MENTION_CONTEXT_RE.test(before)) return true;
 	if (before.includes("#") && getPromptActionPrefix(before) !== null) return true;

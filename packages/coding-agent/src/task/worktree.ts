@@ -10,6 +10,7 @@ import { errorMessage, formatBytes, getWorktreeDir, isEnoent, isEnotdir, logger,
 import type { SettingValueOf } from "../config/registry";
 
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
+import { parseGitBool } from "../utils/git-config";
 import { withRepoLock } from "../utils/repo-lock";
 import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
 import { mapWithConcurrencyLimit } from "./parallel";
@@ -71,7 +72,7 @@ export async function getRepoRoot(cwd: string): Promise<string> {
 	const { repoRoot, gitDir, commonDir } = repo.info();
 	// A linked work tree's git dir differs from the common dir; git ignores
 	// `core.bare` there, so only the main git dir can be bare.
-	if (gitDir === commonDir && isGitTrue(await repo.configGet("core.bare"))) {
+	if (gitDir === commonDir && parseGitBool(await repo.configGet("core.bare")) === true) {
 		// The listing names the bare repository itself too, by its real path, and
 		// in git's forward-slash form on Windows; `path.resolve` normalizes both.
 		const own = new Set(
@@ -87,15 +88,6 @@ export async function getRepoRoot(cwd: string): Promise<string> {
 		);
 	}
 	return repoRoot;
-}
-
-/** Whether a git config value reads as true; unset and unparsable values count as false. */
-function isGitTrue(value: string | null | undefined): boolean {
-	if (!value) return false;
-	const normalized = value.trim().toLowerCase();
-	if (normalized === "true" || normalized === "yes" || normalized === "on") return true;
-	const number = Number(normalized);
-	return Number.isInteger(number) && number !== 0;
 }
 
 const GIT_NO_INDEX_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -178,7 +170,8 @@ async function discoverNestedRepos(repoRoot: string, ownRepos: readonly string[]
  * with an actionable error instead of trapping the host.
  *
  * The staged and unstaged diffs are rendered under this budget inside the
- * native renderer (`diffText({ maxBytes })`): their size is unknowable before
+ * native renderer: `maxInputBytes` refuses before loading blobs past it, and
+ * `maxBytes` stops the patch output at it. Output size is unknowable before
  * rendering and can dwarf the working tree itself (index-vs-HEAD of a jj
  * conflict commit exported to git spans every conflict side), so the cap has
  * to stop the renderer rather than measure its output afterwards. The budget
@@ -263,11 +256,21 @@ async function captureRepoBaseline(repoRoot: string, budgetBytes: number): Promi
 	let staged: string;
 	let unstaged: string;
 	try {
-		staged = await repo.diffText({ binary: true, cached: true, maxBytes: budgetBytes });
+		staged = await repo.diffText({
+			binary: true,
+			cached: true,
+			maxBytes: budgetBytes,
+			maxInputBytes: budgetBytes,
+		});
 		// The renderer's cap and the budget are UTF-8 bytes; a render that
 		// succeeded is at most `budgetBytes` of them, so the remainder is never
 		// negative.
-		unstaged = await repo.diffText({ binary: true, maxBytes: budgetBytes - Buffer.byteLength(staged) });
+		const remainingBudget = budgetBytes - Buffer.byteLength(staged);
+		unstaged = await repo.diffText({
+			binary: true,
+			maxBytes: remainingBudget,
+			maxInputBytes: remainingBudget,
+		});
 	} catch (error) {
 		if (vcs.isVcsError(error) && error.code === "OutputTooLarge") {
 			throw new IsolationBaselineTooLargeError(repoRoot, undefined, budgetBytes);

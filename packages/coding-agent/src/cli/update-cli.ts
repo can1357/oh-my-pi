@@ -20,6 +20,7 @@ import {
 	isRecord,
 	logger,
 	pathIsWithinLexical,
+	ptree,
 	VERSION,
 	WhichCachePolicy,
 } from "@oh-my-pi/pi-utils";
@@ -59,8 +60,10 @@ export { isSourceCheckout };
 const PACKAGE = "@oh-my-pi/pi-coding-agent";
 const HOMEBREW_FORMULA = "can1357/tap/omp";
 const MISE_TOOL = "github:can1357/oh-my-pi";
+const MISE_SHORTHAND = "oh-my-pi";
 const NIX_STORE_DIR = "/nix/store";
 const RELEASE_METADATA_TIMEOUT_MS = 30_000;
+const UPDATE_PROBE_TIMEOUT_MS = 10_000;
 
 /**
  * Core native addon package. Bumped in lock-step with {@link PACKAGE} so the
@@ -256,10 +259,9 @@ async function getHomebrewFormulaPrefix(): Promise<string | undefined> {
 	return undefined;
 }
 
-async function getMiseBinDirs(): Promise<string[]> {
-	if (!$which("mise")) return [];
+async function getMiseBinDirs(tool: string): Promise<string[]> {
 	try {
-		const result = await $`mise bin-paths ${MISE_TOOL}`.quiet().nothrow();
+		const result = await $`mise bin-paths ${tool}`.quiet().nothrow();
 		if (result.exitCode !== 0) return [];
 		return result
 			.text()
@@ -269,6 +271,54 @@ async function getMiseBinDirs(): Promise<string[]> {
 	} catch {
 		return [];
 	}
+}
+
+function isMiseShim(filePath: string): boolean {
+	return isPathInDirectory(filePath, path.join(getMiseDataDir(), "shims"));
+}
+
+/**
+ * The launcher that `ompPath` runs: the active install's when `ompPath` is a
+ * mise shim, else `ompPath` itself. A shim mise cannot resolve is returned as is.
+ */
+async function followMiseShim(ompPath: string): Promise<string> {
+	if (!isMiseShim(ompPath) || !$which("mise")) return ompPath;
+	const which = await $`mise which ${APP_NAME}`.quiet().nothrow();
+	return (which.exitCode === 0 && which.text().trim()) || ompPath;
+}
+
+/**
+ * Name of the mise tool that owns the `omp` at `ompPath`, or `undefined` when
+ * mise does not own it. `launcher` is what `ompPath` runs ({@link followMiseShim}).
+ * omp can be configured under any tool name (the `oh-my-pi` registry shorthand,
+ * `github:`, `npm:`, an alias), so the name comes from mise rather than a fixed
+ * list. mise also names the runtime (`node`) for a global package installed into
+ * it; that omp belongs to the package manager, and upgrading the runtime would
+ * drop it.
+ */
+async function getMiseTool(ompPath: string, launcher: string): Promise<string | undefined> {
+	if (!$which("mise")) return undefined;
+	const isShim = isMiseShim(ompPath);
+	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(getMiseDataDir()))) return undefined;
+	// Only a runtime's bin dir holds npm or bun next to omp. The shims dir holds
+	// every tool, so an unresolved shim says nothing about its owner.
+	const binDir = path.dirname(launcher);
+	if (!isMiseShim(launcher) && ($which("npm", { PATH: binDir }) || $which("bun", { PATH: binDir }))) return undefined;
+	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
+	const active = which.exitCode === 0 ? which.text().trim() : "";
+	if (isShim) return active || MISE_TOOL;
+	// With several tools providing omp, PATH can select a different install than `mise which`.
+	for (const tool of new Set([active, MISE_SHORTHAND, MISE_TOOL])) {
+		if (!tool) continue;
+		const dirs = await getMiseBinDirs(tool);
+		if (dirs.some(dir => isPathInDirectory(ompPath, dir))) return tool;
+	}
+	return undefined;
+}
+
+function getMiseInstallsDir(dataDir: string): string {
+	const override = process.env.MISE_INSTALLS_DIR;
+	return override && override.length > 0 ? override : path.join(dataDir, "installs");
 }
 
 function getMiseDataDir(): string {
@@ -378,12 +428,10 @@ function isManagerOwnedBinEntry(linkTarget: string | undefined, nodeModulesDir: 
 	return linkTarget === undefined || (nodeModulesDir !== undefined && isPathInManagerRoot(linkTarget, nodeModulesDir));
 }
 
-type UpdateMethod = "brew" | "mise" | "nix" | "bun" | "npm" | "binary";
+type UpdateMethod = "brew" | "nix" | "bun" | "npm" | "binary";
 
 export interface UpdateMethodResolutionOptions {
 	homebrewPrefix?: string;
-	miseBinDirs?: readonly string[];
-	miseDataDir?: string;
 	npmBinDir?: string;
 	/** Bun's configured global package directory, independent of its bin directory. */
 	bunGlobalDir?: string;
@@ -418,7 +466,7 @@ export interface UpdateMethodResolutionOptions {
 
 type UpdateTarget =
 	| { method: "brew" }
-	| { method: "mise" }
+	| { method: "mise"; tool: string }
 	| { method: "nix" }
 	| { method: "bun"; path?: string }
 	| { method: "npm"; path?: string }
@@ -434,8 +482,6 @@ function resolveUpdateMethod(
 		bunGlobalDir,
 		bunShimMarker = false,
 		homebrewPrefix,
-		miseBinDirs = [],
-		miseDataDir,
 		npmBinDir,
 		ompIsRegularFile = false,
 		ompLinkTarget,
@@ -444,8 +490,6 @@ function resolveUpdateMethod(
 	const isWindowsScriptLauncher = isWindowsScriptLauncherPath(ompPath);
 	if (isPathInDirectory(ompPath, NIX_STORE_DIR)) return "nix";
 	if (homebrewPrefix && isPathInDirectory(ompPath, path.join(homebrewPrefix, "bin"))) return "brew";
-	if (miseBinDirs.some(dir => isPathInDirectory(ompPath, dir))) return "mise";
-	if (miseDataDir && isPathInDirectory(ompPath, path.join(miseDataDir, "shims"))) return "mise";
 	// A plain executable file in a package-manager bin dir is the standalone
 	// binary the installer placed there, not an npm/bun-managed install (those
 	// symlink into node_modules on POSIX). When the global bin dir overlaps the
@@ -501,8 +545,13 @@ export function resolveUpdateMethodForTest(
 export function resolveUpdateTargetFromPath(
 	ompPath: string,
 	bunBinDir: string | undefined,
-	options: UpdateMethodResolutionOptions & { allowPackageManagers: boolean },
+	options: UpdateMethodResolutionOptions & {
+		allowPackageManagers: boolean;
+		/** mise tool that owns `ompPath` (see {@link getMiseTool}); mise ownership wins over directory heuristics. */
+		miseTool?: string;
+	},
 ): UpdateTarget {
+	if (options.miseTool) return { method: "mise", tool: options.miseTool };
 	let ompIsRegularFile = false;
 	let ompIsSymlink = false;
 	let ompLinkTarget: string | undefined;
@@ -570,27 +619,24 @@ export function resolveUpdateTargetFromPath(
  */
 async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
-	const miseAvailable = $which("mise") !== undefined;
-	const miseBinDirs = miseAvailable ? await getMiseBinDirs() : [];
-	const miseDataDir = miseAvailable ? getMiseDataDir() : undefined;
 	const ompPath = resolveOmpPath();
+	const launcher = ompPath && (await followMiseShim(ompPath));
 
 	// Binary-only releases skip package-manager routing, but a symlinked
 	// launcher still needs the manager bin dirs to tell a bun/npm launcher
 	// (taken over in place) from a foreign symlink (resolved to its real
 	// binary). A plain-file install never needs the distinction, so the common
 	// case stays probe-free.
-	const probeManagers = options.allowPackageManagers || (ompPath !== undefined && isSymlinkPath(ompPath));
+	const probeManagers = options.allowPackageManagers || (launcher !== undefined && isSymlinkPath(launcher));
 	const bunBinDir = probeManagers ? await getBunGlobalBinDir() : undefined;
 	const npmBinDir = probeManagers ? await getNpmGlobalBinDir() : undefined;
 
-	if (ompPath) {
-		return resolveUpdateTargetFromPath(ompPath, bunBinDir, {
+	if (ompPath && launcher) {
+		return resolveUpdateTargetFromPath(launcher, bunBinDir, {
 			allowPackageManagers: options.allowPackageManagers,
 			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
-			miseBinDirs,
-			miseDataDir,
+			miseTool: await getMiseTool(ompPath, launcher),
 			npmBinDir,
 		});
 	}
@@ -1054,7 +1100,9 @@ export async function verifyInstalledVersion(expectedVersion: string): Promise<I
 	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
 	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
 	if (!ompPath) return { ok: false };
-	const binaryPath = tryRealpath(ompPath) ?? ompPath;
+	// A mise shim links to the mise executable, which is not omp.
+	const launcher = await followMiseShim(ompPath);
+	const binaryPath = tryRealpath(launcher) ?? launcher;
 	return await verifyBinaryAtPath(binaryPath, expectedVersion);
 }
 
@@ -1108,6 +1156,42 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 }
 
 /**
+ * lsof's mount-table warning for a filesystem it cannot stat, e.g. an unreachable
+ * Time Machine SMB share: `lsof: WARNING: can't stat() smbfs file system /Volumes/x`,
+ * followed by indented detail lines. lsof prints it for every query on that host.
+ */
+const LSOF_UNSTATTABLE_MOUNT = /^lsof: WARNING: can't stat\(\) \S+ file system (.+)$/;
+
+/**
+ * Best-effort image-use probe on macOS. Errors and warnings retain the file, except
+ * stat warnings for mounts that do not hold it: those say nothing about its users.
+ */
+async function executableAppearsUnused(filePath: string): Promise<boolean> {
+	try {
+		// Unlike -t, +w keeps lsof's diagnostics enabled.
+		const result = await ptree.exec(["/usr/sbin/lsof", "+w", "--", filePath], {
+			timeout: UPDATE_PROBE_TIMEOUT_MS,
+			allowNonZero: true,
+			stderr: "full",
+		});
+		if (result.exitCode !== 1 || result.stdout.length > 0) return false;
+		if (result.stderr.length === 0) return true;
+		// Never realpath the mounts: stat on an unreachable share can block.
+		const target = await fs.promises.realpath(filePath);
+		let warned = false;
+		for (const line of result.stderr.trimEnd().split("\n")) {
+			if (warned && /^\s/.test(line)) continue;
+			const mount = LSOF_UNSTATTABLE_MOUNT.exec(line)?.[1];
+			if (mount === undefined || pathIsWithinLexical(mount, target)) return false;
+			warned = true;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Remove a backup binary without letting the removal abort a completed update.
  *
  * On Windows the executable that was just moved aside is still mapped as the
@@ -1125,19 +1209,8 @@ async function removeBackupBestEffort(filePath: string): Promise<boolean> {
 	// macOS only, `.bak` only: a `.new` temp file is a download in progress,
 	// never an installed image, and Windows/Linux locking is already handled by
 	// the swallow below — so both stay ungated.
-	if (process.platform === "darwin" && filePath.endsWith(".bak")) {
-		// `/usr/sbin/lsof -t` prints the PIDs holding the file; exit 1 with
-		// empty stdout and stderr is the only result that proves the file is
-		// unused. Live users, a missing lsof, or diagnostics on stderr all
-		// retain the file for a later sweep.
-		let provenUnused = false;
-		try {
-			const result = await $`/usr/sbin/lsof -t -- ${filePath}`.quiet().nothrow();
-			provenUnused = result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
-		} catch {
-			// lsof missing or failed to spawn — retain conservatively.
-		}
-		if (!provenUnused) return false;
+	if (process.platform === "darwin" && filePath.endsWith(".bak") && !(await executableAppearsUnused(filePath))) {
+		return false;
 	}
 	try {
 		await fs.promises.unlink(filePath);
@@ -1371,6 +1444,121 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
 }
 
 /**
+ * On macOS, running sessions still need their original executable path for TCC.
+ * Suppress Homebrew's automatic cleanup for this install only; user-run cleanup
+ * and forced same-version reinstalls can still remove a running executable.
+ */
+export function buildHomebrewUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	return process.platform === "darwin" ? { ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" } : base;
+}
+
+interface HomebrewInventory {
+	linked: string;
+	versions: Set<string>;
+}
+
+async function probeHomebrew(brew: string, ...args: string[]): Promise<ptree.ExecResult> {
+	return ptree.exec([brew, ...args], {
+		timeout: UPDATE_PROBE_TIMEOUT_MS,
+		allowNonZero: true,
+		stderr: "full",
+	});
+}
+
+async function readHomebrewInventory(brew: string): Promise<HomebrewInventory | undefined> {
+	const result = await probeHomebrew(brew, "info", "--json=v2", HOMEBREW_FORMULA);
+	if (!result.ok) return undefined;
+	const data: unknown = JSON.parse(result.stdout);
+	if (!isRecord(data) || !Array.isArray(data.formulae) || data.formulae.length !== 1) return undefined;
+	const formula: unknown = data.formulae[0];
+	if (!isRecord(formula) || formula.full_name !== HOMEBREW_FORMULA || !Array.isArray(formula.installed)) {
+		return undefined;
+	}
+	const versions = new Set<string>();
+	for (const entry of formula.installed as unknown[]) {
+		if (!isRecord(entry) || typeof entry.version !== "string") return undefined;
+		const version = entry.version;
+		if (
+			!version ||
+			version === "." ||
+			version === ".." ||
+			path.basename(version) !== version ||
+			versions.has(version)
+		) {
+			return undefined;
+		}
+		versions.add(version);
+	}
+	const linked = formula.linked_keg;
+	return typeof linked === "string" && versions.has(linked) ? { linked, versions } : undefined;
+}
+
+async function homebrewRackMatches(rack: string, versions: Set<string>): Promise<boolean> {
+	let count = 0;
+	for (const entry of await fs.promises.readdir(rack, { withFileTypes: true })) {
+		if (entry.isSymbolicLink()) return false;
+		if (!entry.isDirectory()) continue;
+		if (!versions.has(entry.name)) return false;
+		count++;
+	}
+	return count === versions.size;
+}
+
+/**
+ * Reclaim earlier Homebrew kegs before a new upgrade. The public cleanup command
+ * works on the entire formula, so every non-linked keg must appear unused.
+ * Homebrew owns eligibility and deletion; uncertainty leaves all kegs intact.
+ * The probes cannot make external brew commands or explicit old-path launches atomic.
+ */
+export async function cleanupUnusedHomebrewKegs(brewPath?: string): Promise<void> {
+	if (process.platform !== "darwin") return;
+	const brew = brewPath ?? $which("brew");
+	if (!brew) return;
+	try {
+		const inventory = await readHomebrewInventory(brew);
+		if (!inventory || inventory.versions.size < 2) return;
+
+		// brew config reports effective non-default env settings after loading
+		// brew.env. It is diagnostic output, not JSON; unknown formats fail closed.
+		const config = await probeHomebrew(brew, "config");
+		if (
+			!config.ok ||
+			!/^HOMEBREW_VERSION: \S+/m.test(config.stdout) ||
+			!/^HOMEBREW_PREFIX: \S+/m.test(config.stdout) ||
+			/^HOMEBREW_NO_INSTALL_CLEANUP:/m.test(config.stdout)
+		) {
+			return;
+		}
+		// Explicit formula exclusions are enforced by brew cleanup itself.
+		const cellar = await probeHomebrew(brew, "--cellar", HOMEBREW_FORMULA);
+		if (!cellar.ok) return;
+		const rack = cellar.stdout.trim();
+		if (!path.isAbsolute(rack) || !(await homebrewRackMatches(rack, inventory.versions))) return;
+		for (const version of inventory.versions) {
+			const image = path.join(rack, version, "bin", APP_NAME);
+			if (!(await Bun.file(image).exists())) return;
+			if (version !== inventory.linked && !(await executableAppearsUnused(image))) return;
+		}
+
+		// A manager operation may have changed the linked keg during the probes.
+		const latest = await readHomebrewInventory(brew);
+		if (!latest || latest.linked !== inventory.linked || latest.versions.size !== inventory.versions.size) return;
+		for (const version of latest.versions) {
+			if (!inventory.versions.has(version)) return;
+		}
+		if (!(await homebrewRackMatches(rack, latest.versions))) return;
+		console.log(chalk.dim("Cleaning unused Homebrew versions..."));
+		const exitCode = await runInstaller([brew, "cleanup", HOMEBREW_FORMULA]);
+		if (exitCode !== 0) logger.debug("Homebrew cleanup did not complete", { exitCode });
+	} catch {
+		// Cleanup is best-effort housekeeping, not an upgrade prerequisite.
+		logger.debug("Homebrew cleanup skipped after a failed probe or command");
+	}
+}
+
+/**
  * Build the attended mise update command.
  *
  * `--before 0s` overrides global and per-tool release-age settings for this
@@ -1381,8 +1569,8 @@ export function buildHomebrewUpdateArgs(force: boolean): string[] {
  * Older mise releases predate the option and reject unknown flags, so callers
  * omit it when the installed command help does not advertise either name.
  */
-export function buildMiseUpgradeArgs(supportsReleaseAgeOverride = true): string[] {
-	return ["upgrade", MISE_TOOL, "--bump", ...(supportsReleaseAgeOverride ? ["--before", "0s"] : [])];
+export function buildMiseUpgradeArgs(tool: string, supportsReleaseAgeOverride = true): string[] {
+	return ["upgrade", tool, "--bump", ...(supportsReleaseAgeOverride ? ["--before", "0s"] : [])];
 }
 
 export function buildMiseUpdateEnv(
@@ -1391,8 +1579,8 @@ export function buildMiseUpdateEnv(
 	return { ...base, MISE_MINIMUM_RELEASE_AGE: "0s" };
 }
 
-export function buildMiseForceInstallArgs(expectedVersion: string): string[] {
-	return ["install", "--force", `${MISE_TOOL}@${expectedVersion}`];
+export function buildMiseForceInstallArgs(tool: string, expectedVersion: string): string[] {
+	return ["install", "--force", `${tool}@${expectedVersion}`];
 }
 
 /**
@@ -1708,10 +1896,11 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 	if (updateExitCode !== 0) {
 		throw new Error(`brew update failed with exit code ${updateExitCode}`);
 	}
+	if (!force) await cleanupUnusedHomebrewKegs();
 
 	console.log(chalk.dim("Updating via Homebrew..."));
 	const args = buildHomebrewUpdateArgs(force);
-	const exitCode = await runInstaller(["brew", ...args]);
+	const exitCode = await runInstaller(["brew", ...args], buildHomebrewUpdateEnv());
 	if (exitCode !== 0) {
 		throw new Error(`brew ${args[0]} failed with exit code ${exitCode}`);
 	}
@@ -1719,19 +1908,19 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 	await finishVerifiedUpdate(await verifyInstalledVersion(expectedVersion), expectedVersion);
 }
 
-async function updateViaMise(expectedVersion: string, force: boolean): Promise<void> {
+async function updateViaMise(expectedVersion: string, force: boolean, tool: string): Promise<void> {
 	console.log(chalk.dim("Updating via mise..."));
 	const env = buildMiseUpdateEnv();
 	const help = await $`mise upgrade --help`.env(env).quiet().nothrow();
 	const supportsReleaseAgeOverride = help.exitCode === 0 && /(?:--minimum-release-age|--before)\b/.test(help.text());
-	const args = buildMiseUpgradeArgs(supportsReleaseAgeOverride);
+	const args = buildMiseUpgradeArgs(tool, supportsReleaseAgeOverride);
 	const exitCode = await runInstaller(["mise", ...args], env);
 	if (exitCode !== 0) {
 		throw new Error(`mise upgrade failed with exit code ${exitCode}`);
 	}
 
 	if (force) {
-		const forceArgs = buildMiseForceInstallArgs(expectedVersion);
+		const forceArgs = buildMiseForceInstallArgs(tool, expectedVersion);
 		const forceExitCode = await runInstaller(["mise", ...forceArgs], env);
 		if (forceExitCode !== 0) {
 			throw new Error(`mise install --force failed with exit code ${forceExitCode}`);
@@ -1747,10 +1936,16 @@ async function updateViaMise(expectedVersion: string, force: boolean): Promise<v
 let updateAttemptSeq = 0;
 
 /**
- * Applies an HDiffPatch single-stream patch to `oldPath`, writing `outPath`;
+ * Applies an HDiffPatch single-stream patch to `oldPath`, writing `outPath`,
+ * refusing a patch whose result is not `expectedSize` bytes before writing any;
  * `applyBinaryPatch` from omp-natives in production.
  */
-export type BinaryPatchApplier = (oldPath: string, patchPath: string, outPath: string) => Promise<number>;
+export type BinaryPatchApplier = (
+	oldPath: string,
+	patchPath: string,
+	outPath: string,
+	expectedSize: number,
+) => Promise<number>;
 
 /** Network and patching seams for installing a {@link BuildAnswer}, plus its progress listener. */
 export interface BuildDownloadOptions {
@@ -1802,7 +1997,7 @@ async function installFromPatch(
 			onProgress: received =>
 				options.onProgress?.({ phase: "downloading", version: build.version, received, total: patch.size }),
 		});
-		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath);
+		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath, build.file.size);
 		const result = await fileDigest(paths.tempPath);
 		if (result.size !== build.file.size || result.sha256 !== build.file.sha256) {
 			throw new Error(
@@ -2117,10 +2312,16 @@ function acquireInstallLock(): FileLockHandle {
 /**
  * Print how the offered `version` relates to the running build. Returns false
  * when there is nothing to install: not newer, and neither `--force` nor a
- * channel switch asks for it.
+ * channel switch asks for it. `--force` reinstalls the running version but never
+ * moves to an older one: an update server offering one is either stale or
+ * replaying an old (validly signed) release; only a channel switch downgrades.
  */
 function announceOffer(version: string, request: UpdateRequest): boolean {
 	const comparison = compareVersions(version, VERSION);
+	if (comparison < 0 && request.force && !request.isChannelSwitch) {
+		console.log(chalk.yellow(`Not downgrading to ${version}: the running ${VERSION} is newer`));
+		return false;
+	}
 	if (comparison <= 0 && !request.force && !request.isChannelSwitch) {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));
@@ -2266,7 +2467,7 @@ async function runManagedUpdate(
 			await updateViaHomebrew(release.version, request.force);
 		} else if (target.method === "mise") {
 			installing();
-			await updateViaMise(release.version, request.force);
+			await updateViaMise(release.version, request.force, target.tool);
 		} else if (shouldForceBinaryUpdate(release)) {
 			installed = await updateToStandaloneBinary(target.method, release, request.channel, request.onProgress);
 		} else {

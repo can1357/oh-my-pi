@@ -44,7 +44,7 @@ async function withCli(
 	}) => Promise<void>,
 	options: { idle?: number; websockets?: boolean | "default"; modelPreference?: boolean } = {},
 ): Promise<void> {
-	using tempDir = TempDir.createSync("@omp-responses-rpc-");
+	using tempDir = TempDir.createSync("omp-responses-rpc-");
 	const home = tempDir.join("home");
 	const project = tempDir.join("project");
 	const agentDir = tempDir.join("agent");

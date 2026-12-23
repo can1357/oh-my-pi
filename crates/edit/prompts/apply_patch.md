@@ -1,4 +1,4 @@
-Edit files: pass the patch as this tool's input. It is not a shell command; `bash` has no `apply_patch`.
+Edit files: pass the patch as this tool's input. It is not a shell program; call `apply_patch` directly, never through `bash`.
 
 `apply_patch`: stripped-down, file-oriented diff; easy to parse, safe to apply.
 

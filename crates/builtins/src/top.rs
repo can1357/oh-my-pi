@@ -3,6 +3,7 @@
 use std::{
 	borrow::Cow,
 	collections::{HashMap, HashSet},
+	ffi::OsString,
 	fmt::Write as _,
 	future::Future,
 	io::{self, Write},
@@ -196,20 +197,23 @@ const TOP_LONG_OPTIONS: &[&str] = &[
 
 /// Rewrites macOS-style single-dash long options (`-pid`, `-stats pid,cpu`)
 /// into clap-style `--` options; everything else passes through untouched.
-fn normalize_top_flag(arg: String) -> String {
-	if let Some(rest) = arg.strip_prefix('-')
+fn normalize_top_flag(arg: OsString) -> OsString {
+	let text = arg.to_string_lossy();
+	if let Some(rest) = text.strip_prefix('-')
 		&& !rest.starts_with('-')
 	{
 		let name = rest.split('=').next().unwrap_or(rest);
 		if name.len() > 1 && TOP_LONG_OPTIONS.contains(&name) {
-			return format!("-{arg}");
+			let mut out = OsString::from("-");
+			out.push(&arg);
+			return out;
 		}
 	}
 	arg
 }
 
 impl Process for TopCommand {
-	fn rewrite_argv(argv: Vec<String>) -> Vec<String> {
+	fn rewrite_argv(argv: Vec<OsString>) -> Vec<OsString> {
 		argv.into_iter().map(normalize_top_flag).collect()
 	}
 
@@ -736,7 +740,7 @@ mod tests {
 		let argv = TopCommand::rewrite_argv(
 			["top", "-pid", "56943,101", "-stats", "pid,cpu,th,mem,pstate"]
 				.into_iter()
-				.map(String::from)
+				.map(OsString::from)
 				.collect(),
 		);
 		let cmd = TopCommand::try_parse_from(argv).expect("macOS-style flags must parse");

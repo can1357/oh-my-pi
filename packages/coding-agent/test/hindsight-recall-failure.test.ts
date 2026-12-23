@@ -19,6 +19,7 @@ const config = {
 	retainEveryNTurns: 3,
 	retainOverlapTurns: 2,
 	retainContext: "omp",
+	conversationTags: [],
 	recallBudget: "mid",
 	recallMaxTokens: 1024,
 	recallTypes: [],

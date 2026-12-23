@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -21,12 +21,16 @@ import { getActiveProfile, getConfigRootDir, setProfile } from "@oh-my-pi/pi-uti
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
-const SECRET_ENV_PATTERNS = /(?:KEY|SECRET|TOKEN|PASSWORD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH)(?:_|$)/i;
-
 async function withClearedSecretEnv<T>(run: () => Promise<T>): Promise<T> {
 	const removed: Array<[string, string]> = [];
 	for (const [name, value] of Object.entries(process.env)) {
-		if (!value || value.length < 8 || !SECRET_ENV_PATTERNS.test(name)) continue;
+		if (
+			!value ||
+			value.length < 8 ||
+			!(secrets.SECRET_ENV_PATTERNS.test(name) || secrets.CONNECTION_URL_PASSWORD_RE.test(value))
+		) {
+			continue;
+		}
 		removed.push([name, value]);
 		delete process.env[name];
 	}
@@ -103,7 +107,7 @@ describe("createAgentSession session storage isolation", () => {
 			cwd,
 			agentDir,
 			modelRegistry: sharedModelRegistry,
-			settings: Settings.isolated(secretsYml !== undefined ? { "secrets.enabled": true } : {}),
+			settings: Settings.isolated(secretsYml !== undefined ? { "secrets.enabled": "on" } : {}),
 			...extra,
 		});
 		return { tempDir, cwd, agentDir, options };
@@ -277,7 +281,6 @@ describe("createAgentSession session storage isolation", () => {
 		await withClearedSecretEnv(async () => {
 			const configuredSecret = "sdk-secret-token-123456";
 			const { cwd, options } = setup("");
-			spyOn(secrets, "getExistingSecretPlaceholderKey").mockImplementation(async () => undefined);
 			const without = (await createAgentSession(options())).session;
 			try {
 				expect(without.obfuscator?.hasSecrets()).toBe(true);
@@ -285,8 +288,6 @@ describe("createAgentSession session storage isolation", () => {
 			} finally {
 				await without.dispose();
 			}
-			vi.restoreAllMocks();
-
 			fs.writeFileSync(path.join(cwd, ".omp", "secrets.yml"), `- type: plain\n  content: ${configuredSecret}\n`);
 			const withSecrets = (await createAgentSession(options())).session;
 			try {
@@ -297,7 +298,7 @@ describe("createAgentSession session storage isolation", () => {
 		});
 	});
 
-	it("restores keyed assistant placeholders across reloads", async () => {
+	it("keeps assistant secrets masked across reloads", async () => {
 		await withClearedSecretEnv(() =>
 			withTempConfigRoot(async () => {
 				const secret = "sdk-secret-token-123456";
@@ -307,9 +308,10 @@ describe("createAgentSession session storage isolation", () => {
 					[{ type: "plain", content: secret }],
 					await secrets.getSecretPlaceholderKey(agentDir),
 				);
+				const masked = obfuscator.obfuscate(`token ${secret}`);
 				const initialManager = SessionManager.create(cwd, path.join(agentDir, "sessions"));
 				initialManager.appendMessage({
-					...createAssistantMessage(obfuscator.obfuscate(`token ${secret}`)),
+					...createAssistantMessage(masked),
 					api: model.api,
 					provider: model.provider,
 					model: model.id,
@@ -321,9 +323,9 @@ describe("createAgentSession session storage isolation", () => {
 				const sessionManager = await SessionManager.open(sessionFile, path.dirname(sessionFile));
 				const { session } = await createAgentSession(options({ sessionManager, model }));
 				try {
-					expect(assistantText(session)).toBe(`token ${secret}`);
+					expect(assistantText(session)).toBe(masked);
 					await session.reload();
-					expect(assistantText(session)).toBe(`token ${secret}`);
+					expect(assistantText(session)).toBe(masked);
 				} finally {
 					await session.dispose();
 				}
@@ -331,8 +333,7 @@ describe("createAgentSession session storage isolation", () => {
 		);
 	});
 
-	// Only obfuscate-mode secrets need a reversible keyed placeholder; otherwise startup must
-	// not create the key file, yet a pre-existing key is still redacted.
+	// Only configured entries requiring stable keyed tokens should create the key at startup.
 	it.each([
 		{ name: "no secrets file", yml: "", createsKey: false },
 		{
@@ -344,23 +345,10 @@ describe("createAgentSession session storage isolation", () => {
 		{ name: "obfuscate-mode secret", yml: "- type: plain\n  content: obfuscate-secret-123456\n", createsKey: true },
 	])("placeholder key with $name", async ({ yml, createsKey }) => {
 		await withClearedSecretEnv(async () => {
-			const { options } = setup(yml);
-			const keySpy = spyOn(secrets, "getSecretPlaceholderKey").mockImplementation(
-				async () => "test-placeholder-key",
-			);
-			const existingKeySpy = spyOn(secrets, "getExistingSecretPlaceholderKey").mockImplementation(
-				async () => "existing-placeholder-key",
-			);
+			const { agentDir, options } = setup(yml);
 			const { session } = await createAgentSession(options());
 			try {
-				expect(keySpy).toHaveBeenCalledTimes(createsKey ? 1 : 0);
-				expect(existingKeySpy).toHaveBeenCalledTimes(createsKey ? 0 : 1);
-				if (!createsKey) {
-					expect(session.obfuscator?.hasSecrets()).toBe(true);
-					expect(session.obfuscator?.obfuscate("existing-placeholder-key")).not.toContain(
-						"existing-placeholder-key",
-					);
-				}
+				expect(await Bun.file(path.join(agentDir, "secret-placeholder.key")).exists()).toBe(createsKey);
 			} finally {
 				await session.dispose();
 			}

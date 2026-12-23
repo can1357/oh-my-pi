@@ -10,26 +10,48 @@ import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/setting
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type WorkingSpec, workingMessage } from "../../../src/ui/dock/working";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { AGENT_START, agentEnd, agentPause, toolEnd, useControllerEnv } from "../../helpers/ucodingagen14";
+import {
+	AGENT_START,
+	agentEnd,
+	agentPause,
+	sessionEvents,
+	toolEnd,
+	useControllerEnv,
+} from "../../helpers/ucodingagen14";
 
 useControllerEnv();
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => setSystemTime());
 
-function createContext(options: { terminalProgress?: boolean } = {}) {
+/**
+ * `send` emits from the main session to a subscribed controller and waits for its handling;
+ * `focused` puts a subagent in view, whose events reach the controller through `handleEvent`.
+ */
+function createContext(options: { terminalProgress?: boolean; focused?: boolean } = {}) {
 	const streamState = { isStreaming: false };
 	if (options.terminalProgress) cfgTerminalShowProgress.set(settings, true);
 	const setProgress = vi.fn((_active: boolean) => {});
+	const events = sessionEvents();
 	const ctx = createInteractiveModeContext({
 		setTerminalProgress: setProgress,
 		session: {
+			subscribe: events.subscribe,
 			get isStreaming() {
 				return streamState.isStreaming;
 			},
 		},
+		viewSession: options.focused ? { isCompacting: false, getLastAssistantMessage: () => undefined } : undefined,
 	});
 	const progress = () => setProgress.mock.calls.map(call => call[0]);
-	return { ctx, streamState, setProgress, progress, controller: new EventController(ctx) };
+	const controller = new EventController(ctx);
+	controller.subscribeToAgent();
+	// Focus swaps the view's subscription off main; the main-run one stays.
+	if (options.focused) ctx.unsubscribe?.();
+	const send = async (event: AgentSessionEvent) => {
+		events.emit(event);
+		await controller.runSerialized(async () => {});
+	};
+	return { ctx, streamState, setProgress, progress, controller, send };
 }
 
 const END = agentEnd();
@@ -114,10 +136,28 @@ describe("EventController loader recovery after overflow maintenance", () => {
 		["through a pause until an abort ends the run", [AGENT_START, COMPACTION_START, COMPACTION_END, PAUSE], [END]],
 		["for a scheduled continuation that does start", [AGENT_START, PAUSE, AGENT_START], [END]],
 	])("keeps OSC 9;4 progress on %s and ends it once", async (_name, busy, finish) => {
-		const { progress, controller } = createContext({ terminalProgress: true });
-		for (const event of busy) await controller.handleEvent(event);
+		const { progress, send } = createContext({ terminalProgress: true });
+		for (const event of busy) await send(event);
 		expect(progress()).toEqual([true]);
-		for (const event of finish) await controller.handleEvent(event);
+		for (const event of finish) await send(event);
+		expect(progress()).toEqual([true, false]);
+	});
+
+	it("keeps OSC 9;4 on main's run while a focused subagent's run ends, and ends it with main's", async () => {
+		const { progress, controller, send } = createContext({ terminalProgress: true, focused: true });
+		await send(AGENT_START);
+		await controller.handleEvent(AGENT_START);
+		await controller.handleEvent(END);
+		expect(progress()).toEqual([true]);
+		await send(END);
+		expect(progress()).toEqual([true, false]);
+	});
+
+	it("shows OSC 9;4 for a focused subagent's own run and drops it when focus leaves mid-run", async () => {
+		const { ctx, progress, controller } = createContext({ terminalProgress: true, focused: true });
+		await controller.handleEvent(AGENT_START);
+		expect(progress()).toEqual([true]);
+		controller.retargetView(ctx.session, false);
 		expect(progress()).toEqual([true, false]);
 	});
 
@@ -126,13 +166,13 @@ describe("EventController loader recovery after overflow maintenance", () => {
 		try {
 			Bun.env.TERM_PROGRAM = "vscode";
 			const outside = createContext();
-			await outside.controller.handleEvent(AGENT_START);
+			await outside.send(AGENT_START);
 			expect(outside.setProgress).not.toHaveBeenCalled();
 
 			Bun.env.TERM_PROGRAM = "tern";
-			const { progress, controller } = createContext();
-			await controller.handleEvent(AGENT_START);
-			await controller.handleEvent(END);
+			const { progress, send } = createContext();
+			await send(AGENT_START);
+			await send(END);
 			expect(progress()).toEqual([true, false]);
 		} finally {
 			if (program === undefined) delete Bun.env.TERM_PROGRAM;

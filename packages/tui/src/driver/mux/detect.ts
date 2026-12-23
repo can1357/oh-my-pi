@@ -31,25 +31,6 @@ const SESSION_MARKERS: Record<MultiplexerId, (env: Env) => boolean> = {
 /** Session-marker precedence when several layers are present (the first match is the layer we talk to). */
 const PRECEDENCE: readonly MultiplexerId[] = ["herdr", "tmux", "screen", "zellij", "cmux", "wmux"];
 
-/** Every environment variable multiplexer classification reads, including the `TERM` fallback. */
-export const MULTIPLEXER_ENV_KEYS: readonly string[] = [
-	"HERDR_ENV",
-	"HERDR_PANE_ID",
-	"HERDR_TAB_ID",
-	"HERDR_WORKSPACE_ID",
-	"TMUX",
-	"STY",
-	"ZELLIJ",
-	"CMUX_WORKSPACE_ID",
-	"CMUX_SURFACE_ID",
-	"CMUX_REMOTE_TRANSPORT",
-	"WMUX",
-	"WMUX_SURFACE_ID",
-	"ORCA_PANE_KEY",
-	"ORCA_WORKTREE_ID",
-	"TERM",
-];
-
 /**
  * Whether `env` carries a session marker of `id`. `TERM` never counts: it is a
  * classification fallback, not proof that a session of `id` owns the grid.

@@ -7,6 +7,7 @@ export type UserWaitTracker = <T>(dialog: () => Promise<T>) => Promise<T>;
 /** The {@link ExtensionUIContext} methods that wait for the user's answer. */
 const DIALOGS: Record<string, true> = {
 	select: true,
+	searchSelect: true,
 	confirm: true,
 	input: true,
 	editor: true,

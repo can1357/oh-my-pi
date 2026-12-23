@@ -5,15 +5,14 @@ import {
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
-import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
 import { parseMCPProgress } from "../../tools/mcp-progress";
 import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
-import { findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
+import { type EvalPreludeCallInfo, findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
 import { EVAL_BUDGET_BRIDGE_NAME, type EvalBudgetResult, runEvalBudget } from "../budget-bridge";
 import { withBridgeTimeoutPause } from "../bridge-timeout";
@@ -37,6 +36,7 @@ import {
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
 import { EVAL_WRITE_BRIDGE_NAME, runEvalWrite } from "../write-bridge";
+import type { CellTouchLog } from "../touch-log";
 import {
 	EVAL_MCP_BRIDGE_NAME,
 	isEvalNamespaceTool,
@@ -45,9 +45,7 @@ import {
 	parseMCPNamespaceCall,
 } from "../../mcp/eval-namespaces";
 import type { JsStatusEvent } from "./shared/types";
-
-const NO_REPLY_SINK =
-	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
+import type { FileChange } from "../../tools/file-changes";
 
 export type { JsStatusEvent } from "./shared/types";
 
@@ -58,12 +56,12 @@ export interface ToolBridgeOptions {
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/**
-	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
-	 * `details.replies` of a call whose commands wrote there. Throws to refuse a reply. Absent: nothing
-	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
-	 */
-	onReply?: (text: string) => void;
+	/** Appends to the cell's output while a bridged call runs ({@link EvalPreludeContext.print}). */
+	onText?: (chunk: string) => void;
+	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
+	onFileChange?: (change: FileChange) => void;
+	/** Share one directory policy across bridged writes and mid-cell journal reads. */
+	touchLog?: CellTouchLog;
 }
 
 type ToolValue =
@@ -208,6 +206,74 @@ export function bridgeValueFromToolResult(
 	return value;
 }
 
+/**
+ * What the cell called through bridge call `name` with `args`, as a stopped cell's notice names it: a prelude call
+ * as its prelude names it (`tab.run() on tab "main"`), a helper such as `agent()`, or a session tool.
+ */
+export function describeBridgeCall(
+	session: ToolSession,
+	name: string,
+	args: unknown,
+	cellTimeoutMs: number | undefined,
+): string {
+	if (name === "__prelude__") {
+		if (!isRecord(args) || typeof args.name !== "string") return "a prelude call";
+		return describePreludeCall(session, args.name, args.parameters, cellTimeoutMs).call;
+	}
+	const helper = /^__(\w+)__$/.exec(name);
+	return helper ? `${helper[1]}()` : `tool.${name}()`;
+}
+
+function describePreludeCall(
+	session: ToolSession,
+	name: string,
+	parameters: unknown,
+	cellTimeoutMs: number | undefined,
+): EvalPreludeCallInfo {
+	const action = isRecord(parameters) && typeof parameters.action === "string" ? `.${parameters.action}` : "";
+	return (
+		findEnabledEvalPrelude(session, name)?.describeCall?.(parameters, cellTimeoutMs) ?? { call: `${name}${action}()` }
+	);
+}
+
+/**
+ * Run prelude call `run`, giving up on it once it outlives its own budget plus cleanup: its signal aborts and it
+ * fails with a named, catchable error while the cell's runtime keeps going. A call can stall past every deadline of
+ * its own (a host wait nobody answers, a teardown that never ends), and the cell's watchdog is paused meanwhile, so
+ * without this bound only an interrupt would end the cell.
+ */
+async function withinCallBudget<T>(
+	info: EvalPreludeCallInfo,
+	signal: AbortSignal | undefined,
+	run: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+	const { budgetMs } = info;
+	if (budgetMs === undefined) return await run(signal);
+	const cleanupMs = info.cleanupMs ?? 0;
+	const stall = new AbortController();
+	const stalled = Promise.withResolvers<never>();
+	// A plain timer, not `AbortSignal.timeout`, which can wedge under the Bun test runner when raced (tab-supervisor).
+	const timer = setTimeout(() => {
+		// Budgets are mostly whole seconds: `30s`, not `30.0s`.
+		const span = (ms: number) => (ms >= 1000 && ms % 1000 === 0 ? `${ms / 1000}s` : formatDuration(ms));
+		const within =
+			cleanupMs > 0
+				? `within its ${span(budgetMs)} budget plus ${span(cleanupMs)} for cleanup`
+				: `within its ${span(budgetMs)} budget`;
+		const error = new ToolError(`${info.call} got no answer ${within}, so omp stopped waiting and cancelled it`);
+		stall.abort(error);
+		stalled.reject(error);
+	}, budgetMs + cleanupMs);
+	const call = run(signal ? AbortSignal.any([signal, stall.signal]) : stall.signal);
+	try {
+		return await Promise.race([call, stalled.promise]);
+	} finally {
+		clearTimeout(timer);
+		// The call may settle after the stall error won the race.
+		void call.catch(() => undefined);
+	}
+}
+
 export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
 	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
 }
@@ -216,19 +282,25 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	if (name === "__prelude__") {
 		const request = parsePreludeRequest(args);
 		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
+		const info = describePreludeCall(options.session, request.name, request.parameters, options.cellTimeoutMs);
 		try {
 			// Browser/computer operations own their deadlines. Charging their host
 			// wait to Eval as well can kill its kernel during a first-use browser
 			// install or an explicitly longer navigation. Caller abort still flows
 			// through; only the runtime-work watchdog is paused.
 			const result = await withBridgeTimeoutPause(options.emitStatus, () =>
-				invokeEvalPrelude(request.name, request.parameters, {
-					session: options.session,
-					toolCallId,
-					signal: options.signal,
-					cellTimeoutMs: options.cellTimeoutMs,
-					context: options.session.getToolContext?.(),
-				}),
+				withinCallBudget(info, options.signal, signal =>
+					invokeEvalPrelude(request.name, request.parameters, {
+						session: options.session,
+						toolCallId,
+						parentToolCallId: options.parentToolCallId,
+						signal,
+						cellTimeoutMs: options.cellTimeoutMs,
+						context: options.session.getToolContext?.(),
+						syncFileChanges: options.touchLog?.sync,
+						print: options.onText,
+					}),
+				),
 			);
 			return bridgeValueFromToolResult(
 				request.name,
@@ -341,15 +413,6 @@ async function runSessionTool(
 		});
 		throw error;
 	}
-	// The transcript draws a direct `write out://` from its args; a bridged one only reaches the user through `onReply`.
-	const reply =
-		isReplyWrite(name, validatedArgs) === true && isRecord(validatedArgs) && typeof validatedArgs.content === "string"
-			? validatedArgs.content
-			: undefined;
-	if (reply !== undefined && !options.onReply) {
-		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
-		throw new ToolError(NO_REPLY_SINK);
-	}
 	let settled = false;
 	const isMcpTool = "mcpServerName" in tool && typeof tool.mcpServerName === "string";
 	const onUpdate: AgentToolUpdateCallback | undefined =
@@ -386,11 +449,6 @@ async function runSessionTool(
 			// next resume/rewind/fork and stale todos trigger a false reminder.
 			const phases = committedTodoPhases(result);
 			if (phases) options.session.commitTodoPhases?.(phases);
-		}
-		const replies = reply === undefined ? toolResultReplies(result.details) : [reply];
-		if (replies.length > 0) {
-			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
-			for (const text of replies) options.onReply(text);
 		}
 		return { name, args: validatedArgs, result };
 	} catch (error) {

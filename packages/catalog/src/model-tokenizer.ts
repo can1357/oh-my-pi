@@ -47,11 +47,11 @@ function miMoTokenizer(identity: ModelIdentity): ModelTokenizer | undefined {
 	return identity.class === "mimo" && identity.family === "v2" ? "qwen2" : undefined;
 }
 
-// The M1–M3 families publish one tokenizer (Text-01 too, but it classifies without a family); the class also holds
+// The M1–M4 families publish one tokenizer (Text-01 too, but it classifies without a family); the class also holds
 // the Hailuo and H3 video models.
 function miniMaxTokenizer(identity: ModelIdentity): ModelTokenizer | undefined {
 	const { family } = identity;
-	return identity.class === "minimax" && (family === "m1" || family === "m2" || family === "m3")
+	return identity.class === "minimax" && (family === "m1" || family === "m2" || family === "m3" || family === "m4")
 		? "minimax"
 		: undefined;
 }

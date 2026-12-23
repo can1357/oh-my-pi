@@ -4,7 +4,7 @@
  * Guest promise rejections are attributed to the run whose guest file appears in their stack.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import type { ToolSession } from "../index";
@@ -19,7 +19,7 @@ import {
 	withBrowserPromiseCombinatorTracking,
 } from "../run-scope";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tool-errors";
-import { cloneSafe, RunOutput } from "./run-output";
+import { cloneSafe, describeThrown, RunOutput } from "./run-output";
 import { materializeTabCallArgs, type ParsedTabCall, parseTabCall, type TabCallStep } from "./tab-call";
 import type { RunResultOk, ScreenshotResult, SessionSnapshot } from "./tab-protocol";
 
@@ -137,8 +137,8 @@ postmortem.interceptUnhandledRejections(consumeRunRejection);
  * helper calls (`callInProcessTab`) bypass `JsRuntime` and therefore never enter this queue.
  */
 let runQueueTail: Promise<void> = Promise.resolve();
-/** Set inside a run: a run its code starts (through a tool call) cannot wait for its own turn to end. */
-const insideRun = new AsyncLocalStorage<true>();
+/** A nested run cannot wait for the caller's turn to end, but detached work from an ended run can. */
+const insideRun = new AsyncLocalStorage<AbortSignal>();
 
 interface ActiveRunHolder {
 	tabName?: string;
@@ -151,7 +151,8 @@ let activeRunHolder: ActiveRunHolder | undefined;
 
 /** Queue for a turn: `ready` settles when every earlier run has finished; call `release` when this one has. */
 function queueRunTurn(): { ready: Promise<void>; release: () => void } {
-	if (insideRun.getStore()) return { ready: Promise.resolve(), release: () => {} };
+	const parentSignal = insideRun.getStore();
+	if (parentSignal && !parentSignal.aborted) return { ready: Promise.resolve(), release: () => {} };
 	const previous = runQueueTail;
 	const turn = Promise.withResolvers<void>();
 	runQueueTail = previous.then(() => turn.promise);
@@ -312,7 +313,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 	let hasFloatingFailure = false;
 	const recordFloatingFailure = (reason: unknown): void => {
 		if (hasFloatingFailure || postmortem.isExpectedCleanupError(reason)) return;
-		const message = errorMessage(reason);
+		const message = describeThrown(reason);
 		if (!runActive) {
 			logger.warn("Unhandled rejection after browser run ended", { runId, error: message });
 			return;
@@ -401,12 +402,13 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 		let runError: unknown;
 		let runFailed = false;
 		let runSettled = false;
+		let running: Promise<unknown> | undefined;
 		const settled = (): void => {
 			runSettled = true;
 		};
 		try {
 			returnValue = await withBrowserPromiseCombinatorTracking(rejectionOwner, recordFloatingFailure, async () => {
-				const running = insideRun.run(true, () =>
+				running = insideRun.run(signal, () =>
 					runtime.run(opts.code, filename, hooks, { runId, cwd: opts.snapshot.cwd }),
 				);
 				running.then(settled, settled);
@@ -415,9 +417,10 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 		} catch (error) {
 			runFailed = true;
 			runError = error;
+		} finally {
+			// Abandoned code still holds the realm and its output bindings until its runtime is disposed.
+			if (running && !runSettled) tab.discardRuntime();
 		}
-		// Code still running past its cancel or timeout holds the realm: drop its runtime so other tabs can run.
-		if (!runSettled) tab.discardRuntime();
 		budget.endRun();
 		// Let rejection callbacks run while this run can still own guest-created promises.
 		await Bun.sleep(0);
@@ -426,10 +429,10 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 			for (const reason of activeRun.floatingRejections) {
 				logger.warn("Unhandled rejection accompanied a failed in-process browser run", { filename, error: reason });
 			}
-			throw runError;
+			throw runError instanceof Error ? runError : new Error(describeThrown(runError), { cause: runError });
 		}
 		if (activeRun.floatingRejections.length > 0) {
-			const messages = activeRun.floatingRejections.map(errorMessage);
+			const messages = activeRun.floatingRejections.map(describeThrown);
 			throw new ToolError(`Unhandled rejection (missing await?): ${messages.join("\n[unhandled rejection] ")}`, {
 				rejections: activeRun.floatingRejections,
 			});

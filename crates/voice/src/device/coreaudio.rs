@@ -1,4 +1,5 @@
-//! macOS default-device audio backend using `AudioToolbox` Audio Queues.
+//! macOS audio backend using `AudioToolbox` Audio Queues, with `CoreAudio`
+//! device enumeration. Devices are identified by their `CoreAudio` UID.
 
 use std::{
 	ffi::c_void,
@@ -9,7 +10,7 @@ use std::{
 	},
 };
 
-use super::{CaptureSink, DeviceConfig, PlaybackFill};
+use super::{AudioDevice, CaptureSink, DeviceConfig, DeviceKind, PlaybackFill};
 use crate::VoiceResult;
 
 const BUFFER_COUNT: usize = 3;
@@ -113,6 +114,12 @@ unsafe extern "C" {
 		packet_description_count: u32,
 		packet_descriptions: *const AudioStreamPacketDescription,
 	) -> i32;
+	fn AudioQueueSetProperty(
+		queue: AudioQueueRef,
+		property: u32,
+		data: *const c_void,
+		data_size: u32,
+	) -> i32;
 	fn AudioQueueStart(queue: AudioQueueRef, start_time: *const AudioTimeStamp) -> i32;
 	fn AudioQueueStop(queue: AudioQueueRef, immediate: u8) -> i32;
 	fn AudioQueueDispose(queue: AudioQueueRef, immediate: u8) -> i32;
@@ -120,6 +127,206 @@ unsafe extern "C" {
 
 unsafe extern "C" {
 	fn pthread_self() -> usize;
+}
+
+type CFStringRef = *const c_void;
+type AudioObjectId = u32;
+
+#[repr(C)]
+#[allow(non_snake_case, reason = "fields must match the CoreAudio C ABI")]
+struct AudioObjectPropertyAddress {
+	mSelector: u32,
+	mScope:    u32,
+	mElement:  u32,
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+	fn AudioObjectGetPropertyDataSize(
+		object: AudioObjectId,
+		address: *const AudioObjectPropertyAddress,
+		qualifier_size: u32,
+		qualifier: *const c_void,
+		data_size: *mut u32,
+	) -> i32;
+	fn AudioObjectGetPropertyData(
+		object: AudioObjectId,
+		address: *const AudioObjectPropertyAddress,
+		qualifier_size: u32,
+		qualifier: *const c_void,
+		data_size: *mut u32,
+		data: *mut c_void,
+	) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+	fn CFStringCreateWithBytes(
+		allocator: *const c_void,
+		bytes: *const u8,
+		length: isize,
+		encoding: u32,
+		external_representation: u8,
+	) -> CFStringRef;
+	fn CFStringGetLength(string: CFStringRef) -> isize;
+	fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+	fn CFStringGetCString(string: CFStringRef, buffer: *mut u8, size: isize, encoding: u32) -> u8;
+	fn CFRelease(object: *const c_void);
+}
+
+const fn four_cc(code: [u8; 4]) -> u32 {
+	u32::from_be_bytes(code)
+}
+
+const SYSTEM_OBJECT: AudioObjectId = 1;
+const PROPERTY_DEVICES: u32 = four_cc(*b"dev#");
+const PROPERTY_DEFAULT_INPUT: u32 = four_cc(*b"dIn ");
+const PROPERTY_DEFAULT_OUTPUT: u32 = four_cc(*b"dOut");
+const PROPERTY_DEVICE_UID: u32 = four_cc(*b"uid ");
+const PROPERTY_NAME: u32 = four_cc(*b"lnam");
+const PROPERTY_STREAMS: u32 = four_cc(*b"stm#");
+const SCOPE_GLOBAL: u32 = four_cc(*b"glob");
+const SCOPE_INPUT: u32 = four_cc(*b"inpt");
+const SCOPE_OUTPUT: u32 = four_cc(*b"outp");
+const ELEMENT_MAIN: u32 = 0;
+const QUEUE_PROPERTY_CURRENT_DEVICE: u32 = four_cc(*b"aqcd");
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+/// An owned `CFString`, released on drop.
+struct CfString(CFStringRef);
+
+impl CfString {
+	fn new(value: &str) -> VoiceResult<Self> {
+		let length =
+			isize::try_from(value.len()).map_err(|_| "CoreAudio device id is too long".to_owned())?;
+		// SAFETY: `value` is valid UTF-8 of `length` bytes for the call.
+		let string = unsafe {
+			CFStringCreateWithBytes(ptr::null(), value.as_ptr(), length, CF_STRING_ENCODING_UTF8, 0)
+		};
+		if string.is_null() {
+			Err(format!("CoreAudio could not encode device id \"{value}\""))
+		} else {
+			Ok(Self(string))
+		}
+	}
+
+	fn to_string_lossy(&self) -> String {
+		// SAFETY: `self.0` is a live CFString.
+		let length = unsafe { CFStringGetLength(self.0) };
+		// SAFETY: pure size computation.
+		let capacity =
+			unsafe { CFStringGetMaximumSizeForEncoding(length, CF_STRING_ENCODING_UTF8) } + 1;
+		let Ok(size) = usize::try_from(capacity) else {
+			return String::new();
+		};
+		let mut buffer = vec![0u8; size];
+		// SAFETY: `buffer` holds `capacity` writable bytes.
+		let copied = unsafe {
+			CFStringGetCString(self.0, buffer.as_mut_ptr(), capacity, CF_STRING_ENCODING_UTF8)
+		};
+		if copied == 0 {
+			return String::new();
+		}
+		let end = buffer
+			.iter()
+			.position(|&byte| byte == 0)
+			.unwrap_or(buffer.len());
+		buffer.truncate(end);
+		String::from_utf8_lossy(&buffer).into_owned()
+	}
+}
+
+impl Drop for CfString {
+	fn drop(&mut self) {
+		// SAFETY: this wrapper owns one reference to the live CFString.
+		unsafe { CFRelease(self.0) };
+	}
+}
+
+const fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
+	AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: ELEMENT_MAIN }
+}
+
+fn property_size(object: AudioObjectId, address: &AudioObjectPropertyAddress) -> Result<u32, i32> {
+	let mut size = 0;
+	// SAFETY: `address` and `size` are valid for the call.
+	let status =
+		unsafe { AudioObjectGetPropertyDataSize(object, address, 0, ptr::null(), &raw mut size) };
+	if status == 0 { Ok(size) } else { Err(status) }
+}
+
+/// Read a fixed-size property into `value`.
+fn property_value<T>(
+	object: AudioObjectId,
+	address: &AudioObjectPropertyAddress,
+	value: &mut T,
+) -> Result<(), i32> {
+	let mut size = size_of::<T>() as u32;
+	// SAFETY: `value` provides `size` writable bytes of the property's type.
+	let status = unsafe {
+		AudioObjectGetPropertyData(
+			object,
+			address,
+			0,
+			ptr::null(),
+			&raw mut size,
+			ptr::from_mut(value).cast(),
+		)
+	};
+	if status == 0 { Ok(()) } else { Err(status) }
+}
+
+/// Read a `CFString` property the caller owns.
+fn property_string(object: AudioObjectId, selector: u32) -> Option<String> {
+	let mut string: CFStringRef = ptr::null();
+	property_value(object, &address(selector, SCOPE_GLOBAL), &mut string).ok()?;
+	if string.is_null() {
+		return None;
+	}
+	Some(CfString(string).to_string_lossy())
+}
+
+/// Devices with at least one stream in `kind`'s direction, by UID.
+pub fn list_devices(kind: DeviceKind) -> VoiceResult<Vec<AudioDevice>> {
+	let failed = |what: &str, status: i32| format!("CoreAudio {what} failed (OSStatus {status})");
+	let devices_address = address(PROPERTY_DEVICES, SCOPE_GLOBAL);
+	let size = property_size(SYSTEM_OBJECT, &devices_address)
+		.map_err(|status| failed("device list size", status))?;
+	let mut ids = vec![0 as AudioObjectId; size as usize / size_of::<AudioObjectId>()];
+	let mut size = (ids.len() * size_of::<AudioObjectId>()) as u32;
+	// SAFETY: `ids` provides `size` writable bytes of device ids.
+	let status = unsafe {
+		AudioObjectGetPropertyData(
+			SYSTEM_OBJECT,
+			&devices_address,
+			0,
+			ptr::null(),
+			&raw mut size,
+			ids.as_mut_ptr().cast(),
+		)
+	};
+	if status != 0 {
+		return Err(failed("device list", status));
+	}
+	ids.truncate(size as usize / size_of::<AudioObjectId>());
+
+	let (default_selector, scope) = match kind {
+		DeviceKind::Input => (PROPERTY_DEFAULT_INPUT, SCOPE_INPUT),
+		DeviceKind::Output => (PROPERTY_DEFAULT_OUTPUT, SCOPE_OUTPUT),
+	};
+	let mut default_id: AudioObjectId = 0;
+	// A missing default (no device of this kind) leaves none marked.
+	let _ = property_value(SYSTEM_OBJECT, &address(default_selector, SCOPE_GLOBAL), &mut default_id);
+	let streams = address(PROPERTY_STREAMS, scope);
+	Ok(ids
+		.into_iter()
+		.filter(|&id| property_size(id, &streams).is_ok_and(|size| size > 0))
+		.filter_map(|id| {
+			let uid = property_string(id, PROPERTY_DEVICE_UID)?;
+			let name = property_string(id, PROPERTY_NAME).unwrap_or_else(|| uid.clone());
+			Some(AudioDevice { id: uid, name, is_default: id == default_id })
+		})
+		.collect())
 }
 
 struct Context<C> {
@@ -266,10 +473,15 @@ pub struct Device {
 unsafe impl Send for Device {}
 
 impl Device {
-	/// Open and start the default speaker queue.
-	pub fn start_playback(config: DeviceConfig, fill: PlaybackFill) -> VoiceResult<Self> {
+	/// Open and start a speaker queue on `device` (a UID; `None`: default).
+	pub fn start_playback(
+		config: DeviceConfig,
+		device: Option<&str>,
+		fill: PlaybackFill,
+	) -> VoiceResult<Self> {
 		Self::start(
 			config,
+			device,
 			fill,
 			"playback",
 			|format, user_data, queue| {
@@ -292,10 +504,16 @@ impl Device {
 		)
 	}
 
-	/// Open and start the default microphone queue.
-	pub fn start_capture(config: DeviceConfig, sink: CaptureSink) -> VoiceResult<Self> {
+	/// Open and start a microphone queue on `device` (a UID; `None`:
+	/// default).
+	pub fn start_capture(
+		config: DeviceConfig,
+		device: Option<&str>,
+		sink: CaptureSink,
+	) -> VoiceResult<Self> {
 		Self::start(
 			config,
+			device,
 			sink,
 			"capture",
 			|format, user_data, queue| {
@@ -319,6 +537,7 @@ impl Device {
 
 	fn start<C: Send + 'static>(
 		config: DeviceConfig,
+		device: Option<&str>,
 		callback: C,
 		direction: &'static str,
 		new_queue: impl FnOnce(*const AudioStreamBasicDescription, *mut c_void, *mut AudioQueueRef) -> i32,
@@ -338,6 +557,30 @@ impl Device {
 		let status = new_queue(&format, user_data, &mut queue);
 		if status != 0 {
 			return Err(dispose_failed_start(queue, "queue creation", status));
+		}
+		if let Some(uid) = device {
+			let uid_string = match CfString::new(uid) {
+				Ok(uid_string) => uid_string,
+				Err(error) => {
+					// SAFETY: `queue` is live and not yet shared with callbacks.
+					unsafe { AudioQueueDispose(queue, 1) };
+					return Err(error);
+				},
+			};
+			// SAFETY: `queue` is live; the property takes a `CFStringRef` that
+			// the queue retains.
+			let status = unsafe {
+				AudioQueueSetProperty(
+					queue,
+					QUEUE_PROPERTY_CURRENT_DEVICE,
+					ptr::from_ref(&uid_string.0).cast(),
+					size_of::<CFStringRef>() as u32,
+				)
+			};
+			if status != 0 {
+				let error = dispose_failed_start(queue, "device selection", status);
+				return Err(format!("{error} for device \"{uid}\""));
+			}
 		}
 
 		for _ in 0..BUFFER_COUNT {

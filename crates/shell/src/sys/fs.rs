@@ -21,6 +21,7 @@
 //! [`TempPurpose::HereDoc`], e.g. for a consumer that must seek).
 
 use std::{
+	borrow::Cow,
 	cell::RefCell,
 	fs::{self, OpenOptions},
 	io::{self, IsTerminal, Read, Seek, Write},
@@ -499,18 +500,26 @@ impl File for StdFile {
 
 /// Engine path → host path (UTF-8 required on Windows). A URL path
 /// ([`crate::bash::fs::url_root_len`]) names no host file: `NotFound`, rather
-/// than a lookup relative to the process's working directory. On Windows,
-/// `/dev/null` is the null device `NUL` (else `\dev\null` on the current
-/// drive, which does not exist).
-pub fn host_path(p: &[u8]) -> io::Result<&Path> {
+/// than a lookup relative to the process's working directory. On Windows a
+/// POSIX alias (`/dev/null`, `/tmp`, Git's `/usr/bin`) is the file it names
+/// ([`omp_vfs::msys::native`]).
+pub fn host_path(p: &[u8]) -> io::Result<Cow<'_, Path>> {
 	if crate::bash::fs::url_root_len(p).is_some() {
 		return Err(io::Error::from(io::ErrorKind::NotFound));
 	}
-	if cfg!(windows) && p == b"/dev/null" {
-		return Ok(Path::new("NUL"));
+	#[cfg(windows)]
+	if let Some(native) = omp_vfs::msys::native(p) {
+		return Ok(Cow::Owned(native));
 	}
 	p.to_path()
+		.map(Cow::Borrowed)
 		.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// [`host_path`] for a lookup (stat, access, a read-only open): on Windows a
+/// missing `name` finds `name.exe` ([`omp_vfs::msys::with_exe`]).
+fn lookup<T>(p: &[u8], op: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
+	omp_vfs::msys::with_exe(&host_path(p)?, op)
 }
 
 /// Host path → engine bytes.
@@ -609,8 +618,12 @@ fn open(path: &BStr, flags: OpenFlags, mode: u32, umask: Option<u32>) -> io::Res
 	if let Some(server) = pipe::take(path, flags) {
 		return server;
 	}
-	let path = host_path(path)?;
-	Ok(Box::new(StdFile::opened(create_with_mode(path, flags, mode, umask, false)?, flags)))
+	let file = if flags.contains(OpenFlags::WRITE) || flags.is_mutating() {
+		create_with_mode(&host_path(path)?, flags, mode, umask, false)?
+	} else {
+		lookup(path, |path| create_with_mode(path, flags, mode, umask, false))?
+	};
+	Ok(Box::new(StdFile::opened(file, flags)))
 }
 
 /// [`open`] for writing only, without waiting for a FIFO's reader: such a
@@ -625,7 +638,7 @@ fn open_for_writing(
 	umask: Option<u32>,
 ) -> io::Result<Box<dyn File>> {
 	use std::os::fd::AsRawFd;
-	let file = create_with_mode(host_path(path)?, flags, mode, umask, true)?;
+	let file = create_with_mode(&host_path(path)?, flags, mode, umask, true)?;
 	let mut status = if flags.contains(OpenFlags::APPEND) {
 		libc::O_APPEND
 	} else {
@@ -794,7 +807,7 @@ mod fifo {
 			return None;
 		}
 		let host = host_path(path).ok()?;
-		if !fs::metadata(host).ok()?.file_type().is_fifo() {
+		if !fs::metadata(&host).ok()?.file_type().is_fifo() {
 			return None;
 		}
 		let slot = Arc::new(Mutex::new(Slot::default()));
@@ -898,19 +911,20 @@ fn access(path: &BStr, mode: Access) -> io::Result<()> {
 				Ok(())
 			};
 		}
-		let p = host_path(path)?;
-		let meta = fs::metadata(p)?;
-		if mode.contains(Access::WRITE) && meta.permissions().readonly() {
-			return Err(io::ErrorKind::PermissionDenied.into());
-		}
-		if mode.contains(Access::EXEC)
-			&& !meta.is_dir()
-			&& !crate::sys::pathext::Pathext::from_env().has_executable_extension(p)
-			&& !crate::sys::shebang::has_shebang(p)
-		{
-			return Err(io::ErrorKind::PermissionDenied.into());
-		}
-		Ok(())
+		lookup(path, |p| {
+			let meta = fs::metadata(p)?;
+			if mode.contains(Access::WRITE) && meta.permissions().readonly() {
+				return Err(io::ErrorKind::PermissionDenied.into());
+			}
+			if mode.contains(Access::EXEC)
+				&& !meta.is_dir()
+				&& !crate::sys::pathext::Pathext::from_env().has_executable_extension(p)
+				&& !crate::sys::shebang::has_shebang(p)
+			{
+				return Err(io::ErrorKind::PermissionDenied.into());
+			}
+			Ok(())
+		})
 	}
 }
 
@@ -1188,15 +1202,14 @@ impl Fs for StdFs {
 			}));
 		}
 		FsPoll::Ready(
-			host_path(path)
-				.and_then(|p| {
-					if follow {
-						fs::metadata(p)
-					} else {
-						fs::symlink_metadata(p)
-					}
-				})
-				.map(|m| stat_of(&m)),
+			lookup(path, |p| {
+				if follow {
+					fs::metadata(p)
+				} else {
+					fs::symlink_metadata(p)
+				}
+			})
+			.map(|m| stat_of(&m)),
 		)
 	}
 
@@ -1268,7 +1281,7 @@ impl Fs for StdFs {
 	}
 
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::mkdir(p, mode, self.umask)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::mkdir(&p, mode, self.umask)))
 	}
 
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
@@ -1276,7 +1289,7 @@ impl Fs for StdFs {
 	}
 
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chmod(p, mode)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chmod(&p, mode)))
 	}
 
 	fn chown(
@@ -1286,7 +1299,7 @@ impl Fs for StdFs {
 		gid: Option<u32>,
 		follow: bool,
 	) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chown(p, uid, gid, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::chown(&p, uid, gid, follow)))
 	}
 
 	fn sync(&mut self) -> FsPoll<()> {
@@ -1295,19 +1308,19 @@ impl Fs for StdFs {
 	}
 
 	fn getxattr(&mut self, path: &BStr, name: &BStr, follow: bool) -> FsPoll<BString> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::getxattr(p, name, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::getxattr(&p, name, follow)))
 	}
 
 	fn setxattr(&mut self, path: &BStr, name: &BStr, value: &[u8], follow: bool) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::setxattr(p, name, value, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::setxattr(&p, name, value, follow)))
 	}
 
 	fn removexattr(&mut self, path: &BStr, name: &BStr, follow: bool) -> FsPoll<()> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::removexattr(p, name, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::removexattr(&p, name, follow)))
 	}
 
 	fn listxattr(&mut self, path: &BStr, follow: bool) -> FsPoll<Vec<BString>> {
-		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::listxattr(p, follow)))
+		FsPoll::Ready(host_path(path).and_then(|p| super::fs_ops::listxattr(&p, follow)))
 	}
 
 	fn user_db(

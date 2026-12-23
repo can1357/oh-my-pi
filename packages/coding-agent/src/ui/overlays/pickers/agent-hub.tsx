@@ -448,7 +448,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		refs.sort((a, b) => compareFrozenRanks(frozenRank.get(a)!, frozenRank.get(b)!));
 		const query = filter.text.trim();
 		const matched = query
-			? refs.filter(ref => fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches)
+			? refs.filter(ref => {
+					if (fuzzyMatch(query, `${ref.id} ${ref.displayName ?? ""}`).matches) return true;
+					const task = agentTask(ref, observedById.get(ref.id));
+					return !!task && fuzzyMatch(query, taskSummary(task)).matches;
+				})
 			: refs;
 		const status = STATUS_SCOPES.find(scope => scope.id === statusScope)?.status;
 		const scoped = status ? matched.filter(ref => ref.status === status) : matched;
@@ -538,8 +542,9 @@ export function AgentHub<T extends AgentRecordLike>(
 	const activate = (ref: T): void => {
 		notice = undefined;
 		const focusAgent = props.focusAgent;
-		// An advisor is a read-only transcript with nothing to revive.
-		if (ref.kind === "advisor" || props.remote || !focusAgent) {
+		// An advisor is a read-only transcript with nothing to revive; an agent an extension runs elsewhere has no
+		// local session to focus, running or not.
+		if (ref.kind === "advisor" || ref.runsElsewhere || props.remote || !focusAgent) {
 			openChat(ref.id);
 			touch();
 			return;
@@ -558,6 +563,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		const ref = rows[selectedRow];
 		if (!ref) return;
 		if (ref.kind === "advisor") notice = `"${ref.id}" is a read-only advisor transcript — nothing to revive.`;
+		else if (ref.runsElsewhere)
+			notice =
+				ref.status === "running" || ref.status === "idle"
+					? `"${ref.id}" runs outside this session and cannot be revived — message it instead.`
+					: `"${ref.id}" ran outside this session and cannot be revived — its extension can start a new one.`;
 		else if (ref.status !== "parked" && ref.status !== "aborted")
 			notice = `Agent "${ref.id}" is ${ref.status} — only parked or killed agents can be revived.`;
 		else {
@@ -716,6 +726,12 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "up":
 				moveActivity(-1);
 				return true;
+			case "home":
+				moveActivity(-activityRows.length);
+				return true;
+			case "end":
+				moveActivity(activityRows.length);
+				return true;
 			case "enter": {
 				const row = activityRows[selectedActivity];
 				if (row) openChat(row.agentId, row.entryId);
@@ -777,6 +793,12 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "k":
 			case "up":
 				moveRow(-1);
+				return true;
+			case "home":
+				moveRow(-rows.length);
+				return true;
+			case "end":
+				moveRow(rows.length);
 				return true;
 			case "enter": {
 				const ref = rows[selectedRow];
@@ -928,7 +950,16 @@ export function AgentHub<T extends AgentRecordLike>(
 			dot: STATUS_DOT[ref.status],
 			detail: task ? taskSummary(task) : undefined,
 			chips: model
-				? [{ text: model.fallback ? `fallback → ${model.text}` : model.text, dot: model.levelColor }]
+				? [
+						{
+							text: model.fallback
+								? `fallback → ${model.text}`
+								: model.was === undefined
+									? model.text
+									: `${model.text} (was ${model.was})`,
+							dot: model.levelColor,
+						},
+					]
 				: undefined,
 			badges: badges.length > 0 ? badges.slice(0, 3) : undefined,
 		};
@@ -1029,6 +1060,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			if (model.fallback) value.push(span("fallback → ", "warning"));
 			value.push(span(model.text, "mono"));
 			if (model.level && model.levelColor) value.push(span(SEP, "dim"), span(model.level, model.levelColor));
+			if (model.was !== undefined) value.push(span(` (was ${model.was})`, "dim"));
 			const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 			if (role && props.getRoleInfo) {
 				const badge = roleBadge(role, props.getRoleInfo(role));

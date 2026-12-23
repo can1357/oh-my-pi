@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getLogsDir, isBunTestRuntime, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error/flags";
+import type { AssistantMessage } from "../types";
 import { appendRetryAfterHint, errorMessageText, getHeadersFromError } from "./retry-after.js";
 
 export type RawHttpRequestDump = {
@@ -64,19 +65,29 @@ const RAW_HTTP_REQUEST_LINE = "raw-http-request=";
 const RAW_HTTP_REQUEST_SAVE_FAILED_LINE = "raw-http-request-save-failed=";
 
 /**
- * Remove the local request-dump lines {@link appendRawHttpRequestDumpFor400} appends,
- * leaving only the provider-facing error text. Hosts that relay provider errors
- * (RPC `prompt_result`) must not leak OMP-local file paths.
+ * Remove the local request-dump lines {@link appendRawHttpRequestDumpFor400} and
+ * {@link appendRawHttpRequestDumpForRefusal} append,
+ * including when later context such as a retry fallback explanation follows them.
  */
 export function stripRawHttpRequestDiagnostics(message: string): string {
-	const lines = message.split("\n");
-	let end = lines.length;
-	while (
-		end > 0 &&
-		(lines[end - 1].startsWith(RAW_HTTP_REQUEST_LINE) || lines[end - 1].startsWith(RAW_HTTP_REQUEST_SAVE_FAILED_LINE))
-	)
-		end--;
-	return end === lines.length ? message : lines.slice(0, end).join("\n");
+	return message
+		.split("\n")
+		.filter(line => !line.startsWith(RAW_HTTP_REQUEST_LINE) && !line.startsWith(RAW_HTTP_REQUEST_SAVE_FAILED_LINE))
+		.join("\n");
+}
+
+/**
+ * Path of the rejected-request dump an error message references, for callers
+ * that keep their own record of the refusal and want to point at the request
+ * body that produced it. Undefined when the message carries no dump line.
+ */
+export function rawHttpRequestDumpPath(message: string): string | undefined {
+	for (const line of message.split("\n")) {
+		if (!line.startsWith(RAW_HTTP_REQUEST_LINE)) continue;
+		const filePath = line.slice(RAW_HTTP_REQUEST_LINE.length).trim();
+		if (filePath.length > 0) return filePath;
+	}
+	return undefined;
 }
 
 export async function appendRawHttpRequestDumpFor400(
@@ -84,18 +95,46 @@ export async function appendRawHttpRequestDumpFor400(
 	error: unknown,
 	dump: RawHttpRequestDump | undefined,
 ): Promise<string> {
-	// Never persist dumps under the test runner: providers exercise the 400 path
-	if (!dump || isBunTestRuntime() || !shouldDumpRejectedRequest(error)) {
-		return message;
-	}
+	if (!dump || !shouldDumpRejectedRequest(error)) return message;
+	return writeRequestDump(message, buildHttp400DumpPayload(dump, error, message));
+}
 
-	const payload = buildHttp400DumpPayload(dump, error, message);
-	const fileName = `${Date.now()}-${Bun.hash(JSON.stringify(payload)).toString(36)}.json`;
+/**
+ * Persist a refused request with the reply streamed before the refusal, and
+ * reference the dump in `message` as {@link appendRawHttpRequestDumpFor400} does.
+ * Providers call it only when `StreamOptions.dumpRefusals` opts in.
+ * A refusal ends a successful stream, so it has no status for the 400 path to
+ * gate on, and refused turns never reach the session: the dump is the only
+ * record of what was refused.
+ */
+export async function appendRawHttpRequestDumpForRefusal(
+	message: string,
+	dump: RawHttpRequestDump | undefined,
+	reply: AssistantMessage,
+): Promise<string> {
+	if (!dump) return message;
+	const { requestId, stopDetails, content, refusalTimeline } = reply;
+	return writeRequestDump(message, {
+		...sanitizeDump(dump),
+		errorResponse: { message },
+		reply: { requestId, stopDetails, content, refusalTimeline },
+	});
+}
+
+/**
+ * Write `payload` into the dump directory, then reference the file (or the
+ * write failure) on a line after `message`. Never persists under the test
+ * runner: providers exercise the dump paths.
+ */
+async function writeRequestDump(message: string, payload: object): Promise<string> {
+	if (isBunTestRuntime()) return message;
+	const json = `${JSON.stringify(payload, null, 2)}\n`;
+	const fileName = `${Date.now()}-${Bun.hash(json).toString(36)}.json`;
 	const dumpDir = path.join(getLogsDir(), HTTP_DUMP_DIR_NAME);
 	const filePath = path.join(dumpDir, fileName);
 
 	try {
-		await Bun.write(filePath, `${JSON.stringify(payload, null, 2)}\n`);
+		await Bun.write(filePath, json);
 		// Dumps are rare; bound the directory right after adding to it.
 		pruneHttpRequestDumps(dumpDir, { keep: fileName }).catch(err => {
 			logger.warn("Failed to prune HTTP request dumps", { dir: dumpDir, err });
@@ -191,7 +230,7 @@ function mergeCapturedBody(message: string, captured: CapturedHttpErrorText, sta
 	const carriesTruncatedBody = body.length > 0 && body.length < captured.core.length && captured.core.startsWith(body);
 	if (carriesTruncatedBody) return withSuffix(`${statusPrefix}${captured.core}`, captured);
 	if (message.includes(captured.core)) return withSuffix(message, captured);
-	return `${message}\n${captured.text}`;
+	return message ? `${message}\n${captured.text}` : captured.text;
 }
 
 function withSuffix(message: string, captured: CapturedHttpErrorText): string {

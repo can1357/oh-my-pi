@@ -7,6 +7,7 @@ import type { DetectedSpeech, SpeechDetector } from "../src/stt/endpointer";
 import * as registry from "../src/stt/models";
 import * as device from "../src/tiny/device";
 import * as runtime from "../src/stt/sherpa-runtime";
+import * as workerRuntime from "../src/subprocess/worker-runtime";
 
 // A stateful native-API double: each positive sample introduces a token, -1
 // ends an utterance, and token 3 needs inputFinished before it becomes ready.
@@ -133,9 +134,11 @@ const nativeRuntime: runtime.SherpaRuntime = {
 };
 const onlineSpec = registry.getSttModelSpec("nemotron-streaming-en-0.6b")!;
 const offlineSpec = registry.getSttModelSpec("fluid-speech-pro")!;
+const limitedSpec = registry.getSttModelSpec("gigaam-multilingual-v2")!;
 let nextKey = 0;
 let key: registry.SttModelKey;
 let offlineKey: registry.SttModelKey;
+let limitedKey: registry.SttModelKey;
 const presentFile = await fs.stat(import.meta.path);
 
 function harness() {
@@ -222,11 +225,15 @@ beforeEach(() => {
 	// production-only cache reset or dependency-injection API.
 	key = `online-worker-test-${++nextKey}` as registry.SttModelKey;
 	offlineKey = `offline-worker-test-${nextKey}` as registry.SttModelKey;
+	limitedKey = `limited-worker-test-${nextKey}` as registry.SttModelKey;
 	// Do not leave a fake native runtime cached for other test files.
 	spyOn(MemoizedRuntime.prototype, "load").mockImplementation(build => build());
-	spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
-		requested === key ? onlineSpec : requested === offlineKey ? offlineSpec : undefined,
-	);
+	const specs = new Map([
+		[key, onlineSpec],
+		[offlineKey, offlineSpec],
+		[limitedKey, limitedSpec],
+	]);
+	spyOn(registry, "getSttModelSpec").mockImplementation(requested => specs.get(requested as registry.SttModelKey));
 	spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
 	spyOn(fs, "mkdir").mockResolvedValue(undefined);
 	spyOn(fs, "stat").mockResolvedValue(presentFile);
@@ -413,6 +420,31 @@ describe("online stream terminal boundaries", () => {
 	});
 });
 
+describe("offline input length limit", () => {
+	it("cuts audio past the model's input limit at a pause and keeps the tail", async () => {
+		const decode = spyOn(offlineRecognizer, "decodeAsync");
+		const second = 16_000;
+		// Continuous low-level speech (decodes to no word) with one short pause at 27–27.3 s,
+		// marker words at both ends, and 31 s in total: past the 30 s limit.
+		const audio = new Float32Array(31 * second).fill(0.1);
+		audio.fill(0, 27 * second, 27.3 * second);
+		audio[0] = 1;
+		audio[audio.length - 1] = 3;
+		const h = harness();
+		h.send({ type: "transcribe", id: "long", modelKey: limitedKey, audio });
+		expect(await h.waitFor("transcription", "long")).toEqual({
+			type: "transcription",
+			id: "long",
+			text: "hello tail",
+		});
+		const lengths = decode.mock.calls.map(([stream]) => stream.samples.length);
+		expect(lengths).toHaveLength(2);
+		expect(lengths[0]).toBeGreaterThan(27 * second);
+		expect(lengths[0]).toBeLessThan(27.3 * second);
+		expect(lengths[0]! + lengths[1]!).toBe(audio.length);
+	});
+});
+
 describe("accelerated device fallback", () => {
 	it("tells the client which device the model fell back to and why", async () => {
 		// The worker keeps loaded models warm; only this test loads whisper-base.
@@ -440,5 +472,138 @@ describe("accelerated device fallback", () => {
 			error: "CUDA out of memory\nstack",
 		});
 		h.cancel("gpu");
+	});
+});
+
+describe("Whisper language detection in live sessions", () => {
+	// Sample values stand for what was said: English speech, German speech, or noise.
+	const ENGLISH = 0.5;
+	const GERMAN = 0.25;
+	const NOISE = 0.125;
+	const SOT = 9;
+	const TRANSCRIBE = 7;
+	const NO_TIMESTAMPS = 8;
+	const LANG_TO_ID = { "<|en|>": 0, "<|de|>": 1 };
+	const VOCAB = 10;
+	const chunk = (value: number, seconds = 0.3) => new Float32Array(16_000 * seconds).fill(value);
+
+	type Processor = (inputIds: bigint[][], logits: { dims: number[]; data: Float32Array }) => unknown;
+
+	/**
+	 * A multilingual Whisper double. Its pipeline emulates transformers.js generation of
+	 * the decoder prompt: with `language` it takes that language; with `logits_processor`
+	 * it greedily generates the prompt from `decoder_input_ids`, scoring German first iff
+	 * the audio holds German speech. Any separate model forward is counted. The model
+	 * finishes loading once `loaded` settles.
+	 */
+	function fakeWhisper(loaded: Promise<void> = Promise.resolve()) {
+		const record = { forwards: 0, decodeLanguages: [] as unknown[] };
+		const model = Object.assign(
+			async () => {
+				record.forwards++;
+				throw new Error("a separate forward pass is not expected");
+			},
+			{
+				generation_config: {
+					decoder_start_token_id: SOT,
+					lang_to_id: LANG_TO_ID,
+					task_to_id: { transcribe: TRANSCRIBE },
+					no_timestamps_token_id: NO_TIMESTAMPS,
+					eos_token_id: 3,
+					begin_suppress_tokens: [],
+				},
+				_retrieve_init_tokens: ({ language }: { language: string }) => [
+					SOT,
+					LANG_TO_ID[`<|${language}|>` as keyof typeof LANG_TO_ID],
+				],
+			},
+		);
+		const pipeline = Object.assign(
+			async (audio: Float32Array, options: Record<string, unknown>) => {
+				let language = options.language;
+				const processors = options.logits_processor as Processor[] | undefined;
+				if (processors) {
+					const ids = [(options.decoder_input_ids as number[]).map(BigInt)];
+					while (ids[0]!.length < 4) {
+						const data = new Float32Array(VOCAB);
+						data[audio.includes(GERMAN) ? 1 : 0] = 2;
+						data[5] = 3; // a text token that would win without the processor
+						for (const processor of processors) processor(ids, { dims: [1, VOCAB], data });
+						ids[0]!.push(BigInt(data.indexOf(Math.max(...data))));
+					}
+					language = ids[0]![1] === 1n ? "de" : "en";
+				}
+				record.decodeLanguages.push(language);
+				return { text: audio.includes(GERMAN) ? "hallo" : audio.includes(ENGLISH) ? "hello" : "" };
+			},
+			{ model },
+		);
+		spyOn(device, "tinyModelDeviceLoadOrder").mockReturnValue(["cpu"]);
+		const transformers = {
+			env: {},
+			LogLevel: { ERROR: 0 },
+			pipeline: async () => {
+				await loaded;
+				return pipeline;
+			},
+		};
+		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
+		return record;
+	}
+
+	const whisperSpec = registry.getSttModelSpec("whisper-base")!;
+	let whisperKey: registry.SttModelKey;
+	beforeEach(() => {
+		// A fresh key per test: the worker keeps loaded models warm.
+		whisperKey = `whisper-worker-test-${nextKey}` as registry.SttModelKey;
+		spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
+			requested === whisperKey ? whisperSpec : undefined,
+		);
+	});
+
+	it("pins the session language on the first utterance with words, not on noise", async () => {
+		const whisper = fakeWhisper();
+		const h = harness();
+		h.start("lang", whisperKey);
+		for (const audio of [chunk(NOISE), chunk(0), chunk(GERMAN), chunk(0), chunk(ENGLISH)]) {
+			h.send({ type: "stream_audio", id: "lang", audio });
+		}
+		h.stop("lang");
+		expect(await h.done("lang")).toBe("hallo hello");
+		// Noise detects as English but transcribes empty; German speech then decides the session.
+		expect(whisper.decodeLanguages).toEqual(["en", "de", "de"]);
+	});
+
+	it("detects within each preview and segment decode, without a separate model pass", async () => {
+		const whisper = fakeWhisper();
+		const h = harness();
+		h.start("previews", whisperKey);
+		for (let i = 0; i < 2; i++) {
+			h.send({ type: "stream_audio", id: "previews", audio: chunk(GERMAN, 0.6) });
+			await nextTurn();
+		}
+		h.stop("previews");
+		expect(await h.done("previews")).toBe("hallo");
+		expect(h.events.filter(event => event.type === "partial")).toHaveLength(2);
+		// Two previews and the final segment, each one decode that found German itself.
+		expect(whisper.decodeLanguages).toEqual(["de", "de", "de"]);
+		expect(whisper.forwards).toBe(0);
+	});
+
+	it("loads the Whisper model before the Sherpa VAD shares its process", async () => {
+		// Windows binds Sherpa's and onnxruntime-node's same-named `onnxruntime.dll` to
+		// whichever loads first; only Whisper's newer copy can serve both.
+		const whisperLoaded = Promise.withResolvers<void>();
+		fakeWhisper(whisperLoaded.promise);
+		const sherpaLoad = spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
+		const h = harness();
+		h.start("order", whisperKey);
+		h.send({ type: "stream_audio", id: "order", audio: chunk(ENGLISH) });
+		h.stop("order");
+		for (let i = 0; i < 5; i++) await nextTurn();
+		expect(sherpaLoad).not.toHaveBeenCalled();
+		whisperLoaded.resolve();
+		expect(await h.done("order")).toBe("hello");
+		expect(sherpaLoad).toHaveBeenCalledTimes(1);
 	});
 });

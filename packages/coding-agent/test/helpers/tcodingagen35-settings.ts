@@ -26,7 +26,7 @@ export function useSettingsSandbox(): SettingsSandbox {
 	};
 	beforeEach(() => {
 		state = beginSettingsTest();
-		tempDir = TempDir.createSync("@pi-settings-");
+		tempDir = TempDir.createSync("pi-settings-");
 		box.agentDir = box.path("agent");
 		box.cwd = box.path("project");
 		box.configPath = path.join(box.agentDir, "config.yml");

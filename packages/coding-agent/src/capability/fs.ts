@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-const contentCache = new Map<string, string | null>();
-const dirCache = new Map<string, fs.Dirent[]>();
+// Replaced, not cleared, by `clearCache`: a read in flight across a clear writes to the map it
+// started with, so it cannot republish bytes read before the clear.
+let contentCache = new Map<string, string | null>();
+let dirCache = new Map<string, fs.Dirent[]>();
 
 function resolvePath(filePath: string): string {
 	return path.resolve(filePath);
@@ -46,43 +48,17 @@ async function readFileWithCache(filePath: string, cache: Map<string, string | n
 
 export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 	const abs = resolvePath(dirPath);
-	if (dirCache.has(abs)) {
-		return dirCache.get(abs) ?? [];
-	}
+	const cache = dirCache;
+	const cached = cache.get(abs);
+	if (cached) return cached;
 
 	try {
 		const entries = await fs.promises.readdir(abs, { withFileTypes: true });
-		dirCache.set(abs, entries);
+		cache.set(abs, entries);
 		return entries;
 	} catch {
-		dirCache.set(abs, []);
+		cache.set(abs, []);
 		return [];
-	}
-}
-
-export async function readDir(dirPath: string): Promise<string[]> {
-	const entries = await readDirEntries(dirPath);
-	return entries.map(entry => entry.name);
-}
-
-export async function walkUp(
-	startDir: string,
-	name: string,
-	opts: { file?: boolean; dir?: boolean } = {},
-): Promise<string | null> {
-	const { file = true, dir = true } = opts;
-	let current = resolvePath(startDir);
-
-	while (true) {
-		const entries = await readDirEntries(current);
-		const entry = entries.find(e => e.name === name);
-		if (entry) {
-			if (file && entry.isFile()) return path.join(current, name);
-			if (dir && entry.isDirectory()) return path.join(current, name);
-		}
-		const parent = path.dirname(current);
-		if (parent === current) return null;
-		current = parent;
 	}
 }
 
@@ -112,8 +88,8 @@ export function cacheStats(): { content: number; dir: number } {
 }
 
 export function clearCache(): void {
-	contentCache.clear();
-	dirCache.clear();
+	contentCache = new Map();
+	dirCache = new Map();
 }
 
 export function invalidate(filePath: string): void {

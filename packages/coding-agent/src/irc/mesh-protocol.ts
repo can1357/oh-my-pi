@@ -34,7 +34,16 @@ export interface MeshState {
 	project: string;
 	/** Root transcript; its artifact directory holds the published outputs. */
 	sessionFile: string | null;
+	/** Id of the root session (`--resume <id>`). Optional: older builds omit it. */
+	sessionId?: string;
+	/** Runtime cwd of the root session; differs from {@link project} after `/move`. Optional: older builds omit it. */
+	cwd?: string;
 	status: AgentStatus | "unknown";
+	/**
+	 * Epoch ms of the main agent's last activity the registry recorded, as of this
+	 * publish. Republished on status transitions, not per event. Optional: older builds omit it.
+	 */
+	lastActivity?: number;
 	agents: MeshSubagent[];
 	/** Title of the root session; peers show it in place of the pid. */
 	title?: string;

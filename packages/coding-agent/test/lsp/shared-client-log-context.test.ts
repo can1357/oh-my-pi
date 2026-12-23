@@ -5,7 +5,7 @@ import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const fixturePath = path.join(import.meta.dir, "..", "fixtures", "fake-lsp-server.ts");
-const dir = TempDir.createSync("@pi-lsp-log-context-");
+const dir = TempDir.createSync("pi-lsp-log-context-");
 
 afterEach(async () => {
 	await shutdownAll();

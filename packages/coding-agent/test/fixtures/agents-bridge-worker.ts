@@ -12,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -81,12 +82,27 @@ export interface AgentsProbe {
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
-	/** Adopt `id` into the main lifecycle with a reviver that builds a fresh session here. */
-	adopt(id: string): Promise<void>;
+	/**
+	 * Adopt `id` into the main lifecycle with a reviver that builds a fresh session here; with
+	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
+	 */
+	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	/** Held disposes, release hooks and revives waiting for {@link releaseTeardown}. */
+	held(): Promise<number>;
+	/** How many held release hooks and revives saw the `wait` main passed them abort. */
+	abortsSeen(): Promise<number>;
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
+	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
+	holdDispose(id: string): Promise<void>;
+	/** Let held disposes and release hooks finish. */
+	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
+	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
+	receive(id: string): Promise<void>;
+	/** Bodies the receiver of `id` took. */
+	received(id: string): Promise<string[]>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -110,6 +126,20 @@ const peerSeen: { events: string[]; runStates: string[] } = { events: [], runSta
 let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
+const teardownGate = Promise.withResolvers<void>();
+let heldTeardowns = 0;
+let abortsSeen = 0;
+
+async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
+	if (wait?.aborted) abortsSeen++;
+	else wait?.addEventListener("abort", () => abortsSeen++, { once: true });
+	heldTeardowns++;
+	try {
+		await teardownGate.promise;
+	} finally {
+		heldTeardowns--;
+	}
+}
 
 async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -152,8 +182,19 @@ function local(id: string): AgentSession {
 	return session;
 }
 
+const receivedBodies = new Map<string, string[]>();
+
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
+	receive: async id => {
+		const bodies: string[] = [];
+		receivedBodies.set(id, bodies);
+		IrcBus.global().attachReceiver(id, message => {
+			if (message.body === "refuse") throw new Error("refused in worker");
+			bodies.push(message.body);
+		});
+	},
+	received: async id => receivedBodies.get(id) ?? [],
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();
@@ -248,7 +289,7 @@ const probe: AgentsProbe = {
 		return { accepted: await session.prompt(text) };
 	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
-	adopt: async id => {
+	adopt: async (id, options) => {
 		const registry = AgentRegistry.global();
 		const ref = registry.get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
@@ -256,11 +297,26 @@ const probe: AgentsProbe = {
 			id,
 			{
 				idleTtlMs: 0,
-				revive: async () => makeSession(id, false),
+				revive: async (_expected, wait) => {
+					if (options?.holdRevive) await heldUntilReleased(wait);
+					return makeSession(id, false);
+				},
+				onRelease: options?.holdRelease ? heldUntilReleased : undefined,
 			},
 			ref,
 		);
 	},
+	held: async () => heldTeardowns,
+	abortsSeen: async () => abortsSeen,
+	holdDispose: async id => {
+		const manager = local(id).sessionManager;
+		const close = manager.close.bind(manager);
+		manager.close = async () => {
+			await heldUntilReleased();
+			await close();
+		};
+	},
+	releaseTeardown: async () => teardownGate.resolve(),
 	disposed: async key => {
 		const session = byKey.get(key);
 		if (!session) throw new Error(`no session ${key}`);

@@ -1,12 +1,11 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getHistoryDbPath, getStatsDbPath } from "@oh-my-pi/pi-utils/dirs";
-import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+import { getHistoryDbPath, getStatsDbPath, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { readSessionHeaderIdSync, sessionIdFromContent } from "./session-header-id";
 /**
  * Purge the SQLite rows a deleted session leaves behind (`history.db` prompts,
- * titles, recaps and the FTS index; `stats.db` rows for the transcript and
+ * titles, recaps, composer predictions and the FTS index; `stats.db` rows for the transcript and
  * nested subagent files under its artifacts dir). The row sets mirror gc's
  * archive pass (#7286, #13930): {@link deleteHistoryRowsForSessions} is the
  * single implementation both gc and the explicit delete paths share, so the
@@ -75,17 +74,22 @@ function deleteHistoryRows(db: Database, sessionIds: string[]): { deleted: numbe
 	const hasHistory = tableExists(db, "history") && tableHasColumn(db, "history", "session_id");
 	const hasRecaps = tableExists(db, "session_recaps");
 	const hasTitles = tableExists(db, "session_titles");
-	if (!hasHistory && !hasRecaps && !hasTitles) return { deleted: 0, ftsRebuilt: false };
+	const hasPredictions = tableExists(db, "composer_prediction_offers");
+	if (!hasHistory && !hasRecaps && !hasTitles && !hasPredictions) return { deleted: 0, ftsRebuilt: false };
 	const hasFts = hasHistory && tableExists(db, "history_fts");
 	using deleteStmt = hasHistory ? db.prepare("DELETE FROM history WHERE session_id = ?") : undefined;
 	// Recaps and titles are session-scoped side output with no life beyond their session.
 	using deleteRecapsStmt = hasRecaps ? db.prepare("DELETE FROM session_recaps WHERE session_id = ?") : undefined;
 	using deleteTitlesStmt = hasTitles ? db.prepare("DELETE FROM session_titles WHERE session_id = ?") : undefined;
+	using deletePredictionsStmt = hasPredictions
+		? db.prepare("DELETE FROM composer_prediction_offers WHERE session_id = ?")
+		: undefined;
 	let deleted = 0;
 	const tx = db.transaction((ids: string[]) => {
 		for (const id of ids) {
 			deleteRecapsStmt?.run(id);
 			deleteTitlesStmt?.run(id);
+			deletePredictionsStmt?.run(id);
 			if (!deleteStmt) continue;
 			const result = deleteStmt.run(id) as SqliteRunResult;
 			deleted += sqliteNumber(result.changes);
@@ -97,7 +101,7 @@ function deleteHistoryRows(db: Database, sessionIds: string[]): { deleted: numbe
 }
 
 /**
- * Delete `history.db` rows for `sessionIds` — prompts, recaps, titles — and
+ * Delete `history.db` rows for `sessionIds` — prompts, recaps, titles, predictions — and
  * rebuild the FTS index when prompt rows went away. Shared by gc's archive
  * pass and the explicit session-delete paths.
  */
@@ -108,7 +112,7 @@ export function deleteHistoryRowsForSessions(
 	if (sessionIds.length === 0) return { deleted: 0, ftsRebuilt: false };
 	const db = new Database(dbPath);
 	try {
-		db.run("PRAGMA busy_timeout = 5000");
+		db.run("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys=ON");
 		return deleteHistoryRows(db, sessionIds);
 	} finally {
 		db.close();
@@ -160,10 +164,17 @@ export interface PurgeDeletedSessionRowsOptions {
 	historyDbPath?: string;
 	/** Override the resolved `stats.db` path (tests). */
 	statsDbPath?: string;
+	/**
+	 * The `history.db` journaling the session's idle recaps when that is not
+	 * the process agent dir's (`SessionManager.setRecapJournalPath`); the
+	 * session's rows there are purged too.
+	 */
+	recapJournalPath?: string;
 }
 
 /**
- * Purge `history.db` / `stats.db` rows for the session at `sessionPath`.
+ * Purge `history.db` / `stats.db` rows for the session at `sessionPath`, and
+ * its rows in `options.recapJournalPath` when the session journals there.
  * Resolves the session id from `options.sessionId`, else `options.content`,
  * else a live transcript read. Callers that have already unlinked the
  * transcript must pass `sessionId` or `content` — a read of a deleted file
@@ -172,21 +183,26 @@ export interface PurgeDeletedSessionRowsOptions {
  *
  * Under the test runner the stores resolve to the real user files, so the
  * default paths are skipped there unless the test isolated the agent dir
- * (`PI_CODING_AGENT_DIR`) or passed explicit `historyDbPath`/`statsDbPath` —
- * exactly like the session-index writer guard.
+ * ({@link isTestOnRealAgentDir}) or passed explicit `historyDbPath`/`statsDbPath` —
+ * exactly like the session-index writer guard. A named `recapJournalPath` is
+ * never a default path, so it is purged there too.
  */
 export function purgeDeletedSessionRows(sessionPath: string, options?: PurgeDeletedSessionRowsOptions): void {
-	const testDefaultPaths =
-		isBunTestRuntime() && !process.env.PI_CODING_AGENT_DIR && !options?.historyDbPath && !options?.statsDbPath;
-	if (testDefaultPaths) return;
+	const testDefaultPaths = isTestOnRealAgentDir() && !options?.historyDbPath && !options?.statsDbPath;
+	const recapJournalPath = options?.recapJournalPath;
+	if (testDefaultPaths && recapJournalPath === undefined) return;
 	const sessionId = options?.sessionId ?? (options?.content ? sessionIdFromContent(options.content) : undefined);
 	const resolvedId = sessionId ?? readSessionHeaderIdSync(sessionPath);
-	const historyDbPath = options?.historyDbPath ?? getHistoryDbPath();
-	try {
-		if (resolvedId !== undefined && fs.existsSync(historyDbPath)) {
-			deleteHistoryRowsForSessions(historyDbPath, [resolvedId]);
-		}
-	} catch {}
+	const historyDbPaths = testDefaultPaths ? [] : [options?.historyDbPath ?? getHistoryDbPath()];
+	if (recapJournalPath !== undefined) historyDbPaths.push(recapJournalPath);
+	for (const historyDbPath of historyDbPaths) {
+		try {
+			if (resolvedId !== undefined && fs.existsSync(historyDbPath)) {
+				deleteHistoryRowsForSessions(historyDbPath, [resolvedId]);
+			}
+		} catch {}
+	}
+	if (testDefaultPaths) return;
 	try {
 		const statsDbPath = options?.statsDbPath ?? getStatsDbPath();
 		if (fs.existsSync(statsDbPath)) {

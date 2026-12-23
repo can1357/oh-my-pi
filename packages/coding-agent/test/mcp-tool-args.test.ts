@@ -97,9 +97,81 @@ describe("MCP tool arguments", () => {
 		);
 	});
 
-	it("omits optional empty placeholders without dropping required or falsy values", async () => {
+	it("omits optional object placeholders without dropping required or falsy values", async () => {
 		const kept = { symbol: "Foo", language: "", line: 0, exact: false };
+		// `file` is unconstrained, so `""` is a placeholder and stays omitted (#3302).
 		await expectForwarded(searchSchema, { ...kept, file: "", filters: {} }, kept);
+	});
+
+	it("forwards an explicit clear only when the schema pins the empty string (#23182)", async () => {
+		// A clear/reset fixture: the server pins "" as the reset value.
+		const clearSchema: MCPToolDefinition["inputSchema"] = {
+			type: "object",
+			properties: { mode: { type: "string", enum: ["", "all", "none"] } },
+			required: ["symbol"],
+		};
+		await expectForwarded(clearSchema, { symbol: "Foo", mode: "" }, { symbol: "Foo", mode: "" });
+	});
+
+	it("strips optional empty strings unless the schema explicitly accepts them", async () => {
+		// minLength > 0: "" is not a valid value, so it is treated as a placeholder.
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string", minLength: 1 } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo" },
+		);
+		// pattern rejecting "": "" is not a valid value, so it is stripped.
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string", pattern: "^[a-z]+$" } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo" },
+		);
+		// enum without "": "" is not a valid value, so it is stripped.
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string", enum: ["a", "b"] } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo" },
+		);
+		// enum including "": "" is a valid, meaningful value, so it is forwarded.
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string", enum: ["", "a", "b"] } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo", file: "" },
+		);
+		// const "": an explicit reset/clear value, so it is forwarded.
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string", const: "" } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo", file: "" },
+		);
+		// pattern matching "" accepts the empty string, so it is forwarded.
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string", pattern: "^[a-z]+$|$" } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo", file: "" },
+		);
+		// unconstrained string: "" cannot be distinguished from a placeholder, so it is dropped (#3302).
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string" } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo" },
+		);
+	});
+
+	it("does not throw or forward on schemas that reject or break on the empty string", async () => {
+		// A non-string property: "" is invalid against the schema, so it is omitted (#23182 regression).
+		await expectForwarded(
+			{ type: "object", properties: { column: { type: "number" } }, required: ["symbol"] },
+			{ symbol: "Foo", column: "" },
+			{ symbol: "Foo" },
+		);
+		// A pattern the JS engine cannot compile must not abort argument preparation; the
+		// schema cannot prove "" acceptable, so the placeholder is omitted.
+		await expectForwarded(
+			{ type: "object", properties: { file: { type: "string", pattern: "[" } }, required: ["symbol"] },
+			{ symbol: "Foo", file: "" },
+			{ symbol: "Foo" },
+		);
 	});
 
 	const intent = { [INTENT_FIELD]: "token" };
@@ -157,7 +229,7 @@ describe("MCP tool arguments", () => {
 	);
 
 	it("resolves only standalone local image paths before tools/call", async () => {
-		using tempDir = TempDir.createSync("@pi-mcp-local-image-");
+		using tempDir = TempDir.createSync("pi-mcp-local-image-");
 		const { context, expectedPath } = await createLocalImageContext(tempDir);
 		for (const [input, output] of [
 			["local://image-issue.png", expectedPath],

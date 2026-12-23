@@ -37,9 +37,9 @@ describe("web model role resolution", () => {
 	it.each<{ selector: string; keys: Record<string, string>; model: object }>([
 		{ selector: "web/duckduckgo", keys: {}, model: { provider: "web", id: "duckduckgo", kind: "search" } },
 		{
-			selector: "openrouter/google/gemini-2.5-flash",
+			selector: "openrouter/google/gemini-3.5-flash",
 			keys: { openrouter: "test-openrouter-key" },
-			model: { provider: "openrouter", id: "google/gemini-2.5-flash", webSearch: "openrouter" },
+			model: { provider: "openrouter", id: "google/gemini-3.5-flash", webSearch: "openrouter" },
 		},
 	])("resolves $selector from the catalog pool", ({ selector, keys, model }) => {
 		const { pool, settings } = createRuntime({}, keys);

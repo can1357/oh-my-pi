@@ -40,7 +40,7 @@ afterEach(() => {
 
 describe("read-only session blob hydration", () => {
 	it("reads only retained branch images after a clear boundary and preserves URL and missing-blob fallbacks", async () => {
-		using dir = TempDir.createSync("@read-only-hydration-");
+		using dir = TempDir.createSync("read-only-hydration-");
 		const store = new BlobStore(path.join(dir.path(), "blobs"));
 		const discarded = await store.put(Buffer.from("discarded"));
 		const retained = await store.put(Buffer.from("retained"));
@@ -97,7 +97,7 @@ describe("read-only session blob hydration", () => {
 			}),
 		},
 	])("does not read compacted-away images or images hidden in $name", async ({ preserveData }) => {
-		using dir = TempDir.createSync("@read-only-compaction-");
+		using dir = TempDir.createSync("read-only-compaction-");
 		const store = new BlobStore(path.join(dir.path(), "blobs"));
 		const { ref } = await store.put(Buffer.from("data:image/png;base64,aGlkZGVu"));
 		const { messages, reads } = await loadRecordingReads(dir, store, [
@@ -123,7 +123,7 @@ describe("read-only session blob hydration", () => {
 	});
 
 	it("bounds simultaneous blob reads inside one large message", async () => {
-		using dir = TempDir.createSync("@message-hydration-limit-");
+		using dir = TempDir.createSync("message-hydration-limit-");
 		const store = new BlobStore(path.join(dir.path(), "blobs"));
 		const blob = await store.put(Buffer.from("image"));
 		const images = Array.from({ length: 48 }, () => ({

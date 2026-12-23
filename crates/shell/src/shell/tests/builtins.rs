@@ -101,8 +101,6 @@ async fn moreutils_builtins_are_registered_in_process() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
-	use std::os::unix::fs::PermissionsExt as _;
-
 	let tmp = std::env::temp_dir().join(format!("pi-sort-compress-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
 	let bin = tmp.join("bin");
@@ -118,8 +116,7 @@ async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
 		shell.display(),
 		quote_arg(cat.to_str().expect("utf8 cat path"))
 	);
-	std::fs::write(&shim, shim_source).expect("write shim");
-	std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("chmod shim");
+	crate::testkit::program::write(&shim, &shim_source, 0o755);
 
 	// Enough distinct lines that the 1K buffer forces spilling through the
 	// compressor rather than sorting entirely in memory.
@@ -227,6 +224,47 @@ async fn uutils_mkdir_resolves_cwd_and_displays_operand() {
 	let out = std::fs::read_to_string(tmp.join("out.txt")).expect("out.txt");
 	assert!(out.contains("'rel'"), "verbose output missing operand `rel`: {out:?}");
 	assert!(!out.contains(tmp_str), "verbose output leaked absolute path: {out:?}");
+
+	let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A non-UTF-8 operand reaches a utility builtin as the bytes the shell
+/// expanded, not as U+FFFD (#21785). Linux only: APFS refuses non-UTF-8 names.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn utility_builtins_keep_non_utf8_operand_bytes() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tmp = std::env::temp_dir().join(format!("pi-nonutf8-argv-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&tmp);
+	std::fs::create_dir_all(&tmp).expect("temp dir");
+	let tmp_str = tmp.to_str().expect("utf8 temp path");
+
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+		extras:        None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	session
+		.run_test(format!("cd {}", quote_arg(tmp_str)), &TestStdio::null())
+		.await
+		.expect("set cwd");
+
+	let exec = session
+		.run_test("touch \"$(printf '\\377')\"", &TestStdio::null())
+		.await
+		.expect("run");
+	assert!(exec.status == 0, "exit {}", exit_code(&exec));
+
+	let entries: Vec<Vec<u8>> = std::fs::read_dir(&tmp)
+		.expect("read_dir")
+		.map(|entry| entry.expect("dir entry").file_name().as_bytes().to_vec())
+		.collect();
+	assert_eq!(entries, [vec![0xff]], "touch lost the 0xFF operand");
 
 	let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1820,14 +1858,13 @@ async fn umask_is_scoped_to_the_shell() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let dir = tempfile::tempdir().expect("temp dir");
 	let script = dir.path().join("plain-script");
-	std::fs::write(&script, "printf '%s|%s|%s\\n' \"$1\" \"$2\" \"$SCRIPT_TOKEN\"\nexit 23\n")
-		.expect("write executable text");
-	std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-		.expect("make script executable");
+	crate::testkit::program::write(
+		&script,
+		"printf '%s|%s|%s\\n' \"$1\" \"$2\" \"$SCRIPT_TOKEN\"\nexit 23\n",
+		0o700,
+	);
 	for invocation in ["./plain-script", "plain-script"] {
 		let (result, output) = execute_captured(format!(
 			"cd {} && SCRIPT_TOKEN=from-env PATH=\"$PWD:$PATH\" {invocation} 'two words' ';literal' \
@@ -1843,13 +1880,9 @@ async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn shebangless_background_script_with_fifo_stdin() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let dir = tempfile::tempdir().expect("temp dir");
 	let script = dir.path().join("s");
-	std::fs::write(&script, "echo hi; cat\n").expect("write script");
-	std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-		.expect("make script executable");
+	crate::testkit::program::write(&script, "echo hi; cat\n", 0o700);
 	std::fs::write(dir.path().join("input"), "data\n").expect("write input");
 	for (invocation, expected) in [
 		("./s < input & wait; echo status=$?", "hi\ndata\nstatus=0\n"),
@@ -1869,10 +1902,11 @@ async fn shebangless_background_script_with_fifo_stdin() {
 		assert_eq!(output, expected, "{invocation}");
 	}
 
+	// A child `sh` writes `s`, for the reason `crate::testkit::program` gives.
 	let dir = tempfile::tempdir().expect("acceptance temp dir");
 	let command = format!(
-		"cd {}; mkfifo f; printf 'echo hi; cat\\n' > s; chmod +x s; ./s < f & printf 'data\\n' > f; \
-		 wait; echo status=$?",
+		"cd {}; mkfifo f; /bin/sh -c \"printf 'echo hi; cat\\n' > s\"; chmod +x s; ./s < f & printf \
+		 'data\\n' > f; wait; echo status=$?",
 		quote_arg(dir.path().to_str().expect("utf8 path")),
 	);
 	let (result, output) =

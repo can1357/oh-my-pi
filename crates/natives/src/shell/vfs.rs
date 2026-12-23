@@ -47,7 +47,7 @@ use omp_vfs::{
 	ResolveMode, StatFs, SymlinkKind,
 };
 
-use super::changes::FileChangeSink;
+use super::{change_privacy::FileChangePrivacy, changes::FileChangeSink};
 
 /// Largest payload moved by one `read`/`write` round trip. Larger requests
 /// are served short, which every `Read`/`Write` caller already handles, and
@@ -455,11 +455,15 @@ pub struct ShellFilesystem {
 	/// paths reach `handler`. When false or absent, `handler` is a fully
 	/// injected filesystem and receives every path, host paths included.
 	pub native_local_paths: Option<bool>,
+	/// Host-private files and state directories excluded from change reports.
+	pub change_privacy:     Option<FileChangePrivacy>,
 	/// Called for each host text file a command changed itself: a builtin's
 	/// write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
-	/// target of a redirection, once the command is done with it. Only files
-	/// git would track are reported (in a work tree, not ignored), at most
-	/// 4 MiB each; what a spawned program writes on its own is not.
+	/// target of a redirection, once the command is done with it. Eligible
+	/// non-ignored host text files in Git worktrees are reported, at most
+	/// 4 MiB each. Spawned programs report writes through Linux syscall
+	/// tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+	/// exposed to interpreter hooks and cooperative commands such as ovnfs.
 	#[napi(ts_type = "(error: Error | null, change: ShellFileChange) => void")]
 	pub on_file_change:     Option<ShellFileChangeHandler>,
 	/// Called each time the run's work escalates: first `read` (a file read
@@ -485,7 +489,11 @@ impl ShellFilesystem {
 		if self.on_file_change.is_none() && self.on_access.is_none() {
 			return fs;
 		}
-		fs.with_change_sink(Arc::new(FileChangeSink::new(self.on_file_change, self.on_access)))
+		fs.with_change_sink(Arc::new(FileChangeSink::new(
+			self.on_file_change,
+			self.on_access,
+			self.change_privacy,
+		)))
 	}
 
 	/// Blocking facade for synchronous search workers: `filesystem`'s

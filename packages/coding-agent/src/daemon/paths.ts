@@ -15,6 +15,11 @@ export function daemonEndpoint(): string {
 	return ipcEndpoint(daemonDir(), "daemon");
 }
 
+/** Local endpoint for the daemon's shared file-touch broker. */
+export function daemonTouchEndpoint(): string {
+	return ipcEndpoint(daemonDir(), "touch");
+}
+
 /** The daemon's sqlite store. */
 export function daemonDbPath(): string {
 	return path.join(daemonDir(), "daemon.db");
@@ -37,6 +42,16 @@ export function daemonLockPath(): string {
  */
 export function daemonHandoverPath(): string {
 	return path.join(daemonDir(), "handover.json");
+}
+
+/** Shared claim of the client currently launching the daemon (`launch.ts`); its mtime dates the launch. */
+export function daemonLaunchClaimPath(): string {
+	return path.join(daemonDir(), "launch.claim");
+}
+
+/** Last failed daemon start, read by clients to back off spawning (`start-failure.ts`). */
+export function daemonStartFailurePath(): string {
+	return path.join(daemonDir(), "start-failure.json");
 }
 
 /** Output logs of one unit. */

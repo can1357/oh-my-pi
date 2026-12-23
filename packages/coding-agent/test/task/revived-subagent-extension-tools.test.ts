@@ -19,7 +19,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 
 const AGENT_ID = "ReviveTools";
 const MOCK_API_SOURCE = "test/revived-subagent-extension-tools";
-const workspace = useMockWorkspace("@omp-revive-ext-tools-", MOCK_API_SOURCE);
+const workspace = useMockWorkspace("omp-revive-ext-tools-", MOCK_API_SOURCE);
 
 /** Holds the extension's tool discovery open while set, as a slow MCP server start would. */
 let discoveryGate: (() => Promise<void>) | undefined;
@@ -110,7 +110,6 @@ async function spawnAndPark() {
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 	const settings = quietWorkerSettings({
-		"async.enabled": false,
 		"todo.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
 	});

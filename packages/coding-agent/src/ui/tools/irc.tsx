@@ -42,7 +42,10 @@ export function ircTitle(card: IrcMessage, theme: Theme): string {
 	}
 }
 
-/** One IRC message as a card. `expanded` is the transcript's expand state. */
+/**
+ * One IRC message as a card. `expanded` is the transcript's expand state. A note on the work around it:
+ * standing in Tern's transcript, it folds into the work run before it instead of splitting it.
+ */
 export function IrcMessageCard(props: { readonly message: IrcMessage; readonly expanded?: () => boolean }): JSXNode {
 	const card = props.message;
 	const body = card.body ?? "";
@@ -54,6 +57,7 @@ export function IrcMessageCard(props: { readonly message: IrcMessage; readonly e
 	return (
 		<card
 			role={`omp.irc.${card.kind}`}
+			chatPart="note"
 			tone="info"
 			head={() => [{ s: "toolTitle strong", t: ircTitle(card, currentTheme()) }, ...tail]}
 			collapsible={body.trim().length > 0}

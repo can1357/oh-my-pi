@@ -1,0 +1,27 @@
+# Robomp build recipes. The deployment selects when to run them and sets limits.
+
+[recipes.bun-install]
+command = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"]
+when_files = ["package.json"]
+
+[recipes.fix]
+command = ["bun", "run", "fix"]
+when_package_json_script = "fix"
+
+[recipes.check]
+command = ["bun", "run", "check"]
+when_package_json_script = "check"
+
+[recipes.test]
+command = ["bun", "run", "test"]
+when_package_json_script = "test"
+
+[recipes.build-omp-natives]
+command = ["bun", "--cwd=packages/natives", "run", "build"]
+
+[artifact_caches.omp-natives]
+recipe = "build-omp-natives"
+key_paths = ["crates", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "packages/natives"]
+output_dir = "packages/natives/native"
+required_globs = ["pi_natives.*.node"]
+required_files = ["index.d.ts", "index.js", "embedded-addon.js"]

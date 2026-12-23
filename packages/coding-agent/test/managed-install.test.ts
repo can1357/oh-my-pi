@@ -11,7 +11,7 @@ async function managed(dir: TempDir): Promise<string> {
 }
 
 it("recognizes a copied launcher only with a readable manager manifest", async () => {
-	using dir = TempDir.createSync("@omp-managed-install-");
+	using dir = TempDir.createSync("omp-managed-install-");
 	const copy = await managed(dir);
 	expect(await managedInstallName(copy)).toBe("Tern");
 	await Bun.write(dir.join("managed", "manager.json"), "{not json");
@@ -22,7 +22,7 @@ it("recognizes a copied launcher only with a readable manager manifest", async (
 });
 
 it.skipIf(process.platform === "win32")("follows launcher and engine links from outside the managed root", async () => {
-	using dir = TempDir.createSync("@omp-managed-links-");
+	using dir = TempDir.createSync("omp-managed-links-");
 	await managed(dir);
 	const launcher = dir.join("managed", "bin", "omp");
 	await Bun.write(dir.join("managed", "versions", "1.0.0"), "omp");

@@ -3,6 +3,7 @@ import { type AuthAccountPolicies, AuthStorage, SqliteAuthCredentialStore } from
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { parseClaudeUsagePayload } from "@oh-my-pi/pi-ai/usage/claude";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { oauthCredential } from "./helpers/uai1";
 
@@ -257,5 +258,111 @@ describe("accountPolicies reclaimAbovePct", () => {
 		setUsage(A, "b", 0.86, 0.1);
 		setUsage(A, "c", 0, 0.1);
 		expect(await next(auth, A, "S1")).toBe("b");
+	});
+});
+
+describe("accountPolicies on Anthropic Extra Usage", () => {
+	const A = "anthropic" as const;
+
+	/** Legacy `extra_usage` field in cents, as the usage endpoint sends it. */
+	const extraUsage = (usedUsd: number, limitUsd: number) => ({
+		is_enabled: true,
+		monthly_limit: Math.round(limitUsd * 100),
+		used_credits: Math.round(usedUsd * 100),
+	});
+
+	/** Store the report the usage endpoint would build from `payload` and the profile's zero-tier flag. */
+	function setPayload(accountId: string, payload: Record<string, unknown>, spendOnly: boolean): void {
+		const report = parseClaudeUsagePayload(payload, { accountId });
+		if (!report) throw new Error("expected a usage report");
+		report.metadata = { ...report.metadata, spendOnly };
+		usage.set(accountId, report);
+	}
+
+	/** A usage-billed seat (zero rate-limit tier): no windows, Extra Usage is its only quota. */
+	function setExtraOnly(accountId: string, usedUsd: number, limitUsd = 150): void {
+		setPayload(
+			accountId,
+			{ five_hour: null, seven_day: null, limits: [], extra_usage: extraUsage(usedUsd, limitUsd) },
+			true,
+		);
+	}
+
+	function blocks(auth: AuthStorage, accountId: string) {
+		const account = auth.oauth.accounts(A).find(entry => entry.accountId === accountId);
+		if (!account) throw new Error(`expected account ${accountId}`);
+		return auth.blocks.list([account.credentialId]);
+	}
+
+	const policies = (reservePct?: number): AuthAccountPolicies => [
+		{
+			provider: A,
+			account: { accountId: "seat" },
+			priority: 100,
+			...(reservePct === undefined ? {} : { reservePct }),
+		},
+		{ provider: A, account: { accountId: "max" }, priority: 0 },
+	];
+
+	const maxFirst: AuthAccountPolicies = [
+		{ provider: A, account: { accountId: "max" }, priority: 100, reservePct: 20 },
+		{ provider: A, account: { accountId: "other" }, priority: 0 },
+	];
+
+	test("moves a warm pin off a usage-billed seat once its Extra Usage enters the reserve", async () => {
+		const auth = await setup(A, policies(86.95), ["seat", "max"]);
+		setExtraOnly("seat", 4.9);
+		setUsage(A, "max", 0.1, 0.1);
+		expect(await next(auth, A, "S1")).toBe("seat");
+		await advance(auth, A, 10 * MIN);
+		setExtraOnly("seat", 25);
+		expect(await next(auth, A, "S1")).toBe("max");
+		expect(await next(auth, A, "S2")).toBe("max");
+	});
+
+	test("keeps a usage-billed seat outside its reserve", async () => {
+		const auth = await setup(A, policies(86.95), ["seat", "max"]);
+		setExtraOnly("seat", 15);
+		setUsage(A, "max", 0.1, 0.1);
+		expect(await next(auth, A, "S1")).toBe("seat");
+	});
+
+	test.each([
+		{
+			label: "with measured shared windows",
+			payload: {
+				five_hour: { utilization: 10, resets_at: new Date(Date.now() + 3 * HOUR).toISOString() },
+				seven_day: { utilization: 10, resets_at: new Date(Date.now() + 5 * 24 * HOUR).toISOString() },
+				extra_usage: extraUsage(95, 100),
+			},
+		},
+		{
+			// Buckets without utilization parse to no row; that is not a seat without windows.
+			label: "whose shared windows report no utilization",
+			payload: {
+				five_hour: { resets_at: new Date(Date.now() + 3 * HOUR).toISOString() },
+				seven_day: { resets_at: new Date(Date.now() + 5 * 24 * HOUR).toISOString() },
+				extra_usage: extraUsage(100, 100),
+			},
+		},
+		{
+			// A subscription with no running window declares both inactive, as a seat does.
+			label: "whose shared windows are dormant",
+			payload: { five_hour: null, seven_day: null, limits: [], extra_usage: extraUsage(100, 100) },
+		},
+	])("ignores the Extra Usage wallet of a subscription $label", async ({ payload }) => {
+		const auth = await setup(A, maxFirst, ["max", "other"]);
+		setPayload("max", payload, false);
+		setUsage(A, "other", 0.1, 0.1);
+		expect(await next(auth, A, "S1")).toBe("max");
+		expect(blocks(auth, "max")).toEqual([]);
+	});
+
+	test("blocks a usage-billed seat whose Extra Usage is exhausted without waiting for a 429", async () => {
+		const auth = await setup(A, policies(), ["seat", "max"]);
+		setExtraOnly("seat", 150.09);
+		setUsage(A, "max", 0.1, 0.1);
+		expect(await next(auth, A, "S1")).toBe("max");
+		expect(blocks(auth, "seat")).toEqual([expect.objectContaining({ blockedUntilMs: expect.any(Number) })]);
 	});
 });

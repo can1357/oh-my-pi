@@ -10,7 +10,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
-import { type CompleteOptions, callHostLlm, getHostLlmBackend } from "./llm-backends";
+import { callHostLlm, getHostLlmBackend } from "./llm-backends";
 import { envFlag, envInt, envString } from "../util/env";
 import {
 	getMnemopiRuntimeOptions,
@@ -19,16 +19,9 @@ import {
 	type MnemopiLlmCompletion,
 } from "./runtime-options";
 
-const ENV_MODEL_REPO = process.env.MNEMOPI_LLM_REPO ?? "";
 export interface RemoteLlmOptions {
 	fetch?: FetchImpl;
 }
-
-const ENV_MODEL_FILE = process.env.MNEMOPI_LLM_FILE ?? "";
-export const DEFAULT_MODEL_REPO =
-	ENV_MODEL_REPO !== "" && ENV_MODEL_FILE !== "" ? ENV_MODEL_REPO : "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF";
-export const DEFAULT_MODEL_FILE =
-	ENV_MODEL_REPO !== "" && ENV_MODEL_FILE !== "" ? ENV_MODEL_FILE : "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf";
 
 function activeLlmOptions() {
 	return getMnemopiRuntimeOptions()?.llm;
@@ -70,10 +63,6 @@ function llmMaxTokens(): number {
 	return envInt("MNEMOPI_LLM_MAX_TOKENS", 2048);
 }
 
-function llmContextTokens(): number {
-	return envInt("MNEMOPI_LLM_N_CTX", 2048);
-}
-
 function hostLlmEnabled(): boolean {
 	if (activeCustomCompletion() !== undefined || activePiAiModel() !== undefined) {
 		return false;
@@ -83,10 +72,6 @@ function hostLlmEnabled(): boolean {
 		return false;
 	}
 	return envFlag("MNEMOPI_HOST_LLM_ENABLED", false);
-}
-
-function hostLlmContextTokens(): number {
-	return envInt("MNEMOPI_HOST_LLM_N_CTX", 32000);
 }
 
 function llmBaseUrl(): string {
@@ -111,45 +96,6 @@ function llmApiKey(): ApiKey {
 		return active.apiKey;
 	}
 	return envString("MNEMOPI_LLM_API_KEY");
-}
-
-function sleepPrompt(): string {
-	return envString("MNEMOPI_SLEEP_PROMPT").trim();
-}
-
-function memoryLines(memories: readonly string[]): string {
-	return memories
-		.filter(Boolean)
-		.map(memory => `- ${memory}`)
-		.join("\n");
-}
-
-function formatSleepPrompt(memories: readonly string[], source = ""): string | null {
-	const override = getMnemopiRuntimeOptions()?.llm?.consolidationPrompt;
-	const template = override !== undefined && override !== "" ? override : sleepPrompt();
-	if (template === "") {
-		return null;
-	}
-
-	let rendered = template;
-	rendered = rendered.split("{source}").join(source);
-	rendered = rendered.split("{memories}").join(memoryLines(memories));
-	rendered = rendered.split("{memory_count}").join(String(memories.filter(Boolean).length));
-	return rendered;
-}
-
-export function buildPrompt(memories: readonly string[], source = ""): string {
-	const custom = formatSleepPrompt(memories, source);
-	if (custom !== null) {
-		return custom;
-	}
-
-	let header =
-		"Summarize the following memories into 1-3 concise sentences. Preserve facts, names, preferences, and decisions. Discard fluff.";
-	if (source !== "") {
-		header += ` Source: ${source}.`;
-	}
-	return `/no_think\n${header}\n\n${memoryLines(memories)}\n\nSummary:`;
 }
 
 export async function callConfiguredCompletion(
@@ -202,33 +148,12 @@ function assistantText(message: AssistantMessage): string {
 		.join("\n");
 }
 
-export function buildHostPrompt(memories: readonly string[], source = ""): string {
-	const custom = formatSleepPrompt(memories, source);
-	if (custom !== null) {
-		return custom;
-	}
-
-	let header =
-		"Summarize the following memories into 1-3 concise sentences. Preserve facts, names, preferences, and decisions. Discard fluff.";
-	if (source !== "") {
-		header += ` Source: ${source}.`;
-	}
-	return `${header}\n\n${memoryLines(memories)}`;
-}
-
 function hostBackendWillHandleCall(): boolean {
 	return llmEnabled() && hostLlmEnabled() && getHostLlmBackend() !== null;
 }
 
 export function configuredLlmWillHandleCall(): boolean {
 	return llmEnabled() && (activeCustomCompletion() !== undefined || activePiAiModel() !== undefined);
-}
-
-async function tryHostLlm(prompt: string, maxTokens: number, temperature: number): Promise<[boolean, string | null]> {
-	if (!hostBackendWillHandleCall()) {
-		return [false, null];
-	}
-	return [true, await callHostLlmText(prompt, maxTokens, temperature)];
 }
 
 /** The host LLM's trimmed answer (provider/model from the environment), or null when empty; shared by host-first callers. */
@@ -256,57 +181,6 @@ export function cleanOutput(text: string): string {
 		.replace(/^Source:.*?\n/im, "")
 		.replace(/^\s*[-*]\s.*\n/gm, "")
 		.trim();
-}
-
-function estimateTokens(text: string): number {
-	return Math.max(1, Math.floor(text.length / 4));
-}
-
-function promptTokenBudget(): number {
-	const overhead = 80;
-	const nCtx = hostBackendWillHandleCall() ? hostLlmContextTokens() : llmContextTokens();
-	const outputReserve = Math.min(llmMaxTokens(), Math.max(128, Math.floor(nCtx / 4)));
-	const safetyMargin = Math.floor(nCtx * 0.2);
-	return Math.max(64, nCtx - overhead - outputReserve - safetyMargin);
-}
-
-export function chunkMemoriesByBudget(memories: readonly string[], source = ""): string[][] {
-	if (memories.length === 0) {
-		return [];
-	}
-
-	const budget = promptTokenBudget();
-	const chunks: string[][] = [];
-	let currentChunk: string[] = [];
-	let currentTokens = 0;
-
-	let header =
-		"Summarize the following memories into 1-3 concise sentences. Preserve facts, names, preferences, and decisions. Discard fluff.";
-	if (source !== "") {
-		header += ` Source: ${source}.`;
-	}
-	const headerTokens = estimateTokens(`${header}\n\n`);
-	const formatOverhead = estimateTokens("- \n");
-	const available = budget - headerTokens;
-
-	for (const memory of memories) {
-		const memTokens = estimateTokens(memory) + formatOverhead;
-		if (memTokens > budget) {
-			continue;
-		}
-		if (currentTokens + memTokens > available && currentChunk.length > 0) {
-			chunks.push(currentChunk);
-			currentChunk = [];
-			currentTokens = 0;
-		}
-		currentChunk.push(memory);
-		currentTokens += memTokens;
-	}
-
-	if (currentChunk.length > 0) {
-		chunks.push(currentChunk);
-	}
-	return chunks;
 }
 
 export function llmAvailable(): boolean {
@@ -375,102 +249,6 @@ export async function callRemoteLlm(
 	}
 }
 
-export function localGgufAvailable(): false {
-	return false;
-}
-
 export async function callLocalLlm(_prompt: string): Promise<string | null> {
 	return null;
-}
-
-async function summarizeChunk(
-	memories: readonly string[],
-	source = "",
-	options: RemoteLlmOptions = {},
-): Promise<string | null> {
-	const hostPrompt = buildHostPrompt(memories, source);
-	const prompt = buildPrompt(memories, source);
-	if (configuredLlmWillHandleCall()) {
-		const raw = await callConfiguredCompletion(hostPrompt, 0.3, { maxTokens: llmMaxTokens() });
-		if (raw === null) {
-			return null;
-		}
-		const cleaned = cleanOutput(raw);
-		return cleaned === "" ? null : cleaned;
-	}
-	const [attempted, hostText] = await tryHostLlm(hostPrompt, llmMaxTokens(), 0.3);
-	if (attempted) {
-		if (hostText !== null) {
-			return hostText;
-		}
-		const raw = await callLocalLlm(prompt);
-		if (raw !== null) {
-			const cleaned = cleanOutput(raw);
-			return cleaned === "" ? null : cleaned;
-		}
-		return null;
-	}
-
-	if (llmEnabled() && llmBaseUrl() !== "" && !envFlag("MNEMOPI_FORCE_LOCAL", false)) {
-		const raw = await callRemoteLlm(prompt, 0.3, options);
-		if (raw !== null) {
-			const cleaned = cleanOutput(raw);
-			return cleaned === "" ? null : cleaned;
-		}
-	}
-
-	const raw = await callLocalLlm(prompt);
-	if (raw !== null) {
-		const cleaned = cleanOutput(raw);
-		return cleaned === "" ? null : cleaned;
-	}
-	return null;
-}
-
-export async function summarizeMemories(
-	memories: readonly string[],
-	source = "",
-	options: RemoteLlmOptions = {},
-): Promise<string | null> {
-	if (memories.length === 0) {
-		return null;
-	}
-
-	const chunks = chunkMemoriesByBudget(memories, source);
-	const chunkSummaries: string[] = [];
-	for (const chunk of chunks) {
-		const summary = await summarizeChunk(chunk, source, options);
-		if (summary !== null) {
-			chunkSummaries.push(summary);
-		}
-	}
-
-	if (chunkSummaries.length === 0) {
-		return null;
-	}
-	if (chunkSummaries.length > 1) {
-		const final = await summarizeChunk(chunkSummaries, `${source} [chunked ${chunks.length} parts]`, options);
-		return final ?? chunkSummaries[0] ?? null;
-	}
-	return chunkSummaries[0] ?? null;
-}
-
-export async function complete(
-	prompt: string,
-	temperature = 0.3,
-	options: CompleteOptions = {},
-): Promise<string | null> {
-	if (configuredLlmWillHandleCall()) {
-		const raw = await callConfiguredCompletion(prompt, temperature, { maxTokens: llmMaxTokens() });
-		return raw === null ? null : cleanOutput(raw) || null;
-	}
-	const [attempted, hostText] = await tryHostLlm(prompt, llmMaxTokens(), temperature);
-	if (attempted) {
-		return hostText;
-	}
-	if (llmEnabled() && llmBaseUrl() !== "" && !envFlag("MNEMOPI_FORCE_LOCAL", false)) {
-		const remote = await callRemoteLlm(prompt, temperature, options);
-		return remote === null ? null : cleanOutput(remote) || null;
-	}
-	return callLocalLlm(prompt);
 }

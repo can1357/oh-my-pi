@@ -44,7 +44,7 @@ describe("runInteractiveBashPty", () => {
 	let tempDir: TempDir;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-bash-pty-env-");
+		tempDir = TempDir.createSync("omp-bash-pty-env-");
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	});

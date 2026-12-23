@@ -23,7 +23,7 @@ function makeToolSession(...tools: AgentTool[]): ToolSession {
 	return {
 		cwd: process.cwd(),
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false }),
+		settings: Settings.isolated(),
 		taskDepth: 0,
 		enableLsp: false,
 		getSessionFile: () => null,
@@ -154,6 +154,31 @@ it.each([
 	const result = await resultPromise;
 	expect(result.cancelled).toBe(true);
 	expect(result.exitCode).toBeUndefined();
+});
+
+it("keeps an external abort deferred until every overlapping deferred phase resumes", async () => {
+	// Regression: the first resume released the abort while a concurrent `agent()` was still mid-merge.
+	const abortController = new AbortController();
+	const signalAfterFirstResume = Promise.withResolvers<boolean>();
+	const signalAfterSecondResume = Promise.withResolvers<boolean>();
+	const resultPromise = runKernel(
+		async (_code, options) => {
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
+			abortController.abort(new Error("external interrupt"));
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
+			signalAfterFirstResume.resolve(options.signal?.aborted ?? false);
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
+			signalAfterSecondResume.resolve(options.signal?.aborted ?? false);
+			return { status: "ok", cancelled: false, timedOut: false };
+		},
+		{ signal: abortController.signal },
+		"await asyncio.gather(agent('a'), agent('b'))",
+	);
+
+	expect(await signalAfterFirstResume.promise).toBe(false);
+	expect(await signalAfterSecondResume.promise).toBe(true);
+	expect((await resultPromise).cancelled).toBe(true);
 });
 
 it("hands the tool bridge the unshielded signal so a deferred phase still cancels subagents", async () => {

@@ -187,11 +187,6 @@ export function formatSignedCost(value: number): string {
 	return value < 0 ? `−${formatCost(-value)}` : formatCost(value);
 }
 
-/** A relative change as a signed percentage (`+12%`, `−3.5%`), `–` when undefined. */
-export function formatSignedShare(value: number | null): string {
-	return value !== null && value > 0 ? `+${formatShare(value)}` : formatShare(value);
-}
-
 /** An estimate's 90% interval as `lo–hi`, empty when it has none. */
 export function formatInterval(estimate: SpotlightEstimate, format: (value: number) => string): string {
 	return estimate.lo === null || estimate.hi === null ? "" : `${format(estimate.lo)}–${format(estimate.hi)}`;

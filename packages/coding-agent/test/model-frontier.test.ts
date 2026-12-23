@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	buildBrowserItems,
 	type ModelBrowserItem,
+	type ModelBrowserRoleInfo,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import {
+	frontierChart,
 	frontierModels,
 	frontierPoints,
 	frontierPointIds,
@@ -133,10 +136,20 @@ describe("frontierModels", () => {
 		expect(keys("amazon-bedrock/us.deepseek.r1-v1:0", "deepinfra/deepseek-ai/deepseek-r1")).toEqual(["deepseek-r1"]);
 		expect(keys("relay/deepseek-v4-pro-20260423-thinking", "deepseek/deepseek-v4-pro")).toEqual(["deepseek-v4-pro"]);
 		expect(keys("openrouter/openai/gpt-5.5:batch", "openai/gpt-5.5")).toEqual(["gpt-5-5"]);
+		expect(keys("openrouter/qwen/qwen4-35b-a3b:tee", "openrouter/qwen/qwen4-35b-a3b")).toEqual(["qwen4-35b-a3b"]);
+		expect(keys("chutes/Qwen/Qwen3.8-27B-TEE", "openrouter/qwen/qwen3.8-27b")).toEqual(["qwen3-8-27b"]);
+		expect(
+			keys(
+				"google-vertex/deepseek-ai/deepseek-v4.1-flash-1017-maas",
+				"deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+			),
+		).toEqual(["deepseek-v4-1-flash"]);
 		// The taxonomy reads `kimi-k2-thinking` as K2's thinking variant on some hosts only: it folds on every host.
 		expect(keys("openrouter/moonshotai/kimi-k2-thinking", "moonshot/kimi-k2-thinking")).toEqual(["kimi-k2"]);
 		// Snapshots fold, version-numbered siblings do not.
 		expect(keys("x/deepseek-v3", "x/deepseek-v4")).toEqual(["deepseek-v3", "deepseek-v4"]);
+		// A reference-only marker outside the frontier-fold set names a distinct model.
+		expect(keys("perplexity/sonar-pro-search", "perplexity/sonar-pro")).toEqual(["sonar-pro-search", "sonar-pro"]);
 	});
 
 	test("models without a priced route or an Int are left out; a free route borrows the list price", () => {
@@ -162,30 +175,6 @@ describe("frontierModels", () => {
 		);
 		expect(point!.price).toBeCloseTo(0.35);
 	});
-
-	test("tag ties go to the model better on the other axes", () => {
-		const points = frontierModels(
-			items(
-				model("a/alpha-1", { input: 4, output: 4, int: 70, tps: 100 }),
-				model("a/beta-1", { input: 2, output: 2, int: 70, tps: 100 }),
-				model("a/gamma-1", { input: 2, output: 2, int: 40, tps: 100 }),
-			),
-		);
-		const tags = Object.fromEntries(points.map(point => [point.id, point.tags]));
-		expect(tags).toEqual({
-			"a/alpha-1": [],
-			// Smartest tie (70) → cheaper; cheapest tie ($2) → smarter; fastest tie → smarter, then cheaper.
-			"a/beta-1": ["smartest", "cheapest", "fastest"],
-			"a/gamma-1": [],
-		});
-		expect(frontierPoints(points)[1]).toMatchObject({ tag: "smartest · cheapest · fastest", tone: "accent" });
-	});
-
-	test("no fastest tag without any speed", () => {
-		const points = frontierModels(items(model("a/alpha-1", { input: 1, output: 1, int: 50 })));
-		expect(points[0]!.tags).toEqual(["smartest", "cheapest"]);
-		expect(frontierPoints(points)[0]!.size).toBeUndefined();
-	});
 });
 
 test("families past the chart's colors join Other, largest families first", () => {
@@ -200,11 +189,15 @@ test("families past the chart's colors join Other, largest families first", () =
 		int: 50,
 		providers: ["p"],
 		routes: [`p/m${index}`],
-		tags: [],
 	}));
 	const groups = frontierPoints(models).map(point => point.group);
 	expect(groups).toEqual(["f0", "f0", "f0", "f1", "f1", "f10", "f2", "f3", "f4", "f5", "f6", "f7", "Other", "Other"]);
 	expect(new Set(groups).size).toBe(10);
+	// A role holder leads as Assigned and takes a color from the families, so groups still fit the palette.
+	const roles = new Map([["p/m5", { assigned: ["default"], auto: [] }]]);
+	const withRole = frontierPoints(models, roles).map(point => point.group);
+	expect(withRole[0]).toBe("Assigned");
+	expect(new Set(withRole).size).toBe(10);
 });
 
 test("frontierPointIds maps any route of a model to its point", () => {
@@ -217,4 +210,42 @@ test("frontierPointIds maps any route of a model to its point", () => {
 	const ids = frontierPointIds(points);
 	expect(ids.get("openrouter/anthropic/claude-opus-4.5")).toBe("anthropic/claude-opus-4-5");
 	expect(ids.get("openai/gpt-5.5")).toBeUndefined();
+});
+
+test("frontierChart colors a model holding a configured role through any route; auto roles stay in the tooltip", () => {
+	const opusDirect = model("anthropic/claude-opus-4-5", { input: 5, output: 25, int: 70 });
+	const opusRouter = model("openrouter/anthropic/claude-opus-4.5", { input: 5, output: 25, int: 70 });
+	const haiku = model("anthropic/claude-haiku-4-5", { input: 1, output: 5, int: 40 });
+	const info = (name: string, hidden = false): ModelBrowserRoleInfo => ({
+		name,
+		hidden,
+		section: "chat",
+		accepts: () => true,
+	});
+	const roleInfo: Record<string, ModelBrowserRoleInfo> = {
+		default: info("Default"),
+		slow: info("Slow"),
+		smol: info("Smol"),
+		secret: info("Secret", true),
+	};
+	const { points } = frontierChart(
+		items(opusDirect, opusRouter, haiku),
+		{ modelPerf: new Map(), modelProviderOrder: [], getRoleInfo: role => roleInfo[role]! },
+		{
+			default: { model: opusDirect, thinkingLevel: ThinkingLevel.High, autoSelected: false },
+			slow: { model: opusRouter, thinkingLevel: ThinkingLevel.High, autoSelected: false },
+			secret: { model: opusDirect, thinkingLevel: ThinkingLevel.High, autoSelected: false },
+			smol: { model: haiku, thinkingLevel: ThinkingLevel.Low, autoSelected: true },
+		},
+	);
+	const opus = points.find(point => point.id === "anthropic/claude-opus-4-5")!;
+	// A configured role holder leads in the role group (the chart's first color); the tooltip names its roles.
+	expect(points[0]).toBe(opus);
+	expect(opus.group).toBe("Assigned");
+	expect(opus.title).toContain("role default, slow");
+	expect(opus.title).not.toContain("secret");
+	const cheap = points.find(point => point.id === "anthropic/claude-haiku-4-5")!;
+	// Only an auto-selected role: the family keeps the dot, the role shows in the tooltip.
+	expect(cheap.group).not.toBe("Assigned");
+	expect(cheap.title).toContain("auto smol");
 });

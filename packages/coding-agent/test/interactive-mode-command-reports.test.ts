@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { cfgSnapcompactSystemPrompt } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import * as snapcompact from "@oh-my-pi/snapcompact";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 /** Whether `node` is `root` or inside it. */
@@ -97,9 +100,9 @@ describe("InteractiveMode command reports", () => {
 		expect(mode.shell.focused()).toBe(mode.composer.field);
 	});
 
-	it("closes an open native report sheet when the transcript is reset for another session", () => {
+	it("closes an open native report sheet when the transcript is reset for another session", async () => {
 		goNative();
-		h.mode.handleContextCommand();
+		await h.mode.handleContextCommand();
 		expect(h.mode.shell.overlays.open()).toBe(true);
 
 		h.mode.resetTranscript();
@@ -107,4 +110,31 @@ describe("InteractiveMode command reports", () => {
 		expect(h.mode.shell.overlays.open()).toBe(false);
 		expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
 	});
+
+	it.each(["history", "transcript reset"])(
+		"opens a context report after font resolution only if no reset intervened: %s",
+		async change => {
+			goNative();
+			const { mode, session } = h;
+			cfgSnapcompactSystemPrompt.override(session.settings, "all");
+			const entered = Promise.withResolvers<void>();
+			const frames = Promise.withResolvers<number>();
+			vi.spyOn(snapcompact, "frames").mockImplementation(() => {
+				entered.resolve();
+				return frames.promise;
+			});
+
+			const pending = mode.handleContextCommand();
+			try {
+				await withTimeout(entered.promise, 2000, "context report did not begin resolving a font");
+				if (change === "history") session.agent.appendMessage({ role: "user", content: "New turn", timestamp: 0 });
+				else mode.resetTranscript();
+			} finally {
+				frames.resolve(1);
+				await pending;
+			}
+
+			expect(mode.shell.overlays.open()).toBe(change === "history");
+		},
+	);
 });

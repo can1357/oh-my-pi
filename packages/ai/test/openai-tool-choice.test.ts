@@ -157,6 +157,31 @@ describe("string-only tool_choice hosts", () => {
 	});
 });
 
+describe("mlx-lm endpoint type", () => {
+	// mlx_lm.server never reads `tool_choice`; a forced choice would be ignored silently.
+	it("sends no tool_choice, forced or named, and keeps every tool", async () => {
+		const m = buildModel({
+			id: "qwen3-coder-30b",
+			name: "qwen3-coder-30b",
+			api: "openai-completions",
+			provider: "mac-studio",
+			providerType: "mlx-lm",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 32_768,
+		} satisfies ModelSpec<"openai-completions">);
+		const choices: ToolChoice[] = [forceTodo, "required"];
+		for (const toolChoice of choices) {
+			const body = await completions(m, multiToolContext, { toolChoice });
+			expect(toolNames(body)).toEqual(["todo", "resolve"]);
+			expect(body.tool_choice).toBeUndefined();
+		}
+	});
+});
+
 describe("OpenCode Go tool_choice compatibility", () => {
 	const echoContext = contextWith([echoTool], [userMessage("call echo")]);
 

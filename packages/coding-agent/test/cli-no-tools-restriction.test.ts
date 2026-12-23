@@ -46,7 +46,7 @@ describe("--no-tools", () => {
 	let authStorage: AuthStorage;
 	let session: AgentSession | undefined;
 	beforeAll(async () => {
-		tempDir = await TempDir.create("@cli-no-tools-");
+		tempDir = await TempDir.create("cli-no-tools-");
 		authStorage = createInMemoryAuthStorage();
 	});
 	afterAll(async () => {

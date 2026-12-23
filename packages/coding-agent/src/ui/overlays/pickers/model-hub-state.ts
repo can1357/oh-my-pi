@@ -26,8 +26,12 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
-import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import {
+	providerAccessOff,
+	providerDisplayName,
+	providerManageUrl,
+	providerRequiredScope,
+} from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	buildSessionModelScope,
 	CHAT_MODEL_ROLE_IDS,
@@ -38,6 +42,7 @@ import {
 	type RoleAssignments,
 	scopedRolePool,
 } from "../../../modes/view-model/overlays/model-browser";
+import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
 	ModelHubCallbacks,
 	ModelHubOptions,
@@ -46,7 +51,7 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import { AUTO_THINKING, canTurnThinkingOff, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -232,6 +237,10 @@ export class ModelHubState {
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
 	#candidateItems: ModelBrowserItem[] = [];
+	/** The scope's rows on the current kind tab, before the query: what the frontier chart plots. */
+	#listedItems: ModelBrowserItem[] = [];
+	/** The frontier chart over `#listedItems`, rebuilt when they or the role assignments change. */
+	#frontier: { items: readonly ModelBrowserItem[]; roles: RoleAssignments; chart: FrontierChart } | undefined;
 	#modelKindTab: "all" | ModelKind = "all";
 	#roleTab: RoleTab = "all";
 	#configError: string | undefined;
@@ -266,9 +275,11 @@ export class ModelHubState {
 	#refreshingProviders = new Set<string>();
 	#scheduledRefreshes = new Map<string, Timer>();
 	#pendingCredentialRefreshes = new Set<string>();
-	#currentSelector: string | undefined;
+	readonly #currentSelector: ModelHubOptions["currentSelector"];
 	/** The opening freshness check is in flight (an empty scope shows as loading). */
 	#catalogRefreshing = false;
+	/** Stops following landings; set while the opening freshness check runs. */
+	#stopFollowing: (() => void) | undefined;
 
 	constructor(
 		source: ModelHubSource,
@@ -304,15 +315,20 @@ export class ModelHubState {
 		// An explicit --models scope does not depend on catalog freshness.
 		if (this.#scopedModels.length === 0) {
 			this.#catalogRefreshing = true;
+			const showError = (error: unknown): void => {
+				this.#configError = errorMessage(error);
+				this.#bump();
+			};
+			// Each provider's models show as they land, not once the slowest one answered.
+			this.#stopFollowing = this.registry.onCatalogLanded(() => void this.#afterRegistryRefresh().catch(showError));
 			this.registry
 				.refreshIfStale()
 				.then(changed => {
 					if (changed) return this.#afterRegistryRefresh();
 				})
-				.catch(error => {
-					this.#configError = errorMessage(error);
-				})
+				.catch(showError)
 				.finally(() => {
+					this.#stopFollowing?.();
 					this.#catalogRefreshing = false;
 					this.#bump();
 				});
@@ -322,6 +338,7 @@ export class ModelHubState {
 	/** Cancel pending provider refreshes (the host calls this when the hub closes). */
 	dispose(): void {
 		this.#disposed = true;
+		this.#stopFollowing?.();
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
 		this.#refreshingProviders.clear();
@@ -409,7 +426,7 @@ export class ModelHubState {
 	}
 
 	get currentSelector(): string | undefined {
-		return this.#currentSelector;
+		return this.#currentSelector?.();
 	}
 
 	get catalogRefreshing(): boolean {
@@ -455,6 +472,25 @@ export class ModelHubState {
 	isBrowserView(entry: SidebarEntry): boolean {
 		if (this.#assigning !== null) return true;
 		return entry.kind === "recent" || entry.kind === "all" || (entry.kind === "provider" && !entry.locked);
+	}
+
+	/** The frontier chart over the listed models: one point per model with an Int score and a price. */
+	frontierChart(): FrontierChart {
+		const items = this.#listedItems;
+		const roles = this.#roles;
+		if (this.#frontier?.items !== items || this.#frontier.roles !== roles)
+			this.#frontier = { items, roles, chart: frontierChart(items, this.source, roles) };
+		return this.#frontier.chart;
+	}
+
+	/** A click on a frontier point: select the first of its model's routes the list shows (the query may hide some). */
+	selectFrontierPoint(pointId: string): void {
+		batch(() => {
+			if (this.#assignmentPending || this.#strip || !this.isBrowserView(this.activeEntry())) return;
+			const routes = this.frontierChart().routes.get(pointId) ?? [];
+			if (routes.some(route => this.browser.routePickerItem(route, false))) this.#focus = "list";
+			this.#bump();
+		});
 	}
 
 	visibleRoleIds(): string[] {
@@ -524,11 +560,12 @@ export class ModelHubState {
 	/** Thinking levels a role assignment can apply to `model` (none when it does not reason). */
 	thinkingOptionsFor(model: Model): ConfiguredThinkingLevel[] {
 		if (!model.reasoning) return [];
-		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ThinkingLevel.Off, ...getSupportedEfforts(model)];
-		return [ThinkingLevel.Inherit, ThinkingLevel.Off, AUTO_THINKING, ...getSupportedEfforts(model)];
+		const off = canTurnThinkingOff(model) ? [ThinkingLevel.Off] : [];
+		if (model.thinking?.unverified) return [ThinkingLevel.Inherit, ...off, ...getSupportedEfforts(model)];
+		return [ThinkingLevel.Inherit, ...off, AUTO_THINKING, ...getSupportedEfforts(model)];
 	}
 
-	/** What `t` on a role row edits: the role's model in its persisted scope; undefined when inert. */
+	/** `t` edits the effective model, except in project mode where it targets the persisted scope. */
 	roleThinkingTarget(role: string): { item: ModelBrowserItem; scope?: ModelRoleSelectionScope } | undefined {
 		const assignment = this.#roles[role];
 		if (!assignment) return undefined;
@@ -749,10 +786,7 @@ export class ModelHubState {
 		const providerEntryOf = (providerId: string, isLocked: boolean): SidebarEntry => ({
 			id: `provider:${providerId}`,
 			kind: "provider",
-			// A locked provider has no linked account yet, so only unlocked ones take the connected name.
-			label: isLocked
-				? providerId
-				: `${connectedProviderName(providerId)}${this.accessOff(providerId) ? " (off)" : ""}`,
+			label: `${providerDisplayName(providerId)}${!isLocked && this.accessOff(providerId) ? " (off)" : ""}`,
 			providerId,
 			locked: isLocked,
 			...(isLocked ? {} : { annotation: String(available.get(providerId) ?? 0) }),
@@ -891,11 +925,11 @@ export class ModelHubState {
 
 	#applyModelKind(): void {
 		const kind = this.#modelKindTab;
-		this.browser.setItems(
+		this.#listedItems =
 			kind === "all"
 				? [...this.#candidateItems]
-				: this.#candidateItems.filter(item => modelKind(item.model) === kind),
-		);
+				: this.#candidateItems.filter(item => modelKind(item.model) === kind);
+		this.browser.setItems(this.#listedItems);
 	}
 
 	/** The Roles rows: each visible role with its chain entries, then model-keyed chains. */
@@ -1122,7 +1156,7 @@ export class ModelHubState {
 		);
 	}
 
-	/** Persist `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
+	/** Assign `role → item` (keeping a still-supported thinking level), then offer its thinking levels. */
 	#assignRole(item: ModelBrowserItem, role: string, returnToRoles: boolean, scope?: ModelRoleSelectionScope): void {
 		if (this.source.modelRoleStorage === "project" && scope === undefined) {
 			this.#strip = {
@@ -1172,22 +1206,24 @@ export class ModelHubState {
 	/** The roles `item` can fill (in each storage scope), then its fallback chains. */
 	#openRoleStrip(item: ModelBrowserItem): void {
 		const chips: StripChip[] = [];
-		const scopedStorage = this.source.modelRoleStorage === "project";
-		const scopes: readonly ModelRoleSelectionScope[] = scopedStorage ? ["project", "global"] : ["global"];
+		const storage = this.source.modelRoleStorage;
+		const scopes: readonly (ModelRoleSelectionScope | undefined)[] =
+			storage === "project" ? ["project", "global"] : [storage === "global" ? "global" : undefined];
 		for (const role of this.visibleRoleIds()) {
 			const info = this.source.getRoleInfo(role);
 			if (!info.accepts(item.model)) continue;
 			const assignment = this.#roles[role];
+			const roleLabel = (info.tag ?? info.name ?? role).toLowerCase();
 			for (const scope of scopes) {
-				const model = scopedStorage
-					? this.#roleForScope(role, scope).model
-					: assignment && !assignment.autoSelected
-						? assignment.model
-						: undefined;
+				const model =
+					storage === "project" && scope
+						? this.#roleForScope(role, scope).model
+						: assignment && !assignment.autoSelected
+							? assignment.model
+							: undefined;
 				const here = !!model && model.provider === item.model.provider && model.id === item.model.id;
-				const roleLabel = (info.tag ?? info.name ?? role).toLowerCase();
 				chips.push({
-					label: scopedStorage ? `${scope} ${roleLabel}` : roleLabel,
+					label: storage === "global" ? roleLabel : `${scope ?? "session"} ${roleLabel}`,
 					role,
 					scope,
 					action: here ? "unassign" : "assign",
@@ -1269,7 +1305,7 @@ export class ModelHubState {
 		if (!resolved) return;
 		const options: ConfiguredThinkingLevel[] = [
 			ThinkingLevel.Inherit,
-			ThinkingLevel.Off,
+			...(canTurnThinkingOff(resolved.item.model) ? [ThinkingLevel.Off] : []),
 			...getSupportedEfforts(resolved.item.model),
 		];
 		const current =

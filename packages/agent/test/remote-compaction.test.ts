@@ -6,6 +6,7 @@ import {
 	compact,
 	createCustomMessage,
 	DEFAULT_COMPACTION_SETTINGS,
+	defaultConvertToLlm,
 	NativeCompactionError,
 	prepareCompaction,
 	type SessionEntry,
@@ -29,7 +30,13 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
-import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import {
+	buildTransformedCodexRequestBody,
+	type OpenAICodexCompactionBody,
+} from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { extractOpenAIWireCacheRoot, freezeOpenAIWirePrefix } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
+import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
 	AssistantMessage,
@@ -122,8 +129,26 @@ function userInput(text = "real user"): Record<string, unknown> {
 
 const INPUT = [userInput("hi")];
 
+/** A normal-turn body with top-level instructions, as the Responses serializer emits for proxies. */
+function turnBody(
+	model: Model,
+	input: unknown[],
+	instructions: string,
+	context?: { sessionId?: string; promptCacheKey?: string },
+): OpenAICodexCompactionBody {
+	const promptCacheKey = getOpenAIPromptCacheKey(context);
+	return {
+		model: model.id,
+		input,
+		instructions,
+		stream: true,
+		store: false,
+		...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+	};
+}
+
 function v2Request(model: Model, context?: { sessionId?: string; promptCacheKey?: string }) {
-	return buildCompactionV2Request(model, [userInput()], "instructions", context);
+	return buildCompactionV2Request(model, turnBody(model, [userInput()], "instructions", context), context);
 }
 
 function sseResponse(events: Array<Record<string, unknown>>): Response {
@@ -242,7 +267,7 @@ async function compactBothProtocols(model: Model, apiKey: string, fetch: FetchIm
 	await requestCompactionV2Streaming(
 		model,
 		apiKey,
-		buildCompactionV2Request(model, INPUT, "instructions"),
+		buildCompactionV2Request(model, turnBody(model, INPUT, "instructions")),
 		undefined,
 		{ fetch },
 	);
@@ -623,6 +648,40 @@ describe("buildOpenAiNativeHistory", () => {
 		]);
 		expect(JSON.stringify(items[0]?.content)).toContain("</thinking");
 	});
+
+	test("skips Chat Completions opaque reasoning envelopes when building Responses compaction history", () => {
+		const copilotModel: Model = {
+			...makeOpenAiModel({
+				id: "gemini-4-neon",
+				provider: "github-copilot",
+				baseUrl: "https://api.githubcopilot.com",
+				remoteCompaction: { enabled: true, api: "openai-responses" },
+			}),
+			api: "openai-completions",
+		};
+		const assistant: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{
+					type: "thinking",
+					thinking: "Check the file.",
+					thinkingSignature: JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state" }),
+				},
+				{ type: "text", text: "Done." },
+			],
+			timestamp: Date.now(),
+			provider: copilotModel.provider,
+			model: copilotModel.id,
+			api: copilotModel.api,
+			usage: ZERO_USAGE,
+			stopReason: "stop",
+		};
+
+		const items = buildOpenAiNativeHistory([assistant], copilotModel);
+		expect(items).toHaveLength(1);
+		expect(items[0]).toMatchObject({ type: "message", role: "assistant" });
+		expect(items.every(item => typeof item.type === "string")).toBe(true);
+	});
 });
 
 describe("buildOpenAiNativeHistory call-id tracking", () => {
@@ -947,6 +1006,16 @@ describe("remote compaction input forwarding", () => {
 			[0],
 		],
 		[
+			"keeps tool and effort updates while fitting the tool output immediately before them",
+			[
+				output("call_1", "large tool output".repeat(1_000)),
+				{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+			],
+			1_000,
+			[0],
+		],
+		[
 			"scans past a synthetic tool-image attachment to rewrite its output",
 			[
 				output("call_1", "large tool output".repeat(1_000)),
@@ -1005,6 +1074,18 @@ describe("remote compaction input forwarding", () => {
 		expect(input).toEqual(original);
 	});
 
+	test("does not trim an earlier tool result across a user message and a tool update", () => {
+		const input = [
+			output("call_1", "large tool output".repeat(1_000)),
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "next" }] },
+			{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }] },
+		];
+		const result = trim(input, 1_000);
+		expect(result.fits).toBe(false);
+		expect(result.rewrittenOutputs).toBe(0);
+		expect(result.input).toEqual(input);
+	});
+
 	test("keeps the original input when trailing rewrites cannot make the request fit", () => {
 		const input = [
 			{ type: "function_call", call_id: "call_1", name: "read", arguments: "{}" },
@@ -1055,6 +1136,1380 @@ describe("remote compaction input forwarding", () => {
 });
 
 describe("requestCompactionV2Streaming", () => {
+	test.each([
+		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true, sharedHead: false },
+		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false, sharedHead: false },
+		// OpenAI's own endpoint takes explicit breakpoints: the static system prompt closes the shared cache head.
+		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true, sharedHead: true },
+	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline, sharedHead }) => {
+		const model = v2Model({ id, baseUrl, preferWebsockets: false });
+		const systemPrompt = ["base instructions", " ", "workspace instructions"];
+		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ack", "main")) : compactionSse(),
+		);
+
+		const sessionId = `prefix-${id}-${inline}`;
+		const response = await ai
+			.streamSimple(
+				model,
+				{ systemPrompt, messages },
+				{ apiKey: "test-key", fetch, sessionId, reasoning: ai.Effort.Medium },
+			)
+			.result();
+		expect(response.stopReason).toBe("stop");
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+			fetch,
+			sessionId,
+			thinkingLevel: ThinkingLevel.Medium,
+			remoteSystemPrompt: systemPrompt,
+		});
+
+		expect(requests).toHaveLength(2);
+		const [{ body: main }, { body: v2 }] = requests;
+		expect(v2.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+		if (inline) {
+			expect(v2.instructions).toBeUndefined();
+			expect(main.instructions).toBeUndefined();
+			expect(main.input?.slice(0, 2)).toEqual([
+				{ role: "developer", content: systemPrompt[0] },
+				{
+					role: "developer",
+					content: sharedHead
+						? [{ type: "input_text", text: systemPrompt[2], prompt_cache_breakpoint: { mode: "explicit" } }]
+						: systemPrompt[2],
+				},
+			]);
+			expect(JSON.stringify(v2.input?.slice(0, 2))).toBe(JSON.stringify(main.input?.slice(0, 2)));
+		} else {
+			expect(main.instructions).toBe("base instructions\n\nworkspace instructions");
+			expect(v2.instructions).toBe(main.instructions);
+			expect(v2.input?.[0]).toMatchObject({ role: "user" });
+		}
+		const mainPrefix = freezeOpenAIWirePrefix(main);
+		const v2Prefix = freezeOpenAIWirePrefix(v2);
+		expect(extractOpenAIWireCacheRoot(v2Prefix.root)).toEqual(extractOpenAIWireCacheRoot(mainPrefix.root));
+		expect(v2Prefix.input.slice(0, mainPrefix.input.length)).toEqual([...mainPrefix.input]);
+	});
+
+	test("V2 compaction inherits the live turn's frozen wire root directly from providerSessionState", async () => {
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: "https://responses.example/v1",
+			remoteCompaction: V2_ON,
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "live-root-inheritance";
+		const { fetch, requests } = recordFetch();
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+
+		const liveReply = await ai
+			.streamSimple(
+				model,
+				{ systemPrompt: ["live system prompt"], messages },
+				{
+					apiKey: "test-key",
+					fetch,
+					sessionId,
+					providerSessionState,
+					cursorRole: "main",
+					reasoning: ai.Effort.High,
+					textVerbosity: "low",
+				},
+			)
+			.result();
+		expect(liveReply.stopReason).toBe("stop");
+
+		// A local summarizer / non-main request on the same session without `cursorRole: "main"`
+		// must NOT overwrite the frozen live root.
+		const localSummaryReply = await ai
+			.streamSimple(
+				model,
+				{ systemPrompt: ["SUMMARIZATION_SYSTEM_PROMPT"], messages },
+				{ apiKey: "test-key", fetch, sessionId, providerSessionState },
+			)
+			.result();
+		expect(localSummaryReply.stopReason).toBe("stop");
+
+		// Even when compaction caller passes mismatched thinkingLevel/textVerbosity/systemPrompt,
+		// inheriting the live turn's frozen root guarantees the exact cached root is sent.
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+			fetch,
+			sessionId,
+			providerSessionState,
+			thinkingLevel: ThinkingLevel.Off,
+			textVerbosity: "high",
+			remoteSystemPrompt: ["mismatched prompt"],
+		});
+
+		const main = requests[0]!.body;
+		const v2 = requests[2]!.body;
+		const mainPrefix = freezeOpenAIWirePrefix(main);
+		const v2Prefix = freezeOpenAIWirePrefix(v2);
+		expect(extractOpenAIWireCacheRoot(v2Prefix.root)).toEqual(extractOpenAIWireCacheRoot(mainPrefix.root));
+		expect(v2Prefix.input.slice(0, mainPrefix.input.length)).toEqual([...mainPrefix.input]);
+		expect(v2.instructions).toBe("live system prompt");
+		expect(v2.reasoning).toEqual(main.reasoning);
+		expect(v2.text).toEqual(main.text);
+		expect(v2.stream_options).toEqual(main.stream_options);
+	});
+
+	test("Codex V2 compaction inherits live turn's frozen root and responsesLite via ai.streamSimple", async () => {
+		const previous = Bun.env.PI_CODEX_RESPONSES_LITE;
+		Bun.env.PI_CODEX_RESPONSES_LITE = "1";
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "codex-live-root-stream-simple";
+		const { fetch, requests } = recordFetch();
+		const messages = [{ role: "user" as const, content: "hello codex", timestamp: 1 }];
+		try {
+			const model = makeModel("openai-codex-responses", {
+				id: "gpt-5.6-terra",
+				provider: "openai-codex",
+				baseUrl: "https://codex.example/backend-api",
+				preferWebsockets: false,
+				remoteCompaction: { enabled: true, api: "openai-codex-responses", v2StreamingEnabled: true },
+			});
+			const liveReply = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live codex prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						textVerbosity: "low",
+					},
+				)
+				.result();
+			expect(liveReply.stopReason).toBe("stop");
+
+			// Toggle env after the live turn and pass mismatched options to compact():
+			// compaction must inherit the live turn's frozen root AND responsesLite=true.
+			Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				textVerbosity: "high",
+				remoteSystemPrompt: ["mismatched codex prompt"],
+			});
+
+			const main = requests[0]!.body;
+			const v2 = requests[1]!.body;
+			expect(main.prompt_cache_key).toBe(sessionId);
+			expect(v2.prompt_cache_key).toBe(sessionId);
+			expect(v2.instructions).toBe(main.instructions);
+			expect(v2.text).toEqual(main.text);
+			expect(requests[1]?.headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+
+			// Failed Codex main turn (HTTP 400) must not overwrite Turn 1's accepted livePrefix or responsesLite.
+			const failedCodexTurn = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["rejected codex prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch: async () => new Response('{"error":{"message":"bad request"}}', { status: 400 }),
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						textVerbosity: "high",
+					},
+				)
+				.result();
+			expect(failedCodexTurn.stopReason).toBe("error");
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				textVerbosity: "high",
+				remoteSystemPrompt: ["mismatched codex prompt"],
+			});
+			const v2AfterFailure = requests.at(-1)!;
+			expect(v2AfterFailure.body.instructions).toBe(main.instructions);
+			expect(v2AfterFailure.body.text).toEqual(main.text);
+			expect(v2AfterFailure.headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_CODEX_RESPONSES_LITE;
+			else Bun.env.PI_CODEX_RESPONSES_LITE = previous;
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("V2 compaction inheriting live root preserves sessionId prompt_cache_key on proxies and Codex while gating family keys", async () => {
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+		const proxyModel = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			provider: "custom-proxy",
+			baseUrl: "https://proxy.example/v1",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const codexModel = makeModel("openai-codex-responses", {
+			id: "gpt-6-luna",
+			provider: "openai-codex",
+			baseUrl: "https://codex.example/backend-api",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-codex-responses", v2StreamingEnabled: true },
+		});
+
+		for (const model of [proxyModel, codexModel]) {
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const { fetch, requests } = recordFetch();
+			try {
+				// 1. Normal session: session-maintenance passes explicit undefined for both keys.
+				// Live turn falls back to sessionId; V2 compaction inheriting live root must keep it.
+				const normalSession = `normal-${model.api}`;
+				await ai
+					.streamSimple(
+						model,
+						{ systemPrompt: ["live prompt"], messages },
+						{
+							apiKey: "test-key",
+							fetch,
+							sessionId: normalSession,
+							providerSessionState,
+							preferWebsockets: false,
+							cursorRole: "main",
+						},
+					)
+					.result();
+				await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+					fetch,
+					sessionId: normalSession,
+					promptCacheKey: undefined,
+					remotePromptCacheKey: undefined,
+					providerSessionState,
+					preferWebsockets: false,
+					remoteSystemPrompt: ["mismatched prompt"],
+				});
+				const normalMain = requests.at(-2)!.body;
+				const normalV2 = requests.at(-1)!.body;
+				expect(normalMain.prompt_cache_key).toBe(normalSession);
+				expect(normalV2.prompt_cache_key).toBe(normalSession);
+				expect(extractOpenAIWireCacheRoot(freezeOpenAIWirePrefix(normalV2).root)).toEqual(
+					extractOpenAIWireCacheRoot(freezeOpenAIWirePrefix(normalMain).root),
+				);
+
+				// 2. Policy gate (#16988): live turn carries shared family key, remote target opts out
+				// (remotePromptCacheKey: undefined). Compaction must not leak "parent:task"; it falls back
+				// to the child's own sessionId. Explicit empty string omits prompt_cache_key altogether.
+				const childSession = `child-${model.api}`;
+				await ai
+					.streamSimple(
+						model,
+						{ systemPrompt: ["child live prompt"], messages },
+						{
+							apiKey: "test-key",
+							fetch,
+							sessionId: childSession,
+							promptCacheKey: "parent:task",
+							providerSessionState,
+							preferWebsockets: false,
+							cursorRole: "main",
+						},
+					)
+					.result();
+				await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+					fetch,
+					sessionId: childSession,
+					promptCacheKey: "parent:task",
+					remotePromptCacheKey: undefined,
+					providerSessionState,
+					preferWebsockets: false,
+					remoteSystemPrompt: ["mismatched prompt"],
+				});
+				expect(requests.at(-2)!.body.prompt_cache_key).toBe("parent:task");
+				expect(requests.at(-1)!.body.prompt_cache_key).toBe(childSession);
+
+				await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+					fetch,
+					sessionId: childSession,
+					promptCacheKey: "parent:task",
+					remotePromptCacheKey: "",
+					providerSessionState,
+					preferWebsockets: false,
+					remoteSystemPrompt: ["mismatched prompt"],
+				});
+				expect(requests.at(-1)!.body.prompt_cache_key).toBeUndefined();
+			} finally {
+				for (const state of providerSessionState.values()) state.close?.();
+			}
+		}
+
+		// 3. Official GPT-6 Responses (supportsPromptCacheBreakpoints) omits prompt_cache_key on live turns
+		// and must keep omitting it on V2 compaction even when an explicit remotePromptCacheKey is supplied.
+		const officialModel = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const officialState = new Map<string, ProviderSessionState>();
+		const officialFetch = recordFetch();
+		try {
+			const officialSession = "official-gpt6-breakpoints";
+			await ai
+				.streamSimple(
+					officialModel,
+					{ systemPrompt: ["official live prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch: officialFetch.fetch,
+						sessionId: officialSession,
+						providerSessionState: officialState,
+						preferWebsockets: false,
+						cursorRole: "main",
+					},
+				)
+				.result();
+			await compact(
+				v2Preparation({ messagesToSummarize: messages }),
+				officialModel,
+				"test-key",
+				undefined,
+				undefined,
+				{
+					fetch: officialFetch.fetch,
+					sessionId: officialSession,
+					promptCacheKey: "parent:task",
+					remotePromptCacheKey: "parent:task",
+					providerSessionState: officialState,
+					preferWebsockets: false,
+					remoteSystemPrompt: ["mismatched prompt"],
+				},
+			);
+			expect(officialFetch.requests.at(-2)!.body.prompt_cache_key).toBeUndefined();
+			expect(officialFetch.requests.at(-1)!.body.prompt_cache_key).toBeUndefined();
+		} finally {
+			for (const state of officialState.values()) state.close?.();
+		}
+	});
+
+	test("openai-responses liveRoot inherits the accepted effort after an effort-fallback retry", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "responses-effort-fallback-liveroot";
+		const requests: Array<{ body: Record<string, unknown> }> = [];
+		let attempt = 0;
+		const fetch: FetchImpl = async (_url, init) => {
+			attempt++;
+			const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			requests.push({ body });
+			if (attempt === 1) {
+				return new Response(
+					JSON.stringify({
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_value",
+							param: "reasoning.effort",
+							message:
+								"Unsupported value: 'high' is not supported with this model. Supported values are: 'low', 'medium'.",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (attempt === 2) {
+				return sseResponse(assistantTextEvents("accepted at high", "resp_effort_high"));
+			}
+			return compactionSse("enc-effort-high");
+		};
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: "https://responses.example/v1",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+		try {
+			const reply = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live effort prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						reasoning: ai.Effort.High,
+					},
+				)
+				.result();
+			expect(reply.stopReason).toBe("stop");
+			expect(attempt).toBe(2);
+			expect(requests[0]!.body.reasoning).toMatchObject({ effort: "high" });
+			expect(requests[1]!.body.reasoning).toMatchObject({ effort: "medium" });
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				thinkingLevel: ThinkingLevel.High,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+			const v2 = requests.at(-1)!.body;
+			expect(Array.isArray(v2.input) ? v2.input.at(-1) : undefined).toEqual({ type: "compaction_trigger" });
+			expect(v2.instructions).toBe("live effort prompt");
+			expect(v2.reasoning).toMatchObject({ effort: "medium" });
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("openai-responses liveRoot drops reasoning when effort-fallback removes it completely", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "responses-effort-omit-liveroot";
+		const requests: Array<{ body: Record<string, unknown> }> = [];
+		let attempt = 0;
+		const fetch: FetchImpl = async (_url, init) => {
+			attempt++;
+			const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			requests.push({ body });
+			if (attempt === 1) {
+				return new Response(
+					JSON.stringify({
+						error: {
+							type: "invalid_request_error",
+							code: "unsupported_parameter",
+							param: "reasoning.effort",
+							message: "Unsupported parameter: 'reasoning.effort' is not supported with this model.",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (attempt === 2) {
+				return sseResponse(assistantTextEvents("accepted without reasoning", "resp_effort_omit"));
+			}
+			return compactionSse("enc-effort-omit");
+		};
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: "https://responses.example/v1",
+			preferWebsockets: false,
+			compat: { supportsReasoningSummary: false },
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+		try {
+			const reply = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live omit prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						reasoning: ai.Effort.High,
+					},
+				)
+				.result();
+			expect(reply.stopReason).toBe("stop");
+			expect(attempt).toBe(2);
+			expect(requests[0]!.body.reasoning).toBeDefined();
+			expect(requests[1]!.body.reasoning).toBeUndefined();
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				thinkingLevel: ThinkingLevel.High,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+			const v2 = requests.at(-1)!.body;
+			expect(Array.isArray(v2.input) ? v2.input.at(-1) : undefined).toEqual({ type: "compaction_trigger" });
+			expect(v2.instructions).toBe("live omit prompt");
+			expect(v2.reasoning).toBeUndefined();
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("failed SSE main turn does not flip activeTransport from websocket, and same-session WS fork stays isolated", async () => {
+		const wsFrames: Array<{ socketIndex: number; body: Record<string, unknown> }> = [];
+		let socketCount = 0;
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					const index = socketCount++;
+					return srv.upgrade(request, { data: { index } }) ? undefined : new Response("no", { status: 400 });
+				}
+				return new Response('{"error":{"message":"rejected sse"}}', { status: 400 });
+			},
+			websocket: {
+				message(socket, message) {
+					const body = JSON.parse(String(message)) as Record<string, unknown>;
+					wsFrames.push({ socketIndex: socket.data.index, body });
+					const isCompaction =
+						Array.isArray(body.input) &&
+						body.input.some(item => isRecord(item) && item.type === "compaction_trigger");
+					if (isCompaction) {
+						socket.send(
+							JSON.stringify({
+								type: "response.output_item.done",
+								output_index: 0,
+								item: { type: "compaction", encrypted_content: "enc-still-ws" },
+							}),
+						);
+						socket.send(
+							JSON.stringify({
+								type: "response.completed",
+								response: {
+									id: "resp_comp",
+									status: "completed",
+									output: [{ type: "compaction", encrypted_content: "enc-still-ws" }],
+								},
+							}),
+						);
+						return;
+					}
+					socket.send(
+						JSON.stringify({
+							type: "response.output_item.done",
+							output_index: 0,
+							item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+						}),
+					);
+					socket.send(
+						JSON.stringify({
+							type: "response.completed",
+							response: {
+								id: `resp_${wsFrames.length}`,
+								status: "completed",
+								output: [
+									{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+								],
+							},
+						}),
+					);
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "failed-sse-and-ws-fork";
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: `${server.url.origin}/v1`,
+			preferWebsockets: true,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+		try {
+			// Turn 1: accepted main WS turn opens & pools socket 0.
+			const turn1 = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live ws prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: true, cursorRole: "main" },
+				)
+				.result();
+			expect(turn1.stopReason).toBe("stop");
+
+			// Same-session WS fork (e.g. cache warming / local summary) must open an isolated socket 1
+			// without hijacking or evicting main socket 0.
+			const forkTurn = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["fork ws prompt"], messages },
+					{
+						apiKey: "test-key",
+						sessionId,
+						providerSessionState,
+						preferWebsockets: true,
+						cursorRole: "fork",
+						headers: { "x-fork-only": "1" },
+					},
+				)
+				.result();
+			expect(forkTurn.stopReason).toBe("stop");
+
+			// Turn 2: main turn still reuses pooled socket 0.
+			const turn2 = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live ws prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: true, cursorRole: "main" },
+				)
+				.result();
+			expect(turn2.stopReason).toBe("stop");
+
+			// Failed SSE main turn (HTTP 400) must NOT flip activeTransport from "websocket" to "sse".
+			const failedSse = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["failed sse prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: false, cursorRole: "main" },
+				)
+				.result();
+			expect(failedSse.stopReason).toBe("error");
+
+			// Subsequent V2 compaction must still run over WebSocket (socket 2) with the accepted live root.
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				sessionId,
+				providerSessionState,
+				preferWebsockets: true,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+
+			expect(wsFrames.map(frame => frame.socketIndex)).toEqual([0, 1, 0, 2]);
+			expect(wsFrames[3]?.body.instructions).toBe("live ws prompt");
+			expect(wsFrames[3]?.body.prompt_cache_key).toBe(sessionId);
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+			await server.stop(true);
+		}
+	});
+
+	test("Codex same-session cursorRole=fork stays isolated from the main pooled WebSocket", async () => {
+		const wsFrames: Array<{ socketIndex: number; body: Record<string, unknown> }> = [];
+		let socketCount = 0;
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					const index = socketCount++;
+					return srv.upgrade(request, { data: { index } }) ? undefined : new Response("no", { status: 400 });
+				}
+				return new Response("expected websocket", { status: 400 });
+			},
+			websocket: {
+				message(socket, message) {
+					const body = JSON.parse(String(message)) as Record<string, unknown>;
+					wsFrames.push({ socketIndex: socket.data.index, body });
+					socket.send(
+						JSON.stringify({
+							type: "response.output_item.done",
+							output_index: 0,
+							item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+						}),
+					);
+					socket.send(
+						JSON.stringify({
+							type: "response.done",
+							response: {
+								id: `codex_resp_${wsFrames.length}`,
+								status: "completed",
+								output: [
+									{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+								],
+							},
+						}),
+					);
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "codex-same-session-fork";
+		const model = makeModel("openai-codex-responses", {
+			id: "gpt-6-luna",
+			provider: "openai-codex",
+			baseUrl: `${server.url.origin}/backend-api`,
+			preferWebsockets: true,
+		});
+		const messages = [{ role: "user" as const, content: "hello codex", timestamp: 1 }];
+		try {
+			const turn1 = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live codex prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: true, cursorRole: "main" },
+				)
+				.result();
+			expect(turn1.stopReason).toBe("stop");
+
+			// Same-session fork without codexCompaction (e.g. cache warming) must open an isolated socket 1.
+			const warmTurn = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["warm prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: true, cursorRole: "fork" },
+				)
+				.result();
+			expect(warmTurn.stopReason).toBe("stop");
+
+			// Subsequent main turn still reuses pooled socket 0 without being disturbed by the fork.
+			const turn2 = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live codex prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: true, cursorRole: "main" },
+				)
+				.result();
+			expect(turn2.stopReason).toBe("stop");
+
+			expect(wsFrames.map(frame => frame.socketIndex)).toEqual([0, 1, 0]);
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+			await server.stop(true);
+		}
+	});
+
+	test("Codex forced-tool onPayload does not clobber full-roster livePrefixes", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "codex-forced-tool-onpayload";
+		const { fetch, requests } = recordFetch();
+		const messages = [{ role: "user" as const, content: "hello codex", timestamp: 1 }];
+		const fullTools = [
+			{ name: "read", description: "read", parameters: { type: "object", properties: {} } as never },
+			{ name: "bash", description: "bash", parameters: { type: "object", properties: {} } as never },
+		];
+		const model = makeModel("openai-codex-responses", {
+			id: "gpt-6-luna",
+			provider: "openai-codex",
+			baseUrl: "https://codex.example/backend-api",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-codex-responses", v2StreamingEnabled: true },
+		});
+		try {
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live codex prompt"], messages, tools: fullTools },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+					},
+				)
+				.result();
+
+			// Turn 2: onPayload forces a narrowed tool_choice — must not clobber Turn 1's full tool roster.
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live codex prompt"], messages, tools: [fullTools[1]!] },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						onPayload: payload => ({
+							...(payload as Record<string, unknown>),
+							tool_choice: { type: "function", name: "bash" },
+						}),
+					},
+				)
+				.result();
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+
+			const v2 = requests.at(-1)!.body;
+			expect((v2.tools as Array<{ name: string }>).map(t => t.name)).toEqual(["read", "bash"]);
+			expect(v2.prompt_cache_key).toBe(sessionId);
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("non-/v1 custom baseUrl hits <baseUrl>/responses on V2 compaction and inherits liveRoot", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "non-v1-proxy-baseurl";
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ok", "live_non_v1")) : compactionSse(),
+		);
+		const messages = [{ role: "user" as const, content: "hello non-v1", timestamp: 1 }];
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			provider: "custom-proxy",
+			baseUrl: "https://proxy.example/openai",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		try {
+			const reply = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live non-v1 prompt"], messages },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+					},
+				)
+				.result();
+			expect(reply.stopReason).toBe("stop");
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+
+			expect(requests).toHaveLength(2);
+			expect(requests[0]!.url).toBe("https://proxy.example/openai/responses");
+			expect(requests[1]!.url).toBe("https://proxy.example/openai/responses");
+			expect(requests[1]!.body.instructions).toBe("live non-v1 prompt");
+			expect(requests[1]!.body.prompt_cache_key).toBe(sessionId);
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("Codex V2 compaction refuses SSE replay on post-send WS drop when images are present, but replays text-only", async () => {
+		let wsMessages = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					return srv.upgrade(request) ? undefined : new Response("no upgrade", { status: 400 });
+				}
+				return compactionSse("enc-codex-sse-replayed");
+			},
+			websocket: {
+				message(socket) {
+					wsMessages++;
+					socket.close(1006, "mid-stream drop");
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const model = makeModel("openai-codex-responses", {
+				id: "gpt-6-luna",
+				provider: "openai-codex",
+				baseUrl: `${server.url.origin}/backend-api`,
+				preferWebsockets: true,
+				remoteCompaction: { enabled: true, api: "openai-codex-responses", v2StreamingEnabled: true },
+			});
+
+			// 1. With an image in history: post-send WS drop must reject without SSE replay.
+			const imageFetch = recordFetch(() => compactionSse("should-not-replay"));
+			const imageReq = buildCompactionV2Request(
+				model,
+				{
+					model: model.id,
+					instructions: "sys",
+					input: [
+						{
+							type: "function_call_output",
+							call_id: "c1",
+							output: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }],
+						},
+					],
+				},
+				{ sessionId: "codex-ws-postsend-images" },
+			);
+			await expect(
+				requestCompactionV2Streaming(model, "test-key", imageReq, undefined, {
+					fetch: imageFetch.fetch,
+					preferWebsockets: true,
+					providerSessionState,
+					isolateCompactionTransport: true,
+					codexCompaction: TEST_CODEX_COMPACTION,
+				}),
+			).rejects.toThrow();
+			expect(wsMessages).toBe(1);
+			expect(imageFetch.requests).toHaveLength(0);
+
+			// 2. Text-only history: post-send WS drop replays cleanly over SSE.
+			const textFetch = recordFetch(() => compactionSse("enc-codex-text-replayed"));
+			const textReq = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "hi" }] },
+				{ sessionId: "codex-ws-postsend-text" },
+			);
+			const replayed = await requestCompactionV2Streaming(model, "test-key", textReq, undefined, {
+				fetch: textFetch.fetch,
+				preferWebsockets: true,
+				providerSessionState,
+				isolateCompactionTransport: true,
+				codexCompaction: TEST_CODEX_COMPACTION,
+			});
+			expect(wsMessages).toBe(2);
+			expect(textFetch.requests).toHaveLength(1);
+			expect(replayed.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-codex-text-replayed" });
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+			await server.stop(true);
+		}
+	});
+
+	test("local summarization fallback under isolateCompactionTransport passes cursorRole=fork and preferWebsockets=false", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "local-fallback-isolated";
+		const observedOptions: Array<{ cursorRole?: string; preferWebsockets?: boolean }> = [];
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: "https://responses.example/v1",
+			preferWebsockets: true,
+			remoteCompaction: { enabled: false },
+		});
+		const messages = [{ role: "user" as const, content: "summarize me", timestamp: 1 }];
+		try {
+			await compact(
+				v2Preparation({
+					messagesToSummarize: messages,
+					settings: { enabled: true, keepRecentTokens: 20000, remoteEnabled: false },
+				}),
+				model,
+				"test-key",
+				undefined,
+				undefined,
+				{
+					sessionId,
+					providerSessionState,
+					preferWebsockets: true,
+					isolateCompactionTransport: true,
+					completeImpl: async (_m, _ctx, opts) => {
+						observedOptions.push({ cursorRole: opts?.cursorRole, preferWebsockets: opts?.preferWebsockets });
+						return {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nDone" }],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 10,
+								output: 5,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 15,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "stop",
+							timestamp: Date.now(),
+						};
+					},
+				},
+			);
+			expect(observedOptions.length).toBeGreaterThanOrEqual(1);
+			for (const call of observedOptions) {
+				expect(call.cursorRole).toBe("fork");
+				expect(call.preferWebsockets).toBe(false);
+			}
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("forced-tool main turn does not clobber full-roster liveRoot and uppercase baseUrl still matches", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "forced-tool-and-url-norm";
+		const { fetch, requests } = recordFetch();
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: "https://RESPONSES.EXAMPLE/v1",
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const fullTools = [
+			{ name: "read", description: "read", parameters: { type: "object", properties: {} } as never },
+			{ name: "bash", description: "bash", parameters: { type: "object", properties: {} } as never },
+		];
+		try {
+			// Turn 1: full tool roster commits liveRoot.
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live prompt"], messages, tools: fullTools },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+					},
+				)
+				.result();
+
+			// Turn 2: forced-tool main turn narrows tools via tool_choice — must not overwrite liveRoot.
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live prompt"], messages, tools: [fullTools[1]!] },
+					{
+						apiKey: "test-key",
+						fetch,
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+						onPayload: payload => ({
+							...(payload as Record<string, unknown>),
+							tool_choice: { type: "function", name: "bash" },
+						}),
+					},
+				)
+				.result();
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+
+			const v2 = requests.at(-1)!.body;
+			expect((v2.input as Array<{ type?: string }>).at(-1)?.type).toBe("compaction_trigger");
+			expect(v2.instructions).toBe("live prompt");
+			expect((v2.tools as Array<{ name: string }>).map(t => t.name)).toEqual(["read", "bash"]);
+
+			// Policy gate (#16988): explicit remotePromptCacheKey: undefined must not substitute promptCacheKey;
+			// it stays session-scoped via sessionId instead.
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				promptCacheKey: "parent:task",
+				remotePromptCacheKey: undefined,
+				providerSessionState,
+				preferWebsockets: false,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+			const v2SessionScoped = requests.at(-1)!.body;
+			expect((v2SessionScoped.input as Array<{ type?: string }>).at(-1)?.type).toBe("compaction_trigger");
+			expect(v2SessionScoped.instructions).toBe("live prompt");
+			expect(v2SessionScoped.prompt_cache_key).toBe(sessionId);
+
+			// Failed turn (HTTP 400) must not overwrite the previously accepted liveRoot.
+			const failedTurn = await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["rejected prompt"], messages, tools: fullTools },
+					{
+						apiKey: "test-key",
+						fetch: async () => new Response('{"error":{"message":"bad request"}}', { status: 400 }),
+						sessionId,
+						providerSessionState,
+						preferWebsockets: false,
+						cursorRole: "main",
+					},
+				)
+				.result();
+			expect(failedTurn.stopReason).toBe("error");
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				fetch,
+				sessionId,
+				providerSessionState,
+				preferWebsockets: false,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+			const v2AfterFailure = requests.at(-1)!.body;
+			expect((v2AfterFailure.input as Array<{ type?: string }>).at(-1)?.type).toBe("compaction_trigger");
+			expect(v2AfterFailure.instructions).toBe("live prompt");
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+		}
+	});
+
+	test("fork cursor on shared sessionId with preferWebsockets=false does not clobber live websocket transport", async () => {
+		const wsFrames: Array<{ socketIndex: number; body: Record<string, unknown> }> = [];
+		const httpRequests: Array<{ body: Record<string, unknown> }> = [];
+		let socketCount = 0;
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					const index = socketCount++;
+					return srv.upgrade(request, { data: { index } }) ? undefined : new Response("no", { status: 400 });
+				}
+				const body = (await request.json()) as Record<string, unknown>;
+				httpRequests.push({ body });
+				const forkItem = {
+					type: "message",
+					id: "msg_fork",
+					role: "assistant",
+					status: "completed",
+					content: [{ type: "output_text", text: "fork ok" }],
+				};
+				return new Response(
+					`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: forkItem })}\n\nevent: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "http_fork", status: "completed", output: [forkItem] } })}\n\n`,
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+			websocket: {
+				message(socket, message) {
+					const body = JSON.parse(String(message)) as Record<string, unknown>;
+					const { index } = socket.data;
+					wsFrames.push({ socketIndex: index, body });
+					const isCompaction =
+						Array.isArray(body.input) &&
+						body.input.some(item => isRecord(item) && item.type === "compaction_trigger");
+					if (isCompaction) {
+						socket.send(
+							JSON.stringify({
+								type: "response.output_item.done",
+								output_index: 0,
+								item: { type: "compaction", encrypted_content: "enc-fork-safe" },
+							}),
+						);
+						socket.send(
+							JSON.stringify({
+								type: "response.completed",
+								response: {
+									id: "resp_comp",
+									status: "completed",
+									output: [{ type: "compaction", encrypted_content: "enc-fork-safe" }],
+								},
+							}),
+						);
+						return;
+					}
+					socket.send(
+						JSON.stringify({
+							type: "response.output_item.done",
+							output_index: 0,
+							item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "live ok" }] },
+						}),
+					);
+					socket.send(
+						JSON.stringify({
+							type: "response.completed",
+							response: {
+								id: `resp_live_${wsFrames.length}`,
+								status: "completed",
+								output: [
+									{ type: "message", role: "assistant", content: [{ type: "output_text", text: "live ok" }] },
+								],
+							},
+						}),
+					);
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "fork-sse-does-not-clobber-ws";
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: `${server.url.origin}/v1`,
+			preferWebsockets: true,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const messages = [{ role: "user" as const, content: "hello ws", timestamp: 1 }];
+		try {
+			// Turn 1: main turn over WS retains socket 0 and records activeTransport="websocket".
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live ws prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: true, cursorRole: "main" },
+				)
+				.result();
+
+			// Fork turn sharing the same sessionId over HTTP/SSE must NOT flip activeTransport to "sse".
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["fork prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: false, cursorRole: "fork" },
+				)
+				.result();
+			expect(httpRequests).toHaveLength(1);
+
+			// Subsequent V2 compaction must still use WebSocket (isolated socket 1) and inherit "live ws prompt".
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				sessionId,
+				providerSessionState,
+				preferWebsockets: true,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+
+			expect(httpRequests).toHaveLength(1);
+			expect(wsFrames).toHaveLength(2);
+			expect(wsFrames[0]?.body.prompt_cache_key).toBe(sessionId);
+			expect(wsFrames[1]?.socketIndex).toBe(1);
+			expect(wsFrames[1]?.body.instructions).toBe("live ws prompt");
+			expect(wsFrames[1]?.body.prompt_cache_key).toBe(sessionId);
+
+			// A multi-turn side session (cursorRole: "fork" on its OWN sideSessionId) still pools & reuses its own WS.
+			const sideSessionId = `${sessionId}:side:conversation:topic-1`;
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["side prompt"], messages },
+					{
+						apiKey: "test-key",
+						sessionId: sideSessionId,
+						parentSessionId: sessionId,
+						providerSessionState,
+						preferWebsockets: true,
+						cursorRole: "fork",
+					},
+				)
+				.result();
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["side prompt"], messages },
+					{
+						apiKey: "test-key",
+						sessionId: sideSessionId,
+						parentSessionId: sessionId,
+						providerSessionState,
+						preferWebsockets: true,
+						cursorRole: "fork",
+					},
+				)
+				.result();
+			expect(wsFrames).toHaveLength(4);
+			expect(wsFrames[2]?.socketIndex).toBe(2);
+			expect(wsFrames[3]?.socketIndex).toBe(2);
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+			await server.stop(true);
+		}
+	});
+
+	test("live openai-responses WS 426 fallback makes subsequent V2 compaction inherit SSE and live root", async () => {
+		let wsUpgrades = 0;
+		const httpRequests: Array<Record<string, unknown>> = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					wsUpgrades++;
+					return new Response("Upgrade Required", { status: 426 });
+				}
+				const body = (await request.json()) as Record<string, unknown>;
+				httpRequests.push(body);
+				const isCompaction =
+					Array.isArray(body.input) &&
+					body.input.some(item => isRecord(item) && item.type === "compaction_trigger");
+				if (isCompaction) {
+					return new Response(
+						`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "compaction", encrypted_content: "enc-after-426" } })}\n\nevent: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "c1", status: "completed", output: [{ type: "compaction", encrypted_content: "enc-after-426" }] } })}\n\n`,
+						{ headers: { "content-type": "text/event-stream" } },
+					);
+				}
+				const liveItem = {
+					type: "message",
+					id: "msg_live",
+					role: "assistant",
+					status: "completed",
+					content: [{ type: "output_text", text: "ok" }],
+				};
+				return new Response(
+					`event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: liveItem })}\n\nevent: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "l1", status: "completed", output: [liveItem] } })}\n\n`,
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const sessionId = "live-426-then-compact";
+		const model = makeModel("openai-responses", {
+			id: "gpt-6-luna",
+			baseUrl: `${server.url.origin}/v1`,
+			preferWebsockets: true,
+			remoteCompaction: { enabled: true, api: "openai-responses", v2StreamingEnabled: true },
+		});
+		const messages = [{ role: "user" as const, content: "hello", timestamp: 1 }];
+		try {
+			await ai
+				.streamSimple(
+					model,
+					{ systemPrompt: ["live fallback prompt"], messages },
+					{ apiKey: "test-key", sessionId, providerSessionState, preferWebsockets: true, cursorRole: "main" },
+				)
+				.result();
+			expect(wsUpgrades).toBe(1);
+			expect(httpRequests).toHaveLength(1);
+
+			await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+				sessionId,
+				providerSessionState,
+				preferWebsockets: true,
+				remoteSystemPrompt: ["mismatched prompt"],
+			});
+			// Compaction inherited sticky SSE (no second WS upgrade attempt) AND live root.
+			expect(wsUpgrades).toBe(1);
+			expect(httpRequests).toHaveLength(2);
+			expect(httpRequests[1]?.instructions).toBe("live fallback prompt");
+		} finally {
+			for (const state of providerSessionState.values()) state.close?.();
+			await server.stop(true);
+		}
+	});
+
+	test("sends the Azure normal-turn prefix in V2 compaction", async () => {
+		const model = makeModel("azure-openai-responses", {
+			provider: "azure-openai",
+			baseUrl: "https://example-resource.openai.azure.com/openai/v1",
+			remoteCompaction: V2_ON,
+		});
+		const systemPrompt = ["base instructions", "workspace instructions"];
+		const callId = "call_read_1|fc_read_1";
+		const messages = [
+			{ role: "user" as const, content: "Start the turn", timestamp: 1 },
+			assistantMsg(
+				[
+					{ type: "text", text: "Reading it." },
+					{ type: "toolCall", id: callId, name: "read", arguments: { path: "/tmp/x" } },
+				],
+				{ api: model.api, provider: model.provider, model: model.id, timestamp: 2 },
+			),
+			toolResultMsg(callId, [{ type: "text", text: "file body" }], { timestamp: 3 }),
+			{ role: "user" as const, content: "Continue", timestamp: 4 },
+		];
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ack", "main")) : compactionSse(),
+		);
+
+		const response = await ai
+			.streamSimple(model, { systemPrompt, messages }, { apiKey: "azure-key", fetch })
+			.result();
+		expect(response.stopReason).toBe("stop");
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "azure-key", undefined, undefined, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+		});
+
+		expect(requests).toHaveLength(2);
+		const [{ body: main }, { body: v2 }] = requests;
+		expect(main.input).toContainEqual(expect.objectContaining({ role: "assistant", status: "completed" }));
+		expect(v2.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(JSON.stringify(v2.input?.slice(0, main.input?.length))).toBe(JSON.stringify(main.input));
+	});
+
+	test("omits reasoning from Responses V2 compaction when thinking is Off", async () => {
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(v2Preparation(), v2Model(), { fetch, thinkingLevel: ThinkingLevel.Off });
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.body.reasoning).toBeUndefined();
+		expect(requests[0]!.body.include).toBeUndefined();
+	});
+
 	test("posts a compaction_trigger Responses stream and installs Codex-style replacement history", async () => {
 		const userItem = userInput();
 		const compactionItem = { type: "compaction", encrypted_content: "enc_123" };
@@ -1062,16 +2517,21 @@ describe("requestCompactionV2Streaming", () => {
 		const model = v2Model({
 			remoteCompaction: { ...V2_ON, v2Endpoint: "https://compact.example/v1/responses", model: "gpt-5-compact" },
 		});
+		const cache = { sessionId: "session-1", promptCacheKey: "cache-1" };
 		const request = buildCompactionV2Request(
 			model,
-			[
-				{ type: "message", role: "developer", content: [{ type: "input_text", text: "dev" }] },
-				userInput("<environment_context>\nrepo"),
-				userItem,
-				assistantItem,
-			],
-			"instructions",
-			{ sessionId: "session-1", promptCacheKey: "cache-1" },
+			turnBody(
+				model,
+				[
+					{ type: "message", role: "developer", content: [{ type: "input_text", text: "dev" }] },
+					userInput("<environment_context>\nrepo"),
+					userItem,
+					assistantItem,
+				],
+				"instructions",
+				cache,
+			),
+			cache,
 		);
 		const usage = {
 			input_tokens: 123,
@@ -1222,6 +2682,8 @@ describe("requestCompactionV2Streaming", () => {
 
 	test("negotiates Codex V2 compaction for an explicit Responses endpoint", async () => {
 		const model = makeModel<Api>("openai-responses", {
+			id: "gpt-6.2-sol",
+			baseUrl: "https://responses.example/v1",
 			remoteCompaction: {
 				...V2_ON,
 				api: "openai-codex-responses",
@@ -1230,12 +2692,21 @@ describe("requestCompactionV2Streaming", () => {
 		});
 		const { fetch, requests } = recordFetch();
 
-		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, v2Request(model), undefined, { fetch });
+		const promptCacheKey = "codex-override-thread";
+		const request = v2Request(model, { promptCacheKey });
+		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, { fetch });
 
 		const [{ headers, body }] = requests;
 		expect(headers.get("x-codex-beta-features")).toBe("remote_compaction_v2");
 		expect(headers.get("x-openai-internal-codex-residency")).toBe("us");
 		expect(body.client_metadata?.["x-codex-installation-id"]).toBe(TEST_INSTALLATION_ID);
+		expect(body.input?.[0]).toEqual({
+			id: `msg_${Bun.randomUUIDv5("instructions", Bun.randomUUIDv5(promptCacheKey, "oid"))}`,
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "instructions" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
 	});
 
 	test.each([
@@ -1288,6 +2759,16 @@ describe("requestCompactionV2Streaming", () => {
 describe("Responses Lite remote compaction", () => {
 	const MID_TURN = { ...TEST_CODEX_COMPACTION, phase: "mid_turn" as const };
 	const LOCAL_ONLY = { remoteEnabled: false, remoteStreamingV2Enabled: false };
+	// Lite is a session transport choice: normal turns and compaction both read it here.
+	let previousLite: string | undefined;
+	beforeEach(() => {
+		previousLite = Bun.env.PI_CODEX_RESPONSES_LITE;
+		Bun.env.PI_CODEX_RESPONSES_LITE = "1";
+	});
+	afterEach(() => {
+		if (previousLite === undefined) delete Bun.env.PI_CODEX_RESPONSES_LITE;
+		else Bun.env.PI_CODEX_RESPONSES_LITE = previousLite;
+	});
 
 	function makeCodexLiteModel(
 		overrides: Partial<ModelSpec<"openai-codex-responses">> = {},
@@ -1306,7 +2787,9 @@ describe("Responses Lite remote compaction", () => {
 	}
 
 	function liteRequest(model: Model, sessionId?: string) {
-		return buildCompactionV2Request(model, INPUT, "compact instructions", { sessionId });
+		return buildCompactionV2Request(model, turnBody(model, INPUT, "compact instructions", { sessionId }), {
+			sessionId,
+		});
 	}
 
 	function expectCompactionTurn(value: unknown, implementation: string): Record<string, unknown> {
@@ -1389,9 +2872,10 @@ describe("Responses Lite remote compaction", () => {
 	});
 
 	test.each([false, true])(
-		"V2 compaction preserves Codex input and disabled reasoning (Lite: %s)",
+		"V2 compaction matches the normal turn's shape on a Lite-flagged model (Lite session: %s)",
 		async responsesLite => {
-			const model = makeCodexLiteModel({ useResponsesLite: responsesLite });
+			Bun.env.PI_CODEX_RESPONSES_LITE = responsesLite ? "1" : "0";
+			const model = makeCodexLiteModel();
 			const systemPrompt = ["base instructions", "workspace instructions"];
 			const sessionId = "codex-cache-session";
 			const messages: UserMessage[] = [
@@ -1401,7 +2885,7 @@ describe("Responses Lite remote compaction", () => {
 			const normalBody = await buildTransformedCodexRequestBody(
 				model,
 				{ systemPrompt, messages },
-				{ sessionId, responsesLite, forceReasoningOff: true },
+				{ sessionId, forceReasoningOff: true },
 			);
 			const { fetch, requests } = recordFetch();
 
@@ -1414,8 +2898,10 @@ describe("Responses Lite remote compaction", () => {
 				{ fetch, remoteSystemPrompt: systemPrompt, sessionId, thinkingLevel: ThinkingLevel.Off },
 			);
 
-			const { body } = requests[0]!;
+			const { body, headers } = requests[0]!;
+			expect(headers.get("x-openai-internal-codex-responses-lite")).toBe(responsesLite ? "true" : null);
 			expect(JSON.stringify(body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
+			expect(body.tools).toEqual(normalBody.tools);
 			expect(body.instructions).toEqual(normalBody.instructions);
 			expect(body.reasoning).toEqual(normalBody.reasoning);
 			expect(body.reasoning?.effort).toBe("none");
@@ -1423,7 +2909,8 @@ describe("Responses Lite remote compaction", () => {
 	);
 
 	test("V2 compaction replays native Codex calls with a normal turn's statuses", async () => {
-		const model = makeCodexLiteModel({ useResponsesLite: false });
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel();
 		const systemPrompt = ["base instructions"];
 		const sessionId = "codex-status-session";
 		const callId = "call_status|fc_status";
@@ -1471,7 +2958,112 @@ describe("Responses Lite remote compaction", () => {
 		expect(JSON.stringify(body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
 	});
 
-	test("V2 compaction isolates its Lite WebSocket from the full Responses session", async () => {
+	test("V2 compaction sends the normal turn's text verbosity so the cached prefix matches", async () => {
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel();
+		const systemPrompt = ["base instructions"];
+		const sessionId = "codex-verbosity-session";
+		const messages: UserMessage[] = [{ role: "user", content: "first user request", timestamp: 1 }];
+		const normalBody = await buildTransformedCodexRequestBody(
+			model,
+			{ systemPrompt, messages },
+			{ sessionId, forceReasoningOff: true, textVerbosity: "low" },
+		);
+		const { fetch, requests } = recordFetch();
+
+		await compact(
+			v2Preparation({ messagesToSummarize: messages }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{
+				fetch,
+				remoteSystemPrompt: systemPrompt,
+				sessionId,
+				thinkingLevel: ThinkingLevel.Off,
+				textVerbosity: "low",
+			},
+		);
+
+		expect(normalBody.text).toMatchObject({ verbosity: "low" });
+		expect(requests[0]!.body.text).toEqual(normalBody.text);
+	});
+
+	test("V2 compaction replays a mid-session effort change and leaves the session's controls alone", async () => {
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const live = { sessionId: "codex-effort-session", providerSessionState: new Map<string, ProviderSessionState>() };
+		const turn = (messages: UserMessage[], reasoning: "low" | "high") =>
+			buildTransformedCodexRequestBody(model, { systemPrompt, messages }, { ...live, reasoning });
+		const users = ["one", "two", "three"].map((content, i): UserMessage => ({
+			role: "user",
+			content,
+			timestamp: i + 1,
+		}));
+		const effortItems = (input: unknown[] | undefined) =>
+			(input ?? []).filter(item => isRecord(item) && item.type === "configuration_update");
+
+		await turn(users.slice(0, 1), "low");
+		const switched = await turn(users.slice(0, 2), "high");
+		const { fetch, requests } = recordFetch();
+		await compact(
+			v2Preparation({ messagesToSummarize: users.slice(0, 2) }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{
+				fetch,
+				remoteSystemPrompt: systemPrompt,
+				...live,
+				codexCompaction: TEST_CODEX_COMPACTION,
+				// Compaction's own effort differs from the session's: it must not become a recorded change.
+				thinkingLevel: ThinkingLevel.Medium,
+			},
+		);
+		const next = await turn(users, "high");
+
+		const { body } = requests[0]!;
+		expect(effortItems(switched.input)).toEqual([{ type: "configuration_update", reasoning: { effort: "high" } }]);
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(JSON.stringify(body.input?.slice(0, switched.input?.length))).toBe(JSON.stringify(switched.input));
+		expect(effortItems(next.input)).toEqual(effortItems(switched.input));
+	});
+
+	test("Responses V2 compaction replays a mid-session effort change", async () => {
+		const model = v2Model({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = { sessionId: "responses-effort-session", promptCacheKey: "responses-effort-session" };
+		const state = getOpenAIResponsesProviderSessionState(model, providerSessionState);
+		const users = ["one", "two"].map((content, i): UserMessage => ({ role: "user", content, timestamp: i + 1 }));
+		buildParams(model, { systemPrompt, messages: users.slice(0, 1) }, { ...options, reasoning: "low" }, state);
+		const { params: switched } = buildParams(
+			model,
+			{ systemPrompt, messages: users },
+			{ ...options, reasoning: "high" },
+			state,
+		);
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(v2Preparation({ messagesToSummarize: users }), model, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+			sessionId: options.sessionId,
+			promptCacheKey: options.promptCacheKey,
+			providerSessionState,
+			thinkingLevel: ThinkingLevel.High,
+		});
+
+		const { body } = requests[0]!;
+		expect(switched.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(body.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+	});
+
+	test("V2 compaction rides the live Lite WebSocket in the turn's shape and resets its append baseline", async () => {
 		const respond: CodexSocketResponder = (emit, request) => {
 			const events = JSON.stringify(request.input).includes('"compaction_trigger"')
 				? compactionEvents("enc-websocket", undefined, "response.done")
@@ -1497,16 +3089,21 @@ describe("Responses Lite remote compaction", () => {
 			);
 
 			expect(requests).toHaveLength(0);
-			expect(connections.map(sent => sent.length)).toEqual([1, 1]);
-			const [live, compaction] = connections.map(sent => sent[0]!);
-			expect(live.instructions).toBeUndefined();
-			expect(live.parallel_tool_calls).toBeUndefined();
-			expect(Array.isArray(live.input) ? live.input[0] : live.input).toMatchObject({
-				role: "developer",
-				content: [{ type: "input_text", text: "You are a helpful assistant." }],
-			});
-			expect(compaction).toMatchObject({ type: "response.create", parallel_tool_calls: false });
-			expect(compaction.instructions).toBeUndefined();
+			expect(connections.map(sent => sent.length)).toEqual([2]);
+			const [live, compaction] = connections[0]!;
+			for (const sent of [live!, compaction!]) {
+				expect(sent).toMatchObject({
+					type: "response.create",
+					parallel_tool_calls: false,
+					reasoning: { context: "all_turns" },
+				});
+				expect(sent.instructions).toBeUndefined();
+				expect(Array.isArray(sent.input) ? sent.input[0] : sent.input).toEqual({
+					type: "additional_tools",
+					role: "developer",
+					tools: [],
+				});
+			}
 			expect(JSON.stringify(compaction.input)).toEndWith('{"type":"compaction_trigger"}]');
 			expect(result.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-websocket" });
 			expect(getOpenAICodexTransportDetails(model, { sessionId, providerSessionState })).toMatchObject({
@@ -1515,6 +3112,582 @@ describe("Responses Lite remote compaction", () => {
 				canAppend: false,
 			});
 		});
+	});
+
+	test("isolated background Codex V2 compaction uses a dedicated WebSocket, does not block live turns or clobber turn metadata, and closes its socket", async () => {
+		const holdCompaction = Promise.withResolvers<void>();
+		const compactionStarted = Promise.withResolvers<void>();
+		let liveCount = 0;
+		const respond: CodexSocketResponder = (emit, request) => {
+			if (
+				Array.isArray(request.input) &&
+				request.input.some(item => isRecord(item) && item.type === "compaction_trigger")
+			) {
+				compactionStarted.resolve();
+				void holdCompaction.promise.then(() => {
+					for (const event of compactionEvents("enc-bg-ws", undefined, "response.done")) emit(event);
+				});
+				return;
+			}
+			for (const event of assistantTextEvents("live", `resp_live_${++liveCount}`)) emit(event);
+		};
+		await withCodexSocketServer(
+			respond,
+			async ({ baseUrl, connections, closes, closedIndexes }, providerSessionState) => {
+				const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl });
+				const sessionId = "codex-bg-isolated-ws";
+				const { fetch, requests } = recordFetch();
+				const transport = { fetch, sessionId, preferWebsockets: true, providerSessionState };
+
+				await ai
+					.streamSimple(
+						model,
+						{ messages: [{ role: "user", content: "turn 1", timestamp: 1 }] },
+						{ apiKey: "test-key", ...transport },
+					)
+					.result();
+
+				const bgPromise = compact(
+					v2Preparation({ messagesToSummarize: [{ role: "user", content: "turn 1", timestamp: 1 }] }),
+					model,
+					"test-key",
+					undefined,
+					undefined,
+					{
+						sessionId,
+						remotePromptCacheKey: sessionId,
+						providerSessionState,
+						preferWebsockets: true,
+						isolateCompactionTransport: true,
+						remoteSystemPrompt: ["compact instructions"],
+						codexCompaction: {
+							operationId: "bg-op-1",
+							trigger: "auto",
+							reason: "context_limit",
+							phase: "standalone_turn",
+							strategy: "memento",
+						},
+					},
+				);
+				await Promise.race([
+					compactionStarted.promise,
+					bgPromise.then(() => {
+						throw new Error("compaction finished without hitting WebSocket compactionStarted");
+					}),
+				]);
+
+				// While background compaction streams on socket 1, a live turn still rides socket 0 over WS (no HTTP fallback).
+				const liveTurn2 = await ai
+					.streamSimple(
+						model,
+						{
+							messages: [
+								{ role: "user", content: "turn 1", timestamp: 1 },
+								{
+									role: "assistant",
+									content: [{ type: "text", text: "live" }],
+									api: model.api,
+									provider: model.provider,
+									model: model.id,
+									usage: {
+										input: 0,
+										output: 0,
+										cacheRead: 0,
+										cacheWrite: 0,
+										totalTokens: 0,
+										cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+									},
+									stopReason: "stop",
+									timestamp: 2,
+								},
+								{ role: "user", content: "turn 2", timestamp: 3 },
+							],
+						},
+						{ apiKey: "test-key", ...transport },
+					)
+					.result();
+				expect(liveTurn2.stopReason).toBe("stop");
+				expect(requests).toHaveLength(0);
+
+				holdCompaction.resolve();
+				const result = await bgPromise;
+				expect(result.preserveData?.openaiRemoteCompaction).toBeDefined();
+
+				await closes[1]!.promise;
+				expect(closedIndexes.has(1)).toBe(true);
+				expect(closedIndexes.has(0)).toBe(false);
+				expect(connections.map(sent => sent.length)).toEqual([2, 1]);
+
+				const liveMeta1 = connections[0]![0]?.client_metadata as Record<string, string> | undefined;
+				const bgMeta = connections[1]![0]?.client_metadata as Record<string, string> | undefined;
+				expect(bgMeta?.thread_id).toBe(liveMeta1?.thread_id);
+				expect(bgMeta?.window_id).toBe(liveMeta1?.window_id);
+				expect(bgMeta?.turn_id).not.toBe(liveMeta1?.turn_id);
+				expect(getOpenAICodexTransportDetails(model, { sessionId, providerSessionState })).toMatchObject({
+					websocketConnected: true,
+					canAppend: true,
+				});
+			},
+		);
+	});
+
+	test("isolated background Codex V2 compaction cleans up on open failure without disturbing the live main WebSocket", async () => {
+		let upgradeCount = 0;
+		const connections: Array<Array<Record<string, unknown>>> = [];
+		const closedIndexes = new Set<number>();
+		let liveCount = 0;
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					if (upgradeCount === 0) {
+						upgradeCount++;
+						if (!srv.upgrade(request, { data: { index: 0 }, headers: { "x-codex-turn-state": "live-0" } })) {
+							return new Response("no upgrade", { status: 400 });
+						}
+						connections.push([]);
+						return undefined;
+					}
+					upgradeCount++;
+					return new Response("ws unavailable", { status: 503 });
+				}
+				return new Response('{"error":{"message":"sse rejected"}}', { status: 400 });
+			},
+			websocket: {
+				message(socket, message) {
+					const payload = JSON.parse(String(message)) as Record<string, unknown>;
+					connections[socket.data.index]?.push(payload);
+					for (const event of assistantTextEvents("live", `resp_live_failopen_${++liveCount}`)) {
+						socket.send(JSON.stringify(event));
+					}
+				},
+				close(socket) {
+					closedIndexes.add(socket.data.index);
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const sessionId = "codex-bg-open-failure";
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl: `${server.url.origin}/backend-api` });
+			const transport = { sessionId, preferWebsockets: true, providerSessionState };
+
+			const turn1 = await ai
+				.streamSimple(
+					model,
+					{ messages: [{ role: "user", content: "turn 1", timestamp: 1 }] },
+					{ apiKey: "test-key", ...transport, cursorRole: "main" },
+				)
+				.result();
+			expect(turn1.stopReason).toBe("stop");
+
+			const bgReq = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "turn 1" }] },
+				{ sessionId },
+			);
+			await expect(
+				requestCompactionV2Streaming(model, "test-key", bgReq, undefined, {
+					...transport,
+					isolateCompactionTransport: true,
+					codexCompaction: TEST_CODEX_COMPACTION,
+				}),
+			).rejects.toThrow();
+
+			expect(upgradeCount).toBeGreaterThanOrEqual(2);
+			expect(closedIndexes.has(0)).toBe(false);
+			expect(getOpenAICodexTransportDetails(model, { sessionId, providerSessionState })).toMatchObject({
+				websocketConnected: true,
+				canAppend: true,
+			});
+
+			// Live socket 0 continues serving main turns over WebSocket with zero disruption.
+			const turn2 = await ai
+				.streamSimple(
+					model,
+					{
+						messages: [
+							{ role: "user", content: "turn 1", timestamp: 1 },
+							turn1,
+							{ role: "user", content: "turn 2", timestamp: 2 },
+						],
+					},
+					{ apiKey: "test-key", ...transport, cursorRole: "main" },
+				)
+				.result();
+			expect(turn2.stopReason).toBe("stop");
+			expect(connections[0]).toHaveLength(2);
+		} finally {
+			closeSessions(providerSessionState);
+			await server.stop(true);
+		}
+	});
+
+	test("Codex transport stamps do not mutate request.prefix.root and honor construction-time responsesLite even if env toggles before send", async () => {
+		const previous = Bun.env.PI_CODEX_RESPONSES_LITE;
+		Bun.env.PI_CODEX_RESPONSES_LITE = "1";
+		const upgradeHeaders: Record<string, string>[] = [];
+		const sentPayloads: Record<string, unknown>[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				upgradeHeaders.push(Object.fromEntries(request.headers.entries()));
+				return srv.upgrade(request, { headers: { "x-codex-turn-state": "lite-state" } })
+					? undefined
+					: new Response("no upgrade", { status: 400 });
+			},
+			websocket: {
+				message(socket, message) {
+					const payload = JSON.parse(String(message)) as Record<string, unknown>;
+					sentPayloads.push(payload);
+					for (const event of compactionEvents("enc-lite-locked", undefined, "response.done")) {
+						socket.send(JSON.stringify(event));
+					}
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl: `${server.url.origin}/backend-api` });
+			const req = liteRequest(model, "codex-lite-lock");
+			expect(req.responsesLite).toBe(true);
+			const rootBefore = structuredClone(req.prefix.root);
+
+			// Toggle env AFTER construction, BEFORE dispatch: both WS and HTTP transport must honor `req.responsesLite`.
+			Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+			const result = await requestCompactionV2Streaming(model, "test-key", req, undefined, {
+				preferWebsockets: true,
+				providerSessionState,
+				isolateCompactionTransport: true,
+				codexCompaction: TEST_CODEX_COMPACTION,
+			});
+			expect(result.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-lite-locked" });
+			expect(upgradeHeaders[0]?.["x-openai-internal-codex-responses-lite"]).toBe("true");
+			expect(
+				(sentPayloads[0]?.client_metadata as Record<string, string> | undefined)
+					?.ws_request_header_x_openai_internal_codex_responses_lite,
+			).toBe("true");
+
+			// HTTP SSE fallback path also honors `req.responsesLite` rather than re-reading env.
+			const { fetch, requests } = recordFetch();
+			await requestCompactionV2Streaming({ ...model, preferWebsockets: false }, "test-key", req, undefined, {
+				fetch,
+				preferWebsockets: false,
+				providerSessionState,
+				isolateCompactionTransport: true,
+				codexCompaction: TEST_CODEX_COMPACTION,
+			});
+			expect(requests[0]?.headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+
+			// Construction-time prefix root must remain completely unmutated by transport stamps.
+			expect(req.prefix.root).toEqual(rootBefore);
+			expect("client_metadata" in req.prefix.root).toBe(false);
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_CODEX_RESPONSES_LITE;
+			else Bun.env.PI_CODEX_RESPONSES_LITE = previous;
+			for (const state of providerSessionState.values()) state.close?.();
+			await server.stop(true);
+		}
+	});
+
+	test("openai-responses V2 compaction uses an isolated WebSocket without evicting the live idle socket", async () => {
+		const connections: Array<Array<Record<string, unknown>>> = [];
+		const closes: Array<PromiseWithResolvers<void>> = [];
+		const closedIndexes = new Set<number>();
+		const server = Bun.serve<{ index: number }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				const index = connections.length;
+				if (!srv.upgrade(request, { data: { index } })) return new Response("no upgrade", { status: 400 });
+				connections.push([]);
+				closes.push(Promise.withResolvers<void>());
+				return undefined;
+			},
+			websocket: {
+				message(socket, message) {
+					const payload = JSON.parse(String(message)) as Record<string, unknown>;
+					connections[socket.data.index]!.push(payload);
+					const isCompaction =
+						Array.isArray(payload.input) &&
+						payload.input.some(item => isRecord(item) && item.type === "compaction_trigger");
+					const events = isCompaction
+						? compactionEvents("enc-responses-ws")
+						: assistantTextEvents("ok", `resp_${socket.data.index}_${connections[socket.data.index]!.length}`);
+					for (const event of events) socket.send(JSON.stringify(event));
+				},
+				close(socket) {
+					closedIndexes.add(socket.data.index);
+					closes[socket.data.index]?.resolve();
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const model = v2Model({
+				id: "gpt-6-luna",
+				baseUrl: `${server.url.origin}/v1`,
+				preferWebsockets: true,
+			});
+			const sessionId = "responses-ws-v2-session";
+			const { fetch, requests } = recordFetch();
+
+			// Live turn 1 opens and retains socket 0.
+			const turn1 = await ai
+				.streamSimple(
+					model,
+					{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+					{ apiKey: "test-key", fetch, sessionId, preferWebsockets: true, providerSessionState },
+				)
+				.result();
+			expect(turn1.stopReason).toBe("stop");
+			expect(connections).toHaveLength(1);
+			expect(closedIndexes.has(0)).toBe(false);
+
+			// V2 compaction opens isolated socket 1, completes, and closes socket 1 while leaving socket 0 open.
+			const req = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "hi" }] },
+				{ sessionId },
+			);
+			const compacted = await requestCompactionV2Streaming(model, "test-key", req, undefined, {
+				fetch,
+				preferWebsockets: true,
+				providerSessionState,
+			});
+			expect(compacted.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-responses-ws" });
+			expect(requests).toHaveLength(0);
+			await closes[1]!.promise;
+			expect(closedIndexes.has(1)).toBe(true);
+			expect(closedIndexes.has(0)).toBe(false);
+
+			// Live turn 2 still reuses retained socket 0 (no reconnect).
+			const turn2 = await ai
+				.streamSimple(
+					model,
+					{ messages: [{ role: "user", content: "next", timestamp: 2 }] },
+					{ apiKey: "test-key", fetch, sessionId, preferWebsockets: true, providerSessionState },
+				)
+				.result();
+			expect(turn2.stopReason).toBe("stop");
+			expect(connections.map(sent => sent.length)).toEqual([2, 1]);
+		} finally {
+			closeSessions(providerSessionState);
+			await server.stop(true);
+		}
+	});
+
+	test("openai-responses V2 compaction falls back to HTTP on pre-send WS upgrade rejection and sticks to SSE", async () => {
+		let upgradeAttempts = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				upgradeAttempts++;
+				return new Response("Upgrade not supported", { status: 426 });
+			},
+			websocket: {
+				message() {},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const model = v2Model({
+				id: "gpt-6-luna",
+				baseUrl: `${server.url.origin}/v1`,
+				preferWebsockets: true,
+			});
+			const sessionId = "responses-ws-presend-fallback";
+			const { fetch, requests } = recordFetch(() => compactionSse("enc-http-fallback"));
+			const req = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "hi" }] },
+				{ sessionId },
+			);
+
+			const first = await requestCompactionV2Streaming(model, "test-key", req, undefined, {
+				fetch,
+				preferWebsockets: true,
+				providerSessionState,
+			});
+			expect(first.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-http-fallback" });
+			expect(upgradeAttempts).toBe(1);
+			expect(requests).toHaveLength(1);
+
+			// Second compaction skips WS upgrade because 426 marked the scope SSE-only.
+			await requestCompactionV2Streaming(model, "test-key", req, undefined, {
+				fetch,
+				preferWebsockets: true,
+				providerSessionState,
+			});
+			expect(upgradeAttempts).toBe(1);
+			expect(requests).toHaveLength(2);
+		} finally {
+			closeSessions(providerSessionState);
+			await server.stop(true);
+		}
+	});
+
+	test("openai-responses V2 compaction replays over HTTP on post-send WS drop when text-only, but refuses HTTP replay when images are present", async () => {
+		let received = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				if (!srv.upgrade(request)) return new Response("no upgrade", { status: 400 });
+				return undefined;
+			},
+			websocket: {
+				message(socket) {
+					received++;
+					socket.close(1011, "boom");
+				},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const model = v2Model({
+				id: "gpt-6-luna",
+				baseUrl: `${server.url.origin}/v1`,
+				preferWebsockets: true,
+			});
+
+			// 1. With images in history: post-send WS drop must fail rather than replay over HTTP and bust image cache.
+			const imageFetch = recordFetch(() => compactionSse("should-not-replay"));
+			const imageReq = buildCompactionV2Request(
+				model,
+				{
+					model: model.id,
+					instructions: "sys",
+					input: [
+						{
+							type: "function_call_output",
+							call_id: "c1",
+							output: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }],
+						},
+					],
+				},
+				{ sessionId: "responses-ws-postsend-images" },
+			);
+			await expect(
+				requestCompactionV2Streaming(model, "test-key", imageReq, undefined, {
+					fetch: imageFetch.fetch,
+					preferWebsockets: true,
+					providerSessionState,
+				}),
+			).rejects.toThrow(/websocket closed/i);
+			expect(received).toBe(1);
+			expect(imageFetch.requests).toHaveLength(0);
+
+			// 1b. With input_file in message content: post-send WS drop must also refuse HTTP replay.
+			const fileFetch = recordFetch(() => compactionSse("should-not-replay-file"));
+			const fileReq = buildCompactionV2Request(
+				model,
+				{
+					model: model.id,
+					instructions: "sys",
+					input: [
+						{
+							type: "message",
+							role: "user",
+							content: [
+								{ type: "input_file", filename: "doc.pdf", file_data: "data:application/pdf;base64,AA==" },
+							],
+						},
+					],
+				},
+				{ sessionId: "responses-ws-postsend-file" },
+			);
+			await expect(
+				requestCompactionV2Streaming(model, "test-key", fileReq, undefined, {
+					fetch: fileFetch.fetch,
+					preferWebsockets: true,
+					providerSessionState,
+				}),
+			).rejects.toThrow(/websocket closed/i);
+			expect(received).toBe(2);
+			expect(fileFetch.requests).toHaveLength(0);
+
+			// 2. Text-only history (no images/files): post-send WS drop replays cleanly over HTTP for UX.
+			const textFetch = recordFetch(() => compactionSse("enc-http-replayed"));
+			const textReq = buildCompactionV2Request(
+				model,
+				{ model: model.id, instructions: "sys", input: [{ role: "user", content: "hi" }] },
+				{ sessionId: "responses-ws-postsend-text" },
+			);
+			const replayed = await requestCompactionV2Streaming(model, "test-key", textReq, undefined, {
+				fetch: textFetch.fetch,
+				preferWebsockets: true,
+				providerSessionState,
+			});
+			expect(received).toBe(3);
+			expect(textFetch.requests).toHaveLength(1);
+			expect(replayed.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-http-replayed" });
+		} finally {
+			closeSessions(providerSessionState);
+			await server.stop(true);
+		}
+	});
+
+	test("openai-responses V2 compaction inherits SSE encoding from a live SSE lineage even if preferWebsockets is true", async () => {
+		let wsUpgrades = 0;
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, srv) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					wsUpgrades++;
+					if (!srv.upgrade(request)) return new Response("no upgrade", { status: 400 });
+					return undefined;
+				}
+				return sseResponse(assistantTextEvents("live-sse", "resp_sse_1"));
+			},
+			websocket: {
+				message() {},
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		try {
+			const sessionId = "responses-inherit-sse-lineage";
+			const liveModel = v2Model({
+				id: "gpt-6-luna",
+				baseUrl: `${server.url.origin}/v1`,
+				preferWebsockets: false,
+			});
+			const live = await ai
+				.streamSimple(
+					liveModel,
+					{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+					{ apiKey: "test-key", sessionId, preferWebsockets: false, providerSessionState, cursorRole: "main" },
+				)
+				.result();
+			expect(live.stopReason).toBe("stop");
+
+			const { fetch, requests } = recordFetch(() => compactionSse("enc-inherited-sse"));
+			const compactionModel = v2Model({
+				id: "gpt-6-luna",
+				baseUrl: `${server.url.origin}/v1`,
+				preferWebsockets: true,
+			});
+			const req = buildCompactionV2Request(
+				compactionModel,
+				{ model: compactionModel.id, instructions: "sys", input: [{ role: "user", content: "hi" }] },
+				{ sessionId },
+			);
+			const compacted = await requestCompactionV2Streaming(compactionModel, "test-key", req, undefined, {
+				fetch,
+				preferWebsockets: true,
+				providerSessionState,
+			});
+			expect(compacted.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-inherited-sse" });
+			expect(wsUpgrades).toBe(0);
+			expect(requests).toHaveLength(1);
+		} finally {
+			closeSessions(providerSessionState);
+			await server.stop(true);
+		}
 	});
 
 	test("V2 compaction discards partial WebSocket output before SSE replay", async () => {
@@ -1930,6 +4103,123 @@ describe("compact() remote compaction", () => {
 		},
 	);
 
+	test.each(["v1", "v2", "codex-v2"])(
+		"sends the live turn's transformed history and system prompt (%s)",
+		async protocol => {
+			const { streaming, model, preparation } = protocolCase(protocol);
+			const { fetch, requests } = recordFetch((_url, attempt) => {
+				const item = `history-${attempt}`;
+				return streaming ? compactionSse(item) : v1Response(item);
+			});
+			const reminder = "Today: 2026-12-06; current working directory: '/repo'.";
+			// Mirrors the host: request-time transforms add a reminder to the first plain user turn.
+			const buildProviderContext: SummaryOptions["buildProviderContext"] = async (summarized, retained) => {
+				const messages = defaultConvertToLlm(summarized);
+				const first = messages.findIndex(message => message.role === "user" && !message.providerPayload);
+				const target = messages[first] as UserMessage;
+				messages[first] = { ...target, content: `${reminder}\n${String(target.content)}` };
+				expect(retained).toHaveLength(0);
+				return { systemPrompt: ["LIVE SYSTEM"], messages, tools: [] };
+			};
+
+			const first = await runCompact(preparation, model, { fetch, buildProviderContext });
+			await runCompact(
+				{ ...preparation, previousSummary: first.summary, previousPreserveData: first.preserveData },
+				model,
+				{ fetch, buildProviderContext },
+			);
+
+			for (const request of requests) {
+				// V2 carries the instructions in `input`; V1 in `instructions`.
+				const body = JSON.stringify(request.body);
+				expect(body).toContain("LIVE SYSTEM");
+				expect(body.match(/current working directory/g)).toHaveLength(1);
+			}
+			// The replacement history rides in the live summary, never twice.
+			expect(JSON.stringify(requests[1]?.body.input).match(/history-1/g)).toHaveLength(1);
+		},
+	);
+
+	test("sends V2 tools without forcing a tool choice an ordinary turn leaves unset", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: {} } }];
+
+		await runCompact(preparation, model, { fetch, tools } as SummaryOptions);
+
+		expect(requests[0]?.body.tools).toHaveLength(1);
+		expect(requests[0]?.body).not.toHaveProperty("tool_choice");
+	});
+
+	test("replays saved V2 history without the compaction item's output id", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			compactionSse({ type: "compaction", id: `cmp_${attempt}`, encrypted_content: `enc-${attempt}` }),
+		);
+
+		const first = await runCompact(preparation, model, { fetch });
+		await runCompact(
+			{ ...preparation, previousSummary: first.summary, previousPreserveData: first.preserveData },
+			model,
+			{ fetch },
+		);
+
+		const replayed = requests[1]?.body.input?.find(item => item.encrypted_content === "enc-1");
+		expect(replayed).toMatchObject({ type: "compaction", encrypted_content: "enc-1" });
+		expect(replayed).not.toHaveProperty("id");
+	});
+
+	test.each(["v1", "v2"])("sends history markup defused as a normal turn sends it (%s)", async protocol => {
+		// A gateway: reasoning delimiters in replayed text are defused on its normal turns.
+		const { model, preparation } = protocolCase(protocol, {}, { baseUrl: "https://gateway.example/v1" });
+		const raw = "file says <think>not a thought</think>";
+		const context: ai.Context = {
+			systemPrompt: ["LIVE SYSTEM"],
+			messages: [{ role: "user", content: [{ type: "text", text: raw }], timestamp: 1 }],
+			tools: [],
+		};
+		const turn = recordFetch(() => new Response("unavailable", { status: 400 }));
+		await ai.completeSimple(model, context, { apiKey: "test-key", fetch: turn.fetch }).catch(() => undefined);
+		const turnText = textsOf(turn.requests[0]?.body.input ?? []).find(text => text.includes("not a thought"));
+		expect(turnText).toBeDefined();
+		expect(turnText).not.toBe(raw);
+
+		const { fetch, requests } = recordFetch();
+		await runCompact(preparation, model, { fetch, buildProviderContext: async () => context });
+
+		const sent = textsOf(requests[0]?.body.input ?? []).filter(text => text.includes("not a thought"));
+		expect(sent).toEqual([turnText!]);
+	});
+
+	test("falls back from V2 to V1 when the host cannot build the live context", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		let calls = 0;
+		const buildProviderContext: SummaryOptions["buildProviderContext"] = async summarized => {
+			if (++calls === 1) throw new Error("live context unavailable");
+			return { systemPrompt: ["LIVE SYSTEM"], messages: defaultConvertToLlm(summarized), tools: [] };
+		};
+
+		await runCompact(preparation, model, { fetch, buildProviderContext });
+
+		expect(pathnames(requests)).toEqual(["/v1/responses/compact"]);
+	});
+
+	test("reports a live context failure as a native compaction failure", async () => {
+		const { model, preparation } = protocolCase("v1");
+		const { fetch, requests } = recordFetch();
+
+		const result = runCompact(preparation, model, {
+			fetch,
+			buildProviderContext: async () => {
+				throw new Error("live context unavailable");
+			},
+		});
+
+		await expect(result).rejects.toBeInstanceOf(NativeCompactionError);
+		expect(requests).toHaveLength(0);
+	});
+
 	test.each(["v1", "v2"])("does not dispatch a native request that cannot fit the window (%s)", async protocol => {
 		const { model, preparation } = protocolCase(
 			protocol,
@@ -2088,6 +4378,24 @@ describe("compact() remote compaction", () => {
 		expect(retained).not.toContain("attached file note");
 	});
 
+	test("ignores whitespace-only prompt blocks when sizing inline V2 compaction instructions", async () => {
+		const preparation = v2Preparation({ recentMessages: [] });
+		const model = v2Model({ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", contextWindow: 1_024 });
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(preparation, model, {
+			fetch,
+			remoteSystemPrompt: ["base instructions", "\t \n".repeat(2_048), "workspace instructions"],
+		});
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.body.input?.slice(0, 2)).toEqual([
+			{ role: "developer", content: "base instructions" },
+			{ role: "developer", content: "workspace instructions" },
+		]);
+		expect(requests[0]?.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+	});
+
 	test("rewrites an oversized trailing tool output before V2 streaming compaction", async () => {
 		const preparation = v2Preparation({
 			messagesToSummarize: [
@@ -2213,11 +4521,12 @@ describe("compact() remote compaction", () => {
 	});
 
 	test.each([
-		{ v2Status: 400, causeStatus: 400, authFailed: false },
-		{ v2Status: 401, causeStatus: 401, authFailed: true },
+		// `transportRetried` follows the reported failure: the retrying V2 stream, or the single-shot V1 fetch.
+		{ v2Status: 400, causeStatus: 400, authFailed: false, transportRetried: true },
+		{ v2Status: 401, causeStatus: 401, authFailed: true, transportRetried: false },
 	])(
 		"reports the V2 failure ($v2Status) when the V1 fallback fails authentication",
-		async ({ v2Status, causeStatus, authFailed }) => {
+		async ({ v2Status, causeStatus, authFailed, transportRetried }) => {
 			const { fetch, requests } = recordFetch(
 				v2Fails(v2Status, () => new Response("authentication failed", { status: 401, statusText: "Unauthorized" })),
 			);
@@ -2226,7 +4535,7 @@ describe("compact() remote compaction", () => {
 
 			expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
 			expect(error).toBeInstanceOf(NativeCompactionError);
-			expect(error).toMatchObject({ cause: { status: causeStatus } });
+			expect(error).toMatchObject({ cause: { status: causeStatus }, transportRetried });
 			expect(AIError.is(AIError.classify(error), AIError.Flag.AuthFailed)).toBe(authFailed);
 		},
 	);

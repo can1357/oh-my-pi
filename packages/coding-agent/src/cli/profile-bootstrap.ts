@@ -57,6 +57,8 @@ export interface ProfileBootstrapResult {
 	argv: string[];
 	profile?: string;
 	aliasName?: string;
+	/** The session `--resume`/`--session`/`-r`/`--restore` names (ID prefix or path); its file may pick the profile. */
+	resume?: string;
 }
 
 /**
@@ -78,6 +80,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 	const stripped: string[] = [];
 	let profile: string | undefined;
 	let aliasName: string | undefined;
+	let resume: string | undefined;
 	let passThrough = false;
 	let sawSubcommand = false;
 	let canDispatchSubcommand = true;
@@ -193,6 +196,7 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			continue;
 		}
 
+		// Every optional-value flag names the session to resume.
 		if (OPTIONAL_VALUE_FLAGS.has(arg)) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
@@ -200,8 +204,19 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			const next = argv[index + 1];
 			if (next !== undefined && !next.startsWith("-") && !(config.rejectEmpty === true && next.length === 0)) {
 				stripped.push(next);
+				resume = next;
 				index += 1;
+			} else if (arg !== "--restore") {
+				// A bare `--resume`/`--session`/`-r` opens the picker, as in `args.ts`; a bare `--restore` keeps the named session.
+				resume = undefined;
 			}
+			continue;
+		}
+		const inlineResume = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		if (inlineResume > 0 && OPTIONAL_VALUE_FLAGS.has(arg.slice(0, inlineResume))) {
+			canDispatchSubcommand = false;
+			stripped.push(arg);
+			if (inlineResume < arg.length - 1) resume = arg.slice(inlineResume + 1);
 			continue;
 		}
 
@@ -216,5 +231,5 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 		stripped.push(arg);
 	}
 
-	return { argv: stripped, profile, aliasName };
+	return { argv: stripped, profile, aliasName, ...(resume !== undefined && { resume }) };
 }

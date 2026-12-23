@@ -1,5 +1,5 @@
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import type { CaptureRegion, DesktopCapabilities, DesktopScreenState } from "@oh-my-pi/pi-natives";
+import type { CaptureRegion, DesktopCapabilities, DesktopCapture, DesktopScreenState } from "@oh-my-pi/pi-natives";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import escapeAfterCallMessage from "../../prompts/tools/computer-escape-after-call.md" with { type: "text" };
 import escapeRefusedMessage from "../../prompts/tools/computer-escape-refused.md" with { type: "text" };
@@ -8,7 +8,9 @@ import coveredCaptureNote from "../../prompts/tools/computer-covered-capture.md"
 import coveredTreeNote from "../../prompts/tools/computer-covered-tree.md" with { type: "text" };
 import screenLockedCaptureNote from "../../prompts/tools/computer-screen-locked-capture.md" with { type: "text" };
 import secureInputTemplate from "../../prompts/tools/computer-secure-input.md" with { type: "text" };
+import secureInputHeldTemplate from "../../prompts/tools/computer-secure-input-held.md" with { type: "text" };
 import screenStateTemplate from "../../prompts/tools/computer-screen-state.md" with { type: "text" };
+import type { CursorAppearance } from "../cursor-appearance";
 
 export { COMPUTER_WORKER_ARG } from "../../cli/worker-selectors";
 
@@ -21,6 +23,10 @@ export interface ComputerSessionSnapshot {
 	captureMaxWidth: number;
 	captureMaxHeight: number;
 	display: string;
+	/** `computer.agentCursor`: show the native agent cursor overlay when the session is created. */
+	agentCursor: boolean;
+	/** Omitted when the run leaves the cursor alone, as an inspection does. */
+	cursorAppearance?: CursorAppearance;
 	readOnly: boolean;
 	/** `computer.takeover`: when window input takes over rather than running in the background. */
 	takeover: ComputerTakeoverMode;
@@ -49,11 +55,14 @@ export function modelChoosesTakeover(mode: ComputerTakeoverMode): boolean {
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
 
 /**
- * The host's answer to a `control.acquire` confirmation: the user, or their `tools.approval["computer.control"]`
- * policy, approved or declined, nobody could be asked because the session has no interactive UI (a subagent,
+ * The host's answer to a live confirmation: the user approved or declined, policy denied the request,
+ * nobody could be asked because the session has no local interactive UI (a subagent,
  * print mode or another headless run), or nobody answered before the confirmation's `timeoutMs` closed it.
  */
 export type ControlVerdict = "approved" | "denied" | "no-ui" | "unanswered";
+
+/** Privileged operations confirmed individually by the local host, never by the evaluated script. */
+export type ComputerConsent = "control" | "captureScoped" | "frames" | "gesture" | "paste" | "viewer" | "systemAudio";
 
 /** Where the native session counts the user's Escape stops, and how many the user's latest message acknowledged. */
 export interface ComputerEscapeScope {
@@ -74,7 +83,7 @@ export type ComputerWorkerInbound =
 	  }
 	| { type: "capabilities"; id: string; session: ComputerSessionSnapshot; escape: ComputerEscapeScope }
 	| { type: "abort"; id: string }
-	| { type: "revoke-control"; id: string }
+	| { type: "revoke-control"; id: string; preserveCanvas: boolean }
 	/** Agent turn `turn` ended: let the display sleep now, keeping every other piece of session state. */
 	| { type: "release-display"; turn: number }
 	/**
@@ -93,6 +102,11 @@ export type ComputerWorkerInbound =
 export function secureInputNotice(capabilities: DesktopCapabilities | undefined): string | undefined {
 	if (!capabilities?.secureInput || capabilities.screenLocked) return undefined;
 	return prompt.render(secureInputTemplate, { secureInputApp: capabilities.secureInputApp });
+}
+
+/** The one line a run carries instead of the full note while secure input stays on with the same holder. */
+export function secureInputReminder(capabilities: DesktopCapabilities): string {
+	return prompt.render(secureInputHeldTemplate, { secureInputApp: capabilities.secureInputApp });
 }
 
 /** Successful computer run output returned to the host supervisor. */
@@ -154,6 +168,12 @@ export interface ComputerScreenshot {
 	sourceWidth?: number;
 	sourceHeight?: number;
 	target: string;
+	/** Latest delivered full frame for this exact target; not an input or capture grant. */
+	observationId?: string;
+	observationOwner?: DesktopCapture["observationOwner"];
+	acquiredMs?: number;
+	timestampKind?: string;
+	windowIsolated?: boolean;
 	/** The session was locked, disconnected or on a secure desktop when captured. */
 	screenLocked?: true;
 	/** The target window appeared fully covered around the capture, and its app can stop drawing while covered. */
@@ -172,6 +192,7 @@ export interface RunErrorPayload {
 /** Events emitted by the persistent computer worker. */
 export type ComputerWorkerOutbound =
 	| { type: "ready" }
+	| { type: "session-opened"; agentCursor: boolean }
 	| { type: "control-revoked"; id: string }
 	| { type: "pong"; id: string }
 	| { type: "result"; id: string; ok: true; payload: ComputerRunOk }
@@ -179,7 +200,14 @@ export type ComputerWorkerOutbound =
 	| { type: "capabilities"; id: string; ok: true; capabilities: DesktopCapabilities }
 	| { type: "capabilities"; id: string; ok: false; error: RunErrorPayload }
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }
-	| { type: "control-request"; id: string; runId: string; reason: string; timeoutMs: number }
+	| {
+			type: "control-request";
+			id: string;
+			runId: string;
+			operation: ComputerConsent;
+			reason: string;
+			timeoutMs: number;
+	  }
 	| { type: "closed" };
 
 /** Transport used by the worker core in Bun workers and tests. */

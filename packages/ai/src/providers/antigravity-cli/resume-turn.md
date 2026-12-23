@@ -1,0 +1,1 @@
+No new input follows: the conversation was rebuilt while its last turn was still running. That turn is not finished. Keep working on the latest user request in the checkpoint, continuing from the last tool result, and do not ask what to work on.

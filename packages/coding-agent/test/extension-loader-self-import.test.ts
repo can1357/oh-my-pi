@@ -12,7 +12,7 @@ declare global {
 }
 
 it("passes the in-process host pi module through every loader API", async () => {
-	using project = TempDir.createSync("@loader-host-runtime-");
+	using project = TempDir.createSync("loader-host-runtime-");
 	const cwd = project.path();
 	const agentDir = path.join(cwd, "agent");
 	async function writeModule(file: string, body: string) {

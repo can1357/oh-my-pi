@@ -1,6 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { type Cell, cellGrid, describeStyle, isBlankCell } from "@oh-my-pi/pi-tui/testing/cells";
-import { hasCorpus, loadCase, stageNative } from "@oh-my-pi/pi-tui/testing/corpus";
 import {
 	compactDiffText,
 	parseCompactDiff,
@@ -163,95 +161,46 @@ describe("hunks", () => {
 		expect(compactDiffText(hunks)).toBe(" 10|a\n-11|b\n+13|c\n…\n+32|d");
 		expect(strip(renderDiffHunks(hunks, 40, { theme }))).toEqual(["  10│a", " -11│b", " +13│c", "…", " +32│d"]);
 	});
-});
 
-/** A cell as the comparison sees it: everything but the background (the card paints that). */
-function look(cell: Cell | undefined): string {
-	if (cell === undefined || isBlankCell({ ...cell, bg: "" })) return "blank";
-	return `${JSON.stringify(cell.ch)} ${describeStyle({ ...cell, bg: "" })}`;
-}
+	it("invalidates renderDiffHunks cache across theme, width, language, and numberWidth changes", () => {
+		const hunks = [{ oldStart: 998, newStart: 998, lines: [" const a = 1;", "-const b = 2;", "+const b = 3;"] }];
+		const narrow = renderDiffHunks(hunks, 16, { theme, path: "a.ts" });
+		const wide = renderDiffHunks(hunks, 80, { theme, path: "a.ts" });
+		expect(narrow.length).toBeGreaterThan(wide.length);
 
-/** The first cell where two grids differ, as a readable message, or "" when they match. */
-function firstLookDiff(expected: readonly Cell[][], actual: readonly Cell[][]): string {
-	for (let row = 0; row < expected.length; row++) {
-		const want = expected[row]!;
-		const got = actual[row] ?? [];
-		for (let col = 0; col < Math.max(want.length, got.length); col++) {
-			if (look(want[col]) === look(got[col])) continue;
-			const text = (cells: readonly Cell[]): string => cells.map(cell => cell.ch).join("");
-			return `row ${row} col ${col}: expected ${look(want[col])}, got ${look(got[col])}\n  expected: ${text(want)}\n  actual:   ${text(got)}`;
-		}
-	}
-	return "";
-}
+		const py = renderDiffHunks(hunks, 80, { theme, path: "a.py" });
+		expect(py).toEqual(renderDiff(compactDiffText(hunks), { theme, path: "a.py" }).flatMap(r => wrapDiffRow(r, 80)));
+		expect(py).not.toEqual(wide);
 
-async function editCase(name: string) {
-	const capture = await loadCase(`tools/edit/${name}.dark`);
-	const { args, result } = capture.inputs as {
-		args: { path?: string; file_path?: string; previewDiff?: string };
-		result?: { details?: { diff?: string } };
-	};
-	return { capture, path: args.path ?? args.file_path, text: args.previewDiff ?? result?.details?.diff ?? "" };
-}
+		const lightTheme = loadThemeSync("light");
+		const light = renderDiffHunks(hunks, 80, { theme: lightTheme, path: "a.ts" });
+		expect(light).not.toEqual(wide);
+		expect(light).toEqual(
+			renderDiff(compactDiffText(hunks), { theme: lightTheme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 80)),
+		);
 
-describe.skipIf(!hasCorpus("tools/edit"))("corpus: edit tool diffs", () => {
-	for (const name of [
-		"call-replace-leading-blank-preview",
-		"call-replace-preview-diff",
-		"result-create-file",
-		"result-hashline-input-header",
-		"result-long-diff",
-		"result-unicode-tabs-diff",
-		"result-update-clean",
-		"result-update-clean-partial",
-		"result-update-with-diagnostics",
-	]) {
-		it(name, async () => {
-			const { capture, path, text } = await editCase(name);
-			const lines = renderDiff(text, { theme, path });
-			for (const width of capture.widths) {
-				const mine = cellGrid(lines.flatMap(line => wrapDiffRow(line, width - 2)));
-				const plain = (cells: readonly Cell[]): string =>
-					cells
-						.map(cell => cell.ch)
-						.join("")
-						.trimEnd();
-				let shown = 0;
-				for (const stage of capture.stages) {
-					const rows = stage.rows[String(width)];
-					if (!Array.isArray(rows)) continue;
-					const inner = cellGrid(rows).map(row => row.slice(1, width - 1));
-					const at = inner.findIndex(row => plain(row) === plain(mine[0]!));
-					if (at < 0) continue;
-					shown++;
-					const diff = firstLookDiff(inner.slice(at, at + mine.length), mine);
-					expect(diff === "" ? "" : `${stage.label} w${width}: ${diff}`).toBe("");
-				}
-				expect(shown).toBeGreaterThan(0);
-			}
-		});
-	}
+		// Crossing 3 -> 4 digit gutter widens the shared numberWidth across all hunks.
+		const widened = [
+			hunks[0]!,
+			{ oldStart: 1005, newStart: 1005, lines: [" const c = 4;", "-const d = 5;", "+const d = 6;"] },
+		];
+		const outWidened = renderDiffHunks(widened, 80, { theme, path: "a.ts" });
+		expect(outWidened).toEqual(
+			renderDiff(compactDiffText(widened), { theme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 80)),
+		);
+		expect(strip(outWidened)[0]).toBe("  998│const a = 1;");
+	});
 
-	it("parses the cards' diff text into the hunks their native diff nodes carry", async () => {
-		for (const name of [
-			"call-replace-leading-blank-preview",
-			"call-replace-long-preview-diff",
-			"call-replace-preview-diff",
-			"result-long-diff",
-			"result-unicode-tabs-diff",
-			"result-update-clean",
-		]) {
-			const { capture, text } = await editCase(name);
-			const diffNodes: unknown[] = [];
-			const visit = (node: unknown): void => {
-				if (node === null || typeof node !== "object") return;
-				const { k, p, c } = node as { k?: string; p?: { hunks?: unknown }; c?: unknown[] };
-				if (k === "diff") diffNodes.push(p?.hunks);
-				for (const child of c ?? []) visit(child);
-			};
-			for (let i = 0; i < capture.stages.length; i++) visit(stageNative(capture, i));
-			expect(diffNodes.length).toBeGreaterThan(0);
-			expect(parseCompactDiff(text)).toEqual(diffNodes.at(-1) as never);
-		}
+	it("renders an empty trailing hunk like its compact text and keeps embedded newlines apart", () => {
+		const withEmptyTail = [
+			{ oldStart: 1, newStart: 1, lines: ["-old", "+new"] },
+			{ oldStart: 10, newStart: 10, lines: [] },
+		];
+		expect(renderDiffHunks(withEmptyTail, 40, { theme, path: "a.ts" })).toEqual(
+			renderDiff(compactDiffText(withEmptyTail), { theme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 40)),
+		);
+		const embedded = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a\n+b"] }], 40, { theme });
+		const separate = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a", "+b"] }], 40, { theme });
+		expect(embedded).not.toEqual(separate);
 	});
 });

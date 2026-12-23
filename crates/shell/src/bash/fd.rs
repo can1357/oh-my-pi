@@ -338,6 +338,20 @@ impl FdRef {
 		}
 	}
 
+	/// Original standard output slot, including a parent unit's replacement.
+	pub(crate) fn std_output(&self) -> Option<StdFd> {
+		match self.origin() {
+			FdOrigin::Std(fd @ (StdFd::Stdout | StdFd::Stderr)) => Some(fd),
+			FdOrigin::Host => self.unit_output(),
+			_ => None,
+		}
+	}
+
+	/// The output slot installed by a tracked unit, as opposed to a run stream.
+	pub(crate) fn unit_output(&self) -> Option<StdFd> {
+		self.0.state.lock().file_ref().and_then(File::unit_output)
+	}
+
 	/// Whether this descriptor leads to an observed visible run stream.
 	pub fn observes_output(&self) -> bool {
 		self
@@ -396,6 +410,15 @@ impl FdRef {
 	/// the engine takes as shell text.
 	pub fn is_capture(&self) -> bool {
 		matches!(&*self.0.state.lock(), FdState::Mem(MemFile::Capture(_)))
+	}
+
+	/// The length of the here-document or here-string the object is; `None`
+	/// for any other object.
+	pub fn document_len(&self) -> Option<usize> {
+		match &*self.0.state.lock() {
+			FdState::Mem(MemFile::Buf(doc)) => Some(doc.byte_len()),
+			_ => None,
+		}
 	}
 
 	/// Whether the object is usable (not closed, not lost).

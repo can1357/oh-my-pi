@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
+import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
@@ -113,7 +113,7 @@ it("refuses to render when the active model changed after the preflight", async 
 	});
 	const resolveShapeAndScan = snapcompact.resolveShapeAndScan;
 	vi.spyOn(snapcompact, "resolveShapeAndScan").mockImplementation((...args) => {
-		// Runs at the first await after the synchronous preflight: the yield before the render.
+		// Lands while the preflight's font scan is in flight, before the yield ahead of the render.
 		queueMicrotask(() => agent.setModel(getBundledModel("openai-codex", "gpt-6.1-sol")!));
 		return resolveShapeAndScan(...args);
 	});

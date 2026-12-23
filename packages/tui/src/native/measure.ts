@@ -6,6 +6,7 @@
  * compare against a fraction of the viewport, not an exact fit.
  */
 import type { TspExtent, TspText, TspTreeNode } from "@oh-my-pi/pi-wire";
+import { jsonLines } from "../term/painters/json";
 
 /** A described node as the estimator reads it: its kind, the props last sent and its wire children. */
 export interface Measured {
@@ -113,7 +114,7 @@ function kindRows(
 		case "tree":
 			return treeRows(p.nodes as readonly TspTreeNode[] | undefined, cap);
 		case "json":
-			return Math.min(cap, jsonRows(p.value, cap));
+			return Math.min(cap, jsonLines(p.value, { open: typeof p.open === "number" ? p.open : 0 }).lines.length);
 		case "checklist": {
 			let rows = 0;
 			for (const phase of (p.phases as readonly { collapsed?: boolean; items: readonly unknown[] }[] | undefined) ??
@@ -183,15 +184,4 @@ function treeRows(nodes: readonly TspTreeNode[] | undefined, cap: number): numbe
 		if (node.open && node.children) rows += treeRows(node.children, cap - rows);
 	}
 	return Math.min(rows, cap);
-}
-
-/** Rows of `value` pretty-printed one entry per line. */
-function jsonRows(value: unknown, cap: number): number {
-	if (value === null || typeof value !== "object") return 1;
-	let rows = 2;
-	for (const entry of Array.isArray(value) ? value : Object.values(value)) {
-		if (rows >= cap) break;
-		rows += jsonRows(entry, cap - rows);
-	}
-	return rows;
 }

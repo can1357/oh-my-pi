@@ -71,7 +71,7 @@ Compiled mode is detected by a populated embedded manifest, `PI_COMPILED`, or a 
 
 A populated manifest references one `<addon>.node.zst` zstd frame plus the addon's content hash. Extraction accepts only a basename filename, decompresses a missing or wrong-sized file atomically into `<getNativesDir()>/<version>/embedded-<hash>/`, validates its size, and later prunes other builds' `embedded-<hash>` directories. On Windows `node_modules` installs, the loader instead stages a leaf/core addon in that versioned directory so a running process does not lock the copy Bun must replace during an update.
 
-After an addon loads successfully, the loader best-effort removes cache directories named with an older `major.minor.patch` release whose modification time is at least ten minutes old. Preparation refreshes that timestamp to protect concurrent extraction/staging. Current, future, prerelease, non-version, and recently active directories remain.
+After an addon loads successfully, the loader best-effort removes cache directories named with an older `major.minor.patch` release whose modification time is at least ten minutes old and that no running process of the same user still uses. Preparation refreshes that timestamp to protect concurrent extraction/staging. Current, future, prerelease, non-version, recently active, and in-use directories remain.
 
 ## Load validation and runtime initialization
 
@@ -85,7 +85,7 @@ Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr around 
 
 `crates/natives/src/lib.rs` registers the current modules:
 
-- platform/runtime: `appearance`, `clipboard`, `crash_handler`, `desktop`, `devicecheck`, `file_lock`, `oauth_callback`, `power`, `prof`, `ps`, `pty`, `shell`, `spelling`, `tty_writer`, `vcs`;
+- platform/runtime: `appearance`, `clipboard`, `crash_handler`, `desktop`, `devicecheck`, `file_lock`, `oauth_callback`, `power`, `prof`, `ps`, `pty`, `shell`, `spelling`, `vcs`;
 - media/live/model: `applefm`, `audio`, `live`, `predict`, `sixel`, `snapcompact`, `svg`;
 - code/data: `ast`, `block`, `diff`, `edit`, `fd`, `glob`, `grep`, `highlight`, `html`, `keys`, `mermaid`, `pdf`, `summary`, `text`, `tokens`, `utok`, `vectors`, `workspace`;
 - isolation/task support: `iso`, `task`, plus N-API boundary/conversion helpers (`js`, crate-private `utils`, test-only `testing`);

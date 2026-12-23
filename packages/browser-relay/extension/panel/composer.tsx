@@ -3,6 +3,7 @@
  * with Actions, queued pill, model chip and Send/Stop, plus the slash menu that opens above it.
  */
 import { AskOptions } from "@oh-my-pi/collab-web/src/components/shell/AskOptions";
+import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
 import type { CollabUiRequest, ImageContent } from "@oh-my-pi/pi-wire";
 import {
 	Brain,
@@ -23,6 +24,7 @@ import {
 	Pin,
 	PinOff,
 	Plus,
+	Rocket,
 	Shrink,
 	Sparkles,
 	SquarePen,
@@ -78,6 +80,7 @@ export interface Outgoing {
 export type ComposerCommand =
 	| { kind: "new" }
 	| { kind: "compact" }
+	| { kind: "speed"; text: string; tabs: readonly TabContext[] }
 	| { kind: "export-markdown" }
 	| { kind: "export-gif" }
 	| { kind: "teach" }
@@ -110,8 +113,13 @@ interface Attachment {
 
 type TabMode = { kind: "follow" } | { kind: "pinned"; tab: TabContext } | { kind: "none" };
 
-/** Messages that mean "continue", as in omp's composer. */
-const CONTINUE: ReadonlySet<string> = new Set([".", "c"]);
+/** omp's continue shortcuts on hosts that don't report `continueShortcuts`. */
+const DEFAULT_CONTINUE_SHORTCUTS: readonly string[] = [".", "c"];
+
+const SPEED_COMMANDS = [
+	{ name: "fast", label: "Toggle Fast mode", icon: Zap },
+	{ name: "ultrafast", label: "Toggle Ultrafast mode", icon: Rocket },
+];
 
 /** What the composer needs from the app. */
 export interface ComposerProps {
@@ -243,11 +251,16 @@ export function Composer(props: ComposerProps): ReactNode {
 	const uiRequest = canPrompt ? (snapshot?.uiRequest ?? null) : null;
 	const queued = snapshot?.state?.queuedMessageCount ?? 0;
 	const currentModel = snapshot?.state?.model ?? null;
+	const continueShortcuts = snapshot?.state?.continueShortcuts ?? DEFAULT_CONTINUE_SHORTCUTS;
 	// The picker hangs off the model chip, so switching needs a current model to show.
 	const canSwitchModel = session?.pickModels !== undefined && session.setModel !== undefined && currentModel !== null;
 	const thinking = session?.setThinkingLevel !== undefined ? snapshot?.thinking : undefined;
 	const canSetThinking = thinking !== undefined && thinking.levels.length > 0;
 	const primaryTab = tabMode.kind === "follow" ? activeTab : tabMode.kind === "pinned" ? tabMode.tab : null;
+	const promptTabs = useMemo(
+		() => (primaryTab === null ? extraTabs : [primaryTab, ...extraTabs.filter(tab => tab.tabId !== primaryTab.tabId)]),
+		[primaryTab, extraTabs],
+	);
 	const captureTab = primaryTab ?? activeTab;
 	const uploading = attachments.some(attachment => attachment.status === "uploading");
 	const hasReady = attachments.some(attachment => attachment.status === "ready");
@@ -469,12 +482,20 @@ export function Composer(props: ComposerProps): ReactNode {
 		if (!canSend) return;
 		const byId = new Map(props.shortcuts.map(shortcut => [shortcut.id, shortcut]));
 		const content = editor.read(id => byId.get(id)?.prompt);
+		if (content.shortcutIds.length === 0) {
+			const name = slashCommandName(content.display);
+			if (name !== undefined && SPEED_COMMANDS.some(command => command.name === name)) {
+				props.onCommand({ kind: "speed", text: content.display, tabs: promptTabs });
+				editor.clear();
+				return;
+			}
+		}
 		const ready = attachments.filter(attachment => attachment.status === "ready" && attachment.image !== undefined);
 		if (
 			!options.followUp &&
 			ready.length === 0 &&
 			content.shortcutIds.length === 0 &&
-			CONTINUE.has(content.display)
+			continueShortcuts.includes(content.display)
 		) {
 			props.onResume();
 			editor.clear();
@@ -489,13 +510,11 @@ export function Composer(props: ComposerProps): ReactNode {
 			.filter(line => line !== null);
 		const text = [content.expanded, ...captions].filter(part => part !== "").join("\n\n");
 		if (text === "" && ready.length === 0) return;
-		const tabs =
-			primaryTab === null ? extraTabs : [primaryTab, ...extraTabs.filter(tab => tab.tabId !== primaryTab.tabId)];
 		props.onSend({
 			display: content.display,
 			text,
 			images: ready.flatMap(attachment => (attachment.image === undefined ? [] : [attachment.image])),
-			tabs,
+			tabs: promptTabs,
 			shortcutIds: content.shortcutIds,
 			followUp: options.followUp,
 		});
@@ -534,6 +553,19 @@ export function Composer(props: ComposerProps): ReactNode {
 				icon: <Shrink size={16} />,
 				onSelect: run({ kind: "compact" }),
 			});
+		if (session?.kind !== "collab") {
+			for (const { name, label, icon: Icon } of SPEED_COMMANDS) {
+				if (!matches(name)) continue;
+				commands.push({
+					kind: "item",
+					id: `cmd-${name}`,
+					label,
+					meta: `/${name}`,
+					icon: <Icon size={16} />,
+					onSelect: run({ kind: "speed", text: `/${name}`, tabs: promptTabs }),
+				});
+			}
+		}
 		if (canSwitchModel && matches("model", "switch"))
 			commands.push({
 				kind: "item",
@@ -647,7 +679,7 @@ export function Composer(props: ComposerProps): ReactNode {
 		return groups.flatMap((group, index) =>
 			index === 0 ? group : [{ kind: "separator" as const, id: `sep-${index}` }, ...group],
 		);
-	}, [slashQuery, props.shortcuts, props.onCommand, session, canSwitchModel, canSetThinking, capture]);
+	}, [slashQuery, props.shortcuts, props.onCommand, session, canSwitchModel, canSetThinking, capture, promptTabs]);
 
 	const slashOpen = slashQuery !== null && !slashDismissed && slashEntries.length > 0;
 	const onEditorKey = (event: KeyboardEvent<HTMLDivElement>): boolean =>

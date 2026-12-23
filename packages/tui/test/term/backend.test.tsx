@@ -137,6 +137,60 @@ describe("TermBackend animation", () => {
 });
 
 describe("TermBackend main surface", () => {
+	it("redraws the dock without reading retired blocks and replays the surviving prefix after removal", () => {
+		const dock = signal(["idle"]);
+		const tail = signal(["t0"]);
+		const surface = createSurface(() => ({
+			main: [<rows lines={["a"]} />, <rows lines={["b"]} />, <rows lines={tail} />],
+			dock: <rows lines={dock} />,
+		}));
+		const nodes = surface.main();
+		settle(nodes[0]!);
+		settle(nodes[1]!);
+		let reads = 0;
+		const observed = nodes.slice();
+		Object.defineProperty(observed, 0, {
+			get() {
+				reads++;
+				return nodes[0]!;
+			},
+		});
+		const main = signal<readonly UiNode[]>(observed);
+		const driver = new FakeDriver();
+		driver.rows = 3;
+		driver.ack = false;
+		const backend = new TermBackend({
+			surface: { ...surface, main },
+			driver,
+			theme: () => PLAIN_THEME,
+			separator: () => 0,
+		});
+		started.push({ backend, surface });
+		backend.start();
+		expect(driver.history).toEqual([]);
+		driver.ack = true;
+		backend.renderNow();
+		backend.renderNow();
+		expect(driver.history).toEqual(["a"]);
+		expect(reads).toBeGreaterThan(0);
+
+		reads = 0;
+		dock.set(["\x1b[32mready\x1b[0m"]);
+		backend.renderNow();
+		expect(reads).toBe(0);
+		expect(driver.frames.at(-1)?.viewport).toEqual(["b", "t0", "\x1b[32mready\x1b[0m"]);
+
+		tail.set(["t0", "t1"]);
+		backend.renderNow();
+		backend.renderNow();
+		expect(driver.transcript).toEqual(["a", "b", "t0", "t1", "ready"]);
+
+		main.set(nodes.slice(1));
+		backend.renderNow();
+		expect(driver.frames.at(-1)?.history?.kind).toBe("replay");
+		expect(driver.transcript).toEqual(["b", "t0", "t1", "ready"]);
+	});
+
 	it("moves settled rows into history exactly once, only the rows the live tail cannot fit", () => {
 		const a = signal(lines("a", 4));
 		const b = signal(lines("b", 4));
@@ -308,6 +362,40 @@ describe("TermBackend main surface", () => {
 		expect(vt.screen().slice(0, 4)).toEqual(["summary", "next", "dock", ""]);
 	});
 
+	it("lets a dock the surface stops holding rise under the transcript", () => {
+		const driver = new FakeDriver();
+		driver.rows = 6;
+		const vt = new Vt({ columns: driver.columns, rows: driver.rows });
+		driver.present = frame => vt.present(frame);
+		const panel = signal(lines("p", 3));
+		const hold = signal(true);
+		const surface = createSurface(() => ({
+			main: [<rows key="a" lines={lines("a", 8)} />],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+			holdDock: hold,
+		}));
+		const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME, separator: () => 0 });
+		backend.start();
+		started.push({ backend, surface });
+		settle(surface.main()[0]!);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "p0", "p1", "p2", "dock"]);
+
+		// Held (a turn runs): the panel's rows stay blank over the dock.
+		panel.set([]);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "", "", "", "dock"]);
+		// Released: the dock rises under the transcript, the rows it left blank below it.
+		hold.set(false);
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "dock", "", "", ""]);
+		// Growing back takes those rows first: the transcript does not scroll.
+		panel.set(lines("p", 2));
+		backend.renderNow();
+		expect(vt.screen()).toEqual(["a6", "a7", "p0", "p1", "dock", ""]);
+		expect(vt.transcript()).toEqual([...lines("a", 8), "p0", "p1", "dock"]);
+	});
+
 	it("keeps the dock at the bottom once the viewport filled the screen", () => {
 		const tool = signal(lines("t", 5));
 		const sheet = signal(false);
@@ -347,6 +435,87 @@ describe("TermBackend main surface", () => {
 		expect(render().length).toBe(6);
 		driver.rows = 8;
 		expect(render()).toEqual(["t0", "dock"]);
+	});
+
+	it.each([
+		[
+			"a transcript taller than the screen, through a fullscreen layer",
+			8,
+			3,
+			"layer",
+			["a7", "t0", "p0", "p1", "p2", "dock"],
+			["a4", "a5", "a6", "a7", "t0", "dock"],
+		],
+		[
+			"a short transcript, through a fullscreen layer",
+			2,
+			2,
+			"layer",
+			["a0", "a1", "t0", "p0", "p1", "dock"],
+			["a0", "a1", "t0", "dock"],
+		],
+		[
+			"a short history, in a frame that already replays",
+			2,
+			4,
+			"replay",
+			["t0", "p0", "p1", "p2", "p3", "dock"],
+			["x0", "a0", "a1", "t0", "dock"],
+		],
+	] as const)("a dismissed dock panel leaves no blank rows under %s", (_name, count, panelRows, via, open, closed) => {
+		const panel = signal(lines("p", panelRows));
+		const sheet = signal(false);
+		// A block inserted above settled ones makes the renderer replay history.
+		const inserted = signal(false);
+		const { surface, backend, render } = mount(() => ({
+			main: () => [
+				...(inserted() ? [<rows key="x" lines={["x0"]} />] : []),
+				<rows key="a" lines={lines("a", count)} />,
+				<rows key="tool" lines={["t0"]} />,
+			],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+			layer: () =>
+				sheet() ? (
+					<overlay key="sheet" size="full">
+						<rows key="body" lines={["sheet"]} />
+					</overlay>
+				) : null,
+		}));
+		settle(surface.main()[0]!);
+		expect(render()).toEqual([...open]);
+
+		panel.set([]);
+		backend.replayHistory({ ifHeld: true });
+		if (via === "layer") {
+			// Dismissed for a fullscreen layer (/btw history): the decision waits for the normal screen.
+			sheet.set(true);
+			render();
+			sheet.set(false);
+		} else {
+			inserted.set(true);
+			settle(surface.main()[0]!);
+		}
+		render();
+		expect(render()).toEqual([...closed]);
+	});
+
+	it("does not replay for a dismissed dock panel whose rows the transcript took", () => {
+		const panel = signal(lines("p", 3));
+		const tool = signal(["t0"]);
+		const { driver, surface, backend, render } = mount(() => ({
+			main: [<rows key="a" lines={lines("a", 8)} />, <rows key="tool" lines={tool} />],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+		}));
+		settle(surface.main()[0]!);
+		expect(render()).toEqual(["a7", "t0", "p0", "p1", "p2", "dock"]);
+
+		const frames = driver.frames.length;
+		panel.set([]);
+		tool.set(lines("t", 4));
+		backend.replayHistory({ ifHeld: true });
+		render();
+		expect(render()).toEqual(["a7", "t0", "t1", "t2", "t3", "dock"]);
+		expect(driver.frames.slice(frames).some(frame => frame.history?.kind === "replay")).toBe(false);
 	});
 
 	it("hides live rows under a covering dock popup instead of retiring them", () => {
@@ -592,7 +761,7 @@ describe("TermBackend main surface", () => {
 		expect(heights.length).toBe(runs);
 	});
 
-	it("keeps both covers and the composer on screen, giving the later cover the remaining rows", () => {
+	it("gives the later cover the remaining rows; an earlier cover the rest of the dock fills draws nothing", () => {
 		defineRolePainter("rows", "test.cut", (node, cx) => {
 			const rows = (node.props() as { lines: readonly string[] }).lines.slice(0, cx.height);
 			return { rows, covering: rows.length };
@@ -604,7 +773,7 @@ describe("TermBackend main surface", () => {
 				<rows key="composer" lines={[">"]} />,
 			],
 		}));
-		expect(render()).toEqual(["r0", ...lines("a", 4), ">"]);
+		expect(render()).toEqual([...lines("a", 5), ">"]);
 		expect(driver.viewport.length).toBe(driver.rows);
 	});
 

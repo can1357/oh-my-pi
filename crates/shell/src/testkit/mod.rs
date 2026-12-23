@@ -8,6 +8,8 @@
 //! - [`fault`]: the fault injector (pause/resume and externalize → drop →
 //!   restore at every k-th safepoint) and its oracle.
 //! - [`store_conformance`]: the `StateStore` contract, for any store.
+//! - `program` (Unix): a program a test writes and then runs, written so that
+//!   no other test's child can make the kernel refuse to run it.
 //! - [`golden`]: the golden event checker.
 
 mod conformance;
@@ -15,6 +17,8 @@ pub mod fault;
 pub mod golden;
 mod host;
 mod memfs;
+#[cfg(unix)]
+pub mod program;
 mod rng;
 pub mod run;
 

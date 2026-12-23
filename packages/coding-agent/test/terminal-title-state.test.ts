@@ -5,11 +5,12 @@ import {
 	buildTerminalTitleWithState,
 	disposeTerminalTitleState,
 	initTerminalTitleState,
+	osc7Url,
 	popTerminalTitle,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
-	setTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -136,6 +137,7 @@ describe("disposeTerminalTitleState", () => {
 		initTerminalTitleState();
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
+		setTerminalTitlePrefix("");
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -174,22 +176,6 @@ describe("disposeTerminalTitleState", () => {
 			release();
 			expect(ticked(DEFAULT_SPINNER_INTERVAL_MS)).toHaveLength(1);
 		}
-	});
-
-	it("latches: a direct setTerminalTitle after dispose cannot write the shell's tab", () => {
-		// `setTerminalTitle` is exported and writes straight out, bypassing the composed state; a
-		// delayed caller after teardown would land in the tab `popTerminalTitle()` restored.
-		const writesFor = (title: string) => {
-			reset();
-			setTerminalTitle(title);
-			return titles();
-		};
-		expect(writesFor("live write").length).toBeGreaterThan(0);
-		disposeTerminalTitleState();
-		expect(writesFor("after teardown")).toEqual([]);
-		// The latch releases only on the explicit ownership path.
-		initTerminalTitleState();
-		expect(writesFor("owned again").length).toBeGreaterThan(0);
 	});
 
 	it.each([
@@ -277,6 +263,23 @@ describe("disposeTerminalTitleState", () => {
 		expect(titles()).toEqual(["π > my-project"]);
 	});
 
+	it("puts the title prefix before the live title but not before an extension's title", () => {
+		setTerminalTitlePrefix(" 🔵 ");
+		expect(titles()).toEqual(["🔵 π > my-project"]);
+		reset();
+		setTerminalTitleState("working");
+		const ticks = ticked(DEFAULT_SPINNER_INTERVAL_MS * 2);
+		expect(ticks.length).toBeGreaterThan(0);
+		for (const title of ticks) expect(title).toMatch(/^🔵 π \S my-project$/);
+		reset();
+		setExtensionTerminalTitle("owned");
+		expect(titles()).toEqual(["owned"]);
+		reset();
+		setSessionTerminalTitle("next");
+		setTerminalTitlePrefix("");
+		expect(titles().at(-1)).toMatch(/^π \S next$/);
+	});
+
 	it("clears the title before popping the saved one on shutdown", () => {
 		// Without a title stack the pop is ignored, so the clear takes omp's title off; with one,
 		// the pop must come last or the clear would wipe the restored title.
@@ -353,6 +356,14 @@ describe("reporting the session to Tern", () => {
 			`file://${os.hostname()}/work/my%20project`,
 			`file://${os.hostname()}/work/other`,
 		]);
+	});
+
+	it("keeps a Windows share's server in the path, not the host", () => {
+		const host = os.hostname();
+		expect(osc7Url(String.raw`\\127.0.0.1\ovnfs\wt-example`, { windows: true })).toBe(
+			`file://${host}//127.0.0.1/ovnfs/wt-example`,
+		);
+		expect(osc7Url(String.raw`C:\Users\me\My Repo`, { windows: true })).toBe(`file://${host}/C:/Users/me/My%20Repo`);
 	});
 
 	it("reports nothing to other terminals", () => {

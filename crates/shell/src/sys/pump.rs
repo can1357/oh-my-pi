@@ -35,7 +35,7 @@
 //!   end of a socket pair, pumped both ways.
 
 pub(super) mod orphan;
-pub(super) mod os;
+pub(crate) mod os;
 
 use std::{
 	fs,

@@ -1,5 +1,5 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
-import { AuthStorage, type SessionRestrictionLease } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type CredentialBlockStatus, type SessionRestrictionLease } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
@@ -19,6 +19,7 @@ export interface AuthProbe {
 	watchGenerations(): Promise<void>;
 	generations(): Promise<number[]>;
 	unwatchGenerations(): Promise<void>;
+	credentialBlocks(provider: string, modelId: string): Promise<CredentialBlockStatus[]>;
 	/** `keys.source(provider)?.kind` of each provider, read through the worker's storage. */
 	sourceKinds(providers: string[]): Promise<Array<string | undefined>>;
 	registry(registry: ModelRegistry): Promise<{
@@ -79,6 +80,7 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			});
 		},
 		generations: async () => [...seen],
+		credentialBlocks: async (provider, modelId) => storage.limits.credentialBlocks(provider, undefined, modelId),
 		sourceKinds: async providers => providers.map(provider => storage.keys.source(provider)?.kind),
 		unwatchGenerations: async () => {
 			unwatch?.();

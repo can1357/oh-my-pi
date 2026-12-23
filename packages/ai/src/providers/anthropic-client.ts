@@ -215,6 +215,11 @@ export class AnthropicMessagesClient implements AnthropicMessagesClientLike {
 	request(path: string, params: MessageCreateParams, options?: AnthropicRequestOptions): AnthropicApiRequest {
 		return new AnthropicApiRequest(() => this.#http.request("POST", path, params, options));
 	}
+
+	/** POST a JSON body to a non-Messages route (e.g. `/v1/messages/cache_touch`) with this client's auth and headers. */
+	post(path: string, body: unknown, options?: AnthropicRequestOptions): Promise<Response> {
+		return this.#http.request("POST", path, body, options);
+	}
 }
 
 /** Shared Anthropic HTTP transport for Messages and resource APIs. */
