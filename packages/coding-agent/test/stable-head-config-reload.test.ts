@@ -87,7 +87,7 @@ describe("config file edits under a running session", () => {
 		};
 		capture(session);
 		/** Opens the same transcript in a new process, after `config` was written while none had it open. */
-		const resume = async (config: Record<string, unknown>) => {
+		const resume = async (config: Record<string, unknown>, resumeModel = model) => {
 			await sessionManager.flush();
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("the session has no transcript file");
@@ -95,7 +95,7 @@ describe("config file edits under a running session", () => {
 			await write(config);
 			const resumed = await kit.start({
 				settings: await Settings.loadIsolated({ cwd: kit.dir.path(), agentDir: kit.dir.path() }),
-				model,
+				model: resumeModel,
 				sessionManager: await SessionManager.open(file, sessionDir),
 			});
 			capture(resumed);
@@ -349,8 +349,7 @@ describe("config file edits under a running session", () => {
 			const { session, sent, resume } = await start(model);
 			await session.setModel(CLAUDE);
 			await session.prompt("on Claude");
-			const resumed = await resume(BEFORE);
-			await resumed.setModel(CLAUDE);
+			const resumed = await resume(BEFORE, CLAUDE);
 			cfgFindEnabled.override(resumed.settings, "on");
 			await settle(resumed);
 			await resumed.prompt("selected");
