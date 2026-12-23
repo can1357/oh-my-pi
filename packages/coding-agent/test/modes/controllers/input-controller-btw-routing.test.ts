@@ -4,11 +4,14 @@ import type { BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
 
-/** An editor wired for Enter while main streams, with `steeringTarget` set and the /btw side taking `takes`. */
-function streaming(target: "steer" | "aside", takes = true) {
+/** An editor wired for Enter while main streams, with `steeringTarget` (or its default) and the /btw side taking `takes`. */
+function streaming(target?: "steer" | "aside", takes = true) {
 	const askBtwWhileWorking = vi.fn(async (_message: BtwSpanMessage) => takes);
 	const t = createInputContext({
-		ctx: { settings: Settings.isolated({ steeringTarget: target }), askBtwWhileWorking },
+		ctx: {
+			settings: target ? Settings.isolated({ steeringTarget: target }) : Settings.isolated(),
+			askBtwWhileWorking,
+		},
 		session: { isStreaming: true },
 	});
 	new InputController(t.ctx).setupEditorSubmitHandler();
@@ -20,8 +23,8 @@ function streaming(target: "steer" | "aside", takes = true) {
 }
 
 describe("Enter while main works", () => {
-	it("with aside, hands a plain message to the side conversation as typed, and main gets nothing", async () => {
-		const t = streaming("aside");
+	it("by default (aside), hands a plain message to the side conversation as typed, and main gets nothing", async () => {
+		const t = streaming();
 		await t.submit("also add new arrivals");
 		expect(t.askBtwWhileWorking).toHaveBeenCalledTimes(1);
 		expect(t.askBtwWhileWorking.mock.calls[0]![0]).toMatchObject({

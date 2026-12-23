@@ -689,7 +689,14 @@ export function buildBranchContext(
 				supersededCallIds = discarded
 					? new Set(content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])))
 					: undefined;
-				if (discarded || retryRecovery || isEmptyErrorTurn(entry.message)) return;
+				if (
+					discarded ||
+					retryRecovery ||
+					isEmptyErrorTurn(entry.message) ||
+					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true)
+				) {
+					return;
+				}
 			}
 			if (entry.message.role === "toolResult" && supersededCallIds?.has(entry.message.toolCallId)) return;
 			pushMessage(entry.message);
