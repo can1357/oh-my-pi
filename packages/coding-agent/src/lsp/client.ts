@@ -324,7 +324,7 @@ async function connectSharedLspTransport(opts: {
 
 /**
  * Configure the global fallback idle timeout for LSP clients (used in tests/overrides).
- * When unset, each client evaluates against its workspace config (`getIdleTimeoutMs(client.cwd)`).
+ * When unset, each client evaluates against its session's config (`getIdleTimeoutMs(client.sessionCwd)`).
  * @param ms - Timeout in milliseconds, or null/undefined to disable global override
  */
 export function setIdleTimeout(ms: number | null | undefined): void {
@@ -354,11 +354,11 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 function hasConfiguredIdleTimeout(client?: LspClient): boolean {
 	if (idleTimeoutMs && idleTimeoutMs > 0) return true;
 	if (client) {
-		const timeoutMs = getIdleTimeoutMs(client.cwd);
+		const timeoutMs = getIdleTimeoutMs(client.sessionCwd);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	for (const c of clients.values()) {
-		const timeoutMs = getIdleTimeoutMs(c.cwd);
+		const timeoutMs = getIdleTimeoutMs(c.sessionCwd);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	return false;
@@ -396,7 +396,7 @@ function maybeStopIdleChecker(): void {
 export async function checkIdleClients(): Promise<void> {
 	const now = Date.now();
 	for (const [key, client] of Array.from(clients.entries())) {
-		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.cwd);
+		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.sessionCwd);
 		if (timeoutMs && timeoutMs > 0 && isIdleClient(client, now, timeoutMs)) {
 			await shutdownClient(key);
 		}
@@ -1048,7 +1048,8 @@ export async function getClientForFile(
 ): Promise<LspClient> {
 	const client = await getOrCreateClient(config, cwd, undefined, signal);
 	const root = await siblingCheckoutRoot(client, filePath);
-	return root ? getOrCreateClient(config, root, undefined, signal) : client;
+	// `rootDir` would root the checkout's client back at the nested project.
+	return root ? getOrCreateClient({ ...config, rootDir: undefined }, root, undefined, signal) : client;
 }
 
 /** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
@@ -1175,7 +1176,7 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
+		await applyWorkspaceEditWithLsp(params.edit, client.sessionCwd);
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1229,7 +1230,7 @@ async function reconcileExecutedChanges(
 	const { finalUris, deletedRoots, watchedFiles } = workspaceEditChanges(executed);
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
+		client => client.status === "ready" && path.resolve(client.sessionCwd) === workspace,
 	);
 
 	for (const activeClient of activeClients) {
@@ -1647,6 +1648,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.rootDir ?? null,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1687,7 +1689,7 @@ export function shutdownStaleClients(
 		);
 		for (const [key] of stalePending) invalidatedClientKeys.add(key);
 		for (const client of clients.values()) {
-			if (path.resolve(client.cwd) === resolvedCwd && !fresh.has(client.name)) {
+			if (path.resolve(client.sessionCwd) === resolvedCwd && !fresh.has(client.name)) {
 				invalidatedClientKeys.add(client.name);
 			}
 		}
@@ -1702,7 +1704,7 @@ export function shutdownStaleClients(
 		);
 
 		const stale = Array.from(clients.values()).filter(
-			client => path.resolve(client.cwd) === resolvedCwd && !fresh.has(client.name),
+			client => path.resolve(client.sessionCwd) === resolvedCwd && !fresh.has(client.name),
 		);
 		const results = await Promise.all(stale.map(client => shutdownClientServer(client)));
 		const failed = stale.filter((_client, index) => results[index] !== true);
@@ -1811,6 +1813,7 @@ export async function getOrCreateClient(
 	const lockToken = Symbol();
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
+		const root = config.rootDir ?? cwd;
 		const baseArgs = config.args ?? [];
 		// Sent in both the daemon open params and `initialize`: a reused shared server
 		// answers `initialize` from cache, so the daemon keys servers on these options.
@@ -1825,7 +1828,7 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(cwd);
+		const venvEnv = await virtualEnvOverlay(root);
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
@@ -1833,12 +1836,12 @@ export async function getOrCreateClient(
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal })
+				? await connectSharedLspTransport({ command, args, cwd: root, env, initializationOptions, signal })
 				: null;
 		const proc =
 			sharedProc ??
 			ptree.spawn([command, ...args], {
-				cwd,
+				cwd: root,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
 				env: env ? { ...Bun.env, ...env } : undefined,
@@ -1847,7 +1850,8 @@ export async function getOrCreateClient(
 		const projectLoad = createProjectLoad();
 		const client: LspClient = {
 			name: key,
-			cwd,
+			cwd: root,
+			sessionCwd: cwd,
 			proc,
 			config,
 			requestId: 0,
@@ -1910,8 +1914,8 @@ export async function getOrCreateClient(
 				"initialize",
 				{
 					processId: process.pid,
-					rootUri: fileToUri(cwd),
-					rootPath: cwd,
+					rootUri: fileToUri(root),
+					rootPath: root,
 					capabilities: client.config.watchFiles === false ? CLIENT_CAPABILITIES : WATCHING_CLIENT_CAPABILITIES,
 					initializationOptions,
 					workspaceFolders: currentWorkspaceFolders(client),
@@ -2506,7 +2510,7 @@ export async function notifyWorkspaceWatchedFiles(
 
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
+		client => client.status === "ready" && path.resolve(client.sessionCwd) === workspace,
 	);
 	if (activeClients.length === 0) return;
 

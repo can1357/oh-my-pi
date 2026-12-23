@@ -49,7 +49,7 @@ import {
 } from "./client";
 import { getLinterClient } from "./clients";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
-import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
+import { carryNestedRoots, configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -1463,6 +1463,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// the process lifetime (#3546).
 			configCache.delete(this.session.cwd);
 			const refreshedConfig = getConfig(this.session.cwd, sourcePolicy);
+			// Nested project servers are enabled by file lookups; keep the ones already
+			// serving a project so they reload instead of being stopped as superseded.
+			carryNestedRoots(config, refreshedConfig);
 			reconcileIdleChecker();
 			const servers = getLspServers(refreshedConfig);
 			// Identity-aware client keys make a changed server resolve to a fresh
