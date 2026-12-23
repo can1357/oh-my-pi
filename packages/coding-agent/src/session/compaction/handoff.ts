@@ -56,8 +56,8 @@ export interface HandoffGenerationOptions {
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
 	/**
-	 * The conversation sits between turns and no turn starts while this runs, so a model whose
-	 * `handoff-session` is "live" may take the handoff on the conversation's own provider session.
+	 * The conversation sits between turns and waits for this pass, so a model whose `handoff-session` is
+	 * "live" may take the handoff on the conversation's own provider session.
 	 */
 	betweenTurns?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
@@ -106,9 +106,8 @@ export class SessionHandoff {
 	 *
 	 * Auto generation returns undefined for unusable output so maintenance can try its next method.
 	 *
-	 * On the live session the provider sees a turn this transcript never gets. The transcript wins: the
-	 * session's client-side provider state is dropped whatever the outcome, so the next turn sends the
-	 * whole conversation, and the host rebuilds from it.
+	 * On the live session the provider sees a turn this transcript never gets. The transcript wins: later
+	 * requests never carry that turn, and a host that opted in rebuilds from their history.
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
@@ -158,15 +157,6 @@ export class SessionHandoff {
 				}),
 			);
 			throwIfHandoffAborted(cancelSignal);
-			let released = false;
-			const release = (): void => {
-				if (released) return;
-				released = true;
-				this.#host.releaseSideSession(requestSessionId);
-			};
-			// A cancelled pass lets the next turn start before this request settles. Drop the live session's
-			// state right at the abort, so a late release cannot take that turn's state.
-			if (liveSessionId !== undefined) signal.addEventListener("abort", release, { once: true });
 			let handoffText: string;
 			try {
 				handoffText = await generateHandoffFromContext(
@@ -189,8 +179,8 @@ export class SessionHandoff {
 					},
 				);
 			} finally {
-				signal.removeEventListener("abort", release);
-				release();
+				// The live session belongs to the conversation: releasing it could delete the host's copy.
+				if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);
 			}
 
 			throwIfHandoffAborted(cancelSignal);

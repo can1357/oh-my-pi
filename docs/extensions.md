@@ -134,7 +134,7 @@ Core methods:
 - `getSessionName`, `setSessionName`
 - `setModel`, `getThinkingLevel`, `setThinkingLevel` (`getThinkingLevel()` returns `undefined` when no concrete effort applies, e.g. a model limited to off/auto with `auto` selected — not only before the session is initialized)
 - `getServiceTiers`, `setServiceTier`
-- `registerProvider`, `unregisterProvider`
+- `registerProvider`, `unregisterProvider`, `supportsCatalogRule`
 - `registerFileWriteFallback`, `registerFileDeleteFallback`
 - `registerTodoBackend`
 - `events` (shared event bus)
@@ -246,9 +246,12 @@ Four fields let an extension replace parts of an existing provider without redef
 - `discoverModels({ accounts, baseUrl, fetch })`: fetches the provider's model list in place of its built-in discovery request. It runs once with all signed-in accounts (a configured key counts as one account). Return `null` to keep the cached catalog. The built-in discovery still caches the rows, merges them, and applies policy.
 - `rules`: KDL rule directives for every model of the provider, keyed by directive name, as a `provider "<id>" { … }` block would set them (`{ "requires-native-tools": true }`). Unknown directives and invalid values fail `registerProvider`. A runtime rule wins ties with a bundled rule but still loses to a more specific one, such as a model-scoped rule.
 - `optionalRules`: like `rules`, but directives this omp version does not know are skipped, so an extension can use a new directive and still load on older versions. Versions without `optionalRules` ignore the whole field. Invalid values of known directives still fail, and `rules` wins where both name a directive.
-- `modelRules`: `{ rules, optionalRules }` for some of the provider's models, keyed by exact model id or `*` glob (`{ "claude-*": { optionalRules: { "side-turn-cache": "never" } } }`). They override the provider-wide rules. An exact id beats a glob, and a later glob beats an earlier one.
 
-A provider backed by a stateful agent can set `"handoff-session": "live"` so automatic handoffs between turns run on the conversation's own `sessionId` with `toolChoice: "none"`, reading its warm cache. Set it only if the backend treats each request's `context` as the truth. omp never includes the handoff turn in later requests, and may cancel it mid-reply, so the backend must compare `context` with the conversation it holds and rebuild when they differ.
+`pi.supportsCatalogRule?.(name)` reports whether this omp version knows a directive, for extensions that need to act on the answer.
+
+Entries in `models` can set `sideTurnCache` and `omitMaxOutputTokens` to override the matching rules for one model.
+
+A provider backed by a stateful agent can set `"handoff-session": "live"` so threshold handoffs between turns run on the conversation's own `sessionId` with `toolChoice: "none"`, reading its warm cache. The backend must enforce `toolChoice: "none"`. Set it only if the backend treats each request's `context` as the truth. omp never includes the handoff turn in later requests, and may cancel it mid-reply, so the backend must compare `context` with the conversation it holds and rebuild when they differ.
 
 ```ts
 pi.registerProvider("google-generative-ai", {
