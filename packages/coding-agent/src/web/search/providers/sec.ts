@@ -95,7 +95,9 @@ function isScopePart(part: string): boolean {
  * Reads the raw query, since the lenient parser keeps unknown operators as
  * text, and refuses every part that is not listed in {@link unsupported}.
  * EDGAR has no grouping, searches for a `-` next to `OR` as text, and obeys
- * upper-case operators even inside quotes, so terms are sent in lower case.
+ * upper-case operators even inside quotes, so terms are sent with ASCII letters
+ * in lower case. Other letters stay as typed: Unicode lower-casing turns `İ`
+ * into two characters, which EDGAR reads as another word.
  */
 function edgarQuery(raw: string): string {
 	const required: string[] = [];
@@ -111,7 +113,7 @@ function edgarQuery(raw: string): string {
 			continue;
 		}
 		const [, sign, word, phrase] = TERM_PATTERN.exec(part) ?? [];
-		const text = word ?? (phrase && `"${phrase.replace(/\s+/g, " ")}"`);
+		const text = (word ?? (phrase && `"${phrase.replace(/\s+/g, " ")}"`))?.replace(/[A-Z]+/g, s => s.toLowerCase());
 		if (text ? OPERATOR_PATTERN.test(part) || ACCESSION_PATTERN.test(text) : !isScopePart(part)) {
 			throw unsupported(`\`${part}\``);
 		}
@@ -120,11 +122,11 @@ function edgarQuery(raw: string): string {
 		if (bound && bounds.has(bound)) throw unsupported(`a second \`${bound}:\``);
 		if (bound) bounds.add(bound);
 		if (!text || sign) {
-			if (text) excluded.push(`-${text.toLowerCase()}`);
+			if (text) excluded.push(`-${text}`);
 			last = undefined;
 		} else {
 			last = last === "or" ? "anyOf" : "required";
-			(last === "anyOf" ? anyOf : required).push(text.toLowerCase());
+			(last === "anyOf" ? anyOf : required).push(text);
 		}
 	}
 	if (last === "or") throw unsupported("this `OR`");

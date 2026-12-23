@@ -107,6 +107,8 @@ describe("SEC EDGAR full-text search provider", () => {
 		['\u201cJohnson & Johnson\u201d -"going\n concern"', '"johnson & johnson" -"going concern"'],
 		['-lithium tender OR "share exchange" merger', 'merger tender OR "share exchange" -lithium'],
 		["merger -site:sec.gov/Archives/edgar/data/1 after:2024", "merger"],
+		// Unicode lower-casing would split `İ` into `i` and a combining dot, another word to EDGAR.
+		['İstanbul "Türkiye İş Bankası" -İzmir', 'İstanbul "türkiye İş bankası" -İzmir'],
 	])("sends %j as %j", async (query, q) => {
 		const capture = captureFetch();
 
