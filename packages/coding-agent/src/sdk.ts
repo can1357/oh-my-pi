@@ -4077,7 +4077,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
-				deferredModelRole = role;
+				// A subagent's role is its spawner's to record: a revival keeps the one its history holds, which owns
+				// the retry chain pinned at spawn.
+				if (!isSubagentSession) deferredModelRole = role;
 				initialRetryFallback =
 					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
 				modelFallbackMessage = undefined;

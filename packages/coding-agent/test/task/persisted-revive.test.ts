@@ -187,6 +187,14 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 		resolvedModel: init.modelRole ? "anthropic/claude-sonnet-4-5" : undefined,
 		...init,
 	});
+	// The spawn records its model, then the role that owns its pinned chain.
+	if (init.retryFallback) {
+		manager.appendModelChange(init.retryFallback.primary);
+		manager.appendModelChange(
+			init.retryFallback.primary,
+			executorModule.subagentRetryFallbackRole("persisted-restricted"),
+		);
+	}
 	manager.appendMessage({ ...createAssistantMessage("persisted"), model: "claude-sonnet-4-5" });
 	await manager.close();
 	return sessionFile;
@@ -1050,6 +1058,37 @@ describe("persisted subagent revival", () => {
 		expect(chainKey).toBe("subagent:persisted-restricted");
 		const candidates = findRetryFallbackCandidates(context, chainKey!, live, grok);
 		expect(candidates.map(candidate => candidate.raw)).toEqual(["openai/gpt-4o-mini"]);
+	});
+
+	it("falls back through the spawn's pinned chain after reviving an agent spawned from a role alias", async () => {
+		const primary = "anthropic/claude-sonnet-4-5";
+		const { revive } = await realReviver(
+			makeTempDir(),
+			{
+				restrictToolNames: false,
+				modelRole: "review",
+				retryFallback: { primary, chain: ["anthropic/claude-haiku-4-5"] },
+			},
+			{
+				settings: Settings.isolated({
+					modelRoles: { review: `${primary},anthropic/claude-haiku-4-5` },
+					"retry.fallbackChains": { default: ["anthropic/claude-opus-4-5"] },
+					"retry.baseDelayMs": 1,
+				}),
+			},
+		);
+		const session = await revive();
+		const requested: string[] = [];
+		const failing = createMockModel({ handler: () => ({ throw: "overloaded_error: provider returned error 503" }) });
+		const answering = createMockModel({ handler: () => ({ content: ["done"] }) });
+		session.agent.streamFn = (model, context, options) => {
+			requested.push(model.id);
+			return (requested.length === 1 ? failing : answering).stream(model, context, options);
+		};
+
+		await session.prompt("continue");
+		await session.waitForIdle();
+		expect(requested.slice(0, 2)).toEqual(["claude-sonnet-4-5", "claude-haiku-4-5"]);
 	});
 
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
