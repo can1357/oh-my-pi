@@ -61,14 +61,7 @@ import {
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import {
-	applyCodexResidencyHeader,
-	CODEX_BASE_URL,
-	codexRoutingHint,
-	getCodexAccountId,
-	OPENAI_HEADER_VALUES,
-	OPENAI_HEADERS,
-} from "@oh-my-pi/pi-catalog/wire/codex";
+import { applyCodexRequestHeaders, CODEX_BASE_URL, getCodexAccountId } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isRecord, logger, prompt, ptree, stringifyJson, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import { dataUrlImageSize } from "../image-tokens";
 import { Tokenizer } from "../tokenizer";
@@ -1196,18 +1189,14 @@ export async function requestOpenAiRemoteCompaction(
 		// Keep transport loading on the actual Codex request path, not compaction policy inspection.
 		const { createOpenAICodexCompatibilityMetadata } =
 			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
-		const accountId = getCodexAccountId(apiKey);
-		if (accountId) {
-			headers[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
-		}
-		applyCodexResidencyHeader(headers, apiKey);
-		const attestation = await getCodexAttestationHeader(accountId);
-		if (attestation) {
-			headers[OPENAI_HEADERS.ATTESTATION] = attestation;
-		}
-		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
-		// This compaction request sends no `service_tier`, so the hint is model-only.
-		headers[OPENAI_HEADERS.ROUTING_HINT] = codexRoutingHint(request.model, undefined);
+		const responsesLite = compactionUsesResponsesLite(model);
+		const attestation = await getCodexAttestationHeader(getCodexAccountId(apiKey));
+		applyCodexRequestHeaders(headers, {
+			accessToken: apiKey,
+			attestation,
+			routing: { model: request.model },
+			responsesLite,
+		});
 		Object.assign(
 			headers,
 			createOpenAICodexCompatibilityMetadata({
@@ -1225,9 +1214,8 @@ export async function requestOpenAiRemoteCompaction(
 		// instructions always ride as a leading input item, and a Responses Lite
 		// session additionally takes the Lite rewrite and marker header.
 		moveCodexInstructionsToInput(request);
-		if (compactionUsesResponsesLite(model)) {
+		if (responsesLite) {
 			applyCodexResponsesLiteShape(request);
-			headers[OPENAI_HEADERS.RESPONSES_LITE] = "true";
 			request.reasoning = {
 				...request.reasoning,
 				context: "all_turns",

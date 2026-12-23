@@ -98,6 +98,16 @@ provider "kimi-code" {
 			cache-write 4.0
 		}
 	}
+	// Official K3.2 Flash rates (5m cache-write tier, omp's default).
+	// https://www.kimi.ai/blog/kimi-k3-2-flash
+	models "k3.2-flash" {
+		cost-fallback {
+			input 0.3
+			output 1.2
+			cache-read 0.006
+			cache-write 0.3
+		}
+	}
 	models "kimi-for-coding" {
 		cost-fallback {
 			input 0.95

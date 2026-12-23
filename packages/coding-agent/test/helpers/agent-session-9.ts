@@ -1,16 +1,7 @@
 import { afterEach } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
-import {
-	Agent,
-	type AgentMessage,
-	type AgentOptions,
-	type AgentState,
-	type AgentTool,
-	type StreamFn,
-} from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type AgentState, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -22,23 +13,15 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./agent-session-setup";
+import {
+	assistantMessage as baseAssistantMessage,
+	createInMemoryAuthStorage,
+	sonnet,
+	stubTool,
+	ZERO_USAGE,
+} from "./agent-session-setup";
 
-export const ZERO_USAGE = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-} satisfies AssistantMessage["usage"];
-
-/** The bundled Claude Sonnet 4.5 model most session tests run on. */
-export function sonnet(): Model {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled claude-sonnet-4-5");
-	return model;
-}
+export { sonnet, stubTool, ZERO_USAGE };
 
 /** An assistant message attributed to `model`; stop reason follows the content unless overridden. */
 export function assistantMessage(
@@ -46,28 +29,14 @@ export function assistantMessage(
 	content: AssistantMessage["content"],
 	overrides: Partial<AssistantMessage> = {},
 ): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
+	return baseAssistantMessage(content, {
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
 		usage: ZERO_USAGE,
 		stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
-		timestamp: Date.now(),
 		...overrides,
-	};
-}
-
-/** A parameterless tool; returns "ok" unless `execute` is given. */
-export function stubTool(name: string, execute?: AgentTool["execute"]): AgentTool {
-	return {
-		name,
-		label: name,
-		description: `${name} fixture`,
-		parameters: type({}),
-		execute: execute ?? (async () => ({ content: [{ type: "text", text: "ok" }] })),
-	};
+	});
 }
 
 export interface SessionOptions extends Partial<Omit<AgentSessionConfig, "agent" | "settings">> {

@@ -843,6 +843,12 @@ export interface StreamOptions {
 	 */
 	parentSessionId?: string;
 	/**
+	 * Explicit cursor role in the session radix tree. Only `"main"` turns record
+	 * the session's frozen live wire root for downstream forks (e.g. V2 compaction);
+	 * local summarizers and side requests without `"main"` never overwrite it.
+	 */
+	cursorRole?: "main" | "fork";
+	/**
 	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
 	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
 	 * `configuration_update` effort baselines) are read from here, never written.
