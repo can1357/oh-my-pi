@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
+
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).

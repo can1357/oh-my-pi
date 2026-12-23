@@ -630,8 +630,12 @@ async function loadFile(
 	// Capped: decodeText rejects anything longer than MAX_TEXT_BYTES, so a larger HEAD blob is never needed whole.
 	const headBytes =
 		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, MAX_TEXT_BYTES + 1, signal)).data : null;
+	const headText = headBytes === null ? null : decodeText(headBytes);
+	// Recorded history matters only for the writes HEAD does not hold yet, and not at all when
+	// HEAD's side is not text: such a file is committed whole.
+	const history = journal && records.length > 0 && headText !== undefined ? journal : null;
 	const [snapshots, headMoved] = await Promise.all([
-		journal && records.length > 0 ? journal.snapshots(records) : undefined,
+		history?.snapshots(records, headText),
 		head.sha && head.mode && records.length > 0
 			? headMovedSince(repo, head.sha, file, records[0].at, head.recent)
 			: false,
@@ -645,17 +649,29 @@ async function loadFile(
 	return {
 		inputs,
 		async finish(cleaned) {
-			let next = 0;
-			const gitForm = workBytes === null ? null : cleaned[next++];
+			const gitForm = workBytes === null ? null : cleaned[0];
 			const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-			const snapshotLines = (text: string | null) => toLines(text === null ? null : decoder.decode(cleaned[next++]));
-			const headText = headBytes === null ? null : decodeText(headBytes);
 			const workText = gitForm === null ? null : decodeText(gitForm);
 			if (headText === undefined || workText === undefined) return whole("content", gitForm);
 			if (headText === workText) return head.mode === mode ? undefined : whole("mode", gitForm);
+			let writes = snapshots;
+			let converted = workBytes === null ? cleaned : cleaned.slice(1);
+			// A replay that starts at HEAD's content opens with it, so `converted[0]` is HEAD in git form.
+			// HEAD committed before an attribute that cleans it (CRLF under `text eol=lf`) differs from
+			// that: the write it matched holds other content once cleaned, so replay every write.
+			if (history && writes?.[0]?.settled && headText !== null && decoder.decode(converted[0]) !== headText) {
+				writes = await history.snapshots(records);
+				const entries = (writes ?? [])
+					.flatMap(write => [write.before, write.after])
+					.flatMap(text => (text === null ? [] : [{ path: file, data: encoder.encode(text) }]));
+				converted = entries.length > 0 ? await repo.worktreeToGit(entries, signal) : [];
+			}
+			let next = 0;
+			const snapshotLines = (text: string | null) =>
+				toLines(text === null ? null : decoder.decode(converted[next++]));
 			const headLines = toLines(headText);
 			const workLines = toLines(workText);
-			const edits = snapshots?.map((snapshot): RecordedEdit => ({
+			const edits = writes?.map((snapshot): RecordedEdit => ({
 				actor: snapshot.agent,
 				before: snapshotLines(snapshot.before),
 				after: snapshotLines(snapshot.after),
