@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { AuthStorage, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
+import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import type { OAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -21,9 +22,10 @@ let opened: ModelRegistry[] = [];
 
 beforeEach(() => {
 	exchanges.length = 0;
-	vi.spyOn(globalThis, "fetch").mockImplementation((async () => {
+	const noNetwork = async () => {
 		throw new Error("no network in tests");
-	}) as unknown as typeof fetch);
+	};
+	vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(noNetwork, { preconnect() {} }));
 });
 afterEach(() => {
 	for (const registry of opened) registry.clearSourceRegistrations("test");
@@ -31,17 +33,16 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-const oauth: ProviderConfigInput["oauth"] = {
-	name: "On use",
-	refreshOnUseOnly: true,
-	login: async () => {
-		throw new Error("no login in tests");
-	},
-	refreshToken: async credentials => {
-		exchanges.push(String(credentials.accountId));
-		return { ...credentials, access: `fresh-${credentials.accountId}`, expires: Date.now() + HOUR_MS };
-	},
-};
+async function noLogin(): Promise<OAuthCredentials> {
+	throw new Error("no login in tests");
+}
+
+async function refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
+	exchanges.push(String(credentials.accountId));
+	return { ...credentials, access: `fresh-${credentials.accountId}`, expires: Date.now() + HOUR_MS };
+}
+
+const oauth = { name: "On use", refreshOnUseOnly: true, login: noLogin, refreshToken };
 
 function login(accountId: string, expiresIn: number): OAuthCredential {
 	return {
@@ -109,14 +110,15 @@ test("discovery keeps the models listed for an account whose on-use-only token h
 	const fetch: FetchImpl = async input => {
 		const url = String(input instanceof Request ? input.url : input);
 		urls.push(url);
-		if (url.includes("models.dev")) {
+		if (url.endsWith("/models.json.zstd")) {
 			const model = {
 				id: "claude-opus-4-5",
 				name: "Opus",
 				tool_call: true,
 				limit: { context: 200_000, output: 64_000 },
 			};
-			return Response.json({ anthropic: { id: "anthropic", models: { "claude-opus-4-5": model } } });
+			const catalog = JSON.stringify({ anthropic: { id: "anthropic", models: { "claude-opus-4-5": model } } });
+			return new Response(Bun.zstdCompressSync(catalog));
 		}
 		if (url.includes("/v1/models")) {
 			return Response.json({
@@ -135,13 +137,15 @@ test("discovery keeps the models listed for an account whose on-use-only token h
 	urls.length = 0;
 	await live.refreshProvider("anthropic", "online");
 	expect(exchanges).toEqual([]);
+	// Neither the expired token nor a keyless listing may answer for the account.
+	expect(urls.filter(url => url.includes("/v1/models") || url.endsWith("/models.json.zstd"))).toEqual([]);
 
 	const restarted = openRegistry("anthropic", { oauth }, fetch);
 	await restarted.refresh("offline");
 	expect(providerIds(restarted, "anthropic")).toContain("claude-account-only");
 });
 
-const EAGER: ProviderConfigInput = { ...STATIC, oauth: { ...oauth!, refreshOnUseOnly: false } };
+const EAGER: ProviderConfigInput = { ...STATIC, oauth: { ...oauth, refreshOnUseOnly: false } };
 
 test("a login without the flag is still refreshed by a catalog refresh and an availability check", async () => {
 	await fx.auth.credentials.set("acme-eager", login("a", -HOUR_MS));
@@ -166,9 +170,7 @@ test("a request refreshes an expired login that refreshes only on use", async ()
 test("`omp token` prints a refreshed token for an expired login that refreshes only on use", async () => {
 	const storage = await AuthStorage.create(":memory:");
 	await storage.credentials.set("acme-on-use", login("a", -HOUR_MS));
-	registerOAuthProvider({ ...oauth!, id: "acme-on-use", sourceId: "test" } as Parameters<
-		typeof registerOAuthProvider
-	>[0]);
+	registerOAuthProvider({ ...oauth, id: "acme-on-use", sourceId: "test" });
 	vi.spyOn(sdk, "discoverAuthStorage").mockResolvedValue(storage);
 	try {
 		const command = new Token(["acme-on-use", "--raw"], { bin: "omp", version: "test", commands: new Map() });

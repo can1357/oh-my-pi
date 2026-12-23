@@ -34,6 +34,7 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 			settings,
 			modelRegistry: {
 				getApiKeyForProvider: async () => undefined,
+				hasIdleLogin: async () => false,
 				resolver: () => async () => undefined,
 			} as never,
 			sessionManager: { getEntries: () => [], getCwd: () => dir.path() } as never,

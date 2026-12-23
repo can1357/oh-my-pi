@@ -73,7 +73,11 @@ function openState(dir: TempDir, overrides: Record<string, unknown>, automaticRe
 			sessionId: sessionManager.getSessionId(),
 			settings,
 			sessionManager,
-			modelRegistry: { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined },
+			modelRegistry: {
+				getApiKeyForProvider: async () => undefined,
+				hasIdleLogin: async () => false,
+				resolver: () => async () => undefined,
+			},
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
 			subscribe: () => () => {},
