@@ -315,6 +315,16 @@ test("a text chart keeps what the table measures: zeros, numeric spacing, interv
 		["gamma", "200–260"],
 	];
 	expect(textChart(["Model", "Latency (ms)"], latency, { kind: "range" })).toBeUndefined();
+	// Nor do a scatter's, on either axis.
+	const tradeoff = (latencies: string[], accuracies: string[]) =>
+		textChart(
+			["Model", "Latency", "Accuracy"],
+			["A", "B", "C"].map((model, at) => [model, latencies[at]!, accuracies[at]!]),
+			{ kind: "scatter", series: [1, 2] },
+		);
+	expect(tradeoff(["100 ms", "80 ms", "200 ms"], ["82%", "91%", "74%"])).toMatchObject({ kind: "scatter" });
+	expect(tradeoff(["100–150 ms", "80–120 ms", "200–260 ms"], ["82%", "91%", "74%"])).toBeUndefined();
+	expect(tradeoff(["100 ms", "80 ms", "200 ms"], ["80–84%", "90–92%", "70–78%"])).toBeUndefined();
 	const outcomes = [
 		["api", "40", "8", "2"],
 		["web", "12", "30", "8"],

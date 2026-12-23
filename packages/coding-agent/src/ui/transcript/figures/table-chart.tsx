@@ -73,10 +73,11 @@ const TEXT_FORM: Partial<Record<ChartSpec["kind"], true>> = {
  * dots, a stacked chart as stacked bars and the other kinds as grouped
  * horizontal bars, each series in its figure color (`theme`'s
  * {@link figurePalette}); undefined where text would change what the table
- * measures: kinds outside {@link TEXT_FORM}, shares of each bar's own total,
- * stacks with a stated whole, heatmap columns or rows shaded on scales of
- * their own, `a–b` intervals, series of unlike units (one bar scale would
- * flatten the small ones), negative bars, more than {@link TEXT_SERIES} series.
+ * measures: kinds outside {@link TEXT_FORM}, stacks and histograms shown as
+ * shares of a total, stacks with a stated whole, heatmap columns or rows
+ * shaded on scales of their own, `a–b` intervals on either axis, series of
+ * unlike units (one bar scale would flatten the small ones), negative bars,
+ * more than {@link TEXT_SERIES} series.
  */
 export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | undefined {
 	const { kind, series, categories, x } = spec;
@@ -89,7 +90,7 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 		(kind === "heatmap" && spec.shading !== undefined && spec.shading !== "shared")
 	)
 		return undefined;
-	if (series.some(entry => entry.points.some(point => point?.upper !== undefined))) return undefined;
+	if (x?.intervals || series.some(entry => entry.points.some(point => point?.upper !== undefined))) return undefined;
 	if (new Set(series.map(entry => `${entry.dim}:${entry.unit}`)).size > 1) return undefined;
 	const palette = figurePalette(theme);
 	const unit = textUnit(
