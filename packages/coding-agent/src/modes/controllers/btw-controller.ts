@@ -698,12 +698,15 @@ export class BtwController {
 		});
 		this.#placeHeldAside();
 		this.#heldAside = view;
-		if (this.#mainAway) this.#mainAway.latestEntry = view;
-		else {
-			this.#latestEntry.set(view);
-			this.#showHeldAside(view);
-		}
+		this.#setMainLatestEntry(view);
+		if (!this.#mainAway) this.#showHeldAside(view);
 		return view;
+	}
+
+	/** Makes `entry` main's newest: the fold key acts on it now, or once main's transcript is back on screen. */
+	#setMainLatestEntry(entry: BtwAsideView | BtwNoteView): void {
+		if (this.#mainAway) this.#mainAway.latestEntry = entry;
+		else this.#latestEntry.set(entry);
 	}
 
 	#showHeldAside(view: BtwAsideView): void {
@@ -1390,7 +1393,8 @@ export class BtwController {
 				// agent's transcript is not the one it belongs to.
 				if (!this.ctx.focusedAgentId) this.#placeHeldAside();
 				const created = this.#createNote(request.record, false);
-				this.#latestEntry.set(created);
+				if (request.session === this.ctx.session) this.#setMainLatestEntry(created);
+				else this.#latestEntry.set(created);
 				this.#mountNote(created);
 			}
 			if (spanTurn) {

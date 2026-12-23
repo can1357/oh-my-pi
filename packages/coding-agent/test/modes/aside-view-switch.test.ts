@@ -276,6 +276,35 @@ describe.each([
 		expect(heldCard()).toContain("SECOND_ASIDE");
 	});
 
+	// Only Tern draws a /btw answer in the chat; a plain terminal has a panel for it.
+	it.skipIf(!native)("minimizes a /btw answer asked before main's chat is back, not the aside before it", async () => {
+		await ask("ASIDE_QUESTION");
+		await answer(0, "ASIDE_ANSWER");
+		// Waits until the answer is saved: a save still running at the switch refuses the next question.
+		await mode.withBtwSessionMove(async () => false);
+		await viewWorker();
+		// An event still being handled holds main's rebuild back while the question is asked.
+		const handling = Promise.withResolvers<void>();
+		const handled = mode.eventController.runSerialized(() => handling.promise);
+		const back = mode.unfocusSession();
+		expect(await mode.handleBtwCommand("NOTE_QUESTION")).toBe(true);
+		await answer(1, "NOTE_ANSWER");
+		expect(chat()).not.toContain("MAIN_PROMPT");
+		handling.resolve();
+		await Promise.all([handled, back]);
+		await settle();
+		expect(order("MAIN_PROMPT", "ASIDE_ANSWER", "NOTE_ANSWER")).toEqual([
+			"MAIN_PROMPT",
+			"ASIDE_ANSWER",
+			"NOTE_ANSWER",
+		]);
+
+		expect(mode.handleBtwFoldKey()).toBe(true);
+		expect(chat()).toContain("ASIDE_ANSWER");
+		expect(chat()).toContain("NOTE_QUESTION");
+		expect(chat()).not.toContain("NOTE_ANSWER");
+	});
+
 	it("does not bring back a card dropped by a session move behind the subagent's view", async () => {
 		await ask("ASIDE_QUESTION");
 		await viewWorker();
