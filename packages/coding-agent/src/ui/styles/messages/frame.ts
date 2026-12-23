@@ -14,7 +14,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { replaceTabs, spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspMarkdownProps } from "@oh-my-pi/pi-wire";
 import { terminalPaddingX } from "../terminal-padding";
@@ -67,7 +67,7 @@ function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 		folded = lines.length > fold;
 		if (folded) text = lines.slice(0, fold).join("\n");
 	}
-	const { rows } = renderMarkdownFrame(replaceTabs(text), contentWidth, {
+	const { rows } = renderMarkdownFrame(text, contentWidth, {
 		theme,
 		textStyle: "customMessageText",
 		marks: shown?.marks,
