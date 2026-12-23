@@ -6,6 +6,10 @@
 
 - Added the `side-turn-cache` compatibility axis (`"always"`, `"turn-end"`, or `"never"`) to declare whether forked side turns share the live conversation's prompt cache, defaulting `antigravity-acp` to `"turn-end"` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
 
+### Fixed
+
+- GPT-5.6 Luna no longer requires a paid Codex plan, so Free accounts are routed for it like other models ([#13273](https://github.com/can1357/oh-my-pi/issues/13273), [#20420](https://github.com/can1357/oh-my-pi/pull/20420) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
