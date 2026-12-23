@@ -25,12 +25,21 @@ const TEXT_SERIES = 6;
 /** Spread (largest over smallest positive value) from which a text line chart reads on a log axis. */
 const TEXT_LOG_SPREAD = 1000;
 
-/** The unit a text chart prints `series`' values in: its currency or rate unit, `%`, `B`, `×`, or seconds. */
-function textUnit(series: Pick<ChartSeries, "dim" | "unit"> | undefined): string | undefined {
+/** A size written in binary units: `8 MiB`, or a bare `du -h` magnitude (`8M`), which counts powers of 1024. */
+const BINARY_SIZE = /\d\s*[KMGTP](?:iB)?\b/i;
+
+/**
+ * The unit a text chart prints values of `series`, written as `texts`, in: its currency or rate unit, `%`, `B` or `iB`
+ * (sizes the table wrote in decimal or binary units), `×`, or seconds.
+ */
+function textUnit(
+	series: Pick<ChartSeries, "dim" | "unit"> | undefined,
+	texts: readonly (string | undefined)[],
+): string | undefined {
 	if (!series) return undefined;
 	if (series.dim === "currency" || series.dim === "rate") return series.unit || undefined;
 	if (series.dim === "percent") return "%";
-	if (series.dim === "bytes") return "B";
+	if (series.dim === "bytes") return texts.some(text => text && BINARY_SIZE.test(text)) ? "iB" : "B";
 	if (series.dim === "ratio") return "×";
 	return series.dim === "duration" ? "s" : undefined;
 }
@@ -79,13 +88,23 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 	if (series.some(entry => entry.points.some(point => point?.upper !== undefined))) return undefined;
 	if (new Set(series.map(entry => `${entry.dim}:${entry.unit}`)).size > 1) return undefined;
 	const palette = figurePalette(theme);
-	const unit = textUnit(series[0]);
+	const unit = textUnit(
+		series[0],
+		series.flatMap(entry => entry.points.map(point => point?.text)),
+	);
 	if (kind === "scatter" && x) {
 		const points = categories.flatMap((label, at) => {
 			const y = series[0]?.points[at]?.value;
 			return y === undefined ? [] : [{ x: x.values[at]!, y, label }];
 		});
-		return { kind: "scatter", points, xLabel: x.name, yLabel: series[0]?.name, xUnit: textUnit(x), yUnit: unit };
+		return {
+			kind: "scatter",
+			points,
+			xLabel: x.name,
+			yLabel: series[0]?.name,
+			xUnit: textUnit(x, x.texts),
+			yUnit: unit,
+		};
 	}
 	const entries = series.map((entry, at) => ({
 		label: entry.name,

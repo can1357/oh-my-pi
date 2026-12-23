@@ -281,11 +281,11 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
  */
 function valueText(value: number, unit: string | undefined, step?: number): string {
 	const size = Math.abs(value);
-	// A `B` unit is a byte count: sizes read in binary units (`4.0MB`), as the table wrote them, a tick between
-	// them (`10 ** 2.5` on a log axis) in whole bytes, and ticks closer than a tenth of their unit to the decimals
-	// that tell them apart (`4.01MB`, `4.02MB`).
-	if (unit === "B") {
-		const bytes = formatBytes(Math.round(size), step);
+	// A `B` or `iB` unit is a byte count: sizes read in decimal or binary units (`4.0MB`), as the table wrote them, a
+	// tick between them (`10 ** 2.5` on a log axis) in whole bytes, and ticks closer than a tenth of their unit to the
+	// decimals that tell them apart (`4.01MB`, `4.02MB`).
+	if (unit === "B" || unit === "iB") {
+		const bytes = formatBytes(Math.round(size), step, unit === "B" ? 1000 : 1024);
 		return value < 0 ? `−${bytes}` : bytes;
 	}
 	const figure = figureText(size, step);
@@ -579,11 +579,11 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 		// The middle label stands under its own point, one cell in from the axis corner.
 		const middle = labels.length >= 3 ? { text: labels[center]!, at: (xAt[center]! >> 1) + 1 } : undefined;
 		// The end labels are the points plotted leftmost and rightmost, which numeric x may put in any table order.
-		let left = 0;
-		let right = labels.length - 1;
+		let left = xAt.findIndex(Number.isFinite);
+		let right = xAt.findLastIndex(Number.isFinite);
 		for (const [at, x] of xAt.entries()) {
-			if (x < (xAt[left] ?? Number.POSITIVE_INFINITY)) left = at;
-			if (x > (xAt[right] ?? Number.NEGATIVE_INFINITY)) right = at;
+			if (x < xAt[left]!) left = at;
+			if (x > xAt[right]!) right = at;
 		}
 		const axis = spreadLabels(cols + 1, labels[left] ?? "", labels[right] ?? "", middle);
 		rows.push(theme.fg("muted", " ".repeat(axisWidth + 1) + axis));

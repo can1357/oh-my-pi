@@ -1543,7 +1543,7 @@ export interface TspChartProps {
 	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
 	/** scatter, and line/area with {@link xValues}: log₁₀ x axis. */
 	xLog?: boolean;
-	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space). */
+	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space; omp's terminal painter prints byte counts in `B` as decimal and in `iB` as binary sizes). */
 	xUnit?: string;
 	yUnit?: string;
 	/** scatter: axis names (`$/M`, `Int`). */

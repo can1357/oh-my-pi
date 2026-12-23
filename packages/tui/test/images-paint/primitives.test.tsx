@@ -282,13 +282,39 @@ test("the chart painter labels a numeric x axis by plotted position and prints b
 			/>
 		) as UiNode;
 		const memory = (
-			<chart kind="line" unit="B" series={[{ label: "rss", values: [1048576, 2097152, 4194304, 8388608] }]} />
+			<chart kind="line" unit="iB" series={[{ label: "rss", values: [1048576, 2097152, 4194304, 8388608] }]} />
 		) as UiNode;
 		if (!isUiNode(threads) || !isUiNode(memory)) throw new Error("expected a node");
 		const axis = Bun.stripANSI(paintNode(env, threads, 40).rows.at(-1)!).trim();
 		expect(axis.startsWith("1")).toBe(true);
 		expect(axis.endsWith("50")).toBe(true);
 		expect(Bun.stripANSI(paintNode(env, memory, 40).rows.join("\n"))).toContain("8.0MB");
+		dispose();
+	});
+});
+
+test("the chart painter labels a numeric x axis' ends by points it can place", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const ends = (xs: number[]) => {
+			const node = (
+				<chart
+					kind="line"
+					xLog
+					labels={xs.map(String)}
+					xValues={xs}
+					series={[{ label: "ops", values: [100, 190, 800, 2100] }]}
+				/>
+			) as UiNode;
+			if (!isUiNode(node)) throw new Error("expected a node");
+			const axis = Bun.stripANSI(paintNode(env, node, 40).rows.at(-1)!)
+				.trim()
+				.split(/\s+/);
+			return [axis[0], axis.at(-1)];
+		};
+		// A log axis has no place for 0.
+		expect(ends([0, 1, 10, 100])).toEqual(["1", "100"]);
+		expect(ends([100, 10, 1, 0])).toEqual(["1", "100"]);
 		dispose();
 	});
 });
@@ -470,7 +496,7 @@ test("the chart painter prints byte scatter ticks to the decimals their span nee
 			x: Math.round((2 + at / 1000) * 2 ** 30),
 			y: Math.round((4.01 + at / 100) * 2 ** 20),
 		}));
-		const node = (<chart kind="scatter" points={points} xUnit="B" yUnit="B" />) as UiNode;
+		const node = (<chart kind="scatter" points={points} xUnit="iB" yUnit="iB" />) as UiNode;
 		if (!isUiNode(node)) throw new Error("expected a node");
 		const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
 		const ticks = rows.filter(row => row.includes("┤")).map(row => row.slice(0, row.indexOf("┤")).trim());

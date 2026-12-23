@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { isSettled, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
@@ -363,6 +363,51 @@ test("a text chart keeps a byte or factor measure's unit", () => {
 		);
 		return textChartProps(buildChart(table, planChart(table)!)!, loadThemeSync("dark"));
 	};
-	expect(unit("Peak RSS", ["1 MiB", "2 MiB", "4 MiB", "8 MiB"])).toMatchObject({ kind: "line", unit: "B" });
+	expect(unit("Peak RSS", ["1 MiB", "2 MiB", "4 MiB", "8 MiB"])).toMatchObject({ kind: "line", unit: "iB" });
 	expect(unit("Speedup", ["1×", "2×", "4×", "8×"])).toMatchObject({ kind: "line", unit: "×" });
+});
+
+test("a text chart's byte figures match the sizes the table wrote", () => {
+	const painted = (header: string[], rows: string[][], change?: Pick<ChartPlan, "kind">) => {
+		const table = analyzeTable(header, rows);
+		const props = textChartProps(
+			buildChart(table, { ...planChart(table)!, ...change } as ChartPlan)!,
+			loadThemeSync("dark"),
+		)!;
+		return createRoot(dispose => {
+			try {
+				return stripEscapes(
+					paintNode(staticEnvironment(loadThemeSync("dark")), (<chart {...props} />) as UiNode, 60).rows.join(
+						"\n",
+					),
+				);
+			} finally {
+				dispose();
+			}
+		});
+	};
+	const months = ["Jan 2026", "Feb 2026", "Mar 2026", "Apr 2026"];
+	const topTick = (sizes: string[]) =>
+		/(\S+) ┤/.exec(
+			painted(
+				["Month", "Peak RSS"],
+				months.map((month, at) => [month, sizes[at]!]),
+			),
+		)?.[1];
+	expect(topTick(["1 MB", "2 MB", "4 MB", "8 MB"])).toBe("8.0MB");
+	expect(topTick(["1 TB", "2 TB", "4 TB", "8 TB"])).toBe("8000.0GB");
+	expect(topTick(["1 MiB", "2 MiB", "4 MiB", "8 MiB"])).toBe("8.0MB");
+	// `du -h` magnitudes count powers of 1024.
+	expect(topTick(["1M", "2M", "4M", "8M"])).toBe("8.0MB");
+	const stack = painted(
+		["Service", "Heap", "Disk"],
+		[
+			["api", "4 MB", "4 MB"],
+			["web", "2 MB", "5 MB"],
+			["db", "4 MB", "2 MB"],
+			["cache", "1 MB", "3 MB"],
+		],
+		{ kind: "stacked" },
+	);
+	expect(stack).toMatch(/api .* 8\.0MB/);
 });
