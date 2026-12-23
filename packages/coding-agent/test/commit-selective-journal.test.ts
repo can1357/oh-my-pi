@@ -113,4 +113,18 @@ describe("change journal", () => {
 			["a\nb\n", "a\nb\nc\n"],
 		]);
 	});
+
+	it("finds the write HEAD holds in a checkout with CRLF line endings", async () => {
+		const dir = await artifactsDir();
+		const journal = new ChangeJournal(dir);
+		record(journal, "seed\r\n", "a\r\n");
+		record(journal, "a\r\n", "a\r\nb\r\n");
+		await journal.flush();
+		await fs.rm(path.join(dir, CHANGE_BLOBS_DIR), { recursive: true });
+
+		expect(await replay(journal, "a\n")).toEqual([
+			["a\r\n", "a\r\n"],
+			["a\r\n", "a\r\nb\r\n"],
+		]);
+	});
 });

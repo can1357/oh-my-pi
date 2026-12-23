@@ -40,7 +40,7 @@ import {
 	toLines,
 	UNRECORDED,
 } from "./attribution";
-import type { ChangeJournal, ChangeRecord } from "./journal";
+import type { ChangeJournal, ChangeRecord, RecordedWrite } from "./journal";
 import { formatTextPatch } from "./patch";
 
 /** Files above this size are selected whole, without line attribution. */
@@ -528,6 +528,41 @@ function reachability(root: string): (file: string) => Promise<boolean> {
 }
 
 /**
+ * The contents around `writes` to convert to git form, in order. A write mostly starts from what the
+ * previous one left, so a content equal to the one before it is listed once.
+ */
+function snapshotInputs(file: string, writes: readonly RecordedWrite[] = []): PendingFile["inputs"] {
+	const encoder = new TextEncoder();
+	const inputs: PendingFile["inputs"] = [];
+	let last: string | undefined;
+	for (const write of writes) {
+		for (const text of [write.before, write.after]) {
+			if (text === null || text === last) continue;
+			last = text;
+			inputs.push({ path: file, data: encoder.encode(text) });
+		}
+	}
+	return inputs;
+}
+
+/** `writes` as line snapshots, from `converted`: their {@link snapshotInputs} in git form. */
+function recordedEdits(writes: readonly RecordedWrite[], converted: readonly Uint8Array[]): RecordedEdit[] {
+	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+	let next = 0;
+	let last: string | undefined;
+	let lines: readonly string[] = [];
+	const linesOf = (text: string | null): readonly string[] => {
+		if (text === null) return toLines(null);
+		if (text !== last) {
+			last = text;
+			lines = toLines(decoder.decode(converted[next++]));
+		}
+		return lines;
+	};
+	return writes.map(write => ({ actor: write.agent, before: linesOf(write.before), after: linesOf(write.after) }));
+}
+
+/**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
  * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
  * for content compared in its git form. A path `reachable` rejects is absent from the worktree.
@@ -640,42 +675,28 @@ async function loadFile(
 			? headMovedSince(repo, head.sha, file, records[0].at, head.recent)
 			: false,
 	]);
-	const encoder = new TextEncoder();
-	const recorded = (snapshots ?? []).flatMap(snapshot => [snapshot.before, snapshot.after]);
-	const inputs = [
-		...(workBytes === null ? [] : [workBytes]),
-		...recorded.flatMap(text => (text === null ? [] : [encoder.encode(text)])),
-	].map(data => ({ path: file, data }));
+	const inputs = snapshotInputs(file, snapshots);
+	if (workBytes !== null) inputs.unshift({ path: file, data: workBytes });
 	return {
 		inputs,
 		async finish(cleaned) {
 			const gitForm = workBytes === null ? null : cleaned[0];
-			const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 			const workText = gitForm === null ? null : decodeText(gitForm);
 			if (headText === undefined || workText === undefined) return whole("content", gitForm);
 			if (headText === workText) return head.mode === mode ? undefined : whole("mode", gitForm);
 			let writes = snapshots;
 			let converted = workBytes === null ? cleaned : cleaned.slice(1);
-			// A replay that starts at HEAD's content opens with it, so `converted[0]` is HEAD in git form.
-			// HEAD committed before an attribute that cleans it (CRLF under `text eol=lf`) differs from
-			// that: the write it matched holds other content once cleaned, so replay every write.
-			if (history && writes?.[0]?.settled && headText !== null && decoder.decode(converted[0]) !== headText) {
+			// A replay that starts at HEAD's content opens with the write that left it, `converted[0]` in git
+			// form. That differs from HEAD when HEAD was committed before an attribute that cleans it (CRLF
+			// under `text eol=lf`), or when git keeps the CRLF the write put in: then replay every write.
+			if (history && writes?.[0]?.settled && headBytes !== null && Buffer.compare(converted[0], headBytes) !== 0) {
 				writes = await history.snapshots(records);
-				const entries = (writes ?? [])
-					.flatMap(write => [write.before, write.after])
-					.flatMap(text => (text === null ? [] : [{ path: file, data: encoder.encode(text) }]));
+				const entries = snapshotInputs(file, writes);
 				converted = entries.length > 0 ? await repo.worktreeToGit(entries, signal) : [];
 			}
-			let next = 0;
-			const snapshotLines = (text: string | null) =>
-				toLines(text === null ? null : decoder.decode(converted[next++]));
 			const headLines = toLines(headText);
 			const workLines = toLines(workText);
-			const edits = writes?.map((snapshot): RecordedEdit => ({
-				actor: snapshot.agent,
-				before: snapshotLines(snapshot.before),
-				after: snapshotLines(snapshot.after),
-			}));
+			const edits = writes && recordedEdits(writes, converted);
 			const steps = historySteps(headLines, edits ?? [], workLines);
 			const attribution = attribute(headLines, steps, workLines, headMoved);
 			const change: TextFileChange = { ...base, head: headText, work: workText };

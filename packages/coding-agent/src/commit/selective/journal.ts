@@ -93,7 +93,7 @@ export interface RecordedWrite {
 	before: string | null;
 	/** Content the write left; `null` when it deleted the file. */
 	after: string | null;
-	/** Set on the write a replay started at: it left HEAD's content, see {@link ChangeJournal.snapshots}. */
+	/** Set on the write a replay started at: it left the settled content, see {@link ChangeJournal.snapshots}. */
 	settled?: true;
 }
 
@@ -132,6 +132,12 @@ interface Content {
 
 function contentSum(text: string | null): string {
 	return text === null ? "-" : Bun.hash(text).toString(36);
+}
+
+/** Index of the last of `records` whose write left `text`; -1 when none did. */
+function lastWriteLeaving(records: readonly ChangeRecord[], text: string | null): number {
+	const sum = contentSum(text);
+	return records.findLastIndex(record => record.sum === sum);
 }
 
 /**
@@ -259,12 +265,13 @@ export class ChangeJournal {
 	/**
 	 * Replay `records` (one path's changes, oldest first) into the content around each write.
 	 *
-	 * `settled` is the path's content at HEAD. The writes up to the last one that left exactly
-	 * that content are committed, so the replay starts there instead of rebuilding them: that
-	 * write comes back as `settled` → `settled`, marked {@link RecordedWrite.settled}, followed by
-	 * the writes after it. Records are matched by the hash of the content as written: a path whose
-	 * worktree form differs from HEAD's (line-ending conversion, filters) replays in full, and a
-	 * caller comparing in git form must check that the marked write still equals HEAD once cleaned.
+	 * `settled` is the path's content at HEAD. The writes up to the last one that left that content
+	 * are committed, so the replay starts there instead of rebuilding them: that write comes back
+	 * with the content it left on both sides, marked {@link RecordedWrite.settled}, followed by the
+	 * writes after it. Records are matched by the hash of the content as written: HEAD's text, else
+	 * that text with CRLF line endings, as `core.autocrlf` or `eol=crlf` checks it out. A path whose
+	 * worktree form differs otherwise (filters) replays in full, and a caller comparing in git form
+	 * must check that the marked write equals HEAD once cleaned.
 	 *
 	 * A record that cannot be replayed (an unstored snapshot, a missing blob, a result that does
 	 * not match its recorded hash) drops the history up to it: the writes that follow the next
@@ -275,11 +282,15 @@ export class ChangeJournal {
 		let tip: Content | undefined;
 		let start = 0;
 		if (settled !== undefined) {
-			const sum = contentSum(settled);
-			const last = records.findLastIndex(record => record.sum === sum);
+			let text = settled;
+			let last = lastWriteLeaving(records, text);
+			if (last === -1 && text?.includes("\n") && !text.includes("\r\n")) {
+				text = text.replaceAll("\n", "\r\n");
+				last = lastWriteLeaving(records, text);
+			}
 			if (last !== -1) {
-				tip = { lines: toLines(settled), text: settled };
-				writes = [{ agent: records[last].agent, before: settled, after: settled, settled: true }];
+				tip = { lines: toLines(text), text };
+				writes = [{ agent: records[last].agent, before: text, after: text, settled: true }];
 				start = last + 1;
 			}
 		}

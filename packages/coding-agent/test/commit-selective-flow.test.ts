@@ -1410,6 +1410,22 @@ describe("selective commit flow", () => {
 		expect((await repo.draft({ caller: "A" })).show("notes.txt")).toMatch(/ A\n +\+one/);
 	});
 
+	it("keeps the lines written since the last commit in a CRLF checkout", async () => {
+		const repo = await emptyRepo();
+		await repo.git("config", "core.autocrlf", "true");
+		await repo.edit({ "notes.txt": "one\r\n" }, "A");
+		await repo.git("add", "notes.txt");
+		await repo.git("commit", "-qm", "one");
+		expect(await repo.git("show", "HEAD:notes.txt")).toBe("one\n");
+		await repo.edit({ "notes.txt": "one\r\ntwo\r\n" }, "B");
+		await repo.edit({ "notes.txt": "one\r\ntwo\r\nthree\r\n" }, "A");
+
+		const shown = (await repo.draft({ caller: "A" })).show("notes.txt");
+		expect(shown).toMatch(/ B\n +\+two/);
+		expect(shown).toMatch(/ A\n +\+three/);
+		expect(shown).not.toContain("one\r");
+	});
+
 	it("says so when the session keeps no change journal", async () => {
 		const repo = await emptyRepo();
 		await Bun.write(repo.at("a.txt"), "a\n");
