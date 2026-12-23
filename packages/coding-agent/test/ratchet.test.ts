@@ -200,6 +200,34 @@ describe("ratchet gate", () => {
 		expect(gate.reasons[0]).toContain("missing exact");
 	});
 
+	it("reverts a candidate once a re-grade fills none of its missing metrics", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		const exact = (graded: (id: string) => boolean) => (id: string) => ({
+			grade: graded(id) ? { quality: 0.9, exact: true } : { quality: 0.9 },
+		});
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ grade: { quality: 0.2, exact: true } }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows("v1", () => 0.9);
+		expect((await harness.gate("v1", "new grader")).decision).toBe("rerun");
+
+		// Progress earns another try; none ends the loop.
+		const ungraded = harness.split.test_ids[0]!;
+		await harness.writeRows(
+			"v1",
+			() => 0.9,
+			exact(id => id !== ungraded),
+		);
+		expect((await harness.gate("v1", "new grader")).decision).toBe("rerun");
+		const stuck = await harness.gate("v1", "new grader");
+		expect(stuck.decision).toBe("revert");
+		expect(stuck.reasons[0]).toContain(`${ungraded}#0: missing exact`);
+		expect(stuck.best?.variant).toBe("baseline");
+	});
+
 	it("still requires numeric measurements on truncated rows without requiring grades", async () => {
 		const harness = await ready({ hold: ["latency_s"] });
 		const slot = harness.split.test_ids[0]!;

@@ -64,6 +64,8 @@ export interface RatchetRound {
 	test: Record<string, SplitSummary>;
 	errors: number;
 	truncated: number;
+	/** Rows lacking a required metric, when that forced a `rerun`; the re-gate must lower it. */
+	missing_metric_rows?: number;
 	at: string;
 }
 
@@ -837,6 +839,7 @@ export async function gateVariant(
 	const roundNumber = rerun ? last.round : (last?.round ?? -1) + 1;
 	const reasons: string[] = [];
 	const deltas: GateResult["deltas"] = {};
+	let missingMetricRows: number | undefined;
 	let decision: RoundDecision;
 
 	if (variant === "baseline") {
@@ -870,12 +873,19 @@ export async function gateVariant(
 		const referenceRows = referenceData.rows.filter(row => known.has(row.prompt_id));
 		const missingMetrics = missingRequiredMetrics(goal, scored, costs, referenceRows);
 		if (missingMetrics.length > 0) {
-			// A missing key is usually a grader or harness fault, not a quality signal:
-			// rerun re-grades the slots without burning a plateau round or discarding a candidate.
-			decision = "rerun";
+			// A missing key is usually a grader or harness fault, not a quality signal: rerun re-grades
+			// the slots without burning a plateau round or discarding a candidate. Once a re-grade fills
+			// none of them, another cannot be expected to, and the candidate stays unproven.
+			const previous = rerun ? last.missing_metric_rows : undefined;
+			const stuck = previous !== undefined && missingMetrics.length >= previous;
+			decision = stuck ? "revert" : "rerun";
+			if (!stuck) missingMetricRows = missingMetrics.length;
 			const shown = missingMetrics.slice(0, 10).join("; ");
+			const next = stuck
+				? "re-grading did not supply them, so the change cannot be shown to hold"
+				: `re-grade those slots, then gate ${variant} again`;
 			reasons.push(
-				`missing required metrics on ${missingMetrics.length}/${scored.length} rows: ${shown}${missingMetrics.length > 10 ? "; …" : ""}; re-grade those slots, then gate ${variant} again`,
+				`missing required metrics on ${missingMetrics.length}/${scored.length} rows: ${shown}${missingMetrics.length > 10 ? "; …" : ""}; ${next}`,
 			);
 		} else {
 			requireMeasurements();
@@ -936,6 +946,7 @@ export async function gateVariant(
 		test,
 		errors: data.errors.length,
 		truncated,
+		missing_metric_rows: missingMetricRows,
 		at: new Date().toISOString(),
 	};
 	if (rerun) state.rounds[state.rounds.length - 1] = round;
