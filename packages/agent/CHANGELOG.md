@@ -8,7 +8,7 @@
 
 ### Added
 
-- `Tokenizer` counts a model with `wireApi` under that wire's replay and billing policy (thinking replay, signatures, frame billing) while still matching the turns it records under its own `api` ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+- Token counts for a custom-api model with `wireApi` match the built-in api it names ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.5] - 2026-12-20
 

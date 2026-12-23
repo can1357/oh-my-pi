@@ -4,7 +4,7 @@
 
 ### Added
 
-- `Model.wireApi` names the built-in api whose request shape a custom-api model's requests take, its `compat` resolves as that wire's record, and `modelWireApi()` resolves the wire (falling back to `api`) ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+- Custom-api models can set `wireApi` to the built-in api their requests follow, so their `compat` resolves as it does for that api ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.6] - 2026-12-20
 
