@@ -1504,11 +1504,13 @@ function withHostLook(options: MarkdownOptions): MarkdownOptions {
 	};
 }
 
-const MARKDOWN_PUNCTUATION = /[\\`*_~[\]<>|&$]/g;
+/** What Markdown reads as formatting, and the `#` that opens a hex color. */
+const MARKDOWN_PUNCTUATION = /[\\`*_~[\]<>|&$#]/g;
 /** One-cell private-use stand-ins for {@link MARKDOWN_PUNCTUATION}: the ASCII code above this base. */
 const STAND_IN_BASE = 0xe000;
-const STAND_INS = /[\ue024-\ue07e]/g;
+const STAND_INS = /[\ue023-\ue07e]/g;
 const standIn = (char: string): string => String.fromCharCode(STAND_IN_BASE + char.charCodeAt(0));
+const guardLabel = (label: string): string => label.replace(MARKDOWN_PUNCTUATION, standIn);
 const standsFor = (char: string): string => String.fromCharCode(char.charCodeAt(0) - STAND_IN_BASE);
 
 /**
@@ -1522,14 +1524,14 @@ export function renderMarkdownFrame(source: string, width: number, options: Mark
 	const { marks, literals } = options;
 	if (!marks?.length && !literals?.length) return renderFrame(source, width, options);
 	let guarded = source;
-	const guard = (label: string): string => {
-		const safe = label.replace(MARKDOWN_PUNCTUATION, standIn);
+	// Longest first: a label inside a longer one must not rewrite part of it.
+	const labels = [...(literals ?? []), ...(marks ?? []).map(mark => mark.t)].sort((a, b) => b.length - a.length);
+	for (const label of labels) {
+		const safe = guardLabel(label);
 		if (safe !== label) guarded = guarded.replaceAll(label, safe);
-		return safe;
-	};
-	literals?.forEach(guard);
-	const safeMarks = marks?.map(mark => ({ ...mark, t: guard(mark.t) }));
+	}
 	if (guarded === source) return renderFrame(source, width, options);
+	const safeMarks = marks?.map(mark => ({ ...mark, t: guardLabel(mark.t) }));
 	const { rows, stable } = renderFrame(guarded, width, { ...options, marks: safeMarks });
 	return { rows: rows.map(row => row.replace(STAND_INS, standsFor)), stable };
 }

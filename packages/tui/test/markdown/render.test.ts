@@ -219,6 +219,31 @@ describe("styles", () => {
 		}
 	});
 
+	it("draws no color swatch in marks and literals that start like a hex color", () => {
+		for (const label of ["#ec2_key", "#facade_token", "#fee.old", "#ec2"]) {
+			const source = `Use ${label} now, not #ec3`;
+			for (const options of [{ marks: [{ t: label, s: "accent" }] }, { literals: [label] }])
+				expect(plain(source, 60, options)).toEqual([`Use ${label} now, not ■ #ec3`]);
+			const row = cells(source, 60, { marks: [{ t: label, s: "accent" }] })[0]!;
+			const accent = cellGrid([theme.fg("accent", "x")])[0]![0]!.fg;
+			expect(new Set(row.slice(4, 4 + label.length).map(cell => cell.fg))).toEqual(new Set([accent]));
+		}
+	});
+
+	it("keeps a label whole when another label is its prefix, in either order", () => {
+		const labels = ["#db_main", "#db_main._old_"];
+		const source = `Use ${labels[0]} and ${labels[1]} now`;
+		for (const order of [labels, labels.toReversed()]) {
+			const marks = order.map(t => ({ t, s: t === labels[0] ? "accent" : "error" }));
+			for (const options of [{ marks }, { literals: order }, { literals: [order[0]!], marks: [marks[1]!] }])
+				expect(plain(source, 60, options)).toEqual([source]);
+			const row = cells(source, 60, { marks })[0]!;
+			const error = cellGrid([theme.fg("error", "x")])[0]![0]!.fg;
+			const from = source.indexOf(labels[1]!);
+			expect(new Set(row.slice(from, from + labels[1]!.length).map(cell => cell.fg))).toEqual(new Set([error]));
+		}
+	});
+
 	it("strikes GFM `~~` spans, paints hex swatches, marks and the prose style", () => {
 		expect(cells("~~gone~~")[0]![0]!.strike).toBe(true);
 		const swatch = cells("#3366cc", 20)[0]!;
