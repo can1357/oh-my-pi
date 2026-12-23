@@ -68,6 +68,7 @@ import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prom
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
 	type ApprovalMode,
+	approvalModeSettings,
 	approvalRestrictions,
 	denyError,
 	type ResolvedApproval,
@@ -136,6 +137,8 @@ import {
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
+
+const GUARD_PERMISSION_OPTIONS = PERMISSION_OPTIONS.filter(option => option.kind !== "allow_always");
 
 /**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
@@ -1605,14 +1608,12 @@ export class SessionTools {
 						ctx,
 					);
 					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
-					if (target.name === "bash") {
-						if (acpResolved.policy === "allow") {
-							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
-						}
-						// A prompt forced by a critical command or an explicit pattern
-						// remains per-call, even after the client selects Always allow.
-						cacheable = !acpResolved.override;
+					const guarded = mode === "guard" && target instanceof ExtensionToolWrapper;
+					if (target.name === "bash" && !guarded && acpResolved.policy === "allow") {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 					}
+					// A prompt forced by a critical command or an explicit pattern remains per-call.
+					if (target.name === "bash") cacheable = !acpResolved.override;
 					const permissionIntent = getPermissionIntent(target.name, args);
 					if (!permissionIntent) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
@@ -1625,13 +1626,16 @@ export class SessionTools {
 					if (signal?.aborted) {
 						throw new ToolAbortError("Permission request cancelled");
 					}
-					// The inner broker reviews the final, possibly rewritten arguments and asks ACP on handoff.
-					// ACP's implicit-yolo prompt has no corresponding inner approval.
+					// An older grant cannot skip a guard review or an explicit human prompt.
+					const granted = !guarded && persisted === "allow_always";
+					// The inner broker reviews the final arguments and asks ACP on handoff.
+					// Implicit yolo has no corresponding inner prompt.
 					if (
-						!persisted &&
-						target instanceof ExtensionToolWrapper &&
-						mode === approvalMode &&
-						isReviewableApproval(approvalMode, acpResolved, this.#host.extensionRunner()?.approvalReviewer)
+						(guarded && acpResolved.policy === "allow") ||
+						(!granted &&
+							target instanceof ExtensionToolWrapper &&
+							mode === approvalMode &&
+							isReviewableApproval(approvalMode, acpResolved, this.#host.extensionRunner()?.approvalReviewer))
 					) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 					}
@@ -1646,7 +1650,7 @@ export class SessionTools {
 							checkToolInterception(target.name, args, {
 								availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
 								toolAliases: aliases,
-								policy: persisted === "allow_always" ? "allow" : "prompt",
+								policy: granted ? "allow" : "prompt",
 								rules: cfgToolInterceptorRules.get(this.#host.settings),
 								judge: () => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
 								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
@@ -1668,7 +1672,7 @@ export class SessionTools {
 							);
 						}
 					}
-					if (persisted === "allow_always") {
+					if (granted) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 					}
 					if (ctx?.approvalUnavailable) {
@@ -1704,7 +1708,7 @@ export class SessionTools {
 												permissionIntent.paths,
 											),
 										},
-										PERMISSION_OPTIONS,
+										guarded ? GUARD_PERMISSION_OPTIONS : PERMISSION_OPTIONS,
 										requestSignal,
 									),
 								),
@@ -1721,7 +1725,7 @@ export class SessionTools {
 						);
 						if (outcome.outcome === "cancelled") throw new ToolAbortError("Permission request cancelled");
 						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
-						if (!selectedOption) {
+						if (!selectedOption || (guarded && selectedOption.kind === "allow_always")) {
 							throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
 						}
 						if (cacheable && selectedOption.kind === "allow_always") {
@@ -1744,11 +1748,9 @@ export class SessionTools {
 	}
 
 	#isExplicitAutoApproveMode(): boolean {
-		return (
-			this.#autoApprove ||
-			(cfgToolsApprovalMode.isConfigured(this.#host.settings) &&
-				cfgToolsApprovalMode.get(this.#host.settings) === "yolo")
-		);
+		if (this.#autoApprove) return true;
+		const settings = approvalModeSettings(this.#host.settings);
+		return cfgToolsApprovalMode.isConfigured(settings) && cfgToolsApprovalMode.get(settings) === "yolo";
 	}
 
 	/**

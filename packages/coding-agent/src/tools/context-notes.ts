@@ -57,6 +57,7 @@ export function getExperimentalContextSession(session: ToolSession): Experimenta
 /** Reads or replaces the current branch's durable experimental notebook. */
 export class ContextNotesTool implements AgentTool<typeof contextNotesSchema, ContextNotesToolDetails> {
 	readonly name = "context_notes";
+	readonly isLocalRead = true;
 	readonly approval = (args: unknown): ToolApprovalDecision =>
 		args !== null && typeof args === "object" && Object.hasOwn(args, "text") ? "write" : "read";
 	readonly label = "Context Notes";

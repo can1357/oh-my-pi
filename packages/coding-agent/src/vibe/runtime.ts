@@ -1379,6 +1379,7 @@ export class VibeSessionRegistry {
 			backgroundLifecycle: session.backgroundLifecycle,
 			timedPromotion: session.timedPromotion,
 			inheritedSessionAgents: session.getSessionAgents?.(),
+			guardDelegation: session.getGuardDelegation?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
 			mcpToolScope: session.mcpToolScope,
 			mcpServers: session.mcpServers,

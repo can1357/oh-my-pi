@@ -47,6 +47,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
+import { sanitizeDisplayLineField } from "../../extensibility/inventory/display-text";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
@@ -632,7 +633,8 @@ export class ExtensionUiController {
 	): Promise<ExtensionApprovalAnswer> {
 		const sessionLabel = prompt.session;
 		const onceLabel = approvalOnceLabel(prompt);
-		const reviewNote = prompt.review === undefined ? undefined : `Reviewer: ${prompt.review}`;
+		const reason = sanitizeDisplayLineField(prompt.review);
+		const reviewNote = reason === undefined ? undefined : `Reviewer: ${reason}`;
 		const request: CollabUiRequestDraft = {
 			kind: "select",
 			// The guest's selector pages long details. Keep the reason on its first page.

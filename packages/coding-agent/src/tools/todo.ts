@@ -810,6 +810,7 @@ export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnl
 export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, FileTouchingTool {
 	readonly name = "todo";
 	readonly approval = "read" as const;
+	readonly isLocalRead = true;
 	/** Touches no file: later edits and reads need not wait for it. */
 	touchedFiles(): readonly string[] {
 		return [];

@@ -33,6 +33,7 @@ import {
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
+import { ASK_SUBMISSION, type AskSubmission } from "../tools/details/ask";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
@@ -4948,7 +4949,20 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	appendAskSubmission(data: AskSubmission, parentId = this.#index.leafId()): string {
+		const entry: CustomEntry<AskSubmission> = {
+			type: "custom",
+			customType: ASK_SUBMISSION,
+			data,
+			...this.#freshEntryFields(),
+			parentId,
+		};
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
 	appendCustomEntry(customType: string, data?: unknown): string {
+		if (customType === ASK_SUBMISSION) throw new Error(`${customType} is reserved for the built-in ask tool`);
 		const entry: CustomEntry = { type: "custom", customType, data, ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
 		return entry.id;

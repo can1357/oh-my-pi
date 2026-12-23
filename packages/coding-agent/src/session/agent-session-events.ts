@@ -1,6 +1,7 @@
 import type { AgentEvent, AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Effort } from "@oh-my-pi/pi-ai";
+import type { GuardReviewEvent } from "../guard/types";
 import type { Rule } from "../capability/rule";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import type { Goal } from "../tools/details/goal";
@@ -108,6 +109,8 @@ export type AgentSessionEvent =
 	| { type: "todo_auto_clear" }
 	// The list was committed outside the native `todo` tool result path (eval cell, Cursor todo sync, `/todo`, RPC `set_todos`); live only, never persisted.
 	| { type: "todo_updated"; phases: TodoPhase[] }
+	// Brackets one guard review of a tool call (`tools.approvalMode: guard`); `end` carries the verdict.
+	| GuardReviewEvent
 	| { type: "irc_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| {

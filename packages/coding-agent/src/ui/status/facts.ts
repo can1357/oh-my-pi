@@ -172,6 +172,8 @@ export interface StatusFacts {
 	readonly now: number;
 	readonly plan?: boolean;
 	readonly prewalk?: boolean;
+	/** The approval mode is `guard`: reviews in flight, and why the reviewer model cannot run (when it cannot). */
+	readonly guard?: { readonly pending: number; readonly unavailable?: string };
 	readonly goal?: {
 		readonly enabled: boolean;
 		readonly paused: boolean;

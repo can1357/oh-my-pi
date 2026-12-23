@@ -4,7 +4,15 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
 import { VibeSessionRegistry } from "../vibe/runtime";
+import {
+	APPROVAL_MODE_CYCLE,
+	APPROVAL_MODE_NOTES,
+	guardDenialChoices,
+	guardReply,
+	permissionsReply,
+} from "./helpers/guard";
 import { clearSubmittedText } from "./helpers/draft";
+import { clearThen, replyHandlers, subcommands } from "./helpers/spec-handlers";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
@@ -88,6 +96,27 @@ async function runPauseScreen(ctx: InteractiveModeContext): Promise<void> {
 			ctx.showStatus(`Resumed after ${formatCoarseDuration(heldMs)} — agents are running again.`);
 		}
 	}
+}
+
+const permissionsInputHint = `[${APPROVAL_MODE_CYCLE.join("|")}]`;
+const permissionsUsage = `Usage: /permissions ${permissionsInputHint}`;
+
+const guardHandlers = replyHandlers("Usage: /guard [on|off|status|denials]", (args, session, _settings, tui) =>
+	guardReply(args, session, tui),
+);
+
+/** TUI `/guard denials`: pick a recently blocked call to allow its identical retry once. */
+async function pickGuardDenial(ctx: InteractiveModeContext): Promise<void> {
+	const choices = guardDenialChoices(ctx.session);
+	const answer = await ctx.showHookSelector(
+		"Blocked by guard: choose a call to allow once",
+		choices.map(({ label, description }) => ({ label, description })),
+		undefined,
+		{ kind: "user" },
+	);
+	const picked = choices.find(choice => choice.label === answer);
+	if (picked && !ctx.session.guard.approveDenial(picked.id))
+		ctx.showWarning("That call can no longer be allowed: it has left the recent denials.");
 }
 
 export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
@@ -176,6 +205,70 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearApprovalGrants(runtime.settings.getAgentDir());
 			await runtime.output("Remembered approvals forgotten; the next read or write asks again.");
 			return commandConsumed();
+		},
+	},
+	{
+		name: "permissions",
+		icon: "shield",
+		description: "Show or change the approval mode for this session",
+		acpInputHint: permissionsInputHint,
+		subcommands: APPROVAL_MODE_CYCLE.map(name => ({ name, description: APPROVAL_MODE_NOTES[name] })),
+		subcommandOptional: true,
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const reply = permissionsReply(command.args, runtime.session, false);
+			if (reply === undefined) return usage(permissionsUsage, runtime);
+			await runtime.output(command.args.trim() ? reply : `${reply}\n${permissionsUsage}`);
+		},
+		handleTui: clearThen(async (ctx, command) => {
+			const session = ctx.commandSession();
+			if (!session) return;
+			let { args } = command;
+			if (!args.trim() && !session.approvalModePinned) {
+				const current = session.approvalMode;
+				const choice = await ctx.showHookSelector(
+					"Choose an approval mode for this session",
+					APPROVAL_MODE_CYCLE.map(mode => ({
+						label: mode,
+						description: `${mode === current ? "Current: " : ""}${APPROVAL_MODE_NOTES[mode]}`,
+					})),
+					{ initialIndex: APPROVAL_MODE_CYCLE.indexOf(current) },
+					{ kind: "user" },
+				);
+				if (choice === undefined) return;
+				args = choice;
+			}
+
+			const reply = permissionsReply(args, session, true);
+			ctx.statusLine.refresh();
+			if (reply === undefined) ctx.showWarning(permissionsUsage);
+			else ctx.showStatus(reply, { key: "approval-mode" });
+		}),
+	},
+	{
+		name: "guard",
+		icon: "shield",
+		description: "Toggle guard: a second model checks risky tool calls and blocks serious harm",
+		acpDescription: "Toggle guard",
+		acpInputHint: "[on|off|status|denials]",
+		subcommands: subcommands({
+			on: "Have a second model approve or block risky tool calls for this session",
+			off: "Return to the approval mode guard replaced",
+			status: "Show the reviewer model and this session's review counts",
+			denials: "List recently blocked calls; pick one to allow its retry once",
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => `Guard: ${runtime.ctx.session.approvalMode === "guard" ? "on" : "off"}`,
+		handle: guardHandlers.handle,
+		handleTui: async (command, runtime) => {
+			const { ctx } = runtime;
+			if (command.args.trim().toLowerCase() !== "denials" || ctx.session.guard.recentDenials.length === 0) {
+				await guardHandlers.handleTui!(command, runtime);
+				return;
+			}
+			clearSubmittedText(runtime);
+			await pickGuardDenial(ctx);
 		},
 	},
 	{

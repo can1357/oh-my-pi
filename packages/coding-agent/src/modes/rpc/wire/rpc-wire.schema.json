@@ -4918,6 +4918,98 @@
 			],
 			"description": "The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."
 		},
+		"GuardVerdict": {
+			"type": "object",
+			"properties": {
+				"outcome": {
+					"enum": [
+						"allow",
+						"deny",
+						"ask"
+					],
+					"type": "string",
+					"description": "`ask` hands the call to a person, or refuses it when nobody can be asked."
+				},
+				"source": {
+					"enum": [
+						"model",
+						"cache",
+						"breaker",
+						"timeout",
+						"failure"
+					],
+					"type": "string",
+					"description": "How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit."
+				},
+				"rationale": {
+					"type": "string"
+				},
+				"durationMs": {
+					"type": "integer"
+				},
+				"risk": {
+					"enum": [
+						"low",
+						"medium",
+						"high",
+						"critical"
+					],
+					"type": "string"
+				},
+				"authorization": {
+					"enum": [
+						"unknown",
+						"low",
+						"medium",
+						"high"
+					],
+					"type": "string"
+				},
+				"model": {
+					"type": "string",
+					"description": "`provider/id` of the model that judged."
+				}
+			},
+			"required": [
+				"outcome",
+				"source",
+				"rationale",
+				"durationMs"
+			],
+			"description": "The reviewer's verdict on one tool call."
+		},
+		"GuardReviewEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "guard_review"
+				},
+				"phase": {
+					"enum": [
+						"start",
+						"end"
+					],
+					"type": "string"
+				},
+				"toolCallId": {
+					"type": "string"
+				},
+				"toolName": {
+					"type": "string"
+				},
+				"verdict": {
+					"$ref": "#/$defs/GuardVerdict",
+					"description": "Present on `end`."
+				}
+			},
+			"required": [
+				"type",
+				"phase",
+				"toolCallId",
+				"toolName"
+			],
+			"description": "Brackets one guard review of a tool call (`tools.approvalMode: guard`)."
+		},
 		"IrcMessageEvent": {
 			"type": "object",
 			"properties": {
@@ -5129,6 +5221,9 @@
 				},
 				{
 					"$ref": "#/$defs/TodoUpdatedEvent"
+				},
+				{
+					"$ref": "#/$defs/GuardReviewEvent"
 				},
 				{
 					"$ref": "#/$defs/IrcMessageEvent"

@@ -16,8 +16,10 @@ import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspPickerAction, TspPickerItem, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import {
+	GUARD_APPROVAL_TREE_LABEL,
 	advisorLabel,
 	advisorTreeDisplay,
+	guardApprovalTreeText,
 	collectToolCalls,
 	entrySearchText,
 	formatToolCall,
@@ -30,6 +32,7 @@ import {
 	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
+import { GUARD_APPROVAL_MESSAGE_TYPE } from "../../../guard/types";
 import { sessionConversationTree } from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
@@ -196,6 +199,12 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 				return [
 					{ t: advisorLabel(qualifier), s: "customMessageLabel" },
 					{ t: normalize(text), s: "muted" },
+				];
+			}
+			if (record.customType === GUARD_APPROVAL_MESSAGE_TYPE) {
+				return [
+					{ t: GUARD_APPROVAL_TREE_LABEL, s: "customMessageLabel" },
+					{ t: normalize(guardApprovalTreeText(record.details)), s: "muted" },
 				];
 			}
 			return [

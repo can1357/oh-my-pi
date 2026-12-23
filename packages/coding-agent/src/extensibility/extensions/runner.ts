@@ -653,31 +653,36 @@ export class ExtensionRunner {
 	#ownedUi = new Map<string, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
-	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
-	#sessionApprovals = new Set<string>();
 	/** Set by the owning session while its ACP client can answer permission requests. */
 	acpToolApprovals: AcpToolApprovals | undefined;
-	#reviewer: (ApprovalReviewer & { session: SessionHeader | null; original: ApprovalReviewer }) | undefined;
+	#approvalSession?: {
+		header: SessionHeader | null;
+		grants: Set<string>;
+		reviewer?: ApprovalReviewer & { original: ApprovalReviewer };
+	};
 
-	get #currentReviewer() {
+	get #approvals() {
 		// Reloading a transcript replaces its header, even when switching back to the same session id.
-		if (this.#reviewer && this.#reviewer.session !== this.sessionManager.getHeader()) this.#reviewer = undefined;
-		return this.#reviewer;
+		const header = this.sessionManager.getHeader();
+		if (!this.#approvalSession || this.#approvalSession.header !== header) {
+			this.#approvalSession = { header, grants: new Set() };
+		}
+		return this.#approvalSession;
 	}
 
 	get approvalReviewer(): ApprovalReviewer | undefined {
-		return this.#currentReviewer?.original;
+		return this.#approvals.reviewer?.original;
 	}
 
 	set approvalReviewer(reviewer: ApprovalReviewer | undefined) {
 		// Give the broker a distinct installation to check before committing an in-flight review.
-		this.#reviewer = reviewer && {
-			session: this.sessionManager.getHeader(),
+		this.#approvals.reviewer = reviewer && {
 			original: reviewer,
 			get mode() {
 				return reviewer.mode;
 			},
 			prepare: reviewer.prepare.bind(reviewer),
+			limitLifted: () => reviewer.limitLifted?.(),
 		};
 	}
 	/** Tool approvals open right now, answered by the host's dialog, an extension or the session's reviewer, reported to handlers and the journal. */
@@ -685,7 +690,7 @@ export class ExtensionRunner {
 		hasHandlers: type => this.hasHandlers(type),
 		emit: event => this.emit(event),
 		records: () => this.approvalRecords,
-		reviewer: () => this.#currentReviewer,
+		reviewer: () => this.#approvals.reviewer,
 	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
@@ -1285,11 +1290,11 @@ export class ExtensionRunner {
 
 	/** Whether the user approved `key` for the current session; a new or switched session starts with none. */
 	hasSessionApproval(key: string): boolean {
-		return this.#sessionApprovals.has(`${this.sessionId}\0${key}`);
+		return this.#approvals.grants.has(key);
 	}
 
 	grantSessionApproval(key: string): void {
-		this.#sessionApprovals.add(`${this.sessionId}\0${key}`);
+		this.#approvals.grants.add(key);
 	}
 
 	getUIContext(): ExtensionUIContext {

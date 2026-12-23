@@ -64,6 +64,7 @@ import {
 } from "./advisor/watchdog";
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
+import type { GuardDelegation } from "./guard/context";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
@@ -315,6 +316,7 @@ import {
 	type SystemPromptRebuilder,
 	standbyTools,
 } from "./session/session-tools";
+import { additionalWorkspaceDirectories, normalizeSessionWorkspace } from "./session/session-workspace";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import {
 	CacheWarmer,
@@ -386,6 +388,7 @@ import {
 	isBuiltinTaskPlanned,
 	resolveBuiltinToolPlan,
 	SETTINGS_GATED_BUILTIN_TOOL_NAMES,
+	type ContextFileEntry,
 	type Tool,
 	type ToolSession,
 } from "./tools/registry";
@@ -1012,7 +1015,7 @@ export interface CreateAgentSessionOptions {
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
-	contextFiles?: Array<{ path: string; content: string }>;
+	contextFiles?: ContextFileEntry[];
 	/** Discover no context files: not from cwd (on start or a cwd change), not for additional workspace roots, and no nested AGENTS.md list. Explicit `contextFiles` still load. Inherited by subagents. */
 	noContextFiles?: boolean;
 	/** Drop every context file named `AGENTS.md`: from `contextFiles`, cwd discovery, and additional workspace roots. Set for task subagents. */
@@ -1288,6 +1291,9 @@ export interface CreateAgentSessionOptions {
 
 	/** Whether to auto-approve all tool calls (--auto-approve CLI flag). Default: false */
 	autoApprove?: boolean;
+
+	/** User instructions inherited from a parent in `guard` mode. See {@link AgentSession.guardDelegation}. */
+	guardDelegation?: GuardDelegation;
 }
 
 /** Result from createAgentSession */
@@ -1440,15 +1446,18 @@ export async function discoverSkills(
 /**
  * Discover context files (AGENTS.md) walking up from cwd.
  * Returns files sorted by depth (farther from cwd first, so closer files appear last/more prominent).
+ * `workspaceRoots` are the session's project directories beyond `cwd`.
  */
 export async function discoverContextFiles(
 	cwd?: string,
 	_agentDir?: string,
 	disabledExtensions?: string[],
-): Promise<Array<{ path: string; content: string; depth?: number }>> {
+	workspaceRoots?: readonly string[],
+): Promise<ContextFileEntry[]> {
 	return await loadContextFilesInternal({
 		cwd: cwd ?? getProjectDir(),
 		disabledExtensions,
+		workspaceRoots,
 	});
 }
 
@@ -2360,6 +2369,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const excludeAgentsMd = options.excludeAgentsMd === true;
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
+	const configuredDirs = options.additionalDirectories ?? cfgWorkspaceAdditionalDirectories.get(settings);
 	const pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)
 		: options.noContextFiles
@@ -2367,7 +2377,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			: undefined;
 	const contextFilesPromise = pinnedContextFiles
 		? Promise.resolve(pinnedContextFiles)
-		: logger.time("discoverContextFiles", discoverContextFiles, cwd, agentDir).then(contextFileFilter);
+		: logger
+				.time("discoverContextFiles", () => {
+					const directories = [...(options.sessionManager?.getAdditionalDirectories() ?? []), ...configuredDirs];
+					const workspace = normalizeSessionWorkspace({ cwd, directories });
+					return discoverContextFiles(cwd, agentDir, undefined, additionalWorkspaceDirectories(workspace));
+				})
+				.then(contextFileFilter);
 	contextFilesPromise.catch(() => {});
 	// Races startup work against STARTUP_SCAN_DEADLINE_MS; `undefined` means it timed out. The
 	// work keeps running in the background so caches still warm.
@@ -2514,9 +2530,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	if (path.resolve(agentDir) !== path.resolve(getAgentDir())) {
 		sessionManager.setRecapJournalPath(getHistoryDbPath(agentDir));
 	}
-	const configuredDirs = options.additionalDirectories
-		? options.additionalDirectories
-		: cfgWorkspaceAdditionalDirectories.get(settings);
 	if (configuredDirs.length > 0) {
 		// Merge with any roots restored from the session header (resume/fork), not replace.
 		const existing = sessionManager.getAdditionalDirectories();
@@ -3150,6 +3163,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModel: () => agent?.state.model ?? model,
 			getThinkingLevel: () => session?.thinkingLevel,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
+			getGuardDelegation: () => session?.guardDelegation(),
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
 			getVideoInlineMediaBytes: () => session?.getVideoInlineMediaBytes() ?? 0,
@@ -4962,7 +4976,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const [repoContext, refreshedContextFiles, ruleItems] = await Promise.all([
 					logger.time("resolveActiveRepoContext", resolveRepoContext, promptCwd),
 					pinnedContextFiles === undefined
-						? logger.time("discoverContextFiles", discoverContextFiles, promptCwd, agentDir, disabledExtensions)
+						? logger.time(
+								"discoverContextFiles",
+								discoverContextFiles,
+								promptCwd,
+								agentDir,
+								disabledExtensions,
+								sessionManager.getAdditionalDirectories(),
+							)
 						: undefined,
 					options.rules ??
 						logger
@@ -5115,6 +5136,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								: undefined,
 					])
 				: [];
+			const operatorInstructions = files?.appendSystemPromptFile ? fileAppend : options.appendSystemPrompt;
 			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
 			modelInstructions = await modelInstructionsLoad;
 			// Owned/in-band tool dialects (non-native) require the full functions-
@@ -5226,6 +5248,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				reactions: agentKind === "main" && options.hasUI === true && cfgTuiReactions.get(settings),
 				activeRepoContext,
 			});
+			if (operatorInstructions && defaultPrompt.sources) {
+				defaultPrompt.sources = { ...defaultPrompt.sources, operatorInstructions };
+			}
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
@@ -6274,6 +6299,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths,
 			disableExtensionDiscovery: options.disableExtensionDiscovery,
 			autoApprove: options.autoApprove,
+			guardDelegation: options.guardDelegation,
 			scoutAllowedBySpawnPolicy: isScoutSpawnable(undefined, options.spawns ?? "*"),
 			evalKernelOwnerId,
 			// Children borrow their parent's manager but never dispose it.

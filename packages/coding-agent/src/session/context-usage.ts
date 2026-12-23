@@ -154,6 +154,8 @@ export interface SystemPromptSource {
 export interface SystemPromptSources {
 	readonly blocks: readonly string[];
 	readonly sources: readonly SystemPromptSource[];
+	/** Explicit operator append paired with this render. Discovered files and server text are excluded. */
+	readonly operatorInstructions?: string;
 }
 
 /** Attribution of built sources in an effective system prompt. */

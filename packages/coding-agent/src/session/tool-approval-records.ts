@@ -4,7 +4,7 @@ import type { ApprovalReview } from "../tools/approval-review";
 import type { SessionManager } from "./session-manager";
 
 const TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE = "tool_approval_requested";
-const TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE = "tool_approval_resolved";
+export const TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE = "tool_approval_resolved";
 
 /** Persisted when a tool call starts waiting on the user's approval; for a call a reviewer answers, once its review ends. */
 export interface ToolApprovalRequestedData {

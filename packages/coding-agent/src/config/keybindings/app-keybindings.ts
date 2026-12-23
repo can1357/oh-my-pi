@@ -70,6 +70,7 @@ interface AppKeybindings {
 	"app.tree.nextBranch": true;
 	"app.tree.graph": true;
 	"app.plan.toggle": true;
+	"app.approvalMode.cycle": true;
 	"app.history.search": true;
 	"app.links.hint": true;
 	"app.stt.pushToTalk": true;
@@ -358,6 +359,10 @@ export const KEYBINDINGS = {
 	"app.tree.graph": {
 		defaultKeys: "alt+b",
 		description: "Swap /tree between its branch graph and its entry list",
+	},
+	"app.approvalMode.cycle": {
+		defaultKeys: "alt+shift+a",
+		description: "Cycle the tool approval mode",
 	},
 	"app.plan.toggle": {
 		defaultKeys: "alt+shift+p",

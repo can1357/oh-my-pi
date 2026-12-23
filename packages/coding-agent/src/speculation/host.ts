@@ -8,14 +8,9 @@ import type {
 import type { Settings } from "../config/settings";
 import { cfgTaskSpeculativeLaunch } from "../task/settings";
 import type { ToolSession } from "../tools";
-import { approvalRestrictions, resolveApproval } from "../tools/approval";
+import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
-import {
-	cfgToolInterceptorEnabled,
-	cfgToolInterceptorRules,
-	cfgToolsApproval,
-	cfgToolsApprovalMode,
-} from "../tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../tools/settings";
 import { hasApplicableToolInterceptorRules } from "../tools/tool-interceptor";
 
 export interface SpeculationLifecycle {
@@ -57,11 +52,12 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
 		}
+		const { approvalMode, userPolicies } = resolveApprovalFromContext({ settings: this.settings });
 		const approval = resolveApproval(
 			tool,
 			args,
-			cfgToolsApprovalMode.get(this.settings),
-			cfgToolsApproval.get(this.settings),
+			approvalMode,
+			userPolicies,
 			getApprovalGrants(this.settings.getAgentDir(), this.toolSession.sessionManager?.getSessionId?.()),
 			approvalRestrictions(this.settings, this.toolSession.cwd),
 		);

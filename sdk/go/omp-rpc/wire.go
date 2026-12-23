@@ -5112,6 +5112,182 @@ func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
 }
 
+// The reviewer's verdict on one tool call.
+type GuardVerdict struct {
+	// `ask` hands the call to a person, or refuses it when nobody can be asked.
+	Outcome GuardVerdictOutcome `json:"outcome"`
+	// How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit.
+	Source        GuardVerdictSource         `json:"source"`
+	Rationale     string                     `json:"rationale"`
+	DurationMs    int64                      `json:"durationMs"`
+	Risk          *GuardVerdictRisk          `json:"risk,omitempty"`
+	Authorization *GuardVerdictAuthorization `json:"authorization,omitempty"`
+	// `provider/id` of the model that judged.
+	Model *string `json:"model,omitempty"`
+}
+
+func (v *GuardVerdict) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GuardVerdict", v.decodeFrom)
+}
+
+func (v *GuardVerdict) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GuardVerdict
+	d := fieldDecoder{raw: raw, owner: "GuardVerdict"}
+	d.required("outcome", &out.Outcome)
+	d.required("source", &out.Source)
+	d.required("rationale", &out.Rationale)
+	d.required("durationMs", &out.DurationMs)
+	d.optional("risk", &out.Risk)
+	d.optional("authorization", &out.Authorization)
+	d.optional("model", &out.Model)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GuardVerdictOutcome string
+
+const (
+	GuardVerdictOutcomeAllow GuardVerdictOutcome = "allow"
+	GuardVerdictOutcomeDeny  GuardVerdictOutcome = "deny"
+	GuardVerdictOutcomeAsk   GuardVerdictOutcome = "ask"
+)
+
+func (v *GuardVerdictOutcome) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GuardVerdictOutcome")
+	if err != nil {
+		return err
+	}
+	switch value := GuardVerdictOutcome(s); value {
+	case GuardVerdictOutcomeAllow, GuardVerdictOutcomeDeny, GuardVerdictOutcomeAsk:
+		*v = value
+		return nil
+	}
+	return unknownValue("GuardVerdictOutcome", s)
+}
+
+type GuardVerdictSource string
+
+const (
+	GuardVerdictSourceModel   GuardVerdictSource = "model"
+	GuardVerdictSourceCache   GuardVerdictSource = "cache"
+	GuardVerdictSourceBreaker GuardVerdictSource = "breaker"
+	GuardVerdictSourceTimeout GuardVerdictSource = "timeout"
+	GuardVerdictSourceFailure GuardVerdictSource = "failure"
+)
+
+func (v *GuardVerdictSource) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GuardVerdictSource")
+	if err != nil {
+		return err
+	}
+	switch value := GuardVerdictSource(s); value {
+	case GuardVerdictSourceModel, GuardVerdictSourceCache, GuardVerdictSourceBreaker, GuardVerdictSourceTimeout, GuardVerdictSourceFailure:
+		*v = value
+		return nil
+	}
+	return unknownValue("GuardVerdictSource", s)
+}
+
+type GuardVerdictRisk string
+
+const (
+	GuardVerdictRiskLow      GuardVerdictRisk = "low"
+	GuardVerdictRiskMedium   GuardVerdictRisk = "medium"
+	GuardVerdictRiskHigh     GuardVerdictRisk = "high"
+	GuardVerdictRiskCritical GuardVerdictRisk = "critical"
+)
+
+func (v *GuardVerdictRisk) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GuardVerdictRisk")
+	if err != nil {
+		return err
+	}
+	switch value := GuardVerdictRisk(s); value {
+	case GuardVerdictRiskLow, GuardVerdictRiskMedium, GuardVerdictRiskHigh, GuardVerdictRiskCritical:
+		*v = value
+		return nil
+	}
+	return unknownValue("GuardVerdictRisk", s)
+}
+
+type GuardVerdictAuthorization string
+
+const (
+	GuardVerdictAuthorizationUnknown GuardVerdictAuthorization = "unknown"
+	GuardVerdictAuthorizationLow     GuardVerdictAuthorization = "low"
+	GuardVerdictAuthorizationMedium  GuardVerdictAuthorization = "medium"
+	GuardVerdictAuthorizationHigh    GuardVerdictAuthorization = "high"
+)
+
+func (v *GuardVerdictAuthorization) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GuardVerdictAuthorization")
+	if err != nil {
+		return err
+	}
+	switch value := GuardVerdictAuthorization(s); value {
+	case GuardVerdictAuthorizationUnknown, GuardVerdictAuthorizationLow, GuardVerdictAuthorizationMedium, GuardVerdictAuthorizationHigh:
+		*v = value
+		return nil
+	}
+	return unknownValue("GuardVerdictAuthorization", s)
+}
+
+// Brackets one guard review of a tool call (`tools.approvalMode: guard`).
+type GuardReviewEvent struct {
+	Phase      GuardReviewEventPhase `json:"phase"`
+	ToolCallID string                `json:"toolCallId"`
+	ToolName   string                `json:"toolName"`
+	// Present on `end`.
+	Verdict *GuardVerdict `json:"verdict,omitempty"`
+}
+
+func (v *GuardReviewEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GuardReviewEvent", v.decodeFrom)
+}
+
+func (v *GuardReviewEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GuardReviewEvent
+	d := fieldDecoder{raw: raw, owner: "GuardReviewEvent"}
+	d.constant("type", "guard_review")
+	d.required("phase", &out.Phase)
+	d.required("toolCallId", &out.ToolCallID)
+	d.required("toolName", &out.ToolName)
+	d.optional("verdict", &out.Verdict)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v GuardReviewEvent) MarshalJSON() ([]byte, error) {
+	type plain GuardReviewEvent
+	return encodeObject(plain(v), `"type":"guard_review"`, nil)
+}
+
+type GuardReviewEventPhase string
+
+const (
+	GuardReviewEventPhaseStart GuardReviewEventPhase = "start"
+	GuardReviewEventPhaseEnd   GuardReviewEventPhase = "end"
+)
+
+func (v *GuardReviewEventPhase) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GuardReviewEventPhase")
+	if err != nil {
+		return err
+	}
+	switch value := GuardReviewEventPhase(s); value {
+	case GuardReviewEventPhaseStart, GuardReviewEventPhaseEnd:
+		*v = value
+		return nil
+	}
+	return unknownValue("GuardReviewEventPhase", s)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5300,6 +5476,7 @@ func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
 func (TodoUpdatedEvent) isRpcAgentEvent()            {}
+func (GuardReviewEvent) isRpcAgentEvent()            {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5388,6 +5565,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "guard_review":
+		value, err = decodeVariant[GuardReviewEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7658,6 +7837,7 @@ func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
 func (TodoUpdatedEvent) isRpcNotification()             {}
+func (GuardReviewEvent) isRpcNotification()             {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7787,6 +7967,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "guard_review":
+		value, err = decodeVariant[GuardReviewEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7878,6 +8060,7 @@ func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
 func (TodoUpdatedEvent) isRpcServerFrame()             {}
+func (GuardReviewEvent) isRpcServerFrame()             {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -8017,6 +8200,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
 	case "todo_updated":
 		value, err = decodeVariant[TodoUpdatedEvent](raw)
+	case "guard_review":
+		value, err = decodeVariant[GuardReviewEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":

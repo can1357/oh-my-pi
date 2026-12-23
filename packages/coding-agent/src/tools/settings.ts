@@ -447,18 +447,19 @@ export const cfgToolsApproval = register({
 //   "always-ask-cached" — like always-ask, but file reads and writes can be approved
 //                         for a file or folder, this session or across sessions.
 //   "write"             — auto-approves read and write-tier tools; prompts for exec.
+//   "guard"             — reviews exec calls, outbound reads and writes outside ordinary workspace or temp files.
 //   "yolo"              — auto-approves every tier.
 export const cfgToolsApprovalMode = register({
 	id: "tools.approvalMode",
 	type: "enum",
-	values: ["always-ask", "always-ask-cached", "write", "yolo"] as const,
+	values: ["always-ask", "always-ask-cached", "write", "guard", "yolo"] as const,
 	default: "yolo",
 	ui: {
 		tab: "interaction",
 		group: "Approvals",
 		label: "Tool Approval",
 		description:
-			"Default approval behavior for tool calls. 'Always ask' auto-approves read-only tools only. 'Ask and remember' also asks before file reads, and can remember a file or folder. 'Write' auto-approves read and workspace-write tools. 'Yolo' auto-approves all tiers; user policy may still prompt or block.",
+			"Default approval behavior for tool calls. 'Always ask' auto-approves read-only tools only. 'Ask and remember' also asks before file reads, and can remember a file or folder. 'Write' auto-approves read and workspace-write tools. 'Guard' has a second model approve or block what would otherwise prompt. 'Yolo' auto-approves all tiers; user policy may still prompt or block.",
 		options: [
 			{
 				value: "always-ask",
@@ -476,6 +477,12 @@ export const cfgToolsApprovalMode = register({
 				label: "Write",
 				description:
 					"Auto-approve read-only and write tools; require confirmation for exec tools such as bash, eval, browser, and task.",
+			},
+			{
+				value: "guard",
+				label: "Guard",
+				description:
+					"Have a second model review shell commands, outbound reads and sensitive writes, and block serious harm. Ask you if a review fails or it reaches a denial limit.",
 			},
 			{
 				value: "yolo",

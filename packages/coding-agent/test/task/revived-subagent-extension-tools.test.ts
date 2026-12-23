@@ -144,6 +144,7 @@ async function spawnAndPark() {
 		/** The reviver a restarted process builds for the parked agent from its session file. */
 		async coldRevive(): Promise<AgentSession> {
 			const owner = {
+				guardDelegation: () => undefined,
 				sessionManager: {
 					getCwd: () => cwd,
 					getArtifactManager: () => undefined,

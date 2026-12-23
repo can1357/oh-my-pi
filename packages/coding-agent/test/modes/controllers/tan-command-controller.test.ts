@@ -155,6 +155,7 @@ function createContext(overrides: ContextOptions = {}) {
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const session = {
 		agent: { promptCacheKey: overrides.parentPromptCacheKey, normalizedTools: () => [] },
+		guardDelegation: () => undefined,
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		asyncJobManager: { register },
 		sessionId: "parent-session",

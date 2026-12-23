@@ -50,6 +50,7 @@ export interface VideoReadToolDetails {
 export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoReadToolDetails> {
 	readonly name = "video_read";
 	readonly approval = "read" as const;
+	readonly isLocalRead = true;
 	readonly label = "Video Read";
 	readonly description = "Inspect metadata, frames, and audio segments from attached videos.";
 	readonly parameters = videoReadSchema;

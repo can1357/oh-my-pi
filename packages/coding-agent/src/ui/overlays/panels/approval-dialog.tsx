@@ -33,7 +33,8 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
+import { sanitizeDisplayLineField } from "../../../extensibility/inventory/display-text";
+import { APPROVE_ARM_MS, REVIEW_NOTE_ROWS } from "../../../modes/view-model/overlays/approval-dialog";
 import "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
@@ -64,7 +65,7 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
-	/** The reviewer's handoff reason, shown above the scrollable details. */
+	/** The reviewer's handoff note, including its label, shown above the scrollable details. */
 	readonly reviewNote?: string;
 	/** A `bash` call's command, untruncated: natively drawn as the transcript draws it, in place of its details. */
 	readonly shellCommand?: string;
@@ -155,6 +156,8 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const summary = promptLines(props.prompt);
 	const title = summary[0] ?? "";
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
+	const reviewNote = sanitizeDisplayLineField(options.reviewNote);
+	const expandable = full !== undefined || reviewNote !== undefined;
 	const grants = options.grants ?? [];
 	const expanded = signal(false);
 	const remember = signal(false);
@@ -226,7 +229,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		);
 	};
 	const toggle = () => {
-		if (!full) return;
+		if (!expandable) return;
 		expanded.set(!untrack(expanded));
 		offset.set(0);
 	};
@@ -238,16 +241,16 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		notes.push(line);
 	}
 	const detailStart = notes.length;
-	if (options.reviewNote !== undefined) notes.push(options.reviewNote);
 	// Natively the call reads as a small terminal: the tool's icon and name in its title strip, a
 	// shell call's command as the transcript draws it, after a `$`.
 	const tool = title.startsWith(TOOL_TITLE) ? title.slice(TOOL_TITLE.length) : undefined;
 	const shellCommand = options.shellCommand;
 	// What the shell command stands in for of the prompt: the rule each compound segment met.
 	const segments = shellCommand === undefined ? [] : (full ?? summary).filter(line => SEGMENT.test(line));
-	// Show all only where it shows more: the shell command is already whole.
+	// A complete shell command can still have a clipped reviewer reason.
 	const nativeExpandable =
-		shellCommand === undefined && full !== undefined && full.join("\n") !== summary.slice(1).join("\n");
+		reviewNote !== undefined ||
+		(shellCommand === undefined && full !== undefined && full.join("\n") !== summary.slice(1).join("\n"));
 	const rowLabel = (id: string): TspSpan[] => {
 		if (id !== "remember") return [{ t: labelOf(id) }];
 		const on = remember();
@@ -275,13 +278,23 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		startCountdown();
 		onCleanup(() => clearTimeout(timer));
 	}
+	const note =
+		reviewNote === undefined ? null : (
+			<text
+				key="reviewNote"
+				role="omp.approval.reviewNote"
+				tone="warning"
+				text={reviewNote}
+				wrap="word"
+				lines={() => (expanded() ? undefined : REVIEW_NOTE_ROWS)}
+			/>
+		);
 	return (
 		<col
 			role="omp.approval"
 			gap="md"
 			term={() => ({
 				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
-				reviewNote: options.reviewNote,
 				drafting: drafting(),
 				draftHost: options.draft !== undefined,
 				strict,
@@ -297,7 +310,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (matchesAnyKey(key, appToolsExpandKeys())) {
-					if (!full) return false;
+					if (!expandable) return false;
 					toggle();
 					return true;
 				}
@@ -421,10 +434,14 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 								wrap="word"
 							/>
 						)}
+						{note}
 						{nativeBody()}
 					</col>
 				) : (
-					<text key="title" role="omp.approval.title" tone="accent" text={title} />
+					<>
+						<text key="title" role="omp.approval.title" tone="accent" text={title} />
+						{note}
+					</>
 				)
 			}
 			{() =>
@@ -553,7 +570,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				{options.timeout !== undefined && <elapsed format="short" age={-options.timeout} />}
 				<spacer grow={1} />
-				{full && (
+				{expandable && (
 					<ActionButton
 						id="expand"
 						label={() => (expanded() ? "Less" : "Details")}

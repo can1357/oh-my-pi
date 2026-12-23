@@ -275,6 +275,37 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
 		case "todo_updated":
 			return [toSessionNotification(sessionId, toPlanUpdate(event.phases))];
+		case "guard_review": {
+			// A review brackets the approval of a call the client already lists. `_meta.guard` names its
+			// state; the standard status follows it for clients that read no `_meta`: reviewing and escalated
+			// calls wait, an allowed one starts, a blocked one fails (its result then says why).
+			if (event.phase === "start") {
+				return [
+					toSessionNotification(sessionId, {
+						sessionUpdate: "tool_call_update",
+						toolCallId: event.toolCallId,
+						status: "pending",
+						_meta: { guard: { state: "reviewing" } },
+					}),
+				];
+			}
+			const { outcome, rationale, risk, authorization } = event.verdict;
+			return [
+				toSessionNotification(sessionId, {
+					sessionUpdate: "tool_call_update",
+					toolCallId: event.toolCallId,
+					status: outcome === "allow" ? "in_progress" : outcome === "deny" ? "failed" : "pending",
+					_meta: {
+						guard: {
+							state: outcome === "allow" ? "allowed" : outcome === "deny" ? "blocked" : "escalated",
+							rationale,
+							...(risk && { risk }),
+							...(authorization && { authorization }),
+						},
+					},
+				}),
+			];
+		}
 		default:
 			return [];
 	}

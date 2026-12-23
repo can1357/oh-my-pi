@@ -413,6 +413,22 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const key = approvalTargetKey(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
 		return key === undefined ? undefined : [key];
 	};
+	/** Approval must cover every possible container before the write resolves which split exists. */
+	writeTargets(args: unknown): readonly string[] | undefined {
+		const raw = stringArg(args, "path");
+		if (!raw) return undefined;
+		const router = InternalUrlRouter.instance();
+		const target = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(raw), "write")).path;
+		if (router.canHandle(router.normalize(target))) return this.touchedFiles(args);
+		const files = new Set([resolveToCwd(target, this.session.cwd)]);
+		for (const { archivePath } of parseArchivePathCandidates(target)) {
+			files.add(resolveToCwd(archivePath, this.session.cwd));
+		}
+		for (const { sqlitePath } of parseSqlitePathCandidates(target)) {
+			files.add(resolveToCwd(sqlitePath, this.session.cwd));
+		}
+		return [...files];
+	}
 	/**
 	 * The file this call writes, keyed as {@link approvalCacheTargets} keys it. A URL whose handler rewrites a local
 	 * file (`conflict://N`) names that file, so calls on it wait for each other; `undefined` (wait for every

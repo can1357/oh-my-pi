@@ -186,6 +186,34 @@ export const eventDefs = {
 		{ type: "'todo_updated'", phases: "TodoPhase[]" },
 		"The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.",
 	),
+	GuardVerdict: doc(
+		{
+			outcome: doc(
+				"'allow' | 'deny' | 'ask'",
+				"`ask` hands the call to a person, or refuses it when nobody can be asked.",
+			),
+			source: doc(
+				"'model' | 'cache' | 'breaker' | 'timeout' | 'failure'",
+				"How the verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed closed; `breaker` is a denial limit.",
+			),
+			rationale: "string",
+			"risk?": "'low' | 'medium' | 'high' | 'critical'",
+			"authorization?": "'unknown' | 'low' | 'medium' | 'high'",
+			"model?": doc("string", "`provider/id` of the model that judged."),
+			durationMs: "number.integer",
+		},
+		"The reviewer's verdict on one tool call.",
+	),
+	GuardReviewEvent: doc(
+		{
+			type: "'guard_review'",
+			phase: "'start' | 'end'",
+			toolCallId: "string",
+			toolName: "string",
+			"verdict?": doc("GuardVerdict", "Present on `end`."),
+		},
+		"Brackets one guard review of a tool call (`tools.approvalMode: guard`).",
+	),
 	IrcMessageEvent: { type: "'irc_message'", message: "CustomMessage" },
 	NoticeEvent: { type: "'notice'", level: "NotifyType", message: "string", "source?": "string" },
 	ThinkingLevelChangedEvent: doc(
@@ -250,6 +278,7 @@ export const eventDefs = {
 			"TodoReminderEvent",
 			"TodoAutoClearEvent",
 			"TodoUpdatedEvent",
+			"GuardReviewEvent",
 			"IrcMessageEvent",
 			"NoticeEvent",
 			"ThinkingLevelChangedEvent",

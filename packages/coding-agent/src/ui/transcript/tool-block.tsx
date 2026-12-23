@@ -55,6 +55,7 @@ import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "../tools/contract";
+import { GUARD_BLOCKED_TITLE, type GuardState, guardBadge, guardBlockedView, guardMark, isGuardDeny } from "./guard";
 import { defaultPresenter } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
@@ -235,6 +236,7 @@ export class ToolCall {
 	readonly #streamPreview = signal<unknown>(undefined);
 	/** Unfolded as a job's thread. */
 	readonly #thread = signal<ToolThread | undefined>(undefined);
+	readonly #guard = signal<GuardState | undefined>(undefined);
 	/** A wait card's job whose output its console shows (its tile clicked). */
 	readonly #openJob = signal<string | undefined>(undefined);
 	/** The earlier waits and job output a wait card stands for ({@link setRun}). */
@@ -370,6 +372,8 @@ export class ToolCall {
 
 	#viewOf(): ToolView | undefined {
 		const state = this.state();
+		const review = this.#guard();
+		if (isGuardDeny(review)) return guardBlockedView(this.#summary(), review, state.expanded);
 		const args = this.#displayArgs();
 		const result = this.#result();
 		// A call skipped to service steering input never ran: the generic card says so.
@@ -522,6 +526,11 @@ export class ToolCall {
 	/** The user's "show images" setting. */
 	setShowImages(show: boolean): void {
 		this.#showImages.set(show);
+	}
+
+	/** The reviewer's state for this call: reviewing, its verdict, or none. */
+	setGuardState(review: GuardState | undefined): void {
+		this.#guard.set(review);
 	}
 
 	/** An extension transcript presenter's answer for this call. */
@@ -692,6 +701,12 @@ export class ToolCall {
 	 */
 	readonly activity = (): ToolActivity => {
 		const running = !this.#sealed() && (this.#result() === undefined || this.#partial());
+		const summary = this.#summary();
+		return summary.detail || !running ? summary : { ...summary, detail: "running" };
+	};
+
+	/** {@link activity} without the running state. */
+	#summary(): ToolActivity {
 		const args = this.#displayArgs();
 		let summary: ToolActivity | undefined;
 		try {
@@ -699,7 +714,7 @@ export class ToolCall {
 		} catch (error) {
 			this.#presenterFailed(error);
 		}
-		if (summary) return summary.detail || !running ? summary : { ...summary, detail: "running" };
+		if (summary) return summary;
 		if (args !== null && typeof args === "object") {
 			for (const key of ["command", "path", "input"] as const) {
 				const value = (args as Record<string, unknown>)[key];
@@ -707,8 +722,8 @@ export class ToolCall {
 					return { label: this.label, detail: value.split("\n", 1)[0] };
 			}
 		}
-		return running ? { label: this.label, detail: "running" } : { label: this.label };
-	};
+		return { label: this.label };
+	}
 
 	/** The call's status. */
 	readonly status = (): TspCardStatus => {
@@ -735,6 +750,7 @@ export class ToolCall {
 			shellTouched: this.#shellTouched,
 			shellPending: this.#shell ? this.#shellPending : undefined,
 			activityVisible: this.#activityVisible,
+			guard: this.#guard,
 			showImages: this.#showImages,
 			presentation: () => {
 				const presentation = this.#presentation();
@@ -761,6 +777,7 @@ interface ToolCallFacts {
 	readonly shellTouched: Accessor<number>;
 	readonly shellPending: Accessor<boolean> | undefined;
 	readonly activityVisible: Accessor<boolean>;
+	readonly guard: Accessor<GuardState | undefined>;
 	readonly showImages: Accessor<boolean>;
 	readonly presentation: Accessor<ToolPresentation>;
 	readonly activity: Accessor<ToolActivity>;
@@ -903,6 +920,8 @@ export interface ToolNodeInput {
 	readonly showImages?: boolean;
 	/** The result's image placeholders and the images they link to. */
 	readonly imageLinks?: readonly ImagePlaceholderLink[];
+	/** The reviewer's state for the call. */
+	readonly guard?: GuardState;
 }
 
 /** An image placeholder (`[Image: [image/png] 1x1]`) a look may draw, and the image it opens. */
@@ -983,6 +1002,9 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		: undefined;
 	const settled = status !== "pending" && status !== "running";
 	const tone: TspTone | undefined = input.interruptSkip ? "info" : view?.tone;
+	// A review whose end never arrived (the call was aborted under it) stops showing once the call is over.
+	const review = guardMark(input.guard);
+	const mark = review?.state === "reviewing" && !live ? undefined : review;
 	const inline = compact || view?.inline === true;
 	const concise = presentation === "concise" ? input.activityLine : undefined;
 	return {
@@ -1009,7 +1031,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 					command: head?.command,
 					href: head?.href,
 					meta: head?.meta,
-					badges: head?.badges,
+					badges: mark ? [...(head?.badges ?? []), guardBadge(mark)] : head?.badges,
 				}),
 		age: status === "running" ? (input.elapsedMs ?? 0) : undefined,
 		took: settled && input.elapsedMs !== undefined ? input.elapsedMs : undefined,
@@ -1036,6 +1058,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 			...(view?.inline ? { inline: true } : {}),
 			...(input.showImages === false ? { showImages: false } : {}),
 			...(input.imageLinks ? { imageLinks: input.imageLinks } : {}),
+			...(mark && !compact ? { guard: mark } : {}),
 		},
 	};
 }
@@ -1123,9 +1146,10 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			elapsedMs: state.elapsedMs,
 			sealedWithoutResult: facts.sealed() && (result === undefined || facts.partial()),
 			interruptSkip: result !== undefined && !facts.partial() && isInterruptSkip(result),
+			// Hidden tool activity still shows a call guard blocked: the user decides whether to allow it.
 			// A `wait` skipped for steering input waited for nothing: it leaves no card.
 			hidden:
-				!facts.activityVisible() ||
+				(!facts.activityVisible() && !isGuardDeny(facts.guard())) ||
 				(call.name === "wait" && result !== undefined && !facts.partial() && isInterruptSkip(result)),
 			presentation: facts.presentation(),
 			activity: facts.activity(),
@@ -1136,6 +1160,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			args: facts.args(),
 			showImages: facts.showImages(),
 			imageLinks: imageLinks(),
+			guard: facts.guard(),
 		});
 	});
 	// The block going away takes its inspector with it and ends a playing replay.
@@ -1252,12 +1277,17 @@ export function conciseActivityLine(call: ConciseCall): HubRecentLine {
 function conciseLine(call: ToolCall): HubRecentLine {
 	const status = ACTIVITY_STATUS[call.status()];
 	const result = call.facts.result();
+	const review = call.facts.guard();
 	return conciseActivityLine({
 		name: call.name,
 		args: call.facts.args(),
 		timestamp: call.calledAt,
 		status,
-		...(status === "error" && result ? { error: resultTextOnly(result) } : {}),
+		...(status === "error" && result
+			? {
+					error: isGuardDeny(review) ? `${GUARD_BLOCKED_TITLE}: ${review.rationale}` : resultTextOnly(result),
+				}
+			: {}),
 	});
 }
 

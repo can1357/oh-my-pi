@@ -1,6 +1,7 @@
 /** `always-ask-cached` grant keys shared by every path-based tool: one approved target, one key. */
 import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
+import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { approvalCacheKeyForPath } from "./approval-cache";
 import { resolveToCwd } from "./path-utils";
@@ -30,6 +31,19 @@ export function approvalTreeSearchKey(directoryKey: string): string {
 /** The folder key a tree key was minted from, or `undefined` when the key is not a tree key. */
 export function approvalTreeSearchFolderKey(key: string): string | undefined {
 	return key.startsWith(APPROVAL_TREE_SEARCH_PREFIX) ? key.slice(APPROVAL_TREE_SEARCH_PREFIX.length) : undefined;
+}
+
+/**
+ * Where a write to an internal-URL grant key lands: `sandbox` when its scheme keeps writes in the session's
+ * own sandbox (`local://…`), `elsewhere` for every other scheme (a vault, settings, a remote host).
+ * `undefined` when the key is no internal URL.
+ */
+export function approvalUrlWritePlacement(target: string): "sandbox" | "elsewhere" | undefined {
+	const router = InternalUrlRouter.instance();
+	const url = router.normalize(target);
+	if (!router.canHandle(url)) return undefined;
+	const scheme = extractUriScheme(url);
+	return scheme !== undefined && router.spec(scheme)?.write?.scope === "sandbox" ? "sandbox" : "elsewhere";
 }
 
 /** Whether a readable URL's host is public, so Ask and remember can leave it ungated. */

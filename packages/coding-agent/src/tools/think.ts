@@ -44,6 +44,7 @@ const thinkSchema = type({
 export class ThinkTool implements AgentTool<typeof thinkSchema, { recorded: true }> {
 	readonly name = "think";
 	readonly approval = "read" as const;
+	readonly isLocalRead = true;
 	readonly label = "Think";
 	readonly summary = "Record private scratchpad thoughts";
 	readonly description = "private scratchpad; not shown to user";

@@ -380,6 +380,7 @@ async function probeRustupProxy(command: string, signal: AbortSignal | undefined
 
 export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Theme> {
 	readonly name = "lsp";
+	readonly isLocalRead = true;
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawAction = (args as Partial<LspParams>).action;
 		const action = typeof rawAction === "string" ? rawAction.toLowerCase() : "";

@@ -16,18 +16,20 @@ export interface ApprovalCall {
 	readonly cwd: string;
 	/** True when `args` hides a named secret, so calls that differ only in it look the same. */
 	readonly masked: boolean;
+	/** Files this call may change, omitted when the arguments hide a named secret. */
+	readonly targets?: readonly string[];
 }
 
 /**
  * What a reviewer concluded about one approval. `ask` hands the call to a person, or refuses it where nobody
  * can be asked. `via` says how the reviewer got there: a `model` judged the call, a `cache`d verdict repeated,
  * the operator allowed it once, a denial `limit` was reached, the user's input `changed` under the review, or
- * the review ended in a `failure`. A reviewer that did not judge can only ask.
+ * the review ended in a `timeout` or another `failure`. A reviewer that did not judge can only ask.
  */
 export type ApprovalReview = Readonly<
 	| { decision: "allow"; via: "model" | "cache" | "allow-once"; reason: string }
 	| { decision: "deny"; via: "model" | "cache"; reason: string }
-	| { decision: "ask"; via: "model" | "limit" | "changed" | "failure"; reason: string }
+	| { decision: "ask"; via: "model" | "limit" | "changed" | "timeout" | "failure"; reason: string }
 >;
 
 declare const reviewable: unique symbol;
@@ -38,6 +40,8 @@ export type ReviewableApproval = Readonly<ApprovalRequestSubject & { tier: ToolT
 
 export interface ApprovalReviewer {
 	readonly mode: ApprovalMode;
+	/** Instruction files loaded by this session, including their imports. */
+	instructionFiles?(): readonly string[];
 	/**
 	 * Judge `request` without changing any state, and return the commit that applies the result (a cache
 	 * entry, a denial count, a spent allowance) and reports it. The broker calls the commit once,
@@ -50,6 +54,11 @@ export interface ApprovalReviewer {
 		prompt: ExtensionApprovalPrompt,
 		signal: AbortSignal,
 	): Promise<() => ApprovalReview>;
+	/**
+	 * Review calls again after a denial `limit` handed one over: the user approved it, or it was refused
+	 * because nobody could be asked.
+	 */
+	limitLifted?(): void;
 }
 
 export function isReviewableApproval(
@@ -73,7 +82,8 @@ export function reviewRefusal(toolName: string, outcome: ApprovalOutcome, hasUI:
 	if (outcome.answer !== "deny" || !outcome.review) return undefined;
 	const denied = outcome.by === "reviewer";
 	if (!denied && hasUI) return undefined;
-	return prompt.render(refusalTemplate, { denied, tool: toolName, reason: outcome.review.reason }).trim();
+	const { reason, via } = outcome.review;
+	return prompt.render(refusalTemplate, { denied, timedOut: via === "timeout", tool: toolName, reason }).trim();
 }
 
 export function approvalPromptText(prompt: Pick<ExtensionApprovalPrompt, "full" | "review">): string {

@@ -101,6 +101,7 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 		const parked = AgentRegistry.global().get(id);
 		if (parked?.status !== "parked") throw new Error(`Expected ${id} parked, got ${parked?.status}`);
 		const owner = {
+			guardDelegation: () => undefined,
 			sessionManager: {
 				getCwd: () => cwd,
 				getArtifactManager: () => undefined,

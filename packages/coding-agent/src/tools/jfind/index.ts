@@ -24,7 +24,7 @@ import {
 import findDescription from "../../prompts/tools/find.md" with { type: "text" };
 import { SPOTLIGHT_ENTRY } from "../../spotlight/types";
 import type { ToolSession } from "..";
-import { resolveToolTier } from "../approval";
+import { isLocalSearch, resolveToolTier } from "../approval";
 import {
 	formatPathRelativeToCwd,
 	normalizePathLikeInput,
@@ -86,6 +86,7 @@ export function findHintVisible(session: ToolSession): boolean {
 export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly name = "find";
 	readonly approval = searchPathTier;
+	readonly isLocalRead = isLocalSearch;
 	/** `always-ask-cached` keys: the tree (or file) it searches, as `grep` reports one. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const root = (args as { path?: string } | null | undefined)?.path;

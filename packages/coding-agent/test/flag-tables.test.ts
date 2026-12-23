@@ -87,6 +87,7 @@ describe("--tools", () => {
 describe("enum validation", () => {
 	it.each([
 		["--approval-mode", "approvalMode", "yolo", "sometimes"],
+		["--approval-mode", "approvalMode", "guard", "sometimes"],
 		["--mode", "mode", "json", "bogus"],
 		["--output-schema-mode", "outputSchemaMode", "strict", "lenient"],
 	] as const)("reports invalid %s instead of silently choosing a default", (flag, key, good, bad) => {

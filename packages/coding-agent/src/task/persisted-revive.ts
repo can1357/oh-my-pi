@@ -24,6 +24,7 @@ import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { GuardDelegation } from "../guard/context";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -42,6 +43,7 @@ import {
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
+	guardSubagentSettings,
 	createSubagentSettings,
 	followMCPTools,
 	MEMORY_OFF_SETTINGS,
@@ -107,6 +109,8 @@ export interface PersistedReviveSpec {
 	readonly root: AgentSessionHandle;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
+	/** The root's current delegation, captured when the subagent is revived. */
+	readonly guardDelegation: GuardDelegation | undefined;
 	/**
 	 * {@link root}'s live extension-root policy, which revived agents inherit: a main-thread
 	 * function a worker calls synchronously, and the mirror of a worker-homed revival evaluates on main.
@@ -232,6 +236,7 @@ export function createPersistedSubagentReviverFactory(
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
+				guardDelegation: ctx.session.guardDelegation(),
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
 				costGate: ctx.session.costGate,
@@ -405,6 +410,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// createSubagentSettings default).
 	const subagentSettings = createSubagentSettings(spec.settings, {
 		...subagentLspWritethroughSettings(spec.settings),
+		...guardSubagentSettings(spec.guardDelegation),
 		...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 		...(init.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 		...(init.advisor
@@ -498,6 +504,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
+			guardDelegation: spec.guardDelegation,
 			sessionManager: reopened,
 			agentId: ref.id,
 			agentDisplayName: ref.displayName,

@@ -198,8 +198,7 @@ async function approvePreludeInvocation(
 	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
 		context.context ?? (settings ? { settings } : undefined),
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
+	const subject = { name: definition.name, approval: definition.approval, sourceInfo: { source: "prelude" } };
 	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
 	const resolved = resolveApproval(
 		subject,
@@ -249,6 +248,11 @@ async function approvePreludeInvocation(
 	if (refusal !== undefined) throw new Error(refusal);
 	const { answer, by } = outcome;
 	if (!ui && by !== "reviewer") {
+		if (mode === "guard") {
+			throw new Error(
+				`Eval prelude "${definition.name}" needs a person's approval, but no interactive UI is available.`,
+			);
+		}
 		throw new Error(
 			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
