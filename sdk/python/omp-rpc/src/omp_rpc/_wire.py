@@ -4089,10 +4089,23 @@ class WireClient:
         return required(expect_object(self._command("live_mute", params), "live_mute"), "muted", decode_bool, "live_mute")
 
     def dictation_start(self, capture_id: str) -> None:
-        """Start draft-only speech-to-text; resolves once the microphone is recording."""
+        """Start draft-only speech-to-text from the host microphone; resolves once the microphone is recording."""
         params: dict[str, object] = {}
         params["captureId"] = capture_id
         self._command("dictation_start", params, timeout=600)
+
+    def dictation_start_client(self, capture_id: str) -> None:
+        """Start draft-only speech-to-text for client-streamed audio; resolves once the capture is ready. The host microphone stays closed; feed PCM with dictation_audio."""
+        params: dict[str, object] = {}
+        params["captureId"] = capture_id
+        self._command("dictation_start_client", params, timeout=600)
+
+    def dictation_audio(self, capture_id: str, data: str) -> None:
+        """Feed a client dictation capture base64 16-bit little-endian PCM, 16 kHz mono."""
+        params: dict[str, object] = {}
+        params["captureId"] = capture_id
+        params["data"] = data
+        self._command("dictation_audio", params)
 
     def dictation_stop(self) -> str:
         """Stop and flush draft-only dictation, returning the accumulated text."""

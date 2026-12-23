@@ -6009,6 +6009,19 @@ pub struct DictationStartParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationStartClientParams {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationAudioParams {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
+	pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictationStopResult {
 	pub text: String,
 }
@@ -7416,7 +7429,7 @@ impl Command for LiveMuteCommand {
 	}
 }
 
-/// Start draft-only speech-to-text; resolves once the microphone is recording.
+/// Start draft-only speech-to-text from the host microphone; resolves once the microphone is recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictationStartCommand {
 	#[serde(rename = "captureId")]
@@ -7426,6 +7439,43 @@ pub struct DictationStartCommand {
 impl Command for DictationStartCommand {
 	const NAME: &'static str = "dictation_start";
 	const TIMEOUT_MS: Option<u64> = Some(600000);
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Start draft-only speech-to-text for client-streamed audio; resolves once the capture is ready. The host microphone stays closed; feed PCM with dictation_audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationStartClientCommand {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
+}
+
+impl Command for DictationStartClientCommand {
+	const NAME: &'static str = "dictation_start_client";
+	const TIMEOUT_MS: Option<u64> = Some(600000);
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Feed a client dictation capture base64 16-bit little-endian PCM, 16 kHz mono.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DictationAudioCommand {
+	#[serde(rename = "captureId")]
+	pub capture_id: String,
+	pub data: String,
+}
+
+impl Command for DictationAudioCommand {
+	const NAME: &'static str = "dictation_audio";
+	const TIMEOUT_MS: Option<u64> = None;
 	type Output = ();
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {

@@ -1711,18 +1711,26 @@ passed through unchanged, so set it to a voice the server accepts.
 
 ## Dictation Sub-Protocol
 
-Draft-only dictation captures from the machine's microphone using the session's
-configured `modelRoles.dictation` speech-to-text engine and `stt.language`.
-It requires `stt.enabled: true`; when disabled, start fails before opening the
-microphone or initializing a speech model. It does not submit a prompt,
-interpret speech submit triggers, or play audio.
-Live voice and dictation are mutually exclusive, including while either starts
-or stops.
+Draft-only dictation captures — from the machine's microphone, or from audio a
+client streams — using the session's configured `modelRoles.dictation`
+speech-to-text engine and `stt.language`. It requires `stt.enabled: true`; when
+disabled, start fails before opening the microphone or initializing a speech
+model. It does not submit a prompt, interpret speech submit triggers, or play
+audio. Live voice and dictation are mutually exclusive, including while either
+starts or stops.
 
-- `{ id?, type: "dictation_start", captureId: string }` starts a capture and responds when recording. `captureId` must be a non-blank string of at most 128 UTF-16 code units; the host must choose a unique ID for each capture.
-- `{ id?, type: "dictation_stop" }` stops the microphone and flushes transcription, then responds with `data: { text: string }`. With no capture it succeeds with empty text. A failure returns an error response.
+- `{ id?, type: "dictation_start", captureId: string }` starts a capture from the host's microphone and responds when recording. `captureId` must be a non-blank string of at most 128 UTF-16 code units; the host must choose a unique ID for each capture.
+- `{ id?, type: "dictation_start_client", captureId: string }` starts a capture fed by the client and responds when ready to accept audio; the host's microphone stays closed. Older servers reject this command instead of opening a microphone capture.
+- `{ id?, type: "dictation_audio", captureId: string, data: string }` feeds one chunk of base64-encoded 16-bit little-endian PCM (16 kHz, mono) to a client capture and responds once the chunk is accepted for transcription. It fails when no capture with that ID is active, when the capture records the host's microphone, when the capture is not recording, when the data is not valid base64, when the decoded byte length is odd, or when the chunk exceeds 64 KiB decoded; a chunk over that limit or a capture exceeding its 10 MiB decoded budget ends the capture with an error. A failed local speech engine ends the capture with a `dictation_end` error and rejects further audio; success means acceptance for transcription, not engine delivery.
+- `{ id?, type: "dictation_stop" }` stops the capture and flushes transcription, then responds with `data: { text: string }`. With no capture it succeeds with empty text. A failure returns an error response.
 
-Bundled clients allow 600 seconds for both dictation commands: start may need to download and load a cold speech model, and stop may need to finish a slow local or cloud transcription flush. The TypeScript `RpcClient.dictationStart(captureId, timeoutMs)` and `RpcClient.dictationStop(timeoutMs)` accept caller-selected deadlines in milliseconds. A client timeout only stops waiting; it does not cancel the server operation. Send `dictation_stop` (or call `dictationStop()`) to cancel a pending start or stop an active capture, and keep the `dictation_end` subscription active to receive a flush result that arrives after a request deadline.
+Client audio rules for `dictation_start_client` captures: send `dictation_audio`
+only after `dictation_start_client` responded — the capture is ready only then —
+and treat audio after `dictation_stop` as an error. Keep each chunk small, about
+a quarter to one second of audio and at most 64 KiB decoded; a capture accepts
+at most 10 MiB decoded.
+
+Bundled clients allow 600 seconds for both dictation commands: start may need to download and load a cold speech model, and stop may need to finish a slow local or cloud transcription flush. The TypeScript `RpcClient.dictationStart(captureId, timeoutMs)`, `RpcClient.dictationStartClient(captureId, timeoutMs)` and `RpcClient.dictationStop(timeoutMs)` accept caller-selected deadlines in milliseconds; `RpcClient.dictationAudio(captureId, pcm)` base64-encodes `pcm` and sends `dictation_audio`. A client timeout only stops waiting; it does not cancel the server operation. Send `dictation_stop` (or call `dictationStop()`) to cancel a pending start or stop an active capture, and keep the `dictation_end` subscription active to receive a flush result that arrives after a request deadline.
 
 Stop can be sent while start is pending: it cancels the start, waits for the
 microphone to close, and causes the pending start to fail. The terminal frame
@@ -1967,7 +1975,7 @@ Current helper characteristics:
 - Exposes `onPromptResult()`, `onSessionSettled()`, command-availability and subagent listeners, plus extension UI requests
 - Supports host-owned custom tools via `setCustomTools()` and automatic handling of `host_tool_call` / `host_tool_cancel`
 - Drives live voice sessions with `liveStart()`, `liveStop()`, `liveMute()`, and delivers live frames through `onLive()`
-- Drives draft-only speech input with `dictationStart(captureId)`, `dictationStop()`, and `onDictation()`
+- Drives draft-only speech input with `dictationStart(captureId, timeoutMs)`, `dictationStartClient(captureId, timeoutMs)`, `dictationAudio(captureId, pcm)`, `dictationStop()`, and `onDictation()`
 - `promptAndWait()` waits for that prompt's result (or synchronous local completion); `waitForSettled()` also waits for session quiescence. `waitForIdle()` and `collectEvents()` stop at the next `agent_end`, including a non-terminal one, and are not settle barriers.
 - Wraps common protocol commands including OAuth `getLoginProviders()` / `login(...)` and `getLogoutAccounts(...)` / `logout(...)`; use raw protocol frames for unwrapped surfaces such as host-URI registration or delta-only message updates.
 

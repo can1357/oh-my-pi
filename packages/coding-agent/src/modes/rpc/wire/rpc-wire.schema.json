@@ -398,12 +398,34 @@
 			},
 			{
 				"name": "dictation_start",
-				"doc": "Start draft-only speech-to-text; resolves once the microphone is recording.",
+				"doc": "Start draft-only speech-to-text from the host microphone; resolves once the microphone is recording.",
 				"params": "DictationStartParams",
 				"result": null,
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": 600000,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "dictation_start_client",
+				"doc": "Start draft-only speech-to-text for client-streamed audio; resolves once the capture is ready. The host microphone stays closed; feed PCM with dictation_audio.",
+				"params": "DictationStartClientParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": 600000,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "dictation_audio",
+				"doc": "Feed a client dictation capture base64 16-bit little-endian PCM, 16 kHz mono.",
+				"params": "DictationAudioParams",
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
 			},
@@ -7453,6 +7475,32 @@
 			},
 			"required": [
 				"captureId"
+			]
+		},
+		"DictationStartClientParams": {
+			"type": "object",
+			"properties": {
+				"captureId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"captureId"
+			]
+		},
+		"DictationAudioParams": {
+			"type": "object",
+			"properties": {
+				"captureId": {
+					"type": "string"
+				},
+				"data": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"captureId",
+				"data"
 			]
 		},
 		"DictationStopResult": {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC dictation can transcribe audio the client sends: `dictation_start_client` starts a capture fed by `dictation_audio` (base64 16-bit little-endian PCM at 16 kHz mono, up to 64 KiB per chunk and 10 MiB per capture), so a remote client (a browser on a phone) dictates through omp's own speech engine, `modelRoles.dictation` and `stt.language` ([#23165](https://github.com/can1357/oh-my-pi/pull/23165) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

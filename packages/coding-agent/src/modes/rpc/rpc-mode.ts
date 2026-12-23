@@ -520,8 +520,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * while a shell command runs, or `abort` (and `steer`/`follow_up`/`get_state`)
  * while a `prompt` or `steer_subagent` is still admitting. `predict_word` is
  * backgrounded too, so a cold prediction engine never stalls the command queue
- * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
- * connected or recording, so they are backgrounded and their stop commands can cancel them.
+ * behind a keystroke. `live_start`, `live_connect`, `dictation_start` and `dictation_start_client`
+ * respond only once connected or recording, so they are backgrounded and their stop commands can cancel them.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
  * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
  * Response correlation is preserved via each command's `id`; ordering across
@@ -559,6 +559,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "resume" ||
 		command.type === "abort_and_deliver_queue" ||
 		command.type === "dictation_start" ||
+		command.type === "dictation_start_client" ||
 		command.type === "follow_up" ||
 		command.type === "steer_subagent" ||
 		command.type === "handoff"
@@ -3019,6 +3020,30 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return error(id, "dictation_start", "Speech-to-text is disabled. Enable it in settings: stt.enabled");
 				await dictationBridge.start(command.captureId);
 				return success(id, "dictation_start");
+			}
+
+			case "dictation_start_client": {
+				if (liveBridge.active)
+					return error(id, "dictation_start_client", "End live voice before starting dictation");
+				if (sessionChangesInProgress > 0 || shutdownState.requested)
+					return error(id, "dictation_start_client", "Session is changing or shutting down");
+				if (!cfgSttEnabled.get(session.settings))
+					return error(
+						id,
+						"dictation_start_client",
+						"Speech-to-text is disabled. Enable it in settings: stt.enabled",
+					);
+				await dictationBridge.start(command.captureId, "client");
+				return success(id, "dictation_start_client");
+			}
+
+			case "dictation_audio": {
+				try {
+					dictationBridge.audio(command.captureId, command.data);
+					return success(id, "dictation_audio");
+				} catch (err) {
+					return error(id, "dictation_audio", err instanceof Error ? err.message : String(err));
+				}
 			}
 
 			case "dictation_stop": {

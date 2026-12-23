@@ -9057,9 +9057,30 @@ type DictationStartCommand struct {
 	CaptureID string `json:"captureId"`
 }
 
-// DictationStart sends "dictation_start": Start draft-only speech-to-text; resolves once the microphone is recording.
+// DictationStart sends "dictation_start": Start draft-only speech-to-text from the host microphone; resolves once the microphone is recording.
 func (c Commands) DictationStart(ctx context.Context, p DictationStartCommand) error {
 	return c.call(ctx, "dictation_start", p, 600*time.Second, nil)
+}
+
+// DictationStartClientCommand holds the parameters of "dictation_start_client".
+type DictationStartClientCommand struct {
+	CaptureID string `json:"captureId"`
+}
+
+// DictationStartClient sends "dictation_start_client": Start draft-only speech-to-text for client-streamed audio; resolves once the capture is ready. The host microphone stays closed; feed PCM with dictation_audio.
+func (c Commands) DictationStartClient(ctx context.Context, p DictationStartClientCommand) error {
+	return c.call(ctx, "dictation_start_client", p, 600*time.Second, nil)
+}
+
+// DictationAudioCommand holds the parameters of "dictation_audio".
+type DictationAudioCommand struct {
+	CaptureID string `json:"captureId"`
+	Data      string `json:"data"`
+}
+
+// DictationAudio sends "dictation_audio": Feed a client dictation capture base64 16-bit little-endian PCM, 16 kHz mono.
+func (c Commands) DictationAudio(ctx context.Context, p DictationAudioCommand) error {
+	return c.call(ctx, "dictation_audio", p, 0, nil)
 }
 
 // DictationStop sends "dictation_stop": Stop and flush draft-only dictation, returning the accumulated text.

@@ -1986,6 +1986,15 @@ export interface DictationStartParams {
 	captureId: string;
 }
 
+export interface DictationStartClientParams {
+	captureId: string;
+}
+
+export interface DictationAudioParams {
+	captureId: string;
+	data: string;
+}
+
 export interface DictationStopResult {
 	text: string;
 }
@@ -2234,6 +2243,8 @@ export interface RpcWireCommands {
 	live_stop: { params: undefined; result: undefined };
 	live_mute: { params: LiveMuteParams; result: LiveMuteResult };
 	dictation_start: { params: DictationStartParams; result: undefined };
+	dictation_start_client: { params: DictationStartClientParams; result: undefined };
+	dictation_audio: { params: DictationAudioParams; result: undefined };
 	dictation_stop: { params: undefined; result: DictationStopResult };
 	set_model: { params: SetModelParams; result: ModelInfo };
 	cycle_model: { params: undefined; result: ModelCycleResult | null };
