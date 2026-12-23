@@ -63,11 +63,21 @@ describe("SEC EDGAR full-text search provider", () => {
 			"https://efts.sec.gov/LATEST/search-index",
 		]);
 		expect(Object.fromEntries(capture.requests[0]!.url.searchParams)).toEqual({
-			q: '"going concern" (bitcoin OR ethereum) -lithium mining',
+			q: '"going concern" bitcoin OR ethereum -lithium mining',
 			dateRange: "custom",
 			startdt: "2026-01-01",
 			enddt: "2026-06-30",
 		});
+	});
+
+	it("sends OR alternatives without parentheses, which EDGAR would require as text next to a phrase", async () => {
+		const capture = captureFetch();
+
+		await searchSecEdgar(
+			makeParams('("going concern" OR "substantial doubt") site:sec.gov/Archives', capture.fetchMock),
+		);
+
+		expect(capture.requests[0]!.url.searchParams.get("q")).toBe('"going concern" OR "substantial doubt"');
 	});
 
 	it("bounds filing dates by recency when the query has no date directive", async () => {

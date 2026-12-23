@@ -24,8 +24,12 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** EDGAR full-text search parses quoted phrases, `-exclusions`, and `OR`. */
-const EDGAR_QUERY_SYNTAX: QuerySyntax = { phrases: true, negation: true, or: true };
+/**
+ * EDGAR full-text search parses quoted phrases, `-exclusions`, and `OR`, but
+ * has no grouping: a parenthesis next to a quoted phrase is a required term of
+ * its own. All `OR` operands of a query form one any-of list.
+ */
+const EDGAR_QUERY_SYNTAX: QuerySyntax = { phrases: true, negation: true, or: "ungrouped" };
 
 /** One hit of the full-text search API, as far as omp reads it. */
 interface EdgarHit {

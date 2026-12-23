@@ -96,8 +96,12 @@ export interface QuerySyntax {
 	phrases?: boolean;
 	/** Emit `-term` exclusions (negated terms are dropped otherwise). */
 	negation?: boolean;
-	/** Emit `OR` between alternatives (groups are flattened to keywords otherwise). */
-	or?: boolean;
+	/**
+	 * Emit `OR` between alternatives (groups are flattened to keywords
+	 * otherwise). `"ungrouped"` leaves out the parentheses around a group, for
+	 * engines that read them as search text.
+	 */
+	or?: boolean | "ungrouped";
 	/** Emit `site:`/`-site:`. */
 	site?: boolean;
 	/** Emit `inurl:`/`-inurl:`. */
@@ -593,8 +597,8 @@ function renderTerms(terms: readonly QueryTerm[], syntax: QuerySyntax): string {
 				if (rendered) members.push(rendered);
 			}
 			i = j - 1;
-			if (members.length > 1) parts.push(`(${members.join(" OR ")})`);
-			else if (members.length === 1) parts.push(members[0]);
+			const group = members.join(" OR ");
+			if (group) parts.push(members.length > 1 && syntax.or !== "ungrouped" ? `(${group})` : group);
 			continue;
 		}
 		const rendered = renderTerm(term, syntax);
