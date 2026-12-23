@@ -97,6 +97,22 @@ describe("openai-completions compatibility", () => {
 		},
 	);
 
+	// Bundled rows carry baked compat, so a rule change reaches them only once models.json is regenerated.
+	it.each(["mistral-5-nano", "mistral-5-flash"])("omits temperature for bundled %s", async id => {
+		const model = getBundledModel<"openai-completions">("mistral", id);
+		const fetch = recordingFetch(deltaStream([{ content: "ok" }]));
+		await streamSimple(model, userContext(), {
+			apiKey: "test-key",
+			reasoning: Effort.Low,
+			temperature: 0,
+			topP: 0.8,
+			fetch,
+		}).result();
+
+		expect(fetch.bodies[0]).toMatchObject({ model: id, reasoning_effort: "low", top_p: 0.8 });
+		expect(fetch.bodies[0]).not.toHaveProperty("temperature");
+	});
+
 	it("still sends temperature to Mistral Small", async () => {
 		const model = buildModel({ ...mistralSmallLatest, compat: mistralSmallLatest.compatConfig });
 		expect(await capturePayload(model, undefined, { temperature: 0 })).toHaveProperty("temperature", 0);
