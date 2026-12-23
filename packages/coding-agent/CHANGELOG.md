@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/live` on Stencil Cloud now says when `live.voice` names a Codex-only voice such as `breeze` and how to pick another, instead of failing with `upstream_unavailable`; switching a running call to it keeps the call going ([#24023](https://github.com/can1357/oh-my-pi/issues/24023)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

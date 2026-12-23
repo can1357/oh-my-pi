@@ -30,7 +30,7 @@ import {
 	toPublicLiveMessage,
 } from "./public-protocol";
 import { cfgLiveApiKey, cfgLiveEndpoint, type LiveProviderChoice } from "./settings";
-import { type LiveVoice, matchLiveVoice } from "./voices";
+import { assertStencilVoice, type LiveVoice, matchLiveVoice } from "./voices";
 
 const SIGNALING_URL = `${CODEX_BASE_URL}/codex/realtime/calls?intent=quicksilver&architecture=avas`;
 /** The account's live voices, as the Codex voice picker lists them. */
@@ -204,8 +204,8 @@ export interface LiveTransportOptions {
 	instructions: string;
 	/**
 	 * Voice id or display name; unset uses the account's selected voice. Codex resolves it against the
-	 * account's voice list, failing the connect when it names no voice there; Stencil Cloud and a custom
-	 * endpoint get it as is.
+	 * account's voice list, failing the connect when it names no voice there; Stencil Cloud gets it as is
+	 * unless it is a Codex voice, which fails the connect; a custom endpoint gets it as is.
 	 */
 	voice?: string;
 	/** Earlier conversation the session starts with. */
@@ -511,6 +511,7 @@ export class LiveTransport implements LiveCall {
 	 */
 	async #startStencil(offer: string): Promise<string> {
 		this.#voice = this.#options.voice?.trim() || undefined;
+		assertStencilVoice(this.#voice);
 		const headers = await stencilSocketHeaders(this.#options.authStorage, this.#options.sessionId);
 		this.#options.signal?.throwIfAborted();
 		const start = buildStencilSessionStart(this.#options.instructions, offer, {

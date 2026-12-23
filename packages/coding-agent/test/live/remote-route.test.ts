@@ -267,14 +267,19 @@ function assistant(text: string): AssistantMessage {
 }
 
 /** A call whose transports and remote viewer are fakes; each transport records its options and sends. */
-async function startRoutedCall(host: HostAudioDevices, history: AgentMessage[] = []) {
-	const call = routedCall(host, history);
+async function startRoutedCall(host: HostAudioDevices, history: AgentMessage[] = [], voice?: string) {
+	const call = routedCall(host, history, undefined, voice);
 	await call.controller.start();
 	return call;
 }
 
 /** {@link startRoutedCall} before `start`, optionally over another remote audio service. */
-function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remoteAudio?: RemoteAudioEndpoints) {
+function routedCall(
+	host: HostAudioDevices,
+	history: AgentMessage[] = [],
+	remoteAudio?: RemoteAudioEndpoints,
+	voice?: string,
+) {
 	const entries: {
 		type: string;
 		data: {
@@ -362,6 +367,7 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 		} as unknown as LiveSessionControllerOptions["session"],
 		extractAssistantText: message => message.content.map(block => (block.type === "text" ? block.text : "")).join(""),
 		remoteAudio: remoteAudio ?? remote,
+		voice,
 		hostDevices: () => host,
 		callbacks: {
 			onPhase: () => {},
@@ -465,6 +471,16 @@ describe("live media routes", () => {
 	test("a call on a remote viewer refuses Grok Voice and goes on", async () => {
 		const call = await startRoutedCall(HOST);
 		await expect(call.controller.switchModel("xai/grok-voice-3.0")).rejects.toThrow("live.model");
+		expect(call.controller.voiceModel).toBe("gpt-live-1.1-codex");
+		expect(call.transports).toHaveLength(1);
+		expect(call.closed).toEqual([]);
+		expect(call.terminal()).toBeUndefined();
+		await call.controller.stop();
+	});
+
+	test("a call with a Codex voice refuses GPT-Live on Stencil Cloud and goes on", async () => {
+		const call = await startRoutedCall(HOST, [], "breeze");
+		await expect(call.controller.switchModel("openai/gpt-live-1.1")).rejects.toThrow("Codex voice");
 		expect(call.controller.voiceModel).toBe("gpt-live-1.1-codex");
 		expect(call.transports).toHaveLength(1);
 		expect(call.closed).toEqual([]);

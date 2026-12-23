@@ -31,10 +31,18 @@ export const LIVE_VOICE_OPTIONS = [
 	{ value: "arrullo", label: "Arrullo" },
 ] as const;
 
+/** OpenAI's list of the voices its public GPT-Live, which Stencil Cloud runs, takes. */
+const PUBLIC_VOICES_URL = "https://developers.openai.com/api/docs/guides/live-conversations#voice-options";
+
 /** One voice of the account's Codex voice list: the session id and the name Codex shows. */
 export interface LiveVoice {
 	voice: string;
 	name: string;
+}
+
+/** Whether two voice ids or names are the same, ignoring case and accents. */
+function sameVoice(a: string, b: string): boolean {
+	return a.localeCompare(b, undefined, { sensitivity: "base" }) === 0;
 }
 
 /**
@@ -44,13 +52,29 @@ export interface LiveVoice {
  */
 export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]): string {
 	const wanted = requested.trim();
-	const same = (candidate: string) => candidate.localeCompare(wanted, undefined, { sensitivity: "base" }) === 0;
-	const match = voices.find(entry => same(entry.voice)) ?? voices.find(entry => same(entry.name));
+	const match =
+		voices.find(entry => sameVoice(entry.voice, wanted)) ?? voices.find(entry => sameVoice(entry.name, wanted));
 	if (match) return match.voice;
 	const available = voices.map(entry =>
-		entry.name.localeCompare(entry.voice, undefined, { sensitivity: "base" }) === 0
-			? entry.name
-			: `${entry.name} (${entry.voice})`,
+		sameVoice(entry.name, entry.voice) ? entry.name : `${entry.name} (${entry.voice})`,
 	);
 	throw new Error(`Live voice "${wanted}" is not available. Available voices: ${available.join(", ")}.`);
+}
+
+/**
+ * Throws when `requested` is a Codex voice (an id or name of {@link LIVE_VOICE_OPTIONS}), none of which
+ * GPT-Live on Stencil Cloud has: Cloud would only report that the session did not open. Any other name
+ * passes, so voices OpenAI adds work without an update.
+ */
+export function assertStencilVoice(requested: string | undefined): void {
+	const wanted = requested?.trim();
+	if (
+		!wanted ||
+		!LIVE_VOICE_OPTIONS.some(({ value, label }) => sameVoice(value, wanted) || sameVoice(label, wanted))
+	) {
+		return;
+	}
+	throw new Error(
+		`Live voice "${wanted}" is a Codex voice, which Stencil Cloud does not have. Unset live.voice for marin, or set it to a voice listed at ${PUBLIC_VOICES_URL}`,
+	);
 }

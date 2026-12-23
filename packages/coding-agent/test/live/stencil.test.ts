@@ -209,13 +209,13 @@ function stencilCloud(onEvent: (event: CloudEvent, socket: Bun.ServerWebSocket<u
 	return { server, upgrades, received };
 }
 
-function stencilTransport(onEvent: (event: LiveServerEvent) => void = () => {}): LiveTransport {
+function stencilTransport(onEvent: (event: LiveServerEvent) => void = () => {}, voice = "marin"): LiveTransport {
 	return new LiveTransport({
 		authStorage: {} as AuthStorage,
 		provider: "stencil",
 		sessionId: "s1",
 		instructions: "Be brief.",
-		voice: "marin",
+		voice,
 		initialItems: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Earlier." }] }],
 		sdpOffer: "v=0 offer",
 		callbacks: { onEvent, onLevels: () => {} },
@@ -368,6 +368,35 @@ describe("live transport on Stencil Cloud", () => {
 			);
 		} finally {
 			await transport.close();
+			cloud.server.stop(true);
+		}
+	});
+
+	test("a Codex voice, by id or name, fails before reaching Cloud; other names pass", async () => {
+		const cloud = stencilCloud((event, socket) => {
+			if (event.type !== "session.start") return;
+			socket.send(
+				JSON.stringify({
+					type: "session.created",
+					session: { id: "live_1" },
+					transport: { type: "webrtc", sdp: "v=0 answer" },
+				}),
+			);
+		});
+		try {
+			for (const voice of ["breeze", " Sol "]) {
+				const transport = stencilTransport(undefined, voice);
+				await expect(transport.connect()).rejects.toThrow(`Live voice "${voice.trim()}" is a Codex voice`);
+				await transport.close();
+			}
+			expect(cloud.upgrades).toHaveLength(0);
+
+			// A voice omp does not know, as OpenAI may add one, is Cloud's to judge.
+			const transport = stencilTransport(undefined, "newvoice");
+			await transport.connect();
+			expect(cloud.received[0]).toMatchObject({ session: { audio: { output: { voice: "newvoice" } } } });
+			await transport.close();
+		} finally {
 			cloud.server.stop(true);
 		}
 	});

@@ -50,8 +50,10 @@ import {
 	resolveLiveProvider,
 } from "./transport";
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
+import { STENCIL_LIVE_MODEL } from "./public-protocol";
 import { STENCIL_VOICE_MODEL } from "./voice-protocol";
 import { VoiceTransport, type VoiceTransportOptions } from "./voice-transport";
+import { assertStencilVoice } from "./voices";
 
 /** Why a call on a voice model refuses audio elsewhere: only the WebRTC models reach a viewer's devices. */
 const HOST_AUDIO_ONLY =
@@ -474,7 +476,7 @@ export class LiveSessionController {
 	 * Continues the call on voice model `model` (and its service) by {@link #reconnect}ing.
 	 *
 	 * Rejects, the call going on, while the call still connects, on a custom endpoint, or when `model` cannot
-	 * use the call's route or offline mode does not reach it; a failed reconnect ends the call.
+	 * use the call's route or voice or offline mode does not reach it; a failed reconnect ends the call.
 	 */
 	switchModel(model: LiveVoiceModel): Promise<void> {
 		return this.#reconnect({ model }, "switch");
@@ -503,6 +505,7 @@ export class LiveSessionController {
 			const model = to.model ?? this.#voiceModel;
 			if (!route) throw new Error("This live call is still connecting");
 			if (model === STENCIL_VOICE_MODEL && route.kind === "remote") throw new Error(HOST_AUDIO_ONLY);
+			if (model === STENCIL_LIVE_MODEL) assertStencilVoice(this.#voice);
 			this.#assertProviderAllowed(model);
 			replacing = true;
 			this.#reconnecting = true;
