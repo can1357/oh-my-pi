@@ -50,6 +50,7 @@ describe("ModelsConfigSchema compat overrides", () => {
 		["supportsConfigurationUpdate", "openai-responses", "provider"],
 		["stripImageInput", "openai-completions", "model"],
 		["neutralizeDeepseekSpecialTokens", "openai-completions", "model"],
+		["encryptedReasoningTrace", "openai-completions", "model"],
 	])("rejects a non-boolean %s instead of passing the typo through", (key, api, at) => {
 		const where = at === "provider" ? "providers.p.compat" : "providers.p.models.0.compat";
 		expect(schemaErrors(compatConfig(api, at, { [key]: "no" }))).toEqual([
@@ -142,6 +143,17 @@ describe("model kind must match its api", () => {
 			/modelOverrides\.x: kind "tts" does not match api "openai-images"/,
 		);
 		validate({ ...provider, modelOverrides: { "gpt-image-2": { kind: "image", api: "openai-images" } } })();
+		// An exact key's kind is checked against the api a matching wildcard key layers under it.
+		validate({
+			...provider,
+			modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "tts" } },
+		})();
+		expect(
+			validate({
+				...provider,
+				modelOverrides: { "gpt-image-*": { api: "openai-speech" }, "gpt-image-2": { kind: "embedding" } },
+			}),
+		).toThrow(/modelOverrides\.gpt-image-2: kind "embedding" does not match api "openai-speech"/);
 		// A built-in provider names no api in the file.
 		validateProviderConfiguration(
 			"openrouter",

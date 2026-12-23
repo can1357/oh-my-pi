@@ -60,6 +60,7 @@ export { isSourceCheckout };
 const PACKAGE = "@oh-my-pi/pi-coding-agent";
 const HOMEBREW_FORMULA = "can1357/tap/omp";
 const MISE_TOOL = "github:can1357/oh-my-pi";
+const MISE_SHORTHAND = "oh-my-pi";
 const NIX_STORE_DIR = "/nix/store";
 const RELEASE_METADATA_TIMEOUT_MS = 30_000;
 const UPDATE_PROBE_TIMEOUT_MS = 10_000;
@@ -258,10 +259,9 @@ async function getHomebrewFormulaPrefix(): Promise<string | undefined> {
 	return undefined;
 }
 
-async function getMiseBinDirs(): Promise<string[]> {
-	if (!$which("mise")) return [];
+async function getMiseBinDirs(tool: string): Promise<string[]> {
 	try {
-		const result = await $`mise bin-paths ${MISE_TOOL}`.quiet().nothrow();
+		const result = await $`mise bin-paths ${tool}`.quiet().nothrow();
 		if (result.exitCode !== 0) return [];
 		return result
 			.text()
@@ -271,6 +271,34 @@ async function getMiseBinDirs(): Promise<string[]> {
 	} catch {
 		return [];
 	}
+}
+
+/**
+ * Name of the mise tool that owns the `omp` launcher at `ompPath`, or
+ * `undefined` when mise does not own it. omp can be configured under any tool
+ * name (the `oh-my-pi` registry shorthand, `github:`, `npm:`, an alias), so the
+ * name comes from mise rather than a fixed list.
+ */
+async function getMiseTool(ompPath: string): Promise<string | undefined> {
+	if (!$which("mise")) return undefined;
+	const dataDir = getMiseDataDir();
+	const isShim = isPathInDirectory(ompPath, path.join(dataDir, "shims"));
+	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(dataDir))) return undefined;
+	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
+	const active = which.exitCode === 0 ? which.text().trim() : "";
+	if (isShim) return active || MISE_TOOL;
+	// With several tools providing omp, PATH can select a different install than `mise which`.
+	for (const tool of new Set([active, MISE_SHORTHAND, MISE_TOOL])) {
+		if (!tool) continue;
+		const dirs = await getMiseBinDirs(tool);
+		if (dirs.some(dir => isPathInDirectory(ompPath, dir))) return tool;
+	}
+	return undefined;
+}
+
+function getMiseInstallsDir(dataDir: string): string {
+	const override = process.env.MISE_INSTALLS_DIR;
+	return override && override.length > 0 ? override : path.join(dataDir, "installs");
 }
 
 function getMiseDataDir(): string {
@@ -380,12 +408,10 @@ function isManagerOwnedBinEntry(linkTarget: string | undefined, nodeModulesDir: 
 	return linkTarget === undefined || (nodeModulesDir !== undefined && isPathInManagerRoot(linkTarget, nodeModulesDir));
 }
 
-type UpdateMethod = "brew" | "mise" | "nix" | "bun" | "npm" | "binary";
+type UpdateMethod = "brew" | "nix" | "bun" | "npm" | "binary";
 
 export interface UpdateMethodResolutionOptions {
 	homebrewPrefix?: string;
-	miseBinDirs?: readonly string[];
-	miseDataDir?: string;
 	npmBinDir?: string;
 	/** Bun's configured global package directory, independent of its bin directory. */
 	bunGlobalDir?: string;
@@ -420,7 +446,7 @@ export interface UpdateMethodResolutionOptions {
 
 type UpdateTarget =
 	| { method: "brew" }
-	| { method: "mise" }
+	| { method: "mise"; tool: string }
 	| { method: "nix" }
 	| { method: "bun"; path?: string }
 	| { method: "npm"; path?: string }
@@ -436,8 +462,6 @@ function resolveUpdateMethod(
 		bunGlobalDir,
 		bunShimMarker = false,
 		homebrewPrefix,
-		miseBinDirs = [],
-		miseDataDir,
 		npmBinDir,
 		ompIsRegularFile = false,
 		ompLinkTarget,
@@ -446,8 +470,6 @@ function resolveUpdateMethod(
 	const isWindowsScriptLauncher = isWindowsScriptLauncherPath(ompPath);
 	if (isPathInDirectory(ompPath, NIX_STORE_DIR)) return "nix";
 	if (homebrewPrefix && isPathInDirectory(ompPath, path.join(homebrewPrefix, "bin"))) return "brew";
-	if (miseBinDirs.some(dir => isPathInDirectory(ompPath, dir))) return "mise";
-	if (miseDataDir && isPathInDirectory(ompPath, path.join(miseDataDir, "shims"))) return "mise";
 	// A plain executable file in a package-manager bin dir is the standalone
 	// binary the installer placed there, not an npm/bun-managed install (those
 	// symlink into node_modules on POSIX). When the global bin dir overlaps the
@@ -503,8 +525,13 @@ export function resolveUpdateMethodForTest(
 export function resolveUpdateTargetFromPath(
 	ompPath: string,
 	bunBinDir: string | undefined,
-	options: UpdateMethodResolutionOptions & { allowPackageManagers: boolean },
+	options: UpdateMethodResolutionOptions & {
+		allowPackageManagers: boolean;
+		/** mise tool that owns `ompPath` (see {@link getMiseTool}); mise ownership wins over directory heuristics. */
+		miseTool?: string;
+	},
 ): UpdateTarget {
+	if (options.miseTool) return { method: "mise", tool: options.miseTool };
 	let ompIsRegularFile = false;
 	let ompIsSymlink = false;
 	let ompLinkTarget: string | undefined;
@@ -572,9 +599,6 @@ export function resolveUpdateTargetFromPath(
  */
 async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
-	const miseAvailable = $which("mise") !== undefined;
-	const miseBinDirs = miseAvailable ? await getMiseBinDirs() : [];
-	const miseDataDir = miseAvailable ? getMiseDataDir() : undefined;
 	const ompPath = resolveOmpPath();
 
 	// Binary-only releases skip package-manager routing, but a symlinked
@@ -591,8 +615,7 @@ async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): 
 			allowPackageManagers: options.allowPackageManagers,
 			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
-			miseBinDirs,
-			miseDataDir,
+			miseTool: await getMiseTool(ompPath),
 			npmBinDir,
 		});
 	}
@@ -1523,8 +1546,8 @@ export async function cleanupUnusedHomebrewKegs(brewPath?: string): Promise<void
  * Older mise releases predate the option and reject unknown flags, so callers
  * omit it when the installed command help does not advertise either name.
  */
-export function buildMiseUpgradeArgs(supportsReleaseAgeOverride = true): string[] {
-	return ["upgrade", MISE_TOOL, "--bump", ...(supportsReleaseAgeOverride ? ["--before", "0s"] : [])];
+export function buildMiseUpgradeArgs(tool: string, supportsReleaseAgeOverride = true): string[] {
+	return ["upgrade", tool, "--bump", ...(supportsReleaseAgeOverride ? ["--before", "0s"] : [])];
 }
 
 export function buildMiseUpdateEnv(
@@ -1533,8 +1556,8 @@ export function buildMiseUpdateEnv(
 	return { ...base, MISE_MINIMUM_RELEASE_AGE: "0s" };
 }
 
-export function buildMiseForceInstallArgs(expectedVersion: string): string[] {
-	return ["install", "--force", `${MISE_TOOL}@${expectedVersion}`];
+export function buildMiseForceInstallArgs(tool: string, expectedVersion: string): string[] {
+	return ["install", "--force", `${tool}@${expectedVersion}`];
 }
 
 /**
@@ -1862,19 +1885,19 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 	await finishVerifiedUpdate(await verifyInstalledVersion(expectedVersion), expectedVersion);
 }
 
-async function updateViaMise(expectedVersion: string, force: boolean): Promise<void> {
+async function updateViaMise(expectedVersion: string, force: boolean, tool: string): Promise<void> {
 	console.log(chalk.dim("Updating via mise..."));
 	const env = buildMiseUpdateEnv();
 	const help = await $`mise upgrade --help`.env(env).quiet().nothrow();
 	const supportsReleaseAgeOverride = help.exitCode === 0 && /(?:--minimum-release-age|--before)\b/.test(help.text());
-	const args = buildMiseUpgradeArgs(supportsReleaseAgeOverride);
+	const args = buildMiseUpgradeArgs(tool, supportsReleaseAgeOverride);
 	const exitCode = await runInstaller(["mise", ...args], env);
 	if (exitCode !== 0) {
 		throw new Error(`mise upgrade failed with exit code ${exitCode}`);
 	}
 
 	if (force) {
-		const forceArgs = buildMiseForceInstallArgs(expectedVersion);
+		const forceArgs = buildMiseForceInstallArgs(tool, expectedVersion);
 		const forceExitCode = await runInstaller(["mise", ...forceArgs], env);
 		if (forceExitCode !== 0) {
 			throw new Error(`mise install --force failed with exit code ${forceExitCode}`);
@@ -2421,7 +2444,7 @@ async function runManagedUpdate(
 			await updateViaHomebrew(release.version, request.force);
 		} else if (target.method === "mise") {
 			installing();
-			await updateViaMise(release.version, request.force);
+			await updateViaMise(release.version, request.force, target.tool);
 		} else if (shouldForceBinaryUpdate(release)) {
 			installed = await updateToStandaloneBinary(target.method, release, request.channel, request.onProgress);
 		} else {

@@ -99,7 +99,7 @@ export function mapStencilModel(
 	};
 }
 
-/** Stencil Cloud: the `/v1/models` roster plus `/v1/systemone` judges for pass accounts. */
+/** Stencil Cloud: the `/v1/models` roster, the image models, and `/v1/systemone` judges for pass accounts. */
 export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<Api> {
 	const origin = normalizeStencilCloudOrigin(config?.baseUrl);
 	return {
@@ -120,10 +120,15 @@ export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelMa
 				fetch: config?.fetch,
 				mapModel: (entry, defaults) => mapStencilModel(entry, defaults, origin),
 			});
-			// System One isn't listed by chat discovery and requires a pass.
-			if (!discovered?.some(model => model.pricingStatus === "included")) return discovered;
+			// An empty roster stays empty, so the manager retries it soon instead of caching it as complete.
+			if (!discovered?.length) return discovered;
+			// Chat discovery lists neither System One nor the image models. System One requires a pass; images
+			// also run on credits, which the roster doesn't reveal, so Cloud decides per request.
+			const hasPass = discovered.some(model => model.pricingStatus === "included");
 			for (const seed of seedModels(STENCIL_PROVIDER)) {
-				if (seed.api === "stencil-systemone") discovered.push({ ...seed, baseUrl: origin });
+				if (seed.api === "openai-images" || (hasPass && seed.api === "stencil-systemone")) {
+					discovered.push({ ...seed, baseUrl: stencilModelBaseUrl(seed.api, origin) });
+				}
 			}
 			return discovered;
 		},

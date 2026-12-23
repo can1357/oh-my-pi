@@ -2,7 +2,8 @@
  * `bash`: a shell call as one rounded frame.
  *
  * The command (dim `$ cd … && ENV=…` prefix, highlighted command) on top,
- * an `Output` section with the cards of the tool commands the run invoked
+ * an `Output` section (named for the pipe or redirected file it shows instead,
+ * `term.source`) with the cards of the tool commands the run invoked
  * and then the output's tail, and the facts in the bottom
  * edge: the live clock while running, then wall time / timeout, job and
  * service state, exit code. A call still waiting is tinted and accent-ruled;
@@ -166,7 +167,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 					command,
 					...((term.sole || printed.trim().length > 0) && shown.length === 0
 						? []
-						: [{ label: theme.fg("toolTitle", "Output"), lines: shown }]),
+						: [{ label: theme.fg("toolTitle", term.source ?? "Output"), lines: shown }]),
 				],
 				foot: stats.length > 0 ? stats.join(theme.fg("dim", theme.symbols.symbol("sep.dot"))) : undefined,
 				border,

@@ -196,7 +196,7 @@ omp does not start a separate copy of every server for every session. A backgrou
 How a server is shared depends on the server:
 
 - A stateless server runs once and serves every session with matching configuration. It stops after five minutes without use, and the next call starts it again.
-- A server that keeps per-connection state gets one process per session, which stops when the session ends.
+- A server that keeps per-connection state is shared by sessions attached at the same time when it runs over `stdio`; a remote one gets one session per omp session. It stops when the last session ends.
 
 omp detects which kind a server is. `/mcp list` shows each server's state, for example **running, pid 4821, shared by 3 sessions**.
 

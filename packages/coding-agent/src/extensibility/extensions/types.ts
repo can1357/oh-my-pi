@@ -526,11 +526,12 @@ export interface ExtensionUIContext {
 
 	/**
 	 * True while a link whose scheme an extension registered can be picked to raise `link_activate`:
-	 * interactive mode in a plain terminal with `extensionRenderers.assistantText` on, and either the
-	 * link-hint key (`app.links.hint`, Alt+O by default) bound or `tui.mouse` on. Changing the setting,
-	 * or `tui.mouse` while the hint key is unbound, redraws the transcript and re-runs the assistant
-	 * text renderers, so a renderer can read this on each call, e.g. to show content inline instead of
-	 * behind a link nobody can pick. False everywhere else.
+	 * interactive mode with `extensionRenderers.assistantText` on, and either a Tern that routes link
+	 * clicks back (its `links` feature; the link-hint key then works there too) or, in a plain
+	 * terminal, the link-hint key (`app.links.hint`, Alt+O by default) bound or `tui.mouse` on. Any of
+	 * these changing redraws the transcript and re-runs the assistant text renderers, so a renderer
+	 * can read this on each call, e.g. to show content inline instead of behind a link nobody can
+	 * pick. False everywhere else.
 	 */
 	getLinkClicksAvailable(): boolean;
 
@@ -2468,8 +2469,8 @@ export interface ExtensionAPI {
 	 * Claim a link scheme (e.g. `"cc-stretch"` for `cc-stretch:…` links). In a plain terminal,
 	 * Markdown links using it draw without the ` (url)` suffix and are never handed to the terminal
 	 * or browser to open; picking one (its `app.links.hint` tag, or a click with `tui.mouse` on)
-	 * raises `link_activate` for this extension. Tern's native view draws them as its own links and
-	 * does not route their clicks back. Interactive mode only, and only while the
+	 * raises `link_activate` for this extension. In Tern (with its `links` feature) a click on one
+	 * does the same. Interactive mode only, and only while the
 	 * `extensionRenderers.assistantText` setting is on. Throws for an invalid scheme (fewer than two
 	 * characters, or not URL scheme syntax) or a reserved one (`http`, `https`, `file`, `mailto`, …).
 	 */
@@ -2632,6 +2633,12 @@ export interface ExtensionAPI {
 	 */
 	unregisterProvider(name: string): void;
 
+	/**
+	 * Whether this omp knows the rule directive `name`, for {@link ProviderConfig.rules}. Absent on
+	 * versions before it: call it as `pi.supportsCatalogRule?.(name)`.
+	 */
+	supportsCatalogRule(name: string): boolean;
+
 	/** Shared event bus for extension communication. */
 	events: EventBus;
 }
@@ -2643,16 +2650,17 @@ export interface ExtensionAPI {
 /**
  * Configuration for registering a provider via pi.registerProvider().
  *
- * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
- * over a built-in provider without redefining its models: they replace its
- * request adapter, image generation, grounded web search request, and roster
- * fetch, and set KDL rule directives for its models. `credentials` lends its
+ * `stream`, `generateImage`, `webSearch`, `discoverModels`, and the rule fields
+ * (`rules`, `optionalRules`) take over a built-in provider
+ * without redefining its models: they replace its request adapter, image
+ * generation, grounded web search request, and roster fetch, and set KDL rule
+ * directives for its models. `credentials` lends its
  * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
  * when the extension unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "optionalRules" | "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;
@@ -2731,6 +2739,10 @@ export interface ProviderModelConfig {
 	maxContextWindow?: number;
 	/** Maximum output tokens. */
 	maxTokens: number;
+	/** Never send an output cap for this model; overrides an `omit-max-output-tokens` rule either way. */
+	omitMaxOutputTokens?: boolean;
+	/** When forked side turns share this model's prompt cache; overrides a `side-turn-cache` rule. */
+	sideTurnCache?: Model["sideTurnCache"];
 	/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 	preferWebsockets?: boolean;
 	/** Custom headers for this model. */

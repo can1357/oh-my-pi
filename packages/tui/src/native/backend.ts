@@ -7,6 +7,8 @@
  * before and the terminal lists `adopt`. A `gone` or the first unknown-surface
  * error reopens it fresh; another rejection before an ack pauses frames until
  * `gone` or restart. {@link NativeBackend.stop} closes a known surface (`x`).
+ * A backend created `held` sends nothing past its `o` until
+ * {@link NativeBackend.release}.
  * An `error` naming no surface is a message the terminal could not take whole
  * (a corrupted frame, a dropped chunk sequence): the next frame deletes the
  * regions and describes the surface again in place, at most once per
@@ -95,15 +97,24 @@ export interface NativeBackendOptions {
 	 * handlers see the keys and events of everything under it, as if it were described.
 	 */
 	readonly parentOf?: (top: UiNode | undefined) => UiNode | undefined;
+	/**
+	 * Send no frame until {@link NativeBackend.release} (the `o` still goes out): the terminal keeps
+	 * showing what it showed (Tern, a woken pane's frozen transcript) until the document is whole.
+	 */
+	readonly held?: boolean;
 }
 
 let nextSurface = 1;
 
-/** Map a terminal UI event to the {@link UiEvent} it means, with `key` the node's keypath. */
+/**
+ * Map a terminal UI event to the {@link UiEvent} it means, with `key` the node's keypath and `md`
+ * whether its node is an `md`.
+ */
 function toUiEvent(
 	event: Extract<TspEvent, { id: string; sf: string }>,
 	key: string,
 	item: (item: string) => string,
+	md: boolean,
 ): UiEvent {
 	switch (event.ev) {
 		case "toggle": {
@@ -122,6 +133,8 @@ function toUiEvent(
 		case "range":
 			return { type: "range", key, from: event.from, to: event.to };
 		case "action":
+			// A click on a link of a scheme an `md` claims (`links`): the href picked, as the terminal's `md` painter bubbles it.
+			if (md && event.act === "link" && event.value !== undefined) return { type: "select", key, item: event.value };
 			return {
 				type: "action",
 				key,
@@ -178,6 +191,8 @@ export class NativeBackend {
 	#running = false;
 	#opened = false;
 	#surfaceState: "open" | "reopening" | "lost" = "open";
+	/** Frames wait for {@link NativeBackend.release} ({@link NativeBackendOptions.held}). */
+	#held: boolean;
 	#openedAfter = 0;
 	#seq = 0;
 	#pending: PendingOps | undefined;
@@ -203,6 +218,7 @@ export class NativeBackend {
 		this.#options = options;
 		this.#surface = options.surface;
 		this.id = options.id ?? `s:${nextSurface++}`;
+		this.#held = options.held === true;
 		this.#framePrefix = `{"sf":${JSON.stringify(this.id)},"s":`;
 	}
 
@@ -282,6 +298,13 @@ export class NativeBackend {
 			this.#opened = false;
 			this.#reconciler?.reset();
 		}
+	}
+
+	/** Send the frames a `held` backend kept back, starting with the whole document. */
+	release(): void {
+		if (!this.#held) return;
+		this.#held = false;
+		this.flush();
 	}
 
 	/** Stop without closing (the connection is gone) and release every watcher. */
@@ -390,7 +413,7 @@ export class NativeBackend {
 	}
 
 	#send(force: boolean): boolean {
-		if (this.#surfaceState === "lost") return false;
+		if (this.#surfaceState === "lost" || (this.#held && !force)) return false;
 		const reconciler = this.#reconciler!;
 		const active = this.#options.active?.() !== false;
 		if (!active && !force) return false;
@@ -644,7 +667,12 @@ export class NativeBackend {
 			)
 				return;
 		}
-		const ui = toUiEvent(event, keypathOf(path), item => reconciler.itemKey(event.id, item));
+		const ui = toUiEvent(
+			event,
+			keypathOf(path),
+			item => reconciler.itemKey(event.id, item),
+			path.at(-1)?.kind === "md",
+		);
 		// Every node event is the user's doing (a click, a toggle, an edit of a controlled field): it
 		// shows once a frame echoes it. Held behind stalled credits, the clicked control stays on
 		// screen and each further click names a node already let go of.

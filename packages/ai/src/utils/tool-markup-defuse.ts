@@ -329,6 +329,45 @@ export function breakRenderedEncoderTokens(messages: Message[], model: Model<Api
 	});
 }
 
+/** A request as it is sent, and the defusers its reply is restored with when anything was defused. */
+interface DefusedRequest {
+	readonly wire: Context;
+	readonly defusers?: RequestDefusers;
+	readonly editTools: ReadonlySet<string>;
+}
+
+function defuseRequest(model: Model<Api>, context: Context): DefusedRequest {
+	const editTools = editPayloadTools(context.tools);
+	const defusers = context.markupDefused ? undefined : defusersFor(model, undefined, editTools.size > 0);
+	if (!defusers) return { wire: context, editTools };
+	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, defusers.instructions.defuse);
+	const refused = refusedCalls(context.messages);
+	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools, refused));
+	// Shown nothing defused, the model can copy nothing that needs restoring.
+	if (systemPrompt === context.systemPrompt && messages === context.messages) {
+		return { wire: { ...context, markupDefused: true }, editTools };
+	}
+	return {
+		wire: {
+			...context,
+			systemPrompt: systemPrompt && [...systemPrompt],
+			messages: [...messages],
+			markupDefused: true,
+		},
+		defusers,
+		editTools,
+	};
+}
+
+/**
+ * `context` as {@link withDefusedToolMarkup} sends it to `model`. A request body
+ * serialized outside the stream (remote compaction) defuses through this, so it
+ * replays the prefix the turns before it sent.
+ */
+export function defuseToolMarkup(model: Model<Api>, context: Context): Context {
+	return defuseRequest(model, context).wire;
+}
+
 /**
  * Run `dispatch` on `context` with its markup defused, restoring it in the
  * arguments of the calls the reply makes. A request already defused, or one
@@ -339,23 +378,10 @@ export function withDefusedToolMarkup(
 	context: Context,
 	dispatch: (context: Context) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	const editTools = editPayloadTools(context.tools);
-	const defusers = context.markupDefused ? undefined : defusersFor(model, undefined, editTools.size > 0);
-	if (!defusers) return dispatch(context);
-	const { content, instructions, editCalls } = defusers;
-	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, instructions.defuse);
-	const refused = refusedCalls(context.messages);
-	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools, refused));
-	// Shown nothing defused, the model can copy nothing that needs restoring.
-	if (systemPrompt === context.systemPrompt && messages === context.messages) {
-		return dispatch({ ...context, markupDefused: true });
-	}
-	const inner = dispatch({
-		...context,
-		systemPrompt: systemPrompt && [...systemPrompt],
-		messages: [...messages],
-		markupDefused: true,
-	});
+	const { wire, defusers, editTools } = defuseRequest(model, context);
+	if (!defusers) return dispatch(wire);
+	const { content, editCalls } = defusers;
+	const inner = dispatch(wire);
 	// A block is shared by its end event and the final message, and only one space per opener may come out.
 	const restored = new WeakSet<ToolCall>();
 	const restoreCall = (block: ToolCall): void => {

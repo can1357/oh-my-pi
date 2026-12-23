@@ -5,7 +5,7 @@ use colors::{CHART_ACCENT_FALLBACK, get_series_color};
 use parser::parse_xy_chart;
 
 use super::{
-	ansi::{CharRole, ColorMode, Theme, colorize_text},
+	ansi::{CharRole, ColorMode, Theme, push_colorized},
 	canvas::{Canvas, Cell, Grid, RoleCanvas, to_cells},
 	flowchart::AsciiConfig,
 	text::display_width,
@@ -865,7 +865,7 @@ fn colorize_row(
 			return;
 		}
 		if let Some(color) = color {
-			output.push_str(&colorize_text(buffer, color, mode));
+			push_colorized(output, buffer, color, mode);
 		} else {
 			output.push_str(buffer);
 		}
@@ -1137,8 +1137,11 @@ mod tests {
 			);
 			let output = render(&source, &config(false), ColorMode::Html, &theme);
 			let (legend, plot) = output.split_once('\n').unwrap();
-			assert!(legend.contains(&colorize_text("─", &colors[0], ColorMode::Html)), "{legend}");
-			assert!(legend.contains(&colorize_text("─", &colors[1], ColorMode::Html)), "{legend}");
+			for color in &colors[..2] {
+				let mut swatch = String::new();
+				push_colorized(&mut swatch, "─", color, ColorMode::Html);
+				assert!(legend.contains(&swatch), "{legend}");
+			}
 			assert!(!plot.contains(&first_style), "{plot}");
 			assert!(plot.contains(&last_style), "{plot}");
 		}

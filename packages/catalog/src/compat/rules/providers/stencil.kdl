@@ -28,6 +28,16 @@ provider "stencil" {
 	// Cloud serves the delta tunnel at `GET /v1/tunnel` for Messages, Responses
 	// and Chat Completions; `providers.deltaTunnel` (on by default) decides whether omp uses it.
 	supports-delta-tunnel #true
+	// Cloud forwards each wire to hosts whose strictest image cap is 90 (Claude
+	// on Bedrock, the OpenRouter fallbacks); without a budget the 5-image floor
+	// evicted an early image on every new screenshot and rewrote the cached
+	// prompt from it. Cloud caps request bodies on /v1/{messages,responses,
+	// chat/completions} and the tunnel at 64 MiB; the image budget keeps an
+	// 8 MiB reserve under it, as DeepSeek's rule does.
+	catalog-endpoint-budgets #true
+	image-count-budget 90
+	inline-image-byte-budget 58720256
+	request-body-byte-limit 67108864
 
 	// Public fallback for cold starts; costs mirror Cloud's primary-route list
 	// prices. Live /v1/models replaces the chat roster.
@@ -66,6 +76,20 @@ provider "stencil" {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			// Cloud reports a shared context window, not a separate output cap.
 			limits context=1048576
+			supports-tools #true
+		}
+		model "anthropic/claude-opus-5-6" name="Claude Opus 5.6" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=4 output=20 cache-read=0.2 cache-write=5
+			limits context=1000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "anthropic/claude-sonnet-5-6" name="Claude Sonnet 5.6" api="anthropic-messages" base-url="https://cloud.stencil.so" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=2.5
+			limits context=1000000 max-tokens=128000
 			supports-tools #true
 		}
 		model "anthropic/claude-opus-5-5" name="Claude Opus 5.5" api="anthropic-messages" base-url="https://cloud.stencil.so" {
@@ -167,6 +191,29 @@ provider "stencil" {
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
+		// `/v1/images/*` entries are hidden from the roster. Cloud bills them per
+		// image by quality and resolution, which ModelCost cannot represent.
+		model "xai/grok-imagine-image-2.0" name="Grok Imagine Image 2.0" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "xai/grok-imagine-image" name="Grok Imagine Image" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "gemini-decision-2" name="Gemini Decision 2" api="stencil-systemone" base-url="https://cloud.stencil.so" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.1 output=0 cache-read=0 cache-write=0
+			limits context=262144
+			supports-tools #false
+		}
 	}
 
 	// GPT reasoning summaries come back sparse under `"auto"` (GPT-6.3 Astra at
@@ -175,6 +222,12 @@ provider "stencil" {
 	// (529 chars over 12.8k). Cloud forwards `reasoning.summary` unchanged.
 	on-api "openai-responses" {
 		reasoning-summary-default "detailed"
+	}
+
+	// Cloud forwards only function tools on Responses, so the openai class's
+	// hosted `image_generation` grant returns no image here.
+	models "openai/*" {
+		hosted-image #false
 	}
 
 	// SGLang serves Glimmer on Chat Completions. The template accepts exactly
@@ -197,6 +250,10 @@ provider "stencil" {
 		max-tokens-field "max_tokens"
 	}
 
+	models "xai/grok-imagine-image-2.0" "xai/grok-imagine-image" {
+		kind "image"
+	}
+
 	models "jev-*" {
 		kind "judge"
 		// Jev's bounds on OpenRouter Decisions, which serves Cloud's systemone.
@@ -207,6 +264,14 @@ provider "stencil" {
 			max-pixels 2458624
 			min-side 280
 			max-side 1568
+		}
+	}
+	models "gemini-decision-*" {
+		kind "judge"
+		// Cloud's 16 MiB body cap, counted as base64 with room for the questions.
+		judgment-image-input {
+			mime-types "image/png,image/jpeg,image/webp,image/gif"
+			max-total-bytes 11534336
 		}
 	}
 }

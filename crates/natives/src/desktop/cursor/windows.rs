@@ -23,7 +23,7 @@ use windows_sys::{
 	core::w,
 };
 
-use super::{CoreResult, Frame, Surface, sprite};
+use super::{Appearance, CoreResult, Frame, Marks, Scope, Surface, sprite};
 use crate::desktop::DesktopError;
 
 pub(super) const fn available(_: Option<&str>) -> bool {
@@ -90,9 +90,8 @@ pub(super) fn open() -> CoreResult<Box<dyn Surface>> {
 			bitmap: null_mut(),
 			old: null_mut(),
 			bits: null_mut(),
-			side: 0,
-			pixels: Vec::new(),
-			drawn: None,
+			size: (0, 0),
+			sprite: sprite::Sprite::default(),
 			visible: false,
 			excluded,
 			reduced,
@@ -106,11 +105,8 @@ struct Overlay {
 	bitmap:   HBITMAP,
 	old:      HGDIOBJ,
 	bits:     *mut core::ffi::c_void,
-	side:     u32,
-	pixels:   Vec<u8>,
-	/// The frame last rendered into the bitmap (ignoring position) and its
-	/// scale, to skip identical redraws while only gliding.
-	drawn:    Option<(Frame, f64)>,
+	size:     (u32, u32),
+	sprite:   sprite::Sprite,
 	visible:  bool,
 	excluded: bool,
 	reduced:  bool,
@@ -133,16 +129,16 @@ impl Overlay {
 		}
 	}
 
-	/// A top-down 32bpp DIB of `side` pixels selected into the DC.
-	fn resize(&mut self, side: u32) -> CoreResult<()> {
-		if self.side == side && !self.bitmap.is_null() {
+	/// A top-down 32bpp DIB of `width` by `height` pixels selected into the DC.
+	fn resize(&mut self, (width, height): (u32, u32)) -> CoreResult<()> {
+		if self.size == (width, height) && !self.bitmap.is_null() {
 			return Ok(());
 		}
 		let info = BITMAPINFO {
 			bmiHeader: BITMAPINFOHEADER {
 				biSize: size_of::<BITMAPINFOHEADER>() as u32,
-				biWidth: side as i32,
-				biHeight: -(side as i32),
+				biWidth: width as i32,
+				biHeight: -(height as i32),
 				biPlanes: 1,
 				biBitCount: 32,
 				biCompression: BI_RGB,
@@ -167,34 +163,45 @@ impl Overlay {
 			self.bitmap = bitmap;
 			self.bits = bits;
 		}
-		self.side = side;
-		self.drawn = None;
+		self.size = (width, height);
+		self.sprite.invalidate();
 		Ok(())
 	}
 }
 
 impl Surface for Overlay {
-	fn show(&mut self, frame: &Frame) -> CoreResult<()> {
+	fn input_scale(&self, frame: &Frame) -> f64 {
+		Self::scale_at(frame.x.round() as i32, frame.y.round() as i32)
+	}
+
+	fn show(
+		&mut self,
+		frame: &Frame,
+		marks: &Marks,
+		appearance: Appearance,
+		_: Scope,
+		_: bool,
+	) -> CoreResult<()> {
 		let (x, y) = (frame.x.round() as i32, frame.y.round() as i32);
-		let scale = Self::scale_at(x, y);
-		self.resize(sprite::side(scale))?;
-		let unchanged = self.drawn.is_some_and(|(drawn, drawn_scale)| {
-			drawn_scale == scale && drawn.press == frame.press && drawn.ripples == frame.ripples
-		});
-		if !unchanged {
-			// Opacity goes to SourceConstantAlpha, not into the pixels.
-			sprite::render(&Frame { opacity: 1.0, ..*frame }, scale, &mut self.pixels);
-			// SAFETY: The DIB holds exactly side² BGRA pixels, as rendered.
+		let scale = marks.input_scale;
+		let layout = sprite::Layout::new(marks.extent(), scale);
+		self.resize((layout.width, layout.height))?;
+		// Opacity goes to SourceConstantAlpha, not into the pixels.
+		if self
+			.sprite
+			.render(&Frame { opacity: 1.0, ..*frame }, marks, scale, appearance)
+		{
+			// SAFETY: The DIB holds exactly width × height BGRA pixels, as
+			// rendered for this layout.
 			unsafe {
 				std::ptr::copy_nonoverlapping(
-					self.pixels.as_ptr(),
+					self.sprite.pixels.as_ptr(),
 					self.bits.cast::<u8>(),
-					self.pixels.len(),
+					self.sprite.pixels.len(),
 				);
 			}
-			self.drawn = Some((*frame, scale));
 		}
-		let offset = (sprite::HOTSPOT * scale).round() as i32;
+		let (left, top) = layout.hotspot(scale);
 		let blend = BLENDFUNCTION {
 			BlendOp:             AC_SRC_OVER as u8,
 			BlendFlags:          0,
@@ -206,8 +213,8 @@ impl Surface for Overlay {
 			if UpdateLayeredWindow(
 				self.hwnd,
 				null_mut(),
-				&POINT { x: x - offset, y: y - offset },
-				&SIZE { cx: self.side as i32, cy: self.side as i32 },
+				&POINT { x: x - left, y: y - top },
+				&SIZE { cx: self.size.0 as i32, cy: self.size.1 as i32 },
 				self.dc,
 				&POINT { x: 0, y: 0 },
 				0,
@@ -301,6 +308,7 @@ mod tests {
 				opened.send(surface.window().unwrap()).unwrap();
 				Ok(surface)
 			}),
+			Arc::default(),
 		);
 		// Wait for registration without showing anything on the desktop.
 		let (reply, ready) = mpsc::sync_channel(1);

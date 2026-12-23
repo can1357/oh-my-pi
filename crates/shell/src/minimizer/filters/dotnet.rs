@@ -2,7 +2,10 @@
 
 use std::fmt::NumBuffer;
 
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::{contains_ignore_case, starts_with_ignore_case},
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 #[must_use]
 pub fn supports(program: &str, subcommand: Option<&str>) -> bool {
@@ -44,17 +47,19 @@ fn filter_build_like(label: &str, input: &str, exit_code: i32) -> String {
 			// Only short-circuit if no warnings or errors appear after this pair.
 			let has_later_issues = lines[i + 2..].iter().any(|line| {
 				let trimmed = line.trim();
-				let lower = trimmed.to_ascii_lowercase();
-				let is_count_summary = (lower.ends_with("warning(s)") || lower.ends_with("error(s)"))
-					&& trimmed
-						.split_whitespace()
-						.next()
-						.is_some_and(|first| first.chars().all(|c| c.is_ascii_digit()));
-				let is_later_failure = lower.starts_with("failed! ")
-					|| lower.starts_with("failed ")
-					|| lower.starts_with("error ")
-					|| lower.starts_with("warning ");
-				is_count_summary || is_msbuild_diagnostic(trimmed) || is_later_failure
+				primitives::with_ascii_lowercase(trimmed, |lower| {
+					let is_count_summary = (lower.ends_with("warning(s)")
+						|| lower.ends_with("error(s)"))
+						&& trimmed
+							.split_whitespace()
+							.next()
+							.is_some_and(|first| first.chars().all(|c| c.is_ascii_digit()));
+					let is_later_failure = lower.starts_with("failed! ")
+						|| lower.starts_with("failed ")
+						|| lower.starts_with("error ")
+						|| lower.starts_with("warning ");
+					is_count_summary || is_msbuild_diagnostic(trimmed) || is_later_failure
+				})
 			});
 			if !has_later_issues {
 				let noun = if label == "dotnet restore" {
@@ -268,27 +273,30 @@ fn compact_general(input: &str) -> String {
 }
 
 fn is_dotnet_boilerplate(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("determining projects to restore")
-		|| lower.starts_with("all projects are up-to-date for restore")
-		|| lower.starts_with("restored ") && !contains_diagnostic_signal(&lower)
-		|| lower.starts_with("build started")
-		|| lower.starts_with("test run for ")
-		|| lower.starts_with("starting test execution")
-		|| lower.starts_with("a total of ") && lower.contains("test files matched")
+	starts_with_ignore_case(line, "determining projects to restore")
+		|| starts_with_ignore_case(line, "all projects are up-to-date for restore")
+		|| starts_with_ignore_case(line, "restored ")
+			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
+		|| starts_with_ignore_case(line, "build started")
+		|| starts_with_ignore_case(line, "test run for ")
+		|| starts_with_ignore_case(line, "starting test execution")
+		|| starts_with_ignore_case(line, "a total of ")
+			&& contains_ignore_case(line, "test files matched")
 }
 
 fn is_dotnet_format_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
 	is_dotnet_boilerplate(line)
-		|| lower.starts_with("formatting code files")
-		|| lower.starts_with("running formatters")
-		|| lower.starts_with("  formatted ") && !contains_diagnostic_signal(&lower)
+		|| starts_with_ignore_case(line, "formatting code files")
+		|| starts_with_ignore_case(line, "running formatters")
+		|| starts_with_ignore_case(line, "  formatted ")
+			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
 }
 
 fn is_msbuild_diagnostic(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	looks_like_msbuild_location(line) && (lower.contains("error") || lower.contains("warning"))
+	looks_like_msbuild_location(line)
+		&& primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("error") || lower.contains("warning")
+		})
 }
 
 fn looks_like_msbuild_location(line: &str) -> bool {
@@ -311,40 +319,36 @@ fn looks_like_path(line: &str) -> bool {
 }
 
 fn is_failure_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	contains_diagnostic_signal(&lower)
-		|| lower.starts_with("failed! ")
-		|| lower.starts_with("failed ")
-		|| lower.starts_with("error ")
-		|| lower.starts_with("warning ")
+	primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
 }
 
 fn is_dotnet_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("build failed")
-		|| lower.starts_with("restore failed")
-		|| lower.starts_with("build succeeded")
-		|| lower.starts_with("restore succeeded")
-		|| lower.starts_with("time elapsed")
-		|| lower.contains(" error(s)")
-		|| lower.contains(" warning(s)")
-		|| lower.contains(" -> ")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("build failed")
+			|| lower.starts_with("restore failed")
+			|| lower.starts_with("build succeeded")
+			|| lower.starts_with("restore succeeded")
+			|| lower.starts_with("time elapsed")
+			|| lower.contains(" error(s)")
+			|| lower.contains(" warning(s)")
+			|| lower.contains(" -> ")
+	})
 }
 
 fn is_test_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("total tests:")
-		|| lower.starts_with("passed:")
-		|| lower.starts_with("failed:")
-		|| lower.starts_with("skipped:")
-		|| lower.starts_with("test run failed")
-		|| lower.starts_with("test run successful")
-		|| lower.contains("failed:") && lower.contains("passed:")
+	starts_with_ignore_case(line, "total tests:")
+		|| starts_with_ignore_case(line, "passed:")
+		|| starts_with_ignore_case(line, "failed:")
+		|| starts_with_ignore_case(line, "skipped:")
+		|| starts_with_ignore_case(line, "test run failed")
+		|| starts_with_ignore_case(line, "test run successful")
+		|| contains_ignore_case(line, "failed:") && contains_ignore_case(line, "passed:")
 }
 
 fn is_failed_test_start(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("failed ") || lower.starts_with("[fail]") || lower.contains(" failed [")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("failed ") || lower.starts_with("[fail]") || lower.contains(" failed [")
+	})
 }
 
 fn is_test_section_boundary(line: &str) -> bool {
@@ -352,12 +356,9 @@ fn is_test_section_boundary(line: &str) -> bool {
 }
 
 fn contains_format_signal(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("format")
-		|| lower.contains("whitespace")
-		|| lower.contains("diagnostic")
-		|| lower.contains("files formatted")
-		|| lower.contains("files need formatting")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("format") || lower.contains("whitespace") || lower.contains("diagnostic")
+	})
 }
 
 fn contains_diagnostic_signal(lower: &str) -> bool {

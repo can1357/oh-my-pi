@@ -235,7 +235,8 @@ Session-level retry events:
 `from`, `to`, and `role` retain their existing selector semantics.
 The optional `reason` explains the decision using the triggering health snapshot
 or provider error. The TUI displays a sanitized, bounded preview below the
-source-to-target warning; extensions and RPC receive the complete reason.
+source-to-target warning, and collab guests get the same warning text from
+their host; extensions and RPC receive the complete reason.
 Usage preflight notices distinguish plan-ineligible accounts, exhausted or
 blocked accounts, and the configured reserve threshold. They include the time
 until the earliest reported future reset when available,
@@ -267,10 +268,10 @@ Final failure surfacing:
 
 ACP delivers retry progress through JSON-RPC extension notifications.
 
-| Method | Params |
-| --- | --- |
+| Method             | Params                                                           |
+| ------------------ | ---------------------------------------------------------------- |
 | `_omp/retry/start` | `sessionId`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
-| `_omp/retry/end` | `sessionId`, `attempt`, `success`, optional `finalError` |
+| `_omp/retry/end`   | `sessionId`, `attempt`, `success`, optional `finalError`         |
 
 `sessionId` is the ACP session handle. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
 

@@ -23,4 +23,6 @@ export interface CfgWriteDetails {
 	effective?: string;
 	/** Session model preset a save edited instead of config.yml, for the entries the preset decides. */
 	presetEdit?: string;
+	/** A save became the session's own role edits (on no preset) instead of config.yml, for the entries they decide. */
+	sessionEdit?: true;
 }

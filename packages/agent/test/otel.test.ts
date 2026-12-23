@@ -15,6 +15,7 @@ import {
 	GenAIOperation,
 	OpenAIAttr,
 	OmpGenAIAttr,
+	SemconvAttr,
 	recordHandoff,
 	recordManualChatTelemetry,
 	resolveTelemetry,
@@ -179,6 +180,25 @@ describe("agent-loop OTEL instrumentation", () => {
 			[GenAIAttr.UsageReasoningOutputTokens]: 11,
 		});
 		expect(chat?.attributes[GenAIAttr.RequestChoiceCount]).toBeUndefined();
+	});
+
+	it("stamps the configured user on every span", async () => {
+		const { chat } = await run(toolTurns("echo"), { telemetry: { userId: "u-1" } }, { tools: [tool("echo")] });
+		const others = ["invoke_agent", "execute_tool echo"].map(name => spansByName(name)[0]!);
+		for (const span of [chat!, ...others]) expect(span.attributes[SemconvAttr.UserId], span.name).toBe("u-1");
+	});
+
+	it("keeps one session.id across a trace while each loop keeps its own conversation", async () => {
+		const telemetry = { sessionId: "root-session" };
+		await run(toolTurns("echo"), { sessionId: "child-conv", telemetry }, { tools: [tool("echo")] });
+		for (const span of exporter.getFinishedSpans()) {
+			expect(span.attributes[SemconvAttr.SessionId], span.name).toBe("root-session");
+		}
+		expect(spansByName("invoke_agent")[0]!.attributes[GenAIAttr.ConversationId]).toBe("child-conv");
+
+		exporter.reset();
+		await run([{ content: ["ok"] }], { sessionId: "solo-conv", telemetry: {} });
+		expect(spansByName("invoke_agent")[0]!.attributes[SemconvAttr.SessionId]).toBe("solo-conv");
 	});
 
 	it("normalizes provider and service-tier attributes to OTEL keys", async () => {

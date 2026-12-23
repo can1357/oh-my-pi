@@ -647,6 +647,20 @@ describe("OutputSink head-retain mode", () => {
 		expect(await sink.dump()).toMatchObject({ output: "abcdefgh", truncated: false, elidedBytes: undefined });
 	});
 
+	test.each([
+		[2, ["a中q=xyz"]],
+		[2, ["a中q", "=xyz"]],
+		[2, ["a", "中", "q", "=xyz"]],
+		[4, ["a中q", "=xyz"]],
+	])(
+		"keeps byte order when a multi-byte char overflows the head (headBytes %p, chunks %p)",
+		async (headBytes, chunks) => {
+			const sink = new OutputSink({ headBytes, maxColumns: 0 });
+			for (const chunk of chunks) sink.push(chunk);
+			expect((await sink.dump()).output).toBe("a中q=xyz");
+		},
+	);
+
 	test("replace + push appends to the tail, realigns totals, and emits no elision marker", async () => {
 		// The bash-minimizer flow: stale pre-replace totals must not trigger middle elision.
 		const sink = new OutputSink({ spillThreshold: 1024, headBytes: 64 });

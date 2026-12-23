@@ -42,6 +42,7 @@
 import {
 	TSP_TEXT_KINDS,
 	type TspKind,
+	type TspMarkdownProps,
 	type TspNode,
 	type TspOp,
 	type TspOverlayAnchor,
@@ -52,6 +53,7 @@ import type { CanvasProps, UiNode } from "../node";
 import type { NodeAnchor } from "../types";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
+import { nodeLinkSchemes, routedLinkSchemes } from "../term/painters/md";
 import { holdPartialTableRow, speculativeStreamingSource } from "../text/markdown/stream";
 import { stringifyTspJson } from "./apc";
 import type { NativeEnvironment } from "./connection";
@@ -887,15 +889,26 @@ export class Reconciler {
 			// A record described inside a settling block has no canvas watcher: paint once.
 			return { ...common, cols, lines: rec.canvas ? rec.canvas() : paint(cols) };
 		}
-		if (rec.kind === "md" && "prepared" in raw) {
-			// Nor does an `md`'s note that its streaming text is final as given.
-			const { prepared, ...rest } = raw;
-			if (prepared === true) return rest;
-			raw = rest;
-		}
-		if (rec.kind === "md" && raw.stream === true && typeof raw.text === "string") {
-			// A terminal lays out every row it gets: hold the table row being written, close an open link/math span.
-			return { ...raw, text: speculativeStreamingSource(holdPartialTableRow(raw.text)) };
+		if (rec.kind === "md") {
+			// The extension link schemes whose clicks route back here (Tern sends them as `link` actions),
+			// narrowed by the node's own (a thought's `links: []`, which the terminal routes none of either).
+			// While none route here, a node's own `links` stay home too: an older Tern has no use for them.
+			if (routedLinkSchemes().length > 0) {
+				raw = { ...raw, links: nodeLinkSchemes((raw as TspMarkdownProps).links) };
+			} else if ("links" in raw) {
+				const { links: _links, ...rest } = raw;
+				raw = rest;
+			}
+			if ("prepared" in raw) {
+				// Nor does an `md`'s note that its streaming text is final as given.
+				const { prepared, ...rest } = raw;
+				if (prepared === true) return rest;
+				raw = rest;
+			}
+			if (raw.stream === true && typeof raw.text === "string") {
+				// A terminal lays out every row it gets: hold the table row being written, close an open link/math span.
+				return { ...raw, text: speculativeStreamingSource(holdPartialTableRow(raw.text)) };
+			}
 		}
 		if (rec.kind === "overlay" && raw.end === undefined) {
 			// The child keyed `end` sits at the title row's end: the terminal is given its wire id.
@@ -1239,6 +1252,7 @@ export class Reconciler {
 				});
 			}
 			let first = true;
+			let links: readonly string[] | undefined;
 			effect(() => {
 				node.props();
 				node.children();
@@ -1247,6 +1261,12 @@ export class Reconciler {
 				node.scroll();
 				rec.canvas?.();
 				if (settleable) isSettled(node);
+				// An `md` carries the routed link schemes (`#sentProps`): new ones re-send props that did not change.
+				const routed = rec.kind === "md" ? routedLinkSchemes() : undefined;
+				if (routed !== links) {
+					if (!first) rec.rawProps = undefined;
+					links = routed;
+				}
 				if (first) first = false;
 				else this.#markDirty(rec);
 			});
@@ -1319,14 +1339,19 @@ export class Reconciler {
 		};
 		drop(rec);
 		const root = rec.node!;
+		let md = false;
 		const read = (node: UiNode): void => {
+			if (node.kind === "md") md = true;
 			node.props();
 			for (const child of node.children()) read(child);
 		};
 		rec.stop = createRoot(dispose => {
 			let first = true;
 			effect(() => {
+				md = false;
 				read(root);
+				// The routed link schemes reach its `md`s (`#sentProps`); a block without one ignores them.
+				if (md) routedLinkSchemes();
 				if (first) first = false;
 				else this.#markDirty(rec);
 			});

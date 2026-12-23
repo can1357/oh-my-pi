@@ -119,6 +119,119 @@ function sentImageBytes(message: Message, model: Model, metadataWire: boolean): 
 	return bytes;
 }
 
+/**
+ * Images the provider-image clamps evicted for one model, valid while that model's provider prefix stays warm.
+ *
+ * A stateless clamp recomputes its drops per request, so a request with fewer images (a pruned result, a removed
+ * attachment) brings an evicted image back and rewrites the cached prefix from there. Passing {@link for}'s set to
+ * {@link clampProviderContextImages} and {@link clampProviderContextImageBytes} keeps every evicted image evicted until
+ * the epoch moves (compaction, a forced head event, another sanctioned prefix rewrite). Memory is per model: epochs
+ * are, and a switch back to a still-warm model must resend what its cache holds.
+ */
+export class ImageEvictionMemory {
+	readonly #scopes = new Map<string, { epoch: number; evicted: Set<string> }>();
+
+	/**
+	 * The evicted image keys of `model` for `epoch`, to pass to both clamps of one request. A moved epoch forgets the
+	 * previous evictions; the clamps prune keys whose message left the context.
+	 */
+	for(model: Pick<Model, "provider" | "id">, epoch: number): Set<string> {
+		const id = `${model.provider}/${model.id}`;
+		const scope = this.#scopes.get(id);
+		if (scope?.epoch === epoch) return scope.evicted;
+		const evicted = new Set<string>();
+		this.#scopes.set(id, { epoch, evicted });
+		return evicted;
+	}
+}
+
+/** Where an image's eviction key starts: the message's stable identity across requests. */
+function evictionMessageKey(message: Message): string | undefined {
+	switch (message.role) {
+		case "toolResult":
+			return `toolResult:${message.toolCallId}`;
+		case "user":
+		case "developer":
+			return `${message.role}:${message.timestamp}`;
+		default:
+			return undefined;
+	}
+}
+
+/** An image block's memoized content digest: converted history keeps its blocks across requests. */
+const kImageDigest = Symbol("providerImageBudget.imageDigest");
+
+interface DigestedImage extends ImageContent {
+	[kImageDigest]?: { data: string; url: string | undefined; digest: string };
+}
+
+/** Digest of an image's bytes (a URL-only block's URL), memoized on the block. */
+function imageDigest(part: DigestedImage): string {
+	const memo = part[kImageDigest];
+	if (memo && memo.data === part.data && memo.url === part.url) return memo.digest;
+	const digest = Bun.hash(part.data.length > 0 ? part.data : (part.url ?? "")).toString(36);
+	// Non-enumerable: copies, comparisons and serializers never see the memo.
+	Object.defineProperty(part, kImageDigest, {
+		value: { data: part.data, url: part.url, digest },
+		writable: true,
+		configurable: true,
+	});
+	return digest;
+}
+
+/** The message key a keyed clamp files a message's images under, or `undefined` for an unkeyed clamp. */
+function imageScope(message: Message, state: ImageBudgetState): string | undefined {
+	return state.evicted ? evictionMessageKey(message) : undefined;
+}
+
+/**
+ * An image's eviction key: `<message key>#<content digest>`. Content, not block position: the transforms between the
+ * count and byte clamps (resize, unreadable drops, URL decoration) rebuild messages and move blocks, and a re-encoded
+ * image is a different image to the byte clamp.
+ */
+function contentImageKey(scope: string, part: ImageContent): string {
+	return `${scope}#${imageDigest(part)}`;
+}
+
+/** A computer result whose route sends its metadata screenshot is one image. */
+function screenshotImageKey(scope: string): string {
+	return `${scope}#screenshot`;
+}
+
+/**
+ * Forgets keys whose message left `context`, then drops the images `evicted` still holds, with the usual omission
+ * notes. Pruning goes by message, not block: a later clamp of the same request no longer sees the images an earlier one
+ * dropped.
+ */
+function dropEvictedImages(context: Context, model: Model, metadataWire: boolean, evicted: Set<string>): Context {
+	if (evicted.size === 0) return context;
+	const present = new Set<string>();
+	let anyEvicted = false;
+	for (const message of context.messages) {
+		const key = evictionMessageKey(message);
+		if (key === undefined) continue;
+		present.add(key);
+		if (anyEvicted) continue;
+		if (sentScreenshotBytes(message, metadataWire) !== undefined) {
+			anyEvicted = evicted.has(screenshotImageKey(key));
+		} else if (Array.isArray(message.content)) {
+			anyEvicted = message.content.some(part => part.type === "image" && evicted.has(contentImageKey(key, part)));
+		}
+	}
+	for (const key of evicted) {
+		if (!present.has(key.slice(0, key.lastIndexOf("#")))) evicted.delete(key);
+	}
+	if (!anyEvicted) return context;
+	return clampImages(context, {
+		remainingDrops: 0,
+		inlineBytes: 0,
+		byteBudget: Number.POSITIVE_INFINITY,
+		model,
+		metadataWire,
+		evicted,
+	});
+}
+
 interface ImageBudgetState {
 	remainingDrops: number;
 	inlineBytes: number;
@@ -130,25 +243,45 @@ interface ImageBudgetState {
 	kept?: ReadonlySet<Message>;
 	/** Where set, accrues the text bytes evicted computer screenshots send instead ({@link clampToolResultMessage}). */
 	fallbackTextBytes?: number;
+	/** Image keys always dropped; every image this clamp drops joins them ({@link ImageEvictionMemory}). */
+	evicted?: Set<string>;
 }
 
 function needsImageDrop(state: ImageBudgetState): boolean {
 	return state.remainingDrops > 0 || state.inlineBytes > state.byteBudget;
 }
 
-function clampContent(content: readonly UserContentBlock[], state: ImageBudgetState): UserContentBlock[] | undefined {
+/** Whether a message may need rewriting: new drops are due, or remembered evictions may apply to it. */
+function mayClamp(state: ImageBudgetState): boolean {
+	return needsImageDrop(state) || (state.evicted !== undefined && state.evicted.size > 0);
+}
+
+function clampContent(
+	content: readonly UserContentBlock[],
+	state: ImageBudgetState,
+	scope: string | undefined,
+): UserContentBlock[] | undefined {
 	let clamped: UserContentBlock[] | undefined;
 	let dropped = 0;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
-		if (part.type === "image" && needsImageDrop(state)) {
-			const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : inlineImageBytes(part, state.model);
-			if (state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0)) {
+		if (part.type === "image") {
+			const key = scope === undefined ? undefined : contentImageKey(scope, part);
+			if (key !== undefined && state.evicted?.has(key)) {
 				clamped ??= content.slice(0, index);
-				if (state.remainingDrops > 0) state.remainingDrops--;
-				state.inlineBytes -= bytes;
 				dropped++;
 				continue;
+			}
+			if (needsImageDrop(state)) {
+				const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : inlineImageBytes(part, state.model);
+				if (state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0)) {
+					clamped ??= content.slice(0, index);
+					if (state.remainingDrops > 0) state.remainingDrops--;
+					state.inlineBytes -= bytes;
+					dropped++;
+					if (key !== undefined) state.evicted?.add(key);
+					continue;
+				}
 			}
 		}
 		clamped?.push(part);
@@ -163,14 +296,14 @@ function clampContent(content: readonly UserContentBlock[], state: ImageBudgetSt
 }
 
 function clampUserMessage(message: UserMessage, state: ImageBudgetState): UserMessage {
-	if (!Array.isArray(message.content) || !needsImageDrop(state)) return message;
-	const content = clampContent(message.content, state);
+	if (!Array.isArray(message.content) || !mayClamp(state)) return message;
+	const content = clampContent(message.content, state, imageScope(message, state));
 	return content ? { ...message, content, providerPayload: undefined } : message;
 }
 
 function clampDeveloperMessage(message: DeveloperMessage, state: ImageBudgetState): DeveloperMessage {
-	if (!Array.isArray(message.content) || !needsImageDrop(state)) return message;
-	const content = clampContent(message.content, state);
+	if (!Array.isArray(message.content) || !mayClamp(state)) return message;
+	const content = clampContent(message.content, state, imageScope(message, state));
 	return content ? { ...message, content, providerPayload: undefined } : message;
 }
 
@@ -189,16 +322,21 @@ const COMPUTER_FALLBACK_TEXT_CHARS = 16_000;
  * metadata stays.
  */
 function clampToolResultMessage(message: ToolResultMessage, state: ImageBudgetState): ToolResultMessage {
-	if (!needsImageDrop(state)) return message;
+	if (!mayClamp(state)) return message;
+	const scope = imageScope(message, state);
 	const screenshot = sentScreenshotBytes(message, state.metadataWire);
 	if (screenshot === undefined) {
-		const content = clampContent(message.content, state);
+		const content = clampContent(message.content, state, scope);
 		return content ? { ...message, content } : message;
 	}
-	const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : screenshot;
-	if (state.remainingDrops <= 0 && !(state.inlineBytes > state.byteBudget && bytes > 0)) return message;
-	if (state.remainingDrops > 0) state.remainingDrops--;
-	state.inlineBytes -= bytes;
+	const key = scope === undefined ? undefined : screenshotImageKey(scope);
+	if (key === undefined || !state.evicted?.has(key)) {
+		const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : screenshot;
+		if (state.remainingDrops <= 0 && !(state.inlineBytes > state.byteBudget && bytes > 0)) return message;
+		if (state.remainingDrops > 0) state.remainingDrops--;
+		state.inlineBytes -= bytes;
+		if (key !== undefined) state.evicted?.add(key);
+	}
 	const text = message.content.filter(part => part.type === "text");
 	// The note leads: the route sends this text truncated from the end.
 	const content = text.length > 0 ? [omittedImages(1), ...text] : [IMAGE_OMISSION];
@@ -252,24 +390,30 @@ export function steppedExcess(excess: number, budget: number, stepPercent = DEFA
  * {@link countImages} counts exactly the roles {@link clampImages} can drop, so the
  * budget is always fully spendable and the clamp never evicts an input image
  * on behalf of a model output.
+ *
+ * With `evicted` ({@link ImageEvictionMemory.for}), images it holds are always dropped, the steps are counted over the
+ * rest, and every newly dropped image joins it: fewer images never bring an evicted one back.
  */
 export function clampProviderContextImages(
 	context: Context,
 	model: Model,
 	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
+	evicted?: Set<string>,
 ): Context {
 	if (!model.input.includes("image")) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
-	const totalImages = countImages(context, metadataWire);
+	const base = evicted ? dropEvictedImages(context, model, metadataWire, evicted) : context;
+	const totalImages = countImages(base, metadataWire);
 	const budget = providerImageBudget(model);
-	if (totalImages <= budget) return context;
+	if (totalImages <= budget) return base;
 	const remainingDrops = Math.min(totalImages, steppedExcess(totalImages - budget, budget, evictionStepPercent));
-	return clampImages(context, {
+	return clampImages(base, {
 		remainingDrops,
 		inlineBytes: 0,
 		byteBudget: Number.POSITIVE_INFINITY,
 		model,
 		metadataWire,
+		evicted,
 	});
 }
 
@@ -389,35 +533,40 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
  * Drops oldest inline image blocks so their base64 fits the deployment's request-body budget: its inline-image byte
  * budget and, where the host sets a `request-body-byte-limit`, what the request's other bytes leave of that limit.
  * Runs after URL/provider-file decoration: blocks the provider receives as references carry no inline bytes.
+ *
+ * With `evicted` ({@link ImageEvictionMemory.for}), images it holds are always dropped, even from the newest messages
+ * a body limit protects; the budget is spent on the rest, and every newly dropped image joins it.
  */
 export function clampProviderContextImageBytes(
 	context: Context,
 	model: Model,
 	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
+	evicted?: Set<string>,
 ): Context {
 	if (!model.input.includes("image")) return context;
 	const budgetedHost = reachesBudgetedHost(model);
 	const byteBudget = resolveInlineImageByteBudget(model, budgetedHost);
 	if (byteBudget === undefined) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
+	const base = evicted ? dropEvictedImages(context, model, metadataWire, evicted) : context;
 	let inlineBytes = 0;
 	// Assistant images are model outputs no serializer replays (see countImages): never charged.
-	for (const message of context.messages) {
+	for (const message of base.messages) {
 		if (message.role !== "assistant") inlineBytes += sentImageBytes(message, model, metadataWire);
 	}
-	if (inlineBytes === 0) return context;
+	if (inlineBytes === 0) return base;
 	const bodyLimit = resolveRequestBodyByteLimit(model, budgetedHost);
 	if (bodyLimit === undefined) {
-		if (inlineBytes <= byteBudget) return context;
+		if (inlineBytes <= byteBudget) return base;
 		const target = Math.max(
 			0,
 			inlineBytes - steppedExcess(inlineBytes - byteBudget, byteBudget, evictionStepPercent),
 		);
-		return clampImages(context, { remainingDrops: 0, inlineBytes, byteBudget: target, model, metadataWire });
+		return clampImages(base, { remainingDrops: 0, inlineBytes, byteBudget: target, model, metadataWire, evicted });
 	}
 	// Only what the other bytes leave of the body limit may hold images, whatever the image budget allows.
-	let imageRoom = bodyLimit - REQUEST_ENVELOPE_BYTES - otherRequestBytes(context, model, metadataWire);
-	let clamped = context;
+	let imageRoom = bodyLimit - REQUEST_ENVELOPE_BYTES - otherRequestBytes(base, model, metadataWire);
+	let clamped = base;
 	for (;;) {
 		const budget = Math.min(byteBudget, imageRoom);
 		if (inlineBytes <= budget) return clamped;
@@ -430,6 +579,7 @@ export function clampProviderContextImageBytes(
 			metadataWire,
 			kept,
 			fallbackTextBytes: 0,
+			evicted,
 		};
 		clamped = clampImages(clamped, state);
 		// Text that evicted computer screenshots send instead shrinks the room: evict again while it crowds the rest.
