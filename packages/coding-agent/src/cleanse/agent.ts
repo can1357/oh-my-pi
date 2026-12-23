@@ -11,6 +11,7 @@ import { discoverAuthStorage } from "../sdk";
 import { SessionManager } from "../session/session-manager";
 import { reserveStructuredSubagentId, runStructuredSubagent } from "../task/structured-subagent";
 import type { AgentProgress } from "../task/task-details";
+import { BROWSER_LIVE_VIEW_EVENT_CHANNEL } from "../tools/browser/cloud/live-view";
 import type { ToolSession } from "../tools";
 import { EventBus } from "../utils/event-bus";
 import type { CleanseCheckerDescriptor, CustomCleanseCheckerSpec } from "./checkers";
@@ -68,6 +69,8 @@ export async function createCleanseAgentRuntime(options: {
 	cwd?: string;
 	model: string;
 	hooks?: CleanseAgentHooks;
+	/** The UI's bus: receives the live view links of cloud browser tabs the workers open, and nothing else. */
+	liveViewBus?: EventBus;
 }): Promise<CleanseAgentRuntime> {
 	const cwd = options.cwd ?? getProjectDir();
 	const settings = await Settings.init({ cwd });
@@ -91,6 +94,11 @@ export async function createCleanseAgentRuntime(options: {
 	const sessionFile = sessionManager.getSessionFile();
 	if (!sessionFile) throw new Error("Cleanse session could not be persisted");
 	const eventBus = new EventBus();
+	const { liveViewBus } = options;
+	// The cleanse panel shows the workers' progress, so their other frames stay off the UI's bus.
+	if (liveViewBus) {
+		eventBus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => liveViewBus.emit(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data));
+	}
 	const toolSession: ToolSession = {
 		cwd,
 		hasUI: false,
@@ -99,6 +107,7 @@ export async function createCleanseAgentRuntime(options: {
 		enableIrc: true,
 		enableMCP: false,
 		eventBus,
+		subagentEventBus: eventBus,
 		getSessionFile: () => sessionFile,
 		getSessionId: () => sessionManager.getSessionId(),
 		getArtifactsDir: () => sessionManager.getArtifactsDir(),

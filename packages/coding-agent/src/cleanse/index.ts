@@ -1,4 +1,5 @@
 import { getProjectDir } from "@oh-my-pi/pi-utils";
+import type { EventBus } from "../utils/event-bus";
 import { shortenPath } from "../utils/render-utils";
 import { type CleanseAgentHooks, type CleanseAgentRuntime, createCleanseAgentRuntime } from "./agent";
 import { groupDiagnosticsByFile } from "./balance";
@@ -41,6 +42,8 @@ export interface CleanseRunUi {
 	pickTarget?(checkers: readonly CleanseCheckerDescriptor[]): Promise<CleanseTargetChoice>;
 	/** Free-form request prompt when no runnable checker was discovered; `null` cancels. */
 	promptRequest?(): Promise<string | null>;
+	/** Where the UI listens for the live view links of cloud browser tabs; omit without one. */
+	liveViewBus?: EventBus;
 }
 
 /**
@@ -75,7 +78,7 @@ export async function runCleanse(
 		runtimePromise ??= (async () => {
 			board.phase(`Resolving model ${model}...`);
 			try {
-				runtime = await createCleanseAgentRuntime({ cwd, model, hooks });
+				runtime = await createCleanseAgentRuntime({ cwd, model, hooks, liveViewBus: ui.liveViewBus });
 			} finally {
 				board.phase(undefined);
 			}

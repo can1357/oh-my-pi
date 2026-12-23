@@ -101,6 +101,7 @@ export class CleanseCommandController {
 					printError: text => run.panel.logError(text),
 					pickTarget: checkers => this.#pickTarget(checkers),
 					promptRequest: () => this.#promptRequest(),
+					liveViewBus: this.ctx.subagentEventBus ?? this.ctx.eventBus,
 				},
 				run.abortController.signal,
 			);
