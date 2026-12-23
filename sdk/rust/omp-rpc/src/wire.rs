@@ -3049,6 +3049,30 @@ impl SubagentStatus {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AsyncJobStatus {
+	#[serde(rename = "running")]
+	Running,
+	#[serde(rename = "completed")]
+	Completed,
+	#[serde(rename = "failed")]
+	Failed,
+	#[serde(rename = "cancelled")]
+	Cancelled,
+}
+
+impl AsyncJobStatus {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Running => "running",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
+		}
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TodoItem {
 	pub content: String,
@@ -3405,6 +3429,9 @@ pub struct SessionState {
 	/// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	#[serde(rename = "hasPendingAsyncWork", default = "default_session_state_has_pending_async_work")]
 	pub has_pending_async_work: bool,
+	/// Running background jobs: the `running` rows of `get_jobs`.
+	#[serde(rename = "asyncJobCount", default = "default_session_state_async_job_count")]
+	pub async_job_count: i64,
 	/// Idle with nothing queued or pending; same predicate as `session_settled`.
 	#[serde(rename = "isSettled", default = "default_session_state_is_settled")]
 	pub is_settled: bool,
@@ -3852,6 +3879,54 @@ pub struct SubagentMessages {
 	pub reset: bool,
 	pub entries: Vec<Map<String, Value>>,
 	pub messages: Vec<AgentMessage>,
+}
+
+/// An agent owning listed jobs, or an ancestor linking one to the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsyncJobAgent {
+	pub id: String,
+	#[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+	pub parent_id: Option<String>,
+}
+
+/// A background job as `/jobs` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsyncJob {
+	pub id: String,
+	/// Kind of work: `bash`, `task`, `eval` or `extension` today. Kinds keep being added, so map one you do not know to a generic job.
+	pub r#type: String,
+	pub status: AsyncJobStatus,
+	pub label: String,
+	/// Epoch ms the job started.
+	#[serde(rename = "startTime")]
+	pub start_time: f64,
+	/// How long the job has run: until `endTime` once settled, else until this snapshot.
+	#[serde(rename = "elapsedMs")]
+	pub elapsed_ms: f64,
+	/// What the model said the call is for; `/jobs` leads its rows with it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intent: Option<String>,
+	/// Full command line of a job that runs a process; `label` is cut to 120 characters.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub command: Option<String>,
+	/// One line on what a long command does and when it ends, while job widgets are on.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub caption: Option<String>,
+	/// Registry id of the agent that owns the job; a subagent's jobs name the subagent.
+	#[serde(rename = "ownerId", default, skip_serializing_if = "Option::is_none")]
+	pub owner_id: Option<String>,
+	/// Subagent a task job runs.
+	#[serde(rename = "agentId", default, skip_serializing_if = "Option::is_none")]
+	pub agent_id: Option<String>,
+	/// A running task's current step in its own words, one line.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stage: Option<String>,
+	/// A running task's latest completion self-estimate, 0-100.
+	#[serde(rename = "completionPercent", default, skip_serializing_if = "Option::is_none")]
+	pub completion_percent: Option<f64>,
+	/// Epoch ms the job settled; absent while it runs.
+	#[serde(rename = "endTime", default, skip_serializing_if = "Option::is_none")]
+	pub end_time: Option<f64>,
 }
 
 /// Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.
@@ -4643,6 +4718,12 @@ pub struct PromptResultEvent {
 /// The session went quiet: the last run yielded and no background work can wake it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSettledEvent {}
+
+/// The background job list, pushed when a job starts, settles or its widget changes; at most four frames a second.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsyncJobsUpdateEvent {
+	pub jobs: Vec<AsyncJob>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionError {
@@ -5572,6 +5653,8 @@ pub enum RpcNotification {
 	PromptResult(PromptResultEvent),
 	/// The session went quiet: the last run yielded and no background work can wake it.
 	SessionSettled(SessionSettledEvent),
+	/// The background job list, pushed when a job starts, settles or its widget changes; at most four frames a second.
+	AsyncJobsUpdate(AsyncJobsUpdateEvent),
 	ExtensionError(ExtensionError),
 	/// Extension UI request, discriminated by `method`.
 	ExtensionUiRequest(ExtensionUiRequest),
@@ -5625,6 +5708,7 @@ impl RpcNotification {
 			Some("ready") => |value| serde_json::from_value(value).map(Self::Ready),
 			Some("prompt_result") => |value| serde_json::from_value(value).map(Self::PromptResult),
 			Some("session_settled") => |value| serde_json::from_value(value).map(Self::SessionSettled),
+			Some("async_jobs_update") => |value| serde_json::from_value(value).map(Self::AsyncJobsUpdate),
 			Some("extension_error") => |value| serde_json::from_value(value).map(Self::ExtensionError),
 			Some("extension_ui_request") => |value| serde_json::from_value(value).map(Self::ExtensionUiRequest),
 			Some("available_commands_update") => |value| serde_json::from_value(value).map(Self::AvailableCommandsUpdate),
@@ -5659,6 +5743,7 @@ impl Serialize for RpcNotification {
 			Self::Ready(member) => serialize_tagged(member, &[("type", "ready")], serializer),
 			Self::PromptResult(member) => serialize_tagged(member, &[("type", "prompt_result")], serializer),
 			Self::SessionSettled(member) => serialize_tagged(member, &[("type", "session_settled")], serializer),
+			Self::AsyncJobsUpdate(member) => serialize_tagged(member, &[("type", "async_jobs_update")], serializer),
 			Self::ExtensionError(member) => serialize_tagged(member, &[("type", "extension_error")], serializer),
 			Self::ExtensionUiRequest(member) => member.serialize(serializer),
 			Self::AvailableCommandsUpdate(member) => serialize_tagged(member, &[("type", "available_commands_update")], serializer),
@@ -5711,7 +5796,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "async_jobs_update" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_levels" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "loop_updated" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_catchup_start" | "advisor_catchup_end" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "todo_updated" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5957,6 +6042,12 @@ pub struct SteerSubagentParams {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetJobsResult {
+	pub jobs: Vec<AsyncJob>,
+	pub agents: Vec<AsyncJobAgent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6770,6 +6861,10 @@ fn default_session_state_has_pending_async_work() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
 
+fn default_session_state_async_job_count() -> i64 {
+	serde_json::from_str("0").expect("valid wire default")
+}
+
 fn default_session_state_is_settled() -> bool {
 	serde_json::from_str("false").expect("valid wire default")
 }
@@ -7341,6 +7436,20 @@ impl Command for SteerSubagentCommand {
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		let _ = data;
 		Ok(())
+	}
+}
+
+/// List the background jobs `/jobs` reads, subagents' included: running first, then the newest settled ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetJobsCommand {}
+
+impl Command for GetJobsCommand {
+	const NAME: &'static str = "get_jobs";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<AsyncJob>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<GetJobsResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.jobs)
 	}
 }
 

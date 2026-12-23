@@ -147,6 +147,19 @@ export function agentProgress(
 	return first;
 }
 
+/** The finite completion estimate and single-line stage shared by job progress readers. */
+export function agentProgressEstimate(progress: Record<string, unknown> | undefined): {
+	completionPercent?: number;
+	stage?: string;
+} {
+	const completionPercent = progress?.completionPercent;
+	const stage = typeof progress?.stage === "string" ? progress.stage.trim().replace(/\s+/g, " ") : "";
+	return {
+		...(typeof completionPercent === "number" && Number.isFinite(completionPercent) ? { completionPercent } : {}),
+		...(stage ? { stage } : {}),
+	};
+}
+
 /**
  * What an evicted job's id still answers once its row is gone, so a reader
  * learns where its result went instead of a bare "not found".

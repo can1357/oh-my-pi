@@ -103,6 +103,7 @@ import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./h
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
+import { listRpcJobs, RpcAsyncJobsEmitter } from "./rpc-jobs";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
@@ -2248,6 +2249,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
+	const asyncJobsUpdates = new RpcAsyncJobsEmitter(session, frame => output(frame));
 	await goalController.reconcile();
 	await goalController.settled();
 
@@ -2270,6 +2272,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * rejection with no latched store failure still surfaces to the caller.
 	 */
 	const disposeAndExit = async (): Promise<never> => {
+		asyncJobsUpdates.dispose();
 		try {
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
 			await btw.close().catch(btwError => {
@@ -2858,6 +2861,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					queuedMessageCount: session.queuedMessageCount,
 					hasPendingAsyncWork: session.wakeSources !== undefined,
+					asyncJobCount: session.getAsyncJobTree({ recentLimit: 0 })?.running.length ?? 0,
 					// A scheduled goal continuation will start a turn: not settled. A "not settled"
 					// answer opens a stretch that `session_settled` closes.
 					isSettled: settleWatcher.isSettled(),
@@ -3117,6 +3121,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
+			}
+
+			case "get_jobs": {
+				return success(id, "get_jobs", listRpcJobs(session));
 			}
 
 			// =================================================================
