@@ -4,11 +4,11 @@
 
 ### Added
 
-- Added `resetSamplingProfilerForTest()` to `@oh-my-pi/pi-tui/diag/loop-sampler`: call it from your `bun test` preload so that, on Linux under `--isolate`, a test file that ends with a TUI host still started no longer keeps every later test file in memory. Elsewhere it leaves the profiler alone, so a profile you asked for with `--cpu-prof` is kept.
+- Added `resetSamplingProfilerForTest()` to `@oh-my-pi/pi-tui/diag/loop-sampler`: call it from your `bun test` preload so that, on Linux under `--isolate`, a test file that ends with a TUI host still started no longer keeps every later test file in memory. Elsewhere it leaves the profiler alone, so a profile you asked for with `--cpu-prof` is kept ([#24057](https://github.com/can1357/oh-my-pi/pull/24057) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
-- Fixed `startHost` leaving the event-loop watchdog and JSC's sampling profiler running for the rest of the process when it throws after the driver starts.
+- Fixed `startHost` leaving the event-loop watchdog and JSC's sampling profiler running for the rest of the process when it throws after the driver starts ([#24057](https://github.com/can1357/oh-my-pi/pull/24057) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.7] - 2026-12-21
 
