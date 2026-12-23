@@ -488,6 +488,7 @@ it("salvages prompts on a later write when the first repair of a damaged write-a
 	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	peer.close();
 	await storage.add("beta prompt in the log", "/project", "session-a");
+	const target = storage.getRecent(100).find(entry => entry.prompt === "alpha prompt 0")!;
 
 	damageHistoryRootInWal(dbPath);
 
@@ -498,6 +499,8 @@ it("salvages prompts on a later write when the first repair of a damaged write-a
 	});
 	try {
 		await storage.add("gamma prompt while the disk is full", "/project", "session-b");
+		// The picker deletes from its key handler, so a delete the damaged store refuses is skipped.
+		storage.delete(target.id);
 	} finally {
 		vi.restoreAllMocks();
 	}

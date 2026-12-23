@@ -555,19 +555,24 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 */
 	delete(id: number): void {
 		void this.#drain.flush();
-		// A failed repair leaves no store to delete from; the next write repairs it again.
+		// A failed repair leaves no store to delete from, or a damaged one; the next write repairs it again.
 		if (!this.#connected) {
 			logger.warn("HistoryStorage delete skipped: the store is not open", { id });
 			return;
 		}
-		if (id >= 0) {
-			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
-			return;
-		}
-		for (const [prompt, provisional] of this.#provisionalIds) {
-			if (provisional !== id) continue;
-			this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
-			return;
+		try {
+			if (id >= 0) {
+				this.#db.query("DELETE FROM history WHERE id = ?").run(id);
+				return;
+			}
+			for (const [prompt, provisional] of this.#provisionalIds) {
+				if (provisional !== id) continue;
+				this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
+				return;
+			}
+		} catch (error) {
+			if (!isSqliteCorruptionError(error)) throw error;
+			logger.warn("HistoryStorage delete skipped: the store is damaged", { id, error: String(error) });
 		}
 	}
 
