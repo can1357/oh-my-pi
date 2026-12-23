@@ -8,25 +8,26 @@ import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import { boxRows, hintText, plainText, propsOf, roleOf, termOf } from "./common";
 
-defineRolePainter("card", "omp.btw.inject", (node, cx): Block => {
+defineRolePainter("col", "omp.btw.inject", (node, cx): Block => {
 	const theme = cx.theme;
-	const sent = (node.props() as { tone?: string }).tone === "success";
+	const sent = propsOf<{ tone?: string }>(node).tone === "success";
 	const color = sent ? "success" : "customMessageLabel";
-	const prefix = `${theme.fg(color, "▎")} ${theme.style("strong", sent ? "➤" : " ")} `;
+	const rule = theme.fg(color, theme.symbols.box.horizontal.repeat(Math.max(1, cx.width)));
 	const children = node.children();
-	const rows: string[] = [];
-	const width = Math.max(1, cx.width - 4);
+	const rows: string[] = [rule];
+	const width = Math.max(1, cx.width);
 	children.forEach((child, index) => {
 		const props = propsOf<TspTextProps>(child);
 		if (index === children.length - 1) {
-			const label = plainText(props.spans ?? props.text).replace(/^➤ /, "");
-			rows.push(`${prefix}${theme.fg(color, label)}`);
+			const label = plainText(props.spans ?? props.text);
+			rows.push(theme.fg(color, label));
 			return;
 		}
 		const lines = wrap(props.text ?? "", width);
-		if (lines.length === 0) rows.push(prefix);
-		for (const line of lines) rows.push(`${prefix}${line}`);
+		if (lines.length === 0) rows.push("");
+		for (const line of lines) rows.push(line);
 	});
+	rows.push(rule);
 	return { rows };
 });
 
