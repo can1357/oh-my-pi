@@ -1315,6 +1315,55 @@ describe("BtwController while working", () => {
 		second.resolve(reply("Second done."));
 	});
 
+	it("does not replay history again when main drops a request whose card a stop already drew as withdrawn", async () => {
+		const first = Promise.withResolvers<TurnResult>();
+		const second = Promise.withResolvers<TurnResult>();
+		let turns = 0;
+		const turn = vi.fn((_args: SpanTurnArgs) => (turns++ === 0 ? first.promise : second.promise));
+		const send = Promise.withResolvers<boolean>();
+		const prompt = vi.fn(
+			(
+				text: string,
+				options?: { onPromptQueued?: (queued: readonly object[]) => void; onPromptAdmitted?: () => void },
+			) => {
+				options?.onPromptQueued?.([{ role: "custom", customType: "btw-inject", content: text, timestamp: 1 }]);
+				options?.onPromptAdmitted?.();
+				return send.promise;
+			},
+		);
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx, { composer: fakeComposer() });
+		const { inHistory, replayHistory } = terminalHistory(ctx);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		const firstCard = () =>
+			ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"));
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>First request.</inject>");
+		await until(() => prompt.mock.calls.length === 1);
+		first.resolve(reply("<inject>First request.</inject> Done."));
+		await drain();
+		expect(isSettled(firstCard()!.node)).toBe(true);
+		inHistory.add(firstCard()!.node);
+
+		controller.endWorkingSpan("stopped");
+		await drain();
+		const withdrawn = nodeText(firstCard()!.node);
+		expect(withdrawn).toContain("Back in the editor");
+		expect(replayHistory).toHaveBeenCalledTimes(1);
+
+		// The drop changes nothing the card shows, so the terminal's history stays as it is.
+		const text = prompt.mock.calls[0]![0];
+		expect(controller.reclaimDroppedPrompt({ text, reason: "Session cost cap reached" })).toBe(true);
+		expect(nodeText(firstCard()!.node)).toBe(withdrawn);
+		expect(replayHistory).toHaveBeenCalledTimes(1);
+		send.resolve(false);
+		second.resolve(reply("Second done."));
+	});
+
 	it("keeps a placed handed-back card live on a finished run until its verbatim send is refused", async () => {
 		const first = Promise.withResolvers<TurnResult>();
 		const turn = vi.fn((_args: SpanTurnArgs) => first.promise);
@@ -1345,6 +1394,152 @@ describe("BtwController while working", () => {
 		expect(card).toContain("Back in the editor");
 		expect(card).not.toContain("Passed to the agent");
 		expect(isSettled(firstCard()!.node)).toBe(true);
+	});
+
+	it("draws a card again as back in the editor when main drops a verbatim send it had admitted, replaying history for one in scrollback", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const send = Promise.withResolvers<boolean>();
+		let admit: (() => void) | undefined;
+		const prompt = vi.fn((_text: string, options?: { onPromptAdmitted?: () => void }) => {
+			admit = () => options?.onPromptAdmitted?.();
+			return send.promise;
+		});
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const composer = fakeComposer();
+		Object.assign(ctx, { composer });
+		const { inHistory, replayHistory } = terminalHistory(ctx);
+		const controller = track(new BtwController(ctx));
+
+		// Main finishes with the aside undecided: its message goes as written, and main admits it.
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		controller.endWorkingSpan("finished");
+		await until(() => prompt.mock.calls.length === 1);
+		const card = () => ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"));
+		admit?.();
+		await drain();
+		expect(nodeText(card()!.node)).toContain("Sent to the agent as you wrote it");
+		expect(isSettled(card()!.node)).toBe(true);
+		inHistory.add(card()!.node);
+
+		// Turn setup then drops it (an Esc, a preflight denial): scrollback must not keep saying it went.
+		send.reject(new Error("Stopped before the turn started."));
+		await drain();
+		await drain();
+		expect(nodeText(card()!.node)).toContain("Back in the editor");
+		expect(nodeText(card()!.node)).not.toContain("Sent to the agent as you wrote it");
+		expect(replayHistory).toHaveBeenCalledTimes(1);
+		expect(composer.text()).toContain("first question");
+	});
+
+	it("draws a card again as not passed when main drops a request it had admitted, replaying history for one in scrollback", async () => {
+		const first = Promise.withResolvers<TurnResult>();
+		const second = Promise.withResolvers<TurnResult>();
+		let turns = 0;
+		const turn = vi.fn((_args: SpanTurnArgs) => (turns++ === 0 ? first.promise : second.promise));
+		const send = Promise.withResolvers<boolean>();
+		const prompt = vi.fn((_text: string, options?: { onPromptAdmitted?: () => void }) => {
+			options?.onPromptAdmitted?.();
+			return send.promise;
+		});
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const { inHistory, replayHistory } = terminalHistory(ctx);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		const firstCard = () =>
+			ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"));
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>First request.</inject>");
+		await until(() => prompt.mock.calls.length === 1);
+		first.resolve(reply("<inject>First request.</inject> Done."));
+		await drain();
+		expect(nodeText(firstCard()!.node)).toContain("Passed to the agent");
+		expect(isSettled(firstCard()!.node)).toBe(true);
+		inHistory.add(firstCard()!.node);
+
+		// The cost cap drops the admitted prompt before main reads it.
+		const text = prompt.mock.calls[0]![0];
+		expect(controller.reclaimDroppedPrompt({ text, reason: "Session cost cap reached" })).toBe(true);
+		expect(nodeText(firstCard()!.node)).toContain("Not passed to the agent");
+		expect(replayHistory).toHaveBeenCalledTimes(1);
+		send.resolve(false);
+		second.resolve(reply("Second done."));
+	});
+
+	it("keeps a card as passed on when a stop follows a compaction that rebuilt main's copy of its request", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		// As the session does: the queued request is a custom message carrying its own timestamp.
+		let queued: object | undefined;
+		const promptCustomMessage = vi.fn(
+			async (
+				message: { customType: string; content: unknown; display: boolean },
+				options?: { onPromptQueued?: (queued: readonly object[]) => void; onPromptAdmitted?: () => void },
+			) => {
+				queued = { role: "custom", ...message, timestamp: 1_700_000_000_000 };
+				options?.onPromptQueued?.([queued]);
+				options?.onPromptAdmitted?.();
+				return true;
+			},
+		);
+		const session = fakeSession(turn as unknown as Turn, { promptCustomMessage, isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx, { composer: fakeComposer() });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("also update the changelog"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>Also update the changelog.</inject>");
+		await until(() => promptCustomMessage.mock.calls.length === 1);
+		pending.resolve(reply("<inject>Also update the changelog.</inject> Will do."));
+		await controller.flush();
+		await drain();
+
+		// Main read the request, then compacted: its transcript holds a copy rebuilt from the session entry.
+		Object.assign(session, { messages: [{ ...queued }] });
+		controller.endWorkingSpan("stopped");
+		const card = transcriptCards(ctx, "also update the changelog")[0]!;
+		expect(card).toContain("Also update the changelog.");
+		expect(card).not.toContain("Back in the editor");
+	});
+
+	it("marks the card of a turn still starting as back in the editor, and returns its message, when main is stopped meanwhile", async () => {
+		// The turn's first history write hangs: its request is already active when main is stopped.
+		const written = Promise.withResolvers<void>();
+		const upsert = BtwHistoryStore.prototype.upsert;
+		const write = vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementationOnce(async function (
+			this: BtwHistoryStore,
+			record,
+		) {
+			await written.promise;
+			return upsert.call(this, record);
+		});
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		const composer = fakeComposer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+
+		const asked = controller.askWhileWorking(said("first question"));
+		await until(() => write.mock.calls.length === 1);
+		controller.endWorkingSpan("stopped");
+		const card = () => ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"));
+		expect(nodeText(card()!.node)).toContain("Back in the editor");
+		expect(isSettled(card()!.node)).toBe(true);
+
+		written.resolve();
+		await asked;
+		await drain();
+		expect(composer.text()).toContain("first question");
+		expect(prompt).not.toHaveBeenCalled();
+		expect(turn).not.toHaveBeenCalled();
+		expect(nodeText(card()!.node)).toContain("Back in the editor");
 	});
 
 	it("keeps a placed card live while the final reply's only request is still being delivered", async () => {

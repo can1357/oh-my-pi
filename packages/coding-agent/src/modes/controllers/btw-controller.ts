@@ -595,15 +595,12 @@ export class BtwController {
 			this.handleCancel();
 		}
 		if (outcome === "stopped") {
-			const taken = this.ctx.session.messages;
-			for (const view of span.asides) {
-				if (!view.injected || taken.includes(view.injected)) continue;
-				// Admitted, then withdrawn by the stop: a card that settled as passed on is drawn again.
-				this.#reviseAside(view, () => {
-					view.delivery.set("failed");
-					view.handBack.set("editor");
-				});
-			}
+			// Admitted, then withdrawn by the stop: cards that settled as passed on are drawn again.
+			const withdrawn = span.asides.filter(view => view.injected && !this.#mainTook(view.injected));
+			this.#reviseAsides(withdrawn, view => {
+				view.delivery.set("failed");
+				view.handBack.set("editor");
+			});
 		}
 		for (const view of span.asides) this.#autoFoldAside(view);
 		if (span.sessionId === this.ctx.sessionManager.getSessionId()) this.#placeHeldAside();
@@ -796,23 +793,46 @@ export class BtwController {
 	}
 
 	/**
-	 * Changes what a card shows after it may have settled. One still on screen repaints; one whose rows already
-	 * reached terminal scrollback cannot, so the transcript replays history for it.
+	 * Whether main's transcript holds `message`: the object itself, or the copy a compaction rebuilt from its
+	 * session entry, which keeps the message's type and timestamp.
 	 */
-	#reviseAside(view: BtwAsideView, change: () => void): void {
-		const block = view.block;
-		if (block && !block.node.disposed) {
-			this.ctx.shell.transcript.redraw([block], () => {
-				change();
-				return true;
-			});
-		} else change();
-		this.#settleAsideOnceFinal(view);
+	#mainTook(message: AgentMessage): boolean {
+		return this.ctx.session.messages.some(
+			taken =>
+				taken === message ||
+				(taken.role === "custom" &&
+					message.role === "custom" &&
+					taken.customType === message.customType &&
+					taken.timestamp === message.timestamp),
+		);
+	}
+
+	/**
+	 * Changes what cards show after they may have settled. One still on screen repaints; rows that already reached
+	 * terminal scrollback cannot, so the transcript replays history for them, once for the batch. `change` sets only
+	 * `delivery` and `handBack`; a card it leaves as it was replays nothing.
+	 */
+	#reviseAsides(views: readonly BtwAsideView[], change: (view: BtwAsideView) => void): void {
+		const placed = new Map<TranscriptBlock, BtwAsideView>();
+		for (const view of views) {
+			if (view.block && !view.block.node.disposed) placed.set(view.block, view);
+			else change(view);
+		}
+		this.ctx.shell.transcript.redraw(placed.keys(), block => {
+			const view = placed.get(block);
+			if (!view) return false;
+			const delivery = view.delivery.peek();
+			const handBack = view.handBack.peek();
+			change(view);
+			return view.delivery.peek() !== delivery || view.handBack.peek() !== handBack;
+		});
+		for (const view of views) this.#settleAsideOnceFinal(view);
 	}
 
 	/**
 	 * Settles a placed card once its answer is final and main admitted or refused its request, so the terminal may
-	 * retire it to scrollback. A stop can still withdraw an admitted request: {@link #reviseAside} redraws it then.
+	 * retire it to scrollback. An admitted request can still be withdrawn or dropped: {@link #reviseAsides} redraws
+	 * its card then.
 	 */
 	#settleAsideOnceFinal(view: BtwAsideView | undefined): void {
 		const block = view?.block;
@@ -915,13 +935,20 @@ export class BtwController {
 			message.draft.text,
 			`verbatim:${Snowflake.next()}`,
 			(sent, reason) => {
-				if (!sent) {
-					aside?.handBack.set("editor");
+				if (sent) {
+					aside?.delivery.set(undefined);
+					this.#settleAsideOnceFinal(aside);
+				} else {
+					// Main can still drop a send it admitted: a card that settled as sent is drawn again.
+					if (aside) {
+						this.#reviseAsides([aside], view => {
+							view.handBack.set("editor");
+							view.delivery.set("failed");
+						});
+					}
 					this.#restoreDraft(message);
 					this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
 				}
-				aside?.delivery.set(sent ? undefined : "failed");
-				this.#settleAsideOnceFinal(aside);
 				settled.resolve();
 			},
 			() => {
@@ -955,8 +982,13 @@ export class BtwController {
 			options?.waitKey ?? key,
 			(sent, reason) => {
 				this.#injects.set(key, sent ? "sent" : "ready");
-				aside?.delivery.set(sent ? "sent" : "failed");
-				this.#settleAsideOnceFinal(aside);
+				if (sent) {
+					aside?.delivery.set("sent");
+					this.#settleAsideOnceFinal(aside);
+				} else if (aside) {
+					// Main can still drop a request it admitted: a card that settled as passed on is drawn again.
+					this.#reviseAsides([aside], view => view.delivery.set("failed"));
+				}
 				this.#injectsChanged(record);
 				if (sent) return;
 				if (aside) {
