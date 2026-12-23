@@ -303,6 +303,68 @@ describe("RPC queued-message editing", () => {
 			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
 		}, 30_000);
 
+		test.each([
+			["an agent's", supervisor],
+			["the user's", undefined],
+		])(
+			"%s aside a failed run never read reports the turn that answers it",
+			async (_label, source) => {
+				const firstId = await startStreamingTurn("fail-on-aside");
+				const results: RpcPromptResultFrame[] = [];
+				const bothReported = Promise.withResolvers<void>();
+				const unsubscribe = client.onPromptResult(result => {
+					results.push(result);
+					if (results.length === 2) bothReported.resolve();
+				});
+				try {
+					const asideId = await client.prompt("check the build", undefined, "aside", source);
+					await withTimeout(bothReported.promise, 10_000, "Prompts never reported their results");
+					expect(results).toMatchObject([
+						{ id: firstId, status: "error" },
+						{ id: asideId, status: "completed" },
+					]);
+				} finally {
+					unsubscribe();
+				}
+				const messages = await client.getMessages();
+				expect(messages.map(message => message.role)).toEqual([
+					"user",
+					"assistant",
+					source ? "custom" : "user",
+					"assistant",
+				]);
+			},
+			30_000,
+		);
+
+		test.each([
+			["the next prompt's turn when that prompt takes it along", "prompt", "completed"],
+			["aborted when a host abort records it", "abort", "aborted"],
+		] as const)(
+			"an aside a failed run never read reports %s",
+			async (_label, next, status) => {
+				await startStreamingTurn("fail-on-aside");
+				const failed = Promise.withResolvers<void>();
+				const unsubscribe = client.onEvent(event => {
+					if (event.type === "turn_end") failed.resolve();
+				});
+				try {
+					const result = await promptResultOf(async () => {
+						const id = await client.prompt("check the build", undefined, "aside", supervisor);
+						await withTimeout(failed.promise, 10_000, "The first turn never failed");
+						// Still inside the idle delivery window, so no wake turn has taken the aside yet.
+						if (next === "abort") await client.abort();
+						else await client.prompt("carry on", undefined, "followUp");
+						return id;
+					});
+					expect(result).toMatchObject({ agentInvoked: true, status });
+				} finally {
+					unsubscribe();
+				}
+			},
+			30_000,
+		);
+
 		test("on an idle session it starts a turn with that agent's message and never runs it as a command", async () => {
 			await client.start();
 			const result = await promptResultOf(() =>
