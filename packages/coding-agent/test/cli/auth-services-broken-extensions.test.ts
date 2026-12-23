@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
+import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { getAgentDir, getPluginsDir, getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils/dirs";
 import { runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
@@ -103,6 +104,30 @@ test("the gateway skips an extension provider that declares models without a bas
 	);
 	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
 	expect(await gatewayModels([invalid, valid])).toContain(MODEL);
+});
+
+test.each([
+	["an unknown rule directive", `rules: { "not-a-directive": true }`],
+	["a header that is no string", `headers: { "x-acme": 1 }`],
+])("a provider the gateway skips for %s leaves no stream hook or login behind", async (_label, invalidField) => {
+	const invalid = await writeExtension(
+		dir.join("invalid.ts"),
+		"anthropic",
+		`{
+	stream: () => { throw new Error("the skipped provider served a request"); },
+	oauth: { name: "Skipped", login: async () => { throw new Error("no login in tests"); } },
+	${invalidField},
+}`,
+	);
+	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
+	try {
+		expect(await gatewayModels([invalid, valid])).toContain(MODEL);
+		expect(getProviderHooks("anthropic")).toBeUndefined();
+		expect(getOAuthProviders().map(provider => provider.name)).not.toContain("Skipped");
+	} finally {
+		setProviderHooks("anthropic", undefined);
+		unregisterOAuthProvider("anthropic");
+	}
 });
 
 test("the broker skips an extension provider registered without a config and loads the rest", async () => {
