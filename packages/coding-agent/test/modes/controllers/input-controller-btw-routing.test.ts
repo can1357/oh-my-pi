@@ -2,14 +2,15 @@ import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { SecretObfuscator } from "../../../src/secrets/obfuscator";
 import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
 
 /** An editor wired for Enter while main streams, with `steeringTarget` set and the /btw side taking `takes`. */
-function streaming(target: "steer" | "aside", takes = true) {
+function streaming(target: "steer" | "aside", takes = true, obfuscator?: SecretObfuscator) {
 	const askBtwWhileWorking = vi.fn(async (_message: BtwSpanMessage) => takes);
 	const t = createInputContext({
 		ctx: { settings: Settings.isolated({ steeringTarget: target }), askBtwWhileWorking },
-		session: { isStreaming: true },
+		session: { isStreaming: true, obfuscator },
 	});
 	new InputController(t.ctx).setupEditorSubmitHandler();
 	const submit = async (text: string) => {
@@ -29,6 +30,14 @@ describe("Enter while main works", () => {
 			draft: { text: "also add new arrivals" },
 		});
 		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("with aside, keeps math and masks secrets in the side question", async () => {
+		const secrets = new SecretObfuscator([], "K".repeat(43));
+		const token = secrets.registerNamedSecret("staging", "invented-value-57");
+		const t = streaming("aside", true, secrets);
+		await t.submit("In $$2026$$ use invented-value-57");
+		expect(t.askBtwWhileWorking.mock.calls[0]![0]).toMatchObject({ question: `In $$2026$$ use ${token}` });
 	});
 
 	it("steers as before with steer, for slash input, and when no side turn took the message", async () => {

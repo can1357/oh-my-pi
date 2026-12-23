@@ -2,8 +2,8 @@ import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } 
 import { SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { MODEL_MENTION_TAG_RE } from "../session/model-mention-syntax";
-import { richTextFromProviderText } from "./format";
 import { type MentionChipHost, mentionAtomRanges, type RichTextAtomRange, richTextFromRanges } from "./parse";
+import { richTextFromPromptText } from "./prompt-secrets";
 
 const VISION_MARKER = /\[(Image|Video|Audio) #([1-9]\d*)(?:,([^\]\n]*))?\](?: attachment:\/\/\2)?/g;
 const XML_VISION_TAG = /<(IMG|VID|AUD)\s+id="([1-9]\d*)"([^>]*)\/>/g;
@@ -94,7 +94,7 @@ export function legacyVisionRanges(text: string, count = Infinity): (RichTextAto
 
 /** Display-only adapter for historical messages lacking structured parts. */
 export function legacyTextToRichText(text: string, host: LegacyAtomHost = {}): readonly RichTextPart[] {
-	const masked = richTextFromProviderText(text, host.obfuscator);
+	const masked = richTextFromPromptText(text, host.obfuscator);
 	if (typeof masked === "string") return parseLegacyText(masked, host);
 	const converted: RichText[] = [];
 	for (const part of flattenRichText(masked))

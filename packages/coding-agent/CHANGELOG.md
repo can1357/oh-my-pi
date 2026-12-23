@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Prompts keep math such as `$$2026$$` when secrets are on, instead of losing it before the model sees it.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

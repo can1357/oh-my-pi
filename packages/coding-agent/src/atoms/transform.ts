@@ -1,8 +1,9 @@
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { TOKEN_OPENING_DELIMITERS, TOKEN_TRAILING_PUNCTUATION } from "../session/model-mention-syntax";
-import { richTextFromProviderText, richTextToLlmText } from "./format";
+import { richTextToLlmText } from "./format";
 import { type RichTextAtomRange, richTextFromRanges } from "./parse";
+import { richTextFromPromptText } from "./prompt-secrets";
 
 type Media = Extract<RichTextAtom, { type: "image" | "video" }>;
 
@@ -236,7 +237,7 @@ export function compactImageAtoms(
 
 export function obfuscateRichText(rich: RichText, obfuscator?: SecretObfuscator): readonly RichTextPart[] {
 	const active = obfuscator?.obfuscates() ? obfuscator : undefined;
-	const projection = (text: string) => richTextFromProviderText(active?.obfuscate(text) ?? text, obfuscator);
+	const projection = (text: string) => richTextFromPromptText(active?.obfuscate(text) ?? text, obfuscator);
 	const safe = (text: string | undefined) => text === undefined || projection(text) === text;
 	const visit = (value: RichText): readonly RichTextPart[] => {
 		const out: RichTextPart[] = [];
