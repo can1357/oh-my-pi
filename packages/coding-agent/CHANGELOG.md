@@ -9,7 +9,7 @@
 ### Changed
 
 - Changed the default `steeringTarget` setting to `aside`, so messages sent while the agent works are answered right away in a side conversation and only actionable requests steer the active run.
-- In Tern, clicking the Spotlight total beside "Worked for" lists every shaped result of that run, so you can open each comparison and return to the list. This needs a Tern version that supports the click.
+- In Tern, clicking the Spotlight total beside "Worked for" lists every shaped result of that run, so you can open each comparison and return to the list. This needs a Tern version that supports the click. ([#24042](https://github.com/can1357/oh-my-pi/pull/24042) by [@Xytronix](https://github.com/Xytronix))
 - Long responses with many encrypted reasoning blocks use less CPU when secret redaction is active ([#23813](https://github.com/can1357/oh-my-pi/pull/23813) by [@DragonFSKY](https://github.com/DragonFSKY)).
 
 ### Fixed
