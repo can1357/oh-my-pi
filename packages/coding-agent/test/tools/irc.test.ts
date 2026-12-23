@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,6 +10,7 @@ import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
@@ -15,6 +19,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -67,11 +74,13 @@ function makeFakeSession(): FakeSession {
 	};
 }
 
-function createRealSession(overrides: Record<string, unknown> = {}): {
+function createRealSession(
+	overrides: Record<string, unknown> = {},
+	sessionManager = SessionManager.inMemory("/tmp"),
+): {
 	session: AgentSession;
 	sessionManager: SessionManager;
 } {
-	const sessionManager = SessionManager.inMemory("/tmp");
 	const session = new AgentSession({
 		agent: new Agent({
 			initialState: {
@@ -641,6 +650,840 @@ describe("IRC", () => {
 			// The turn took everything along: nothing is left to start another.
 			expect(session.yieldQueue.has()).toBe(false);
 			expect(session.ircWakesPending).toBe(false);
+		});
+
+		/**
+		 * Closes the idle delivery window at once, so a wake delivered while a transition is parked closes its window
+		 * inside it. `histories` gets the history each turn starts from, as the `markers` it holds; `prompt` is the stubbed
+		 * model call.
+		 */
+		function recordWakeTurns(session: AgentSession, markers: readonly string[]) {
+			const wait = scheduler.wait.bind(scheduler);
+			vi.spyOn(scheduler, "wait").mockImplementation((_delay, options) => wait(0, options));
+			const histories: string[][] = [];
+			const prompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+				histories.push(
+					session.agent.state.messages.flatMap(message => {
+						const serialized = JSON.stringify(message);
+						return markers.find(marker => serialized.includes(marker)) ?? [];
+					}),
+				);
+			});
+			return { histories, prompt };
+		}
+
+		/**
+		 * Parks the next secrets load until `release()` or `fail(error)`. Tree navigation, switch and new session each
+		 * await it after they moved the session and before they finish.
+		 */
+		function gateSecretsLoad() {
+			const parked = Promise.withResolvers<void>();
+			const proceed = Promise.withResolvers<void>();
+			const load = SessionSecrets.prototype.load;
+			vi.spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (
+				this: SessionSecrets,
+				...args
+			) {
+				parked.resolve();
+				await proceed.promise;
+				return load.apply(this, args);
+			});
+			return {
+				parked: parked.promise,
+				release: () => proceed.resolve(),
+				fail: (error: Error) => proceed.reject(error),
+			};
+		}
+
+		/** Waits out the delivery window and the wake it starts. */
+		async function settleWake(session: AgentSession): Promise<void> {
+			await session.waitForIdle();
+			await session.waitForStreamEnd();
+		}
+
+		/**
+		 * Waits out the wake a transition's end raises, then any window that wake's own end opens, where a second wake
+		 * would start.
+		 */
+		async function settleAfterTransition(session: AgentSession): Promise<void> {
+			await settleWake(session);
+			await settleWake(session);
+		}
+
+		/**
+		 * Delivers a peer's message while a transition is parked and waits out its delivery window. `window` tells
+		 * whether the transition was running when the message arrived and still running once its window closed.
+		 */
+		async function deliverDuringTransition(session: AgentSession, histories: string[][], id: string) {
+			const deliveredDuring = session.isSessionTransitioning;
+			const outcome = await session.deliverIrcMessage(inbound(id, "status?"));
+			await settleWake(session);
+			return {
+				window: { deliveredDuring, closedDuring: session.isSessionTransitioning },
+				outcome,
+				startedDuring: histories.length,
+			};
+		}
+
+		const KEPT = "Request on the branch the navigation selects";
+		const KEPT_REPLY = "Answer on the branch the navigation selects";
+		const LEFT = "Request on the branch the navigation leaves";
+		const LEFT_REPLY = "Answer on the branch the navigation leaves";
+
+		/**
+		 * A session on the branch KEPT, its reply, LEFT, its reply. `navigate()` starts a tree navigation to KEPT's reply
+		 * and resolves once it parks after it moved the leaf and before it rebuilds the transcript.
+		 */
+		function sessionAboutToNavigate() {
+			const { session, sessionManager } = createRealSession();
+			sessions.push(session);
+			sessionManager.appendMessage({ role: "user", content: KEPT, timestamp: Date.now() });
+			const target = sessionManager.appendMessage(createAssistantMessage(KEPT_REPLY));
+			sessionManager.appendMessage({ role: "user", content: LEFT, timestamp: Date.now() });
+			const left = sessionManager.appendMessage(createAssistantMessage(LEFT_REPLY));
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			const { histories, prompt } = recordWakeTurns(session, [KEPT, KEPT_REPLY, LEFT, LEFT_REPLY]);
+			const navigate = async () => {
+				const gate = gateSecretsLoad();
+				const navigating = session.navigateTree(target, {});
+				await gate.parked;
+				return { navigating, release: gate.release };
+			};
+			return { session, histories, prompt, navigate, left };
+		}
+
+		/**
+		 * Where a peer record landed once navigations ended: `finalBranch` is the live transcript as markers, "record" for
+		 * the record; `recordsOnBranch` and `recordsSaved` count the record on the saved branch and in the whole file.
+		 */
+		function landedRecords(session: AgentSession) {
+			const isIrcEntry = (entry: { type: string; customType?: string }) =>
+				entry.type === "custom_message" && entry.customType === "irc:incoming";
+			return {
+				finalBranch: session.agent.state.messages.flatMap(message => {
+					const serialized = JSON.stringify(message);
+					if (message.role === "custom" && message.customType === "irc:incoming") return ["record"];
+					return [KEPT, KEPT_REPLY, LEFT, LEFT_REPLY].find(marker => serialized.includes(marker)) ?? [];
+				}),
+				recordsOnBranch: session.sessionManager.getBranch().filter(isIrcEntry).length,
+				recordsSaved: session.sessionManager.getEntries().filter(isIrcEntry).length,
+			};
+		}
+
+		// Failure mode: a peer's message reaches a session while a tree navigation awaits, after the leaf moved and before
+		// the transcript is rebuilt: its wake turn starts from the transcript the navigation leaves, so the model answers
+		// over history the person navigated away from.
+		it("starts a wake from the branch a tree navigation selected, not from the branch it left", async () => {
+			const { session, histories, navigate } = sessionAboutToNavigate();
+			const { navigating, release } = await navigate();
+
+			const delivered = await deliverDuringTransition(session, histories, "msg-mid-navigation");
+			release();
+			await navigating;
+			await settleAfterTransition(session);
+
+			expect({ ...delivered, histories }).toEqual({
+				window: { deliveredDuring: true, closedDuring: true },
+				outcome: "woken",
+				startedDuring: 0,
+				histories: [[KEPT, KEPT_REPLY]],
+			});
+		});
+
+		// Failure mode: a wake waits for a yield-contract change after its delivery window closed, a tree navigation starts
+		// meanwhile, and once the change settles the wake starts from the transcript the navigation leaves.
+		it("holds a wake that waited for a yield-contract change until a tree navigation started meanwhile ends", async () => {
+			const { session, histories, navigate } = sessionAboutToNavigate();
+			const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			const refreshing = Promise.withResolvers<void>();
+			refresh.mockImplementationOnce(() => refreshing.promise);
+			const clearing = session.setWorkPoolYieldItems([]);
+			const outcome = await session.deliverIrcMessage(inbound("msg-behind-contract", "status?"));
+			// The delivery window closes; its wake waits for the contract change.
+			await session.waitForIdle();
+			const wakeWaiting = session.isStreaming && !session.isSessionTransitioning;
+			const { navigating, release } = await navigate();
+
+			refreshing.resolve();
+			await clearing;
+			await settleWake(session);
+			const settledDuring = session.isSessionTransitioning;
+			const startedDuring = histories.length;
+			release();
+			await navigating;
+			await settleAfterTransition(session);
+
+			expect({ outcome, wakeWaiting, settledDuring, startedDuring, histories }).toEqual({
+				outcome: "woken",
+				wakeWaiting: true,
+				settledDuring: true,
+				startedDuring: 0,
+				histories: [[KEPT, KEPT_REPLY]],
+			});
+		});
+
+		// Failure mode: a wake held while a transition is parked raises itself again every delivery window until the
+		// transition ends, and each time takes and ends a turn of the session, which among other things lets a computer
+		// session's display sleep.
+		it("raises a wake held by a parked tree navigation no more, and ends no turn, until the navigation ends", async () => {
+			const { session, histories, navigate } = sessionAboutToNavigate();
+			const turnsEnded: number[] = [];
+			const unregister = registerComputerController(session.getEvalKernelOwnerId(), {
+				run: () => Promise.reject(new Error("not used")),
+				capabilities: async () => undefined,
+				releaseDisplay: turn => turnsEnded.push(turn),
+				reset: async () => {},
+				close: async () => {},
+			});
+			try {
+				const queued = vi.spyOn(IrcBridge.prototype, "queueIdleWake");
+				const { navigating, release } = await navigate();
+				await deliverDuringTransition(session, histories, "msg-parked");
+				const windowClosed = { queued: queued.mock.calls.length, turnsEnded: [...turnsEnded] };
+				await settleWake(session);
+				const later = { queued: queued.mock.calls.length, turnsEnded: [...turnsEnded] };
+				release();
+				await navigating;
+				await settleAfterTransition(session);
+
+				expect({ windowClosed, later, turnsEnded, histories }).toEqual({
+					// Queued once as it was delivered and once as its window closed inside the navigation.
+					windowClosed: { queued: 2, turnsEnded: [] },
+					later: { queued: 2, turnsEnded: [] },
+					turnsEnded: [1],
+					histories: [[KEPT, KEPT_REPLY]],
+				});
+			} finally {
+				unregister();
+			}
+		});
+
+		// Failure mode: a background notice that a transition holds rides a wake that starts inside the transition, on the
+		// transcript it leaves; or, once it ends, the notice and the wake start a turn each where one was to take both.
+		it("starts one turn for a wake and a background notice both held by a tree navigation, once it ends", async () => {
+			const { session, histories, prompt, navigate } = sessionAboutToNavigate();
+			const { navigating, release } = await navigate();
+			session.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, {
+				id: "bg-held",
+				type: "bash",
+				command: "make watch",
+				pattern: "error",
+				running: () => true,
+				lines: ["error: build failed"],
+				omitted: 0,
+				stopped: false,
+			});
+
+			const delivered = await deliverDuringTransition(session, histories, "msg-with-notice");
+			release();
+			await navigating;
+			await settleAfterTransition(session);
+
+			expect({ ...delivered, histories }).toEqual({
+				window: { deliveredDuring: true, closedDuring: true },
+				outcome: "woken",
+				startedDuring: 0,
+				histories: [[KEPT, KEPT_REPLY]],
+			});
+			expect(prompt.mock.calls.map(([input]) => input)).toMatchObject([
+				[
+					{ customType: "irc:incoming", details: { id: "msg-with-notice" } },
+					{ customType: ASYNC_NOTIFY_MESSAGE_TYPE },
+				],
+			]);
+		});
+
+		const SOURCE = "Request in the session the switch leaves";
+		const SOURCE_REPLY = "Answer in the session the switch leaves";
+		const TARGET = "Request in the session the switch opens";
+
+		/** How a switch ends, what `switchSession` settles to, and the histories the held wake's turns start from. */
+		interface SwitchEnd {
+			end: "fails" | "commits";
+			switched: boolean | string;
+			histories: string[][];
+		}
+
+		/**
+		 * A saved session holding SOURCE and its reply, and a saved target session holding TARGET, recorded in another
+		 * directory when `otherCwd`. `cleanup()` disposes the session and removes both.
+		 */
+		async function sessionAboutToSwitch(options: { otherCwd?: boolean } = {}) {
+			const tempDir = TempDir.createSync("pi-irc-switch-");
+			const sessionDir = path.join(tempDir.path(), "sessions");
+			const targetCwd = options.otherCwd ? path.join(tempDir.path(), "elsewhere") : tempDir.path();
+			await fs.mkdir(targetCwd, { recursive: true });
+			const target = SessionManager.create(targetCwd, sessionDir);
+			target.appendMessage({ role: "user", content: TARGET, timestamp: Date.now() });
+			await target.ensureOnDisk();
+			const targetFile = target.getSessionFile();
+			await target.close();
+			if (!targetFile) throw new Error("Expected the target session file");
+			const { session, sessionManager } = createRealSession({}, SessionManager.create(tempDir.path(), sessionDir));
+			sessionManager.appendMessage({ role: "user", content: SOURCE, timestamp: Date.now() });
+			sessionManager.appendMessage(createAssistantMessage(SOURCE_REPLY));
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			const { histories } = recordWakeTurns(session, [SOURCE, SOURCE_REPLY, TARGET]);
+			const cleanup = async () => {
+				await session.dispose();
+				tempDir.removeSync();
+			};
+			return { session, histories, targetFile, cleanup };
+		}
+
+		// Failure mode: a peer's message reaches a session while a switch to another session awaits, and the switch then
+		// fails: its wake starts while the switch has the session disconnected, where no reply is saved and the rollback
+		// drops the turn, instead of once the session is back on its own conversation.
+		it("starts a wake held during a switch that fails once, on the session the switch returns to", async () => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch();
+			try {
+				const gate = gateSecretsLoad();
+				const switching = session.switchSession(targetFile);
+				await gate.parked;
+
+				const delivered = await deliverDuringTransition(session, histories, "msg-mid-switch");
+				gate.fail(new Error("target secrets unavailable"));
+				await expect(switching).rejects.toThrow("target secrets unavailable");
+				await settleAfterTransition(session);
+
+				expect({ ...delivered, histories }).toEqual({
+					window: { deliveredDuring: true, closedDuring: true },
+					outcome: "woken",
+					startedDuring: 0,
+					histories: [[SOURCE, SOURCE_REPLY]],
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
+		// Failure mode: as above, for a switch cancelled when the person declines to move to the target's directory.
+		it("starts a wake held during a cancelled switch once, on the session the switch returns to", async () => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch({ otherCwd: true });
+			try {
+				const asked = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<boolean>();
+				const switching = session.switchSession(targetFile, {
+					onCwdChange: () => {
+						asked.resolve();
+						return answer.promise;
+					},
+				});
+				await asked.promise;
+
+				const delivered = await deliverDuringTransition(session, histories, "msg-mid-switch");
+				answer.resolve(false);
+				const switched = await switching;
+				await settleAfterTransition(session);
+
+				expect({ ...delivered, switched, histories }).toEqual({
+					window: { deliveredDuring: true, closedDuring: true },
+					outcome: "woken",
+					startedDuring: 0,
+					switched: false,
+					histories: [[SOURCE, SOURCE_REPLY]],
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
+		// Failure mode: a peer's message for the conversation being left reaches a session while a new session is being
+		// created: it must be dropped with the rest of the old conversation's queued IRC, not start a turn in the new one.
+		it("drops a wake held while a new session is created", async () => {
+			const OLD = "Request in the conversation a new session leaves";
+			const { session, sessionManager } = createRealSession();
+			sessions.push(session);
+			sessionManager.appendMessage({ role: "user", content: OLD, timestamp: Date.now() });
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			const { histories } = recordWakeTurns(session, [OLD]);
+			const gate = gateSecretsLoad();
+			const creating = session.newSession();
+			await gate.parked;
+
+			const delivered = await deliverDuringTransition(session, histories, "msg-mid-new");
+			gate.release();
+			const created = await creating;
+			await settleAfterTransition(session);
+
+			expect({ ...delivered, created, histories, pending: session.ircWakesPending }).toEqual({
+				window: { deliveredDuring: true, closedDuring: true },
+				outcome: "woken",
+				startedDuring: 0,
+				created: true,
+				histories: [],
+				pending: false,
+			});
+		});
+
+		// Failure mode: a wake held before a switch clears the IRC queues is lost when the switch fails, because the
+		// rollback does not restore it with the rest of the cleared IRC; or it outlives a switch that commits, and starts a
+		// turn on a conversation it was not sent to.
+		it.each<SwitchEnd>([
+			{ end: "fails", switched: "target secrets unavailable", histories: [[SOURCE, SOURCE_REPLY]] },
+			{ end: "commits", switched: true, histories: [] },
+		])("keeps a wake held before a switch clears the IRC queues only if the switch rolls back ($end)", async row => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch();
+			try {
+				const reconciling = Promise.withResolvers<void>();
+				const proceed = Promise.withResolvers<void>();
+				session.setSessionBeforeSwitchReconciler(async () => {
+					reconciling.resolve();
+					await proceed.promise;
+				});
+				const gate = gateSecretsLoad();
+				const switching = session.switchSession(targetFile).then(
+					switched => switched,
+					(error: Error) => error.message,
+				);
+				await reconciling.promise;
+
+				const delivered = await deliverDuringTransition(session, histories, "msg-before-clear");
+				proceed.resolve();
+				await gate.parked;
+				if (row.end === "fails") gate.fail(new Error("target secrets unavailable"));
+				else gate.release();
+				const switched = await switching;
+				await settleAfterTransition(session);
+
+				expect({ ...delivered, switched, histories, pending: session.ircWakesPending }).toEqual({
+					window: { deliveredDuring: true, closedDuring: true },
+					outcome: "woken",
+					startedDuring: 0,
+					switched: row.switched,
+					histories: row.histories,
+					pending: false,
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
+		// Failure mode: a wake still waiting for a yield-contract change when a switch clears the IRC queues escapes the
+		// clear, and a switch that commits then starts a turn on the target session with the message sent to the one it left.
+		it.each<SwitchEnd>([
+			{ end: "commits", switched: true, histories: [] },
+			{ end: "fails", switched: "target secrets unavailable", histories: [[SOURCE, SOURCE_REPLY]] },
+		])(
+			"keeps a wake that waited for a yield-contract change across a switch's IRC clear only if the switch rolls back ($end)",
+			async row => {
+				const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch();
+				try {
+					const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+					await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+					const refreshing = Promise.withResolvers<void>();
+					refresh.mockImplementationOnce(() => refreshing.promise);
+					const clearing = session.setWorkPoolYieldItems([]);
+					const outcome = await session.deliverIrcMessage(inbound("msg-behind-contract", "status?"));
+					// The delivery window closes; its wake waits for the contract change.
+					await session.waitForIdle();
+					const wakeWaiting = session.isStreaming && !session.isSessionTransitioning;
+					const gate = gateSecretsLoad();
+					const switching = session.switchSession(targetFile).then(
+						switched => switched,
+						(error: Error) => error.message,
+					);
+					await gate.parked;
+
+					refreshing.resolve();
+					await clearing;
+					await settleWake(session);
+					const settledDuring = session.isSessionTransitioning;
+					const startedDuring = histories.length;
+					if (row.end === "fails") gate.fail(new Error("target secrets unavailable"));
+					else gate.release();
+					const switched = await switching;
+					await settleAfterTransition(session);
+
+					expect({
+						outcome,
+						wakeWaiting,
+						settledDuring,
+						startedDuring,
+						switched,
+						histories,
+						pending: session.ircWakesPending,
+					}).toEqual({
+						outcome: "woken",
+						wakeWaiting: true,
+						settledDuring: true,
+						startedDuring: 0,
+						switched: row.switched,
+						histories: row.histories,
+						pending: false,
+					});
+				} finally {
+					await cleanup();
+				}
+			},
+		);
+
+		// Failure mode: a session that a transition leaves in plan mode answers a held peer message with a turn of its own,
+		// where plan mode records the message in the conversation and leaves the next turn to the user.
+		it("records a wake held by a tree navigation without a turn when the session lands in plan mode", async () => {
+			const { session, histories, navigate } = sessionAboutToNavigate();
+			const { navigating, release } = await navigate();
+			const delivered = await deliverDuringTransition(session, histories, "msg-into-plan-mode");
+			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+			release();
+			await navigating;
+			await settleAfterTransition(session);
+
+			expect({
+				...delivered,
+				histories,
+				transcript: session.agent.state.messages.filter(
+					message => message.role === "custom" && message.customType === "irc:incoming",
+				).length,
+				saved: session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "custom_message" && entry.customType === "irc:incoming").length,
+			}).toEqual({
+				window: { deliveredDuring: true, closedDuring: true },
+				outcome: "woken",
+				startedDuring: 0,
+				histories: [],
+				transcript: 1,
+				saved: 1,
+			});
+		});
+
+		// Failure mode: a wake-state listener that throws while a transition's end raises a held wake turns the finished
+		// transition into a failed one.
+		it("finishes a tree navigation whose end raises a held wake when a wake-state listener throws", async () => {
+			const { session, histories, navigate } = sessionAboutToNavigate();
+			const { navigating, release } = await navigate();
+			const delivered = await deliverDuringTransition(session, histories, "msg-throwing-listener");
+			const unsubscribe = session.subscribeWakeState(() => {
+				throw new Error("wake-state listener failed");
+			});
+			release();
+			const navigated = await navigating.then(
+				() => "finished",
+				(error: Error) => error.message,
+			);
+			unsubscribe();
+			await settleAfterTransition(session);
+
+			expect({ ...delivered, navigated, histories }).toEqual({
+				window: { deliveredDuring: true, closedDuring: true },
+				outcome: "woken",
+				startedDuring: 0,
+				navigated: "finished",
+				histories: [[KEPT, KEPT_REPLY]],
+			});
+		});
+
+		// Failure mode: a peer's message held while a driven run holds wakes and a switch has the agent disconnected is
+		// parked for the run, the hold is released while still disconnected, and nothing raises it once the switch ends.
+		it("starts a peer's wake once after a switch that fails, when a driven run's wake hold ends during it", async () => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch();
+			try {
+				registry.register({ id: "0-Me", displayName: "task", kind: "sub", parentId: "Main", session });
+				const releaseHold = session.holdIrcWakes();
+				const gate = gateSecretsLoad();
+				const switching = session.switchSession(targetFile).then(
+					switched => switched,
+					(error: Error) => error.message,
+				);
+				await gate.parked;
+
+				const delivered = await deliverDuringTransition(session, histories, "msg-under-wake-hold");
+				releaseHold();
+				gate.fail(new Error("target secrets unavailable"));
+				const switched = await switching;
+				await settleAfterTransition(session);
+
+				expect({ ...delivered, switched, histories, pending: session.ircWakesPending }).toEqual({
+					window: { deliveredDuring: true, closedDuring: true },
+					outcome: "woken",
+					startedDuring: 0,
+					switched: "target secrets unavailable",
+					histories: [[SOURCE, SOURCE_REPLY]],
+					pending: false,
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
+		// Failure mode: a wake-state listener that throws while a rolled-back switch raises the records a wake kept across
+		// the switch's clear leaves an unhandled rejection behind, which bun test reports as this row's failure.
+		it("raises a wake kept across a rolled-back switch's clear without an unhandled rejection when a listener throws", async () => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch();
+			try {
+				const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+				await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+				const refreshing = Promise.withResolvers<void>();
+				refresh.mockImplementationOnce(() => refreshing.promise);
+				const clearing = session.setWorkPoolYieldItems([]);
+				await session.deliverIrcMessage(inbound("msg-behind-contract", "status?"));
+				await session.waitForIdle();
+				const gate = gateSecretsLoad();
+				const switching = session.switchSession(targetFile).then(
+					switched => switched,
+					(error: Error) => error.message,
+				);
+				await gate.parked;
+				refreshing.resolve();
+				await clearing;
+				await settleWake(session);
+
+				const unsubscribe = session.subscribeWakeState(() => {
+					throw new Error("wake-state listener failed");
+				});
+				gate.fail(new Error("target secrets unavailable"));
+				const switched = await switching;
+				unsubscribe();
+				await settleAfterTransition(session);
+
+				expect({ switched, histories }).toEqual({
+					switched: "target secrets unavailable",
+					histories: [[SOURCE, SOURCE_REPLY]],
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
+		// Failure mode: a session that a transition leaves in plan mode records a held peer message while a run streams,
+		// and the record's message_start replaces the live stream message.
+		it("leaves a held wake to the running turn when a tree navigation ends in plan mode mid-run", async () => {
+			const { session, histories, navigate } = sessionAboutToNavigate();
+			const { navigating, release } = await navigate();
+			const delivered = await deliverDuringTransition(session, histories, "msg-into-running-plan");
+			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+			Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
+			try {
+				release();
+				await navigating;
+				// The held wake is decided when its delivery window closes, which this waits out.
+				await session.waitForIdle();
+			} finally {
+				Reflect.deleteProperty(session, "isStreaming");
+			}
+			await settleAfterTransition(session);
+
+			expect({
+				...delivered,
+				histories,
+				transcript: session.agent.state.messages.filter(
+					message => message.role === "custom" && message.customType === "irc:incoming",
+				).length,
+				asides: await session.agent.hasQueuedAsides?.(),
+			}).toEqual({
+				window: { deliveredDuring: true, closedDuring: true },
+				outcome: "woken",
+				startedDuring: 0,
+				histories: [],
+				transcript: 0,
+				asides: true,
+			});
+		});
+
+		// Failure mode: a session disposed while a switch is parked restores, when the switch rolls back, a wake held before
+		// the switch cleared its IRC queues, and the transition's end starts a turn for it after teardown.
+		it("starts no turn after disposal for a wake that a rolled-back switch restores", async () => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch({ otherCwd: true });
+			try {
+				const reconciling = Promise.withResolvers<void>();
+				const proceed = Promise.withResolvers<void>();
+				session.setSessionBeforeSwitchReconciler(async () => {
+					reconciling.resolve();
+					await proceed.promise;
+				});
+				const asked = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<boolean>();
+				const switching = session.switchSession(targetFile, {
+					onCwdChange: () => {
+						asked.resolve();
+						return answer.promise;
+					},
+				});
+				await reconciling.promise;
+
+				const delivered = await deliverDuringTransition(session, histories, "msg-before-disposal");
+				proceed.resolve();
+				await asked.promise;
+				session.beginDispose();
+				answer.resolve(false);
+				const switched = await switching;
+				await settleAfterTransition(session);
+
+				expect({ ...delivered, switched, histories }).toEqual({
+					window: { deliveredDuring: true, closedDuring: true },
+					outcome: "woken",
+					startedDuring: 0,
+					switched: false,
+					histories: [],
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
+		// Failure mode: a session disposed while a wake waits across a switch's IRC clear, and the switch then rolls back:
+		// the rollback raise starts a turn for the kept records after teardown.
+		it("starts no turn after disposal for a wake kept across a rolled-back switch's IRC clear", async () => {
+			const { session, histories, targetFile, cleanup } = await sessionAboutToSwitch();
+			try {
+				const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+				await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+				const refreshing = Promise.withResolvers<void>();
+				refresh.mockImplementationOnce(() => refreshing.promise);
+				const clearing = session.setWorkPoolYieldItems([]);
+				const outcome = await session.deliverIrcMessage(inbound("msg-behind-contract", "status?"));
+				// The delivery window closes; its wake waits for the contract change.
+				await session.waitForIdle();
+				const gate = gateSecretsLoad();
+				const switching = session.switchSession(targetFile).then(
+					switched => switched,
+					(error: Error) => error.message,
+				);
+				await gate.parked;
+				refreshing.resolve();
+				await clearing;
+				await settleWake(session);
+				const settledDuring = session.isSessionTransitioning;
+
+				session.beginDispose();
+				gate.fail(new Error("target secrets unavailable"));
+				const switched = await switching;
+				await settleAfterTransition(session);
+
+				expect({ outcome, settledDuring, switched, histories }).toEqual({
+					outcome: "woken",
+					settledDuring: true,
+					switched: "target secrets unavailable",
+					histories: [],
+				});
+			} finally {
+				await cleanup();
+			}
+		});
+
+		// Failure mode: a session disposed while a wake waits for a yield-contract change, with no transition running,
+		// starts that wake's turn after teardown once the change settles.
+		it("starts no turn after disposal for a wake that waited for a yield-contract change", async () => {
+			const { session } = createRealSession();
+			sessions.push(session);
+			const { prompt } = recordWakeTurns(session, []);
+			const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			const refreshing = Promise.withResolvers<void>();
+			refresh.mockImplementationOnce(() => refreshing.promise);
+			const clearing = session.setWorkPoolYieldItems([]);
+			const outcome = await session.deliverIrcMessage(inbound("msg-behind-contract", "status?"));
+			// The delivery window closes; its wake waits for the contract change.
+			await session.waitForIdle();
+			const wakeWaiting = session.isStreaming && !session.isSessionTransitioning;
+
+			session.beginDispose();
+			refreshing.resolve();
+			await clearing;
+			await settleWake(session);
+
+			expect({ outcome, wakeWaiting, prompts: prompt.mock.calls.length }).toEqual({
+				outcome: "woken",
+				wakeWaiting: true,
+				prompts: 0,
+			});
+		});
+
+		// Failure mode: with a second tree navigation queued behind the first, a session in plan mode records the held peer
+		// message when the first one ends, on the branch the second one then leaves.
+		it("records a held wake once, on the final branch, when tree navigations queue up in plan mode", async () => {
+			const { session, histories, navigate, left } = sessionAboutToNavigate();
+			const { navigating, release } = await navigate();
+			const delivered = await deliverDuringTransition(session, histories, "msg-across-navigations");
+			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+			const navigatingBack = session.navigateTree(left, {});
+			release();
+			await navigating;
+			await navigatingBack;
+			await settleAfterTransition(session);
+
+			expect({ ...delivered, histories, ...landedRecords(session) }).toEqual({
+				window: { deliveredDuring: true, closedDuring: true },
+				outcome: "woken",
+				startedDuring: 0,
+				histories: [],
+				finalBranch: [KEPT, KEPT_REPLY, LEFT, LEFT_REPLY, "record"],
+				recordsOnBranch: 1,
+				recordsSaved: 1,
+			});
+		});
+
+		// Failure mode: a wake waits for a yield-contract change, a tree navigation parks meanwhile, plan mode is turned on,
+		// and the change settles first: the transition holds the records, but the wake's end resumes them and records them
+		// at once, on the transcript the navigation then replaces, or, with a second navigation queued, on the branch that
+		// one leaves.
+		it.each<{ navigations: string; queued: boolean }>([
+			{ navigations: "a tree navigation", queued: false },
+			{ navigations: "two queued tree navigations", queued: true },
+		])(
+			"records a wake that waited for a yield-contract change once, on the final branch, after $navigations in plan mode",
+			async ({ queued }) => {
+				const { session, histories, navigate, left } = sessionAboutToNavigate();
+				const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+				await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+				const refreshing = Promise.withResolvers<void>();
+				refresh.mockImplementationOnce(() => refreshing.promise);
+				const clearing = session.setWorkPoolYieldItems([]);
+				const outcome = await session.deliverIrcMessage(inbound("msg-behind-contract", "status?"));
+				// The delivery window closes; its wake waits for the contract change.
+				await session.waitForIdle();
+				const wakeWaiting = session.isStreaming && !session.isSessionTransitioning;
+				const { navigating, release } = await navigate();
+				session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+				const navigatingBack = queued ? session.navigateTree(left, {}) : undefined;
+
+				refreshing.resolve();
+				await clearing;
+				await settleWake(session);
+				const settledDuring = session.isSessionTransitioning;
+				release();
+				await navigating;
+				await navigatingBack;
+				await settleAfterTransition(session);
+
+				expect({ outcome, wakeWaiting, settledDuring, histories, ...landedRecords(session) }).toEqual({
+					outcome: "woken",
+					wakeWaiting: true,
+					settledDuring: true,
+					histories: [],
+					finalBranch: queued ? [KEPT, KEPT_REPLY, LEFT, LEFT_REPLY, "record"] : [KEPT, KEPT_REPLY, "record"],
+					recordsOnBranch: 1,
+					recordsSaved: 1,
+				});
+			},
+		);
+
+		// Failure mode: a peer's wake parked under a driven run's wake hold before a tree navigation, whose hold ends while
+		// the navigation is parked, stays parked: the stranded resume waits for the navigation, and nothing resumes the
+		// parked wake once the navigation ends.
+		it("starts a peer's wake parked before a tree navigation once after it, when the wake hold ends during it", async () => {
+			const { session, histories, navigate } = sessionAboutToNavigate();
+			registry.register({ id: "0-Me", displayName: "task", kind: "sub", parentId: "Main", session });
+			const releaseHold = session.holdIrcWakes();
+			const outcome = await session.deliverIrcMessage(inbound("msg-parked-before", "status?"));
+			await settleWake(session);
+			const startedBefore = histories.length;
+			const { navigating, release } = await navigate();
+			releaseHold();
+			await settleWake(session);
+			const startedDuring = histories.length;
+			release();
+			await navigating;
+			await settleAfterTransition(session);
+
+			expect({ outcome, startedBefore, startedDuring, histories }).toEqual({
+				outcome: "woken",
+				startedBefore: 0,
+				startedDuring: 0,
+				histories: [[KEPT, KEPT_REPLY]],
+			});
 		});
 
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A peer agent's message that arrives while a tree navigation, session switch, branch or fork is still finishing no longer starts a turn on the conversation being left; about a second after the move finishes it starts a turn on the conversation the session lands on, or is recorded there without a turn in plan mode, and a message that arrives as a session switch or `/new` begins is dropped with the conversation it was sent to ([#NNNNN](https://github.com/can1357/oh-my-pi/pull/NNNNN) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

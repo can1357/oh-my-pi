@@ -49,7 +49,8 @@ export class IrcBridge {
 	 *  the contract clears or the hold is released. */
 	#deferredWakes: AgentMessage[] = [];
 	/** Wake records waiting out the session's idle delivery window, after which they start a turn
-	 *  together with whatever else was delivered meanwhile. Invisible to turn injection, as
+	 *  together with whatever else was delivered meanwhile, or held with no window open while a
+	 *  session transition runs, until its end raises them again. Invisible to turn injection, as
 	 *  {@link #deferredWakes} are. */
 	#idleWakes: AgentMessage[] = [];
 	/** In-flight wake-turn relays owed to peers. */
@@ -182,8 +183,8 @@ export class IrcBridge {
 		this.#idleWakes = [...snapshot.idleWakes, ...this.#idleWakes];
 	}
 
-	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
-	 *  session transition, and extension `deliverAs: "aside"` sends. */
+	/** Queues records for the next step-boundary aside injection: IRC wakes left for a running turn or
+	 *  the next prompt, and extension `deliverAs: "aside"` sends. */
 	queueAside(records: AgentMessage[]): void {
 		this.#asides.push(...records);
 	}
@@ -202,12 +203,13 @@ export class IrcBridge {
 		return records;
 	}
 
-	/** Holds wake records until the idle delivery window closes (see {@link drainIdleWakes}). */
+	/** Holds wake records until the idle delivery window closes, or until the session transition that
+	 *  held them ends (see {@link drainIdleWakes}). */
 	queueIdleWake(records: AgentMessage[]): void {
 		this.#idleWakes.push(...records);
 	}
 
-	/** Takes the records held for the idle delivery window, oldest first. */
+	/** Takes the records held for the idle delivery window or by a session transition, oldest first. */
 	drainIdleWakes(): AgentMessage[] {
 		const records = this.#idleWakes;
 		this.#idleWakes = [];

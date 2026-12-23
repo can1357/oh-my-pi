@@ -2178,13 +2178,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#resumeStrandedIrcAsides();
 	}
 
+	/**
+	 * The one gate for IRC records held for a wake: they land (start a turn, are recorded, or are drained for either)
+	 * only while the session is not disposed and no transition runs or is queued, since a transition swaps the
+	 * transcript under the agent. Records passed in that may not land wait in the bridge's idle-wake queue, which the
+	 * release of the last queue turn raises ({@link #resumeAfterSessionTransitions}); a disposed session drops them.
+	 */
+	#mayLandHeldWakes(records: AgentMessage[] = []): boolean {
+		if (!this.#isDisposed && !this.isSessionTransitioning) return true;
+		if (!this.#isDisposed && records.length > 0) this.#irc.queueIdleWake(records);
+		return false;
+	}
+
+	/**
+	 * At the release of the last queue turn, where no transition runs or is queued any more, lands what waited for
+	 * that: IRC stranded meanwhile resumes as after any settle, and the held wakes rise through the idle delivery window,
+	 * so one turn takes them and the background deliveries the transitions held.
+	 */
+	#resumeAfterSessionTransitions(): void {
+		if (!this.#mayLandHeldWakes()) return;
+		// The held wakes rise through the window whether the resume proceeds, returns early (a run streaming, a pooled
+		// contract, a queued follow-up) or throws.
+		const held = this.#irc.drainIdleWakes();
+		try {
+			try {
+				this.#resumeStrandedIrcAsides();
+			} finally {
+				this.#wakeForIrc(held);
+			}
+		} catch (error) {
+			// A listener's failure must not turn a finished transition into a failed one, nor stop the transition queue.
+			logger.warn("Failed to raise IRC wakes a session transition held", { error: String(error) });
+		}
+	}
+
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
 	 *  poll — land in pending IRC queues with no loop left to drain them; the queued-message drain's
 	 *  gate (agent.hasQueuedMessages()) does not count peer IRC interrupts. Once idle, wake a turn so
 	 *  the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
-	 *  resume turn whose aside poll already consumes these (no double-wake). */
+	 *  resume turn whose aside poll already consumes these (no double-wake), and while a transition
+	 *  runs or is queued: its end resumes them. */
 	#resumeStrandedIrcAsides(): void {
-		if (this.#queueDrainPauseDepth > 0 || this.#isDisposed || this.isStreaming || !this.#irc.hasPending()) {
+		if (this.#queueDrainPauseDepth > 0 || !this.#mayLandHeldWakes() || this.isStreaming || !this.#irc.hasPending()) {
 			return;
 		}
 		// A pooled yield contract means a pool turn owns this worker (installed,
@@ -2294,7 +2329,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  records wait out the idle delivery window, whose close starts one turn for them and whatever
 	 *  else was delivered meanwhile ({@link #closeIdleDeliveryWindow}). */
 	#wakeForIrc(records: AgentMessage[]): void {
-		if (records.length === 0) return;
+		if (records.length === 0 || this.#isDisposed) return;
 		// Records that cannot start a turn now (queue drains paused, the assignment not yet prompted) route at once.
 		if (this.#queueDrainPauseDepth > 0 || this.#ircAwaitingAssignment) {
 			this.#startIrcWake(records);
@@ -2383,13 +2418,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A prompt starting during the idle delivery window takes what the window holds along, as
 	 * the window's turn would have: IRC wakes with the other pending IRC, minus what that turn
 	 * would park (everything under a pooled contract, peer messages under a wake hold), then the
-	 * queued background deliveries.
+	 * queued background deliveries. Wakes held for a transition stay held for its end, also from
+	 * a prompt that races it.
 	 */
 	#foldIdleDeliveriesIntoPrompt(): void {
-		const wakes = this.#irc.drainIdleWakes();
-		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
-		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
-		this.#irc.flushPending();
+		if (this.#mayLandHeldWakes()) {
+			const wakes = this.#irc.drainIdleWakes();
+			if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
+			else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
+		}
+		this.#recordWithoutTurn(this.#irc.drainPending());
 		const delivery = this.yieldQueue.takeIdle();
 		if (delivery.messages.length === 0) return;
 		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
@@ -2408,6 +2446,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  not consume them. Restore them afterwards; the interrupt still suppresses their auto-resume.
 	 *  Returns whether the wake dispatches: false when it parked or deferred the records instead. */
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
+		// A transition swaps the transcript under the agent: the wake waits for its end, as the yield queue's deliveries
+		// do, so no request is built from the transcript it leaves. Held before every branch below: before the in-flight
+		// bracket, so a held wake begins and ends no turn bracket, and before the drain-pause, assignment, compaction and
+		// park routes, so the end of the last transition decides afresh for each of them.
+		if (!this.#mayLandHeldWakes(wakeRecords)) return false;
 		if (this.#queueDrainPauseDepth > 0) {
 			this.#irc.queueAside(wakeRecords);
 			return false;
@@ -2469,6 +2512,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			return false;
 		}
+		// A session in plan mode takes a peer's message without a turn, as delivery does there, and a transition may have
+		// turned plan mode on while the wake waited; mid-run the running turn takes it, since a record's message_start
+		// would replace the live stream message.
+		if (this.#planModeState?.enabled) {
+			if (this.isStreaming) this.#irc.queueAside(wakeRecords);
+			else this.#recordWithoutTurn(wakeRecords);
+			return false;
+		}
 		const records = this.#parkHeldPeerWakes(wakeRecords);
 		if (records.length === 0) return false;
 		// Park only a *blocked* follow-up (one a user interrupt is intentionally holding); an
@@ -2497,6 +2548,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// delaying the observation's finish and mis-attributing the successor's RPC
 		// progress to this now-dead wake monitor.
 		const generation = this.#promptGeneration;
+		const sessionGeneration = this.#sessionGeneration;
 		const inFlightEpoch = this.#beginInFlight();
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
@@ -2506,6 +2558,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
 			.then(() => {
+				// The transcript was replaced (/new, /clear, a switch) while this wake waited for the yield contract, and the
+				// IRC queues that replacement clears no longer held these records: drop them with it, as the compaction branch
+				// does, unless a switch rolls back.
+				if (this.#sessionGeneration !== sessionGeneration) {
+					void this.#sessionGenerationChanged(sessionGeneration)
+						.then(changed => {
+							if (!changed) this.#wakeForIrc(records);
+						})
+						.catch(error =>
+							logger.warn("IRC wake after a rolled-back session switch failed", { error: String(error) }),
+						);
+					return;
+				}
+				// Disposed meanwhile, the wake starts nothing; a transition that began while it waited holds it too. After
+				// the generation check, so records a committed switch's clear left behind are still dropped.
+				if (!this.#mayLandHeldWakes(records)) return;
 				// Synchronous ownership check, atomic with the dispatch below:
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
@@ -8456,7 +8524,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<void> {
 		while (turn.nested.size > 0) await Promise.allSettled(turn.nested);
 		turn.released = true;
-		if (fromOutside) this.#queuedSessionTransitions--;
+		if (fromOutside) {
+			this.#queuedSessionTransitions--;
+			// Every transition runs inside a turn counted here, so the last transition ends only at this release.
+			this.#resumeAfterSessionTransitions();
+		}
 		done.resolve();
 	}
 

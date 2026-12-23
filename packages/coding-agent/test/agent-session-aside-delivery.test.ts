@@ -12,6 +12,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -24,6 +25,7 @@ import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const slowCall: MockHandler = { content: [{ type: "toolCall", name: "slow", arguments: {} }] };
 
@@ -423,6 +425,108 @@ describe("AgentSession aside delivery", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(sent(mock, 1)).not.toContain("LEAK_CANDIDATE_ASIDE");
 	});
+
+	const KEPT = "REQUEST_ON_THE_KEPT_BRANCH";
+	const KEPT_REPLY = "ANSWER_ON_THE_KEPT_BRANCH";
+	const LEFT = "REQUEST_ON_THE_LEFT_BRANCH";
+	const LEFT_REPLY = "ANSWER_ON_THE_LEFT_BRANCH";
+
+	/**
+	 * Gives `session` the branch KEPT, its reply, LEFT, its reply, and starts a tree navigation to KEPT's reply that
+	 * parks at its secrets load, after it moved the leaf and before it rebuilds the transcript, until `release()`.
+	 */
+	async function parkTreeNavigation(session: AgentSession) {
+		session.sessionManager.appendMessage({ role: "user", content: KEPT, timestamp: Date.now() });
+		const target = session.sessionManager.appendMessage(createAssistantMessage(KEPT_REPLY));
+		session.sessionManager.appendMessage({ role: "user", content: LEFT, timestamp: Date.now() });
+		session.sessionManager.appendMessage(createAssistantMessage(LEFT_REPLY));
+		session.agent.replaceMessages(session.sessionManager.buildSessionContext().messages);
+		const parked = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const load = SessionSecrets.prototype.load;
+		spyOn(SessionSecrets.prototype, "load").mockImplementationOnce(async function (this: SessionSecrets, ...args) {
+			parked.resolve();
+			await proceed.promise;
+			return load.apply(this, args);
+		});
+		const navigating = session.navigateTree(target, {});
+		await parked.promise;
+		return { navigating, release: () => proceed.resolve() };
+	}
+
+	// Failure mode: a prompt sent while a tree navigation is parked takes along the peer wake the navigation holds and
+	// records it on the transcript the navigation then replaces, so the wake never gets a turn of its own.
+	it("keeps a wake held by a parked tree navigation out of a prompt sent meanwhile, and starts it once the navigation ends", async () => {
+		const { session, mock } = createSession({ config: { agentId: "Main" } });
+		const { navigating, release } = await parkTreeNavigation(session);
+		await session.deliverIrcMessage(ircMessage("held-1", "Peer", "Main", "PEER_DURING_NAVIGATION"));
+		// The delivery window closes inside the navigation, which holds the wake.
+		await session.waitForIdle();
+		const heldWhenPrompted = session.isSessionTransitioning && session.ircWakesPending;
+		await session.prompt("PROMPT_DURING_NAVIGATION");
+		release();
+		await navigating;
+		await session.waitForIdle();
+
+		const [promptRequest, ...wakeRequests] = mock.calls.map(call => JSON.stringify(call.context.messages));
+		expect({
+			heldWhenPrompted,
+			promptRequest: {
+				prompt: promptRequest?.includes("PROMPT_DURING_NAVIGATION"),
+				wake: promptRequest?.includes("PEER_DURING_NAVIGATION"),
+			},
+			wakeRequests: wakeRequests.map(request => ({
+				wake: request.includes("PEER_DURING_NAVIGATION"),
+				keptBranch: request.includes(KEPT_REPLY),
+				leftBranch: request.includes(LEFT_REPLY),
+			})),
+		}).toEqual({
+			heldWhenPrompted: true,
+			promptRequest: { prompt: true, wake: false },
+			wakeRequests: [{ wake: true, keptBranch: true, leftBranch: false }],
+		});
+	});
+
+	// Failure mode: an aside queued while a tree navigation is parked is recorded, in plan mode, on the transcript the
+	// navigation then replaces; without plan mode it must still wait for the navigation's end.
+	it.each([
+		{ delivery: "a turn", planMode: false },
+		{ delivery: "a record in plan mode", planMode: true },
+	])(
+		"delivers an aside queued while a tree navigation is parked once the navigation ends, as $delivery",
+		async ({ planMode }) => {
+			const { session, mock } = createSession();
+			const { navigating, release } = await parkTreeNavigation(session);
+			if (planMode) session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+			await session.promptCustomMessage(extAside("ASIDE_DURING_NAVIGATION"), {
+				streamingBehavior: "aside",
+				queueOnly: true,
+			});
+			await session.waitForIdle();
+			const callsDuring = mock.calls.length;
+			release();
+			await navigating;
+			await session.waitForIdle();
+
+			expect({
+				callsDuring,
+				calls: mock.calls.length,
+				requestsCarryLeftBranch: mock.calls.some(call =>
+					JSON.stringify(call.context.messages).includes(LEFT_REPLY),
+				),
+				transcript: transcriptCount(session, "ASIDE_DURING_NAVIGATION"),
+				onBranch: session.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "custom_message" && entry.customType === "ext-aside").length,
+			}).toEqual({
+				callsDuring: 0,
+				calls: planMode ? 0 : 1,
+				requestsCarryLeftBranch: false,
+				transcript: 1,
+				onBranch: 1,
+			});
+		},
+	);
 
 	it("#queueCustomMessage resumes a stranded aside instead of leaving it queued with no loop to drain it", async () => {
 		// The run can settle while #queueCustomMessage awaits normalization; promptCustomMessage's
