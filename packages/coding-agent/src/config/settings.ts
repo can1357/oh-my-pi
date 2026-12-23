@@ -1317,6 +1317,11 @@ export class Settings {
 		return value !== undefined && value !== null;
 	}
 
+	/** What the user's global config sets `setting` to, whatever other layers say. `null` counts as unset. */
+	globalValue(setting: AnySetting): unknown {
+		return getByPath(this.#global, setting.segments) ?? this.#parent?.globalValue(setting);
+	}
+
 	/**
 	 * Layer supplying the effective value of `setting`, in merge precedence order:
 	 * runtime override → config overlay → project → global → (overlay parent) → schema default.

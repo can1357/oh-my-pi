@@ -242,6 +242,11 @@ export class NativeBackend {
 		this.#reconciler?.redescribe(node);
 	}
 
+	/** Describe again the evicted blocks `main` still holds (see {@link Host.restoreEvicted}). */
+	restoreEvicted(): void {
+		this.#reconciler?.restoreEvicted();
+	}
+
 	/** `main` shows another document from the next frame on (see {@link Host.renew}). */
 	renew(): void {
 		this.#reconciler?.renew();
