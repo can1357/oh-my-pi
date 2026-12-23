@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the edit tool rewriting every line of a mixed CRLF and LF file with the file's first line ending, so each untouched line now keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.10] - 2026-12-22
 
 ### Fixed
