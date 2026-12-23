@@ -27,7 +27,7 @@ import {
 	PHASE_TONES,
 } from "./model";
 
-/** The caption's newest cells: about five lines on a phone, so a long turn never pushes the call's buttons away. */
+/** The native caption's newest cells: about five lines on a phone, so a long turn never pushes the call's buttons away. */
 const CAPTION_CELLS = 180;
 
 export interface LiveVisualizerProps {
@@ -48,6 +48,8 @@ export interface LiveCardTerm {
 	readonly frame: number;
 	readonly energy: number;
 	readonly model: string;
+	/** The whole caption; the painter cuts it to the box. */
+	readonly transcript: string;
 }
 
 export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
@@ -107,6 +109,7 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 					frame: model.frame(),
 					energy: energy(),
 					model: model.voiceModel(),
+					transcript: model.transcript(),
 				}) satisfies LiveCardTerm
 			}
 			onKey={onKey}

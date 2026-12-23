@@ -19,6 +19,23 @@ test("the live visualizer shows ASCII key names for mute and end", () => {
 	expect(rows.find(row => row.includes("mute"))).toContain("Space mute · Esc end");
 });
 
+test("a wide terminal fills the caption line with the whole transcript when it fits", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
+	const model = createLiveCallModel();
+	const words = `first ${"word ".repeat(40)}last`;
+	model.setTranscript(words);
+	const view = () =>
+		LiveVisualizer({
+			model,
+			onStop: () => {},
+			onToggleMute: () => {},
+			onPickDevice: () => {},
+			onPickModel: () => {},
+		});
+	const rows = paintAppRows(view, env, 220);
+	expect(rows.find(row => row.includes("last"))).toContain(words);
+});
+
 test("native device icons open the corresponding picker and track the selected device in their tooltips", async () => {
 	await using ui = await nativeShell();
 	const model = createLiveCallModel();
