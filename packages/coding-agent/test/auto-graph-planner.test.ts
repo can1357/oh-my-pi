@@ -137,6 +137,22 @@ describe("local guess", () => {
 		expect(lines(["Region", ...daily], retention)).toBe(true);
 		const toDate = ["Jan 5", "Jan 12", "Jan 19", "Jan 26"].map(day => `${day} month to date`);
 		expect(lines(["Region", ...toDate], retention)).toBe(true);
+		const windowed = (unit: string) => ["Jan 7", "Feb 14", "Mar 21", "Apr 28"].map(step => `${step} ${unit}`);
+		for (const unit of ["d", "hrs", "mins", "sessions", "rolling days", "trailing business days"])
+			expect(lines(["Region", ...windowed(unit)], retention)).toBe(false);
+		const fixedWindow = ["Jan", "Feb", "Mar", "Apr"].map(month => `${month} 7 rolling days`);
+		expect(lines(["Region", ...fixedWindow], retention)).toBe(true);
+		for (const measure of ["revenue per day", "active days", "Min latency", "Latency (ms)", "Revenue month to date"])
+			expect(
+				lines(["Region", ...["Jan 5", "Jan 12", "Jan 19", "Jan 26"].map(day => `${day} ${measure}`)], retention),
+			).toBe(true);
+		const weekly2026 = ["Jan 26", "Feb 2", "Feb 9", "Feb 16"].map(day => `${day} Revenue`);
+		expect(lines(["Region", ...weekly2026], retention)).toBe(true);
+		const monthEnds = ["Jan 31", "Feb 28", "Mar 31", "Apr 30"];
+		expect(lines(["Region", ...monthEnds], retention)).toBe(true);
+		expect(lines(["Region", ...monthEnds.map(day => `${day}, 2026 Revenue`)], retention)).toBe(true);
+		const midMonth = ["Jan", "Feb", "Mar", "Apr"].map(month => `${month} 15 Revenue`);
+		expect(lines(["Region", ...midMonth], retention)).toBe(true);
 		const arrows = [
 			["North", "10", "12 → 18", "15", "17"],
 			["South", "8", "9", "11", "12"],
@@ -273,6 +289,17 @@ describe("local guess", () => {
 		expect(monthRowKind(["Okt. 2025", "Nov. 2025", "Dez. 2025", "Jan. 2026"])).toBe("line");
 		expect(monthRowKind(["June target", "July target", "August target", "September target"])).toBe("line");
 		expect(monthRowKind(["Market 1", "Market 2", "Market 3", "Market 4"])).not.toBe("line");
+	});
+
+	it("draws a line down rows of months in other languages with a note in brackets", () => {
+		expect(monthRowKind(["Juni (Ist)", "Juli (laufend)", "August (Plan)", "September (Plan)"])).toBe("line");
+		expect(monthRowKind(["April 2026 (Ist)", "Mai 2026 (Ist)", "Juni 2026 (Plan)", "Juli 2026 [Plan]"])).toBe("line");
+		// One name under several notes is a thing with variants, not a run of months.
+		const lips = ["Lip (matte)", "Lip (gloss)", "Lip (tint)", "Lip (balm)"];
+		expect(monthRowKind(lips)).toBe("bar");
+		expect(monthRowKind([...lips, "Mascara"])).toBe("bar");
+		expect(monthRowKind(["Juni", "Juli (laufend)", "August", "September"])).toBe("line");
+		expect(monthRowKind(["Juni (Ist)", "Juni (Plan)", "Juli (Ist)", "Juli (Plan)"])).toBe("bar");
 	});
 
 	it("compares rows whose names only begin with another language's month", () => {

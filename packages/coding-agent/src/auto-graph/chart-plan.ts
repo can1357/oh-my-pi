@@ -525,6 +525,9 @@ const MONTH_ROW = new RegExp(
 	"iu",
 );
 
+/** A note in brackets ending a row label (`Juni (Ist)`). */
+const ROW_NOTE = /\s*(?:\([^()]*\)|\[[^[\]]*\])$/;
+
 /** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
 const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
 
@@ -555,6 +558,12 @@ function stepKind(header: string): string | undefined {
  */
 const MONTH_DAY =
 	/^[a-z]+\.?(?:\s+(\d{1,2})\b(?!\p{Pd}\p{L}|[\s\p{Pd}]*(?:second|minute|hour|day|week|month|year)s?\b(?![\s\p{Pd}]+(?:to|over)\b)))?/iu;
+
+/**
+ * {@link MONTH_DAY} for a run that writes each month once: text after the number could make it a window's size (`Jan 7
+ * sessions | Feb 14 sessions`), so it is a day only at the header's end or before a year (`Jan 31, 2026 Revenue`).
+ */
+const LONE_MONTH_DAY = /^[a-z]+\.?(?:\s+(\d{1,2})(?=\s*$|[\s,]+(?:19|20)\d\d\b))?/i;
 
 /** A year a step header writes (`2026` in `Q1 2026`, `FY2026`, `FY26`), placing its month, quarter or half. */
 const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
@@ -593,12 +602,12 @@ function leadingDate(header: string): string | undefined {
  * or `2026 Q1 Revenue`, `7 day retention` in `Q1 7-day retention`; empty for a bare step (`Q1 2026`). Only a word in
  * lower or title case is folded to lower case: any other case is a unit's (`Mb/s` is not `MB/s`) and stays as written.
  */
-function stepMeasure(header: string, kind: string): string {
+function stepMeasure(header: string, kind: string, monthDay: RegExp): string {
 	const step = header.replace(YEAR_FIRST, "");
 	const lead =
 		kind === "date"
 			? leadingDate(step)
-			: (kind === "month" ? MONTH_DAY : kind === "half" || kind === "year" ? PERIOD_HEADER : SEQUENCE_LABEL).exec(
+			: (kind === "month" ? monthDay : kind === "half" || kind === "year" ? PERIOD_HEADER : SEQUENCE_LABEL).exec(
 					step,
 				)?.[0];
 	return step
@@ -617,7 +626,7 @@ function stepMeasure(header: string, kind: string): string {
  * (`Q1 2026` after `Q4 2025`); its date and time, its year, its version (`19.6.2`, ordered by {@link stepOrder}) or
  * its run's number (a version too past two parts, `Phase 1.1.2`); undefined when it writes nothing to place it by.
  */
-function stepPosition(header: string, kind: string, leap: boolean): number | string | undefined {
+function stepPosition(header: string, kind: string, leap: boolean, monthDay: RegExp): number | string | undefined {
 	if (kind === "date") {
 		const date = leadingDate(header);
 		return date === undefined ? undefined : Date.parse(date);
@@ -632,7 +641,7 @@ function stepPosition(header: string, kind: string, leap: boolean): number | str
 			Date.UTC(
 				year ?? (leap ? 2000 : 2001),
 				"janfebmaraprmayjunjulaugsepoctnovdec".indexOf(step.slice(0, 3).toLowerCase()) / 3,
-				Number(MONTH_DAY.exec(step)?.[1] ?? 1),
+				Number(monthDay.exec(step)?.[1] ?? 1),
 			) / CALENDAR_DAY_MS
 		);
 	// Both read `Q3`/`H2` at the start of the step (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
@@ -675,9 +684,11 @@ function stepRun(
 	if (!first || measures.length < MIN_LINE_ROWS || rows.length < 2 || rows.length > MAX_LINES) return undefined;
 	const kind = stepKind(first.header);
 	if (kind === undefined) return undefined;
-	const measure = stepMeasure(first.header, kind);
+	const months = new Set(measures.map(column => column.header.replace(YEAR_FIRST, "").slice(0, 3).toLowerCase()));
+	const monthDay = months.size === measures.length ? LONE_MONTH_DAY : MONTH_DAY;
+	const measure = stepMeasure(first.header, kind, monthDay);
 	const ofRun = (column: TableColumn) =>
-		stepKind(column.header) === kind && stepMeasure(column.header, kind) === measure;
+		stepKind(column.header) === kind && stepMeasure(column.header, kind, monthDay) === measure;
 	const last = measures.at(-1)!.index;
 	const run =
 		measures.every(
@@ -704,7 +715,7 @@ function stepRun(
 		!measures.some(column => STEP_YEAR.test(column.header));
 	const leap = kind === "month" && measures.some(column => /^feb(?:ruary)?\.?\s+29\b/i.test(column.header));
 	const cycle = kind !== "month" ? 12 : leap ? 366 : 365;
-	const positions = measures.map(column => stepPosition(column.header, kind, leap));
+	const positions = measures.map(column => stepPosition(column.header, kind, leap, monthDay));
 	const placed = positions.filter(position => position !== undefined);
 	// A step level with the one before it, or that cannot be compared with it, is not after it.
 	const backs = placed.filter((position, at) => at > 0 && !(stepOrder(position, placed[at - 1]!) > 0)).length;
@@ -5931,6 +5942,9 @@ function axisOrder(
 	const mostly = (pattern: RegExp) => names.filter(name => pattern.test(name)).length >= names.length * 0.8;
 	if (mostly(SEQUENCE_LABEL)) return "sequence";
 	if (mostly(MONTH_ROW)) return "temporal";
+	// Months with notes, each once: a name under several (`Lip (matte)`, `Lip (gloss)`) is a thing with variants.
+	const months = names.map(name => name.replace(ROW_NOTE, "")).filter(name => MONTH_ROW.test(name));
+	if (months.length >= names.length * 0.8 && new Set(months).size === months.length) return "temporal";
 	const values = columnValues(label, table.rows);
 	if (values.length === names.length && values.length >= 3 && isMonotonic(values)) return "numeric";
 	return undefined;
