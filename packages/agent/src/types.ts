@@ -623,6 +623,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	getReasoning?: () => Effort | undefined;
 	/**
+	 * Dynamic `textToolCalls`, read per LLM call for the model it goes to: allowing it mid-run reaches the
+	 * next request, and a model switched to mid-run does not inherit what another was allowed.
+	 */
+	getTextToolCalls?: (model: Model) => boolean;
+	/**
 	 * Dynamic model override, resolved once per LLM call. When set, each
 	 * provider call re-reads the model (like {@link getReasoning}) so mid-run
 	 * model switches — context promotion, retry fallback — apply on the next

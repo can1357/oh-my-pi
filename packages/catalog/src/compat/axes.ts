@@ -595,6 +595,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: [true, false],
 	},
 	/**
+	 * The provider's own endpoint is known to support native tool calls, so a call its models write as text is
+	 * never run or offered. Applied only while the request reaches that endpoint (see `endpoint-hosts`).
+	 * Unassigned: unknown.
+	 */
+	"native-tool-calls": { key: "nativeToolCalls", set: "catalog", shape: "scalar", values: [true, false] },
+	/**
 	 * Supported formats and size bounds for judgment-request images; `mime-types`
 	 * is comma-separated because object payloads have no array shape.
 	 */

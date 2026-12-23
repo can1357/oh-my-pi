@@ -1698,6 +1698,7 @@ function mapOptionsForApi<TApi extends Api>(
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		dumpRefusals: options?.dumpRefusals,
 		textToolCalls: options?.textToolCalls,
+		textCallLacksIntent: options?.textCallLacksIntent,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,

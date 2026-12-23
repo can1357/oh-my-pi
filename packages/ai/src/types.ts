@@ -660,12 +660,19 @@ export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
-	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
-	 * the model meant cannot always be told from call syntax it repeats out of
-	 * a file, a page or an image. Off, such a call is reported as a failed
-	 * tool call and nothing runs.
+	 * catalog gives a text-call grammar. Off unless `true`, and dangerous on: a
+	 * call the model meant cannot be told from call syntax it repeats out of a
+	 * file, a page or an image, or was talked into spelling out. Off, such a
+	 * call is reported as a failed tool call and nothing runs.
 	 */
 	textToolCalls?: boolean;
+	/**
+	 * Whether a call the model wrote as text lacks the intent argument its tool
+	 * was sent with. Such a call is likely copied from content that never saw
+	 * the schema, so it is refused even with {@link textToolCalls} on. The
+	 * reverse proves nothing: a call with an intent is trusted no further.
+	 */
+	textCallLacksIntent?: (name: string, args: Readonly<Record<string, unknown>>) => boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;

@@ -628,6 +628,7 @@ import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import { isUserRequestEntry, userTurnDraft } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
+import { TextToolCallConsent } from "./text-tool-call-consent";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
@@ -1745,6 +1746,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #disableModelFallback: boolean;
 	/** Creation-time: false when the extension UI context cannot reach a human (ACP without form elicitation). */
 	readonly #interactivePrompts: boolean;
+	/** Asks whether tool calls the model writes as text may run. */
+	readonly textToolCallConsent: TextToolCallConsent;
 	/** Newest usage reports, cached by fetchUsageReports. */
 	#usageReports: UsageReport[] | undefined;
 	#usageFallbackConfirmer: UsageFallbackConfirmer | undefined;
@@ -2843,6 +2846,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
 		this.#interactivePrompts = config.interactivePrompts !== false;
+		this.textToolCallConsent = new TextToolCallConsent({
+			settings: this.settings,
+			ui: () => {
+				const runner = this.#extensionRunner;
+				return this.#interactivePrompts && runner?.hasUI() ? runner.getUIContext() : undefined;
+			},
+			notice: message => this.emitNotice("warning", message, "text-tool-calls"),
+		});
 		this.#extensionRoots =
 			config.extensionRoots ??
 			(() => ({
@@ -12327,6 +12338,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}\n\n` +
 						"Then use /model to select a model.",
 				);
+			}
+
+			// In-band tools are withheld while text tool calls are off, so this model would never write a call
+			// to ask about: ask up front. Its prompt has to carry the tools from this turn on, hence the fold.
+			if (
+				!this.agent.allowsTextToolCalls(model) &&
+				this.agent.state.tools.length > 0 &&
+				this.agent.configuredDialect(model) !== undefined
+			) {
+				if (await this.textToolCallConsent.ask({ kind: "dialect" }, model, setupAbort.signal)) {
+					await this.forceHeadFold();
+				}
+				if (setupAbort.signal.aborted) return false;
 			}
 
 			// Validate API key; a provider without one walks the retry fallback chain first.
