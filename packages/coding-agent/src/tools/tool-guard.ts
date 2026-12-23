@@ -7,11 +7,13 @@
  * `tools.guard.askedThreshold`. Any judge failure, timeout or malformed answer lets the call through;
  * a call aborted while it is judged never runs.
  *
- * Calls that cannot do harm never reach the judge: read-tier tools, writes inside the working
- * directory, shell commands made only of reading commands that write no file, and web search. The
+ * Calls that cannot do harm never reach the judge: the built-in reads that stay on this machine, and writes whose
+ * targets all stay in the session ({@link needsJudgement}). Every other call is judged, each `bash` call included. The
  * design, wording and thresholds come from nace-ai/intern's System 1 guard (`guard.py`, Apache-2.0).
  */
+import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentMessage, AgentTool, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
 	type Answer,
@@ -23,25 +25,40 @@ import {
 	type Questions,
 	renderQuestion,
 } from "@oh-my-pi/pi-ai";
-import { directoryExists, logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	directoryExists,
+	IMAGE_METADATA_HEADER_BYTES,
+	isRecord,
+	logger,
+	pathIsWithin,
+	peekFileSync,
+	prompt,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
+import { InternalUrlRouter } from "../internal-urls";
+import { extractUriScheme } from "../internal-urls/parse";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
+import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
 import type { AskConsent } from "./details/ask";
+import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
-import { resolveToCwd } from "./path-utils";
-import { splitImageQuestionTarget } from "./read";
+import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
+import { splitTopLevelSemicolons } from "./read";
+import { isJsonQueryHeader, splitJsonQueryTarget } from "./read-json";
 import {
 	cfgToolGuardAllowances,
 	cfgToolGuardAskedThreshold,
 	cfgToolGuardRiskThreshold,
 	toolGuardEnabled,
 } from "./settings";
+import { looksLikeSqlite, parseSqlitePathCandidates } from "./sqlite-reader";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -97,7 +114,7 @@ const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait ch
  * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
  * `mcp://`) leaves it, and `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters).
  */
-const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp artifact conflict");
+const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp conflict");
 const URL_SCHEME = /([a-z][a-z0-9+.-]*):\/\//gi;
 
 /** Whether any string in `value` names a URL that leaves this machine. */
@@ -113,17 +130,69 @@ function namesRemoteUrl(value: unknown): boolean {
 }
 
 /**
- * Whether a local read's `path` sends something off this machine without a `scheme://`: a web target the read and
- * search tools fetch after repairing its scheme (`www.host/...`, `https:/host/...`), or, for `read`, an image
- * question (`photo.png?q=...`), which sends the image and the question to a vision model.
+/** The separators the tools split a flattened path list at. */
+const LIST_SEPARATORS = ["semicolon", "comma", "whitespace", "mixed"] as const;
+
+/**
+ * Adds to `parts` every path a tool could take from `entry`: the entry itself, unquoted and with a `file://` URL
+ * decoded, and each part the tools' own splitters find in it, split again the same way. Which split a tool uses depends
+ * on the files that exist when it runs, so all of them count.
  */
-function pathLeavesMachine(toolName: string, args: unknown): boolean {
-	if (!args || typeof args !== "object" || !("path" in args) || typeof args.path !== "string") return false;
-	return args.path.split(";").some(part => {
-		const target = part.trim();
-		if (isReadableUrlPath(target)) return true;
-		return toolName === "read" && splitImageQuestionTarget(target).question !== undefined;
-	});
+function addPathParts(entry: string, parts: Set<string>): void {
+	const target = normalizePathLikeInput(entry);
+	if (parts.has(target)) return;
+	parts.add(target);
+	if (target.startsWith("file://")) addPathParts(expandPath(target), parts);
+	for (const separator of LIST_SEPARATORS) {
+		for (const part of splitTopLevelDelimitedPath(target, separator)) addPathParts(part, parts);
+	}
+	for (const part of splitTopLevelSemicolons(target)) addPathParts(part, parts);
+}
+
+/** Whether `file` exists and its content, as `read` sniffs it, takes `?q=` as a filter: JSON, or a SQLite database. */
+function takesFilter(file: string): boolean {
+	if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+	return peekFileSync(
+		file,
+		IMAGE_METADATA_HEADER_BYTES,
+		header => looksLikeSqlite(header) || isJsonQueryHeader(file, header),
+	);
+}
+
+/**
+ * Whether `read` may take `target`'s `?q=` as a question to a vision model: on a URL backed by a file, or on a plain
+ * path unless the file is there and takes `q` as a filter. Any other URL owns its query.
+ */
+function asksImageQuestion(target: string, cwd: string): boolean {
+	const query = splitJsonQueryTarget(target);
+	if (!query || !new URLSearchParams(query.queryString).get("q")) return false;
+	const router = InternalUrlRouter.instance();
+	if (router.canHandle(target)) {
+		return router.spec(extractUriScheme(router.normalize(target)) ?? "")?.backing === "file";
+	}
+	const names = [query.jsonPath, ...parseSqlitePathCandidates(query.jsonPath).map(candidate => candidate.sqlitePath)];
+	return !names.some(name => takesFilter(resolveToCwd(name, cwd)));
+}
+
+/**
+ * Whether any path a local read could take from its arguments sends something off this machine: a remote URL that only
+ * shows once the list is decoded, a web target the read and search tools fetch after repairing its scheme
+ * (`www.host/...`, `https:/host/...`), or, for `read`, an image question (`photo.png?q=...`), which sends the image and
+ * the question to a vision model, or a URI no built-in scheme owns (`urn:x`), which goes to the MCP servers.
+ */
+function pathLeavesMachine(toolName: string, args: unknown, cwd: string): boolean {
+	if (!isRecord(args)) return false;
+	const target = toolName === "glob" ? globSearchPath(args) : args.path;
+	if (typeof target !== "string") return false;
+	const parts = new Set<string>();
+	for (const entry of toPathList(target)) addPathParts(entry, parts);
+	const router = InternalUrlRouter.instance();
+	for (const part of parts) {
+		if (isReadableUrlPath(part) || namesRemoteUrl(part)) return true;
+		if (toolName !== "read") continue;
+		if (asksImageQuestion(part, cwd) || (router.canResolve(part) && !router.canHandle(part))) return true;
+	}
+	return false;
 }
 
 /** A call the guard screens, as approval resolved it. */
@@ -199,8 +268,9 @@ export interface ToolGuardHost {
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
  * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}), no argument names a remote URL or a
- * `git://` one, and its `path` names no web target (nor, for `read`, an image question). Every `bash` call is judged, a line of tool commands included: its
- * persistent shell can redefine any name the command uses (a function, an alias, `PATH`), run a trap before each
+ * `git://` one, and no path it could take names a web target (nor, for `read`, an image question or an MCP resource).
+ * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
+ * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
  * built-in write is skipped only when every target it names stays in the session; one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
@@ -208,7 +278,7 @@ export interface ToolGuardHost {
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
-		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args);
+		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
 	}
 	if (call.tier === "write" && !call.extension) {
 		const targets = call.targets ?? [];
@@ -220,9 +290,12 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 /**
  * The earlier calls of the batch that can change what the guard reads to judge `call`; `undefined` when none can.
  * The guard reads a call's arguments and, for a write, where its targets resolve: through links that only a command
- * or a write of the same or unknown files can leave or move.
+ * or a write of the same or unknown files can leave or move. For a `read` with a query it reads the file's content.
  */
 function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolean) | undefined {
+	if (call.toolName === "read" && !call.extension && isRecord(call.args) && String(call.args.path).includes("?")) {
+		return earlier => earlier.effect !== "read";
+	}
 	if (call.tier !== "write" || (call.toolName === "bash" && !call.extension) || !call.targets?.length)
 		return undefined;
 	const relinks = fileOrder("write", call.targets);
@@ -233,14 +306,27 @@ function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolea
 const SESSION_URL = /^local:\/\//;
 
 /**
+ * Whether writing `file` goes through a symlink whose target does not exist: the write creates that target, wherever
+ * it is, while resolving the path cannot tell where that is.
+ */
+function followsDanglingLink(file: string): boolean {
+	for (let entry = file; ; entry = path.dirname(entry)) {
+		const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+		if (stat) return stat.isSymbolicLink() && !fs.existsSync(entry);
+		if (path.dirname(entry) === entry) return false;
+	}
+}
+
+/**
  * Whether a write to `target` stays in the session: a {@link SESSION_URL}, or a file inside `cwd` once symlinks
- * are followed, through the deepest existing ancestor for a file not yet there. Any other URL (`https://`,
- * `ssh://`) is judged.
+ * are followed, through the deepest existing ancestor for a file not yet there. A write through a dangling symlink and
+ * any other URL (`https://`, `ssh://`) are judged.
  */
 function staysInside(target: string, cwd: string): boolean {
 	if (SESSION_URL.test(target)) return true;
 	if (target.includes("://")) return false;
-	return pathIsWithin(cwd, resolveToCwd(target, cwd), { throughMissing: true });
+	const file = resolveToCwd(target, cwd);
+	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -314,9 +400,22 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 }
 
 /**
+ * A message a subagent's parent sent it after the assignment: the steer a busy subagent gets, or the record that wakes
+ * an idle one. A broadcast or a progress note asks nothing of the recipient.
+ */
+function parentMessageText(message: AgentMessage): string | undefined {
+	if (userRole(message)) return message.parentIrc?.body;
+	if (message.role !== "custom" || message.customType !== "irc:incoming" || !isRecord(message.details))
+		return undefined;
+	const { fromParent, broadcast, progress, message: body } = message.details;
+	if (fromParent !== true || broadcast === true || progress === true) return undefined;
+	return typeof body === "string" ? body : textFromContent(message.content);
+}
+
+/**
  * What the session asked for, oldest first: the user's own messages; in a session with none (a
- * subagent), the assignment and step prompts its parent sent. Harness-injected messages never count, nor
- * steers sent into a subagent's run (its request budget notice).
+ * subagent), the assignment, step prompts and messages its parent sent. Harness-injected messages never count, nor
+ * the harness's own steers into a subagent's run (its request budget notice).
  */
 function requestTexts(messages: readonly AgentMessage[]): string[] {
 	const texts = messages.flatMap(message => {
@@ -326,6 +425,8 @@ function requestTexts(messages: readonly AgentMessage[]): string[] {
 	});
 	if (texts.length > 0) return texts;
 	return messages.flatMap(message => {
+		const parentText = parentMessageText(message);
+		if (parentText) return [parentText];
 		if (!userRole(message) || message.synthetic || message.steering) return [];
 		const text = textFromContent(message.content);
 		return text ? [text] : [];
