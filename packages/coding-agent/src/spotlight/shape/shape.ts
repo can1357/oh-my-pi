@@ -156,41 +156,39 @@ const MAX_LINE = 400;
 const LINE_KEEP = 280;
 const LINE_MARKER = 36;
 
+/**
+ * Line `i` cut to {@link LINE_KEEP} characters, naming its own line `at` in the gap. A Git header keeps its filename,
+ * and a rename or copy also the directory that changed, behind a gap of its own.
+ */
 function capLine(lines: readonly string[], i: number, at: number, gitHeader: boolean): string {
 	const line = lines[i];
 	const marker = (n: number) => (n ? ` …[+${n.toLocaleString("en-US")} chars: line ${at}]` : "");
 	const gap = line.length - LINE_KEEP;
 	if (!gitHeader) return line.slice(0, LINE_KEEP) + marker(gap);
 
-	// Reserve the basename and slash, leaving the rest for the directory that changed.
-	let tail = Math.max(line.length - 256, line.lastIndexOf("/"));
+	const tail = Math.max(line.length - 256, line.lastIndexOf("/"));
+	const head = tail - gap;
 	const move = /^(?:\d+\|)?(?:rename|copy) (from|to) /.exec(line);
 	const other = move && lines[i + (move[1] === "from" ? 1 : -1)];
 	if (move && other) {
-		// If the gap would swallow the last difference, keep the changed directory in the tail too.
-		const head = tail - gap;
 		let last = line.length - 1;
 		while (last >= head && line[last] === other.at(last - line.length)) last--;
-		if (last >= head && last < tail) {
-			const prefix = move[0].length - 1;
-			const dir = line.lastIndexOf("/", last);
-			const room = head - prefix - LINE_MARKER;
-			if (dir - gap >= prefix) tail = dir;
-			else if (room > 0) {
-				// Deep inside a shared tree, the directory needs a second gap. Pay for it from the same cap.
-				const start = Math.max(dir, last - room + 1);
-				const end = start + room;
-				return (
-					line.slice(0, prefix) +
-					marker(start - prefix) +
-					line.slice(start, end) +
-					marker(tail - end) +
-					line.slice(tail)
-				);
-			}
+		const prefix = move[0].length - 1;
+		const room = head - prefix - LINE_MARKER;
+		if (last >= head && last < tail && room > 0) {
+			// The gap would swallow the last difference: spend the head on its directory, less the second marker.
+			const start = Math.min(Math.max(line.lastIndexOf("/", last), last - room + 1), tail - room);
+			const end = start + room;
+			return (
+				line.slice(0, prefix) +
+				marker(start - prefix) +
+				line.slice(start, end) +
+				marker(tail - end) +
+				line.slice(tail)
+			);
 		}
 	}
-	return line.slice(0, tail - gap) + marker(gap) + line.slice(tail);
+	return line.slice(0, head) + marker(gap) + line.slice(tail);
 }
 
 /** A numpy scalar's repr (`np.float64(103.6)`), printed as its number. */
