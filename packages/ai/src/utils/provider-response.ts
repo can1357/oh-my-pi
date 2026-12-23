@@ -28,3 +28,16 @@ export async function notifyProviderResponse(
 	if (!options?.onResponse) return;
 	await options.onResponse(normalizeProviderResponse(response, requestId, metadata), model);
 }
+
+/**
+ * Stamp the stored credential row that signs a request onto every response its
+ * provider reports, so usage headers are credited to that row rather than to
+ * whichever credential the session is pinned to when the response lands.
+ */
+export function withResponseCredential(
+	onResponse: StreamOptions["onResponse"],
+	credentialId: number | undefined,
+): StreamOptions["onResponse"] {
+	if (!onResponse || credentialId === undefined) return onResponse;
+	return (response, model, signal) => onResponse({ ...response, credentialId }, model, signal);
+}

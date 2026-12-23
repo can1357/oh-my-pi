@@ -22,7 +22,7 @@ export function fixtureModel<T extends Api>(
 	} as ModelSpec<T>;
 }
 
-export async function withTempDir(run: (dir: string) => Promise<void>): Promise<void> {
+export async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
 	await using temp = await TempDir.create("catalog-test-");
-	await run(temp.path());
+	return await run(temp.path());
 }
