@@ -61,9 +61,10 @@ import {
 	recoverHarmonyToolCall,
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
+import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
@@ -800,14 +801,6 @@ export function agentLoop(
 	return stream;
 }
 
-/**
- * Whether `message` is kept out of model context: drawn and saved, never sent (a `!!` bash run, a
- * custom row sent with `excludeFromContext`).
- */
-export function isExcludedFromContext(message: AgentMessage): boolean {
-	return "excludeFromContext" in message && message.excludeFromContext === true;
-}
-
 /** Index of the last message the model sees, or -1; rows kept out of context after it do not change the request tail. */
 export function lastContextIndex(messages: readonly AgentMessage[]): number {
 	let i = messages.length - 1;
@@ -831,7 +824,7 @@ export function lastContextMessage(messages: readonly AgentMessage[]): AgentMess
  * qualify: their trailing call arguments may be incomplete.
  */
 export function unpairedToolCallTail(messages: readonly AgentMessage[]): AssistantMessage | undefined {
-	const tail = messages[messages.length - 1];
+	const tail = lastContextMessage(messages);
 	if (tail?.role !== "assistant") return undefined;
 	// Mirrors the loop's `runnableStop` rule for fresh turns.
 	if (tail.stopReason !== "toolUse" && tail.stopReason !== "stop") return undefined;
@@ -1248,6 +1241,7 @@ function toolSpec(t: AgentTool, parameters: TSchema, description: string): Tool 
 	if (t.customWireName !== undefined) spec.customWireName = t.customWireName;
 	if (t.native !== undefined) spec.native = t.native;
 	if (t.examples !== undefined) spec.examples = t.examples;
+	if (t.editPayload) spec.editPayload = true;
 	return spec;
 }
 
@@ -1257,11 +1251,18 @@ function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" 
 	return "require";
 }
 
-/** Split a traced call's intent (`i`, trimmed, trailing periods dropped) from the arguments its tool reads. */
-export function extractIntent(args: Record<string, unknown>): {
+/**
+ * Split a traced call's intent (`i`, trimmed, trailing periods dropped) from the arguments its tool reads.
+ * When `tool`'s own schema declares `i`, it is a tool argument, never a harness intent: nothing is split off.
+ */
+export function extractIntent(
+	args: Record<string, unknown>,
+	tool?: AgentTool,
+): {
 	intent?: string;
 	strippedArgs: Record<string, unknown>;
 } {
+	if (tool && schemaDefinesProperty(toolWireSchema(tool), INTENT_FIELD)) return { strippedArgs: args };
 	const { [INTENT_FIELD]: intent, ...strippedArgs } = args;
 	if (typeof intent !== "string") {
 		return { strippedArgs };
@@ -2244,7 +2245,11 @@ function openLiveSteering(
 			const userMessages: UserMessage[] = [];
 			for (const message of converted) {
 				if (message.role !== "user") return undefined;
-				if (typeof message.content !== "string" && message.content.some(part => part.type === "image")) {
+				// Media waits for the next request: its budgets (images, decoded audio) apply to the whole context there.
+				if (
+					typeof message.content !== "string" &&
+					message.content.some(part => part.type === "image" || part.type === "audio")
+				) {
 					return undefined;
 				}
 				userMessages.push(message);
@@ -2673,7 +2678,12 @@ async function streamAssistantResponse(
 								dialect: promptToolWireTools ? ownedDialect : undefined,
 							});
 						}
-						restoreReply(finalMessage, model, promptToolWireTools ? ownedDialect : undefined);
+						restoreReply(
+							finalMessage,
+							model,
+							promptToolWireTools ? ownedDialect : undefined,
+							promptToolWireTools ?? llmContext.tools,
+						);
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
 						// actually dispatch. The same gate keeps stream sessions from reaching
@@ -2938,7 +2948,12 @@ async function streamAssistantResponse(
 						dialect: promptToolWireTools ? ownedDialect : undefined,
 					});
 				}
-				restoreReply(trailing, model, promptToolWireTools ? ownedDialect : undefined);
+				restoreReply(
+					trailing,
+					model,
+					promptToolWireTools ? ownedDialect : undefined,
+					promptToolWireTools ?? llmContext.tools,
+				);
 				trailing = snapshotAssistantMessage(trailing);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&
@@ -2991,9 +3006,17 @@ async function streamAssistantResponse(
 	}
 }
 
-/** Restore `message`'s visible text once every recovery that reads it has run; a Cursor request is never defused. */
-function restoreReply(message: AssistantMessage, model: Model, dialect: Dialect | undefined): void {
-	if (model.api !== "cursor-agent") restoreReplyText(message, model, dialect);
+/**
+ * Restore `message`'s visible text once every recovery that reads it has run; a Cursor request is never
+ * defused. `tools` are the request's: an edit payload tool among them had its edit headers defused too.
+ */
+function restoreReply(
+	message: AssistantMessage,
+	model: Model,
+	dialect: Dialect | undefined,
+	tools: Context["tools"],
+): void {
+	if (model.api !== "cursor-agent") restoreReplyText(message, model, dialect, editPayloadTools(tools).size > 0);
 }
 
 function retainCompletedToolCalls(
@@ -3433,11 +3456,7 @@ async function prepareToolCallDispatch(
 		prepared.set(toolCall.id, entry);
 		let argsForExecution = toolCall.arguments as Record<string, unknown>;
 		if (intentTracing) {
-			// A schema-owned `i` is a tool argument, never a harness intent.
-			const ownsIntent = tool !== undefined && schemaDefinesProperty(toolWireSchema(tool), INTENT_FIELD);
-			const { intent, strippedArgs } = ownsIntent
-				? { intent: undefined, strippedArgs: argsForExecution }
-				: extractIntent(toolCall.arguments);
+			const { intent, strippedArgs } = extractIntent(argsForExecution, tool);
 			argsForExecution = strippedArgs;
 			if (intent) {
 				toolCall.intent = intent;

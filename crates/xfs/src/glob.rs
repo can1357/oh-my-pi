@@ -23,7 +23,7 @@
 //! }).await?;
 //! ```
 
-use std::{cmp::Ordering, fmt, path::Path};
+use std::{borrow::Cow, cmp::Ordering, fmt, path::Path};
 
 use crate::{
 	fs::{Detail, FileType, Fs},
@@ -170,14 +170,14 @@ impl Selector {
 			if pattern.is_empty() {
 				continue;
 			}
-			let built = match pattern.strip_prefix('/') {
-				Some(anchored) => anchored.to_owned(),
+			let built: Cow<'_, str> = match pattern.strip_prefix('/') {
+				Some(anchored) => Cow::Borrowed(anchored),
 				// Slashless patterns match at any depth, exact brace unions
 				// (`{vendor,gen}`) included.
 				None if !pattern.contains('/') && !pattern.starts_with("**") => {
-					build_pattern(&format!("**/{pattern}"), true)
+					Cow::Owned(build_pattern(&format!("**/{pattern}"), true))
 				},
-				None => build_pattern(pattern, true),
+				None => Cow::Owned(build_pattern(pattern, true)),
 			};
 			globs.push(Glob::new(&built)?);
 		}
@@ -715,7 +715,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn provider_url_trees_list_raw_relative_paths() {
-		let (_mem, vfs) = crate::testing::MemFs::with_files(&[
+		let (_mem, vfs) = omp_vfs::testing::MemFs::with_files(&[
 			("mem://root/dir/a.rs", "fn a() {}\n"),
 			("mem://root/dir/a%20b.rs", "fn ab() {}\n"),
 			("mem://root/dir/sub/b.rs", "fn b() {}\n"),

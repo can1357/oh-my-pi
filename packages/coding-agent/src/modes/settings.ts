@@ -402,11 +402,15 @@ export const cfgImagesEvictionStep = register({
 	ui: {
 		tab: "appearance",
 		group: "Images",
-		label: "Image Eviction Step",
+		label: "Image and Audio Eviction Step",
 		description:
-			"When a conversation holds more images (or image bytes) than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image past the limit.",
+			"When a conversation holds more images, image bytes or decoded audio than the provider accepts, drop the oldest ones in steps of this percent of the limit. Larger steps drop more at once but rewrite the cached prompt less often; 0 drops exactly what is over, which breaks the prompt cache on every new image or recording past the limit.",
 		options: [
-			{ value: "0", label: "0%", description: "Drop exactly what is over; a cache break per new image" },
+			{
+				value: "0",
+				label: "0%",
+				description: "Drop exactly what is over; a cache break per new image or recording",
+			},
 			{ value: "10", label: "10%", description: "Small steps" },
 			{ value: "25", label: "25%", description: "Default" },
 			{ value: "50", label: "50%", description: "Large steps; fewest cache breaks" },
@@ -1112,6 +1116,26 @@ export const cfgDisplayCacheMissMarker = register({
 	},
 });
 
+export const cfgDisplayRequestStatusDelaySeconds = register({
+	id: "display.requestStatusDelaySeconds",
+	type: "number",
+	default: 60,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Request Status Delay",
+		description:
+			"Seconds a reply may show no progress before a line under it explains what its provider request is doing (waiting, retrying, or receiving no data)",
+		options: [
+			{ value: "20", label: "20 seconds" },
+			{ value: "30", label: "30 seconds" },
+			{ value: "60", label: "1 minute" },
+			{ value: "120", label: "2 minutes" },
+			{ value: "300", label: "5 minutes" },
+		],
+	},
+});
+
 export const cfgDisplayShellVisualization = register({
 	id: "display.shellVisualization",
 	type: "boolean",
@@ -1230,13 +1254,13 @@ export const cfgInterruptMode = register({
 export const cfgBtwInject = register({
 	id: "btw.inject",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "/btw Steering Inject",
 		description:
-			"When you ask /btw for a steering prompt, it drafts one in <inject> tags, highlighted in the answer; Alt+I (app.btw.inject) sends it to the main session",
+			"When /btw gets an actionable request, correction, or preference for the main session, offer a drafted steer in <inject> tags to send with a click or Alt+I (app.btw.inject)",
 	},
 });
 
@@ -1700,13 +1724,33 @@ export const cfgPasteLargeMenuThreshold = register({
 		group: "Input",
 		label: "Large Paste Menu",
 		description:
-			"When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a chip).",
+			"When a paste reaches this many lines, offer a menu to wrap it in a code block, wrap it in XML tags, or save it to a file. 0 disables the menu (large pastes still collapse to a chip); pastes over paste.autoFileThreshold lines skip the menu and save to a local:// file.",
 		options: [
 			{ value: "0", label: "Off" },
 			{ value: "100", label: "100 lines" },
 			{ value: "250", label: "250 lines" },
 			{ value: "500", label: "500 lines" },
 			{ value: "1000", label: "1000 lines" },
+		],
+	},
+});
+
+export const cfgPasteAutoFileThreshold = register({
+	id: "paste.autoFileThreshold",
+	type: "number",
+	default: 2000,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Auto-file Large Pastes",
+		description:
+			"Pastes over this many lines skip the large-paste menu and save straight to a local:// file. 0 disables auto-saving.",
+		options: [
+			{ value: "0", label: "Never" },
+			{ value: "500", label: "500 lines" },
+			{ value: "1000", label: "1000 lines" },
+			{ value: "2000", label: "2000 lines" },
+			{ value: "5000", label: "5000 lines" },
 		],
 	},
 });

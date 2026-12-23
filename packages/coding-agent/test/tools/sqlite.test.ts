@@ -180,12 +180,77 @@ describe("SQLite tool support", () => {
 			order: "created:desc",
 			where: undefined,
 		});
-		expect(parseSqliteSelector("", "q=SELECT+1")).toEqual({ kind: "raw", sql: "SELECT 1" });
-		expect(parseSqliteSelector("", "q=SELECT+1&limit=5&offset=10")).toEqual({
+		expect(parseSqliteSelector("", "q=SELECT%201")).toEqual({ kind: "raw", sql: "SELECT 1" });
+		expect(parseSqliteSelector("", "q=SELECT%201&limit=5&offset=10")).toEqual({
 			kind: "raw",
 			sql: "SELECT 1",
 			page: { limit: 5, offset: 10 },
 		});
+	});
+
+	it("rejects query parameters without a table selector or combined with a row lookup", () => {
+		expect(() => parseSqliteSelector("", "limit=5")).toThrow(
+			"SQLite query parameters require a table selector or q=SELECT...",
+		);
+		expect(() => parseSqliteSelector("users:42", "limit=5")).toThrow(
+			"SQLite row lookups cannot be combined with query parameters",
+		);
+	});
+
+	it("preserves literal + in ?q= and ?where= selectors while decoding percent escapes", async () => {
+		expect(parseSqliteSelector("", "q=SELECT id+10 FROM users")).toEqual({
+			kind: "raw",
+			sql: "SELECT id+10 FROM users",
+		});
+		expect(parseSqliteSelector("", "q=SELECT%20id%2B10%20FROM%20users")).toEqual({
+			kind: "raw",
+			sql: "SELECT id+10 FROM users",
+		});
+		expect(parseSqliteSelector("users", "where=id+1>2&limit=2")).toEqual({
+			kind: "query",
+			table: "users",
+			limit: 2,
+			offset: 0,
+			order: undefined,
+			where: "id+1>2",
+		});
+		expect(parseSqliteSelector("users", "where=id%2B1%3E2&limit=2")).toEqual({
+			kind: "query",
+			table: "users",
+			limit: 2,
+			offset: 0,
+			order: undefined,
+			where: "id+1>2",
+		});
+
+		const raw = await read(`${sqlitePath}?q=SELECT id+10 FROM users ORDER BY id`);
+		expect(raw).toMatch(/\|\s+11\s+\|/);
+		expect(raw).toMatch(/\|\s+16\s+\|/);
+
+		const like = await read(`${sqlitePath}?q=SELECT%20name%20FROM%20users%20WHERE%20name%20LIKE%20'A%'`);
+		expect(like).toContain("Alice");
+		expect(like).not.toContain("Bob");
+
+		const first = await read(`${sqlitePath}:users?where=id+1>2&limit=2`);
+		expect(first).toContain("Bob");
+		expect(first).toContain("Carol");
+		expect(first).not.toContain("Alice");
+		const whereSuffix = /append (:[^\n]+?) to the database path to continue/.exec(first)?.[1];
+		expect(whereSuffix).toBeDefined();
+		const whereSecond = await read(`${sqlitePath}${whereSuffix}`);
+		expect(whereSecond).toContain("Dave");
+		expect(whereSecond).toContain("Eve");
+		expect(whereSecond).not.toContain("Bob");
+
+		const qFirst = await read(`${sqlitePath}?q=SELECT id+10 FROM users ORDER BY id&limit=2&offset=0`);
+		expect(qFirst).toMatch(/\|\s+11\s+\|/);
+		expect(qFirst).toMatch(/\|\s+12\s+\|/);
+		const qNext = /append \?(\S+) to the database path/.exec(qFirst)?.[1];
+		expect(qNext).toBeDefined();
+		const qSecond = await read(`${sqlitePath}?${qNext}`);
+		expect(qSecond).toMatch(/\|\s+13\s+\|/);
+		expect(qSecond).toMatch(/\|\s+14\s+\|/);
+		expect(qSecond).not.toMatch(/\|\s+11\s+\|/);
 	});
 
 	it("rejects where= clauses that bypass pagination and raw queries with table-only parameters", () => {
@@ -196,8 +261,8 @@ describe("SQLite tool support", () => {
 		] as const) {
 			expect(() => parseSqliteSelector("users", query)).toThrow(error);
 		}
-		expect(() => parseSqliteSelector("users", "q=SELECT+1")).toThrow("drop ':users' from the path");
-		expect(() => parseSqliteSelector("", "q=SELECT+1&where=id=1")).toThrow("put 'where' into the SQL");
+		expect(() => parseSqliteSelector("users", "q=SELECT%201")).toThrow("drop ':users' from the path");
+		expect(() => parseSqliteSelector("", "q=SELECT%201&where=id=1")).toThrow("put 'where' into the SQL");
 	});
 
 	it("lists tables by extension or SQLite header, excluding internal tables, and reads other .db files as text", async () => {
@@ -219,8 +284,8 @@ describe("SQLite tool support", () => {
 	it("reads a clean WAL database after its writer removes the sidecar files, query-only", async () => {
 		const walPath = await stampCleanWalDb("clean-wal.sqlite");
 		expect(await read(walPath)).toContain("entries (1 rows)");
-		await expect(read(`${walPath}?q=INSERT+INTO+entries+(value)+VALUES+('mutated')`)).rejects.toThrow();
-		expect(await read(`${walPath}?q=SELECT+COUNT(*)+AS+count+FROM+entries`)).toContain("| 1");
+		await expect(read(`${walPath}?q=INSERT%20INTO%20entries%20(value)%20VALUES%20('mutated')`)).rejects.toThrow();
+		expect(await read(`${walPath}?q=SELECT%20COUNT(*)%20AS%20count%20FROM%20entries`)).toContain("| 1");
 	});
 
 	// Issue #15586: any in-process close of a live database or its `-shm` released the
@@ -308,6 +373,26 @@ describe("SQLite tool support", () => {
 		for (const part of shown) expect(text).toContain(part);
 	});
 
+	it.each([
+		{ path: "raw ?q=", selector: "?q=SELECT id FROM ids ORDER BY id" },
+		{ path: "paged raw ?q=", selector: "?q=SELECT id FROM ids ORDER BY id&limit=5&offset=0" },
+		{ path: "table query", selector: ":ids?order=id:asc&limit=5" },
+		{ path: "row lookup", selector: ":ids:9007199254740993" },
+	])("shows INTEGER values past 2^53 exactly through the $path path (#23556)", async ({ selector }) => {
+		const dbPath = path.join(tmpDir, "bigint-ids.sqlite");
+		const db = memDb(
+			"CREATE TABLE ids (id INTEGER PRIMARY KEY); INSERT INTO ids VALUES (9007199254740992), (9007199254740993);",
+		);
+		try {
+			await Bun.write(dbPath, db.serialize());
+		} finally {
+			db.close();
+		}
+		const text = await read(`${dbPath}${selector}`);
+		expect(text).toContain("9007199254740993");
+		if (!selector.startsWith(":ids:")) expect(text).toContain("9007199254740992");
+	});
+
 	it("rejects composite primary key row lookups and unknown table names instead of interpolating them", async () => {
 		await expect(read(`${sqlitePath}:composite:1`)).rejects.toThrow(/composite primary key/i);
 		await expect(read(`${sqlitePath}:users;DROP TABLE users;`)).rejects.toThrow(/not found/i);
@@ -348,7 +433,9 @@ describe("SQLite tool support", () => {
 
 	it("rejects mutating raw queries on the readonly connection", async () => {
 		await expect(
-			read(`${sqlitePath}?q=INSERT+INTO+users+(name,email,status,created)+VALUES+('X','x@example.com','active',7)`),
+			read(
+				`${sqlitePath}?q=INSERT%20INTO%20users%20(name,email,status,created)%20VALUES%20('X','x@example.com','active',7)`,
+			),
 		).rejects.toThrow(/readonly/i);
 	});
 

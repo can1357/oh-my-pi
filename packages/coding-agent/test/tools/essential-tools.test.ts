@@ -12,7 +12,7 @@ import {
 	ESSENTIAL_BUILTIN_TOOL_NAMES,
 } from "@oh-my-pi/pi-coding-agent/tools/essential-tools";
 import { isMountableAsToolCommand } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 function definition(name: string) {
 	return {

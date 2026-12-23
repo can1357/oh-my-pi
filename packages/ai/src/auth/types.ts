@@ -219,9 +219,6 @@ export type CompletionProbeCredential =
 			email?: string;
 			enterpriseUrl?: string;
 			apiEndpoint?: string;
-			orgId?: string;
-			region?: string;
-			inferenceRegion?: "global" | "eu" | "us";
 	  };
 
 /**
@@ -569,9 +566,6 @@ export interface OAuthRequestIdentity {
 	 * Claude `device_id` follow the account actually serving the request.
 	 */
 	accountId?: string;
-	orgId?: string;
-	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**
@@ -593,8 +587,6 @@ export interface OAuthAccess {
 	/** Organization/workspace the credential is scoped to (Anthropic/ChatGPT multi-subscription). */
 	orgId?: string;
 	orgName?: string;
-	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**
@@ -728,8 +720,10 @@ export interface ResetCreditRedeemOutcome {
 	 * `no_credit`, `nothing_to_reset`. Locally-synthesized: `no_account`
 	 * (target not found), `account_unavailable` (token refresh failed),
 	 * `credit_list_failed` (transport/auth failure while listing credits —
-	 * retryable, unlike a genuine `no_credit`), `http_<status>` (unexpected
-	 * HTTP).
+	 * retryable, unlike a genuine `no_credit`), `credit_choice_required`
+	 * (Claude account banks grants that clear different limits and the target
+	 * named none), `offer_changed` (the named grant is not the one the provider
+	 * offers next), `http_<status>` (unexpected HTTP).
 	 */
 	code: string;
 	provider?: string;
@@ -1405,6 +1399,16 @@ export interface SessionsApi {
 	sticky?(provider: string, sessionId: string | undefined): SessionCredential | undefined;
 }
 
+/** Request context for {@link UsageApi.ingestHeaders}. */
+export interface UsageHeaderIngestOptions {
+	/** Session whose sticky OAuth credential receives the headers when `credentialId` is absent. */
+	sessionId?: string;
+	baseUrl?: string;
+	responseStatus?: number;
+	/** Stored credential row that signed the request (`ProviderResponseMetadata.credentialId`). */
+	credentialId?: number;
+}
+
 /** Usage reporting, observation, and provider configuration. */
 export interface UsageApi {
 	/** Fetch usage reports for configured providers, optionally restricted to one provider. */
@@ -1414,13 +1418,19 @@ export interface UsageApi {
 		background?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
+		/**
+		 * Called when the store's aggregate fetch (an auth broker) failed. The
+		 * result may still carry lent-login and block-derived reports, so it
+		 * cannot say this on its own.
+		 */
+		onStoreFetchFailed?: () => void;
 	}): Promise<UsageReport[] | null>;
-	/** Ingest provider usage limits from response headers. */
-	ingestHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-	): boolean;
+	/**
+	 * Ingest provider usage limits from response headers into the report of the
+	 * credential that signed the request; without a `credentialId`, the
+	 * session's sticky OAuth credential.
+	 */
+	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean;
 	/**
 	 * Discard cached usage reports before a user-requested refresh. The next
 	 * read probes upstream serially per provider; a failure reports no fresh

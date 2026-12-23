@@ -9,6 +9,11 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import {
+	canCacheMidTurnSideTurn,
+	canCacheTurnEndHandoff,
+	canCacheTurnEndSideTurn,
+} from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import type { CompactionSettings } from "../context-settings";
 import { COMPACTION_LABELS, isCompactionMethod } from "./labels";
 import type {
@@ -66,6 +71,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		autoAction: "spotlight",
 		engineStrategy: "spotlight",
 		manualOverrides: { methodOrder: ["spotlight"] },
+		condition: "spotlightEnabled",
 	},
 	{
 		value: "shake",
@@ -106,10 +112,11 @@ const METHOD_DEF_BY_ID: Record<CompactionMethod, CompactionMethodDef> = Object.f
 ) as Record<CompactionMethod, CompactionMethodDef>;
 
 /** Choices presented by the ordered compaction-method settings (`methodOrder` and `idleMethodOrder`). */
-export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, label, description }) => ({
+export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, label, description, condition }) => ({
 	value,
 	label,
 	description,
+	condition,
 }));
 
 /** Default threshold/overflow fallback order: server-native first, then local/fast methods, portable summary last. */
@@ -191,7 +198,7 @@ export function isCompactionMethodUsable(
 		case "snapcompact":
 			return !excludeMedia && model !== undefined && sendsImageInputOnWire(model);
 		case "handoff":
-			return reason !== "overflow";
+			return reason !== "overflow" && (reason !== "idle" || model === undefined || canCacheTurnEndSideTurn(model));
 		case "spotlight":
 			return availability?.spotlightAvailable !== false;
 		case "shake":
@@ -257,6 +264,11 @@ export function resolveSpeculationMethod(
 			spotlightAvailable,
 		});
 		if (!available) continue;
+		if (candidate === "handoff" && model != null && !canCacheMidTurnSideTurn(model)) {
+			// A turn-end threshold pass may still run this handoff warm; otherwise its passes run the next method.
+			if (canCacheTurnEndHandoff(model)) return undefined;
+			continue;
+		}
 		return candidate === "remote" || candidate === "handoff" || candidate === "soft" ? candidate : undefined;
 	}
 	return undefined;

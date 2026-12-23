@@ -1164,11 +1164,15 @@ export class Agent {
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. A caller that must pin a different prompt
 	 * passes it explicitly, and gives up that prefix.
+	 *
+	 * `targetModel` is the model the request goes to when that is not the active one, as when compaction runs on its own
+	 * model: the provider transform then fits media to that model's limits.
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
 		systemPrompt: string[] = this.#state.systemPrompt,
 		signal?: AbortSignal,
+		targetModel?: Model,
 	): Promise<Context> {
 		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
@@ -1191,7 +1195,9 @@ export class Agent {
 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context, standby);
-		if (this.#transformProviderContext) context = await this.#transformProviderContext(context, model, signal);
+		if (this.#transformProviderContext) {
+			context = await this.#transformProviderContext(context, targetModel ?? model, signal);
+		}
 		context = this.#sentToolDefinitions.withInactiveTools(context, context.inactiveTools);
 		return context;
 	}
@@ -1523,8 +1529,13 @@ export class Agent {
 		this.#state.systemPrompt = typeof v === "string" ? [v] : v;
 	}
 
-	setModel(model: Model) {
-		// Sessions may start with no model selected (`initialState.model: undefined`).
+	requireModel(): Model {
+		const model = this.#state.model;
+		if (!model) throw new Error("No model configured");
+		return model;
+	}
+
+	setModel(model: Model | undefined) {
 		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
 		this.#state.model = resolved;
 		this.#syncTokenizer(resolved);
@@ -2010,8 +2021,7 @@ export class Agent {
 			throw new AgentBusyError();
 		}
 
-		const model = this.#state.model;
-		if (!model) throw new Error("No model configured");
+		const model = this.requireModel();
 
 		let msgs: AgentMessage[];
 		let promptOptions: AgentPromptOptions | undefined;
@@ -2156,8 +2166,7 @@ export class Agent {
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
-		const model = this.#state.model;
-		if (!model) throw new Error("No model configured");
+		const model = this.requireModel();
 
 		let skipInitialSteeringPoll = options?.skipInitialSteeringPoll === true;
 		if (!runStateClaimed) {
@@ -2291,6 +2300,7 @@ export class Agent {
 		let requestWire: { wire: WireTools | undefined } | undefined;
 		let firstRequestEffort = options?.firstRequestEffort;
 		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
+		const agent = this;
 		const config: AgentLoopConfig = {
 			...this.conversationStreamOptions(),
 			model,
@@ -2300,7 +2310,11 @@ export class Agent {
 			detachSignal: detachController.signal,
 			sessionId: this.#sessionId,
 			deadline: this.#deadline,
-			promptCacheKey: this.#promptCacheKey,
+			// Read at each model call: a host that commits a model switch in a before-model-call hook
+			// drops a key the switched request no longer shares before that request goes out.
+			get promptCacheKey() {
+				return agent.#promptCacheKey;
+			},
 			metadata: this.#metadataResolver ? undefined : this.#metadata,
 			metadataResolver: this.#metadataResolver,
 			preferWebsockets: this.#preferWebsockets,

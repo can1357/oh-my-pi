@@ -51,7 +51,12 @@ import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
 import { resolveAdvertisedEvalBackends, resolveEvalBackends } from "./eval-backends";
 import { formatOutputNotice } from "./output-meta-format";
-import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
+import {
+	resolveArtifactSpillThreshold,
+	resolveOutputMaxColumns,
+	resolveOutputSinkArtifactMaxBytes,
+	resolveOutputSinkWindows,
+} from "./output-meta";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
@@ -360,7 +365,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
-		if (!this.session) return result;
+		// A program parses the result: Spotlight's markers and cut lines would corrupt it.
+		if (!this.session || ctx?.programmatic) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
 		return shapeToolResult(
 			this.session,
@@ -525,6 +531,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: true,
 				intent: session.getToolCallIntent?.(toolCallId),
+				toolCallId,
 			},
 		);
 
@@ -628,7 +635,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		const outputSink = new OutputSink({
 			allocateArtifact: session.allocateOutputArtifact,
-			headBytes: resolveOutputSinkHeadBytes(session.settings),
+			...resolveOutputSinkWindows(session.settings),
 			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 			maxColumns: resolveOutputMaxColumns(session.settings),
 			onChunk: chunk => {
@@ -745,7 +752,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					? formatLogLines(
 							cellStatus.statusEvents ?? [],
 							loggedLines,
-							DEFAULT_MAX_BYTES -
+							resolveArtifactSpillThreshold(session.settings) -
 								(notice ? Buffer.byteLength(notice, "utf-8") + 2 : 0) -
 								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
 								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),
