@@ -4,7 +4,7 @@
  * `OMP_DAEMON_DIR` is the only seam the client and server share, so it is set
  * (and `OMP_DAEMON_TCP` cleared) for the duration of one test and restored by
  * `dispose()`, which also shuts the daemon down, kills any process the test
- * tracked, and removes the dir.
+ * tracked and any daemon process of the dir, and removes the dir.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "../../src/daemon/protocol";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
 
 const TEARDOWN_TIMEOUT_MS = 10_000;
 
@@ -44,6 +44,27 @@ export function isAlive(pid: number): boolean {
 /** Whether a daemon currently holds this runtime dir's single-instance lock. */
 export function daemonLockHeld(): boolean {
 	return FileLock.isHeld(daemonLockPath());
+}
+
+/** Daemon processes, whichever client started them, whose environment names `dir`. Reads `/proc`: Linux only. */
+async function daemonProcessesOf(dir: string): Promise<number[]> {
+	if (process.platform !== "linux") return [];
+	const marker = `${DAEMON_DIR_ENV}=${dir}`;
+	const pids: number[] = [];
+	for (const entry of await fs.readdir("/proc")) {
+		const pid = Number(entry);
+		if (!Number.isInteger(pid) || pid === process.pid) continue;
+		try {
+			const [cmdline, environ] = await Promise.all([
+				fs.readFile(`/proc/${pid}/cmdline`, "utf8"),
+				fs.readFile(`/proc/${pid}/environ`, "utf8"),
+			]);
+			if (cmdline.split("\0").includes(DAEMON_WORKER_ARG) && environ.split("\0").includes(marker)) pids.push(pid);
+		} catch {
+			// Exited meanwhile, or not ours to read.
+		}
+	}
+	return pids;
 }
 
 export class IsolatedDaemon {
@@ -110,6 +131,9 @@ export class IsolatedDaemon {
 			while (process.env[DAEMON_DIR_ENV] === this.dir && daemonLockHeld() && Date.now() < deadline) {
 				await Bun.sleep(25);
 			}
+			// A client that hears nothing from a fresh daemon within RESPAWN_MS spawns another candidate
+			// (src/daemon/client.ts). One still starting takes the lock freed above and serves this dir on.
+			for (const pid of await daemonProcessesOf(this.dir)) this.#pids.add(pid);
 			for (const pid of this.#pids) {
 				if (pid !== process.pid && isAlive(pid)) {
 					try {
