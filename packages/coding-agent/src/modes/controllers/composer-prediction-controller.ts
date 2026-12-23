@@ -269,8 +269,7 @@ export class ComposerPredictionController {
 		try {
 			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
 				promptText: renderComposerPredictionPrompt(alternatives),
-				maxTokens:
-					!configured && composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
+				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				composerPrediction: configured || undefined,
 				signal: AbortSignal.any([abort.signal, deadline]),

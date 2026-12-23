@@ -793,7 +793,8 @@ export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "fol
 /** Options for the same ephemeral side turn used by /btw. */
 export interface EphemeralTurnOptions {
 	promptText: string;
-	/** Use the configured composer prediction selector. Off the main model, send only a bounded, redacted text excerpt. */
+	/** Use the configured composer prediction selector. On a different model, replace the main model's optional
+	 * `maxTokens` with that model's prediction budget and send only a bounded, redacted text excerpt. */
 	composerPrediction?: true;
 	/** Images sent with `promptText`, normalized for the model like a prompt's attachments. */
 	promptImages?: ImageContent[];

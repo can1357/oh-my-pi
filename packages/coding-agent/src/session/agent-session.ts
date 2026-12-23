@@ -17665,9 +17665,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return await this.#runEphemeralTurn(
 					{
 						...args,
-						maxTokens:
-							args.maxTokens ??
-							(same && composerPredictionCapFits(this) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined),
+						// The optional composer cap belongs to the cached request, not to another model's reasoning budget.
+						maxTokens: same ? args.maxTokens : undefined,
 						onUsage(message) {
 							failure = message;
 							args.onUsage?.(message);
