@@ -8,6 +8,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type InternalUrl, VaultProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -96,6 +97,41 @@ describe("archive routing", () => {
 		expect(await readText("big.zip:README.md")).toContain("hello");
 		await expect(read("big.zip:huge.bin")).rejects.toThrow("too large to extract");
 	});
+
+	const localSession = () => {
+		const localProtocolOptions = { getArtifactsDir: () => dir, getSessionId: () => "read-routing" };
+		return {
+			root: resolveLocalRoot(localProtocolOptions),
+			tool: new ReadTool(session({ localProtocolOptions })),
+		};
+	};
+
+	it("reads members of an archive addressed by a local:// URL", async () => {
+		const { root, tool } = localSession();
+		fs.mkdirSync(root, { recursive: true });
+		await ar.writeArchive(path.join(root, "plain.zip"), "zip", [
+			["open.txt", "open member"],
+			["nested/deep file.txt", "one\ntwo\nthree\nfour\nfive\n"],
+		]);
+		const open = await tool.execute("read", { path: "local://plain.zip:open.txt" });
+		expect(textOf(open)).toContain("open member");
+		const nested = textOf(await tool.execute("read", { path: "local://plain.zip:nested/deep%20file.txt:4-5" }));
+		expect(nested).toContain("five");
+		expect(nested).not.toContain("one");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"refuses an archive member behind an escaping local:// symlink",
+		async () => {
+			const { root, tool } = localSession();
+			fs.mkdirSync(root, { recursive: true });
+			await ar.writeArchive(path.join(dir, "outside.zip"), "zip", [["secret.txt", "secret"]]);
+			fs.symlinkSync(path.join(dir, "outside.zip"), path.join(root, "link.zip"));
+			await expect(tool.execute("read", { path: "local://link.zip:secret.txt" })).rejects.toThrow(
+				"local:// URL escapes local root",
+			);
+		},
+	);
 });
 
 // Deterministic plain-file and directory reads ignore a turn interrupt; non-deterministic reads stay cancellable.

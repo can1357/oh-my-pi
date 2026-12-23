@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reading a file inside an archive under `local://` and other file-backed URLs (`local://bundle.zip:notes.txt`) now returns the member instead of "file not found" ([#23671](https://github.com/can1357/oh-my-pi/issues/23671)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

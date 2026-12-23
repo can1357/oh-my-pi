@@ -26,6 +26,7 @@ import {
 	prompt,
 	readImageMetadata,
 } from "@oh-my-pi/pi-utils";
+import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
@@ -2610,7 +2611,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
 			if (target) {
 				const url = target.url.rawHref ?? target.url.href;
-				if (target.kind === "resource") {
+				const memberPath =
+					target.kind === "resource" && target.spec.backing === "file"
+						? await this.#locateArchiveMember(url, signal)
+						: undefined;
+				if (memberPath) {
+					located = { url, path: memberPath, sel: target.sel, spec: target.spec };
+				} else if (target.kind === "resource") {
 					try {
 						return await this.#handleInternalUrl(
 							{ url, spec: target.spec, sel: selectorFreeRaw ? "raw" : target.sel },
@@ -3860,6 +3867,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			conflictCount: entries.length,
 		};
 		return toolResult<ReadToolDetails>(details).text(summary).sourcePath(absolutePath).done();
+	}
+
+	/**
+	 * The `container:member` filesystem path of a URL addressing inside an archive (`local://a.zip:b.txt`),
+	 * else undefined. Only the router locates the container, so its containment checks apply.
+	 */
+	async #locateArchiveMember(url: string, signal?: AbortSignal): Promise<string | undefined> {
+		const context = sessionResolveContext(this.session, { signal });
+		for (const { archivePath, subPath } of parseArchivePathCandidates(url)) {
+			if (!subPath) continue;
+			const container = await InternalUrlRouter.instance().target(archivePath, context);
+			if (container?.kind !== "file" || !(await fs.stat(container.path)).isFile()) continue;
+			// File-backed handlers percent-decode the container path, so the member decodes the same way.
+			return `${container.path}:${decodeURIComponent(subPath)}`;
+		}
+		return undefined;
 	}
 
 	/**
