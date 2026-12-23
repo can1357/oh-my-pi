@@ -72,9 +72,8 @@ export class ExtensionDashboardModel {
 	activeTab = 0;
 	hoverTab: string | null = null;
 	extensions: Extension[];
+	/** Full inventory of the active tab, before the list applies its search. */
 	tabFiltered: Extension[];
-	searchFiltered: Extension[];
-	searchQuery = "";
 	selected: Extension | null;
 	/** The inspector's terminal scroll. */
 	inspectorScroll = 0;
@@ -101,13 +100,12 @@ export class ExtensionDashboardModel {
 		this.extensions = extensions;
 		this.tabs = providerTabs(extensions, runtime.getProviders());
 		this.tabFiltered = extensions;
-		this.searchFiltered = extensions;
 		this.selected = extensions[0] ?? null;
 		this.inspector = new ExtensionInspectorModel(runtime.inspectorSource);
 		this.inspector.setMcpSource(runtime.mcpSource);
 		this.inspector.setToolSource(toolSource);
 		this.list = new ExtensionListModel(
-			this.searchFiltered,
+			this.tabFiltered,
 			{
 				getProviders: () => this.runtime.getProviders(),
 				onSelectionChange: ext => {
@@ -189,14 +187,10 @@ export class ExtensionDashboardModel {
 
 	#selectProvider(id: string): void {
 		this.tabFiltered = filterByProvider(this.extensions, id);
-		this.searchFiltered = applyFilter(this.tabFiltered, this.searchQuery);
 		this.#listIndex = 0;
-		this.selected = this.searchFiltered[0] ?? null;
-		this.list.setExtensions(this.searchFiltered);
+		this.list.setExtensions(this.tabFiltered);
 		this.list.setMasterSwitchProvider(this.activeProviderId());
 		this.list.resetSelection();
-		if (this.selected) this.inspector.setExtension(this.selected);
-		this.inspectorScroll = 0;
 	}
 
 	// ─── Toggles ────────────────────────────────────────────────────────────
@@ -278,9 +272,8 @@ export class ExtensionDashboardModel {
 		const update = (ext: Extension) => withDisabledIds(ext, disabled, providers);
 		this.extensions = this.extensions.map(update);
 		this.tabFiltered = this.tabFiltered.map(update);
-		this.searchFiltered = this.searchFiltered.map(update);
 		this.selected = this.selected ? update(this.selected) : null;
-		this.list.setExtensions(this.searchFiltered);
+		this.list.setExtensions(this.tabFiltered);
 		if (this.selected) this.inspector.setExtension(this.selected);
 		this.touch();
 	}
@@ -295,16 +288,17 @@ export class ExtensionDashboardModel {
 		this.tabs = providerTabs(extensions, this.runtime.getProviders());
 		this.extensions = extensions;
 		this.tabFiltered = filterByProvider(extensions, providerId);
-		this.searchFiltered = applyFilter(this.tabFiltered, this.searchQuery);
+		const searchFiltered = applyFilter(this.tabFiltered, this.list.query);
 		const selectedId = this.selected?.id;
-		let selected = selectedId ? this.searchFiltered.find(ext => ext.id === selectedId) : undefined;
-		if (!selected && this.searchFiltered.length > 0)
-			selected = this.searchFiltered[Math.min(this.#listIndex, this.searchFiltered.length - 1)];
+		let selected = selectedId ? searchFiltered.find(ext => ext.id === selectedId) : undefined;
+		if (!selected && searchFiltered.length > 0) {
+			selected = searchFiltered[Math.min(this.#listIndex, searchFiltered.length - 1)];
+		}
 		this.selected = selected ?? null;
-		this.#listIndex = selected ? this.searchFiltered.indexOf(selected) : 0;
+		this.#listIndex = selected ? searchFiltered.indexOf(selected) : 0;
 		const index = this.tabs.findIndex(tab => tab.id === current);
 		this.activeTab = index >= 0 ? index : Math.max(0, Math.min(this.activeTab, this.tabs.length - 1));
-		this.list.setExtensions(this.searchFiltered);
+		this.list.setExtensions(this.tabFiltered);
 		this.list.setMasterSwitchProvider(this.activeProviderId());
 		if (this.selected) this.inspector.setExtension(this.selected);
 		this.touch();
@@ -318,9 +312,6 @@ export class ExtensionDashboardModel {
 	}
 
 	clearSearch(): void {
-		this.searchQuery = "";
-		this.searchFiltered = this.tabFiltered;
-		this.list.setExtensions(this.searchFiltered);
 		this.list.clearSearch();
 		this.touch();
 	}
@@ -348,7 +339,7 @@ export class ExtensionDashboardModel {
 		this.list.maxVisible = Math.max(3, this.#reference().contentRows - 2);
 		if (id === "ctrl+c") return this.#close();
 		if (matchesAppInterrupt(id)) {
-			if (this.searchQuery.length > 0) this.clearSearch();
+			if (this.list.query.length > 0) this.clearSearch();
 			else this.#close();
 			return;
 		}
@@ -368,13 +359,7 @@ export class ExtensionDashboardModel {
 		}
 		if (id === "tab" || id === "right") this.#stepTab(1);
 		else if (id === "shift+tab" || id === "left") this.#stepTab(-1);
-		else {
-			this.list.key(id, text);
-			if (this.list.query !== this.searchQuery) {
-				this.searchQuery = this.list.query;
-				this.searchFiltered = applyFilter(this.tabFiltered, this.searchQuery);
-			}
-		}
+		else this.list.key(id, text);
 		this.touch();
 	}
 

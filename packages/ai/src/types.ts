@@ -218,7 +218,7 @@ function isOpenAIServiceTierApi(api: Api | undefined): boolean {
 function excludesInferredOpenAIServiceTier(provider: Provider | undefined): boolean {
 	// Fireworks has its own priority-only control. GitHub Copilot proxies OpenAI
 	// models but rejects OpenAI's `service_tier` request field.
-	return provider === "fireworks" || provider === "github-copilot";
+	return provider === "fireworks" || provider === "fireworks-nexus" || provider === "github-copilot";
 }
 
 function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
@@ -242,7 +242,11 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * share one `devin` knob whatever lineage they serve.
  */
 export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | undefined {
-	if (model.api === "devin-agent") return model.priorityLane ? "devin" : undefined;
+	if (model.api === "devin-agent") {
+		return model.priorityLane !== undefined || model.serviceTiers?.includes("priority") === true
+			? "devin"
+			: undefined;
+	}
 	const provider = model.provider;
 	if (provider === "openrouter") {
 		if (model.identity.class === "anthropic") return "anthropic";
@@ -344,6 +348,12 @@ export function shouldSendServiceTier(
 	if (provider === "google-vertex" || provider === "fireworks") {
 		return serviceTier === "priority";
 	}
+	// Nexus discovery lists the models that have a Priority lane.
+	if (provider === "fireworks-nexus") {
+		return (
+			serviceTier === "priority" && typeof target === "object" && target.serviceTiers?.includes("priority") === true
+		);
+	}
 	return false;
 }
 
@@ -399,7 +409,7 @@ export function realizesPriorityServiceTier(
 		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
 	}
 	if (model.provider === "anthropic") return true;
-	if (model.api === "devin-agent") return model.priorityLane !== undefined;
+	if (model.api === "devin-agent") return serviceTierFamily(model) === "devin";
 	if (model.provider === "openrouter") {
 		const family = serviceTierFamily(model);
 		return family === "openai" || family === "google";
@@ -566,6 +576,8 @@ export interface ProviderResponseMetadata {
 	headers: Record<string, string>;
 	requestId?: string | null;
 	metadata?: Record<string, unknown>;
+	/** Stored credential row that signed the request behind this response, when known. */
+	credentialId?: number;
 }
 
 export interface RawSseEvent {
@@ -618,16 +630,17 @@ export interface OpenAIPromptCacheOptions {
 	/** `explicit` disables OpenAI's automatic latest-message breakpoint. */
 	mode: "implicit" | "explicit";
 	/**
-	 * Minimum cache lifetime. `30m` is OpenAI's default; `12h` (Responses API only)
-	 * bills writes at 2.5× input instead of 1.25×. Defaults to `12h` when
-	 * `cacheRetention` resolves to `long`, otherwise `30m`.
+	 * Request-wide minimum cache lifetime, default `30m`; `12h` (Responses API only)
+	 * bills every write at 2.5× input instead of 1.25×. Without it, `cacheRetention:
+	 * "long"` gives only the system prompt and tools head a `12h` lifetime.
 	 */
 	ttl?: "30m" | "12h";
 	/**
-	 * Explicit-mode marker placement. `message-boundaries` (default) marks the end
-	 * of the leading instructions, each user message, and each run of tool
-	 * outputs, so every request reads the prefix the previous one wrote; `none`
-	 * places no markers, leaving caching to markers the payload already carries.
+	 * Marker placement. `message-boundaries` (default) marks the system prompt and
+	 * tools head and, in explicit mode, the end of the leading instructions, each
+	 * user message, and each run of tool outputs, so every request reads the
+	 * prefix the previous one wrote; `none` places no markers, leaving caching to
+	 * markers the payload already carries.
 	 */
 	breakpoint?: "message-boundaries" | "none";
 }
@@ -676,8 +689,8 @@ export interface StreamOptions {
 	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
-	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
-	 * errors are not replayed above the transport, so retries share this limit.
+	 * HTTP attempt budget for Chat Completions, Responses SSE and Anthropic Messages.
+	 * Set to one when the caller owns transient retries and model fallback.
 	 */
 	maxHttpAttempts?: number;
 	apiKey?: string;
@@ -833,6 +846,12 @@ export interface StreamOptions {
 	 * parent's cache affinity (session headers).
 	 */
 	parentSessionId?: string;
+	/**
+	 * Explicit cursor role in the session radix tree. Only `"main"` turns record
+	 * the session's frozen live wire root for downstream forks (e.g. V2 compaction);
+	 * local summarizers and side requests without `"main"` never overwrite it.
+	 */
+	cursorRole?: "main" | "fork";
 	/**
 	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
 	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
@@ -991,6 +1010,13 @@ export interface StreamOptions {
 	fetch?: FetchImpl;
 	/** Current session working directory for providers that need workspace-scoped discovery. */
 	cwd?: string;
+	/**
+	 * This request will not be continued. Antigravity CLI runs it on a
+	 * disposable host so the finished process is stopped and its conversation
+	 * files are deleted when the request ends, even when `sessionId` is set.
+	 * Other providers ignore this flag.
+	 */
+	oneOff?: boolean;
 
 	/** Cursor exec/MCP tool handlers (cursor-agent only). */
 	execHandlers?: CursorExecHandlers;
@@ -1093,6 +1119,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * {@link hideThinkingSummary} wins.
 	 */
 	thinkingProgressUpdates?: boolean;
+	/**
+	 * Show short live titles of what the model is working on instead of
+	 * reasoning summaries, where the endpoint writes them (Anthropic
+	 * `thinking.display: "titles"`). Elsewhere summaries are unchanged. Wins over
+	 * {@link thinkingProgressUpdates}; {@link hideThinkingSummary} wins over both.
+	 */
+	thinkingTitles?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
@@ -1192,6 +1225,21 @@ export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
+	/**
+	 * Where `text` of a signed Anthropic Messages turn differs from what the model
+	 * wrote: it copied defused markup, which is stored restored
+	 * (`utils/tool-markup-defuse.ts`). Replay puts the spaces back, so the turn's
+	 * signature still covers its text. Never sent to a provider.
+	 */
+	restoredMarkup?: RestoredMarkup;
+}
+
+/** The zero-width spaces taken out of a {@link TextContent.text}. */
+export interface RestoredMarkup {
+	/** Length of the text they were taken out of; any other length means the text was rewritten since. */
+	length: number;
+	/** Ascending offsets into that text, one per space. */
+	offsets: number[];
 }
 
 export interface ThinkingContent {
@@ -1217,6 +1265,12 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * `true`: `thinking` holds short status titles, one per line, that the provider
+	 * wrote in place of a summary (Anthropic `thinking.display: "titles"`). They
+	 * describe the reasoning without carrying it, so only the signed block replays.
+	 */
+	titles?: boolean;
 	/**
 	 * How long the model spent on this block (ms), from its `thinking_start` to its
 	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
@@ -1460,6 +1514,8 @@ export interface VideoReadToolResultMetadata {
 	type: "video_read";
 	execution: "client" | "server";
 	output: VideoReadMediaWireOutput | string;
+	/** Text sent to the model after the result, whose output has no field for it. */
+	note?: string;
 }
 
 export type ToolResultProviderMetadata =
@@ -1935,6 +1991,11 @@ export interface ToolResultMessage<TDetails = unknown> {
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
 	/**
+	 * Timestamp when output was structurally compacted (ms since epoch). Kept
+	 * separate from `prunedAt` so a tighter pass can still escalate it to full elision.
+	 */
+	compactedAt?: number;
+	/**
 	 * Timestamp when this tool result and its paired toolCall block were collapsed
 	 * out of LLM context together (ms since epoch). Persisted for transcript display,
 	 * omitted from provider requests and token counts.
@@ -1965,7 +2026,10 @@ export interface ToolResultMessage<TDetails = unknown> {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
-export type Message = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage;
+export type Message = (UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage) & {
+	/** When shake rewrote this part of the prefix for subsequent turns. */
+	shakeRewriteAt?: number;
+};
 
 /** Yield every image block of the messages that can carry images (user, developer, tool result), in order. */
 export function* messageImageBlocks(messages: readonly Message[]): Generator<ImageContent> {

@@ -90,7 +90,9 @@ impl Interp<'_> {
 	}
 
 	fn missing_overload(&mut self, op: &str, a: Option<&str>, b: Option<Option<&str>>) -> Flow {
-		let kind = |pkg: Option<&str>| pkg.map_or_else(|| " has no overloaded magic".to_owned(), |pkg| format!(" in overloaded package {pkg}"));
+		let kind = |pkg: Option<&str>| -> std::borrow::Cow<'static, str> {
+			pkg.map_or_else(|| " has no overloaded magic".into(), |pkg| format!(" in overloaded package {pkg}").into())
+		};
 		let message = if let Some(b) = b {
 			format!("Operation \"{op}\": no method found,\n\tleft argument{},\n\tright argument{}", kind(a), kind(b))
 		} else { format!("Operation \"{op}\": no method found, argument{}", kind(a)) };

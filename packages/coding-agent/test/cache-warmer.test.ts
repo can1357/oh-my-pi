@@ -552,7 +552,12 @@ describe("cache warmer lifecycle", () => {
 		const forced = harness({ decide: () => Promise.resolve("warm") });
 		start(forced);
 		forced.warmer.onAgentSettled();
-		await advance(60_000, 40);
+		// Fire one timer at a time and let its async decision settle before the clock moves on:
+		// a coarse advance can carry the clock past the expiry margin while `decide` is still pending.
+		for (let fired = 0; fired < 200 && forced.warmer.status.state !== "inactive"; fired++) {
+			vi.advanceTimersToNextTimer();
+			await drain();
+		}
 		expect(forced.replays.length).toBeGreaterThan(0);
 		expect(forced.warmer.status).toMatchObject({ state: "inactive", reason: "30-minute idle safety limit reached" });
 	});

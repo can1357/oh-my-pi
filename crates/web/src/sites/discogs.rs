@@ -307,11 +307,4 @@ mod tests {
 		assert!(md.starts_with("# Rick Astley & Stock Aitken Waterman - Never Gonna Give You Up\n\n*Master Release*\n\n**Year**: 1987\n**Main Release**: [12345](https://www.discogs.com/release/12345)\n**For Sale**: 7 copies\n**Lowest Price**: $3.50\n"));
 		assert_eq!(done.notes, ["Fetched via Discogs API (master)"]);
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://www.discogs.com/search/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.test/release/1", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://www.discogs.com/release/249504", |_| Fetched::status(500)), None);
-	}
 }

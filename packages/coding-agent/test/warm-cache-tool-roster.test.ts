@@ -342,21 +342,48 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(requestText(resumed, 1)).toContain(ADDED_NOTICE);
 		});
 
-		it("holds a roster change that lands while the first resumed request is in flight", async () => {
+		it.each([
+			["warm", 0],
+			["expired", 60 * 60_000],
+		])(
+			"holds a roster change that lands while the first resumed request is in flight (%s cache)",
+			async (_, idleMs) => {
+				const transcript = await liveTranscript(READ);
+				// An expired cache is written again, whole history included, by the request in flight.
+				if (idleMs > 0) setSystemTime(new Date(Date.now() + idleMs));
+				let lateRegistration: Promise<void> | undefined;
+				const resumed = await resume(transcript.sessionManager, {
+					// Provider setup (credentials, a Bedrock round trip) runs between the
+					// prompt capture and the reply; a tool registers meanwhile.
+					beforeRequest: async () => {
+						lateRegistration ??= roster(resumed);
+						await lateRegistration;
+					},
+				});
+				await resumed.session.prompt("second");
+
+				await resumed.session.prompt("third");
+
+				expect(resumed.systemPrompts[1]).toEqual(resumed.systemPrompts[0]);
+				expect(resumed.wireTools[1]).toEqual(READ);
+				expect(requestText(resumed, 1)).toContain(ADDED_NOTICE);
+			},
+		);
+
+		it("holds a roster change that lands after the first resumed request captured its head, before it went out", async () => {
 			const transcript = await liveTranscript(READ);
+			setSystemTime(new Date(Date.now() + 60 * 60_000));
+			const resumed = await resume(transcript.sessionManager);
 			let lateRegistration: Promise<void> | undefined;
-			const resumed = await resume(transcript.sessionManager, {
-				// Provider setup (credentials, a Bedrock round trip) runs between the
-				// prompt capture and the reply; a tool registers meanwhile.
-				beforeRequest: async () => {
-					lateRegistration ??= roster(resumed);
-					await lateRegistration;
-				},
+			resumed.session.agent.addBeforeModelCall(async () => {
+				lateRegistration ??= roster(resumed);
+				await lateRegistration;
+				return undefined;
 			});
 			await resumed.session.prompt("second");
-
 			await resumed.session.prompt("third");
 
+			expect(resumed.wireTools[0]).toEqual(READ);
 			expect(resumed.systemPrompts[1]).toEqual(resumed.systemPrompts[0]);
 			expect(resumed.wireTools[1]).toEqual(READ);
 			expect(requestText(resumed, 1)).toContain(ADDED_NOTICE);

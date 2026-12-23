@@ -7,6 +7,9 @@ import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability
 import { clearAgentPluginRootCache } from "@oh-my-pi/pi-coding-agent/discovery/agent-plugin-format";
 import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { __resetDirsFromEnvForTests, getPluginsDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { writeFiles } from "./tcodingagen30-discovery-context";
+
+export { writeFiles };
 
 const ENV_KEYS = ["HOME", "USERPROFILE", "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR"] as const;
 
@@ -52,11 +55,6 @@ export function useTempHome(prefix: string): { readonly home: string } {
 		await removeWithRetries(state.home);
 	});
 	return state;
-}
-
-/** Writes each `relative path → content` under `root`, creating parent directories. */
-export async function writeFiles(root: string, files: Record<string, string>): Promise<void> {
-	await Promise.all(Object.entries(files).map(([rel, content]) => Bun.write(path.join(root, rel), content)));
 }
 
 /** SKILL.md text with the given frontmatter lines (or name/description pair). */

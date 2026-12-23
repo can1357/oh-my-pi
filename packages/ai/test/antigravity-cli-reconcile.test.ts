@@ -5,6 +5,7 @@ import {
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
+	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
@@ -27,7 +28,84 @@ function turn(): Message[] {
 	];
 }
 
+function recordCheckpoint(messages: Message[], conversationId: string) {
+	const answer = assistantMessage([{ type: "text", text: conversationId }], { stopReason: "stop" });
+	messages.push(answer);
+	const payload = {
+		type: "antigravityCli" as const,
+		conversationId,
+		digest: transcriptDigest(messages),
+		checkpoint: { steps: messages.length, generations: messages.length, executions: messages.length },
+	};
+	answer.providerPayload = payload;
+	return payload;
+}
+
 describe("antigravity-cli planTurn", () => {
+	it("restores the newest unchanged prefix and replays only the edited suffix", () => {
+		const messages: Message[] = [user("café\n表")];
+		const first = recordCheckpoint(messages, "first");
+		// Persisted SHA-256 of the two canonical UTF-8 JSON lines, including the final newline.
+		expect(first.digest).toBe("695142fa13ecd30653c462dc58c9913ba0b16683398bb7734ea4a385a30bbf59");
+		messages.push(user([img("YQ==")]), ...turn().slice(1, 3));
+		const second = recordCheckpoint(messages, "second");
+		const split = messages.length;
+		messages.push(user("original"));
+		const third = recordCheckpoint(messages, "third");
+		expect(planTurn(messages, undefined)).toEqual({
+			kind: "restore",
+			conversationId: third.conversationId,
+			digest: third.digest,
+			checkpoint: third.checkpoint,
+			replay: [],
+		});
+
+		messages[split] = user("edited");
+		const pending = assistantMessage([{ type: "toolCall", id: "agy_2", name: "read", arguments: { path: "bar" } }]);
+		messages.push(pending);
+		pending.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "pending",
+			digest: transcriptDigest(messages),
+		};
+		expect(planTurn(messages, undefined)).toEqual({
+			kind: "restore",
+			conversationId: second.conversationId,
+			digest: second.digest,
+			checkpoint: second.checkpoint,
+			replay: messages.slice(split),
+		});
+		messages[2] = user([img("Yg==")]);
+		expect(planTurn(messages, undefined)).toMatchObject({
+			kind: "restore",
+			digest: first.digest,
+			replay: messages.slice(2),
+		});
+	});
+
+	it("reads shared tool arguments once across stale checkpoints and skips uncheckpointed input", () => {
+		let reads = 0;
+		const args = {
+			get path() {
+				reads++;
+				return "foo";
+			},
+		};
+		const call = assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: args }]);
+		const messages: Message[] = [user("original"), call, toolResultMessage("agy_1")];
+		expect(planTurn(messages, undefined).kind).toBe("fresh");
+		expect(reads).toBe(0);
+		recordCheckpoint(messages, "first");
+		messages.push(user("next"));
+		recordCheckpoint(messages, "second");
+		messages.push(user("again"), call);
+		messages[0] = user("edited");
+		reads = 0;
+		const plan = planTurn(messages, undefined);
+		expect(reads).toBe(1);
+		expect(plan).toEqual({ kind: "fresh", replay: messages });
+	});
+
 	it("resumes the live conversation after omp prunes a tool result agy already received", () => {
 		const messages = turn();
 		const ledger = { entries: ledgerEntries(messages) };
@@ -46,6 +124,65 @@ describe("antigravity-cli planTurn", () => {
 		const foreign = turn();
 		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes after a tool result is compacted", () => {
+		const compacted = turn();
+		const compactedLedger = { entries: ledgerEntries(compacted) };
+		compacted[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		const next = user("continue");
+		expect(planTurn([...compacted, next], compactedLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+
+		const withImage = [
+			user("read screenshot"),
+			assistantMessage([{ type: "toolCall", id: "agy_img", name: "read", arguments: { path: "shot.png" } }]),
+			toolResultMessage("agy_img", "", {
+				content: [{ type: "text", text: "x".repeat(200) }, img("SHOT")],
+			}),
+			assistantMessage([{ type: "text", text: "seen" }], { stopReason: "stop" }),
+		];
+		const imageLedger = { entries: ledgerEntries(withImage) };
+		withImage[2] = toolResultMessage("agy_img", "", {
+			content: [{ type: "text", text: "head\n[… 10 lines compacted (~80 tokens)]" }, img("SHOT")],
+			compactedAt: 2,
+		});
+		expect(planTurn([...withImage, next], imageLedger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+	});
+
+	it("reseeds on unannotated compaction or mismatched compact metadata", () => {
+		const base = turn();
+		const ledger = { entries: ledgerEntries(base) };
+		const next = user("next");
+
+		const unannotatedCompact = [...base];
+		unannotatedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]");
+		expect(planTurn([...unannotatedCompact, next], ledger).kind).toBe("fresh");
+
+		const renamedCompact = [...base];
+		renamedCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			toolName: "bash",
+			compactedAt: 1,
+		});
+		expect(planTurn([...renamedCompact, next], ledger).kind).toBe("fresh");
+
+		const erroredCompact = [...base];
+		erroredCompact[2] = toolResultMessage("agy_1", "head\n[… 40 lines compacted (~400 tokens)]", {
+			isError: true,
+			compactedAt: 1,
+		});
+		expect(planTurn([...erroredCompact, next], ledger).kind).toBe("fresh");
+
+		const foreignCompact = [...base];
+		foreignCompact[2] = toolResultMessage("agy_2", "head\n[… 40 lines compacted (~400 tokens)]", { compactedAt: 1 });
+		expect(planTurn([...foreignCompact, next], ledger).kind).toBe("fresh");
 	});
 
 	it("resumes after shaking assistant text and thinking while clamping a user image", () => {

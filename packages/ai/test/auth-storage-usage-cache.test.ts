@@ -928,6 +928,41 @@ describe("AuthStorage usage cache: header ingestion", () => {
 		expect(used(await firstReport(storage), "anthropic:extra")).toBe(56.78);
 		expect(fetchSpy).toHaveBeenCalledTimes(2);
 	});
+
+	it("credits headers to the credential that signed the request, not the session's current pin", async () => {
+		const orgRow = (id: number, org: string): StoredAuthCredential => ({
+			id,
+			provider: "anthropic",
+			credential: {
+				type: "oauth",
+				access: `oat-${id}`,
+				refresh: `refresh-${id}`,
+				expires: Date.now() + 3_600_000,
+				email: "same@example.com",
+				orgId: org,
+				orgName: `Org ${org}`,
+			},
+			disabledCause: null,
+		});
+		const { storage } = await setup({}, [orgRow(1, "a"), orgRow(2, "b")]);
+		stubClaude(null);
+		await storage.keys.get("anthropic", "s");
+
+		// Both responses land while the session is pinned to one credential.
+		const ingest = (credentialId: number, fiveHour: string) =>
+			storage.usage.ingestHeaders("anthropic", usageHeaders(fiveHour, "0.3"), { sessionId: "s", credentialId });
+		expect(ingest(1, "0.81")).toBe(true);
+		expect(ingest(2, "0.08")).toBe(true);
+
+		const reports = (await storage.usage.reports()) ?? [];
+		const byOrg = new Map(reports.map(report => [report.metadata?.orgId, used(report, "anthropic:5h")]));
+		expect(byOrg).toEqual(
+			new Map([
+				["a", 81],
+				["b", 8],
+			]),
+		);
+	});
 });
 
 describe("AuthStorage usage cache: terminal refresh failure", () => {

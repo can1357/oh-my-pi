@@ -1,12 +1,10 @@
 import { afterAll, afterEach, beforeAll, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentOptions, type AgentState, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type AgentState } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { AssistantMessage, Message, Model, ToolCall, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, MockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -15,7 +13,9 @@ import { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionConfig } from "../../src/session/agent-session-types";
 import type { AuthStorage } from "../../src/session/auth-storage";
 import { SessionManager } from "../../src/session/session-manager";
-import { createInMemoryAuthStorage } from "./agent-session-setup";
+import { assistantMessage, createInMemoryAuthStorage, sonnet, stubTool } from "./agent-session-setup";
+
+export { assistantMessage, sonnet, stubTool };
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import { ExtensionRuntime, loadExtensionFromFactory } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
@@ -38,57 +38,14 @@ export async function inlineExtensionRunner(
 	return new ExtensionRunner([extension], runtime, harness.cwd, sessionManager, harness.modelRegistry);
 }
 
-/** The bundled model AgentSession tests run against. */
-export function sonnet(): Model {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
-	return model;
-}
-
 export function userMessage(content: UserMessage["content"]): UserMessage {
 	return { role: "user", content, timestamp: Date.now() };
-}
-
-/** A finished anthropic assistant turn; `content` as text or blocks, overrides for stop reason/usage. */
-export function assistantMessage(
-	content: string | AssistantMessage["content"] = "Done.",
-	overrides: Partial<AssistantMessage> = {},
-): AssistantMessage {
-	return {
-		role: "assistant",
-		content: typeof content === "string" ? [{ type: "text", text: content }] : content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason: "stop",
-		usage: {
-			input: 100,
-			output: 20,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 120,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
-		...overrides,
-	};
 }
 
 /** A mock turn that calls one tool. */
 export function toolCallResponse(name: string, args: Record<string, unknown> = {}, id?: string): MockResponse {
 	const call: ToolCall = { type: "toolCall", id: id ?? `${name}-call`, name, arguments: args };
 	return { content: [call] };
-}
-
-/** A no-argument tool answering "ok" unless `execute` is given. */
-export function stubTool(name: string, execute?: AgentTool["execute"]): AgentTool {
-	return {
-		name,
-		label: name,
-		description: `${name} fixture`,
-		parameters: type({}),
-		execute: execute ?? (async () => ({ content: [{ type: "text", text: "ok" }] })),
-	};
 }
 
 /** Replays a finished assistant turn as external `message_end` + `agent_end` events. */

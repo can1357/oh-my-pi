@@ -85,7 +85,7 @@ Named-service calls omit the rules whose suggested tool is `bash`, so service co
 
 ## 3) CWD validation and timeout resolution
 
-A hoisted host `cd` target is resolved relative to session cwd and validated via filesystem `stat`. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there. Client-terminal routing is skipped for a virtual cwd.
+A hoisted host `cd` target is resolved relative to session cwd and validated via filesystem `stat`. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there.
 
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
@@ -94,7 +94,7 @@ The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a 
 
 ## 4) Artifact allocation
 
-Local finite-command execution allocates an artifact path/id (best-effort) for truncated output storage; managed jobs allocate inside the job. Service logs use the broker, and client-terminal output uses the final inline-cap recovery path instead.
+Local finite-command execution allocates an artifact path/id (best-effort) for truncated output storage; managed jobs allocate inside the job. Service logs use the broker.
 
 - artifact allocation failure is non-fatal (execution continues without artifact spill file),
 - artifact id/path are passed into execution path for full-output persistence on truncation.
@@ -111,7 +111,7 @@ If `pty` is requested but unavailable, the call falls back to non-PTY and append
 
 A pty command runs as a shell process (`src/exec/shell-process.ts`): the embedded engine with the tool profile in a process of its own, leading the overlay's pseudo-terminal, so its programs own that terminal (`/dev/tty`, terminal signals, resize). It starts from the session shell's exports, functions and aliases, and its `local://` (spills included), `skill://` and `attachment://` paths resolve to the session's host files; other schemes are missing there.
 
-A client that supplies a terminal capability and `createTerminal` can run a non-PTY tool call remotely. The call streams terminal updates, kills on timeout, and uses the client’s exit status. Otherwise a non-PTY command runs on the embedded engine. Client terminals and PTYs do not publish shell-child IDs.
+A non-PTY command always runs on the embedded engine, also under ACP: a client's `terminal` capability is ignored. An ACP client that advertises `_meta.terminal_output` gets each output chunk for a display-only terminal (`src/modes/acp/acp-display-terminals.ts`); others get text. PTYs do not publish shell-child IDs.
 
 Print mode and non-UI RPC/tool contexts cannot use the local interactive overlay. Named services have their own broker-owned PTY and do not require a TUI.
 

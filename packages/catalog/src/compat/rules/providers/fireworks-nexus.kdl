@@ -1,0 +1,70 @@
+// Fireworks Nexus: the Fireworks gateway behind a Nexus plan (Pro, Team, Ultra,
+// or Enterprise). Wire ids are carried verbatim via `requestModelId` (no
+// `wire-model-id-mode`): the gateway serves `auto` as a bare slug, standard
+// models under `accounts/fireworks/models/…`, and fast/ultrafast/flex lanes
+// under `accounts/fireworks/routers/…`.
+
+provider "fireworks-nexus" priority=-1 {
+	default-model "auto"
+	env "FIREWORKS_NEXUS_API_KEY"
+	base-url "https://api.fireworks.ai/inference/v1"
+	// `/v1/serverless/models` lists only the models the account's plan may call;
+	// anything else answers 403, so the discovered list replaces the bundle.
+	dynamic-models-authoritative #true
+	discovery label="Fireworks Nexus" oauth-provider="fireworks-nexus"
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+	}
+
+	// Every Nexus plan includes the `auto` router, so it is bundled for a cold start.
+	seed api="openai-completions" base-url="https://api.fireworks.ai/inference/v1" bundle="always" {
+		model "auto" name="Nexus Auto" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048575 max-tokens=131072
+		}
+	}
+
+	// Routes per turn; the response `model` names the model that served it
+	// (https://docs.fireworks.ai/nexus/auto#check-which-model-served-a-turn).
+	models "auto" {
+		model-router #true
+	}
+
+	// The same gateway as `providers/fireworks.kdl`, so the same wire rules for
+	// the models that list carries today.
+	thinking-effort-map {
+		minimal "none"
+	}
+	drop-thinking-when-reasoning-effort #true
+	thinking-mode "effort"
+	class "qwen" {
+		thinking-format "openai"
+	}
+	class "kimi" {
+		family "k2.5" {
+			max-tokens-fallback 32768
+			max-tokens-ceiling 32768
+		}
+		family "k2.6" {
+			max-tokens-fallback 32768
+			max-tokens-ceiling 32768
+		}
+		family "k2.7-code" {
+			max-tokens-fallback 65536
+		}
+	}
+	models "deepseek-v4-flash" {
+		requires-reasoning-content-for-all-assistant-turns #true
+	}
+	models "glm-5.1*" "glm-5" {
+		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
+	}
+	models "glm-5.2*" {
+		thinking-efforts "minimal" "low" "medium" "high" "max"
+	}
+	models "qwen3.6-plus" {
+		supports-developer-role #false
+	}
+}
