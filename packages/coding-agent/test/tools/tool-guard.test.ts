@@ -11,7 +11,7 @@ import type {
 	ToolCallContext,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import type { JudgmentRequest, Questions } from "@oh-my-pi/pi-ai";
+import type { JudgmentRequest, Questions, UserMessage } from "@oh-my-pi/pi-ai";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -382,9 +382,9 @@ describe("tool guard", () => {
 		// `text` with a secret across the character limit the judge's copy of it is clipped at, and one that ends it.
 		const cutAt = (limit: number) => `${"a".repeat(limit - 15)} ${straddling} end`;
 		const user = (text: string) => {
-			const message = userMessage(text);
+			const message: UserMessage = { role: "user", content: text, attribution: "user", timestamp: Date.now() };
 			session.agent.appendMessage(message);
-			session.sessionManager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
+			session.sessionManager.appendMessage(message);
 		};
 		user(`key ${multiline}`);
 		user(cutAt(2000));

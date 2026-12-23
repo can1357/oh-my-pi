@@ -689,18 +689,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// The calls of one message start together: the guard judges this one only once the earlier calls
 				// that can change what it reads for it have run. It checks targets on the private arguments that run,
 				// but shows the judge only the observable ones, configured secrets masked.
-				const guarded: Parameters<ToolCallGuard["check"]> = [
+				// An advisor or side loop brings its own guard: its refusals neither count for nor stop this session's agent.
+				const guard: ToolCallGuard = context?.toolGuard ?? {
+					check: async (...call) => this.runner.runToolGuard?.(...call),
+				};
+				refusal = await guard.check(
 					this.tool,
 					resolvedArgs,
 					resolved.tier,
 					signal,
 					matches => earlierCalls(context, signal, matches),
 					observableArgs,
-				];
-				// An advisor or side loop brings its own guard: its refusals neither count for nor stop this session's agent.
-				refusal = await (context?.toolGuard
-					? context.toolGuard.check(...guarded)
-					: this.runner.runToolGuard?.(...guarded));
+				);
 			} catch (err) {
 				cancelPreflight();
 				throw err;
