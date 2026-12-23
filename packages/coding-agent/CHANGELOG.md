@@ -137,6 +137,7 @@
 - Messages after several parallel `wait` calls interrupted together now reach terminal scrollback, live and after resuming the session ([#23920](https://github.com/can1357/oh-my-pi/issues/23920)).
 - In Tern, `/pause` now updates its settlement status to "Paused — ready to suspend" and clears the unsettled turn and job counts once in-flight work finishes ([#23897](https://github.com/can1357/oh-my-pi/pull/23897) by [@jackjinke](https://github.com/jackjinke)).
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
+- In Tern, compaction no longer shows messages of a long chat twice for a moment when rows above them go away: rows it did not change stay in place instead of being sent again ([#23866](https://github.com/can1357/oh-my-pi/pull/23866) by [@Xytronix](https://github.com/Xytronix))
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
 - OpenAI-compatible model discovery now keeps the advertised `minimal` reasoning level instead of silently switching to `low` ([#23821](https://github.com/can1357/oh-my-pi/pull/23821) by [@vladon](https://github.com/vladon)).
