@@ -7,73 +7,12 @@
 //! is no mount to undo, so [`stop`](IsolationBackend::stop) is a recursive
 //! remove.
 
-use std::path::Path;
-
-use async_trait::async_trait;
-
-#[cfg(not(target_os = "macos"))]
-use crate::IsoError;
-use crate::{BackendKind, IsoResult, IsolationBackend, ProbeResult};
-
-pub struct ApfsBackend;
-
-pub fn backend() -> &'static dyn IsolationBackend {
-	&ApfsBackend
-}
-
-#[async_trait]
-impl IsolationBackend for ApfsBackend {
-	fn kind(&self) -> BackendKind {
-		BackendKind::Apfs
-	}
-
-	fn probe(&self) -> ProbeResult {
-		#[cfg(target_os = "macos")]
-		{
-			ProbeResult::available()
-		}
-		#[cfg(not(target_os = "macos"))]
-		{
-			ProbeResult::unavailable("APFS clonefile isolation is only available on macOS")
-		}
-	}
-
-	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
-		#[cfg(target_os = "macos")]
-		{
-			imp::start(lower, merged)
-		}
-		#[cfg(not(target_os = "macos"))]
-		{
-			let _ = (lower, merged);
-			Err(IsoError::unavailable("APFS clonefile isolation is only available on macOS"))
-		}
-	}
-
-	fn clone_tree(&self, lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
-		#[cfg(target_os = "macos")]
-		{
-			imp::clone_tree(lower, merged, skip)
-		}
-		#[cfg(not(target_os = "macos"))]
-		{
-			let _ = (lower, merged, skip);
-			Err(IsoError::unavailable("APFS clonefile isolation is only available on macOS"))
-		}
-	}
-
-	fn stop(&self, merged: &Path) -> IsoResult<()> {
-		#[cfg(target_os = "macos")]
-		{
-			imp::stop(merged)
-		}
-		#[cfg(not(target_os = "macos"))]
-		{
-			let _ = merged;
-			Ok(())
-		}
-	}
-}
+os_clone_backend!(
+	ApfsBackend,
+	Apfs,
+	target_os = "macos",
+	"APFS clonefile isolation is only available on macOS"
+);
 
 #[cfg(target_os = "macos")]
 mod imp {

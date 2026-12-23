@@ -1115,6 +1115,23 @@ export const cfgComputerMaxHeight = register({
 	},
 });
 
+export const cfgAgentCursorStyle = register({
+	id: "tools.agentCursorStyle",
+	type: "enum",
+	values: ["raster", "umbra"] as const,
+	default: "raster",
+	ui: {
+		tab: "tools",
+		group: "Computer",
+		label: "Agent Cursor Style",
+		description: "Arrow style for computer use and the Chrome relay, independent of the terminal theme",
+		options: [
+			{ value: "raster", label: "Raster", description: "Light arrow with a dark outline" },
+			{ value: "umbra", label: "Umbra", description: "Dark arrow with a light tip and a bright inner edge" },
+		],
+	},
+});
+
 export const cfgComputerAgentCursor = register({
 	id: "computer.agentCursor",
 	type: "boolean",
