@@ -1,6 +1,6 @@
 <setup>
 Reusable setup: write a script, run `%load <path>` in a standalone `code` cell.
-- Quoted paths and `local://` work; source is not echoed.
+- Quoted paths (e.g. `%load "scripts/my setup.py"`) and `local://` work; source is not echoed.
 - Definitions persist; edited files require another `%load`.
 {% if py %}
 Missing Python dependency: `%pip install <distribution>` (e.g. `PIL` comes from `pillow`).
