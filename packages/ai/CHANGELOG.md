@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Google Vertex `openai-responses` ADC auth now applies only to Vertex AI hosts, so a custom proxy on a `/publishers/meta/v1` or `/publishers/openai/v1` path no longer receives the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Google Vertex `openai-responses` models on the `/publishers/meta/v1` and `/publishers/openai/v1` Responses URLs now attach the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Resuming an `antigravity-cli` session at a clean turn-end checkpoint now reloads the existing conversation in place instead of forking to a new `cascade_id`, preserving prompt cache reuse across `omp --resume` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
 - Fixed handoffs and other capped requests failing with HTTP 400 on `pi-native` gateways whose models declare `omit-max-output-tokens` ([#23946](https://github.com/can1357/oh-my-pi/issues/23946)).
 

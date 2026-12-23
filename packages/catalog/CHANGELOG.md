@@ -8,6 +8,10 @@
 - Added the `handoff-session` compatibility axis (`"fork"` or `"live"`, default `"fork"`) for stateful providers that rebuild from each request's `context` ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
 - `pi-native` gateways now report each model's `side-turn-cache` and `handoff-session` policy and whether it rejects output caps, so clients configured only through `models.yml` follow them ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
 
+### Fixed
+
+- `isVertexPublisherResponsesUrl()` now matches only Vertex AI partner-publisher Responses URLs (`/publishers/meta/v1`, `/publishers/openai/v1`) on Vertex AI hosts, so a proxy that merely contains those paths is no longer treated as a Vertex destination ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
