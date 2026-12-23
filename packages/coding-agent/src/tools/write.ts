@@ -447,6 +447,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		return stringArg(args, "content");
 	}
 
+	/** The file the call writes, unwrapped as {@link execute} and then `resolvePlanPath` unwrap a `[path#TAG]` header. */
+	matcherPaths(args: unknown): readonly string[] | undefined {
+		const rawPath = stringArg(args, "path");
+		return rawPath ? [unwrapHashlineHeaderPath(unwrapHashlineHeaderPath(rawPath))] : undefined;
+	}
+
 	readonly #deferredDiagnostics: DeferredDiagnostics | undefined;
 
 	constructor(private readonly session: ToolSession) {

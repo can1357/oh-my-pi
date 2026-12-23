@@ -29,6 +29,7 @@ import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -1148,6 +1149,62 @@ describe("TTSR gate rules", () => {
 		const notices = events.filter(event => event.type === "notice");
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toMatchObject({ level: "warning", source: "ttsr" });
+	});
+
+	describe("on a file a write names", () => {
+		let cwd: string;
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-write-"));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		const targets = [
+			{ target: "src/guarded.ts", guarded: true },
+			{ target: "[src/guarded.ts#ABCD]", guarded: true },
+			{ target: "[src/guarded.ts]", guarded: true },
+			{ target: "[[src/guarded.ts]]", guarded: true },
+			{ target: "src/free.ts", guarded: false },
+			{ target: "[src/free.ts#ABCD]", guarded: false },
+			// Files whose own names hold the brackets.
+			{ target: "./[src/guarded.ts]", guarded: false },
+			{ target: "[src/guarded.ts#WXYZ]", guarded: false },
+		];
+		const prefilters = [
+			{ kind: "path", fields: {} },
+			{ kind: "astCondition", fields: { astCondition: ["dropAll()"] } },
+		];
+		const cases = prefilters.flatMap(prefilter => targets.map(target => ({ ...prefilter, ...target })));
+
+		it.each(cases)(
+			"[gate-61] asks a $kind rule about a write to $target only when it writes the guarded file",
+			async ({ fields, target, guarded }) => {
+				const session = { cwd, enableLsp: false, settings: Settings.isolated(), getSessionFile: () => null };
+				const write = new WriteTool(session as unknown as ToolSession);
+				const tool = write as unknown as AgentTool;
+				const args = { path: target, content: "dropAll();\n" };
+				const call = { tool, args, toolCallId: "call-1" };
+				const rule = gateRule("no-write", {
+					scope: ["tool:write"],
+					globs: ["src/guarded.ts"],
+					onJudgeError: "block",
+					...fields,
+				});
+				const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+
+				const allowed = await setup([rule], judge, Settings.isolated(), [tool]).coordinator.gateToolCall(call);
+				const unjudged = await setup([rule], failingJudge, Settings.isolated(), [tool]).coordinator.gateToolCall(
+					call,
+				);
+
+				expect(allowed).toEqual({ covered: guarded });
+				expect(requests).toHaveLength(guarded ? 1 : 0);
+				expect(unjudged.refusal !== undefined).toBe(guarded);
+				await write.execute("call-1", args);
+				expect(await Bun.file(path.join(cwd, "src/guarded.ts")).exists()).toBe(guarded);
+			},
+		);
 	});
 
 	it("[gate-60] judges an extension tool's partial section that equals the file's digest", async () => {
