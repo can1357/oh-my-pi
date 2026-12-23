@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
+### Added
+
+- Usage reports can distinguish server-measured context occupancy from local estimates ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+
+### Fixed
+
+- Fixed dated DeepSeek V4.1 Flash snapshots on Fireworks Nexus (`deepseek-v4.1-flash-1214`, `-1017` and their `-flex`, `-ultrafast` and `-us` lanes) offering no thinking effort selector ([#23955](https://github.com/can1357/oh-my-pi/issues/23955)).
+- Preserved Devin priority-lane availability through the auth gateway's `/v1/pi/models`, so gateway-served Devin models can use `/fast` again ([#23846](https://github.com/can1357/oh-my-pi/pull/23846) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
