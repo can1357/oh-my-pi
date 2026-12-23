@@ -25,7 +25,7 @@ import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "../tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
-import { endpointRedactor } from "./cdp-url";
+import { displayEndpoint, endpointRedactor } from "./cdp-url";
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
 import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
@@ -2695,6 +2695,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		mode: "attach",
 		browserWSEndpoint:
 			page.kind === "create" ? browserWSEndpoint : adoptEndpoint(browserWSEndpoint, browser, page.targetId),
+		shownEndpoint: shownEndpoint(browser),
 		safeDir,
 		uploadDir,
 		page,
@@ -2722,6 +2723,12 @@ function adoptEndpoint(endpoint: string, browser: PuppeteerBrowserHandle, target
 	const url = new URL(endpoint);
 	url.searchParams.set("claim", targetId);
 	return url.toString();
+}
+
+/** The endpoint tab code sees in place of a connected or cloud browser's, whose URL can carry an API key or token. */
+function shownEndpoint(browser: PuppeteerBrowserHandle): string | undefined {
+	if (!browser.cloud && browser.kind.kind !== "connected") return undefined;
+	return displayEndpoint(browser.wsEndpoint, browser.cloud);
 }
 
 /**
@@ -3058,6 +3065,7 @@ async function recycleTimedOutWorkerTab(
 		browserWSEndpoint: tab.connectionScoped
 			? browserWSEndpoint
 			: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId),
+		shownEndpoint: shownEndpoint(tab.browser),
 		safeDir: getPuppeteerDir(),
 		uploadDir: tab.uploadDir,
 		page: tab.connectionScoped

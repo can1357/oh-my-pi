@@ -112,6 +112,8 @@ export function isMissingPageGlobal(error: unknown): boolean {
 /** Init fields every worker mode takes. */
 interface WorkerInitCommon {
 	browserWSEndpoint: string;
+	/** What `browser.wsEndpoint()` answers in tab code when the real endpoint can carry credentials. */
+	shownEndpoint?: string;
 	safeDir: string;
 	/** The tab's upload staging folder, which outlives a recycled worker; see `UploadStaging`. */
 	uploadDir: string;

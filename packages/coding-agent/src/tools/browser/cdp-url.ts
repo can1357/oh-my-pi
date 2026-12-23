@@ -19,6 +19,11 @@ export function displayCdpUrl(cdpUrl: string): string {
 	return `${url.protocol}//${url.host}${route}`;
 }
 
+/** An endpoint as tab code and text show it: a `cloud` session's name, else {@link displayCdpUrl}. */
+export function displayEndpoint(endpoint: string, cloud?: CloudBrowserSession): string {
+	return cloud ? `${cloud.label} session ${cloud.id}` : displayCdpUrl(endpoint);
+}
+
 /**
  * Rewrites the URLs quoted in text to show as {@link displayCdpUrl} does, or as the session's name for a `cloud`
  * session. Matching URLs rather than the exact `endpoints` catches the forms an error quotes them in: normalized, with
@@ -40,7 +45,7 @@ export function endpointRedactor(
 			const url = match.replace(/[.,:;)]+$/, "");
 			const host = URL.parse(url)?.host;
 			if (endpointsOnly && host !== undefined && !hosts.has(host)) return match;
-			const shown = cloud ? `${cloud.label} session ${cloud.id}` : displayCdpUrl(url);
+			const shown = displayEndpoint(url, cloud);
 			return shown + match.slice(url.length);
 		});
 }

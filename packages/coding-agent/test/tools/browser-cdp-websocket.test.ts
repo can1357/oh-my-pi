@@ -138,6 +138,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("connected mode with a browser websocket", 
 			const shown = JSON.stringify(opened);
 			expect(shown).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
 			expect(shown).not.toContain("s3cret");
+			const read = await prelude.invoke(
+				{ action: "run", name: "ws-token", code: "return [browser.wsEndpoint(), page.browser().wsEndpoint()]" },
+				{ session: tool, toolCallId: "ws-token-read" },
+			);
+			expect(JSON.stringify(read)).not.toContain("s3cret");
 		} finally {
 			await prelude.invoke({ action: "close", name: "ws-token" }, { session: tool, toolCallId: "ws-token-close" });
 		}

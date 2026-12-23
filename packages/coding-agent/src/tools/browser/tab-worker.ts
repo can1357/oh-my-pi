@@ -2318,6 +2318,10 @@ export class WorkerCore {
 				defaultViewport: null,
 				protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
 			});
+			// Puppeteer's `wsEndpoint()` reads the connection's URL, and tab code reaches the browser through its pages,
+			// frames and targets too, so the URL is replaced at its source.
+			const { shownEndpoint } = payload;
+			if (shownEndpoint !== undefined) browserConnection(this.#browser).url = () => shownEndpoint;
 			// Terminated while it connected: nothing will drop this connection later.
 			if (this.#stopped) {
 				void this.#browser.disconnect();
