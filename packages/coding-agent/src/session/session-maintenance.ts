@@ -1865,6 +1865,7 @@ export class SessionMaintenance {
 			}
 
 			if (selectedMethod === "smolscan") {
+				methodAttempted = true;
 				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
 				const smolResult = await this.#executeSmolscan(
 					pathEntries,
@@ -1872,6 +1873,9 @@ export class SessionMaintenance {
 					customInstructions,
 					compactionSignal,
 				);
+				if (compactionSignal.aborted) {
+					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
+				}
 				if (!smolResult) {
 					throw new ManualCompactionNoOpError("Nothing to compact with smolscan (fewer than 2 turns)");
 				}
@@ -2217,6 +2221,7 @@ export class SessionMaintenance {
 				!compactionCommitted &&
 				!compactionSignal.aborted &&
 				!(error instanceof CompactionCancelledError) &&
+				!(error instanceof ManualCompactionNoOpError) &&
 				fallbackMethodIndex !== -1
 			) {
 				this.#host.emitNotice(
@@ -2237,6 +2242,7 @@ export class SessionMaintenance {
 				} catch (fallbackError) {
 					// The end event reports the last method's failure, not the first.
 					manualCompactionError = fallbackError;
+					rejectedAsNoOp = fallbackError instanceof ManualCompactionNoOpError;
 					throw fallbackError;
 				}
 			}
