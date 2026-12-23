@@ -381,19 +381,23 @@ export class STTController {
 
 	/**
 	 * Release the microphone. A remote viewer still sends audio after key-up: the promise then resolves
-	 * once it all arrived, with the recorder attached until then.
+	 * once it all arrived, with the recorder attached until then, or to false when the end was lost.
 	 */
-	#releaseRecorder(options: SttCallbacks): Promise<void> | undefined {
+	#releaseRecorder(options: SttCallbacks): Promise<boolean> | undefined {
 		const recorder = this.#streamRecorder;
 		try {
 			const draining = recorder?.stop();
 			if (draining) {
 				return draining
-					.catch(err => {
-						const msg = err instanceof Error ? err.message : String(err);
-						logger.error("Remote microphone lost the end of the recording", { error: msg });
-						if (!this.#disposed) options.showWarning(msg);
-					})
+					.then(
+						() => true,
+						err => {
+							const msg = err instanceof Error ? err.message : String(err);
+							logger.error("Remote microphone lost the end of the recording", { error: msg });
+							if (!this.#disposed) options.showWarning(msg);
+							return false;
+						},
+					)
 					.finally(() => {
 						this.#streamRecorder = null;
 					});
@@ -416,13 +420,14 @@ export class STTController {
 
 		this.#setState("transcribing", options);
 		const draining = this.#releaseRecorder(options);
-		if (draining) await draining;
+		const complete = draining ? await draining : true;
 		if (this.#disposed || this.#cloudModel !== model) return;
 
 		const registry = this.#registry;
 		await this.#settleTranscript(
 			options,
 			"cloud",
+			complete,
 			() => {
 				if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
 					throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
@@ -449,11 +454,13 @@ export class STTController {
 
 	/**
 	 * Await the final transcript, warn on failure unless disposed meanwhile, then insert it,
-	 * run `cleanup`, and return to idle; a disposed controller only cleans up.
+	 * run `cleanup`, and return to idle; a disposed controller only cleans up. Unless the
+	 * recording is `complete`, the text stays a draft whatever the submit trigger.
 	 */
 	async #settleTranscript(
 		options: SttCallbacks,
 		kind: "cloud" | "live",
+		complete: boolean,
 		transcribe: () => Promise<string>,
 		cleanup: () => void,
 	): Promise<void> {
@@ -473,7 +480,7 @@ export class STTController {
 			cleanup();
 			return;
 		}
-		this.#finishTranscript(finalText, failed, options);
+		this.#finishTranscript(finalText, failed, complete, options);
 		cleanup();
 		this.#setState("idle", options);
 	}
@@ -594,12 +601,13 @@ export class STTController {
 		}
 		this.#setState("transcribing", options);
 		const draining = this.#releaseRecorder(options);
-		if (draining) await draining;
+		const complete = draining ? await draining : true;
 		if (this.#disposed || this.#stream !== stream) return;
 
 		await this.#settleTranscript(
 			options,
 			"live",
+			complete,
 			() => stream.stop(),
 			() => this.#cleanupStream(),
 		);
@@ -615,7 +623,7 @@ export class STTController {
 		this.#streamUtterance = "";
 	}
 
-	#finishTranscript(finalText: string, failed: boolean, options: SttCallbacks): void {
+	#finishTranscript(finalText: string, failed: boolean, complete: boolean, options: SttCallbacks): void {
 		if (!this.#streamCommitted && finalText) {
 			const prefixed = this.#prefixed(finalText);
 			this.#streamEditor?.commitVolatileText(prefixed);
@@ -629,7 +637,7 @@ export class STTController {
 			else options.showStatus("No speech detected.");
 		}
 
-		if (!options.manualSubmit && this.#streamCommitted && !failed && this.#streamEditor) {
+		if (!options.manualSubmit && this.#streamCommitted && !failed && complete && this.#streamEditor) {
 			const trigger = cfgSttSubmitTrigger.get(this.#settings);
 			const { submit, trimTrailing } = evaluateSubmitTrigger(this.#streamUtterance, trigger);
 			if (trimTrailing > 0) {

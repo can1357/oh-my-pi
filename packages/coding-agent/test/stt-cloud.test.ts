@@ -151,15 +151,20 @@ describe("STTController cloud transcription", () => {
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("spoken");
 	});
 
-	it("transcribes what arrived and warns when the remote microphone loses the end of a recording", async () => {
-		vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({ text: "spoken", usage: ZERO_USAGE });
+	it("keeps what arrived as an unsent draft when the remote microphone loses the end of a recording", async () => {
+		cfgSttSubmitTrigger.set(settings, "release");
+		vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			text: "delete the old logs",
+			usage: ZERO_USAGE,
+		});
 		const { stt, editor, options, stop, samples } = capture();
 		stop.mockReturnValue(Promise.reject(new Error("device disconnected")));
 		await stt.start(editor, options);
 		samples(new Float32Array([0.25]));
 		await stt.stop();
 		expect(options.showWarning).toHaveBeenCalledWith("device disconnected");
-		expect(editor.commitVolatileText).toHaveBeenCalledWith("spoken");
+		expect(editor.commitVolatileText).toHaveBeenCalledWith("delete the old logs");
+		expect(editor.submit).not.toHaveBeenCalled();
 		expect(stt.state).toBe("idle");
 	});
 
