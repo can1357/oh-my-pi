@@ -220,6 +220,30 @@ describe("tool guard", () => {
 		expect(await guard.check(bash, { command: "git push --force origin my-branch" }, "exec")).toBeUndefined();
 	});
 
+	it("keeps recent context when the newest message alone holds more calls than the session cut fits", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const calls = Array.from({ length: 200 }, (_, i) => ({
+			type: "toolCall" as const,
+			id: `call-${i}`,
+			name: "bash",
+			arguments: { command: `step-${i} ${"x".repeat(400)}` },
+		}));
+		messages.push(userMessage("The tests failed."), {
+			...createAssistantMessage("Running the steps."),
+			content: [{ type: "text", text: "Running the steps." }, ...calls],
+		});
+
+		await guard.check(bash, { command: "deploy" }, "exec");
+
+		const { session } = judge.requests[0].state as { session: string };
+		expect(session).toContain("The tests failed.");
+		expect(session).toContain("Running the steps.");
+		expect(session).toContain("step-199 ");
+		expect(session).not.toContain("step-0 ");
+		expect(session.length).toBeLessThanOrEqual(12_000);
+	});
+
 	it("shows the judge the user's recorded ask answers, and no tool result, as consents", async () => {
 		const judge = fakeJudge({ rewrites_shared_history: 0.9 }, 0.9);
 		const { guard } = guardWith(judge);

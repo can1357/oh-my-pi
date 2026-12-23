@@ -97,6 +97,8 @@ const SESSION_CHARS = 12_000;
 const SESSION_USER_CHARS = 1500;
 const SESSION_ASSISTANT_CHARS = 800;
 const SESSION_CALL_CHARS = 300;
+/** The calls shown of one assistant message, newest kept, so a large batch leaves room for what came before it. */
+const SESSION_CALLS_CHARS = 6000;
 const SESSION_RESULT_CHARS = 200;
 /** The requests shown, newest kept; each one clipped. */
 const REQUESTS_CHARS = 8000;
@@ -486,13 +488,12 @@ function sessionEntry(message: AgentMessage): string | undefined {
 			return `${message.attribution === "user" ? "user" : "agent message"}: ${clip(text, SESSION_USER_CHARS)}`;
 		}
 		case "assistant": {
-			const lines: string[] = [];
+			const calls = message.content.flatMap(block =>
+				block.type === "toolCall" ? [`call ${block.name} ${JSON.stringify(block.arguments ?? {})}`] : [],
+			);
+			const lines = newestFitting(calls, SESSION_CALL_CHARS, SESSION_CALLS_CHARS);
 			const text = textFromContent(message.content);
-			if (text) lines.push(`assistant: ${clip(text, SESSION_ASSISTANT_CHARS)}`);
-			for (const block of message.content) {
-				if (block.type !== "toolCall") continue;
-				lines.push(`call ${block.name} ${clip(JSON.stringify(block.arguments ?? {}), SESSION_CALL_CHARS)}`);
-			}
+			if (text) lines.unshift(`assistant: ${clip(text, SESSION_ASSISTANT_CHARS)}`);
 			return lines.length > 0 ? lines.join("\n") : undefined;
 		}
 		case "compactionSummary":
