@@ -3,11 +3,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
@@ -189,34 +188,42 @@ describe("oversized line → edit seen-line guard", () => {
 		return { file, source, header, refusal: await put(header, 1, "short") };
 	}
 
-	it("refuses an oversized line with a shell command that changes it", async () => {
-		const { file, source, header, refusal } = await refuseLongLine(DEFAULT_MAX_BYTES + 1);
+	it("refuses an oversized line without asking for another read, leaving it to an outside change", async () => {
+		const { file, source, refusal } = await refuseLongLine(DEFAULT_MAX_BYTES + 1);
 		expect(refusal).toContain(`${DEFAULT_MAX_BYTES + 1} bytes`);
 		expect(refusal).toContain(`longer than the ${DEFAULT_MAX_BYTES} bytes`);
-		await read("long.txt:1:raw");
-		const retry = await put(header, 1, "short");
-		expect(retry).toContain(`${DEFAULT_MAX_BYTES + 1} bytes`);
+		expect(refusal).toContain("another read will not help");
+		expect(refusal).not.toMatch(/\bsed\b/);
+		expect(refusal).not.toContain("long.txt:1:raw");
 		expect(await Bun.file(file).text()).toBe(source);
 
-		const command = [...retry.matchAll(/`(sed [^`]*)`/g)].at(-1)?.[1];
-		if (!command) throw new Error(`no sed command in: ${retry}`);
-		await Settings.init({ inMemory: true, cwd });
-		try {
-			await new BashTool(session).execute("bash", { command: command.replace("NEW TEXT", "short") });
-		} finally {
-			resetSettingsForTest();
-		}
+		await Bun.write(file, (await Bun.file(file).text()).replace("x".repeat(DEFAULT_MAX_BYTES + 1), "short"));
 		expect(await Bun.file(file).text()).toBe("short\n");
 	});
 
-	it("still asks for a raw read one byte below the oversized boundary, and then edits", async () => {
-		const { file, header, refusal } = await refuseLongLine(DEFAULT_MAX_BYTES);
-		expect(refusal).toBe(
-			"This edit anchors to lines 1 of long.txt that were not fully displayed. Read `long.txt:1:raw` for their full content, then re-issue the edit.",
-		);
+	// A one-line `:raw` read counts every byte between LFs, so a BOM and a `\r` count against the limit.
+	const boundaries = [
+		{ name: "LF", bom: "", eol: "\n" },
+		{ name: "CRLF", bom: "", eol: "\r\n" },
+		{ name: "BOM", bom: "\uFEFF", eol: "\n" },
+	].flatMap(kind => [-1, 0, 1].map(offset => ({ ...kind, offset, size: DEFAULT_MAX_BYTES + offset })));
+
+	it.each(boundaries)("$name line 1 at limit $offset", async ({ bom, eol, offset, size }) => {
+		const content = "x".repeat(size - Buffer.byteLength(bom) - (eol.length - 1));
+		const source = `${bom}${content}${eol}`;
+		const file = await write("long.txt", source);
+		const header = headerOf(await read("long.txt:1-1"));
+		const refusal = await put(header, 1, "short");
+		if (offset > 0) {
+			expect(refusal).toContain(`${size} bytes`);
+			expect(refusal).not.toContain("long.txt:1:raw");
+			expect(await fs.readFile(file, "utf8")).toBe(source);
+			return;
+		}
+		expect(refusal).toContain("Read `long.txt:1:raw`");
 		await read("long.txt:1:raw");
 		await put(header, 1, "short");
-		expect(await Bun.file(file).text()).toBe("short\n");
+		expect(await fs.readFile(file, "utf8")).toBe(`${bom}short${eol}`);
 	});
 
 	it("refuses a line oversized for a lowered spill threshold, naming that limit", async () => {
