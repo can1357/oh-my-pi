@@ -111,6 +111,23 @@ export async function resolveCloudCredential(
 	return { provider, apiKey, baseUrl, scope };
 }
 
+/** Creates a session under a resolved credential; {@link openCloudBrowserSession} on another thread. */
+export type CloudSessionOpener = (
+	provider: CloudBrowserProviderId,
+	profile: string | undefined,
+	credential: CloudCredential,
+) => Promise<CloudBrowserSession>;
+
+let remoteOpener: CloudSessionOpener | undefined;
+
+/**
+ * Subagent worker threads: create this thread's sessions through `opener`, on the main thread. Only main sees omp's
+ * exit through, so only it can keep the sessions still to release.
+ */
+export function setCloudSessionOpener(opener: CloudSessionOpener): void {
+	remoteOpener = opener;
+}
+
 /** Keep a session in {@link unreleased} until its release is confirmed; see `CloudSessionRequest.track`. */
 function trackSession(label: string, id: string, requestRelease: () => Promise<void>): () => Promise<void> {
 	let ended = false;
@@ -156,6 +173,7 @@ export async function openCloudBrowserSession(
 	const vendor = PROVIDERS[provider];
 	const env = opts.env ?? $env;
 	const credential = opts.credential ?? (await resolveCloudCredential(provider, { ...opts, env }));
+	if (remoteOpener) return await remoteOpener(provider, profile, credential);
 	const { apiKey } = credential;
 	cancelExitRelease ??= postmortem.register(
 		"browser-cloud-sessions",

@@ -7,6 +7,7 @@ import type { ThreadService } from "../services";
 import { agentsThreadService } from "./agents";
 import { asyncJobsThreadService } from "./async-jobs";
 import { authService } from "./auth";
+import { browserCloudThreadService } from "./browser-cloud";
 import { executorThreadService } from "./executor";
 import { identityThreadService } from "./identity";
 import { integrationsThreadService } from "./integrations";
@@ -32,6 +33,7 @@ export const THREAD_SERVICES: readonly ThreadService[] = [
 	integrationsThreadService,
 	runtimeThreadService,
 	asyncJobsThreadService,
+	browserCloudThreadService,
 	// Last: its entry points run subagents against every service above.
 	executorThreadService,
 ];
