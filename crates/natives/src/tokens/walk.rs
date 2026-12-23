@@ -7,7 +7,7 @@
 //! decode into a stack buffer, and text borrows the scratch arena
 //! ([`js::utf16_raw`]). A read allocates nothing on the Rust side.
 
-use std::{cell::Cell, ptr};
+use std::{cell::Cell, ffi::c_void, io::Write as _, ptr};
 
 use napi::{
 	Env, JsValue, Result, ValueType,
@@ -99,10 +99,30 @@ struct Interned {
 }
 
 thread_local! {
-	/// The JS thread's interned table. The reference is deliberately never
-	/// deleted: it lives as long as the env, and a stale entry from a torn
-	/// down env on the same thread is replaced, not dereferenced.
+	/// The interned table of the env that last walked a message on this
+	/// thread. A host can run several envs on one thread and keep a superseded
+	/// one alive (`bun test --isolate` makes one per test file), so the env
+	/// that replaces the entry deletes the old env's reference: the table holds
+	/// that env's intrinsic prototypes, and through them its whole realm. An
+	/// env's cleanup hook deletes its own reference and empties the entry at
+	/// teardown, so an entry still here names a live env.
 	static INTERNED: Cell<Option<Interned>> = const { Cell::new(None) };
+}
+
+/// `INTERNED`'s env cleanup hook. A runtime does not free an addon's
+/// references at env teardown (Node only unlinks them), and the env can still
+/// delete them while its cleanup hooks run, so the hook deletes the table here.
+unsafe extern "C" fn forget_interned(env: *mut c_void) {
+	let Some(interned) = INTERNED
+		.get()
+		.filter(|interned| interned.env.cast::<c_void>() == env)
+	else {
+		return;
+	};
+	INTERNED.set(None);
+	// SAFETY: cleanup hooks run on the env's thread while it is alive, and the
+	// entry just emptied was the only holder of this reference.
+	unsafe { sys::napi_delete_reference(interned.env, interned.table) };
 }
 
 /// A short ASCII string value — a discriminant such as `role` or `type` —
@@ -137,12 +157,47 @@ impl<'e> Js<'e> {
 			Some(interned) if interned.env == raw => interned,
 			_ => {
 				let interned = Interned { env: raw, table: intern(raw)? };
-				INTERNED.set(Some(interned));
+				// SAFETY: `raw` is the live env of the current callback. The hook
+				// runs while that env is alive: it takes the entry only if the
+				// entry is still this env's, then deletes the reference it took.
+				let status =
+					unsafe { sys::napi_add_env_cleanup_hook(raw, Some(forget_interned), raw.cast()) };
+				if let Err(error) =
+					check_status!(status, "Failed to add the interned keys cleanup hook")
+				{
+					// SAFETY: the reference was just made on `raw`; nothing else
+					// names it.
+					unsafe { sys::napi_delete_reference(raw, interned.table) };
+					return Err(error);
+				}
+				// The entry is taken where its reference passes to this call: an
+				// entry read before a call that runs JS can be replaced, and its
+				// reference deleted, by a call in another env during that JS.
+				if let Some(previous) = INTERNED.replace(Some(interned)) {
+					// SAFETY: an entry still present names a live env (its cleanup
+					// hook would have emptied it), whose hook and reference these
+					// are; taking it out of `INTERNED` made this call their only
+					// holder. It is another env's: neither `intern` nor the hook's
+					// registration runs JS, so nothing put this env's entry there
+					// since the check above. Removing the hook keeps the env's
+					// `(hook, arg)` pair unique if it walks a message again.
+					unsafe {
+						sys::napi_remove_env_cleanup_hook(
+							previous.env,
+							Some(forget_interned),
+							previous.env.cast(),
+						);
+						sys::napi_delete_reference(previous.env, previous.table);
+					}
+				}
 				interned
 			},
 		};
 		let mut table = ptr::null_mut();
-		// SAFETY: `interned.table` was created on `raw` and is never deleted.
+		// SAFETY: `interned.table` was made on `raw`. Only the code that takes
+		// its entry out of `INTERNED` deletes it (a replacing env, or this env's
+		// cleanup hook), and no JS has run since `interned` was read from the
+		// entry or put there, so the reference is alive.
 		let status = unsafe { sys::napi_get_reference_value(raw, interned.table, &mut table) };
 		check_status!(status, "Failed to load the interned keys")?;
 		Ok(Self { env, raw, table, slots: [const { Cell::new(ptr::null_mut()) }; TABLE_LEN] })
@@ -359,17 +414,15 @@ impl<'e> Js<'e> {
 	}
 }
 
-/// Build the [`Interned`] table on `env` and reference it.
+/// Build the [`Interned`] table on `env` and reference it. Runs no JS: each
+/// element is an own data property ([`define_element`]), and nothing else here
+/// reads or writes a property.
 fn intern(env: sys::napi_env) -> Result<sys::napi_ref> {
 	let mut table = ptr::null_mut();
 	// SAFETY: `env` is the live env of the current callback.
 	let status = unsafe { sys::napi_create_array_with_length(env, TABLE_LEN, &mut table) };
 	check_status!(status, "[]")?;
-	let set = |index: usize, value: sys::napi_value| {
-		// SAFETY: `table` is a fresh array of `env`; `value` a live handle.
-		let status = unsafe { sys::napi_set_element(env, table, index as u32, value) };
-		check_status!(status, "intern")
-	};
+	let set = |index: usize, value| define_element(env, table, index as u32, value);
 	for (index, name) in KEY_NAMES.iter().enumerate() {
 		let mut key = ptr::null_mut();
 		// SAFETY: `name` is ASCII of the given length; `env` is the live env.
@@ -399,4 +452,36 @@ fn intrinsic_prototype(env: sys::napi_env, value: sys::napi_value) -> Result<sys
 	let status = unsafe { sys::napi_get_prototype(env, value, &mut prototype) };
 	check_status!(status, "prototype")?;
 	Ok(prototype)
+}
+
+/// Defines `array[index] = value` as an own data property, the element an
+/// array literal makes. An assignment (`napi_set_element`) would run a setter
+/// that JS put on `Array.prototype` at `index`: one can drop the element, or
+/// call into the addon before the caller has finished.
+fn define_element(
+	env: sys::napi_env,
+	array: sys::napi_value,
+	index: u32,
+	value: sys::napi_value,
+) -> Result<()> {
+	// Node-API defines a property by its name, and an element's name is its
+	// index in decimal. A `u32` has at most 10 digits: the last byte stays NUL.
+	let mut name = [0_u8; 11];
+	write!(&mut name[..10], "{index}")?;
+	let property = sys::napi_property_descriptor {
+		utf8name: name.as_ptr().cast(),
+		name: ptr::null_mut(),
+		method: None,
+		getter: None,
+		setter: None,
+		value,
+		attributes: sys::PropertyAttributes::writable
+			| sys::PropertyAttributes::enumerable
+			| sys::PropertyAttributes::configurable,
+		data: ptr::null_mut(),
+	};
+	// SAFETY: `array` and `value` are live handles of `env`, and `name` is
+	// NUL-terminated and outlives the call.
+	let status = unsafe { sys::napi_define_properties(env, array, 1, &property) };
+	check_status!(status, "Failed to define element {index}")
 }
