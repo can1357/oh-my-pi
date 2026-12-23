@@ -1,4 +1,5 @@
 import type { OAuthAccess } from "@oh-my-pi/pi-ai";
+import { refreshesOnUseOnly } from "@oh-my-pi/pi-ai/oauth";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { ModelResolutionSource } from "@oh-my-pi/pi-catalog/model-manager";
@@ -120,8 +121,8 @@ export type OAuthDiscoveryAccount = OAuthAccess & { apiKey: string };
  * refresh failure): these managers are authoritative, so unioning only the
  * accounts that resolved would cache a partial catalog and hide the failed
  * account's models for the cache TTL. Aborting keeps the previous/bundled
- * catalog instead. An idle account of a login that refreshes only on use has not
- * failed: it is left out, and the registry keeps the models last listed for it.
+ * catalog instead. An idle account of a login that refreshes only on use is left
+ * out, so the catalog holds only what the live accounts list.
  */
 export async function resolveOAuthDiscoveryAccounts(
 	authStorage: AuthStorage,
@@ -132,7 +133,7 @@ export async function resolveOAuthDiscoveryAccounts(
 	const accounts: OAuthDiscoveryAccount[] = [];
 	for (const access of accesses) {
 		if (access.ok) accounts.push(access);
-		else if (!access.idle) return null;
+		else if (!refreshesOnUseOnly(provider)) return null;
 	}
 	if (accounts.length === 0 && accesses.length > 0) return null;
 	if (!accounts.some(account => account.accessToken === resolvedKey || account.apiKey === resolvedKey)) {

@@ -121,7 +121,6 @@ function registerMnemopiState(entries: () => unknown[]): MnemopiSessionState {
 			}),
 			modelRegistry: {
 				getApiKeyForProvider: async () => undefined,
-				hasIdleLogin: async () => false,
 				resolver: () => async () => undefined,
 			} as never,
 			sessionManager: {

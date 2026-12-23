@@ -178,11 +178,7 @@ const taggedConfig = (bank = "project-alpha") =>
 	});
 
 const MNEMOPI_SETTINGS = { "memory.backend": "mnemopi", "mnemopi.noEmbeddings": true, "mnemopi.llmMode": "none" };
-const MODEL_REGISTRY = {
-	getApiKeyForProvider: async () => undefined,
-	hasIdleLogin: async () => false,
-	resolver: () => async () => undefined,
-};
+const MODEL_REGISTRY = { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined };
 
 interface HostSessionOptions {
 	sessionId?: string;

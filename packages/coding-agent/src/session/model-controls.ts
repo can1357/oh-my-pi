@@ -480,22 +480,18 @@ export class ModelControls {
 	}
 
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {
-		const apiKeysByProvider = new Map<string, string | boolean | undefined>();
+		const hasKeyByProvider = new Map<string, boolean>();
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
 
 		for (const scoped of this.scopedModels) {
 			const provider = scoped.model.provider;
-			let apiKey: string | boolean | undefined;
-			if (apiKeysByProvider.has(provider)) {
-				apiKey = apiKeysByProvider.get(provider);
-			} else {
-				apiKey =
-					(await this.#host.modelRegistry.getApiKeyForProvider(provider, this.#host.sessionId())) ||
-					(await this.#host.modelRegistry.hasIdleLogin(provider, this.#host.sessionId()));
-				apiKeysByProvider.set(provider, apiKey);
+			let hasKey = hasKeyByProvider.get(provider);
+			if (hasKey === undefined) {
+				hasKey = await this.#host.modelRegistry.hasApiKeyForProvider(provider, this.#host.sessionId());
+				hasKeyByProvider.set(provider, hasKey);
 			}
 
-			if (apiKey) {
+			if (hasKey) {
 				result.push(scoped);
 			}
 		}

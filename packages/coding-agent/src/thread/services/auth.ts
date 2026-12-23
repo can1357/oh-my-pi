@@ -271,7 +271,6 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			// A call naming another session is a no-op that leaves the lease usable, as in-process.
 			if (held.provider === provider && held.sessionId === sessionId) state.leases.delete(id);
 		},
-		"sessions.isRestricted": (storage, provider, sessionId) => storage.sessions.isRestricted(provider, sessionId),
 		"sessions.permits": (storage, provider, sessionId, credentialId) =>
 			storage.sessions.permits(provider, sessionId, credentialId),
 		"sessions.release": (storage, provider, sessionId) => storage.sessions.release(provider, sessionId),

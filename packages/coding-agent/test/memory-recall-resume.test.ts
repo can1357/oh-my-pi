@@ -92,7 +92,6 @@ function startProcess(
 		model,
 		modelRegistry: modelRegistry ?? {
 			getApiKeyForProvider: async () => undefined,
-			hasIdleLogin: async () => false,
 			resolver: () => async () => undefined,
 		},
 		getToolCommandEntries: () => [],

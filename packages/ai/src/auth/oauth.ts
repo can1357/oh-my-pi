@@ -16,7 +16,6 @@ import type {
 	AuthApiKeyOptions,
 	AuthCredentialSnapshotEntry,
 	OAuthAccess,
-	OAuthAccessAllOptions,
 	OAuthAccessResolution,
 	OAuthAccountIdentity,
 	OAuthAccountSummary,
@@ -234,19 +233,19 @@ export class OAuthAccounts implements OAuthApi {
 				if (index === -1) throw new Error(`OAuth credential ${selection.credentialId} was removed during refresh`);
 			}
 			const { credential: held } = selection;
-			const heldOnly = options?.background === true && refreshesOnUseOnly(provider);
-			const resolved = heldOnly
-				? held.expires > Date.now()
-					? { credential: held, apiKey: getOAuthProvider(provider)?.getApiKey?.(held) ?? held.access }
-					: undefined
-				: await this.#deps.selector.tryOAuth(
-						provider,
-						{ credential: held, index },
-						providerKey,
-						undefined,
-						options,
-						{ checkUsage: false, allowBlocked: true, allowFallback: false },
-					);
+			const resolved =
+				options?.background && refreshesOnUseOnly(provider)
+					? held.expires > Date.now()
+						? { credential: held, apiKey: getOAuthProvider(provider)?.getApiKey?.(held) ?? held.access }
+						: undefined
+					: await this.#deps.selector.tryOAuth(
+							provider,
+							{ credential: held, index },
+							providerKey,
+							undefined,
+							options,
+							{ checkUsage: false, allowBlocked: true, allowFallback: false },
+						);
 			if (!resolved) {
 				return {
 					ok: false,
@@ -258,7 +257,6 @@ export class OAuthAccounts implements OAuthApi {
 					orgId: selection.credential.orgId,
 					orgName: selection.credential.orgName,
 					error: "OAuth access unavailable",
-					...(heldOnly ? { idle: true } : {}),
 				};
 			}
 			const { credential, apiKey } = resolved;
@@ -331,25 +329,17 @@ export class OAuthAccounts implements OAuthApi {
 	 * Refreshes credentials through the same broker/local path as
 	 * {@link OAuthAccounts.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
-	 * exercise each stored account exactly once. `options.sessionId` limits it
-	 * to the accounts that session may use, its sticky account first.
+	 * exercise each stored account exactly once.
 	 */
-	async accessAll(provider: string, options?: OAuthAccessAllOptions): Promise<OAuthAccessResolution[]> {
-		const { affinity, overrides } = this.#deps;
-		const sessionId = options?.sessionId;
-		if (overrides.suppressesOAuth(provider, affinity.isRestricted(provider, sessionId))) {
+	async accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]> {
+		if (this.#deps.overrides.has(provider)) {
 			return [];
 		}
 		const providerKey = providerTypeKey(provider, "oauth");
-		let selections = this.#getStoredOAuthSelections(provider);
-		if (sessionId !== undefined) {
-			selections = selections.filter(({ credential }) => affinity.allows(provider, sessionId, credential));
-			const sticky = affinity.get(provider, sessionId);
-			const preferred = selections.findIndex(({ index }) => index === sticky?.index);
-			if (preferred > 0) selections.unshift(...selections.splice(preferred, 1));
-		}
 		return Promise.all(
-			selections.map(selection => this.#resolveStoredOAuthAccess(provider, selection, providerKey, options)),
+			this.#getStoredOAuthSelections(provider).map(selection =>
+				this.#resolveStoredOAuthAccess(provider, selection, providerKey, options),
+			),
 		);
 	}
 

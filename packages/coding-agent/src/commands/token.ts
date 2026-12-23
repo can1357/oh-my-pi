@@ -3,7 +3,6 @@
  */
 
 import { PROVIDER_REGISTRY } from "@oh-my-pi/pi-ai";
-import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
@@ -180,13 +179,9 @@ export default class Token extends Command {
 					forceRefresh: flags["force-refresh"],
 				});
 			} else if (!apiKey) {
-				const resolved = await modelRegistry
-					.getApiKeyWithCredentialForProvider(provider, undefined, { forceRefresh: flags["force-refresh"] })
-					.catch(error => {
-						if (!(error instanceof OAuthRefreshUnavailableError)) throw error;
-						return undefined;
-					});
-				apiKey = resolved?.apiKey;
+				apiKey = await modelRegistry.getApiKeyForProvider(provider, undefined, {
+					forceRefresh: flags["force-refresh"],
+				});
 			}
 
 			if (!isAuthenticated(apiKey)) {

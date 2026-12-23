@@ -21,7 +21,8 @@ import {
 	runAuthGatewayCommand,
 } from "../../src/cli/auth-gateway-cli";
 import type { AuthServiceExtensionFlags } from "../../src/cli/auth-service-extensions";
-import { Settings } from "../../src/config/settings";
+import { resetSettingsForTest, Settings } from "../../src/config/settings";
+import { captureStdout, saveEnv } from "../helpers/t-coding-agen-41";
 import { withEnv } from "../helpers/Ucodingagen4";
 
 const PROVIDER = "acme-login";

@@ -503,7 +503,7 @@ async function openrouterKeyResolver(
 ): Promise<ApiKeyResolver | undefined> {
 	if (baseUrl !== undefined && !hostMatchesUrl(baseUrl, "openrouter")) return undefined;
 	const key = await modelRegistry.getApiKeyForProvider("openrouter", sessionId);
-	if (!key && !(await modelRegistry.hasIdleLogin("openrouter", sessionId))) return undefined;
+	if (key === undefined || key === "") return undefined;
 	return modelRegistry.resolver("openrouter", { sessionId });
 }
 

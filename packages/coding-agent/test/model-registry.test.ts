@@ -1291,17 +1291,6 @@ describe("ModelRegistry", () => {
 			}
 		});
 
-		test("the shared model patch does not read a null name or thinking without efforts as omitted", () => {
-			const base = finalizeCustomModel(
-				{ id: "chat", name: "Chat", provider: "acme", api: "openai-completions", baseUrl: "http://127.0.0.1:9/v1" },
-				{ useDefaults: true },
-			);
-			// Only the auth services tolerate these, by dropping them before they register the model (`provider-trial.ts`).
-			expect(() => applyModelPatch(base, { name: null as never }, "merge")).toThrow();
-			const thinking = { mode: "effort" } as never;
-			expect(() => applyModelPatch({ ...base, reasoning: true }, { thinking }, "merge")).toThrow();
-		});
-
 		test("omitMaxOutputTokens applies via modelOverrides and custom definitions without clearing maxTokens", () => {
 			const glm = { id: "glm-5.1:cloud", contextWindow: 202752, maxTokens: 202752, omitMaxOutputTokens: true };
 			const registry = create({

@@ -442,8 +442,8 @@ export class SelectorController {
 		await Promise.all(
 			oauthProviders.map(provider =>
 				this.ctx.session.modelRegistry
-					.getApiKeyForProvider(provider.id, this.ctx.session.sessionId)
-					.catch(() => undefined),
+					.hasApiKeyForProvider(provider.id, this.ctx.session.sessionId)
+					.catch(() => false),
 			),
 		);
 	}
@@ -2778,11 +2778,8 @@ export class SelectorController {
 			if (!stored) continue;
 			authState.set(new Map([...authState.peek(), [provider.id, "checking"]]));
 			void authSession.modelRegistry
-				.getApiKeyForProvider(provider.id, authSession.sessionId)
-				.then(
-					apiKey => !!apiKey || authSession.modelRegistry.hasIdleLogin(provider.id, authSession.sessionId),
-					() => false,
-				)
+				.hasApiKeyForProvider(provider.id, authSession.sessionId)
+				.catch(() => false)
 				.then(valid => {
 					if (open) authState.set(new Map([...authState.peek(), [provider.id, valid ? "valid" : "invalid"]]));
 				});

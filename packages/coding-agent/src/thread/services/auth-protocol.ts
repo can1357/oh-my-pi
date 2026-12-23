@@ -48,7 +48,6 @@ import type {
 	ModelUsageHealth,
 	ModelUsageHealthOptions,
 	OAuthAccess,
-	OAuthAccessAllOptions,
 	OAuthAccessResolution,
 	OAuthAccountIdentity,
 	OAuthAccountSummary,
@@ -218,7 +217,7 @@ export type AuthStorageProtocol = {
 		[provider: string, sessionId?: string, options?: AuthApiKeyOptions],
 		OAuthAccess | undefined
 	>;
-	"oauth.accessAll": RpcMethod<[provider: string, options?: OAuthAccessAllOptions], OAuthAccessResolution[]>;
+	"oauth.accessAll": RpcMethod<[provider: string, options?: AuthApiKeyOptions], OAuthAccessResolution[]>;
 	"oauth.accessById": RpcMethod<
 		[provider: string, credentialId: number, options?: AuthApiKeyOptions],
 		OAuthAccessResolution | undefined
@@ -246,7 +245,6 @@ export type AuthStorageProtocol = {
 	/** Returns the lease id; the main thread holds the lease symbol. */
 	"sessions.restrict": RpcMethod<[provider: string, sessionId: string, identityKeys: readonly string[]], number>;
 	"sessions.unrestrict": RpcMethod<[provider: string, sessionId: string, lease: number], void>;
-	"sessions.isRestricted": RpcMethod<[provider: string, sessionId: string | undefined], boolean>;
 	"sessions.permits": RpcMethod<[provider: string, sessionId: string, credentialId: number], boolean>;
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
