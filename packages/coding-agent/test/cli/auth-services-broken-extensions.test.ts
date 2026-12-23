@@ -140,6 +140,11 @@ test.each([
 		"acme-invalid",
 		`${ACME}, models: [{ id: "chat" }], ${BAD_PRICES}`,
 	],
+	[
+		"an optional rule its declared model cannot be priced under",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat" }], optionalRules: { "cost-patch": { "effective-rates": "2026-01-01" } }`,
+	],
 	["a rule no bundled model can be priced under", "anthropic", `baseUrl: "https://relay.example", ${BAD_PRICES}`],
 	["a model name that is no string", "acme-invalid", `${ACME}, models: [{ id: "chat", name: 5 }]`],
 	["a model id that is no string", "acme-invalid", `${ACME}, models: [{ id: 5 }]`],
