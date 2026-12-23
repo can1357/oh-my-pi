@@ -3,14 +3,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
-import { getPluginsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getPluginsDir, getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils/dirs";
-import { loadBrokerExtensionProviders } from "../../src/cli/auth-broker-cli";
-import { createGatewayModelRegistry, gatewayRoutableModels } from "../../src/cli/auth-gateway-cli";
-import { Settings } from "../../src/config/settings";
+import { runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
+import { gatewayRoutableModels } from "../../src/cli/auth-gateway-cli";
+import { ModelRegistry } from "../../src/config/model-registry";
+import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { clearClaudePluginRootsCache } from "../../src/discovery/helpers";
 import { getEnabledPlugins } from "../../src/extensibility/plugins/loader";
-import { saveEnv } from "../helpers/t-coding-agen-41";
+import { loadCliExtensionProviders } from "../../src/sdk";
+import { captureStdout, saveEnv } from "../helpers/t-coding-agen-41";
 import { declarePlugins, installPlugins, lockPlugins } from "../helpers/Ucodingagen30";
 
 const PROVIDER = "acme-valid";
@@ -26,9 +28,11 @@ beforeEach(() => {
 	for (const key of ["PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "XDG_DATA_HOME"]) delete process.env[key];
 	process.env.PI_CONFIG_DIR = path.relative(os.homedir(), dir.join("config"));
 	__resetDirsFromEnvForTests();
+	resetSettingsForTest();
 });
 
 afterEach(() => {
+	resetSettingsForTest();
 	clearClaudePluginRootsCache();
 	unregisterOAuthProvider(PROVIDER);
 	restoreEnv();
@@ -65,17 +69,25 @@ async function installGoodAndBad(): Promise<string> {
 	return root;
 }
 
+/** The logins `omp auth-broker list` offers. */
 async function brokerLogins(extensions?: string[]): Promise<string[]> {
-	await loadBrokerExtensionProviders(Settings.isolated(), { extensions, noExtensions: extensions !== undefined });
-	return getOAuthProviders().map(provider => provider.id);
+	const flags = { json: true, extensions, noExtensions: extensions !== undefined };
+	const listed = await captureStdout(() => runAuthBrokerCommand({ action: "list", flags }));
+	return (JSON.parse(listed) as { id: string }[]).map(provider => provider.id);
 }
 
+/** The models the gateway routes, its registry loaded with the options `omp auth-gateway serve` passes. */
 async function gatewayModels(extensions?: string[]): Promise<string[]> {
 	const storage = await AuthStorage.create(":memory:");
 	try {
-		const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
-			extensions,
-			noExtensions: extensions !== undefined,
+		const settings = Settings.isolated();
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+		await loadCliExtensionProviders(registry, settings, getProjectDir(), {
+			additionalExtensionPaths: extensions,
+			disableExtensionDiscovery: extensions !== undefined,
+			includeAmbientHooks: false,
+			skipInvalid: true,
+			discoverModels: false,
 		});
 		return gatewayRoutableModels(registry).map(model => `${model.provider}/${model.id}`);
 	} finally {
@@ -119,11 +131,10 @@ test.each(["package.json", "omp-plugins.lock.json"])(
 	async file => {
 		const root = await installGoodAndBad();
 		await Bun.write(path.join(root, file), "{ not json");
-		const explicit = await writeExtension(dir.join("configured.ts"), "acme-configured", VALID_CONFIG);
-		const settings = Settings.isolated({ extensions: [explicit] });
+		const configured = await writeExtension(dir.join("configured.ts"), "acme-configured", VALID_CONFIG);
+		await Bun.write(path.join(getAgentDir(), "config.yml"), JSON.stringify({ extensions: [configured] }));
 		try {
-			await loadBrokerExtensionProviders(settings, {});
-			const logins = getOAuthProviders().map(provider => provider.id);
+			const logins = await brokerLogins();
 			expect(logins).toContain("acme-configured");
 			// The lockfile may disable a plugin, so none of the root's plugins load while it cannot be read.
 			expect(logins).not.toContain(PROVIDER);
