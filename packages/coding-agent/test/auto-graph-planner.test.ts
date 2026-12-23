@@ -271,52 +271,38 @@ describe("local guess", () => {
 		expect(lines(["Region", ...months], filledMarch)).toBe(true);
 	});
 
-	const monthRowKind = (names: string[], values = ["120", "181", "152", "213"], measure = "Umsatz") =>
-		planChart(
-			analyzeTable(
-				["Name", measure],
-				names.map((name, at) => [name, values[at % values.length]!]),
-			),
-		)?.kind;
-
-	it("draws a line down rows of month names in other languages, not of words that start like one", () => {
-		expect(monthRowKind(["Juni", "Juli", "August", "September"])).toBe("line");
-		expect(monthRowKind(["März", "April", "Mai", "Juni"])).toBe("line");
-		const swedish = "januari februari mars april maj juni juli augusti september oktober november december";
-		expect(monthRowKind(swedish.split(" "))).toBe("line");
-		expect(monthRowKind(["mayo", "junio", "julio", "agosto"])).toBe("line");
-		expect(monthRowKind(["mayo de 2026", "junio de 2026", "julio de 2026", "agosto de 2026"])).toBe("line");
-		expect(monthRowKind(["Okt. 2025", "Nov. 2025", "Dez. 2025", "Jan. 2026"])).toBe("line");
-		expect(monthRowKind(["June target", "July target", "August target", "September target"])).toBe("line");
-		expect(monthRowKind(["Market 1", "Market 2", "Market 3", "Market 4"])).not.toBe("line");
+	it("compares numbered names that begin like another language's month, and keeps month rows a line", () => {
+		const kind = (names: string[]) => {
+			const values = ["120", "181", "152", "213"];
+			return planChart(
+				analyzeTable(
+					["Name", "Power"],
+					names.map((name, at) => [name, values[at]!]),
+				),
+			)?.kind;
+		};
+		expect(kind(["LUT 3", "LUT 1", "LUT 4", "LUT 2"])).toBe("bar");
+		expect(kind(["GRU 64", "GRU 16", "GRU 32", "GRU 8"])).toBe("bar");
+		expect(kind(["Lip 1", "Lip 2", "Lip 3", "Lip 4"])).toBe("bar");
+		expect(kind(["June", "July", "August", "September"])).toBe("line");
+		expect(kind(["Juni", "Juli", "August", "September"])).toBe("line");
 	});
 
-	it("draws a line down rows of months in other languages with a note in brackets", () => {
-		expect(monthRowKind(["Juni (Ist)", "Juli (laufend)", "August (Plan)", "September (Plan)"])).toBe("line");
-		expect(monthRowKind(["April 2026 (Ist)", "Mai 2026 (Ist)", "Juni 2026 (Plan)", "Juli 2026 [Plan]"])).toBe("line");
-		// One name under several notes is a thing with variants, not a run of months.
-		const lips = ["Lip (matte)", "Lip (gloss)", "Lip (tint)", "Lip (balm)"];
-		expect(monthRowKind(lips)).toBe("bar");
-		expect(monthRowKind([...lips, "Mascara"])).toBe("bar");
-		expect(monthRowKind(["Juni", "Juli (laufend)", "August", "September"])).toBe("line");
-		expect(monthRowKind(["Juni (Ist)", "Juni (Plan)", "Juli (Ist)", "Juli (Plan)"])).toBe("bar");
-	});
-
-	it("compares rows whose names only begin with another language's month", () => {
-		const lips = ["Lip balm", "Lip gloss", "Lip liner", "Lip tint"];
-		expect(monthRowKind(lips)).toBe("bar");
-		expect(monthRowKind([...lips, "Mascara"])).toBe("bar");
-		expect(monthRowKind(lips, ["-12%", "8%", "-3%", "15%"], "Change")).toBe("diverging");
-		expect(monthRowKind(["Maj. Smith", "Maj. Jones", "Maj. Lee", "Maj. Brown"])).toBe("bar");
-		expect(monthRowKind(["Mars Express", "Mars Odyssey", "Mars Pathfinder", "Mars Rover"])).toBe("bar");
-		expect(monthRowKind(["Lip 5 ml", "Lip 10 ml", "Lip 15 ml", "Lip 20 ml"])).toBe("bar");
-		expect(monthRowKind(["Marża brutto", "Marża netto", "Marża operacyjna", "Marża EBITDA"])).toBe("bar");
-	});
-
-	it("draws a line down rows of Polish month names in the nominative", () => {
-		expect(monthRowKind(["styczeń", "luty", "marzec", "kwiecień"])).toBe("line");
-		const rest = "maj czerwiec lipiec sierpień wrzesień październik listopad grudzień";
-		expect(monthRowKind(rest.split(" "))).toBe("line");
+	it("draws a picked line across German month columns as a panel per row, not bars colored by month", () => {
+		const picked = (header: string[]) => {
+			const table = analyzeTable(
+				["Region", ...header],
+				[
+					["Nord", "120", "132", "144", "156"],
+					["Sued", "90", "99", "108", "117"],
+				],
+			);
+			const spec = buildChart(table, { ...planChart(table)!, kind: "line", transpose: false })!;
+			return [spec.kind, spec.series.map(entry => entry.name)];
+		};
+		expect(picked(["Juni", "Juli", "August", "September"])).toEqual(["multiples", ["Nord", "Sued"]]);
+		expect(picked(["Juni 1", "Juni 2", "Juni 3", "Juni 4"])).toEqual(["multiples", ["Nord", "Sued"]]);
+		expect(picked(["June", "July", "August", "September"])).toEqual(["line", ["Nord", "Sued"]]);
 	});
 
 	it("keeps rows a status column badges or a focus highlights in a chart of the rows", () => {

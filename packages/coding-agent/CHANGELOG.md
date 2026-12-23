@@ -17,8 +17,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Table cells such as `Market 1` are no longer read as dates in auto-graph charts; only month names and their abbreviations start a date ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
-- Tables with month rows in Polish, German, French, Spanish and other European languages (`Juni`, `luty`, `mayo 2026`) now chart as lines, as English months do ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.10] - 2026-12-22
 

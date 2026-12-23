@@ -186,19 +186,14 @@ const ERROR_TAIL = new RegExp(String.raw`^\(?\s*±\s*(${NUMBER})\s*(%|\p{L}+(?:\
 const COMPOUND_DURATION =
 	/^(?:(\d+(?:\.\d+)?)\s*d)?\s*(?:(\d+(?:\.\d+)?)\s*h)?\s*(?:(\d+(?:\.\d+)?)\s*m(?:in)?)?\s*(?:(\d+(?:\.\d+)?)\s*s)?$/;
 
-/** An English month's name or abbreviation (`Mar`, `March`, `Sept`), not a word it starts (`Market`). */
-export const MONTH_NAME = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b`;
-
-const DATE = new RegExp(
-	String.raw`^\d{4}-\d{2}(?:-\d{2})?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\b|^\d{1,2}\/\d{1,2}\/\d{2,4}$|^${MONTH_NAME}\.?\s+\d{1,2}\b`,
-	"i",
-);
+const DATE =
+	/^\d{4}-\d{2}(?:-\d{2})?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\b|^\d{1,2}\/\d{1,2}\/\d{2,4}$|^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b/i;
 
 /**
  * Month names a day-first date writes, as whole words: English, Polish, German and French, full and abbreviated. Polish
  * takes the genitive a dated day uses (`9 października`).
  */
-export const DAY_FIRST_MONTHS = [
+const DAY_FIRST_MONTHS = [
 	"january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec", // English
 	"sty|lut|kwi|maj|cze|lip|sie|wrz|paź|lis|gru|stycznia|lutego|marca|kwietnia|maja|czerwca|lipca|sierpnia|września|października|listopada|grudnia", // Polish
 	"januar|februar|märz|mai|juni|juli|oktober|dezember|mär|okt|dez", // German

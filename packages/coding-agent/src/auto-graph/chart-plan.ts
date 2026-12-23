@@ -2,11 +2,9 @@ import { compareVersions } from "@oh-my-pi/pi-utils";
 import {
 	type Cell,
 	cellStatus,
-	DAY_FIRST_MONTHS,
 	type Dimension,
 	isMonotonic,
 	isNumber,
-	MONTH_NAME,
 	type NumberCell,
 	parseCell,
 	type Status,
@@ -504,29 +502,13 @@ const ARROW = /\s*(?:→|->|⇒)\s*/;
 const SEQUENCE_LABEL =
 	/^(?:(?:run|day|week|month|iter(?:ation)?|round|step|phase|epoch|v|version|n\s*=|wave|attempt|pass|batch)\s*\d+(?:\.\d+)*|q[1-4]|#\s*\d{1,2})\b/i;
 
-const MONTH = new RegExp(`^${MONTH_NAME}`, "i");
+const MONTH = /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
 
-/** Month names of row labels that {@link DAY_FIRST_MONTHS} leaves out. */
-const OTHER_MONTHS = [
-	"styczeń|luty|marzec|kwiecień|czerwiec|lipiec|sierpień|wrzesień|październik|listopad|grudzień", // Polish nominative
-	"januari|februari|augusti|maart|mrt|mei|augustus|marts|desember", // Swedish, Dutch, Danish and Norwegian
-	"enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre", // Spanish
-	"gennaio|febbraio|aprile|maggio|giugno|luglio|settembre|ottobre|dicembre", // Italian
-	"janeiro|fevereiro|março|maio|junho|julho|setembro|outubro|novembro|dezembro", // Portuguese
-].join("|");
+/** An English month's name or abbreviation (`Mar`, `March`, `Sept`), not a word it starts (`Market`). */
+const MONTH_NAME = String.raw`(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b`;
 
-/**
- * Row labels naming a month: one starting with an English name as a whole word (`June target`, not `Market`), or
- * another language's name with at most a day and year after it (`Juni`, `maj 2026`, `mayo de 2026`). Those names are
- * also ordinary words and titles, so other text after one (`Lip balm`, `Maj. Smith`) names something else.
- */
-const MONTH_ROW = new RegExp(
-	`^(?:${MONTH_NAME}(?![\\p{L}\\p{N}_])|(?:${DAY_FIRST_MONTHS}|${OTHER_MONTHS})(?:[\\s.,/'’\\p{Pd}]+(?:de\\s+)?(?:\\d{4}|\\d{1,2})){0,2}\\.?$)`,
-	"iu",
-);
-
-/** A note in brackets ending a row label (`Juni (Ist)`). */
-const ROW_NOTE = /\s*(?:\([^()]*\)|\[[^[\]]*\])$/;
+/** Headers naming a month step, which {@link stepPosition} can place; {@link MONTH} also takes `Juni` and `Market`. */
+const MONTH_STEP = new RegExp(`^${MONTH_NAME}`, "i");
 
 /** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
 const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
@@ -543,7 +525,7 @@ const YEAR_FIRST = new RegExp(
  */
 function stepKind(header: string): string | undefined {
 	const step = header.replace(YEAR_FIRST, "");
-	if (MONTH.test(step)) return "month";
+	if (MONTH_STEP.test(step)) return "month";
 	const sequence = SEQUENCE_LABEL.exec(step)?.[0];
 	if (sequence) return /^q/i.test(sequence) ? "quarter" : sequence.replace(/[\d.\s]+/g, "").toLowerCase();
 	if (parseCell(header).kind === "date") return "date";
@@ -2021,8 +2003,11 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const longEnough = table.rows.length >= MIN_LINE_ROWS;
 	if (plan.kind === "line" && !plan.transpose && !(ordered && longEnough)) {
 		if (ordered) return undefined;
-		if (!plan.series.every(index => stepKind(table.columns[index]?.header ?? "") !== undefined))
-			return buildChart(table, { ...plan, kind: "grouped" });
+		const across = plan.series.every(index => {
+			const header = table.columns[index]?.header ?? "";
+			return stepKind(header) !== undefined || MONTH.test(header);
+		});
+		if (!across) return buildChart(table, { ...plan, kind: "grouped" });
 		const steps = plan.series.map(index => table.columns[index]).filter(column => column !== undefined);
 		return buildChart(table, {
 			...plan,
@@ -5941,10 +5926,7 @@ function axisOrder(
 	const names = table.rows.map(row => label.cells[row]!.text);
 	const mostly = (pattern: RegExp) => names.filter(name => pattern.test(name)).length >= names.length * 0.8;
 	if (mostly(SEQUENCE_LABEL)) return "sequence";
-	if (mostly(MONTH_ROW)) return "temporal";
-	// Months with notes, each once: a name under several (`Lip (matte)`, `Lip (gloss)`) is a thing with variants.
-	const months = names.map(name => name.replace(ROW_NOTE, "")).filter(name => MONTH_ROW.test(name));
-	if (months.length >= names.length * 0.8 && new Set(months).size === months.length) return "temporal";
+	if (mostly(MONTH)) return "temporal";
 	const values = columnValues(label, table.rows);
 	if (values.length === names.length && values.length >= 3 && isMonotonic(values)) return "numeric";
 	return undefined;
