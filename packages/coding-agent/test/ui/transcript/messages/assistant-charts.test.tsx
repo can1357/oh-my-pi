@@ -399,6 +399,9 @@ test("a text chart's byte figures match the sizes the table wrote", () => {
 	expect(topTick(["1 MiB", "2 MiB", "4 MiB", "8 MiB"])).toBe("8.0MB");
 	// `du -h` magnitudes count powers of 1024.
 	expect(topTick(["1M", "2M", "4M", "8M"])).toBe("8.0MB");
+	// A `+` between the figure and its unit marks a lower bound.
+	expect(topTick(["1+ GiB", "2+ GiB", "4+ GiB", "8+ GiB"])).toBe("8.0GB");
+	expect(topTick(["1+ GB", "2+ GB", "4+ GB", "8+ GB"])).toBe("8.0GB");
 	const stack = painted(
 		["Service", "Heap", "Disk"],
 		[

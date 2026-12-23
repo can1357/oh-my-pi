@@ -25,8 +25,11 @@ const TEXT_SERIES = 6;
 /** Spread (largest over smallest positive value) from which a text line chart reads on a log axis. */
 const TEXT_LOG_SPREAD = 1000;
 
-/** A size written in binary units: `8 MiB`, or a bare `du -h` magnitude (`8M`), which counts powers of 1024. */
-const BINARY_SIZE = /\d\s*[KMGTP](?:iB)?\b/i;
+/**
+ * A size written in binary units: `8 MiB`, a lower bound (`8+ GiB`), or a bare `du -h` magnitude (`8M`), which counts
+ * powers of 1024.
+ */
+const BINARY_SIZE = /\d\+?\s*[KMGTP](?:iB)?\b/i;
 
 /**
  * The unit a text chart prints values of `series`, written as `texts`, in: its currency or rate unit, `%`, `B` or `iB`
