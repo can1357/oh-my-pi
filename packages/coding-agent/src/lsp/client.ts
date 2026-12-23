@@ -77,6 +77,9 @@ export class LspResponseError extends Error {
 	}
 }
 
+/** JSON-RPC `ContentModified`: the server's state changed while it computed its answer. */
+export const LSP_CONTENT_MODIFIED = -32801;
+
 /** A request the server did not answer within its timeout; it may still be computing the answer. */
 export class LspRequestTimeoutError extends Error {
 	constructor(
@@ -2897,12 +2900,12 @@ export async function sendRequest(
 		try {
 			return await sendRequestOnce(client, method, params, signal, remaining);
 		} catch (err) {
-			// A server cancels a request with ContentModified (-32801) when its state changed
+			// A server cancels a request with ContentModified when its state changed
 			// under it: another document was synced, a watched file changed, or a checkout
 			// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
 			// them, and while files keep changing a retry can be cancelled too. A command is
 			// never re-run: the server may have acted on it before cancelling.
-			const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
+			const contentModified = err instanceof LspResponseError && err.code === LSP_CONTENT_MODIFIED;
 			const delay = CONTENT_MODIFIED_RETRY_DELAYS_MS[retry];
 			if (!contentModified || method === "workspace/executeCommand" || delay === undefined) throw err;
 			// Each retry also waits out a project load in progress and spends what is left of
