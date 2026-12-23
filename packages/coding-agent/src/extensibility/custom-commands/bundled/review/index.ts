@@ -71,6 +71,7 @@ const CHANGE_NUMBER_PATTERN = /^([#!])([1-9]\d*)$/;
 const DIR_ARG_PATTERN = /^(?:\.{1,2}(?:[\\/]|$)|~(?:[\\/]|$)|[\\/]|[A-Za-z]:[\\/])/;
 const PR_SCHEME_PATTERN =
 	/^pr:\/\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/([1-9]\d*)(?:\/diff(?:\/(?:all|[1-9]\d*))?)?(?:\?at=\d+)?$/;
+const SHORT_PR_SCHEME_PATTERN = /^pr:\/\/([1-9]\d*)(?:\/diff(?:\/(?:all|[1-9]\d*))?)?(?:\?at=\d+)?$/;
 const PR_REF_TEXT_PATTERN =
 	/https:\/\/github\.com\/[^\s<>"']+|pr:\/\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/[^\s<>"']+|https:\/\/[^\s<>"'/]+\/[^\s<>"']*\/-\/merge_requests\/[^\s<>"']+|mr:\/\/[^\s<>"']+/g;
 
@@ -106,12 +107,19 @@ function parseGithubPrUrl(text: string): ReviewPrRef | undefined {
 }
 
 function parsePrSchemeRef(text: string): ReviewPrRef | undefined {
+	// Match issue-pr-protocol.ts: `pr://<N>/diff/<i>` is a diff slice of PR #N, not repo `<N>/diff` PR #i.
+	if (SHORT_PR_SCHEME_PATTERN.test(text)) return undefined;
 	const match = PR_SCHEME_PATTERN.exec(text);
 	if (!match) return undefined;
 	const [, owner, repo, numberPart] = match;
 	const number = parsePositivePrNumber(numberPart);
 	if (number === undefined) return undefined;
 	return { forge: "github", repo: `${owner}/${repo}`, number, raw: text, kind: "pr-url" };
+}
+
+function parseShortPrSchemeRef(text: string): number | undefined {
+	const match = SHORT_PR_SCHEME_PATTERN.exec(stripTrailingPrRefPunctuation(text));
+	return match ? parsePositivePrNumber(match[1]) : undefined;
 }
 
 /** GitHub `owner/repo#N` shorthand. */
@@ -174,8 +182,9 @@ export function formatReviewRefLabel(ref: ReviewPrRef): string {
  * A leading path that is an existing directory names the checkout; any other
  * leading path (`./src/auth.ts …`) stays instruction text. Only the next
  * argument may be a `#N`/`!N` number or `owner/repo#N`, so prose citing a
- * related PR keeps its meaning; full URLs and `pr://`/`mr://` still match
- * anywhere. Throws when a number cannot be resolved.
+ * related PR keeps its meaning; full URLs and `pr://`/`mr://` (including
+ * repo-less `pr://N[/diff…]`) still match anywhere. Throws when a number or
+ * short `pr://N` cannot be resolved against the checkout's repository.
  */
 export async function resolveReviewRequest(args: string[], sessionCwd: string): Promise<ReviewRequest> {
 	const rest = [...args];
@@ -203,12 +212,30 @@ export async function resolveReviewRequest(args: string[], sessionCwd: string): 
 			throw new Error(`Cannot resolve ${numberMatch[0]} in ${pickerText(shortenPath(cwd))}: ${message}`);
 		}
 	} else {
-		// `owner/repo#N` counts only first; URL and scheme refs count anywhere.
+		// `owner/repo#N` counts only first; URL and scheme refs (including short `pr://N`) count anywhere.
 		const index = rest.findIndex((arg, i) => {
 			const ref = parseReviewPrRef(arg);
-			return ref !== undefined && (i === 0 || ref.kind !== "github-ref");
+			if (ref !== undefined) return i === 0 || ref.kind !== "github-ref";
+			return parseShortPrSchemeRef(arg) !== undefined;
 		});
-		if (index >= 0) prRef = parseReviewPrRef(rest.splice(index, 1)[0]!);
+		if (index >= 0) {
+			const rawArg = rest.splice(index, 1)[0]!;
+			const parsed = parseReviewPrRef(rawArg);
+			if (parsed) {
+				prRef = parsed;
+			} else {
+				const shortNumber = parseShortPrSchemeRef(rawArg)!;
+				try {
+					prRef = {
+						...prNumberRef(await gh.resolveDefaultRepoMemoized(cwd), shortNumber),
+						raw: stripTrailingPrRefPunctuation(rawArg),
+					};
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					throw new Error(`Cannot resolve pr://${shortNumber} in ${pickerText(shortenPath(cwd))}: ${message}`);
+				}
+			}
+		}
 	}
 	return { cwd, prRef, extraInstructions: rest.join(" ") };
 }
