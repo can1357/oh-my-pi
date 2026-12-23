@@ -10,6 +10,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- `read` with a comma list such as `:1-5,151-` now says when a range stops at the line limit and how to continue ([#24088](https://github.com/can1357/oh-my-pi/pull/24088) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
