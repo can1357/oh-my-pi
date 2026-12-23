@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- After you interrupt a turn and then move in the session tree (`/tree`, Escape twice, or a turn's Edit), a background job that finishes before your next message no longer starts a model turn on its own; its result is added to the conversation for your next message.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

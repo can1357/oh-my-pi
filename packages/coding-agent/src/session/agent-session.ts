@@ -18745,6 +18745,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * entry is kept, extended through its tool-call batch's recorded results
 	 * ({@link #resolveCutLeaf}).
 	 *
+	 * The move keeps a user interrupt's hold on automatic turns: this session's background jobs keep
+	 * running, so a result that arrives before the user's next request is recorded without starting a turn.
+	 *
 	 * @param targetId The entry ID to navigate to
 	 * @param options.summarize Whether user wants to summarize abandoned branch
 	 * @param options.customInstructions Custom instructions for summarizer
@@ -19083,7 +19086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.replaceMessagesFromSessionContext(displayContext.messages);
 		this.#restartHeads();
 		this.#rehydrateCheckpointRewindState();
-		this.#advisors.resetSessionState({ preserveCost: true });
+		this.#advisors.resetSessionState({ preserveCost: true, preserveInterrupt: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
 		this.#closeCodexProviderSessionsForHistoryRewrite();

@@ -929,9 +929,13 @@ export class SessionAdvisors {
 		}
 	}
 
-	/** Re-primes advisor transcript views across a conversation boundary. */
-	resetSessionState(options: { preserveCost?: boolean } = {}): void {
-		this.#resetAdvisorSessionState(options.preserveCost === true);
+	/**
+	 * Re-primes advisor transcript views across a conversation boundary. `preserveInterrupt` keeps a user
+	 * interrupt's hold on automatic turns for a move inside the session (`/tree`): the session's background
+	 * jobs keep running there, and their results must still wait for the user's next request.
+	 */
+	resetSessionState(options: { preserveCost?: boolean; preserveInterrupt?: boolean } = {}): void {
+		this.#resetAdvisorSessionState(options.preserveCost === true, options.preserveInterrupt === true);
 	}
 
 	/** Drop the recorded spend once a conversation boundary has committed. */
@@ -1169,15 +1173,16 @@ export class SessionAdvisors {
 	 * within-conversation rewrites like compaction/shake/rewind), this clears the
 	 * session-level interrupt latches so the prior conversation's cooldown cannot
 	 * leak into the new one: the post-interrupt immune-turn window
-	 * (`#advisorPrimaryTurnsCompleted`, `#advisorInterruptImmuneTurnStart`) and the
-	 * user-interrupt auto-resume suppression flag. It also drops advisor deliveries
+	 * (`#advisorPrimaryTurnsCompleted`, `#advisorInterruptImmuneTurnStart`) and,
+	 * unless `preserveInterrupt` (`/tree`), the user-interrupt auto-resume
+	 * suppression flag. It also drops advisor deliveries
 	 * still queued against the prior conversation — pending asides in the yield
 	 * queue (advisor entries use `skipIdleFlush`, so they linger until the next
 	 * `drainLazy` rather than self-flushing), interrupting cards parked in the
 	 * agent steer/follow-up queues, and preserved cards deferred to the next turn —
 	 * so none of them inject into the new conversation.
 	 */
-	#resetAdvisorSessionState(preserveCost: boolean): void {
+	#resetAdvisorSessionState(preserveCost: boolean, preserveInterrupt: boolean): void {
 		if (!preserveCost) {
 			this.#advisorCosts.clear();
 			this.#advisorSubscriptionSlugs.clear();
@@ -1205,7 +1210,7 @@ export class SessionAdvisors {
 		this.#advisorPrimaryWillContinue = false;
 		this.#advisorContinuation = undefined;
 		this.#advisorInterruptImmuneTurnStart = undefined;
-		this.#advisorAutoResumeSuppressed = false;
+		if (!preserveInterrupt) this.#advisorAutoResumeSuppressed = false;
 		this.#advisorBoundaryNotes = [];
 		this.#advisorBoundaryGuidanceLastTurn = undefined;
 		this.#host.yieldQueue.clear("advisor");
