@@ -42,6 +42,7 @@ interface Rule {
 	astCondition?: string[];
 	question?: string;
 	gate?: "before";
+	command?: string;
 	onJudgeError?: "block" | "allow";
 	scope?: string[];
 	agents?: string[];
@@ -80,7 +81,7 @@ Normalization:
 - `name` = filename without `.md`/`.mdc`
 - frontmatter parsed via `parseFrontmatter`
 - `content` = body (frontmatter stripped)
-- `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, `interruptMode`, and `repeatMode` are parsed by `buildRuleFromMarkdown`
+- `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `gate`, `command`, `onJudgeError`, `scope`, `agents`, `interruptMode`, and `repeatMode` are parsed by `buildRuleFromMarkdown`
 - user sticky `RULES.md` is named `RULES`; project sticky `RULES.md` is named `RULES@project`; both are forced to `alwaysApply: true`
 
 The distinct sticky names allow user and project content to coexist. Native items are appended as project rules, user rules, user sticky `RULES.md`, then project sticky `RULES.md`; an earlier regular rule with either sticky name can still shadow that sticky file.
@@ -94,7 +95,7 @@ Loads from both `.agent` and `.agents` directories:
 - project: walk upward from `cwd` to repo root, loading `<ancestor>/.agent/rules/*.{md,mdc}` and `<ancestor>/.agents/rules/*.{md,mdc}`
 - user: `~/.agent/rules/*.{md,mdc}` and `~/.agents/rules/*.{md,mdc}`
 
-Normalization uses the shared `buildRuleFromMarkdown` path: filename-derived name, stripped frontmatter body, and parsed `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `scope`, `agents`, `interruptMode`, and `repeatMode`.
+Normalization uses the shared `buildRuleFromMarkdown` path: filename-derived name, stripped frontmatter body, and parsed `globs`, `alwaysApply`, `description`, `condition`/legacy `ttsr_trigger`, `astCondition`, `question`, `gate`, `command`, `onJudgeError`, `scope`, `agents`, `interruptMode`, and `repeatMode`.
 
 ## 3. Frontmatter parsing behavior and ambiguity
 
@@ -202,7 +203,7 @@ After rule discovery in `createAgentSession` (`sdk.ts`), `bucketRules(...)` appl
    agents: main
    ```
 
-### `condition`, `astCondition`, `question`, `scope`, `interruptMode`, and `repeatMode`
+### `condition`, `astCondition`, `question`, `gate`, `command`, `scope`, `interruptMode`, and `repeatMode`
 
 - `condition` is the regex TTSR trigger field; legacy `ttsr_trigger` / `ttsrTrigger` are accepted as fallback inputs during parsing. A leading `(?i)`, `(?m)`, or `(?s)` inline flag group is translated to the equivalent JavaScript `RegExp` flags.
 - `astCondition` is the ast-grep trigger field: a string or YAML sequence of structural patterns, kept verbatim (no glob inference). It matches finalized source snapshots from tools exposing `matcherEntries` or `matcherDigest` (built-in edit/write do), with language inferred from the file path. It does not run on partial streaming deltas. A rule may set `condition`, `astCondition`, or both.
@@ -213,10 +214,20 @@ After rule discovery in `createAgentSession` (`sdk.ts`), `bucketRules(...)` appl
    scope: text
    ```
 
-- `gate: before` turns a `question` rule into a **gate**: the question is asked about each in-scope tool call before it runs, and a yes refuses the call instead of warning after it. Gates judge tool calls only (no `scope` means every tool call) and ignore `repeatMode`/`interruptMode`. `onJudgeError: block` refuses a call the judge cannot answer (off, failing, past `ttsr.gateTimeoutMs`); the default `allow` runs it. See `ttsr-injection-lifecycle.md` §11.
+- `gate: before` turns a rule with a `question` or a `command` into a **gate**: the question is asked, or the command run, about each in-scope tool call before it runs, and a yes or a nonzero exit refuses the call instead of warning after it. Gates judge tool calls only (no `scope` means every tool call) and ignore `repeatMode`/`interruptMode`. `onJudgeError: block` refuses a call the judge or command cannot decide (off, failing, past `ttsr.gateTimeoutMs`); the default `allow` runs it. See `ttsr-injection-lifecycle.md` §11.
 
    ```yaml
    question: "Does this command delete files outside the project?"
+   gate: before
+   onJudgeError: block
+   scope: tool:bash
+   ```
+
+- `command` lets a `gate: before` rule decide by a shell command instead of a question: it gets the call as JSON on stdin, exit 0 runs the call, and any other exit refuses it. A single non-empty string. The rule needs `gate: before` and a `condition` or `astCondition`, and must be user-level; otherwise it is not registered and loading logs a warning. With both `command` and `question`, the `command` decides. `onJudgeError` covers a command that times out or whose shell cannot start. See `ttsr-injection-lifecycle.md` §11.
+
+   ```yaml
+   condition: rm\s
+   command: ~/.omp/agent/rules/check-rm.sh
    gate: before
    onJudgeError: block
    scope: tool:bash
