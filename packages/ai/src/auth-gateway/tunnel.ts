@@ -38,18 +38,16 @@ export interface AuthGatewayTunnelLimits {
 	maxBody: number;
 	/** Largest binary message. Default 256 KiB. */
 	maxFrame: number;
-	/** Largest number of async zstd decodes allowed in flight across all sockets. Default matches libuv `UV_THREADPOOL_SIZE` (4). */
+	/** zstd decodes in flight across all sockets; further requests wait for one to settle. Default 4. */
 	maxConcurrentDecodes: number;
 }
-
-const LIBUV_THREADPOOL_SIZE = Math.max(1, Number.parseInt(process.env.UV_THREADPOOL_SIZE ?? "", 10) || 4);
 
 const DEFAULT_LIMITS: AuthGatewayTunnelLimits = {
 	idleMs: 5 * 60_000,
 	lifetimeMs: 60 * 60_000,
 	maxBody: 16 * 1024 * 1024,
 	maxFrame: TUNNEL_DEFAULT_MAX_FRAME,
-	maxConcurrentDecodes: LIBUV_THREADPOOL_SIZE,
+	maxConcurrentDecodes: 4,
 };
 /** Response bytes are flushed to the client at this size or after this delay, whichever comes first. */
 const FLUSH_BYTES = 4096;
@@ -114,6 +112,8 @@ export class AuthGatewayTunnel {
 	#limits: AuthGatewayTunnelLimits;
 	#sockets = new Set<TunnelWebSocket>();
 	#decoding = 0;
+	/** Requests waiting for a decode slot, oldest first; calling one hands it the slot. */
+	#decodeWaiters = new Set<() => void>();
 
 	/**
 	 * @param route Answers a rebuilt request.
@@ -287,6 +287,60 @@ export class AuthGatewayTunnel {
 		});
 	}
 
+	/** Takes a decode slot, waiting for one if need be; false once `signal` aborts the wait. */
+	async #acquireDecode(signal: AbortSignal): Promise<boolean> {
+		if (this.#decoding < this.#limits.maxConcurrentDecodes) {
+			this.#decoding++;
+			return true;
+		}
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		const grant = (): void => {
+			signal.removeEventListener("abort", leave);
+			resolve(true);
+		};
+		const leave = (): void => {
+			this.#decodeWaiters.delete(grant);
+			resolve(false);
+		};
+		signal.addEventListener("abort", leave, { once: true });
+		this.#decodeWaiters.add(grant);
+		return promise;
+	}
+
+	#releaseDecode(): void {
+		for (const grant of this.#decodeWaiters) {
+			this.#decodeWaiters.delete(grant);
+			return grant();
+		}
+		this.#decoding--;
+	}
+
+	/**
+	 * Rebuilds a request's body against the socket's anchor; undefined when `signal` aborted before
+	 * the decode began. A failed decode drops the anchor.
+	 */
+	async #decode(
+		ws: TunnelWebSocket,
+		header: TunnelRequestHeader,
+		payload: Uint8Array,
+		signal: AbortSignal,
+	): Promise<Uint8Array | undefined> {
+		if (!(await this.#acquireDecode(signal))) return undefined;
+		const socket = ws.data;
+		// zstd reads the anchor off this thread: detached, a closing socket cannot zero it underneath.
+		const anchor = socket.anchor;
+		socket.anchor = undefined;
+		let body: Uint8Array | undefined;
+		try {
+			body = await decodeTunnelDeltaAsync(header, payload, anchor);
+			return body;
+		} finally {
+			this.#releaseDecode();
+			socket.anchor = anchor;
+			if (!body || ws.readyState !== WebSocket.OPEN) this.#dropAnchor(socket);
+		}
+	}
+
 	/** Rebuilds one request, routes it, and streams the response back. */
 	async #serve(ws: TunnelWebSocket, seq: number, header: TunnelRequestHeader, payload: Uint8Array): Promise<void> {
 		const socket = ws.data;
@@ -307,28 +361,15 @@ export class AuthGatewayTunnel {
 				socket.turn = undefined;
 				return this.#fail(ws, TunnelCloseCode.Unauthenticated, "unauthorized");
 			}
-			if (this.#decoding >= this.#limits.maxConcurrentDecodes) {
-				admission.release();
-				admission = undefined;
-				refusal = "busy";
-			} else {
-				const previous = socket.anchor;
-				socket.anchor = undefined;
-				this.#decoding++;
-				try {
-					body = await decodeTunnelDeltaAsync(header, payload, previous);
-				} catch (error) {
-					if (!(error instanceof TunnelDeltaError)) {
-						admission.release();
-						socket.turn = undefined;
-						throw error;
-					}
-					refusal = error.code;
-				} finally {
-					this.#decoding--;
-					socket.anchor = previous;
-					if (!body || ws.readyState !== WebSocket.OPEN) this.#dropAnchor(socket);
+			try {
+				body = await this.#decode(ws, header, payload, turn.abort.signal);
+			} catch (error) {
+				if (!(error instanceof TunnelDeltaError)) {
+					admission.release();
+					socket.turn = undefined;
+					throw error;
 				}
+				refusal = error.code;
 			}
 		}
 		if (ws.readyState !== WebSocket.OPEN) {

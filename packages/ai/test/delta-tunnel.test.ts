@@ -646,38 +646,44 @@ describe("gateway tunnel server", () => {
 		expect(decodeTunnelFrame(frame)).toMatchObject({ type: "res_err", seq: 3, code: "busy" });
 	});
 
-	it("bounds concurrent gateway decodes across sockets and holds capacity until zstd settles after close", async () => {
+	it("queues requests past the decode limit, skips closed ones, and holds a slot until zstd settles after close", async () => {
 		const endpoint = startEndpoint({ maxConcurrentDecodes: 1 });
 		endpoint.replies.push([]);
 		const first = await rawClient(endpoint.url);
+		const abandoned = await rawClient(endpoint.url);
 		const second = await rawClient(endpoint.url);
-		await first.next();
-		await second.next();
+		for (const client of [first, abandoned, second]) await client.next();
+		let admitted = Promise.withResolvers<void>();
+		let released = Promise.withResolvers<void>();
+		endpoint.admit = () => {
+			admitted.resolve();
+			return { release: () => released.resolve() };
+		};
 
 		const decode = gateZstd("zstdDecompress");
 		for (const frame of requestFrames(1, '{"turn":1}')) first.send(frame);
 		await decode.pending;
 
-		for (const frame of requestFrames(1, '{"turn":2}')) second.send(frame);
-		expect(await second.next()).toMatchObject({ type: "res_err", seq: 1, code: "busy", started: false });
-		expect(decode.spy).toHaveBeenCalledTimes(1);
+		admitted = Promise.withResolvers<void>();
+		for (const frame of requestFrames(1, '{"turn":2}')) abandoned.send(frame);
+		await admitted.promise;
+		admitted = Promise.withResolvers<void>();
+		for (const frame of requestFrames(1, '{"turn":3}')) second.send(frame);
+		await admitted.promise;
 
+		// A waiting request gives up its place, and its claim on the caller, with its socket.
+		released = Promise.withResolvers<void>();
+		abandoned.socket.close();
+		await released.promise;
 		first.socket.close();
 		await first.closed;
-		for (const frame of requestFrames(2, '{"turn":3}')) second.send(frame);
-		expect(await second.next()).toMatchObject({ type: "res_err", seq: 2, code: "busy", started: false });
 		expect(decode.spy).toHaveBeenCalledTimes(1);
 
 		decode.release();
-		const resumed = Promise.withResolvers<void>();
-		setImmediate(resumed.resolve);
-		await resumed.promise;
-		decode.spy.mockRestore();
-
-		for (const frame of requestFrames(3, '{"turn":4}')) second.send(frame);
-		expect(await second.next()).toMatchObject({ type: "res_head", seq: 3 });
-		expect(await second.next()).toMatchObject({ type: "res_end", seq: 3, complete: true });
-		expect(endpoint.bodies).toEqual([ENCODER.encode('{"turn":4}')]);
+		expect(await second.next()).toMatchObject({ type: "res_head", seq: 1 });
+		expect(await second.next()).toMatchObject({ type: "res_end", seq: 1, complete: true });
+		expect(decode.spy).toHaveBeenCalledTimes(2);
+		expect(endpoint.bodies).toEqual([ENCODER.encode('{"turn":3}')]);
 	});
 
 	it("rejects revoked callers before starting async zstd decompression", async () => {
