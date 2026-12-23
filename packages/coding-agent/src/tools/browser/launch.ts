@@ -19,13 +19,13 @@ import {
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
 import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
 import type { BunFile } from "bun";
+import type { Protocol } from "devtools-protocol";
 import type {
 	Browser,
 	CDPSession,
 	Connection,
 	ConnectOptions,
 	Device,
-	Frame,
 	JSHandle,
 	NetworkConditions,
 	Page,
@@ -122,7 +122,7 @@ export const RENDERER_PRIORITY_ARGS: readonly string[] =
 	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
 
 const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
-export const STEALTH_LOCALE = primaryLocale(STEALTH_ACCEPT_LANGUAGE);
+const STEALTH_LOCALE = primaryLocale(STEALTH_ACCEPT_LANGUAGE);
 
 function primaryLocale(acceptLanguage: string): string {
 	return acceptLanguage.split(",", 1)[0].trim();
@@ -1486,11 +1486,9 @@ async function sendLocaleOverride(client: PuppeteerCdpClient, locale?: string): 
 	}
 }
 
-const pageLocaleOverrides = new WeakMap<
-	Page,
-	{ locale: string; onFrame: (frame: Frame) => Promise<void> | undefined }
->();
+const pageLocaleOverrides = new WeakMap<Page, { locale: string }>();
 const sessionLocaleOverrides = new WeakMap<CDPSession, string>();
+const localeAttachmentHooks = new WeakSet<CDPSession>();
 
 async function applySessionLocaleOverride(session: CDPSession, locale: string): Promise<void> {
 	if (sessionLocaleOverrides.get(session) === locale) return;
@@ -1501,48 +1499,58 @@ async function applySessionLocaleOverride(session: CDPSession, locale: string): 
 	}
 }
 
+function hookLocaleAttachments(page: Page, session: CDPSession): void {
+	if (localeAttachmentHooks.has(session)) return;
+	localeAttachmentHooks.add(session);
+
+	const onAttached = ({ sessionId, targetInfo }: Protocol.Target.AttachedToTargetEvent) => {
+		const locale = pageLocaleOverrides.get(page)?.locale;
+		if (!locale || targetInfo.type !== "iframe") return;
+		const child = session.connection()?.session(sessionId);
+		if (!child) return;
+		hookLocaleAttachments(page, child);
+		void applySessionLocaleOverride(child, locale);
+	};
+	// Puppeteer's existing listener queues Runtime.runIfWaitingForDebugger synchronously.
+	// Intercept dispatch so the locale command reaches the CDP queue before that listener runs.
+	const emit = session.emit.bind(session);
+	session.emit = (event, params) => {
+		if (event === "Target.attachedToTarget") onAttached(params as Protocol.Target.AttachedToTargetEvent);
+		return emit(event, params);
+	};
+}
+
 async function applyPageLocaleOverride(page: Page, locale: string): Promise<void> {
 	const pageClient = resolvePageClient(page);
 	if (!pageClient) return;
-	let entry = pageLocaleOverrides.get(page);
-	if (entry) {
-		entry.locale = locale;
-	} else {
-		const onFrame = (frame: Frame) => {
-			const current = pageLocaleOverrides.get(page);
-			const session = frame.client;
-			if (current && session && session !== resolvePageClient(page)) {
-				return applySessionLocaleOverride(session, current.locale);
-			}
-		};
-		entry = { locale, onFrame };
-		pageLocaleOverrides.set(page, entry);
-		page.on("frameattached", onFrame);
-		page.on("framenavigated", onFrame);
-	}
+	const entry = pageLocaleOverrides.get(page);
+	if (entry) entry.locale = locale;
+	else pageLocaleOverrides.set(page, { locale });
+	hookLocaleAttachments(page, pageClient);
 	// Use Puppeteer's own session so later page.emulateLocale() calls share the same renderer override.
 	await applySessionLocaleOverride(pageClient, locale);
-	await Promise.all(page.frames().map(entry.onFrame));
+	await Promise.all(
+		page.frames().map(frame => {
+			const session = frame.client;
+			if (session && session !== pageClient) {
+				hookLocaleAttachments(page, session);
+				return applySessionLocaleOverride(session, locale);
+			}
+		}),
+	);
 }
 
 /** Sync the OOPIF fallback after Puppeteer updates the page locale. */
 export async function syncPageLocaleOverride(page: Page, locale: string | undefined): Promise<void> {
 	const pageClient = resolvePageClient(page);
-	const entry = pageLocaleOverrides.get(page);
 	if (locale !== undefined) {
 		if (pageClient) sessionLocaleOverrides.set(pageClient, locale);
-		if (entry) {
-			entry.locale = locale;
-			await Promise.all(page.frames().map(entry.onFrame));
-		}
+		await applyPageLocaleOverride(page, locale);
 		return;
 	}
 
 	if (pageClient) sessionLocaleOverrides.delete(pageClient);
-	if (!entry) return;
-	page.off("frameattached", entry.onFrame);
-	page.off("framenavigated", entry.onFrame);
-	pageLocaleOverrides.delete(page);
+	if (!pageLocaleOverrides.delete(page)) return;
 	await Promise.all(
 		page.frames().map(frame => {
 			const session = frame.client;
@@ -1944,6 +1952,8 @@ function stealthScriptsFor(probe: StealthProbe, platform: string): readonly stri
 export interface StealthState {
 	browserSession: CDPSession | null;
 	override: UserAgentOverride | null;
+	/** Locale override chosen on first use, or null when Chromium already reports the claim. */
+	locale?: string | null;
 	/** Patches this page needs, chosen once from {@link STEALTH_PROBE}. */
 	stealthScripts?: readonly string[];
 	/** Bootstrap replayed into cross-origin (out-of-process) frames, which page-level injection misses. */
@@ -1961,26 +1971,22 @@ export async function applyStealthPatches(browser: Browser, page: Page, state: S
 	if (client) {
 		await sendUserAgentOverride(wrapSession(client), state.override);
 	}
-	let intlLocale: string | undefined;
-	if (state.stealthScripts === undefined) {
+	if (state.stealthScripts === undefined || state.locale === undefined) {
 		const probe = await probeStealth(page);
-		state.stealthScripts = stealthScriptsFor(probe, state.override.platform);
-		intlLocale = probe.intlLocale;
-	} else {
-		intlLocale = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().locale).catch(() => undefined);
+		state.stealthScripts ??= stealthScriptsFor(probe, state.override.platform);
+		const claimedLocale = primaryLocale(state.override.acceptLanguage);
+		state.locale ??= claimedLocale && probe.intlLocale && probe.intlLocale !== claimedLocale ? claimedLocale : null;
 	}
-	const claimedLocale = primaryLocale(state.override.acceptLanguage);
-	const localeOverride = claimedLocale && intlLocale && intlLocale !== claimedLocale ? claimedLocale : undefined;
 	const scripts = state.stealthScripts;
 	state.stealthSource = scripts.length > 0 ? buildStealthInjectionScript(scripts) : undefined;
-	if (localeOverride) {
-		await applyPageLocaleOverride(page, localeOverride);
+	if (state.locale) {
+		await applyPageLocaleOverride(page, state.locale);
 	}
 	const targetState = {
 		browserSession: state.browserSession,
 		override: state.override,
 		stealthSource: state.stealthSource,
-		localeOverride,
+		localeOverride: state.locale ?? undefined,
 	};
 	await configureUserAgentTargets(browser, targetState);
 	state.browserSession = targetState.browserSession;

@@ -83,7 +83,7 @@ import {
 	targetIdForTarget,
 	puppeteerTimeoutError,
 	readPageViewport,
-	STEALTH_LOCALE,
+	type StealthState,
 } from "./launch";
 import { extractReadableFromHtml, type ReadableFormat } from "./readable";
 import {
@@ -2329,6 +2329,7 @@ export class WorkerCore {
 			// page acquisition so the supervisor's cold-start budget bounds only the
 			// realm setup; page creation runs under the ready wait.
 			this.#transport.send({ type: "setup" });
+			let baseLocale: string | undefined;
 			if (payload.mode === "headless" || payload.page.kind === "create") {
 				// Create the target directly so its id is reportable before
 				// Puppeteer waits for target/page initialization. If that wait
@@ -2349,7 +2350,9 @@ export class WorkerCore {
 				}
 				this.#observeDialogs();
 				if (payload.mode === "headless") {
-					await applyStealthPatches(this.#browser, this.#page, { browserSession: null, override: null });
+					const stealth: StealthState = { browserSession: null, override: null };
+					await applyStealthPatches(this.#browser, this.#page, stealth);
+					baseLocale = stealth.locale ?? undefined;
 					if (payload.emulateViewport !== false) await applyViewport(this.#page, payload.viewport);
 				}
 				if (payload.dialogs) this.#applyDialogPolicy(payload.dialogs);
@@ -2432,7 +2435,7 @@ export class WorkerCore {
 				loadedKnownDevices(),
 				loadedNetworkConditions(),
 				baseUserAgent,
-				payload.mode === "headless" ? STEALTH_LOCALE : undefined,
+				baseLocale,
 			);
 			await this.#consoleCapture.install(this.#page);
 			this.#tracing = new BrowserTracingController(this.#page);

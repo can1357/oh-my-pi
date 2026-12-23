@@ -7,7 +7,6 @@ import {
 	connectPuppeteer,
 	launchHeadlessBrowser,
 	loadPuppeteer,
-	STEALTH_LOCALE,
 	STEALTH_SCRIPTS,
 	type StealthState,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -180,7 +179,8 @@ const NATIVE_SHAPE = {
 const fixture = browserFixture({
 	args: [...HOST_ARGS],
 	hostname: "localhost",
-	otherHtml: "<!doctype html><title>cross-site frame</title>",
+	otherHtml:
+		"<!doctype html><title>cross-site frame</title><script>document.documentElement.dataset.initialIntlLocale = Intl.DateTimeFormat().resolvedOptions().locale;</script>",
 	route(request) {
 		const url = new URL(request.url);
 		switch (url.pathname) {
@@ -291,12 +291,16 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			const page = await browser.browser.newPage();
 			await page.goto(fixture.url);
 			const readLocale = () => Intl.DateTimeFormat().resolvedOptions().locale;
+			const readFrameLocales =
+				"(() => ({ initial: document.documentElement.dataset.initialIntlLocale, current: Intl.DateTimeFormat().resolvedOptions().locale }))()";
 			// Chromium canonicalizes fr-FR to its packaged "fr" bundle on some platforms; fall back to
 			// emulateLocale only if a minimal build lacks the fr pack and starts in en-US.
 			if ((await page.evaluate(readLocale)) === "en-US") await page.emulateLocale("fr-FR");
 			expect(await page.evaluate(readLocale)).not.toBe("en-US");
 
-			await applyStealthPatches(browser.browser, page, { browserSession: null, override: null });
+			const state: StealthState = { browserSession: null, override: null };
+			await applyStealthPatches(browser.browser, page, state);
+			await applyStealthPatches(browser.browser, page, state);
 			expect(await page.evaluate(readLocale)).toBe("en-US");
 			await page.reload();
 			expect(await page.evaluate(readLocale)).toBe("en-US");
@@ -310,10 +314,11 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 				})()`);
 				const frame = await pendingFrame;
 				expect(frame.client).not.toBe(page.mainFrame().client);
+				await frame.waitForFunction("Boolean(document.documentElement.dataset.initialIntlLocale)");
 				return frame;
 			};
 			const frame = await attachCrossSiteFrame(fixture.otherUrl);
-			expect(await frame.evaluate(readLocale)).toBe("en-US");
+			expect(await frame.evaluate(readFrameLocales)).toEqual({ initial: "en-US", current: "en-US" });
 
 			// Mirror production multi-tab workers: a second Puppeteer connection shares Chromium
 			// and must own its own locale session so emulateLocale() does not hit a renderer lock.
@@ -325,13 +330,13 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 			expect(await secondTab.evaluate(readLocale)).toBe("en-US");
 
 			const baseUserAgent = await page.evaluate(() => navigator.userAgent);
-			const emulation = new BrowserEmulationController(page, {}, {}, baseUserAgent, STEALTH_LOCALE);
+			const emulation = new BrowserEmulationController(page, {}, {}, baseUserAgent, state.locale ?? undefined);
 			try {
 				await emulation.emulate({ locale: "de-DE" });
 				expect(await page.evaluate(readLocale)).toBe("de-DE");
 				expect(await frame.evaluate(readLocale)).toBe("de-DE");
 				const frameAfterEmulate = await attachCrossSiteFrame(`${fixture.otherUrl}?after-emulate`);
-				expect(await frameAfterEmulate.evaluate(readLocale)).toBe("de-DE");
+				expect(await frameAfterEmulate.evaluate(readFrameLocales)).toEqual({ initial: "de-DE", current: "de-DE" });
 
 				await secondTab.emulateLocale("de-DE");
 				expect(await secondTab.evaluate(readLocale)).toBe("de-DE");
@@ -343,7 +348,7 @@ describe.skipIf(!fixture.available)("stealth locale patch", () => {
 				expect(await frame.evaluate(readLocale)).toBe("en-US");
 				expect(await frameAfterEmulate.evaluate(readLocale)).toBe("en-US");
 				const frameAfterReset = await attachCrossSiteFrame(`${fixture.otherUrl}?after-reset`);
-				expect(await frameAfterReset.evaluate(readLocale)).toBe("en-US");
+				expect(await frameAfterReset.evaluate(readFrameLocales)).toEqual({ initial: "en-US", current: "en-US" });
 			} finally {
 				emulation.dispose();
 			}
