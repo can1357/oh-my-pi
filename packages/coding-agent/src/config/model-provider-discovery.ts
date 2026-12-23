@@ -120,7 +120,8 @@ export type OAuthDiscoveryAccount = OAuthAccess & { apiKey: string };
  * refresh failure): these managers are authoritative, so unioning only the
  * accounts that resolved would cache a partial catalog and hide the failed
  * account's models for the cache TTL. Aborting keeps the previous/bundled
- * catalog instead.
+ * catalog instead. An idle account of a login that refreshes only on use has not
+ * failed: it is left out, and the registry keeps the models last listed for it.
  */
 export async function resolveOAuthDiscoveryAccounts(
 	authStorage: AuthStorage,
@@ -130,9 +131,10 @@ export async function resolveOAuthDiscoveryAccounts(
 	const accesses = await authStorage.oauth.accessAll(provider, { background: true });
 	const accounts: OAuthDiscoveryAccount[] = [];
 	for (const access of accesses) {
-		if (!access.ok) return null;
-		accounts.push(access);
+		if (access.ok) accounts.push(access);
+		else if (!access.idle) return null;
 	}
+	if (accounts.length === 0 && accesses.length > 0) return null;
 	if (!accounts.some(account => account.accessToken === resolvedKey || account.apiKey === resolvedKey)) {
 		const matchingCredential = getOAuthCredentialsForProvider(authStorage, provider).find(
 			credential => credential.access === resolvedKey,

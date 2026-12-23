@@ -627,6 +627,8 @@ export interface OAuthAccessFailure {
 	orgId?: string;
 	orgName?: string;
 	error: string;
+	/** The token expired and the login refreshes only on use ({@link AuthApiKeyOptions.background}); nothing failed. */
+	idle?: boolean;
 }
 
 /**

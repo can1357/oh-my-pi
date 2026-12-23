@@ -233,19 +233,19 @@ export class OAuthAccounts implements OAuthApi {
 				if (index === -1) throw new Error(`OAuth credential ${selection.credentialId} was removed during refresh`);
 			}
 			const { credential: held } = selection;
-			const resolved =
-				options?.background && refreshesOnUseOnly(provider)
-					? held.expires > Date.now()
-						? { credential: held, apiKey: getOAuthProvider(provider)?.getApiKey?.(held) ?? held.access }
-						: undefined
-					: await this.#deps.selector.tryOAuth(
-							provider,
-							{ credential: held, index },
-							providerKey,
-							undefined,
-							options,
-							{ checkUsage: false, allowBlocked: true, allowFallback: false },
-						);
+			const heldOnly = options?.background === true && refreshesOnUseOnly(provider);
+			const resolved = heldOnly
+				? held.expires > Date.now()
+					? { credential: held, apiKey: getOAuthProvider(provider)?.getApiKey?.(held) ?? held.access }
+					: undefined
+				: await this.#deps.selector.tryOAuth(
+						provider,
+						{ credential: held, index },
+						providerKey,
+						undefined,
+						options,
+						{ checkUsage: false, allowBlocked: true, allowFallback: false },
+					);
 			if (!resolved) {
 				return {
 					ok: false,
@@ -257,6 +257,7 @@ export class OAuthAccounts implements OAuthApi {
 					orgId: selection.credential.orgId,
 					orgName: selection.credential.orgName,
 					error: "OAuth access unavailable",
+					...(heldOnly ? { idle: true } : {}),
 				};
 			}
 			const { credential, apiKey } = resolved;

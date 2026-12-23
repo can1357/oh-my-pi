@@ -99,6 +99,7 @@ import {
 	resolveOllamaModelCacheProviderId,
 	resolvePiNativeModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
+import { unionAccountCatalogs } from "@oh-my-pi/pi-catalog/provider-models/account-access";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -4101,7 +4102,8 @@ export class ModelRegistry {
 				if (!isDiscoveryBearerApiKey(apiKey)) {
 					return undefined;
 				}
-				return this.resolver(provider);
+				// The request resolver may refresh an idle sibling, on the first attempt or after a 401.
+				return refreshesOnUseOnly(provider) ? apiKey : this.resolver(provider);
 			},
 		};
 	}
@@ -4363,7 +4365,9 @@ export class ModelRegistry {
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
-		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		const managerOptions = this.#withIdleAccounts(
+			this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey),
+		);
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
@@ -4475,7 +4479,7 @@ export class ModelRegistry {
 			);
 			const key = descriptor.resolveKey(rawKey);
 			return isAuthenticated(key)
-				? this.#withRuntimeDiscovery(descriptor.createOptions(key, rawKey), key)
+				? this.#withIdleAccounts(this.#withRuntimeDiscovery(descriptor.createOptions(key, rawKey), key))
 				: undefined;
 		};
 		const sources: BuiltInDiscoverySource[] = [];
@@ -4567,6 +4571,52 @@ export class ModelRegistry {
 					fetch: this.#discoveryFetch(providerId),
 				});
 				return models && [...models];
+			},
+		};
+	}
+
+	/**
+	 * Discovery of a login that refreshes only on use lists its live accounts, so the rows last listed for the idle ones
+	 * are added. Without an earlier complete roster, an authoritative listing keeps the bundled models instead.
+	 */
+	#withIdleAccounts(options: ModelManagerOptions<Api>): ModelManagerOptions<Api> {
+		const { providerId, cacheProviderId = providerId, fetchDynamicModels } = options;
+		if (!fetchDynamicModels || !refreshesOnUseOnly(providerId)) return options;
+		return {
+			...options,
+			fetchDynamicModels: async signal => {
+				const listed = await fetchDynamicModels(signal);
+				if (!listed || this.authStorage.keys.source(providerId)?.kind !== "oauth") return listed;
+				const now = Date.now();
+				const idle = getOAuthCredentialsForProvider(this.authStorage, providerId).filter(
+					credential => credential.expires <= now,
+				);
+				if (idle.length === 0) return listed;
+				const idleKeys = new Set(idle.map(oauthAccountKey));
+				const bundled = getBundledModelSlice(providerId);
+				const cache = readModelCache<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+				let kept: readonly Model<Api>[];
+				if (!options.dynamicModelsAuthoritative) {
+					// Bundled rows stay without being listed.
+					const bundledIds = new Set(bundled.map(model => model.id));
+					kept = cache?.models.filter(model => !bundledIds.has(model.id)) ?? [];
+				} else {
+					kept = cache?.payloadAuthoritative ? cache.models : bundled;
+				}
+				const withoutHeaders = new Set(cache?.headerOmittedModelIds);
+				const rows: ModelSpec<Api>[] = [];
+				for (const model of kept) {
+					if (withoutHeaders.has(model.id)) continue;
+					const spec = toModelSpec(model);
+					if (spec.accountAccess && !idleKeys.has(undefined)) {
+						const access = Object.entries(spec.accountAccess).filter(([key]) => idleKeys.has(key));
+						if (access.length === 0) continue;
+						spec.accountAccess = Object.fromEntries(access);
+						spec.serviceTiers &&= [...new Set(access.flatMap(([, entry]) => entry.serviceTiers ?? []))];
+					}
+					rows.push(spec);
+				}
+				return unionAccountCatalogs([listed, rows]);
 			},
 		};
 	}
@@ -5888,7 +5938,12 @@ export class ModelRegistry {
 		options?: AuthApiKeyOptions,
 	): Promise<string | undefined> {
 		if (refreshesOnUseOnly(provider)) {
-			return this.#isProviderDisabled(provider) ? undefined : this.#peekApiKeyForProvider(provider);
+			if (this.#isProviderDisabled(provider)) return undefined;
+			const key = await this.#peekApiKeyForProvider(provider);
+			if (!key || this.authStorage.keys.source(provider)?.kind !== "oauth") return key;
+			// The key a request sends, which the login's own `getApiKey` may build from the token.
+			const accounts = await this.authStorage.oauth.accessAll(provider, { background: true });
+			return accounts.find(account => account.ok)?.apiKey;
 		}
 		try {
 			return (await this.getApiKeyWithCredentialForProvider(provider, sessionId, options))?.apiKey;
@@ -5898,10 +5953,17 @@ export class ModelRegistry {
 		}
 	}
 
-	/** Whether `provider` is signed in with a login that refreshes only on use and has no unexpired token now. */
+	/**
+	 * Whether requests to `provider` use a login that refreshes only on use and has no unexpired token now. A key ranked
+	 * below the login does not count: a request refreshes the login before it falls back to one.
+	 */
 	async hasIdleLogin(provider: string): Promise<boolean> {
 		if (!refreshesOnUseOnly(provider) || this.#isProviderDisabled(provider)) return false;
-		return this.authStorage.credentials.hasOAuth(provider) && !(await this.#peekApiKeyForProvider(provider));
+		if (this.authStorage.keys.source(provider)?.kind !== "oauth") return false;
+		// The peek also adopts a token another process refreshed.
+		await this.authStorage.keys.peek(provider);
+		const now = Date.now();
+		return getOAuthCredentialsForProvider(this.authStorage, provider).every(credential => credential.expires <= now);
 	}
 
 	/**
@@ -5961,6 +6023,7 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(provider) && this.authStorage.keys.source(provider) === undefined) {
 			return kNoAuth;
 		}
+		if (!options?.includeExpired && (await this.hasIdleLogin(provider))) return undefined;
 		return this.authStorage.keys.peek(provider, options);
 	}
 
