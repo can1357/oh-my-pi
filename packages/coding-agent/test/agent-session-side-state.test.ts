@@ -7,10 +7,13 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { logger } from "@oh-my-pi/pi-utils";
 import { assistantMessage, messageTexts, stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { rejectionOf } from "./helpers/rejection";
+import { errorStream, textStream } from "./helpers/retry-fallback-harness";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { oauthCredential } from "./helpers/tcodingagen35-usage";
 
 /** A completed Responses stream that answers `text`. */
 function response(id: string, inputTransformations?: ProviderInputTransformation[], text = "Answer"): Response {
@@ -294,6 +297,7 @@ describe("composer predictions on another model", () => {
 			baseUrl: "https://prediction.invalid/v1",
 			models: [
 				{ id: "small", contextWindow: 8192 },
+				{ id: "backup", contextWindow: 8192 },
 				{ id: "tiny", contextWindow: 512 },
 			].map(({ id, contextWindow }) => ({
 				id,
@@ -341,7 +345,7 @@ describe("composer predictions on another model", () => {
 					{ type: "thinking", thinking: "private reasoning" },
 					{
 						type: "text",
-						text: `private prefix ${"y".repeat(2048)} Continue?`,
+						text: `private prefix ${"y".repeat(2048)} https://example.org/b?token=privateValue Continue?`,
 						textSignature: "private signature",
 					},
 				]),
@@ -376,8 +380,8 @@ describe("composer predictions on another model", () => {
 		expect(JSON.stringify(context)).not.toMatch(/private|sk-/);
 		expect(messageTexts(context.messages)).toEqual([
 			expect.stringMatching(/^x{500}/),
-			"Look here",
-			expect.stringMatching(/y+ Continue\?$/),
+			"Look here https://example.org/a",
+			expect.stringMatching(/y+ https:\/\/example\.org\/b Continue\?$/),
 			"Predict.",
 		]);
 	});

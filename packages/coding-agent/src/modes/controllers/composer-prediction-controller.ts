@@ -189,7 +189,7 @@ export class ComposerPredictionController {
 			// provider-facing id, which the usage ledger rejects.
 			sessionId: session.sessionManager.getSessionId(),
 			leafId: session.sessionManager.getLeafId(),
-			model: `${model.provider}/${model.id}`,
+			model: selector ? "unknown" : `${model.provider}/${model.id}`,
 		};
 		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings));
 	}
@@ -274,6 +274,8 @@ export class ComposerPredictionController {
 				composerPrediction: configured || undefined,
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => {
+					// A rejected turn can report its attempted model only through usage.
+					if (configured) source.model = `${message.provider}/${message.model}`;
 					if (pendingUsage) this.#recordUsage(source, pendingUsage);
 					pendingUsage = undefined;
 					if (message.stopReason === "stop") pendingUsage = message;

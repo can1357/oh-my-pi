@@ -694,6 +694,46 @@ describe("ComposerPredictionController metrics", () => {
 		};
 	}
 
+	async function timeOutPrediction(options: HarnessOptions) {
+		const timedOut = harness({ ...options, deadlineMs: 5 });
+		timedOut.controller.request();
+		const signal = timedOut.turns[0]!.options.signal!;
+		const { promise: deadline, resolve: reachDeadline } = Promise.withResolvers<void>();
+		signal.addEventListener("abort", () => reachDeadline(), { once: true });
+		await deadline;
+		await timedOut.fail(0, signal.reason);
+	}
+
+	it("attributes a failed configured prediction to the attempted model, or unknown before a response", async () => {
+		const metrics = sink();
+		const options = {
+			meterProvider: metrics.meterProvider,
+			settings: Settings.isolated({ "composer.predictionModel": "@smol" }),
+		};
+		const { controller, fail } = harness(options);
+		controller.request();
+		await fail(0, new Error("overloaded"), {
+			...createAssistantMessage(""),
+			provider: "openai",
+			model: "gpt-4o-mini",
+			stopReason: "error",
+			errorMessage: "overloaded",
+		});
+		await timeOutPrediction(options);
+
+		expect(await metrics.series("omp.composer.prediction.requests")).toEqual(
+			expect.arrayContaining([
+				{
+					"omp.composer.prediction.outcome": "error",
+					"omp.composer.prediction.model": "openai/gpt-4o-mini",
+					value: 1,
+				},
+				{ "omp.composer.prediction.outcome": "timeout", "omp.composer.prediction.model": "unknown", value: 1 },
+			]),
+		);
+		await metrics.shutdown();
+	});
+
 	it("counts each request by how it settled and times it, by serving model", async () => {
 		const metrics = sink();
 		const { meterProvider } = metrics;
@@ -715,13 +755,7 @@ describe("ComposerPredictionController metrics", () => {
 		superseded.controller.request();
 		await superseded.fail(0, new DOMException("aborted", "AbortError"));
 
-		const timedOut = harness({ deadlineMs: 5, meterProvider });
-		timedOut.controller.request();
-		const signal = timedOut.turns[0]!.options.signal!;
-		const { promise: deadline, resolve: reachDeadline } = Promise.withResolvers<void>();
-		signal.addEventListener("abort", () => reachDeadline(), { once: true });
-		await deadline;
-		await timedOut.fail(0, signal.reason);
+		await timeOutPrediction({ meterProvider });
 
 		const failed = harness({ meterProvider });
 		failed.controller.request();

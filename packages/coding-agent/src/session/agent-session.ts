@@ -17645,6 +17645,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const selector = cfgComposerPredictionModel.get(this.settings);
 		if (!active || !selector) throw new Error("No composer prediction model configured");
 		const generation = this.#sessionGeneration;
+		// The iterator snapshots role grants, fallback chains and restrictions before the first await.
+		const revision = this.settings.revision;
+		const usageReporter = this.#ephemeralUsageReporter(args);
 		const last = this.messages.at(-1);
 		let lastError: unknown;
 		for (const target of composerPredictionModels(selector, this.settings, this.#modelRegistry, active)) {
@@ -17655,7 +17658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				last !== this.messages.at(-1) ||
 				this.isStreaming ||
 				this.isCompacting ||
-				selector !== cfgComposerPredictionModel.get(this.settings)
+				revision !== this.settings.revision
 			)
 				break;
 			const same = routedModelsAreEqual(active, target.model);
@@ -17669,7 +17672,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						maxTokens: same ? args.maxTokens : undefined,
 						onUsage(message) {
 							failure = message;
-							args.onUsage?.(message);
+							usageReporter?.(message);
 						},
 					},
 					same ? undefined : target,
@@ -17677,11 +17680,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				args.signal?.throwIfAborted();
 				const id = failure ? AIError.classifyMessage(failure) : AIError.classify(error, target.model.api);
+				const usageLimit = AIError.is(id, AIError.Flag.UsageLimit);
 				if (
 					failure?.stopReason === "aborted" ||
 					AIError.is(id, AIError.Flag.Abort) ||
 					AIError.is(id, AIError.Flag.UserInterrupt) ||
-					!retryFallbackAdmits(cfgRetryFallbackOn.get(this.settings), AIError.is(id, AIError.Flag.UsageLimit))
+					!retryFallbackAdmits(cfgRetryFallbackOn.get(this.settings.grantAuthority()), usageLimit) ||
+					!retryFallbackAdmits(cfgRetryFallbackOn.get(this.settings), usageLimit)
 				)
 					throw error;
 				lastError = error;
@@ -17741,8 +17746,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const history = !prediction && args.history ? await this.#prepareSideHistory(args.history) : undefined;
 		assertEphemeralTurnReady();
 		// Created with the snapshot so the entry sits on the leaf the turn read.
-		const usageReporter =
-			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
+		const usageReporter = this.#ephemeralUsageReporter(args);
 		if (args.readTools && withoutTools) throw new Error("readTools needs the tool catalog; omit tools: false.");
 		// Only names the factory can build: the reminder never offers a tool that would not run.
 		// Only side turns that may read pay for the factory's name probe.
@@ -17772,7 +17776,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const cap = args.maxTokens ?? (capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined);
 			options = this.prepareSimpleStreamOptions(
 				{
-					apiKey: this.#modelRegistry.resolver(model),
+					apiKey: this.#modelRegistry.resolver(model, this.sessionId),
 					signal,
 					reasoning: toReasoningEffort(prediction.thinkingLevel),
 					disableReasoning: off || cappedBudgetThinking,

@@ -13,6 +13,7 @@ import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
 import { StreamRedactor } from "../stream/redactor";
 import { cleanTinyMessage } from "../tiny/message-preproc";
 import { truncateHeadBytes, truncateTailBytes } from "../tools/streaming-output";
+import { redactUrlForLog } from "../utils/redact-url";
 import { emptyForeignUsage } from "./foreign-session-store";
 import { isUserWrittenPrompt } from "./messages";
 import { textContent } from "./transcript/transcript-entry";
@@ -49,7 +50,10 @@ export function compactPredictionContext(
 	// Clipping first can leave a readable fragment of a credential across the cut.
 	const redact = (text: string) => {
 		const masked = obfuscator ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text;
-		return credentials.redactRow(masked);
+		const withoutUrlCredentials = masked.replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s<>"'`]+/gi, url =>
+			redactUrlForLog(url, "omit"),
+		);
+		return credentials.redactRow(withoutUrlCredentials);
 	};
 	const prompt = redact(promptText);
 	if (Buffer.byteLength(prompt) > PROMPT_BYTES) throw new Error("Composer prediction prompt is too large.");

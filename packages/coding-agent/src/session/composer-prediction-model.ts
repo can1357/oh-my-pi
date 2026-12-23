@@ -1,6 +1,7 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -48,29 +49,41 @@ export function* composerPredictionModels(
 	const role = requested.startsWith(MODEL_ROLE_ALIAS_PREFIX)
 		? requested.slice(MODEL_ROLE_ALIAS_PREFIX.length)
 		: undefined;
-	const available = registry.getAvailable();
+	const available = registry.getAvailable("all").filter(model => {
+		const kind = modelKind(model);
+		return kind === "chat" || kind === "tiny";
+	});
 	if (!available.length) return;
 	const lookup = { getAvailable: () => available };
-	const enabled = cfgEnabledModels.get(settings);
-	const scope = enabled.length
-		? filterAvailableModelsByEnabledPatterns(available, enabled, settings).map(model => ({ model }))
-		: undefined;
-	const offline = cfgOffline.get(settings) || cfgOffline.get(authority);
-	const disabled = cfgDisabledProviders.get(settings);
+	const policies = [authority, settings].map(source => {
+		const enabled = cfgEnabledModels.get(source);
+		const scope = enabled.length
+			? filterAvailableModelsByEnabledPatterns(available, enabled, source).map(model => ({ model }))
+			: undefined;
+		return {
+			scope,
+			offline: cfgOffline.get(source),
+			disabled: cfgDisabledProviders.get(source),
+			fallback: cfgRetryEnabled.get(source) && cfgRetryModelFallback.get(source),
+		};
+	});
 	const seen = new Set<string>();
 	const walked = new Set<string>();
 	let context: RetryFallbackResolutionContext | undefined;
 	let effort: ThinkingLevel | undefined;
 	for (const [index, pattern] of pending.entries()) {
 		const { model, thinkingLevel } = resolveModelOverride([pattern], lookup, authority, { exactOnly: true });
+		const route = model ? formatModelStringWithRouting(model) : pattern;
 		if (model) {
-			const route = formatModelStringWithRouting(model);
 			if (index > 0 && (routedModelsAreEqual(model, active) || seen.has(route))) continue;
 			seen.add(route);
 			if (
-				(!offline || model.provider === active.provider) &&
-				!disabled.includes(model.provider) &&
-				(!scope || findScopedModelIndex(scope, model) !== -1)
+				policies.every(
+					({ offline, disabled, scope }) =>
+						(!offline || model.provider === active.provider) &&
+						!disabled.includes(model.provider) &&
+						(!scope || findScopedModelIndex(scope, model) !== -1),
+				)
 			) {
 				effort =
 					thinkingLevel === undefined
@@ -79,7 +92,7 @@ export function* composerPredictionModels(
 				yield { model, thinkingLevel: effort };
 			}
 		}
-		if (index === 0 && (!cfgRetryEnabled.get(authority) || !cfgRetryModelFallback.get(authority))) return;
+		if (index === 0 && !policies.every(policy => policy.fallback)) return;
 		context ??= {
 			chains: getRetryFallbackChains(authority),
 			// A default chain may contribute its entries, never the default role's own primary.
@@ -87,8 +100,11 @@ export function* composerPredictionModels(
 			modelLookup: registry,
 		};
 		const key = resolveRetryFallbackChainKey(context, pattern, model, index === 0 ? role : undefined);
-		if (!key || walked.has(key)) continue;
-		walked.add(key);
+		if (!key) continue;
+		// A wildcard destination substitutes the source model's id.
+		const expansion = `${key}\0${route}`;
+		if (walked.has(expansion)) continue;
+		walked.add(expansion);
 		for (const candidate of findRetryFallbackCandidates(context, key, pattern, model, {
 			allowMissingPrimary: true,
 		})) {

@@ -6,6 +6,7 @@ import {
 	bundled,
 	errorStream,
 	FLASH,
+	GPT4O,
 	HAIKU,
 	MINI,
 	sel,
@@ -35,6 +36,50 @@ it("walks configured role and model chains once without returning to the active 
 		"retry.fallbackChains": { smol: [MINI, HAIKU], [HAIKU]: [FLASH], [FLASH]: [HAIKU] },
 	});
 	expect(targets("@smol", settings)).toEqual([HAIKU, FLASH]);
+});
+
+it("expands a shared wildcard for the second source when only its id exists at the destination", () => {
+	const first = "openrouter/anthropic/claude-sonnet-4.5";
+	const second = `openrouter/${GPT4O}`;
+	const settings = Settings.isolated({
+		modelRoles: { smol: `${first},${second}` },
+		"retry.fallbackChains": { "openrouter/*": ["openai/*"] },
+	});
+	expect(targets("@smol", settings)).toEqual([first, second, GPT4O]);
+});
+
+it("tries the local tiny primary before an online fallback and skips speech models", () => {
+	const tiny = "local/lfm2.5-230m";
+	const settings = Settings.isolated({
+		modelRoles: { tiny },
+		"retry.fallbackChains": { tiny: ["local/phonon-31m", HAIKU] },
+	});
+	expect(targets("@tiny", settings)).toEqual([tiny, HAIKU]);
+});
+
+it.each(["retry.enabled", "retry.modelFallback"])("requires both policies to permit %s", key => {
+	const settings = Settings.isolated({ "retry.fallbackChains": { [SONNET]: [HAIKU] } });
+	expect(targets(SONNET, settings.overlay({ [key]: false }, { derived: true }))).toEqual([SONNET]);
+	const operator = settings.overlay({ [key]: false });
+	expect(targets(SONNET, operator.overlay({ [key]: true }, { derived: true }))).toEqual([SONNET]);
+});
+
+it("restricts prediction to models enabled by both the operator and the live settings", () => {
+	const settings = Settings.isolated({
+		enabledModels: [SONNET, HAIKU],
+		"retry.fallbackChains": { [SONNET]: [FLASH, HAIKU] },
+	});
+	const child = settings.overlay({ enabledModels: [FLASH, HAIKU] }, { derived: true });
+	expect(targets(SONNET, child)).toEqual([HAIKU]);
+});
+
+it("skips providers disabled by either the operator or the live settings", () => {
+	const settings = Settings.isolated({
+		disabledProviders: ["anthropic"],
+		"retry.fallbackChains": { [SONNET]: [FLASH, GPT4O] },
+	});
+	const child = settings.overlay({ disabledProviders: ["google"] }, { derived: true });
+	expect(targets(SONNET, child)).toEqual([GPT4O]);
 });
 
 it("does not inherit the default role or fuzzy-match an incomplete model id", () => {
