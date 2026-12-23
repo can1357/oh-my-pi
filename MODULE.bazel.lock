@@ -480,7 +480,7 @@
           "REPO_MAPPING:rules_rust+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
-          "FILE:@@//Cargo.lock d2f4f6b077cc848844528af5760954d5cf0e87f3e0b433223ebf4f5642184930",
+          "FILE:@@//Cargo.lock b4434abf3b4e15909f730b91dbc1fb1fb35c295673d2f07f80e9ee1ebbbcb9c1",
           "FILE:@@//Cargo.toml f3907bfe9598339b0f3488053d02120804b27d87d099b568bfec96ad0e7da3da"
         ],
         "generatedRepoSpecs": {
