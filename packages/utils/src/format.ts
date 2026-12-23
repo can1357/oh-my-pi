@@ -60,19 +60,26 @@ function trim1(n: number): string {
 const BYTE_UNITS = ["KB", "MB", "GB"] as const;
 
 /**
- * Format a byte count to a human-readable string.
+ * Format a byte count to a human-readable string: one decimal of `KB`, `MB` or `GB`, or the decimals that show a
+ * difference of `resolution` bytes (`4.01MB` beside `4.02MB`) while they fit the fifteen significant digits a double holds.
+ * Units step by `base`: 1024, or 1000 for sizes written in decimal units.
  * Examples: "512B", "1.5KB", "2.3MB", "1.2GB"
  */
-export function formatBytes(bytes: number): string {
-	if (bytes < 1024) return `${bytes}B`;
-	let value = bytes / 1024;
+export function formatBytes(bytes: number, resolution?: number, base: 1000 | 1024 = 1024): string {
+	if (bytes < base) return `${bytes}B`;
+	let value = bytes / base;
 	let unit = 0;
-	// Move up a unit when the one-decimal value would print as 1024.0 (e.g. 1 MiB - 1 byte).
-	while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(1)) >= 1024) {
-		value /= 1024;
+	const digits = (): number => {
+		if (resolution === undefined || !(resolution > 0)) return 1;
+		const needed = -Math.floor(Math.log10(resolution / base ** (unit + 1)));
+		return needed <= 1 || needed + Math.floor(Math.log10(value)) > 14 ? 1 : needed;
+	};
+	// Move up a unit when the value would print as 1024.0 (e.g. 1 MiB - 1 byte).
+	while (unit < BYTE_UNITS.length - 1 && Number(value.toFixed(digits())) >= base) {
+		value /= base;
 		unit++;
 	}
-	return `${value.toFixed(1)}${BYTE_UNITS[unit]}`;
+	return `${value.toFixed(digits())}${BYTE_UNITS[unit]}`;
 }
 
 /**

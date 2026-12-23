@@ -192,6 +192,56 @@ describe("calendar chart", () => {
 	});
 });
 
+describe("line steps", () => {
+	it("spaces interval steps evenly and single figures by their value", () => {
+		const gaps = (steps: string[]) => {
+			const table = analyzeTable(
+				["Threads", "Latency"],
+				steps.map((step, at) => [step, ["12.5 ms", "18.2 ms", "35.1 ms", "90.4 ms"][at]!]),
+			);
+			const spec = buildChart(table, planChart(table)!)!;
+			expect(spec.kind).toBe("line");
+			const xs = [...renderChartSvg(spec).matchAll(/<circle[^>]*cx="([\d.]+)"/g)].map(match => Number(match[1]));
+			return [...new Set(xs)].sort((a, b) => a - b).flatMap((x, at, all) => (at ? [x - all[at - 1]!] : []));
+		};
+		const even = gaps(["1–9", "10–49", "50–99", "100–500"]);
+		expect(even).toHaveLength(3);
+		expect(Math.max(...even) - Math.min(...even)).toBeLessThan(1);
+		const spaced = gaps(["1", "10", "50", "100"]);
+		// On a log axis 1 to 10 is a whole decade, 50 to 100 under a third of one.
+		expect(spaced[2]! / spaced[0]!).toBeCloseTo(Math.log10(2), 1);
+	});
+
+	it("draws interval steps listed from high to low in ascending order", () => {
+		const table = analyzeTable(
+			["Batch size", "Throughput (req/s)"],
+			[
+				["100–500", "950"],
+				["50–99", "610"],
+				["10–49", "240"],
+				["1–9", "80"],
+			],
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		expect(spec.kind).toBe("line");
+		const svg = renderChartSvg(spec);
+		const steps = [...svg.matchAll(/<text x="([\d.]+)"[^>]*>(\d+–\d+)<\/text>/g)]
+			.sort((a, b) => Number(a[1]) - Number(b[1]))
+			.map(match => match[2]);
+		expect(steps).toEqual(["1–9", "10–49", "50–99", "100–500"]);
+		// The measure rises with the steps: each sample stands right of and above the one before.
+		const dots = [...svg.matchAll(/<circle[^>]*cx="([\d.]+)" cy="([\d.]+)"/g)]
+			.map(match => [Number(match[1]), Number(match[2])] as const)
+			.sort((a, b) => a[0] - b[0]);
+		expect(dots).toHaveLength(4);
+		const xs = dots.map(([x]) => x);
+		const gaps = xs.slice(1).map((x, at) => x - xs[at]!);
+		expect(Math.max(...gaps) - Math.min(...gaps)).toBeLessThan(1);
+		const heights = dots.map(([, y]) => y);
+		expect(heights).toEqual([...heights].sort((a, b) => b - a));
+	});
+});
+
 describe("chart header key", () => {
 	it("wraps an untitled chart's over-wide legend inside the viewport, telling clashing names apart", () => {
 		const table = analyzeTable(

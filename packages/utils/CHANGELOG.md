@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `formatBytes` can print finer decimals and decimal (1000-based) units ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

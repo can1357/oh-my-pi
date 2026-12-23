@@ -275,6 +275,16 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			} else if (role === "omp.figure.chart") {
 				afterFigure = rendered;
 			}
+		} else if (role === "omp.figure.chart.text") {
+			// A table's chart in text cells (a terminal without images) sits at the prose's inset.
+			const pad = " ".repeat(terminalPaddingX());
+			const chart = cx.paint(child, Math.max(1, cx.width - 2 * pad.length)).rows;
+			if (chart.length > 0) {
+				if (rendered) rows.push("");
+				rows.push(...chart.map(row => pad + row));
+				rendered = true;
+				afterFigure = true;
+			} else afterFigure = rendered;
 		} else if (child.kind === "md") {
 			const frame = markdownRows(child, cx, false);
 			if (afterFigure && frame.rows.length) rows.push("");

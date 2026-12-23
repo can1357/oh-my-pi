@@ -302,6 +302,8 @@ export interface ChartSpec {
 		readonly polarity?: Polarity;
 		/** A scatter's notes where its x measure was not reported. */
 		readonly notes?: ChartSeries["notes"];
+		/** Whether any of a line's or scatter's x figures is an `a–b` interval, whose lower end alone is in `values`. */
+		readonly intervals?: boolean;
 	};
 	/** Total/summary rows, printed under the chart instead of skewing its scale. */
 	readonly caption?: string;
@@ -1911,6 +1913,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 			texts: xs.points.map(point => point?.text ?? ""),
 			polarity: xs.polarity,
 			notes: xs.notes,
+			intervals: xs.points.some(point => point?.upper !== undefined) || undefined,
 		};
 		series = [series[1]!];
 	} else if (plan.kind === "line" && label && !plan.transpose) {
@@ -1923,6 +1926,11 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 				unit: label.unit,
 				values,
 				texts: rows.map(row => label.cells[row]?.text ?? ""),
+				intervals:
+					rows.some(row => {
+						const cell = label.cells[row];
+						return isNumber(cell) && cell.upper !== undefined;
+					}) || undefined,
 			};
 		}
 	}
@@ -2994,7 +3002,7 @@ export function intervalMiddle(point: ChartPoint): number {
 }
 
 /** Largest over smallest of `values`; 1 when any is zero or negative (no log axis holds them). */
-function spreadOf(values: readonly number[]): number {
+export function spreadOf(values: readonly number[]): number {
 	if (values.length < 2 || values.some(value => value <= 0)) return 1;
 	return Math.max(...values) / Math.min(...values);
 }

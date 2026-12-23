@@ -10,7 +10,14 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { lexMarkdown, linkDefinitions, type Token, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
-import { buildChart, type ChartPlan, planChart, shouldJudge, worthCharting } from "../../auto-graph/chart-plan";
+import {
+	buildChart,
+	type ChartPlan,
+	type ChartSpec,
+	planChart,
+	shouldJudge,
+	worthCharting,
+} from "../../auto-graph/chart-plan";
 import { renderChartSvg } from "../../auto-graph/chart-svg";
 import { analyzeTable, type TableAnalysis } from "../../auto-graph/table-data";
 
@@ -57,11 +64,15 @@ const DELIMITER_ROW = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*\|/m;
 /** A table read once per source: its local guess and, once known, its chart. */
 interface ChartEntry {
 	readonly analysis: TableAnalysis;
+	/** The table's Markdown source (its cache key). */
+	readonly markdown: string;
 	readonly guess: ChartPlan | undefined;
 	/** The host's planner picks this table's chart. */
 	readonly smart: boolean;
-	/** The chart's SVG; `undefined` until drawn (or judged chartless). */
-	chart?: string | null;
+	/** The chart; `undefined` until planned, `null` when the table gets none. */
+	chart?: ChartSpec | null;
+	/** The chart's SVG, drawn on first ask. */
+	svg?: string;
 	pending?: Promise<void>;
 }
 
@@ -170,10 +181,22 @@ function isTable(token: Token): token is Tokens.Table {
 export function lookupTableChart(table: Tokens.Table): ChartLookup {
 	if (chartMode === "off") return null;
 	const entry = chartEntry(table);
+	const chart = lookupEntry(entry);
+	if (!chart || chart instanceof Promise) return chart;
+	entry.svg ??= renderChartSvg(chart);
+	return entry.svg;
+}
+
+/** {@link lookupTableChart}'s chart as data, for terminals that draw it in text cells. */
+export function lookupTableChartSpec(table: Tokens.Table): ChartSpec | null | Promise<void> {
+	return chartMode === "off" ? null : lookupEntry(chartEntry(table));
+}
+
+function lookupEntry(entry: ChartEntry): ChartSpec | null | Promise<void> {
 	if (entry.chart !== undefined) return entry.chart;
 	if (entry.pending) return entry.pending;
 	const { analysis, guess } = entry;
-	const pick = chartPlanner!({ markdown: table.raw, table: analysis, guess: guess! });
+	const pick = chartPlanner!({ markdown: entry.markdown, table: analysis, guess: guess! });
 	if (!pick) {
 		entry.chart = drawChart(analysis, guess!, true);
 		return entry.chart;
@@ -210,20 +233,19 @@ function chartEntry(table: Tokens.Table): ChartEntry {
 	);
 	const guess = planChart(analysis);
 	const smart = chartMode === "smart" && chartPlanner !== undefined && shouldJudge(analysis, guess);
-	const entry: ChartEntry = { analysis, guess, smart };
+	const entry: ChartEntry = { analysis, guess, smart, markdown: key };
 	if (!smart) entry.chart = guess ? drawChart(analysis, guess, true) : null;
 	charts.set(key, entry);
 	return entry;
 }
 
 /**
- * Draw `plan`. A guess must also pass {@link worthCharting}; a model's pick
- * already judged the chart worth drawing.
+ * Plan `plan` into a chart. A guess must also pass {@link worthCharting}; a
+ * model's pick already judged the chart worth drawing.
  */
-function drawChart(analysis: TableAnalysis, plan: ChartPlan, guessed = false): string | null {
+function drawChart(analysis: TableAnalysis, plan: ChartPlan, guessed = false): ChartSpec | null {
 	const spec = buildChart(analysis, plan);
-	if (!spec || (guessed && !worthCharting(spec))) return null;
-	return renderChartSvg(spec);
+	return !spec || (guessed && !worthCharting(spec)) ? null : spec;
 }
 
 /**

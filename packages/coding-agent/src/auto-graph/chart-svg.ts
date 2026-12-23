@@ -4187,7 +4187,7 @@ interface EndLabel {
  * when there are several and their names are short, instead of a legend.
  */
 function drawLine(spec: ChartSpec): Layer {
-	const { categories, series, x } = spec;
+	const { categories, series } = spec;
 	const panels = magnitudePanels(series);
 	const values = panels.map(panel =>
 		panel.flatMap(index => series[index]!.points.flatMap(point => (point ? [point.value] : []))),
@@ -4199,8 +4199,8 @@ function drawLine(spec: ChartSpec): Layer {
 			return scale.ticks.map(tick => measure(format(tick), TICK_SIZE));
 		}),
 	);
-	const position = (at: number) => (x ? x.values[at]! : at);
-	const order = categories.map((_, at) => at).sort((a, b) => position(a) - position(b));
+	const steps = spec.x?.values ?? categories.map((_, at) => at);
+	const order = categories.map((_, at) => at).sort((a, b) => steps[a]! - steps[b]!);
 	// The rightmost sample of each line carries its value label.
 	const lasts = series.map(entry => order.findLast(at => entry.points[at]) ?? -1);
 	const direct =
@@ -4214,13 +4214,17 @@ function drawLine(spec: ChartSpec): Layer {
 	);
 	const left = PAD + tickWidth + 8;
 	const right = WIDTH - PAD - Math.min(direct ? 230 : 120, endWidth + 10);
-	const xScale = x
-		? valueScale(x.values, left, right, { zero: false })
-		: {
-				at: (index: number) =>
-					left + (categories.length === 1 ? 0 : (index / (categories.length - 1)) * (right - left)),
-			};
-	const xAt = (at: number) => xScale.at(position(at));
+	const xs: number[] = [];
+	if (spec.x && !spec.x.intervals) {
+		const xScale = valueScale(steps, left, right, { zero: false });
+		for (const at of order) xs[at] = xScale.at(steps[at]!);
+	} else {
+		// `a–b` steps have no one position on a numeric axis: like named ones they stand evenly, from low to high.
+		order.forEach((at, rank) => {
+			xs[at] = left + (rank / Math.max(1, categories.length - 1)) * (right - left);
+		});
+	}
+	const xAt = (at: number) => xs[at]!;
 	const plotHeight = panels.length === 1 ? 180 : Math.max(72, Math.round(200 / panels.length));
 	const dotted = categories.length <= MAX_DOTS;
 

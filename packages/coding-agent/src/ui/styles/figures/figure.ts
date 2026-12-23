@@ -8,6 +8,8 @@
  *   the fence's code as the reply's Markdown draws it.
  * - `image` `omp.figure.chart`: a table's chart under a blank row (inside a
  *   reply: no blank row, and nothing where images cannot be drawn).
+ * - `col` `omp.figure.chart.text`: a table's chart in text cells with its
+ *   title, notes and caption; nothing where the chart has no room to draw.
  * - `md` `omp.figure.code`: a fence's Markdown with the standard inset.
  * - `text` `omp.figure.pending`: `Drawing SVG…`, one cell in.
  * - `image`/`web` `omp.embed`: the picture (a frame's captured still), else
@@ -69,6 +71,17 @@ defineRolePainter("image", "omp.figure.chart", (node, cx): Block => {
 	const inline = termOf<ChartTerm>(node).inline === true;
 	if (inline) return drawable(node, cx) ? paintImage(node, figureRoom(cx)) : EMPTY_BLOCK;
 	return { rows: ["", ...paintImage(node, figureRoom(cx)).rows] };
+});
+
+defineRolePainter("col", "omp.figure.chart.text", (node, cx): Block => {
+	const children = node.children();
+	const chart = children.find(child => child.kind === "chart");
+	// The chart's own rows decide: without them its title, notes and caption would stand alone.
+	if (!chart || cx.paint(chart, cx.width).rows.length === 0) return EMPTY_BLOCK;
+	return stack(
+		children.map(child => cx.paint(child, cx.width)),
+		0,
+	);
 });
 
 defineRolePainter("md", "omp.figure.code", (node, cx) => {
