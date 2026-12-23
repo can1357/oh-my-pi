@@ -274,10 +274,10 @@ export class ComposerPredictionController {
 				composerPrediction: configured || undefined,
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => {
-					// A rejected turn can report its attempted model only through usage.
-					if (configured) source.model = `${message.provider}/${message.model}`;
 					if (pendingUsage) this.#recordUsage(source, pendingUsage);
 					pendingUsage = undefined;
+					// A rejected turn can report its attempted model only through usage.
+					if (configured) source.model = `${message.provider}/${message.model}`;
 					if (message.stopReason === "stop") pendingUsage = message;
 					else this.#recordUsage(source, message);
 				},
