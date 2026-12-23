@@ -1,6 +1,6 @@
 import type { SourceMeta } from "../../../capability/types";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
-import { type LoadMCPConfigsOptions, loadAllMCPConfigs } from "../../../mcp/config";
+import { applyExaApiKeyEnv, type LoadMCPConfigsOptions, loadAllMCPConfigs } from "../../../mcp/config";
 import type { MCPLoadResult } from "../../../mcp/manager";
 import type { McpConnectionStatusEvent } from "../../../mcp/startup-events";
 import type { MCPServerConfig } from "../../../mcp/types";
@@ -53,7 +53,8 @@ export async function applyMcpToggleRuntime(options: ApplyMcpToggleRuntimeOption
 		return;
 	}
 
-	const { configs, sources } = await loadConfigs(cwd, discovery);
+	const { configs, sources, exaApiKeys } = await loadConfigs(cwd, discovery);
+	applyExaApiKeyEnv(exaApiKeys);
 	const config = configs[name];
 	if (!config) {
 		await session?.refreshMCPTools(manager.getTools());

@@ -509,7 +509,7 @@ export class SessionStatsTracker {
 		});
 	}
 
-	/** Records provider usage headers against the active session account. */
+	/** Records provider usage headers against the credential that signed the request. */
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
@@ -518,6 +518,7 @@ export class SessionStatsTracker {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
+			credentialId: response.credentialId,
 		};
 		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
 		else usage.ingestHeaders(provider, response.headers, options);

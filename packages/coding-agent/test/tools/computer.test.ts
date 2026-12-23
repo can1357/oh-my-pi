@@ -37,7 +37,11 @@ import {
 	resumeComputerUseForOwner,
 } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { ComputerWorkerCore, type NativeDesktopSession } from "@oh-my-pi/pi-coding-agent/tools/computer/worker";
-import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import {
+	cfgAgentCursorStyle,
+	cfgComputerAgentCursor,
+	cfgComputerEnabled,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { DesktopKeyboardReturn } from "@oh-my-pi/pi-natives";
 import type {
@@ -761,6 +765,43 @@ describe("computer prelude", () => {
 		expect(result.content).toContainEqual({ type: "text", text: expect.stringContaining("MARK") });
 		expect(result.content).toContainEqual(expect.objectContaining({ type: "image" }));
 		expect(result.content).toContainEqual({ type: "text", text: "UserIntervened: the user changed the target" });
+	});
+
+	it("updates the open cursor through visibility changes and forwards Main's palette reset", async () => {
+		let agent: string | null = "CursorScout";
+		const session = { ...toolSession(), getAgentId: () => agent };
+		const setAgentCursorAppearance = vi.fn();
+		const host = supervisor(() => liveWorker(Object.assign(new FakeNativeSession(), { setAgentCursorAppearance })), {
+			session,
+		});
+		const tool = createComputerPrelude(session, () => host);
+		const call = (params: Record<string, unknown>) => tool.invoke(params, { session, toolCallId: "cursor" });
+		const run = { action: "run", code: "1" };
+		await call(run);
+		cfgAgentCursorStyle.override(session.settings, "umbra");
+		await call({ ...run, read_only: true });
+		await call({ action: "capabilities" });
+		await call(run);
+		agent = null;
+		await call(run);
+		// Hiding the next session's cursor must not freeze the current one.
+		cfgComputerAgentCursor.override(session.settings, false);
+		cfgAgentCursorStyle.override(session.settings, "raster");
+		await call(run);
+		expect(setAgentCursorAppearance).toHaveBeenCalledTimes(4);
+		await call({ action: "close" });
+		await call({ action: "capabilities" });
+		cfgComputerAgentCursor.override(session.settings, true);
+		await call(run);
+		const palette = setAgentCursorAppearance.mock.calls[0]?.[1];
+		expect(palette).toBeGreaterThan(0);
+		// Main's turn names Pass, palette 0, rather than leaving the subagent's colors in place.
+		expect(setAgentCursorAppearance.mock.calls).toEqual([
+			[false, palette],
+			[true, palette],
+			[true, 0],
+			[false, 0],
+		]);
 	});
 
 	it("keeps partial failure evidence through JavaScript and Python Eval", async () => {

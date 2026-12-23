@@ -519,8 +519,9 @@ export class TermBackend {
 	#lastFrame = 0;
 	/** Main nodes whose rows are in terminal history: always a prefix of `main` (the commit frontier). */
 	#committed = new Set<UiNode>();
-	/** The `main` list the frontier was last checked against. */
+	/** The checked list and its first live index, valid until the driver acknowledges history. */
 	#frontierChecked: readonly UiNode[] | undefined;
+	#frontierStart = 0;
 	#pending: PendingBatch | undefined;
 	/**
 	 * Keys of marks written to terminal history, so a repaint never writes them twice. A replay
@@ -987,15 +988,19 @@ export class TermBackend {
 	 * Committed blocks are a prefix of `main`. A block inserted above committed ones (or a reorder)
 	 * breaks that: those become live again and history is replayed, so each is written once, in order.
 	 */
-	#checkFrontier(main: readonly UiNode[], start: number): void {
-		if (main === this.#frontierChecked) return;
+	#checkFrontier(main: readonly UiNode[]): number {
+		if (main === this.#frontierChecked) return this.#frontierStart;
+		let start = 0;
+		while (start < main.length && this.#committed.has(main[start]!)) start++;
 		this.#frontierChecked = main;
+		this.#frontierStart = start;
 		let stray = false;
 		for (let i = start; i < main.length; i++) if (this.#committed.delete(main[i]!)) stray = true;
 		// History holds them in the order they were committed (the set's order).
 		let i = 0;
 		for (const node of this.#committed) if (main[i++] !== node) stray = true;
 		if (stray) this.#requestReplay();
+		return start;
 	}
 
 	/**
@@ -1188,9 +1193,7 @@ export class TermBackend {
 
 		// The committed prefix of main stays in history; the rest is live.
 		const main = this.#surface.main();
-		let start = 0;
-		while (start < main.length && this.#committed.has(main[start]!)) start++;
-		this.#checkFrontier(main, start);
+		const start = this.#checkFrontier(main);
 		const separator = this.#options.separator ?? (() => 1);
 		// Whether a resize replays history at its new width (else blocks leave history whole: see below).
 		const rowWise = this.#driver.replaysOnResize?.() ?? true;

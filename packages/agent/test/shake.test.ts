@@ -290,12 +290,13 @@ describe("planProgressiveShake", () => {
 		expect(compactedItem.replacement).toContain("compacted (~");
 		expect(compactedItem.replacement).toContain("local://art-2.log");
 
-		// Compacted tool result does NOT stamp prunedAt, so a tighter second pass can still elide it.
+		// Compacted tool result stamps compactedAt without prunedAt, so a tighter second pass can still elide it.
 		applyShakeRegions(plan.items);
 		expect(compactedItem.region.kind).toBe("toolResult");
 		if (compactedItem.region.kind !== "toolResult") throw new Error("expected toolResult");
 		const mutated = compactedItem.region.entry.message;
 		expect(mutated.role === "toolResult" ? mutated.prunedAt : "not-tool").toBeUndefined();
+		expect(mutated.role === "toolResult" ? mutated.compactedAt : 0).toBeGreaterThan(0);
 	});
 
 	test("escalates to Stage 4 prose trim on tight budgets without colliding with inner fenced blocks", () => {
