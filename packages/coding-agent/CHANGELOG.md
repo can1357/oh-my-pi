@@ -9,6 +9,7 @@
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- Added `task.agentSpotlightOverrides` to turn the Spotlight experiment on or off for a subagent by exact name, so a reviewer can read complete tool output ([#23691](https://github.com/can1357/oh-my-pi/issues/23691), [#24103](https://github.com/can1357/oh-my-pi/pull/24103) by [@alphastorm](https://github.com/alphastorm)).
 
 ## [19.8.12] - 2026-12-23
 
