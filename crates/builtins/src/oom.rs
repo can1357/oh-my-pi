@@ -20,9 +20,9 @@
 //! Spawns raise it in the child before `exec` ([`raise_self`], [`prepare`]),
 //! so while raising is on they do not use `posix_spawn`, which has no such
 //! hook: the shell starts programs from a `CLONE_VM | CLONE_VFORK` child where
-//! it can, and the rest fork. A write from the parent after the spawn would race the
-//! program: a shell's first children (`sh -c`, a pipeline) often start
-//! before it lands and keep the host's score.
+//! it can, and the rest fork. A write from the parent after the spawn would
+//! race the program: a shell's first children (`sh -c`, a pipeline) often
+//! start before it lands and keep the host's score.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

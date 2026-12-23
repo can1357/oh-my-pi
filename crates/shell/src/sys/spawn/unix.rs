@@ -28,7 +28,7 @@
 //! then targets the child's pid alone (a [`Scope`]). A job-controlled spawn
 //! (`PgroupSpec::Job`, under `Share` or `Inherit`) is placed like a `Share`
 //! one; a foreground job's child also takes the shell's terminal before it
-//! execs (the fork path: `posix_spawn` cannot), and the parent places it
+//! execs (`posix_spawn` cannot do that), and the parent places it
 //! and hands over the terminal again after the spawn, so neither side
 //! races the other.
 //!
@@ -179,7 +179,7 @@ fn next_wait(mb: &Arc<Mailbox>) -> Option<Wait> {
 /// Platform state of a spawner.
 pub(super) struct State {
 	/// The process umask when the spawner was created: `posix_spawn` cannot
-	/// set one, so specs asking for another take the fork path.
+	/// set one, so specs asking for another finish their setup in the child.
 	umask:     Option<u32>,
 	groups:    Mutex<Groups>,
 	/// Optional libc extension: without it `posix_spawn` cannot set the cwd
