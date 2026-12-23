@@ -435,7 +435,7 @@ export class Reconciler {
 			// The focused node may have been described (or re-created) this frame: resolve it every time.
 			this.#focusDirty = false;
 			const focused = this.#surface.focused();
-			const field = focused ? firstField(focused, 0) : undefined;
+			const field = focused ? (focused.ownsKeys ? undefined : firstField(focused, 0)) : undefined;
 			const id = field ? (this.idOf(field) ?? null) : null;
 			if (id !== this.#sentFocus) {
 				this.#sentFocus = id;

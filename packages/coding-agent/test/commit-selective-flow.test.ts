@@ -1395,6 +1395,37 @@ describe("selective commit flow", () => {
 		expect(await repo.git("show", "HEAD:notes.txt")).toBe("one\n2\nthree\n");
 	});
 
+	it("keeps an agent's lines when HEAD predates the attribute that cleans its line endings", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "notes.txt": "one\r\n" });
+		await Bun.write(repo.at(".gitattributes"), "notes.txt text eol=lf\n");
+		await repo.git("add", ".gitattributes");
+		await repo.git("commit", "-qm", "attributes");
+		await Bun.write(repo.at("notes.txt"), "scratch\n");
+		// Both writes clean to `one\n`; only B's equals HEAD's unnormalized `one\r\n` as written.
+		await repo.edit({ "notes.txt": "one\n" }, "A");
+		await repo.edit({ "notes.txt": "one\r\n" }, "B");
+
+		// Replaying from B's write would show A's `+one` as pre-existing.
+		expect((await repo.draft({ caller: "A" })).show("notes.txt")).toMatch(/ A\n +\+one/);
+	});
+
+	it("keeps the lines written since the last commit in a CRLF checkout", async () => {
+		const repo = await emptyRepo();
+		await repo.git("config", "core.autocrlf", "true");
+		await repo.edit({ "notes.txt": "one\r\n" }, "A");
+		await repo.git("add", "notes.txt");
+		await repo.git("commit", "-qm", "one");
+		expect(await repo.git("show", "HEAD:notes.txt")).toBe("one\n");
+		await repo.edit({ "notes.txt": "one\r\ntwo\r\n" }, "B");
+		await repo.edit({ "notes.txt": "one\r\ntwo\r\nthree\r\n" }, "A");
+
+		const shown = (await repo.draft({ caller: "A" })).show("notes.txt");
+		expect(shown).toMatch(/ B\n +\+two/);
+		expect(shown).toMatch(/ A\n +\+three/);
+		expect(shown).not.toContain("one\r");
+	});
+
 	it("says so when the session keeps no change journal", async () => {
 		const repo = await emptyRepo();
 		await Bun.write(repo.at("a.txt"), "a\n");

@@ -11,7 +11,7 @@
  */
 import * as path from "node:path";
 import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
-import { splitUrlScheme } from "./url-scheme";
+import { splitInternalUrlSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import type { ToolSession } from "../tools";
 import { TIER_RANK } from "../tools/approval";
@@ -49,7 +49,6 @@ import type {
 	WriteContext,
 } from "./types";
 import { VaultProtocolHandler } from "./vault-protocol";
-import { splitInternalUrlSel } from "../tools/details/read";
 
 /** A URL whose scheme lets `edit` update it in place through a local mirror (`spec.write.edits`). */
 export interface RemoteEditTarget {
