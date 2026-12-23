@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed agent views opening empty in Tern when the main chat was very long.
+- Fixed agent views opening empty in Tern when the main chat was very long. ([#24032](https://github.com/can1357/oh-my-pi/pull/24032) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.7] - 2026-12-21
 
