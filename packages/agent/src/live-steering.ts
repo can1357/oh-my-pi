@@ -9,6 +9,7 @@
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import { appendInputOccurrences } from "./input-occurrences";
 import type { AgentMessage } from "./types";
 
 /** Steering-queue access for one provider call, supplied by the agent loop. */
@@ -68,7 +69,7 @@ export class LiveSteeringChannel implements LiveSteering {
 			});
 		}
 		if (!providerMessages) {
-			this.deferred.push(...messages);
+			appendInputOccurrences(this.deferred, messages);
 			return undefined;
 		}
 		let settled = false;
@@ -77,12 +78,12 @@ export class LiveSteeringChannel implements LiveSteering {
 			accept: () => {
 				if (settled) return;
 				settled = true;
-				this.accepted.push(...messages);
+				appendInputOccurrences(this.accepted, messages);
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
-				this.deferred.push(...messages);
+				appendInputOccurrences(this.deferred, messages);
 			},
 		};
 	}

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A throwing `queuedMessageGate.release` no longer loses input or changes a run's outcome, and resetting an agent keeps taken input hidden until its owning run records it or releases its claim.
+- Withdrawing queued input or aborting a run no longer drops an earlier recorded copy of the same message from the run's final `agent_end` messages, and input taken back with `withdrawUndeliveredQueuedMessages` is no longer recorded when another run also took the same message.
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

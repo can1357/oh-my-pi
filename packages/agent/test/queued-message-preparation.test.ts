@@ -1,6 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	AgentBusyError,
+	type AgentMessage,
+	type AgentOptions,
+	type AgentTool,
+	type QueuedMessageGate,
+} from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { createAssistantMessage, createUserMessage as user } from "./helpers";
 
@@ -10,6 +17,20 @@ function userTexts(messages: readonly AgentMessage[]): string[] {
 		return typeof message.content === "string"
 			? [message.content]
 			: message.content.filter(block => block.type === "text").map(block => block.text);
+	});
+}
+
+function occurrenceOrder(messages: readonly AgentMessage[], shared: AgentMessage): string[] {
+	return messages.map(message => {
+		if (message === shared) return "m";
+		if (message.role === "assistant" && message.stopReason === "aborted") return "aborted";
+		if (message.role === "assistant") {
+			return message.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("");
+		}
+		return userTexts([message])[0] ?? message.role;
 	});
 }
 
@@ -679,6 +700,122 @@ describe("queued message preparation", () => {
 	});
 });
 
+function heldFollowUpRun() {
+	const followUp = user("follow-up");
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const { agent } = followUpRun(followUp);
+	agent.addBeforeModelCallHook(async () => {
+		if (agent.peekDeliveringMessages("followUp").length === 0) return;
+		reached.resolve();
+		await release.promise;
+	});
+	return { agent, followUp, reached: reached.promise, release: () => release.resolve() };
+}
+
+function throwingReleaseGate() {
+	const claimed = new Set<AgentMessage>();
+	const released: AgentMessage[] = [];
+	const gate: QueuedMessageGate = {
+		claim: (_queue, candidates) => {
+			for (const message of candidates) claimed.add(message);
+			return [];
+		},
+		release: messages => {
+			for (const message of messages) {
+				claimed.delete(message);
+				released.push(message);
+			}
+			throw new Error("release failed");
+		},
+	};
+	return { gate, claimed, released };
+}
+
+function attempt<T>(fn: () => T): T | string {
+	try {
+		return fn();
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
+const settled = (running: Promise<unknown>) =>
+	running.then(
+		() => "resolved",
+		(error: unknown) => (error instanceof Error ? error.message : String(error)),
+	);
+
+function preparationUntilAbort(agent: Agent): Promise<void> {
+	const preparing = Promise.withResolvers<void>();
+	agent.prepareQueuedMessages = async (_messages, signal) => {
+		preparing.resolve();
+		const aborted = Promise.withResolvers<void>();
+		signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+		await aborted.promise;
+		return undefined;
+	};
+	return preparing.promise;
+}
+
+function reentrantGate(
+	gate: QueuedMessageGate,
+	reenter: () => void,
+	on: "claim" | "release" = "release",
+): QueuedMessageGate {
+	let reentered = false;
+	const reenterOnce = () => {
+		if (reentered) return;
+		reentered = true;
+		reenter();
+	};
+	return {
+		claim: (queue, candidates) => {
+			const veto = gate.claim(queue, candidates);
+			if (on === "claim") reenterOnce();
+			return veto;
+		},
+		release: messages => {
+			if (on === "release") reenterOnce();
+			gate.release(messages);
+		},
+	};
+}
+
+function trackingGate(vetoed?: AgentMessage) {
+	const claimed = new Set<AgentMessage>();
+	const released: AgentMessage[] = [];
+	const gate: QueuedMessageGate = {
+		claim: (_queue, candidates) => {
+			for (const message of candidates) if (message !== vetoed) claimed.add(message);
+			return candidates.filter(message => message === vetoed);
+		},
+		release: messages => {
+			for (const message of messages) {
+				claimed.delete(message);
+				released.push(message);
+			}
+		},
+	};
+	return { gate, claimed, released };
+}
+
+function abortThenReset(agent: Agent): void {
+	agent.abort();
+	agent.reset();
+}
+
+function followUpRun(followUp: AgentMessage) {
+	const mock = createMockModel({
+		handler: async () => {
+			if (mock.calls.length === 1) agent.followUp(followUp);
+			return { content: [`answer ${mock.calls.length}`] };
+		},
+	});
+	const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+	return { mock, agent };
+}
+
 describe("queued message gate", () => {
 	it("drops the candidates it vetoes and delivers the recomputed batch", async () => {
 		const { mock, agent } = readySetup();
@@ -722,6 +859,1032 @@ describe("queued message gate", () => {
 
 		expect(released).toEqual([tail]);
 		expect(sent(mock)).toEqual([["lead"], ["lead", "tail"]]);
+	});
+
+	it("a throwing release of claims the final batch no longer holds still delivers that batch", async () => {
+		const { mock, agent } = readySetup();
+		const [lead, vetoed, tail] = [user("lead"), user("vetoed"), user("tail")];
+		agent.setQueuedMessageGrouping((previous, next) => (previous === lead && next === vetoed) || previous === vetoed);
+		agent.queuedMessageGate = {
+			claim: (_queue, batch) => batch.filter(message => message === vetoed),
+			release: () => {
+				throw new Error("release failed");
+			},
+		};
+		agent.followUp(lead);
+		agent.followUp(vetoed);
+		agent.followUp(tail);
+
+		const outcome = await settled(agent.continue());
+
+		expect({ outcome, sent: sent(mock), queued: userTexts(agent.peekFollowUpQueue()) }).toEqual({
+			outcome: "resolved",
+			sent: [["lead"], ["lead", "tail"]],
+			queued: [],
+		});
+	});
+
+	it("a throwing release still puts the follow-up an aborted run did not send back in its queue", async () => {
+		const { agent, followUp, reached, release } = heldFollowUpRun();
+		agent.queuedMessageGate = throwingReleaseGate().gate;
+		const running = agent.prompt("first");
+		await reached;
+		agent.abort();
+		release();
+
+		expect({ outcome: await settled(running), queued: agent.peekFollowUpQueue() }).toEqual({
+			outcome: "resolved",
+			queued: [followUp],
+		});
+		await agent.waitForIdle();
+	});
+
+	it("a throwing release still reports a failed run's own error and puts the steer it took back in its queue", async () => {
+		const { mock, agent } = setup();
+		agent.queuedMessageGate = throwingReleaseGate().gate;
+		const steer = user("steer");
+		// The late steering poll takes this input before the stop-boundary aside poll fails.
+		agent.setOnBeforeYield(() => {
+			agent.setOnBeforeYield(undefined);
+			agent.steer(steer);
+		});
+		agent.setAsideMessageProvider(boundary => {
+			if (boundary === "stop") throw new Error("aside failed");
+			return [];
+		});
+
+		const outcome = await settled(agent.prompt("first"));
+
+		expect({
+			outcome,
+			error: agent.state.error,
+			steering: agent.peekSteeringQueue(),
+			recorded: userTexts(agent.state.messages),
+			sent: sent(mock),
+		}).toEqual({
+			outcome: "resolved",
+			error: "aside failed",
+			steering: [steer],
+			recorded: ["first"],
+			sent: [["first"]],
+		});
+	});
+
+	it("a throwing release still puts back a batch whose preparation failed and reports the preparation's error", async () => {
+		const { mock, agent } = readySetup();
+		const first = user("first");
+		agent.queuedMessageGate = throwingReleaseGate().gate;
+		agent.prepareQueuedMessages = () => {
+			throw new Error("prepare failed");
+		};
+		agent.followUp(first);
+
+		const outcome = await settled(agent.continue());
+
+		expect({ outcome, queued: agent.peekFollowUpQueue(), requests: mock.calls.length }).toEqual({
+			outcome: "prepare failed",
+			queued: [first],
+			requests: 0,
+		});
+	});
+
+	it("withdrawing with a throwing release still hands back the follow-up the run took", async () => {
+		const { agent, followUp, reached, release } = heldFollowUpRun();
+		agent.queuedMessageGate = throwingReleaseGate().gate;
+		const running = agent.prompt("first");
+		await reached;
+		const withdrawn = attempt(() => agent.withdrawUndeliveredQueuedMessages());
+		agent.abort();
+		release();
+		await running;
+
+		expect({ withdrawn, queued: agent.peekFollowUpQueue(), recorded: userTexts(agent.state.messages) }).toEqual({
+			withdrawn: { steering: [], followUp: [followUp] },
+			queued: [],
+			recorded: ["first"],
+		});
+	});
+
+	it("a reset leaves the claim of the follow-up an aborted run took to that run, which releases it once when it ends, also when the release throws", async () => {
+		const { agent, reached, release } = heldFollowUpRun();
+		const { gate, claimed, released } = throwingReleaseGate();
+		agent.queuedMessageGate = gate;
+		const running = agent.prompt("first");
+		await reached;
+		agent.abort();
+		const reset = attempt(() => agent.reset());
+		const releasedAtReset = [...released];
+		release();
+		const outcome = await settled(running);
+
+		expect({
+			reset,
+			outcome,
+			releasedAtReset,
+			claimed: [...claimed],
+			released: userTexts(released),
+			queued: agent.peekFollowUpQueue(),
+		}).toEqual({
+			reset: undefined,
+			outcome: "resolved",
+			releasedAtReset: [],
+			claimed: [],
+			released: ["follow-up"],
+			queued: [],
+		});
+	});
+
+	it("a run's end releases a taken claim once when its release callback resets the agent, and requeues nothing", async () => {
+		const { agent, reached, release } = heldFollowUpRun();
+		const { gate, claimed, released } = throwingReleaseGate();
+		let resetDuringRelease = false;
+		agent.queuedMessageGate = {
+			claim: gate.claim,
+			release: messages => {
+				if (!resetDuringRelease) {
+					resetDuringRelease = true;
+					agent.reset();
+				}
+				gate.release(messages);
+			},
+		};
+		const running = agent.prompt("first");
+		await reached;
+		agent.abort();
+		agent.reset();
+		release();
+		await running;
+
+		expect({ claimed: [...claimed], released: userTexts(released), queued: agent.peekFollowUpQueue() }).toEqual({
+			claimed: [],
+			released: ["follow-up"],
+			queued: [],
+		});
+	});
+
+	it.each<{ path: string; run: (gate: QueuedMessageGate) => Promise<Agent>; queued: string[] }>([
+		{
+			path: "a throwing release at run end and a reset",
+			async run(gate) {
+				const { agent, reached, release } = heldFollowUpRun();
+				agent.queuedMessageGate = gate;
+				const running = settled(agent.prompt("first"));
+				await reached;
+				agent.abort();
+				release();
+				await running;
+				attempt(() => agent.reset());
+				return agent;
+			},
+			queued: [],
+		},
+		{
+			path: "a withdraw and the preparation's own cancellation",
+			async run(gate) {
+				const { agent } = readySetup();
+				agent.queuedMessageGate = gate;
+				const preparing = preparationUntilAbort(agent);
+				agent.followUp(user("follow-up"));
+				const running = settled(agent.continue());
+				await preparing;
+				agent.withdrawUndeliveredQueuedMessages();
+				agent.abort();
+				await running;
+				return agent;
+			},
+			queued: ["follow-up"],
+		},
+		{
+			path: "a reset while a preparation holds the batch",
+			async run(gate) {
+				const { agent } = readySetup();
+				agent.queuedMessageGate = gate;
+				const preparing = preparationUntilAbort(agent);
+				agent.followUp(user("follow-up"));
+				const running = settled(agent.continue());
+				await preparing;
+				attempt(() => agent.reset());
+				await running;
+				return agent;
+			},
+			queued: [],
+		},
+		{
+			path: "a run-end release after a reset whose callback withdraws",
+			async run(gate) {
+				const { agent, reached, release } = heldFollowUpRun();
+				agent.queuedMessageGate = reentrantGate(gate, () => agent.withdrawUndeliveredQueuedMessages());
+				const running = settled(agent.prompt("first"));
+				await reached;
+				agent.abort();
+				attempt(() => agent.reset());
+				release();
+				await running;
+				return agent;
+			},
+			queued: [],
+		},
+		{
+			path: "a run-end release whose callback resets",
+			async run(gate) {
+				const { agent, reached, release } = heldFollowUpRun();
+				agent.queuedMessageGate = reentrantGate(gate, () => agent.reset());
+				const running = settled(agent.prompt("first"));
+				await reached;
+				agent.abort();
+				release();
+				await running;
+				return agent;
+			},
+			queued: [],
+		},
+		{
+			path: "a withdraw whose release callback resets",
+			async run(gate) {
+				const { agent, reached, release } = heldFollowUpRun();
+				agent.queuedMessageGate = reentrantGate(gate, () => abortThenReset(agent));
+				const running = settled(agent.prompt("first"));
+				await reached;
+				attempt(() => agent.withdrawUndeliveredQueuedMessages());
+				agent.abort();
+				release();
+				await running;
+				return agent;
+			},
+			queued: [],
+		},
+		{
+			path: "a preparation's cancellation whose release callback resets",
+			async run(gate) {
+				const { agent } = readySetup();
+				agent.queuedMessageGate = reentrantGate(gate, () => agent.reset());
+				const preparing = preparationUntilAbort(agent);
+				agent.followUp(user("follow-up"));
+				const running = settled(agent.continue());
+				await preparing;
+				agent.abort();
+				await running;
+				return agent;
+			},
+			queued: [],
+		},
+	])(
+		"no claim is released twice or left claimed, and no input from before a reset is queued again, after $path",
+		async ({ run, queued }) => {
+			const { gate, claimed, released } = throwingReleaseGate();
+			const agent = await run(gate);
+
+			expect({
+				claimed: [...claimed],
+				released: userTexts(released),
+				queued: userTexts([...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue()]),
+			}).toEqual({ claimed: [], released: ["follow-up"], queued });
+		},
+	);
+
+	it("a pop whose release callback resets the agent returns nothing from before the reset", async () => {
+		const { agent } = readySetup();
+		const { gate, claimed, released } = throwingReleaseGate();
+		agent.queuedMessageGate = reentrantGate(gate, () => abortThenReset(agent));
+		const preparing = preparationUntilAbort(agent);
+		agent.followUp(user("follow-up"));
+		const running = settled(agent.continue());
+		await preparing;
+		const popped = agent.popLastFollowUp();
+		await running;
+
+		expect({
+			popped,
+			queued: agent.peekFollowUpQueue(),
+			claimed: [...claimed],
+			released: userTexts(released),
+		}).toEqual({ popped: undefined, queued: [], claimed: [], released: ["follow-up"] });
+	});
+
+	it("a claim callback that aborts and resets delivers and requeues nothing from before the reset, and keeps input it queues after", async () => {
+		const [followUp, fresh] = [user("follow-up"), user("fresh")];
+		const { mock, agent } = followUpRun(followUp);
+		const { gate, claimed, released } = trackingGate();
+		agent.queuedMessageGate = reentrantGate(
+			gate,
+			() => {
+				abortThenReset(agent);
+				agent.followUp(fresh);
+			},
+			"claim",
+		);
+
+		await settled(agent.prompt("first"));
+
+		expect({
+			sent: sent(mock),
+			recorded: userTexts(agent.state.messages),
+			queued: userTexts(agent.peekFollowUpQueue()),
+			claimed: userTexts([...claimed]),
+			released: userTexts(released),
+		}).toEqual({ sent: [["first"]], recorded: [], queued: ["fresh"], claimed: [], released: ["follow-up"] });
+	});
+
+	it("a claim callback that aborts, resets and queues the claimed follow-up again keeps it queued and undelivered", async () => {
+		const followUp = user("follow-up");
+		const { mock, agent } = followUpRun(followUp);
+		const { gate, claimed, released } = trackingGate();
+		agent.queuedMessageGate = reentrantGate(
+			gate,
+			() => {
+				abortThenReset(agent);
+				agent.followUp(followUp);
+			},
+			"claim",
+		);
+
+		await settled(agent.prompt("first"));
+
+		expect({
+			sent: sent(mock),
+			recorded: userTexts(agent.state.messages),
+			queued: userTexts(agent.peekFollowUpQueue()),
+			claimed: userTexts([...claimed]),
+			released: userTexts(released),
+		}).toEqual({ sent: [["first"]], recorded: [], queued: ["follow-up"], claimed: [], released: ["follow-up"] });
+	});
+
+	it("a stale-claim release callback that aborts and resets delivers and requeues nothing from before the reset, and keeps input it queues after", async () => {
+		const { mock, agent } = readySetup();
+		const [lead, vetoed, tail, fresh] = [user("lead"), user("vetoed"), user("tail"), user("fresh")];
+		agent.setQueuedMessageGrouping((previous, next) => (previous === lead && next === vetoed) || previous === vetoed);
+		const { gate, claimed, released } = trackingGate(vetoed);
+		agent.queuedMessageGate = reentrantGate(gate, () => {
+			abortThenReset(agent);
+			agent.followUp(fresh);
+		});
+		agent.followUp(lead);
+		agent.followUp(vetoed);
+		agent.followUp(tail);
+
+		await settled(agent.continue(undefined, { queuedOnly: true }));
+
+		expect({
+			sent: sent(mock),
+			queued: userTexts(agent.peekFollowUpQueue()),
+			claimed: userTexts([...claimed]),
+			released: userTexts(released),
+		}).toEqual({ sent: [], queued: ["fresh"], claimed: [], released: ["tail", "lead"] });
+	});
+
+	it("moving follow-ups to steering puts none from before a reset its release callback made into the steering queue", async () => {
+		const { agent } = readySetup();
+		const { gate, claimed, released } = trackingGate();
+		agent.queuedMessageGate = reentrantGate(gate, () => abortThenReset(agent));
+		const preparing = preparationUntilAbort(agent);
+		agent.followUp(user("follow-up"));
+		const running = settled(agent.continue());
+		await preparing;
+		agent.moveFollowUpsToSteering([], [user("promoted")]);
+		await running;
+
+		expect({
+			steering: userTexts(agent.peekSteeringQueue()),
+			followUp: userTexts(agent.peekFollowUpQueue()),
+			claimed: userTexts([...claimed]),
+			released: userTexts(released),
+		}).toEqual({ steering: [], followUp: [], claimed: [], released: ["follow-up"] });
+	});
+
+	it.each<{
+		edit: string;
+		queue: "steering" | "followUp";
+		during: (agent: Agent) => void;
+		requests: string[][];
+		released: string[];
+	}>([
+		{
+			edit: "clears the queue and queues a new follow-up",
+			queue: "followUp",
+			during: agent => {
+				agent.clearFollowUpQueue();
+				agent.followUp(user("c"));
+			},
+			requests: [["c"]],
+			released: ["a"],
+		},
+		{
+			edit: "replaces the queue",
+			queue: "followUp",
+			during: agent => agent.replaceQueue("followUp", [user("c"), user("d")]),
+			requests: [["c"], ["c", "d"]],
+			released: ["a"],
+		},
+		{
+			edit: "replaces the queue without the claimed follow-up",
+			queue: "followUp",
+			during: agent =>
+				agent.replaceQueue(
+					"followUp",
+					agent.peekFollowUpQueue().filter(message => userTexts([message])[0] !== "a"),
+				),
+			requests: [["b"]],
+			released: ["a"],
+		},
+		{
+			edit: "moves the second queued steer to the front",
+			queue: "steering",
+			during: agent => agent.prioritizeSteering(agent.peekSteeringQueue().slice(1)),
+			requests: [["a"], ["a", "b"]],
+			released: [],
+		},
+	])(
+		"a claim callback that $edit gets only what it left queued delivered, each entry once",
+		async ({ queue, during, requests, released: releasedTexts }) => {
+			const { mock, agent } = readySetup();
+			const { gate, released } = trackingGate();
+			agent.queuedMessageGate = reentrantGate(gate, () => during(agent), "claim");
+			for (const text of ["a", "b"]) {
+				if (queue === "steering") agent.steer(user(text));
+				else agent.followUp(user(text));
+			}
+
+			await agent.continue(undefined, { queuedOnly: true });
+			await agent.continue(undefined, { queuedOnly: true });
+
+			expect({ sent: sent(mock), queued: agent.hasQueuedMessages(), released: userTexts(released) }).toEqual({
+				sent: requests,
+				queued: false,
+				released: releasedTexts,
+			});
+		},
+	);
+
+	it("a claim callback that moves one of two queued copies of a follow-up gets two deliveries, not three", async () => {
+		const { mock, agent } = readySetup({ followUpMode: "all" });
+		const twice = user("twice");
+		const { gate, released } = trackingGate();
+		agent.queuedMessageGate = reentrantGate(gate, () => agent.moveFollowUpsToSteering([twice], [twice]), "claim");
+		agent.followUp(twice);
+		agent.followUp(twice);
+
+		await agent.continue(undefined, { queuedOnly: true });
+		await agent.continue(undefined, { queuedOnly: true });
+
+		// The moved copy joins the same request through the run's first steering poll.
+		expect({ sent: sent(mock), queued: agent.hasQueuedMessages(), released: userTexts(released) }).toEqual({
+			sent: [["twice", "twice"]],
+			queued: false,
+			released: [],
+		});
+	});
+
+	it("a claim callback that also removes the message it vetoes keeps it out of the delivery", async () => {
+		const { mock, agent } = readySetup({ followUpMode: "all" });
+		const [kept, vetoed] = [user("kept"), user("vetoed")];
+		const { gate, released } = trackingGate(vetoed);
+		agent.queuedMessageGate = reentrantGate(gate, () => agent.replaceQueue("followUp", [kept]), "claim");
+		agent.followUp(kept);
+		agent.followUp(vetoed);
+
+		await agent.continue(undefined, { queuedOnly: true });
+
+		expect({ sent: sent(mock), queued: agent.hasQueuedMessages(), released: userTexts(released) }).toEqual({
+			sent: [["kept"]],
+			queued: false,
+			released: [],
+		});
+	});
+
+	it("a claim callback that vetoes, aborts and resets, then queues the vetoed message again keeps it queued", async () => {
+		const { mock, agent } = readySetup();
+		const vetoed = user("vetoed");
+		const { gate, released } = trackingGate(vetoed);
+		agent.queuedMessageGate = reentrantGate(
+			gate,
+			() => {
+				abortThenReset(agent);
+				agent.followUp(vetoed);
+			},
+			"claim",
+		);
+		agent.followUp(vetoed);
+
+		await settled(agent.continue(undefined, { queuedOnly: true }));
+
+		expect({ sent: sent(mock), queued: userTexts(agent.peekFollowUpQueue()), released: userTexts(released) }).toEqual(
+			{
+				sent: [],
+				queued: ["vetoed"],
+				released: [],
+			},
+		);
+	});
+
+	it("a claim callback that moves the claimed follow-up to steering gets it delivered once, from steering", async () => {
+		const { mock, agent } = readySetup();
+		const moved = user("moved");
+		const { gate, released } = trackingGate();
+		agent.queuedMessageGate = reentrantGate(gate, () => agent.moveFollowUpsToSteering([], [moved]), "claim");
+		agent.followUp(moved);
+
+		await agent.continue(undefined, { queuedOnly: true });
+		await agent.continue(undefined, { queuedOnly: true });
+
+		expect({ sent: sent(mock), queued: agent.hasQueuedMessages(), released: userTexts(released) }).toEqual({
+			sent: [["moved"]],
+			queued: false,
+			released: ["moved"],
+		});
+	});
+
+	it("a claim callback that pops a batch entry keeps that entry out of the delivery", async () => {
+		const { mock, agent } = readySetup({ followUpMode: "all" });
+		const { gate, released } = trackingGate();
+		let popped: AgentMessage | undefined;
+		agent.queuedMessageGate = reentrantGate(
+			gate,
+			() => {
+				popped = agent.popLastFollowUp();
+			},
+			"claim",
+		);
+		agent.followUp(user("kept"));
+		agent.followUp(user("popped"));
+
+		await agent.continue(undefined, { queuedOnly: true });
+
+		expect({
+			popped: userTexts(popped ? [popped] : []),
+			sent: sent(mock),
+			queued: agent.hasQueuedMessages(),
+			released: userTexts(released),
+		}).toEqual({ popped: ["popped"], sent: [["kept"]], queued: false, released: ["popped"] });
+	});
+
+	it("a stale-claim release callback that pops gets nothing the batch delivers", async () => {
+		const { mock, agent } = readySetup({ followUpMode: "all" });
+		const [kept, vetoedFirst, vetoedLater] = [user("kept"), user("vetoed first"), user("vetoed later")];
+		const released: AgentMessage[] = [];
+		let claims = 0;
+		let popped: AgentMessage | undefined;
+		// The second pass vetoes what the first claimed, so its release is the stale-claim release.
+		agent.queuedMessageGate = {
+			claim: (_queue, candidates) => {
+				const vetoed = ++claims === 1 ? vetoedFirst : claims === 2 ? vetoedLater : undefined;
+				return candidates.filter(message => message === vetoed);
+			},
+			release: messages => {
+				popped ??= agent.popLastFollowUp();
+				released.push(...messages);
+			},
+		};
+		agent.followUp(kept);
+		agent.followUp(vetoedFirst);
+		agent.followUp(vetoedLater);
+
+		await agent.continue(undefined, { queuedOnly: true });
+
+		expect({
+			popped: userTexts(popped ? [popped] : []),
+			sent: sent(mock),
+			queued: agent.hasQueuedMessages(),
+			released: userTexts(released),
+		}).toEqual({ popped: [], sent: [["kept"]], queued: false, released: ["vetoed later"] });
+	});
+
+	it("a grouping predicate that breaks its contract by aborting and resetting gets nothing from before the reset delivered or requeued", async () => {
+		const { mock, agent } = readySetup();
+		const fresh = user("fresh");
+		let reentered = false;
+		agent.setQueuedMessageGrouping(() => {
+			if (!reentered) {
+				reentered = true;
+				abortThenReset(agent);
+				agent.followUp(fresh);
+			}
+			return false;
+		});
+		const { gate, claimed, released } = trackingGate();
+		agent.queuedMessageGate = gate;
+		agent.followUp(user("first"));
+		agent.followUp(user("second"));
+
+		await settled(agent.continue(undefined, { queuedOnly: true }));
+
+		expect({
+			sent: sent(mock),
+			queued: userTexts(agent.peekFollowUpQueue()),
+			claimed: userTexts([...claimed]),
+			released: userTexts(released),
+		}).toEqual({ sent: [], queued: ["fresh"], claimed: [], released: [] });
+	});
+
+	it("each acquisition is consumed by recording or released once, never both", async () => {
+		const { agent } = readySetup({ followUpMode: "all" });
+		const messages: AgentMessage[] = [user("first queued"), user("second queued")];
+		const acquired: AgentMessage[] = [];
+		const recorded: AgentMessage[] = [];
+		const released: AgentMessage[] = [];
+		agent.queuedMessageGate = {
+			claim: (_queue, candidates) => {
+				acquired.push(...candidates);
+				return [];
+			},
+			release: messages => released.push(...messages),
+		};
+		agent.subscribe(event => {
+			if (event.type === "message_end" && messages.includes(event.message)) recorded.push(event.message);
+		});
+		let resetWhileRecording = false;
+		agent.onQueueChange(() => {
+			if (resetWhileRecording || !agent.state.messages.includes(messages[0])) return;
+			resetWhileRecording = true;
+			abortThenReset(agent);
+		});
+		for (const message of messages) agent.followUp(message);
+
+		const outcome = await settled(agent.continue());
+
+		expect({
+			outcome,
+			resetWhileRecording,
+			acquired,
+			settlements: messages.map(message => [...recorded, ...released].filter(entry => entry === message).length),
+			queued: agent.hasQueuedMessages(),
+			undelivered: agent.peekUndeliveredQueuedMessages(),
+		}).toEqual({
+			outcome: "resolved",
+			resetWhileRecording: true,
+			acquired: messages,
+			settlements: [1, 1],
+			queued: false,
+			undelivered: [],
+		});
+	});
+
+	it("an abort and a reset during a run hide the taken input at once, release its claim once at the run's end, and requeue nothing", async () => {
+		const { agent, followUp, reached, release } = heldFollowUpRun();
+		const { gate, claimed, released } = trackingGate();
+		agent.queuedMessageGate = gate;
+		const running = agent.prompt("first");
+		await reached;
+		abortThenReset(agent);
+		try {
+			expect({
+				undelivered: agent.peekUndeliveredQueuedMessages(),
+				delivering: agent.peekDeliveringMessages(),
+				liveSteered: agent.peekLiveSteeredMessages(),
+				withdrawn: agent.withdrawUndeliveredQueuedMessages(),
+				released: [...released],
+			}).toEqual({
+				undelivered: [],
+				delivering: [],
+				liveSteered: [],
+				withdrawn: { steering: [], followUp: [] },
+				released: [],
+			});
+		} finally {
+			release();
+		}
+		const outcome = await settled(running);
+
+		expect({
+			outcome,
+			claimed: [...claimed],
+			released,
+			queues: queueView(agent),
+			recordedFollowUp: agent.state.messages.includes(followUp),
+		}).toEqual({
+			outcome: "resolved",
+			claimed: [],
+			released: [followUp],
+			queues: EMPTY_VIEW,
+			recordedFollowUp: false,
+		});
+		await agent.waitForIdle();
+	});
+
+	it("an old run's held claim and a successor's acquisition of the same message are settled each by its own run", async () => {
+		const followUp = user("follow-up");
+		const { agent } = followUpRun(followUp);
+		const held = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		let holding = false;
+		agent.addBeforeModelCallHook(async () => {
+			if (holding || agent.peekDeliveringMessages("followUp").length === 0) return;
+			holding = true;
+			held.resolve();
+			await resume.promise;
+		});
+		const { gate, released } = trackingGate();
+		agent.queuedMessageGate = gate;
+		const oldRun = agent.prompt("first");
+		await held.promise;
+		abortThenReset(agent);
+		agent.followUp(followUp);
+		const successorOutcome = await settled(agent.continue(undefined, { queuedOnly: true }));
+		try {
+			expect(released).toEqual([]);
+		} finally {
+			resume.resolve();
+		}
+		const oldOutcome = await settled(oldRun);
+
+		expect({
+			successorOutcome,
+			oldOutcome,
+			released,
+			recorded: occurrences(agent, followUp),
+			queues: queueView(agent),
+			undelivered: agent.peekUndeliveredQueuedMessages(),
+		}).toEqual({
+			successorOutcome: "resolved",
+			oldOutcome: "resolved",
+			released: [followUp],
+			recorded: 1,
+			queues: EMPTY_VIEW,
+			undelivered: [],
+		});
+	});
+
+	it("an old continuation owns input it acquires after a reset while a successor runs", async () => {
+		const { agent } = readySetup();
+		const oldDequeuing = Promise.withResolvers<void>();
+		const resumeOld = Promise.withResolvers<void>();
+		const successorPreparing = Promise.withResolvers<void>();
+		const resumeSuccessor = Promise.withResolvers<void>();
+		let heldDequeue = false;
+		agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (heldDequeue) return;
+			heldDequeue = true;
+			oldDequeuing.resolve();
+			await resumeOld.promise;
+		});
+		agent.addBeforeModelCallHook(async () => {
+			successorPreparing.resolve();
+			await resumeSuccessor.promise;
+		});
+		const { gate, claimed, released } = trackingGate();
+		agent.queuedMessageGate = gate;
+		agent.followUp(user("initial"));
+		const old = agent.continue();
+		await oldDequeuing.promise;
+		agent.reset();
+		const successor = agent.prompt("successor");
+		await successorPreparing.promise;
+		const fresh = user("fresh");
+		agent.followUp(fresh);
+		resumeOld.resolve();
+		const oldOutcome = await settled(old);
+
+		try {
+			expect({
+				oldOutcome,
+				claimed: [...claimed],
+				released,
+				followUp: agent.peekFollowUpQueue(),
+				delivering: agent.peekDeliveringMessages(),
+			}).toEqual({
+				oldOutcome: "resolved",
+				claimed: [],
+				released: [fresh],
+				followUp: [fresh],
+				delivering: [],
+			});
+		} finally {
+			agent.abort();
+			resumeSuccessor.resolve();
+			await successor;
+		}
+	});
+
+	it("withdrawing two current-generation acquisitions under different runs records neither released occurrence", async () => {
+		const { agent } = readySetup();
+		const m = user("shared");
+		const oldDequeuing = Promise.withResolvers<void>();
+		const resumeOld = Promise.withResolvers<void>();
+		const successorPreparing = Promise.withResolvers<void>();
+		const resumeSuccessor = Promise.withResolvers<void>();
+		const withdrawalChecked = Promise.withResolvers<void>();
+		const acquired: AgentMessage[] = [];
+		const released: AgentMessage[] = [];
+		const terminals: AgentMessage[][] = [];
+		let heldDequeue = false;
+		let withdrew = false;
+		let oldFinished = false;
+		let successorFinished = false;
+		agent.queuedMessageGate = {
+			claim: (_queue, messages) => {
+				acquired.push(...messages);
+				return [];
+			},
+			release: messages => released.push(...messages),
+		};
+		agent.subscribe(event => {
+			if (event.type === "agent_end") terminals.push([...event.messages]);
+		});
+		agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (heldDequeue) return;
+			heldDequeue = true;
+			oldDequeuing.resolve();
+			await resumeOld.promise;
+		});
+		agent.addBeforeModelCallHook(async () => {
+			successorPreparing.resolve();
+			await resumeSuccessor.promise;
+		});
+		agent.onQueueChange(() => {
+			if (withdrew || agent.peekDeliveringMessages("followUp").length !== 2) return;
+			withdrew = true;
+			const withdrawn = agent.withdrawUndeliveredQueuedMessages();
+			agent.abort();
+			try {
+				expect({
+					oldFinished,
+					successorFinished,
+					acquired,
+					withdrawn,
+					released,
+					delivering: agent.peekDeliveringMessages(),
+					recorded: occurrences(agent, m),
+				}).toEqual({
+					oldFinished: false,
+					successorFinished: false,
+					acquired: [m, m],
+					withdrawn: { steering: [], followUp: [m, m] },
+					released: [m, m],
+					delivering: [],
+					recorded: 0,
+				});
+				withdrawalChecked.resolve();
+			} catch (error) {
+				withdrawalChecked.reject(error);
+			}
+		});
+		agent.followUp(user("initial"));
+		const old = agent.continue().finally(() => {
+			oldFinished = true;
+		});
+		await oldDequeuing.promise;
+		agent.reset();
+		agent.followUp(m);
+		const successor = agent.continue().finally(() => {
+			successorFinished = true;
+		});
+		try {
+			await successorPreparing.promise;
+			agent.followUp(m);
+			resumeOld.resolve();
+			await withdrawalChecked.promise;
+			expect(await settled(old)).toBe("resolved");
+			expect({ successorFinished, released, recorded: occurrences(agent, m) }).toEqual({
+				successorFinished: false,
+				released: [m, m],
+				recorded: 0,
+			});
+			resumeSuccessor.resolve();
+			expect(await settled(successor)).toBe("resolved");
+			expect({
+				released,
+				recorded: occurrences(agent, m),
+				terminalOccurrences: terminals.flat().filter(message => message === m).length,
+				followUp: agent.peekFollowUpQueue(),
+			}).toEqual({ released: [m, m], recorded: 0, terminalOccurrences: 0, followUp: [] });
+		} finally {
+			agent.abort();
+			resumeOld.resolve();
+			resumeSuccessor.resolve();
+			await Promise.all([settled(old), settled(successor)]);
+		}
+	});
+
+	it.each([{ withdraw: true }, { withdraw: false }])(
+		"a recorded acquisition keeps its terminal position when a later acquisition is aborted (withdraw: $withdraw)",
+		async ({ withdraw }) => {
+			const m = user("shared");
+			const reached = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const acquired: AgentMessage[] = [];
+			const released: AgentMessage[] = [];
+			const recorded: AgentMessage[] = [];
+			const terminals: AgentMessage[][] = [];
+			const mock = createMockModel({
+				handler: () => {
+					if (mock.calls.length === 1) agent.followUp(m);
+					return { content: [`answer ${mock.calls.length}`] };
+				},
+			});
+			const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+			const ready = createAssistantMessage([{ type: "text", text: "ready" }]);
+			agent.replaceMessages([ready]);
+			agent.queuedMessageGate = {
+				claim: (_queue, messages) => {
+					acquired.push(...messages);
+					return [];
+				},
+				release: messages => released.push(...messages),
+			};
+			agent.subscribe(event => {
+				if (event.type === "message_end") recorded.push(event.message);
+				if (event.type === "agent_end") terminals.push([...event.messages]);
+			});
+			agent.addBeforeModelCallHook(async () => {
+				if (mock.calls.length !== 1) return;
+				reached.resolve();
+				await resume.promise;
+			});
+			agent.followUp(m);
+			const running = agent.continue();
+			try {
+				await reached.promise;
+				const withdrawn = withdraw ? agent.withdrawUndeliveredQueuedMessages() : undefined;
+				agent.abort();
+				expect({
+					acquired,
+					withdrawn,
+					released,
+					recorded: userTexts(agent.state.messages),
+					terminalMessages: terminals,
+					delivering: agent.peekDeliveringMessages(),
+				}).toEqual({
+					acquired: [m, m],
+					withdrawn: withdraw ? { steering: [], followUp: [m] } : undefined,
+					released: withdraw ? [m] : [],
+					recorded: ["shared"],
+					terminalMessages: [],
+					delivering: withdraw ? [] : [m],
+				});
+				resume.resolve();
+				expect(await settled(running)).toBe("resolved");
+				expect({
+					released,
+					transcript: occurrenceOrder(agent.state.messages, m),
+					terminalOrder: terminals.map(messages => occurrenceOrder(messages, m)),
+					recordedOccurrences: recorded.filter(message => message === m).length,
+					followUp: agent.peekFollowUpQueue(),
+					delivering: agent.peekDeliveringMessages(),
+				}).toEqual({
+					released: [m],
+					transcript: ["ready", "m", "answer 1", "aborted"],
+					terminalOrder: [["m", "answer 1", "aborted"]],
+					recordedOccurrences: 1,
+					followUp: withdraw ? [] : [m],
+					delivering: [],
+				});
+			} finally {
+				agent.abort();
+				resume.resolve();
+				await settled(running);
+			}
+		},
+	);
+
+	it("withdrawing a batch's later follow-up while its provider call aborts keeps it out of agent_end and the transcript", async () => {
+		const [kept, withdrawn] = [user("kept"), user("withdrawn")];
+		const aborted = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				await aborted.promise;
+				return { content: ["late answer"], delayMs: 60_000 };
+			},
+		});
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, followUpMode: "all" });
+		const ready = createAssistantMessage([{ type: "text", text: "ready" }]);
+		agent.replaceMessages([ready]);
+		const released: AgentMessage[] = [];
+		agent.queuedMessageGate = { claim: () => [], release: messages => released.push(...messages) };
+		const terminals: AgentMessage[][] = [];
+		agent.subscribe(event => {
+			if (event.type === "agent_end") terminals.push([...event.messages]);
+		});
+		let withdrew = false;
+		let returned: { steering: AgentMessage[]; followUp: AgentMessage[] } | undefined;
+		agent.onQueueChange(() => {
+			if (withdrew || !agent.state.messages.includes(kept)) return;
+			withdrew = true;
+			returned = agent.withdrawUndeliveredQueuedMessages();
+			agent.abort();
+			aborted.resolve();
+		});
+		agent.followUp(kept);
+		agent.followUp(withdrawn);
+
+		const outcome = await settled(agent.continue());
+
+		const reply = agent.state.messages.at(-1);
+		if (reply?.role !== "assistant") throw new Error(`expected the aborted reply last, got ${reply?.role}`);
+		expect({
+			outcome,
+			returned,
+			released,
+			stopReason: reply.stopReason,
+			transcript: agent.state.messages,
+			followUp: agent.peekFollowUpQueue(),
+		}).toEqual({
+			outcome: "resolved",
+			returned: { steering: [], followUp: [withdrawn] },
+			released: [withdrawn],
+			stopReason: "aborted",
+			transcript: [ready, kept, reply],
+			followUp: [],
+		});
+		expect(terminals).toEqual([[kept, reply]]);
 	});
 
 	it("releases a claimed batch that goes back to its queue undelivered", async () => {
