@@ -241,6 +241,11 @@ export class HistoryStorage {
 	#connected = false;
 	/** Prompts a damaged log replaced in history.db, until a repair succeeds and adds them back. */
 	#lost: SalvagedPrompt[] = [];
+	/**
+	 * Whether `#db` is an intact store that `#lost` still has to be added to. Never set on a damaged one: its
+	 * indexes can still list those prompts, so adding them would do nothing and drop them from `#lost`.
+	 */
+	#restorePending = false;
 	/** The file `#db` was opened on; another process's quarantine replaces the file behind `#dbPath`. */
 	#identity: SqliteFileIdentity = undefined;
 
@@ -376,6 +381,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		// before the checkpoint and before their statement is finalized, including
 		// in process.on("exit").
 		void this.#drain.flush();
+		if (this.#restorePending) this.#restore(this.#lost);
 		if (this.#lost.length > 0) this.#reopenRepaired();
 		if (!this.#connected) return;
 		checkpointWal(this.#db);
@@ -414,9 +420,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 			if (identity !== undefined && this.#identity !== undefined && identity !== this.#identity) {
 				this.#closeConnection();
 				this.#reopenUnrepaired();
-				if (this.#connected) this.#restore(this.#lost);
+				this.#restorePending = this.#connected;
 			}
 		}
+		if (this.#restorePending) this.#restore(this.#lost);
 		// A store left without a connection by a failed repair is repaired again, like a damaged one.
 		let error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
 		if (!this.#connected || isSqliteCorruptionError(error))
@@ -451,6 +458,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * repaired; the instance then reopens the store as it is, so recall keeps working.
 	 */
 	#reopenRepaired(): unknown {
+		this.#restorePending = false;
 		// Read first: closing the connection can write a damaged page of the log over a good one.
 		const rescued = rescuePrompts(this.#dbPath);
 		if (rescued) this.#lost = this.#lost.concat(rescued.lost);
@@ -980,23 +988,30 @@ ON CONFLICT(prompt) DO UPDATE SET
 		}
 	}
 
-	/** Adds the rescued `prompts` that the repaired store does not hold. */
+	/**
+	 * Adds the rescued `prompts` that the repaired store does not hold. On failure they wait in `#lost` for the
+	 * next write or quit.
+	 */
 	#restore(prompts: SalvagedPrompt[]): void {
-		this.#lost = [];
-		if (prompts.length === 0) return;
 		try {
-			const target = this.#db;
-			target.transaction(() => {
-				using insert = target.prepare(`
+			if (prompts.length > 0) {
+				const target = this.#db;
+				target.transaction(() => {
+					using insert = target.prepare(`
 INSERT INTO history (id, prompt, created_at, cwd, session_id, use_count)
 VALUES (CASE WHEN EXISTS (SELECT 1 FROM history WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5, ?6)
 ON CONFLICT(prompt) DO NOTHING
-				`);
-				for (const row of prompts) {
-					insert.run(row.id, row.prompt, row.created_at, row.cwd, row.session_id, row.use_count);
-				}
-			})();
+					`);
+					for (const row of prompts) {
+						insert.run(row.id, row.prompt, row.created_at, row.cwd, row.session_id, row.use_count);
+					}
+				})();
+			}
+			this.#lost = [];
+			this.#restorePending = false;
 		} catch (error) {
+			this.#lost = prompts;
+			this.#restorePending = true;
 			logger.error("HistoryStorage could not add rescued prompts back", { error: String(error) });
 		}
 	}

@@ -982,6 +982,65 @@ it("keeps prompts across a restart when omp quits after a repair that could not 
 	expect(reopened.search("delta", 10)).toHaveLength(1);
 });
 
+/** Fails the next attempt to add rescued prompts back, as a disk without room for them does. */
+function failNextRestore(): { failed: () => boolean } {
+	const prepare = Database.prototype.prepare;
+	let failed = false;
+	vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database, sql: string, ...rest: []) {
+		if (!failed && sql.includes("ON CONFLICT(prompt) DO NOTHING")) {
+			failed = true;
+			throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+		}
+		return prepare.call(this, sql, ...rest);
+	} as typeof prepare);
+	return { failed: () => failed };
+}
+
+it.each(["write", "quit"])("adds rescued prompts back on the next %s when the repair could not", async next => {
+	tempDir = TempDir.createSync("omp-history-wal-restore-failed-");
+	const dbPath = tempDir.join("history.db");
+	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history");
+	const restore = failNextRestore();
+	try {
+		await storage.add(trigger, "/p", "c");
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(restore.failed()).toBe(true);
+	expect(missingAlphas(storage)).not.toEqual([]);
+
+	let recalled = storage;
+	if (next === "write") await storage.add("written after space is freed", "/p", "c");
+	else {
+		HistoryStorage.close();
+		recalled = HistoryStorage.open(dbPath);
+	}
+	expect(missingAlphas(recalled)).toEqual([]);
+	expect(recalled.search("aardvark", 100)).toHaveLength(10);
+});
+
+it("keeps rescued prompts for the quit when a write succeeds on a store that is still damaged", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-unrepaired-write-");
+	const dbPath = tempDir.join("history.db");
+	const { storage, trigger } = await openWithDamageBeforeLatePrompts(dbPath, "history");
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	failMainFileCopy(dbPath);
+	try {
+		await storage.add(trigger, "/p", "c");
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toHaveLength(1);
+	await storage.add("aardvark on an intact page", "/p", "c");
+	expect(storage.search("intact page", 10)).toHaveLength(1);
+
+	HistoryStorage.close();
+	const reopened = HistoryStorage.open(dbPath);
+	expect(missingAlphas(reopened)).toEqual([]);
+	expect(reopened.search("aardvark", 100)).toHaveLength(11);
+});
+
 it("keeps prompts when a store with a damaged write-ahead log is copied but cannot be moved aside", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-damage-held-");
 	const dbPath = tempDir.join("history.db");
