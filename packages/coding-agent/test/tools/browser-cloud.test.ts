@@ -572,6 +572,27 @@ describe("cloud browser vendors", () => {
 		expect(await releaseCloudBrowserSessions()).toBe(0);
 	});
 
+	it("sends a release of its own at exit when the one already in flight fails", async () => {
+		const respond = Promise.withResolvers<void>();
+		let attempts = 0;
+		const vendor = fakeVendor({
+			"POST /browsers": { body: { session_id: "k13", cdp_ws_url: "wss://k/cdp" } },
+			"DELETE /browsers/k13": async () => {
+				if (++attempts > 1) return { status: 204 };
+				await respond.promise;
+				return { status: 503, body: { message: "try again later" } };
+			},
+		});
+		const session = await open("kernel", vendor);
+		const closing = session.release();
+		// omp exits while the last tab's close still waits for the vendor's answer.
+		const exiting = releaseCloudBrowserSessions();
+		respond.resolve();
+		await Promise.all([closing, exiting]);
+		expect(attempts).toBe(2);
+		expect(await releaseCloudBrowserSessions()).toBe(0);
+	});
+
 	it.each<[CloudBrowserProviderId, string, Reply, string]>([
 		["steel", "POST /v1/sessions", { body: { id: "f1" } }, "POST /v1/sessions/f1/release"],
 		["browserbase", "POST /v1/sessions", { body: { id: "f1" } }, "POST /v1/sessions/f1"],
@@ -709,7 +730,10 @@ describe("cloud browser selection", () => {
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
-describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
+// Only the tests that need a browser that answers are gated: a refused attach fails before any page exists.
+const itWithChromium = it.skipIf(!CHROMIUM_AVAILABLE);
+
+describe("browser tool on a cloud browser", () => {
 	let chromium: BrowserHandle | undefined;
 	const saved = { key: process.env.STEEL_API_KEY, base: process.env.STEEL_BASE_URL };
 	const OTHER_KEY = "sk-cloud-other-account";
@@ -804,6 +828,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 	}
 
 	beforeAll(async () => {
+		if (!CHROMIUM_AVAILABLE) return;
 		chromium = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 	});
 
@@ -821,55 +846,63 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 		if (chromium) await releaseBrowser(chromium, { kill: true });
 	});
 
-	it("opens a tab in the vendor session, hands its live view to the user only, and releases it on close", async () => {
-		const steel = startSteel(headless().wsEndpoint);
-		try {
-			const bus = new EventBus();
-			const shown: unknown[] = [];
-			bus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => shown.push(data));
-			const tool = session(bus);
-			const prelude = createBrowserPrelude(tool);
-			const opened = await prelude.invoke(
-				{ action: "open", name: "cloud", url: "about:blank", timeout: 20 },
-				{ session: tool, toolCallId: "cloud-open" },
-			);
-			const text = opened.content.map(part => ("text" in part ? part.text : "")).join("\n");
-			expect(text).toContain("Steel cloud browser (session sess-1)");
-			expect(text).toContain("The user has the Steel live view");
-			expect(text).not.toContain("https://app.steel.dev/sessions/sess-1/live");
-			expect(text).not.toContain(API_KEY);
-			expect(shown).toEqual([
-				{ tab: "cloud", vendor: "Steel", session: "sess-1", url: "https://app.steel.dev/sessions/sess-1/live" },
-			]);
-			expect(steel.released).toEqual([]);
+	itWithChromium(
+		"opens a tab in the vendor session, hands its live view to the user only, and releases it on close",
+		async () => {
+			const steel = startSteel(headless().wsEndpoint);
+			try {
+				const bus = new EventBus();
+				const shown: unknown[] = [];
+				bus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => shown.push(data));
+				const tool = session(bus);
+				const prelude = createBrowserPrelude(tool);
+				const opened = await prelude.invoke(
+					{ action: "open", name: "cloud", url: "about:blank", timeout: 20 },
+					{ session: tool, toolCallId: "cloud-open" },
+				);
+				const text = opened.content.map(part => ("text" in part ? part.text : "")).join("\n");
+				expect(text).toContain("Steel cloud browser (session sess-1)");
+				expect(text).toContain("The user has the Steel live view");
+				expect(text).not.toContain("https://app.steel.dev/sessions/sess-1/live");
+				expect(text).not.toContain(API_KEY);
+				expect(shown).toEqual([
+					{ tab: "cloud", vendor: "Steel", session: "sess-1", url: "https://app.steel.dev/sessions/sess-1/live" },
+				]);
+				expect(steel.released).toEqual([]);
 
-			await prelude.invoke({ action: "close", name: "cloud" }, { session: tool, toolCallId: "cloud-close" });
-			expect(steel.released).toEqual(["sess-1"]);
-		} finally {
-			steel.server.stop(true);
-		}
-	}, 30_000);
+				await prelude.invoke({ action: "close", name: "cloud" }, { session: tool, toolCallId: "cloud-close" });
+				expect(steel.released).toEqual(["sess-1"]);
+			} finally {
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
 
-	it("never hands one account's session to a caller with another key, or with none", async () => {
-		const steel = startSteel(headless().wsEndpoint, [API_KEY, OTHER_KEY]);
-		const kind = { kind: "cloud", provider: "steel" } as const;
-		const handles: BrowserHandle[] = [];
-		try {
-			handles.push(await acquireBrowser(kind, { cwd: "/tmp" }));
-			process.env.STEEL_API_KEY = OTHER_KEY;
-			handles.push(await acquireBrowser(kind, { cwd: "/tmp" }));
-			expect(handles[1]).not.toBe(handles[0]);
-			expect(steel.createdBy).toEqual([API_KEY, OTHER_KEY]);
-			delete process.env.STEEL_API_KEY;
-			const keyless = await acquireBrowser(kind, { cwd: "/tmp" }).catch((error: unknown) => error);
-			expect(keyless).toBeInstanceOf(ToolError);
-			expect(steel.createdBy).toHaveLength(2);
-		} finally {
-			for (const handle of handles) await releaseBrowser(handle, { kill: false });
-			steel.server.stop(true);
-		}
-		expect(steel.released.sort()).toEqual(["sess-1", "sess-2"]);
-	}, 30_000);
+	itWithChromium(
+		"never hands one account's session to a caller with another key, or with none",
+		async () => {
+			const steel = startSteel(headless().wsEndpoint, [API_KEY, OTHER_KEY]);
+			const kind = { kind: "cloud", provider: "steel" } as const;
+			const handles: BrowserHandle[] = [];
+			try {
+				handles.push(await acquireBrowser(kind, { cwd: "/tmp" }));
+				process.env.STEEL_API_KEY = OTHER_KEY;
+				handles.push(await acquireBrowser(kind, { cwd: "/tmp" }));
+				expect(handles[1]).not.toBe(handles[0]);
+				expect(steel.createdBy).toEqual([API_KEY, OTHER_KEY]);
+				delete process.env.STEEL_API_KEY;
+				const keyless = await acquireBrowser(kind, { cwd: "/tmp" }).catch((error: unknown) => error);
+				expect(keyless).toBeInstanceOf(ToolError);
+				expect(steel.createdBy).toHaveLength(2);
+			} finally {
+				for (const handle of handles) await releaseBrowser(handle, { kill: false });
+				steel.server.stop(true);
+			}
+			expect(steel.released.sort()).toEqual(["sess-1", "sess-2"]);
+		},
+		30_000,
+	);
 
 	it("releases the session when attaching to it fails, naming the session rather than its URL", async () => {
 		using refusing = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
@@ -922,20 +955,24 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 		}
 	}, 30_000);
 
-	it("keeps the session's CDP URL out of a tab worker's failed connection", async () => {
-		using gateway = startRefusingGateway(headless().wsEndpoint);
-		const steel = startSteel(`ws://127.0.0.1:${gateway.port}/session?token=tok-secret`);
-		try {
-			const tool = session();
-			const failure = await createBrowserPrelude(tool)
-				.invoke({ action: "open", name: "cloud-tab-refused", timeout: 20 }, { session: tool, toolCallId: "tab" })
-				.catch((error: unknown) => error);
-			expect(failure).toBeInstanceOf(Error);
-			const message = (failure as Error).message;
-			expect(message).not.toContain("tok-secret");
-			expect(message).toContain("Steel session sess-1");
-		} finally {
-			steel.server.stop(true);
-		}
-	}, 30_000);
+	itWithChromium(
+		"keeps the session's CDP URL out of a tab worker's failed connection",
+		async () => {
+			using gateway = startRefusingGateway(headless().wsEndpoint);
+			const steel = startSteel(`ws://127.0.0.1:${gateway.port}/session?token=tok-secret`);
+			try {
+				const tool = session();
+				const failure = await createBrowserPrelude(tool)
+					.invoke({ action: "open", name: "cloud-tab-refused", timeout: 20 }, { session: tool, toolCallId: "tab" })
+					.catch((error: unknown) => error);
+				expect(failure).toBeInstanceOf(Error);
+				const message = (failure as Error).message;
+				expect(message).not.toContain("tok-secret");
+				expect(message).toContain("Steel session sess-1");
+			} finally {
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
 });

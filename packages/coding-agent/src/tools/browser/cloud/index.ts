@@ -68,16 +68,24 @@ export interface OpenCloudSessionOptions {
 	pollIntervalMs?: number;
 }
 
-/** Releases of the sessions whose release has not been confirmed. */
-const unreleased = new Set<() => Promise<void>>();
+/** A vendor session omp has to release. */
+interface TrackedSession {
+	/** The release request in flight, if any. */
+	releasing?: Promise<void>;
+	/** Idempotent; joins the request in flight. */
+	release(): Promise<void>;
+}
+
+/** Sessions whose release has not been confirmed. */
+const unreleased = new Set<TrackedSession>();
 /** Creates still in flight: the vendor may bill a session before omp has its id. */
 const pendingCreates = new Set<Promise<void>>();
 /** Set when omp's exit begins: a create sent later could outlive the exit's wait and leave a session nobody releases. */
 let exiting = false;
 let cancelExitRelease: (() => void) | undefined;
-/** How long omp's exit waits to release sessions: a create's request timeout plus two releases' (a failed setup's own, then
- * the retry), with margin. */
-const EXIT_RELEASE_DEADLINE_MS = 55_000;
+/** How long omp's exit waits to release sessions: a create's request timeout (30 s) and a failed setup's own release (10 s),
+ * then a release already in flight and exit's own (10 s each), with margin. */
+const EXIT_RELEASE_DEADLINE_MS = 65_000;
 
 /**
  * The account `provider` sessions use: a stored credential for the provider id, else its environment variable, and
@@ -106,11 +114,10 @@ export async function resolveCloudCredential(
 /** Keep a session in {@link unreleased} until its release is confirmed; see `CloudSessionRequest.track`. */
 function trackSession(label: string, id: string, requestRelease: () => Promise<void>): () => Promise<void> {
 	let ended = false;
-	let releasing: Promise<void> | undefined;
 	const release = (): Promise<void> => {
 		if (ended) return Promise.resolve();
 		// Concurrent calls share one request; a failed one leaves the session for the next call or omp's exit.
-		releasing ??= (async () => {
+		session.releasing ??= (async () => {
 			try {
 				await requestRelease();
 				ended = true;
@@ -124,13 +131,14 @@ function trackSession(label: string, id: string, requestRelease: () => Promise<v
 					});
 				}
 			} finally {
-				if (ended) unreleased.delete(release);
-				releasing = undefined;
+				if (ended) unreleased.delete(session);
+				session.releasing = undefined;
 			}
 		})();
-		return releasing;
+		return session.releasing;
 	};
-	unreleased.add(release);
+	const session: TrackedSession = { release };
+	unreleased.add(session);
 	return release;
 }
 
@@ -204,6 +212,12 @@ export async function openCloudBrowserSession(
 export async function releaseCloudBrowserSessions(): Promise<number> {
 	await Promise.allSettled(pendingCreates);
 	const open = [...unreleased];
-	await Promise.all(open.map(release => release()));
+	await Promise.all(
+		open.map(async session => {
+			// A request sent earlier can still fail, so it does not count as exit's own attempt.
+			if (session.releasing) await session.releasing;
+			await session.release();
+		}),
+	);
 	return open.length;
 }
