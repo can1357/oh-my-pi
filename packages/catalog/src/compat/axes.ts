@@ -676,7 +676,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["always", "turn-end", "never"],
 	},
 	/**
-	 * Which provider session an automatic handoff between turns runs on.
+	 * Which provider session a blocking threshold handoff between turns runs on.
 	 * "fork" (default): its own `:side:` session.
 	 * "live": the conversation's own session id, reading its warm prefix. Declares
 	 * that the host treats each request's `context` as the truth: when it no longer
