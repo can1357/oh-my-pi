@@ -15,6 +15,7 @@ import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
@@ -105,6 +106,8 @@ export interface MessageFaceEnv {
 	readonly fleet?: FleetView;
 	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
 	readonly tangents?: TangentView;
+	/** The current view's local obfuscator, when available: names the secrets a message holds placeholders of. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -210,7 +213,7 @@ function customFace(
 		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.
 		if (shownInAsideCard(message)) return undefined;
 		const content = message.content;
-		return { face: () => <BtwToMain content={content} /> };
+		return { face: () => <BtwToMain content={content} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
