@@ -4,7 +4,7 @@
 
 ### Added
 
-- Push-to-talk and the composer microphone button in a remote Tern pane can record from the device you are using, once you enable Remote dictation in that device’s Tern settings under Agents › Chat
+- Push-to-talk and the composer microphone button in a remote Tern pane can record from the device you are using, once you enable Remote dictation in that device’s Tern settings under Agents › Chat ([#24082](https://github.com/can1357/oh-my-pi/pull/24082) by [@Xytronix](https://github.com/Xytronix))
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
 ## [19.8.12] - 2026-12-23
