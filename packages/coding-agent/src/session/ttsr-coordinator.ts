@@ -37,7 +37,7 @@ import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { t
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
-import { fileOrder, findsTargets } from "../tools/earlier-calls";
+import { everyCall, fileOrder, findsTargets } from "../tools/earlier-calls";
 import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
@@ -818,13 +818,14 @@ export class TtsrCoordinator {
 	 * result, or none to run it, and whether any gate rule covered the call at all. The call keeps the
 	 * name the model called the tool by, which rule scopes name; a call without one (bridged from an
 	 * eval cell, which reaches a tool by either name) matches scopes naming the tool or its wire name.
-	 * A rule with a `command` is probed by running it instead of asking the judge, once per call. When
+	 * A rule with a `command` is probed by running it instead of asking the judge, once per call and only
+	 * after every earlier call of its batch, since the command may read anything they change. When
 	 * the judge or a probe is off, fails, outlasts `ttsr.gateTimeoutMs`, answers no probability in 0..1
 	 * or (judge) can read only part of the call, each rule's `onJudgeError` decides. Rejects when
 	 * `signal` aborts the gate at any point: an aborted call is neither refused nor run. A call that
 	 * finds its files on disk is judged after the earlier calls of its batch it runs after, on the files
 	 * it would write as well as the paths it names, and is handed those files to write no other; neither
-	 * that wait nor finding the files is timed.
+	 * that wait, nor a probe's, nor finding the files is timed.
 	 */
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
@@ -861,18 +862,39 @@ export class TtsrCoordinator {
 		};
 		const settings = this.#host.settings;
 		// Read from the operator layers only; a project layer does not set the gate's wait.
-		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
-		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		const timeoutMs = gateTimeoutMs(settings.grantAuthority?.() ?? settings);
+		const startDeadline = (): AbortSignal => {
+			const timeout = AbortSignal.timeout(timeoutMs);
+			return signal ? AbortSignal.any([signal, timeout]) : timeout;
+		};
+		const deadline = startDeadline();
 		const outputs = this.#inspector
 			.gateOutputs(toolCall, call.tool, call.judgmentArgs)
 			.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText));
 		const writes = [...new Set(outputs.flatMap(({ written }) => written ?? []))];
+		let decided = false;
+		const runProbe = async (rule: Rule, command: string): Promise<ProbeVerdict> => {
+			let probeDeadline = deadline;
+			const earlier = deadline.aborted ? undefined : call.earlier?.(everyCall);
+			if (earlier) {
+				try {
+					await earlier;
+				} catch {
+					// The call was aborted, which rejects the gate below.
+					return "failed";
+				}
+				// Another rule refused the call meanwhile: nothing reads this verdict.
+				if (decided) return "failed";
+				probeDeadline = startDeadline();
+			}
+			const cwd = this.#host.sessionManager.getCwd();
+			return runGateProbe(rule, command, toolCall, cwd, settings, writes, probeDeadline);
+		};
 		const probes = new Map<Rule, Promise<ProbeVerdict>>();
 		const probe: GateProbe = (rule, command) => {
 			let verdict = probes.get(rule);
 			if (!verdict) {
-				const cwd = this.#host.sessionManager.getCwd();
-				verdict = runGateProbe(rule, command, toolCall, cwd, settings, writes, deadline);
+				verdict = runProbe(rule, command);
 				probes.set(rule, verdict);
 			}
 			return verdict;
@@ -880,6 +902,7 @@ export class TtsrCoordinator {
 		const verdicts = await Promise.all(
 			outputs.map(output => this.#gateOutput(manager, output, probe, signal, deadline, toolAliases)),
 		);
+		decided = true;
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
 		// between still rejects.
 		signal?.throwIfAborted();
@@ -961,7 +984,7 @@ export class TtsrCoordinator {
 	): Promise<OutputVerdict | undefined> {
 		if (candidates.length === 0) return undefined;
 		const asked = candidates.filter((candidate): candidate is JudgedCandidate => !("command" in candidate));
-		// Started before the judge is asked, so both share the deadline.
+		// Started before the judge is asked, so neither waits for the other.
 		const probeVerdicts = candidates.map(candidate =>
 			"command" in candidate ? probe(candidate.rule, candidate.command) : undefined,
 		);

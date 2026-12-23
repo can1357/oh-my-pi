@@ -2,13 +2,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentEvent, AgentTool, BeforeToolCallContext } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	type AgentEvent,
+	type AgentTool,
+	type AgentToolContext,
+	type BeforeToolCallContext,
+	type EarlierToolCall,
+} from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Process } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
 const DELETES = "Does the command delete files outside the project?";
@@ -251,5 +267,126 @@ describe("TTSR gate command probes", () => {
 
 		expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" })).toEqual({ covered: true });
 		expect(fs.readFileSync(path.join(dir, "shell-args"), "utf8").trim()).toMatch(/-c exit 9$/);
+	});
+
+	it.each(["write", "exec"] as const)(
+		"[probe-13] probes a call on what an earlier %s call of its message leaves",
+		async effect => {
+			const authStorage = createInMemoryAuthStorage();
+			for (const provider of ["anthropic", "mock"]) authStorage.keys.setRuntime(provider, "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			const settings = Settings.isolated({ "compaction.enabled": false, "tools.approvalMode": "yolo" });
+			const sessionManager = SessionManager.inMemory(dir);
+			const extensionRunner = new ExtensionRunner(
+				[],
+				new ExtensionRuntime(),
+				dir,
+				sessionManager,
+				modelRegistry,
+				undefined,
+				settings,
+			);
+			// Settles once the push either waits for the earlier call or, its probe not having waited, runs.
+			const pushReached = Promise.withResolvers<void>();
+			const push = vi.fn(async () => {
+				pushReached.resolve();
+				return { content: [{ type: "text", text: "pushed" }] };
+			});
+			const parameters = { type: "object", properties: {} };
+			const create = {
+				name: "create",
+				label: "Create",
+				description: "Creates config.env",
+				parameters,
+				effect,
+				execute: async () => {
+					await pushReached.promise;
+					fs.writeFileSync(path.join(dir, "config.env"), "secret");
+					return { content: [{ type: "text", text: "created" }] };
+				},
+			} as unknown as AgentTool;
+			const pushing = { ...bash, parameters, execute: push } as unknown as AgentTool;
+			const tools = [create, pushing].map(tool => new ExtensionToolWrapper(tool, extensionRunner) as AgentTool);
+			const ttsrManager = new TtsrManager({});
+			ttsrManager.addRule(
+				probeRule("no-secrets", "[ ! -e config.env ]", {
+					condition: ["git push"],
+					onJudgeError: "block",
+				}),
+			);
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [
+							{ type: "toolCall", id: "create-1", name: "create", arguments: {} },
+							{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "git push" } },
+						],
+					},
+					{ content: ["Done"] },
+				],
+			});
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				getToolContext: toolCall => {
+					const observed = toolCall && {
+						...toolCall,
+						earlierSettled: (matches: (call: EarlierToolCall) => boolean) => {
+							const settled = toolCall.earlierSettled?.(matches);
+							if (settled) pushReached.resolve();
+							return settled;
+						},
+					};
+					return { settings, autoApprove: true, toolCall: observed } as AgentToolContext;
+				},
+				initialState: { model: mock.model, systemPrompt: ["Test"], tools },
+				streamFn: mock.stream,
+				convertToLlm,
+			});
+			const session = new AgentSession({
+				agent,
+				sessionManager,
+				settings,
+				modelRegistry,
+				extensionRunner,
+				toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+				ttsrManager,
+				autoApprove: true,
+			});
+			try {
+				await session.prompt("Create the config, then push.");
+				await session.waitForIdle();
+				const result = agent.state.messages.find(
+					message => message.role === "toolResult" && message.toolCallId === "bash-1",
+				);
+
+				expect(push).not.toHaveBeenCalled();
+				expect(JSON.stringify(result)).toContain("no-secrets guidance");
+			} finally {
+				await session.dispose();
+				authStorage.close();
+			}
+		},
+	);
+
+	it("[probe-14] starts a probe's timeout only once the earlier calls have finished", async () => {
+		const timeouts: AbortController[] = [];
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+			const timeout = new AbortController();
+			timeouts.push(timeout);
+			return timeout.signal;
+		});
+		const { coordinator } = probeSetup(
+			[probeRule("no-rm", "[ -e built ]", { onJudgeError: "block" })],
+			Settings.isolated(),
+		);
+		// Every timeout already running expires while the earlier call does.
+		const earlier = async () => {
+			for (const timeout of timeouts) timeout.abort();
+			fs.writeFileSync(path.join(dir, "built"), "");
+		};
+
+		expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1", earlier })).toEqual({
+			covered: true,
+		});
 	});
 });
