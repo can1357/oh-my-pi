@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Discovered `openai-models-list` models take the endpoint's `min_prompt_price` and `min_completion_price` as their cost instead of zero ([#13418](https://github.com/can1357/oh-my-pi/issues/13418), [#20408](https://github.com/can1357/oh-my-pi/pull/20408) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
