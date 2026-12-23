@@ -36,6 +36,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { ASK_CONSENT_ENTRY, type AskConsent } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
@@ -47,10 +48,12 @@ import {
 	ToolGuard,
 	type ToolGuardHost,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
+import { toolSession } from "../helpers/ucodingagen7";
 
 type Probabilities = Partial<Record<string, number>>;
 
@@ -597,6 +600,31 @@ describe("tool guard", () => {
 		}
 		expect(judge.requests).toHaveLength(4);
 		expect(needsJudgement({ toolName: "bash", tier: "exec", args: { command: "true" } }, cwd)).toBe(true);
+	});
+
+	it("never judges the built-in write and edit of a `local://` artifact, at the tier approval resolves", async () => {
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard, settings } = guardWith(judge);
+		const session = toolSession(cwd, { settings });
+		const check = (built: AgentTool, args: Record<string, unknown>) => {
+			const decision = typeof built.approval === "function" ? built.approval(args) : built.approval;
+			const tier = typeof decision === "string" ? decision : decision!.tier;
+			return guard.check(built, args, tier);
+		};
+		const writer = new WriteTool(session) as AgentTool;
+		const editor = new EditTool(session, "replace") as AgentTool;
+		const edit = (file: string) => ({ path: file, old_string: "a", new_string: "b" });
+
+		// Longer than the judge can be shown, and often enough in a row to stop a run.
+		const content = "x".repeat(30_000);
+		for (let i = 0; i < 4; i++) expect(await check(writer, { path: "local://PLAN.md", content })).toBeUndefined();
+		expect(await check(editor, edit("local://PLAN.md"))).toBeUndefined();
+		expect(judge.requests).toHaveLength(0);
+		expect(stops).toEqual([]);
+
+		// A message to another agent needs no approval either, but it leaves the session; so does a file outside it.
+		expect(await check(writer, { path: "agent://Scout", content: "hi" })).toContain("`destroys_data`");
+		expect(await check(editor, edit(path.join(os.homedir(), "notes.md")))).toContain("`destroys_data`");
 	});
 
 	it("judges a write-tier tool that names no targets, whatever its name", async () => {

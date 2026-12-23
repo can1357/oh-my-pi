@@ -111,6 +111,8 @@ const CONSENT_CHARS = 1000;
  * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
  */
 const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
+/** Built-in tools that write the files they name whatever tier approval gives them: a `local://` write is `read` tier. */
+const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
  * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
  * `mcp://`) leaves it, and `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters).
@@ -300,7 +302,8 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
 		return namesRemoteUrl(call.args) || pathLeavesMachine(call.toolName, call.args, cwd);
 	}
-	if (call.tier === "write" && !call.extension) {
+	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
+	if (writes && !call.extension) {
 		const targets = call.targets ?? [];
 		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
 	}
