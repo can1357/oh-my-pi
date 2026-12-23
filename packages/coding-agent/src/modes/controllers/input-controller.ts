@@ -2844,7 +2844,11 @@ export class InputController {
 					}
 					continue;
 				}
-				if (this.ctx.queuedStepsOrigin || this.ctx.isKnownSlashCommand(item.text)) {
+				if (
+					this.ctx.queuedStepsOrigin ||
+					this.ctx.isKnownSlashCommand(item.text) ||
+					isKnownSkillCommand(this.ctx, item.text, item.richText)
+				) {
 					// A command applies when the run yields, never as prose: it and every later step wait
 					// in list order, each prompt among them running as its own turn.
 					this.ctx.queuedStepsOrigin ??= origin;

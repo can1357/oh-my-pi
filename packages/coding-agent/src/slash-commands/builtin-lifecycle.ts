@@ -49,6 +49,13 @@ import type {
 	TuiSlashCommandRuntime,
 } from "./types";
 
+/** `/resume` arguments that open the picker of another agent's sessions. */
+const FOREIGN_RESUME_SOURCES: ReadonlyMap<string, "claude" | "codex" | "agy"> = new Map([
+	["@claude", "claude"],
+	["@codex", "codex"],
+	["@agy", "agy"],
+]);
+
 function parseCompactionCommand(command: ParsedSlashCommand): ParsedCompactArgs | { error: string } {
 	return command.name === "handoff"
 		? { mode: "handoff", instructions: command.args || undefined }
@@ -672,7 +679,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 	},
 	{
 		name: "resume",
-		opensPicker: true,
+		opensPicker: args => !args || FOREIGN_RESUME_SOURCES.has(args),
 		icon: "history",
 		description: "Resume a different session",
 		inlineHint: "[session id|@claude|@codex|@agy]",
@@ -681,8 +688,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			clearSubmittedText(runtime);
 			const ctx = runtime.ctx;
 			const sessionArg = command.args.trim();
-			if (sessionArg === "@claude" || sessionArg === "@codex" || sessionArg === "@agy") {
-				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : sessionArg === "@codex" ? "codex" : "agy");
+			const foreignSource = FOREIGN_RESUME_SOURCES.get(sessionArg);
+			if (foreignSource) {
+				ctx.showSessionSelector(foreignSource);
 				return;
 			}
 			if (!sessionArg) {
@@ -700,7 +708,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				return commandConsumed({ failed: true });
 			}
 			try {
-				await ctx.handleResumeSession(target.session.path, { continuation: target.continuation });
+				const resumed = await ctx.handleResumeSession(target.session.path, { continuation: target.continuation });
+				if (!resumed) return commandConsumed({ failed: true });
 			} catch (error) {
 				// The picker reports a failed switch itself; `/resume <id>` has no picker.
 				ctx.showError(error instanceof Error ? error.message : String(error));

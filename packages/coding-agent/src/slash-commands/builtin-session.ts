@@ -178,6 +178,10 @@ function jobsKillReply(arg: string, session: AgentSession): string {
 		: `Could not cancel background job ${safeTarget}.`;
 }
 
+function isOAuthProvider(id: string): boolean {
+	return getOAuthProviders().some(provider => provider.id === id);
+}
+
 /** `/session pin [account]`: list the current provider's stored OAuth accounts, or pin the one `arg` names. */
 async function sessionPinReply(arg: string, session: AgentSession): Promise<string> {
 	if (session.isStreaming) return "Cannot pin an account while the session is streaming.";
@@ -838,7 +842,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "login",
-		opensPicker: true,
+		// A provider id starts its sign-in; anything else is a pasted redirect URL.
+		opensPicker: args => !args || isOAuthProvider(args),
 		icon: "signIn",
 		description: "Login with OAuth provider",
 		inlineHint: "[provider|redirect URL]",
@@ -850,7 +855,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear((ctx, command) => {
 			const manualInput = ctx.oauthManualInput;
 			const args = command.args.trim();
-			const provider = args ? getOAuthProviders().find(candidate => candidate.id === args) : undefined;
+			const provider = isOAuthProvider(args) ? args : undefined;
 			if (args && !provider) {
 				// Not a provider id: a pasted redirect URL for the pending login.
 				if (manualInput.submit(args)) ctx.showStatus("OAuth callback received; completing login…");
@@ -862,13 +867,13 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showWarning(
 					`OAuth login already in progress${pending ? ` for ${pending}` : ""}. Paste the redirect URL with /login <url>.`,
 				);
-			} else if (provider) void ctx.showOAuthSelector("login", provider.id);
+			} else if (provider) void ctx.showOAuthSelector("login", provider);
 			else void ctx.showOAuthSelector("login");
 		}),
 	},
 	{
 		name: "logout",
-		opensPicker: true,
+		opensPicker: args => !args || isOAuthProvider(args),
 		icon: "signOut",
 		description: "Logout from OAuth provider",
 		inlineHint: "[provider]",
@@ -876,7 +881,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear((ctx, command) => {
 			const providerId = command.args.trim();
 			if (!providerId) void ctx.showOAuthSelector("logout");
-			else if (getOAuthProviders().some(provider => provider.id === providerId)) {
+			else if (isOAuthProvider(providerId)) {
 				void ctx.showOAuthSelector("logout", providerId);
 			} else ctx.showWarning(`Unknown OAuth provider: ${providerId}`);
 		}),

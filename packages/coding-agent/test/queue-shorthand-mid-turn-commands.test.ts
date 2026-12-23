@@ -635,6 +635,116 @@ describe("queue shorthand sent while a turn streams", () => {
 		expect(composer.text()).toBe("=>\n1. /model\n2. ITEM THREE");
 	});
 
+	it("stops the list when a step compacts first and its turn then ends in a provider error", async () => {
+		const { mock, events, composer, live, queueMidTurn, finishTurn, setApiKey, failNextModelCall } = await setup();
+		failNextModelCall();
+		// As pre-prompt compaction does: a shorter transcript replaces the messages while the step's turn sets up.
+		setApiKey(async () => {
+			setApiKey(async () => "test-key");
+			live.replaceMessagesFromSessionContext([]);
+			return "test-key";
+		});
+
+		await queueMidTurn("=>\n1. /goal ship it\n2. ITEM TWO\n3. /note dependent\n4. ITEM FOUR");
+		await finishTurn();
+
+		expect(requestedPrompts(mock)).toEqual(["ITEM TWO"]);
+		expect(events).toEqual(["goal ship it streaming=false"]);
+		expect(composer.text()).toBe("=>\n1. /note dependent\n2. ITEM FOUR");
+	});
+
+	it.each(["/model no-such-model", "/switch no-such-model", "/effort no-such-level", "/force:no-such-tool"])(
+		"stops the list at a held %s",
+		async command => {
+			const { mock, ctx, composer, live, showError, queueMidTurn, finishTurn } = await setup();
+			Object.assign(ctx, { settings: live.settings });
+
+			await queueMidTurn(`=>\n1. ${command}\n2. ITEM TWO`);
+			await finishTurn();
+
+			expect(showError).toHaveBeenCalled();
+			expect(requestedPrompts(mock)).toEqual([]);
+			expect(composer.text()).toBe(`=>\n1. ${command}\n2. ITEM TWO`);
+		},
+	);
+
+	it("stops the list at a held /model whose switch fails", async () => {
+		const { mock, ctx, composer, live, queueMidTurn, finishTurn } = await setup();
+		const model = live.modelRegistry.getAll()[0]!;
+		const switchSessionModel = vi.fn(async () => false);
+		Object.assign(ctx, { settings: live.settings, switchSessionModel });
+
+		await queueMidTurn(`=>\n1. /model ${model.provider}/${model.id}\n2. ITEM TWO`);
+		await finishTurn();
+
+		expect(switchSessionModel).toHaveBeenCalledTimes(1);
+		expect(requestedPrompts(mock)).toEqual([]);
+		expect(composer.text()).toBe(`=>\n1. /model ${model.provider}/${model.id}\n2. ITEM TWO`);
+	});
+
+	it("stops the list at a held /resume whose switch is cancelled", async () => {
+		const { mock, ctx, composer, live, queueMidTurn, finishTurn } = await setup();
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "queue-resume-"));
+		try {
+			const id = "019ed676-0000-7000-8000-000000000000";
+			const cwd = live.sessionManager.getCwd();
+			const header = { type: "session", id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+			await Bun.write(path.join(dir, `2026-01-01T00-00-00-000Z_${id}.jsonl`), `${JSON.stringify(header)}\n`);
+			vi.spyOn(live.sessionManager, "getSessionDir").mockReturnValue(dir);
+			const handleResumeSession = vi.fn(async () => false);
+			Object.assign(ctx, { handleResumeSession });
+
+			await queueMidTurn(`=>\n1. /resume ${id}\n2. ITEM TWO`);
+			await finishTurn();
+
+			expect(handleResumeSession).toHaveBeenCalledTimes(1);
+			expect(requestedPrompts(mock)).toEqual([]);
+			expect(composer.text()).toBe(`=>\n1. /resume ${id}\n2. ITEM TWO`);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["/resume @claude", "/login anthropic", "/logout anthropic", "/marketplace install"])(
+		"returns a held %s, whose argument still opens a picker, and the steps after it",
+		async command => {
+			const { mock, events, ctx, composer, queueMidTurn, finishTurn } = await setup();
+			const open = async () => void events.push("picker");
+			Object.assign(ctx, {
+				showSessionSelector: open,
+				showOAuthSelector: open,
+				showPluginSelector: open,
+				oauthManualInput: { hasPending: () => false },
+			});
+
+			await queueMidTurn(`=>\n1. ${command}\n2. ITEM TWO`);
+			await finishTurn();
+
+			expect(events).toEqual([]);
+			expect(requestedPrompts(mock)).toEqual([]);
+			expect(composer.text()).toBe(`=>\n1. ${command}\n2. ITEM TWO`);
+		},
+	);
+
+	it("invokes a skill listed first instead of sending its command as text", async () => {
+		const { mock, events, skillCommands, queueMidTurn, finishTurn } = await setup();
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "queue-skill-"));
+		try {
+			const filePath = path.join(dir, "SKILL.md");
+			await Bun.write(filePath, "---\nname: setup\ndescription: Setup\n---\nSet things up.\n");
+			skillCommands.set("skill:setup", { name: "setup", filePath, baseDir: dir } as Skill);
+
+			await queueMidTurn("=>\n1. /skill:setup now\n2. /note after");
+			await finishTurn();
+
+			expect(requestedPrompts(mock)).toHaveLength(1);
+			expect(requestedPrompts(mock)[0]).toContain("Set things up.");
+			expect(events).toEqual(["note after streaming=false"]);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("returns the rest of the list on Esc while a held step's command runs after the turn ended", async () => {
 		const { mock, events, ctx, input, composer, queueMidTurn, finishTurn, holdGoal } = await setup();
 		// Nothing else owns Esc: no side panel, report, ask or async wait.

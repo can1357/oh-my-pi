@@ -968,12 +968,16 @@ export class SelectorController {
 	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
 	 * applies the resolved model without persisting it, like a pick in the alt+p picker.
 	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
-	 * Failures surface as status errors.
+	 * Failures surface as status errors and return `false`.
 	 */
-	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
+	async switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+	): Promise<boolean> {
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
-			return;
+			return false;
 		}
 		try {
 			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
@@ -981,8 +985,10 @@ export class SelectorController {
 				this.ctx.session.setModelSpeed(speed);
 				this.ctx.statusLine.refresh();
 			}
+			return true;
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			return false;
 		}
 	}
 

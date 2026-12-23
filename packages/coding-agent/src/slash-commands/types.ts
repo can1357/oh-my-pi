@@ -139,8 +139,11 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	inline?: true;
 	/** Only reads state: a bare invocation in a `=>` list sent mid-turn runs at once instead of at the yield. */
 	readOnly?: true;
-	/** A bare invocation opens a picker and returns before the choice: a held `=>` list step refuses it. */
-	opensPicker?: true;
+	/**
+	 * A bare invocation (`true`), or one with the arguments it accepts, opens a picker or sign-in and returns
+	 * before the choice: a held `=>` list step refuses it.
+	 */
+	opensPicker?: true | ((args: string) => boolean);
 	/** Inline choices not supplied by `subcommands[].inline` (e.g. live reasoning levels). */
 	inlineArgumentCompleter?: (runtime: TuiSlashCommandRuntime) => (prefix: string) => AutocompleteItem[] | null;
 	/** ACP-specific override for `description` in `available_commands_update`. */

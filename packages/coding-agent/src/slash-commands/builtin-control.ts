@@ -123,7 +123,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (!toolName) {
 				runtime.ctx.showError("Usage: /force:<tool-name> [prompt]");
 				clearSubmittedText(runtime);
-				return;
+				return commandConsumed({ failed: true });
 			}
 
 			try {
@@ -132,13 +132,13 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			} catch (error) {
 				runtime.ctx.showError(errorMessage(error));
 				clearSubmittedText(runtime);
-				return;
+				return commandConsumed({ failed: true });
 			}
 
 			clearSubmittedText(runtime);
 
 			// If a prompt was provided, pass it through as input
-			if (prompt) return { prompt };
+			return prompt ? { prompt } : commandConsumed();
 		},
 	},
 	{

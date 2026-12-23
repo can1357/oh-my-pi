@@ -1653,8 +1653,12 @@ export class UiHelpers {
 		if (step) {
 			// A picker returns before the choice, so the next step would run on the old model or session.
 			const parsed = parseSlashCommand(text);
-			if (parsed && !parsed.args && lookupBuiltinSlashCommand(parsed.name)?.opensPicker) {
-				throw new Error(`/${parsed.name} opens a picker; run it from the editor`);
+			const opensPicker = parsed && lookupBuiltinSlashCommand(parsed.name)?.opensPicker;
+			if (
+				parsed &&
+				(typeof opensPicker === "function" ? opensPicker(parsed.args.trim()) : opensPicker && !parsed.args)
+			) {
+				throw new Error(`${parsed.text} opens a picker; run it from the editor`);
 			}
 		}
 		// A session reset the step's own command makes (`/new`, `/resume <id>`) keeps the rest of the list.

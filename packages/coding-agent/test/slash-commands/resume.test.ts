@@ -56,7 +56,7 @@ async function writeContinuation(parentId: string, id: string, sessionDir: strin
 async function resume(argument: string, cwd = tempDir, sessionDir = tempDir) {
 	const h = tuiSlash({
 		showSessionSelector: vi.fn(),
-		handleResumeSession: vi.fn(async () => {}),
+		handleResumeSession: vi.fn(async () => true),
 		sessionManager: { getCwd: () => cwd, getSessionDir: () => sessionDir },
 	});
 	expect(await h.run(`/resume${argument}`)).toBe(true);

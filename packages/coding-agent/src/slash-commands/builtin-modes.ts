@@ -41,7 +41,7 @@ import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { parseSubcommand, usage } from "./helpers/parse";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
@@ -87,19 +87,20 @@ function resolveModelSwitch(selector: string, session: AgentSession, settings: S
 }
 
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
-async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
+async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<SlashCommandResult> {
 	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
 	if (!model) {
 		ctx.showError(`Unknown model: ${selector}`);
-		return;
+		return commandConsumed({ failed: true });
 	}
 	const speedError = speed && modelSpeedError(model, speed);
 	if (speedError) {
 		ctx.showError(speedError);
-		return;
+		return commandConsumed({ failed: true });
 	}
 	if (warning) ctx.showStatus(warning);
-	await ctx.switchSessionModel(model, thinkingLevel, speed);
+	const switched = await ctx.switchSessionModel(model, thinkingLevel, speed);
+	return commandConsumed({ failed: !switched });
 }
 
 type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
@@ -542,8 +543,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
 			const selector = command.args.trim();
-			if (selector) await switchModelTui(selector, runtime.ctx);
-			else runtime.ctx.showModelSelector();
+			if (selector) return switchModelTui(selector, runtime.ctx);
+			runtime.ctx.showModelSelector();
 		},
 	},
 	{
@@ -579,8 +580,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
 			const selector = command.args.trim();
-			if (selector) await switchModelTui(selector, runtime.ctx);
-			else runtime.ctx.showModelSelector({ temporaryOnly: true });
+			if (selector) return switchModelTui(selector, runtime.ctx);
+			runtime.ctx.showModelSelector({ temporaryOnly: true });
 		},
 	},
 	speedToggle("fast", "Toggle fast service (priority tier)"),
@@ -912,7 +913,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const resolved = resolveThinkingArgument(session, command.args);
 			if ("error" in resolved) {
 				ctx.showError(resolved.error);
-				return;
+				return commandConsumed({ failed: true });
 			}
 			// thinking_level_changed refreshes the status line and editor border.
 			session.setThinkingLevel(resolved.level);

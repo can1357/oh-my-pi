@@ -13,7 +13,7 @@ const harness = () =>
 		settings: Settings.isolated(),
 		session: { scopedModels: [], modelRegistry: { getAll: () => MODELS, getAvailable: () => MODELS } },
 		showModelSelector: vi.fn(),
-		switchSessionModel: vi.fn(async () => {}),
+		switchSessionModel: vi.fn(async () => true),
 	});
 
 describe("/model and /switch slash commands", () => {

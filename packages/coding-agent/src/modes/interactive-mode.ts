@@ -8083,7 +8083,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
+	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<boolean> {
 		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed);
 	}
 
@@ -8111,8 +8111,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.#selectorController.showSessionSelector(source);
 	}
 
-	async handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void> {
-		await this.#selectorController.handleResumeSession(sessionPath, options);
+	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<boolean> {
+		return this.#selectorController.handleResumeSession(sessionPath, options);
 	}
 
 	handleSessionDeleteCommand(): Promise<void> {
