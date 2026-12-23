@@ -927,6 +927,7 @@ function resolveAnthropicPolicy(
 		disableStrictTools: rejectsStrictTools,
 		// Present as a key so models.yml `compat` can set it; unset unless detected.
 		bedrockMessagesApi: bedrockMessagesApi || undefined,
+		supportsSafeguards: undefined,
 		disableAdaptiveThinking: false,
 		allowAnthropicHeaderOverrides: false,
 		supportsEagerToolInputStreaming: official,

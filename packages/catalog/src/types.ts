@@ -774,6 +774,12 @@ export interface AnthropicCompat {
 	disableAdaptiveThinking?: boolean;
 	/** Whether tools may include Anthropic's per-tool eager_input_streaming flag. Default: true for the canonical Anthropic API. */
 	supportsEagerToolInputStreaming?: boolean;
+	/**
+	 * Whether the endpoint runs Anthropic's server-side review of tool calls (the
+	 * `safeguards` field and its `anthropic-beta` value). Default: true for a
+	 * request that reaches the canonical Anthropic API.
+	 */
+	supportsSafeguards?: boolean;
 	/** Whether long prompt-cache retention (`ttl: "1h"`) is supported. Default: true for canonical Anthropic API. */
 	supportsLongCacheRetention?: boolean;
 	/**
@@ -1388,6 +1394,7 @@ export type ResolvedAnthropicCompat = Required<
 		AnthropicCompat,
 		| "streamIdleTimeoutMs"
 		| "bedrockMessagesApi"
+		| "supportsSafeguards"
 		| "disabledThinking"
 		| "stripThinkingHistory"
 		| "fastMode"
@@ -1397,6 +1404,8 @@ export type ResolvedAnthropicCompat = Required<
 		| "supportsNoneToolChoice"
 	>
 > & {
+	/** Tool-call review support; undefined follows the URL a request reaches. */
+	supportsSafeguards?: AnthropicCompat["supportsSafeguards"];
 	/** Disabled-thinking wire form; undefined keeps the direct-provider behavior. */
 	disabledThinking?: AnthropicCompat["disabledThinking"];
 	/** Strip thinking history on non-thinking-led and disabled-thinking turns; undefined behaves as false. */

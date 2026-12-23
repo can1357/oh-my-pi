@@ -119,6 +119,11 @@ const OPTION_TIERS = {
 	dumpRefusals: "server",
 	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
 	textToolCalls: "server",
+	// Names an `anthropic-beta` value, so raw options never carry it. The
+	// Anthropic Messages route builds it from the caller's `safeguards` and the
+	// one beta that gates the field, for scoped clients too: the pair only asks
+	// for a review of the turn's tool calls, at no cost to the gateway's account.
+	anthropicSafeguards: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

@@ -2,6 +2,7 @@ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { AuthGatewayClient } from "./clients";
 import type { AuthGatewayTunnelLimits } from "./tunnel";
 import type {
+	AnthropicSafeguards,
 	AssistantMessage,
 	AssistantMessageEventStream,
 	CacheRetention,
@@ -84,6 +85,10 @@ export interface AuthGatewayParsedRequestOptions {
 	taskBudget?: TokenTaskBudget;
 	/** Anthropic preserved-thinking behavior for a changed conversation prefix. */
 	anthropicPrefixMismatchBehavior?: "drop_block" | "error";
+
+	// ── Safety review ─────────────────────────────────────────────────────
+	/** Anthropic `safeguards` with the caller's `anthropic-beta` value for it. */
+	anthropicSafeguards?: AnthropicSafeguards;
 
 	// ── Service / routing ─────────────────────────────────────────────────
 	/** OpenAI service tier (auto|default|flex|scale|priority). */

@@ -23,6 +23,17 @@ export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-1
 /** Gates `thinking.display: "titles"`. */
 export const THINKING_DISPLAY_TITLES_BETA = "thinking-display-titles-2026-12-01";
 
+/** Gates the request `safeguards` field, at any dated revision (`dangerous-tool-use-2026-09-03` today). */
+const SAFEGUARDS_BETA = /^dangerous-tool-use-\d{4}-\d{2}-\d{2}$/;
+
+/** The value in an `anthropic-beta` header that gates the request `safeguards` field, as written there. */
+export function safeguardsBeta(betaHeader: string | undefined): string | undefined {
+	return betaHeader
+		?.split(",")
+		.map(beta => beta.trim())
+		.find(beta => SAFEGUARDS_BETA.test(beta));
+}
+
 /** Ephemeral prefix-cache breakpoint marker. */
 export type CacheControlEphemeral = {
 	type: "ephemeral";
@@ -379,6 +390,11 @@ export type MessageCreateParams = {
 	thread?: ThreadParam;
 	/** Cache-diagnosis beta (`cache-diagnosis-2026-04-07`): the response this request follows. */
 	diagnostics?: { previous_message_id: string | null };
+	/**
+	 * Server-side review of the turn's tool calls (Claude Code auto mode), opaque
+	 * to pi-ai. Required companion beta: see {@link safeguardsBeta}.
+	 */
+	safeguards?: unknown;
 };
 
 export type MessageCreateParamsStreaming = MessageCreateParams & { stream: true };
@@ -512,6 +528,8 @@ export type MessageDelta = {
 	stop_reason?: StopReason | null;
 	stop_sequence?: string | null;
 	stop_details?: StopDetails | null;
+	/** Verdicts of the review a request's `safeguards` asked for, keyed by `tool_use` id. */
+	safeguard_results?: unknown;
 };
 
 export type RawMessageStartEvent = { type: "message_start"; message: ResponseMessage };

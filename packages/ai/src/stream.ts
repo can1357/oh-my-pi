@@ -1699,6 +1699,7 @@ function mapOptionsForApi<TApi extends Api>(
 		dumpRefusals: options?.dumpRefusals,
 		textToolCalls: options?.textToolCalls,
 		anthropicCompaction: options?.anthropicCompaction,
+		anthropicSafeguards: options?.anthropicSafeguards,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,

@@ -263,6 +263,9 @@ export const anthropicMessagesRequestSchema = type({
 	"metadata?": { "[string]": "unknown" },
 	// Pre-GA spelling of `output_config.format`; declared so it is rejected too.
 	"output_format?": "unknown",
+	// Server-side review of the turn's tool calls (Claude Code auto mode).
+	// Opaque: the walker forwards it as received, with its `anthropic-beta` value.
+	"safeguards?": "unknown",
 	// Spec fields that the gateway tolerates but doesn't translate yet.
 	"container?": "unknown",
 	"context_management?": "unknown",

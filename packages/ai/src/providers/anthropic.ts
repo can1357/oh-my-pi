@@ -46,6 +46,7 @@ import type {
 	AnthropicMessagePayload,
 	AnthropicOutputEffort,
 	AnthropicRequestControls,
+	AnthropicSafeguards,
 	AnthropicServerToolContent,
 	AnthropicToolChange,
 	Api,
@@ -365,6 +366,8 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	 * images already sent capped never grow back (the first re-encode is reported as the `image-cap` latch).
 	 */
 	manyImageCapEngaged: boolean;
+	/** Whether a request asked for the tool-call review: tool names then stay unprefixed for the session. */
+	bareToolNames: boolean;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -376,6 +379,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		rejectedBetas: new Set(),
 		keepaliveSessions: new Map(),
 		manyImageCapEngaged: false,
+		bareToolNames: false,
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
 			state.keepaliveSessions.delete(sessionId);
@@ -391,6 +395,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			for (const [sessionId, requestId] of state.keepaliveSessions) stopClaudeCacheKeepalive(sessionId, requestId);
 			state.keepaliveSessions.clear();
 			state.manyImageCapEngaged = false;
+			state.bareToolNames = false;
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -456,6 +461,7 @@ function getAnthropicProviderSessionState(
 		existing.rejectedBetas ??= new Set();
 		existing.keepaliveSessions ??= new Map();
 		existing.manyImageCapEngaged ??= false;
+		existing.bareToolNames ??= false;
 	} else {
 		store.set(key, state);
 	}
@@ -1602,6 +1608,15 @@ const streamAnthropicOnce = (
 				output.usage.premiumRequests = copilotDynamicHeaders.premiumRequests;
 			}
 			const vertexRawPredict = isVertexRawPredictUrl(baseUrl);
+			// The review goes out only where this call builds both the body and its
+			// `anthropic-beta` header, so the field and its beta cannot part.
+			const safeguards =
+				!transport &&
+				!options?.client &&
+				!vertexRawPredict &&
+				(model.compat.supportsSafeguards ?? isOfficialAnthropicApiUrl(baseUrl))
+					? options?.anthropicSafeguards
+					: undefined;
 			const supportsEagerToolInputStreaming = resolveEagerToolInputStreamingSupport(model, baseUrl);
 			// A caller-owned client decides its endpoint itself; a transport exists only to compact.
 			const compactionSupported =
@@ -1615,6 +1630,12 @@ const streamAnthropicOnce = (
 				baseUrl,
 				model.id,
 			);
+			// The review judges the tool names on the wire and the caller reads its verdicts
+			// against its own, so a reviewed request sends them without the OAuth prefix. The
+			// session then keeps that form: a later request without the review would otherwise
+			// rename every tool and replayed call, and lose the prompt cache and bound thinking.
+			if (safeguards && providerSessionState) providerSessionState.bareToolNames = true;
+			const bareToolNames = safeguards !== undefined || (providerSessionState?.bareToolNames ?? false);
 			let disableStrictTools =
 				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
 			let dropFastMode = providerSessionState?.fastModeDisabled ?? false;
@@ -1736,6 +1757,7 @@ const streamAnthropicOnce = (
 					add(fastModeBeta);
 				}
 				if (options?.taskBudget) add(taskBudgetBeta);
+				if (safeguards) add(safeguards.beta);
 				// Effort pins on thinking-off/forced-tool turns need the beta too (#6589); never on
 				// Vertex rawPredict, whose betas live in the body (#5614).
 				const sendsAdaptiveEffortPin =
@@ -1803,6 +1825,7 @@ const streamAnthropicOnce = (
 					? resolveClaudeCodeTurn(context.messages, {
 							agentRequest: !!context.tools?.length || options?.thinkingEnabled === true,
 							sessionId: options?.sessionId,
+							unprefixedToolNames: bareToolNames,
 						})
 					: undefined;
 				// Claude Code keeps only subscriber 1-hour caches alive, per session.
@@ -1905,6 +1928,8 @@ const streamAnthropicOnce = (
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
 					claudeCodeTurn: isOAuthToken ? claudeCodeTurn : undefined,
+					safeguards,
+					bareToolNames,
 				});
 				let nextParams = built.params;
 				const offFields = transport?.forceThinkingOffFields;
@@ -2094,6 +2119,7 @@ const streamAnthropicOnce = (
 				output.stopDetails = undefined;
 				pendingRefusal = undefined;
 				if (mode === "full") output.inputTransformations = undefined;
+				output.safeguardResults = undefined;
 				output.providerPayload = undefined;
 				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
 				output.stopReason = "stop";
@@ -2554,7 +2580,7 @@ const streamAnthropicOnce = (
 									type: "toolCall",
 									id: contentBlock.id,
 									name:
-										isOAuthToken || model.compat.escapeBuiltinToolNames
+										(isOAuthToken && !bareToolNames) || model.compat.escapeBuiltinToolNames
 											? stripClaudeToolPrefix(contentBlock.name)
 											: contentBlock.name,
 									arguments: contentBlock.input ?? {},
@@ -2665,6 +2691,9 @@ const streamAnthropicOnce = (
 								providerSessionState,
 								true,
 							);
+							if (safeguards && delta?.safeguard_results !== undefined) {
+								output.safeguardResults = delta.safeguard_results;
+							}
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
 								output.stopReason = mapStopReason(rawStopReason);
@@ -2942,9 +2971,11 @@ const streamAnthropicOnce = (
 						await replay("forfeit");
 						continue;
 					}
-					const refusedBetas = beforeContent
-						? rejectedAnthropicBetas(streamFailure).filter(beta => !rejectedBetas.has(beta))
-						: [];
+					const namedBetas = beforeContent ? rejectedAnthropicBetas(streamFailure) : [];
+					// Withholding the review's beta would send `safeguards` alone or answer
+					// unreviewed: the refusal is the caller's to see.
+					if (safeguards && namedBetas.includes(safeguards.beta)) throw streamFailure;
+					const refusedBetas = namedBetas.filter(beta => !rejectedBetas.has(beta));
 					if (refusedBetas.length > 0) {
 						logger.warn("anthropic: endpoint rejected anthropic-beta values, retrying without them", {
 							...routeLog,
@@ -4065,6 +4096,10 @@ type AnthropicParamBuildOptions = {
 	effectiveBaseUrl: string;
 	/** Claude Code request attribution (OAuth profile): billing fields and `diagnostics`. */
 	claudeCodeTurn?: ClaudeCodeTurn;
+	/** The review this request asks for; the client's headers carry its beta. */
+	safeguards?: AnthropicSafeguards;
+	/** Send tool names as the caller wrote them, without the OAuth prefix. */
+	bareToolNames: boolean;
 };
 
 /** Whether a turn opens with reasoning (`fallback` is transparent); `undefined` for no or malformed lead. */
@@ -4201,7 +4236,10 @@ function buildParams(
 		forceThinkingOff,
 		effectiveBaseUrl,
 		claudeCodeTurn,
+		safeguards,
+		bareToolNames,
 	} = buildOptions;
+	const prefixToolNames = isOAuthToken && !bareToolNames;
 	// A session-learned unsigned-thinking demotion, without mutating the shared model.
 	const effectiveModel =
 		forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking
@@ -4243,7 +4281,7 @@ function buildParams(
 		: toolPlan.tools
 			? convertTools(
 					toolPlan.tools,
-					isOAuthToken,
+					prefixToolNames,
 					disableStrictTools,
 					supportsEagerToolInputStreaming,
 					model.compat.escapeBuiltinToolNames,
@@ -4349,7 +4387,7 @@ function buildParams(
 	const { messages: wireMessages, demotedReasoningBlocks } = encodeAnthropicMessages(
 		insertAnthropicControlMarkers(context.messages, [...toolPlan.inserts, ...effortPlan.inserts]),
 		effectiveModel,
-		isOAuthToken,
+		prefixToolNames,
 		conversion,
 	);
 
@@ -4388,7 +4426,7 @@ function buildParams(
 	// Only the first-party API accepts `diagnostics`; strict gateways reject unknown body fields (#21756).
 	const diagnostics = claudeCodeTurn && isOfficialAnthropicApiUrl(requestUrl) && claudeCodeDiagnostics(claudeCodeTurn);
 	// Canonical field order: model → messages → system → tools → metadata → max_tokens →
-	// thinking → context_management/compaction → output_config → diagnostics → stream.
+	// thinking → context_management/compaction → safeguards → output_config → diagnostics → stream.
 	const params: MessageCreateParamsStreaming = {
 		model: options?.requestModelId ?? model.requestModelId ?? model.id,
 		messages: wireMessages,
@@ -4404,6 +4442,7 @@ function buildParams(
 				...(compactionRequest.instructions ? { instructions: compactionRequest.instructions } : {}),
 			},
 		}),
+		...(safeguards && { safeguards: safeguards.value }),
 		...(Object.keys(outputConfig).length > 0 && { output_config: outputConfig }),
 		...(fallbacks?.length ? { fallbacks } : {}),
 		...(bodyBetas.length > 0 ? { anthropic_beta: bodyBetas } : {}),
@@ -4448,7 +4487,7 @@ function buildParams(
 				...toolChoice,
 				name: encodeAnthropicToolName(
 					toolChoice.name,
-					isOAuthToken,
+					prefixToolNames,
 					model.compat.escapeBuiltinToolNames,
 					useUmansGatewayWebSearch,
 				),
@@ -4474,7 +4513,7 @@ function buildParams(
 		requestControls,
 		demotedReasoningBlocks,
 		replayResponse: message =>
-			convertAnthropicMessages([message], effectiveModel, isOAuthToken, conversion).find(
+			convertAnthropicMessages([message], effectiveModel, prefixToolNames, conversion).find(
 				param => param.role === "assistant",
 			),
 	};

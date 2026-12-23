@@ -263,6 +263,10 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	if (options.anthropicPrefixMismatchBehavior !== undefined) {
 		opts.anthropicPrefixMismatchBehavior = options.anthropicPrefixMismatchBehavior;
 	}
+	// The provider drops it for an endpoint that does not run the review (`compat.supportsSafeguards`).
+	if (options.anthropicSafeguards !== undefined && model.api === "anthropic-messages") {
+		opts.anthropicSafeguards = options.anthropicSafeguards;
+	}
 	if (options.serviceTier !== undefined) opts.serviceTier = options.serviceTier;
 	if (options.cacheRetention !== undefined) opts.cacheRetention = options.cacheRetention;
 	if (options.include !== undefined) opts.include = options.include;
@@ -375,6 +379,27 @@ interface GatewayTurn {
 	wire: GatewayTurnWire;
 }
 
+/** The error response of a turn that ended `error` or `aborted`; `undefined` for a completed one. */
+function failedTurnResponse(wire: GatewayTurnWire, message: AssistantMessage, peer: string): Response | undefined {
+	if (message.stopReason !== "aborted" && message.stopReason !== "error") return undefined;
+	const errorMessage =
+		message.errorMessage ?? (message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
+	logger.warn("auth-gateway turn failed", {
+		format: wire.label,
+		reason: message.stopReason,
+		error: errorMessage,
+		peer,
+	});
+	if (message.stopReason === "aborted") return wire.errorResponse(499, "request_aborted", errorMessage);
+	const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
+	// An upstream 400 whose text says nothing more specific (an exhausted account
+	// does: 429) refuses the request the client wrote, not a failed upstream.
+	if (classified.status === 502 && message.errorStatus === 400) {
+		return wire.errorResponse(400, "invalid_request_error", errorMessage);
+	}
+	return wire.errorResponse(classified.status, classified.type, errorMessage);
+}
+
 /**
  * Runs a chat turn for a gateway route and answers in its wire: one completion for a non-streaming
  * request, otherwise an SSE stream that takes over the provider-state lease (and a scoped client's
@@ -400,22 +425,8 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			if (controller.signal.aborted) return aborted();
 			const message = await completeSimple(model, context, streamOpts);
 			recordGatewayUsage(bootOpts.storage, model, client, message.usage, message.timestamp || undefined);
-			if (message.stopReason === "aborted" || message.stopReason === "error") {
-				const errorMessage =
-					message.errorMessage ??
-					(message.stopReason === "aborted" ? "Request was aborted" : "Upstream request failed");
-				logger.warn("auth-gateway non-streaming failed", {
-					format: wire.label,
-					reason: message.stopReason,
-					error: errorMessage,
-					peer,
-				});
-				if (message.stopReason === "aborted") {
-					return wire.errorResponse(499, "request_aborted", errorMessage);
-				}
-				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
-			}
+			const failed = failedTurnResponse(wire, message, peer);
+			if (failed) return failed;
 			return json(
 				200,
 				wire.encodeResponse(message),
@@ -444,6 +455,18 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 	};
 	let streamOwnsLease = false;
 	try {
+		// A caller that asked for the tool-call review recovers from a refused
+		// beta or field on the HTTP status and wording upstream answered with,
+		// which a started SSE body can no longer carry: such a turn is answered
+		// once upstream has accepted or refused the request.
+		const upstreamAccepted = streamOpts.anthropicSafeguards ? Promise.withResolvers<undefined>() : undefined;
+		if (upstreamAccepted) {
+			const onResponse = streamOpts.onResponse;
+			streamOpts.onResponse = (response, responseModel, signal) => {
+				upstreamAccepted.resolve(undefined);
+				return onResponse?.(response, responseModel, signal);
+			};
+		}
 		let events: AssistantMessageEventStream;
 		try {
 			if (controller.signal.aborted) return aborted();
@@ -462,6 +485,12 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			.catch(() => {})
 			.finally(settle);
 		streamOwnsLease = true;
+		if (upstreamAccepted) {
+			// A stream that fails outright reports through the encoder below.
+			const ended = await Promise.race([upstreamAccepted.promise, events.result().catch(() => undefined)]);
+			const failed = ended && failedTurnResponse(wire, ended, peer);
+			if (failed) return failed;
+		}
 
 		const sseStream = wire.encodeStream(events, {
 			signal: controller.signal,
