@@ -13,8 +13,7 @@ import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 const STATE: ToolViewState = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
 const RESULT = { content: [{ type: "text", text: "done" }] };
 
-/** The plain screen of a tool block for `renderer`, after its result. */
-function blockScreen(renderer: LegacyToolRenderer): string[] {
+function blockTerminal(renderer: LegacyToolRenderer) {
 	const call = new ToolCall({
 		id: "call1",
 		name: "ext_tool",
@@ -24,7 +23,12 @@ function blockScreen(renderer: LegacyToolRenderer): string[] {
 	call.setArgsComplete();
 	call.setExecutionStarted();
 	call.updateResult(RESULT, false);
-	const term = createTestTerminal(() => ({ main: <ToolBlock call={call} /> }), { columns: 40, rows: 12 });
+	return createTestTerminal(() => ({ main: <ToolBlock call={call} /> }), { columns: 40, rows: 12 });
+}
+
+/** The plain screen of a tool block for `renderer`, after its result. */
+function blockScreen(renderer: LegacyToolRenderer): string[] {
+	const term = blockTerminal(renderer);
 	try {
 		return term.screen().filter(row => row.trim() !== "");
 	} finally {
@@ -60,6 +64,34 @@ describe("extension tool render hooks", () => {
 			renderResult: () => ({ render: () => ["result rows"] }),
 		});
 		expect(screen.map(row => row.trim())).toEqual(["call needle", "result rows"]);
+	});
+
+	it("routes clicks to the result button after call rows, but not to the box padding", () => {
+		const actions: string[] = [];
+		const term = blockTerminal({
+			renderCall: () => ({ render: () => ["Header", "Details"] }),
+			renderResult: () => (
+				<button text="Open" actions={{ click: "open" }} onAction={act => void actions.push(act)} />
+			),
+		});
+		try {
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes("Open"));
+			expect(row).toBeGreaterThan(0);
+			const col = screen[row]!.indexOf("[");
+			expect(col).toBeGreaterThan(0);
+			const click = (y: number, x: number) => {
+				term.mouse({ row: y, col: x, button: "left", action: "press", mods: [] });
+				term.mouse({ row: y, col: x, button: "left", action: "release", mods: [] });
+			};
+			click(row - 1, col);
+			click(row, col - 1);
+			expect(actions).toEqual([]);
+			click(row, col);
+			expect(actions).toEqual(["open"]);
+		} finally {
+			term.dispose();
+		}
 	});
 
 	it("hands renderers the extension theme", () => {

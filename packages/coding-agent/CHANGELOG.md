@@ -10,6 +10,7 @@
 - Secrets in summaries, guest prompts, message cards, tangent reports, and advisor notes now show as their label. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
 - Display math such as `$$2026$$` no longer shows as a locked secret, and secret names keep their underscores. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
 - `/context` and context estimates now use the tool definitions the active model receives, including intent fields and descriptions held for prompt caching ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch))
+- Buttons in standalone extension-rendered tool cards now respond to terminal clicks, including when an extension overrides a built-in tool ([#23894](https://github.com/can1357/oh-my-pi/pull/23894) by [@Gitter09](https://github.com/Gitter09)).
 
 ### Added
 
