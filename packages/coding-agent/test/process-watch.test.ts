@@ -135,6 +135,21 @@ describe("ProcessWatch", () => {
 		expect(judge.requests).toHaveLength(4);
 	});
 
+	it("waits out a repeat interval longer than one timer can hold, without asking early or in a loop", async () => {
+		const day = 24 * 60 * 60;
+		jobs = [job("bg1", "bun run dev")];
+		start({ "async.processWatch.schedule": [10], "async.processWatch.everySeconds": 26 * day });
+
+		await advance(10);
+		expect(judge.requests).toHaveLength(1);
+		for (let i = 0; i < 5; i++) await advance(1);
+		expect(judge.requests).toHaveLength(1);
+		await advance(25 * day);
+		expect(judge.requests).toHaveLength(1);
+		await advance(day);
+		expect(judge.requests).toHaveLength(2);
+	});
+
 	it("tells the agent once, at the next turn boundary, about a job judged stalled above the threshold", async () => {
 		jobs = [job("bg1", "npm install", "fetching metadata\nretrying registry"), job("bg2", "bun test", "12 pass")];
 		judge.answer = id => (id === "bg1" ? { stalled: 0.7, progressing: 0.3 } : { progressing: 0.9, stalled: 0.1 });

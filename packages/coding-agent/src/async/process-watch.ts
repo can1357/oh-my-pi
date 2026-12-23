@@ -28,7 +28,7 @@ import {
 	type ProcessWatchFlag,
 	type ProcessWatchNotice,
 } from "../session/transcript/messages";
-import { formatDuration, logger, prompt, truncate, untilAborted } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, MAX_TIMER_DELAY_MS, prompt, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import questionFile from "../prompts/judge/process-watch.json" with { type: "json" };
 import noticeTemplate from "../prompts/system/process-watch-notice.md" with { type: "text" };
@@ -145,10 +145,9 @@ export class ProcessWatch {
 		if (this.#disposed || !cfgAsyncProcessWatchEnabled.get(this.#host.settings)) return;
 		const jobs = this.#running();
 		if (jobs.length === 0) return;
-		const now = Date.now();
-		let wait = Number.POSITIVE_INFINITY;
-		for (const job of jobs) wait = Math.min(wait, this.#dueMs(job.id) - (now - job.startTime));
-		this.#timer = setTimeout(() => void this.#look(), Math.max(0, wait));
+		// A delay past the timer limit would run at once: cut it short, and #look re-arms when nothing is due yet.
+		const delay = Math.min(Math.max(0, this.#untilDue(jobs)), MAX_TIMER_DELAY_MS);
+		this.#timer = setTimeout(() => void this.#look(), delay);
 		this.#timer.unref?.();
 	}
 
@@ -170,6 +169,14 @@ export class ProcessWatch {
 		return seconds * 1000;
 	}
 
+	/** Time, in ms, until the first of these jobs is due for a look; not positive once one is. */
+	#untilDue(jobs: readonly AsyncJob[]): number {
+		const now = Date.now();
+		let wait = Number.POSITIVE_INFINITY;
+		for (const job of jobs) wait = Math.min(wait, this.#dueMs(job.id) - (now - job.startTime));
+		return wait;
+	}
+
 	/** Count a look for every job whose next look is due, or nearly. */
 	#advance(jobs: readonly AsyncJob[]): void {
 		const now = Date.now();
@@ -185,6 +192,10 @@ export class ProcessWatch {
 		if (this.#disposed || !cfgAsyncProcessWatchEnabled.get(this.#host.settings)) return;
 		const jobs = this.#running();
 		if (jobs.length === 0) return;
+		if (this.#untilDue(jobs) > 0) {
+			this.#arm();
+			return;
+		}
 		const controller = new AbortController();
 		this.#inFlight = controller;
 		const deadline = setTimeout(
