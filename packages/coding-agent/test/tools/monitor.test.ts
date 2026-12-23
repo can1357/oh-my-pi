@@ -268,6 +268,26 @@ describe("monitor events", () => {
 		]);
 	});
 
+	it("counts the Firecrawl diffs left out once the diff text of a call is used up", async () => {
+		process.env.FIRECRAWL_API_KEY = "fc-key";
+		const monitorId = "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f";
+		const pages = Array.from({ length: 25 }, (_, i) => ({
+			url: `https://example.com/p-${i}`,
+			status: "changed",
+			diff: { text: "x".repeat(1_000) },
+		}));
+		const harness = setup(url =>
+			url.pathname.endsWith("/checks")
+				? Response.json({ data: [{ id: "chk-1", status: "completed", summary: { changed: 25 } }] })
+				: Response.json({ data: { pages } }),
+		);
+		const { details } = await harness.run({ op: "events", id: monitorId });
+		const event = details.events?.[0];
+		expect(event?.links).toHaveLength(25);
+		expect(event?.text?.match(/x{1000}/g)).toHaveLength(20);
+		expect(event?.text).toMatch(/\b5 more diffs\b/);
+	});
+
 	it("stops following Firecrawl page cursors that cycle", async () => {
 		process.env.FIRECRAWL_API_KEY = "fc-key";
 		const monitorId = "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f";

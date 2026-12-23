@@ -193,6 +193,7 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 			// `same` pages would use up the page batches.
 			const checkUrl = `${base}/${encodeURIComponent(checkId)}`;
 			const diffs: string[] = [];
+			let omittedDiffs = 0;
 			for (const { status } of counts) {
 				const budget = MAX_PAGES_PER_CHECK - event.links.length;
 				if (budget <= 0) break;
@@ -200,12 +201,16 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 					const changed = pageEvent(page);
 					if (!changed) continue;
 					event.links.push(changed.link);
-					if (changed.diff && changed.diff.length <= diffBudget) {
-						diffBudget -= changed.diff.length;
-						diffs.push(`${changed.link.url}\n${changed.diff}`);
+					if (!changed.diff) continue;
+					if (changed.diff.length > diffBudget) {
+						omittedDiffs++;
+						continue;
 					}
+					diffBudget -= changed.diff.length;
+					diffs.push(`${changed.link.url}\n${changed.diff}`);
 				}
 			}
+			if (omittedDiffs) diffs.push(`${omittedDiffs} more diffs not shown.`);
 			const total = counts.reduce((sum, { count }) => sum + count, 0);
 			if (total > event.links.length) diffs.push(`${total - event.links.length} more pages not shown.`);
 			if (diffs.length) event.text = [event.text, ...diffs].filter(Boolean).join("\n\n");
