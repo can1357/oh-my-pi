@@ -734,6 +734,7 @@ impl Shell {
 			procs: vec![Box::new(root_vp)],
 			rr: 0,
 			slice: None,
+			flushing: None,
 			gone: Vec::new(),
 			orphans: Vec::new(),
 		};

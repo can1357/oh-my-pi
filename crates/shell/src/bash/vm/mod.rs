@@ -389,26 +389,30 @@ pub enum CallOutcome {
 /// caches). Persistent state lives in the [`StateStore`]. `Send`; holds no
 /// host references.
 pub struct Shell {
-	k:       Kernel,
+	k:        Kernel,
 	/// Boxed: a `Vproc` is ~650 bytes and the vector doubles, so idle
 	/// subshells would pay up to twice that in spare capacity (target:
 	/// ≤ 2 KiB per idle vproc).
 	#[expect(clippy::vec_box, reason = "slack capacity of 8-byte slots, not of whole vprocs")]
-	procs:   Vec<Box<Vproc>>,
-	rr:      usize,
+	procs:    Vec<Box<Vproc>>,
+	rr:       usize,
 	/// A slice cut short by the step budget or a control request: the vproc
 	/// and the ops it has left. The next step continues it, so which vproc
 	/// runs when depends only on op counts, never on where the host's steps,
 	/// pauses or snapshots fall.
-	slice:   Option<(Vpid, u32)>,
+	slice:    Option<(Vpid, u32)>,
+	/// Set while an ended job awaits its output's flush: the wake count from
+	/// before the host was asked, to park at so a flush since then wakes the
+	/// shell.
+	flushing: Option<u64>,
 	/// Subshell vprocs that ended since the last orphan check: their
 	/// children are orphans ([`EngineConfig::end_orphan_jobs`] only).
 	///
 	/// [`EngineConfig::end_orphan_jobs`]: crate::bash::EngineConfig::end_orphan_jobs
-	gone:    Vec<Vpid>,
+	gone:     Vec<Vpid>,
 	/// Orphaned job trees still watched for in-engine work (see the
 	/// `orphans` module); empty unless [`Self::gone`] ever had entries.
-	orphans: Vec<Vpid>,
+	orphans:  Vec<Vpid>,
 }
 
 /// Shell-wide state shared by all vprocs (kept apart from `procs` so ops can
@@ -1796,6 +1800,7 @@ impl Shell {
 			procs: vec![Box::new(root)],
 			rr: 0,
 			slice: None,
+			flushing: None,
 			gone: Vec::new(),
 			orphans: Vec::new(),
 		})
@@ -2042,7 +2047,11 @@ impl Shell {
 				return Step::Paused;
 			}
 			if !self.procs.iter().any(|p| p.has_work()) {
-				return Step::Idle;
+				let Some(at) = self.flushing else {
+					return Step::Idle;
+				};
+				self.k.ctl.park(at);
+				return Step::Blocked;
 			}
 			let wakes = self.k.ctl.wakes();
 			let cont = self.slice.and_then(|(vpid, left)| {
@@ -2051,7 +2060,7 @@ impl Shell {
 			});
 			let Some((i, left)) = cont.or_else(|| self.pick(wakes).map(|i| (i, SLICE))) else {
 				self.slice = None;
-				self.k.ctl.park(wakes);
+				self.k.ctl.park(self.flushing.unwrap_or(wakes));
 				return Step::Blocked;
 			};
 			// `Yield` means runnable work is left: checked after `pick`.
@@ -2115,6 +2124,8 @@ impl Shell {
 		}
 		self.procs.append(&mut self.k.spawned);
 		self.apply_settled(cx.host);
+		self.flushing = None;
+		let wakes = self.k.ctl.wakes();
 		let mut i = 0;
 		while i < self.procs.len() {
 			let p = &self.procs[i];
@@ -2124,7 +2135,11 @@ impl Shell {
 				&& !p.has_work()
 				&& self.k.units.get(&p.vpid).is_none_or(|unit| {
 					let mut tcx = std::task::Context::from_waker(&self.k.waker);
-					cx.host.poll_unit_output(unit.token, &mut tcx).is_ready()
+					let flushed = cx.host.poll_unit_output(unit.token, &mut tcx).is_ready();
+					if !flushed {
+						self.flushing = Some(wakes);
+					}
+					flushed
 				}) {
 				let p = self.procs.remove(i);
 				self.k.trace_sources.remove(&p.vpid);
