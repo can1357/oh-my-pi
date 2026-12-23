@@ -10561,7 +10561,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const provider = getOAuthCredentialProvider(providerId);
 		await this.modelRegistry.refreshProvider(provider, "online");
 		await this.refreshScopedModels();
-		await this.#models.adoptDefaultModel(provider);
+		const adopted = await this.#models.adoptDefaultModel(provider);
+		// The session's startup model, only later: it takes the role preference under launch's rules.
+		if (adopted) this.#seedTranscriptRoleFast("default", this.model);
 	}
 
 	/** Prompt templates */
@@ -15525,8 +15527,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Start a fresh main-session transcript on `role`'s fast preference, as launch does, unless an explicit tier
-	 * option pins the family of `model`, the model it records. Returns whether the tier changed (and was recorded).
+	 * Start a fresh main-session transcript, or the first model a sign-in gives one, on `role`'s fast preference, as
+	 * launch does, unless an explicit tier option pins the family of `model`, the model it records. Returns whether
+	 * the tier changed (and was recorded).
 	 */
 	#seedTranscriptRoleFast(role: string, model: Model | undefined): boolean {
 		const family = model ? serviceTierFamily(model) : undefined;

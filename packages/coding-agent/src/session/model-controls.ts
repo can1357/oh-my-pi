@@ -627,7 +627,7 @@ export class ModelControls {
 		const pick = role.model;
 		if (!pick) return undefined;
 		try {
-			await this.setModel(pick, "default", { applyRoleFast: true });
+			await this.setModel(pick, "default");
 			if (role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
 				this.setThinkingLevel(role.thinkingLevel);
 			}

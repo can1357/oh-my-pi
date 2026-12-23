@@ -453,6 +453,49 @@ describe("role model fast mode", () => {
 		);
 	});
 
+	it.each([
+		["keeps an explicit OpenAI tier", "flex", "flex"],
+		["applies the default role's preference without a tier option", undefined, "priority"],
+	] as const)("signing in on a session started without a model %s", async (_name, openAIServiceTier, tier) => {
+		const dir = TempDir.createSync("@pi-login-fast-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+		// Discovery is network-bound; the bundled catalog already lists the model.
+		const refresh = vi.spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
+		// Ambient provider keys must not give the session a model at launch.
+		const available = vi.spyOn(registry, "getAvailable").mockReturnValue([]);
+		try {
+			const { session: started } = await createAgentSession({
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				settings: Settings.isolated({
+					modelRoles: { default: "openai/gpt-5.5" },
+					modelRoleFast: { default: true },
+				}),
+				authStorage: auth,
+				modelRegistry: registry,
+				sessionManager: SessionManager.inMemory(dir.path()),
+				seedRoleFast: true,
+				openAIServiceTier,
+			});
+			try {
+				expect(started.model).toBeUndefined();
+				auth.keys.setRuntime("openai", "test-key");
+				available.mockRestore();
+				await started.refreshAfterLogin("openai");
+				expect(started.model?.id).toBe(gpt().id);
+				expect(started.serviceTierByFamily).toEqual({ openai: tier });
+			} finally {
+				await started.dispose();
+			}
+		} finally {
+			available.mockRestore();
+			refresh.mockRestore();
+			auth.close();
+			dir.removeSync();
+		}
+	});
+
 	it("lets a `--model …:<speed>` suffix win over the role's preference, across /new", async () => {
 		await startSession({ seedRoleFast: true, modelSpeed: "std" }, async started => {
 			expect(started.serviceTierByFamily.anthropic).toBeUndefined();

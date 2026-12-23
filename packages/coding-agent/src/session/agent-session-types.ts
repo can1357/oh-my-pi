@@ -294,7 +294,10 @@ export interface AgentSessionConfig {
 	 * `modelRoleFast` preference, as launch does. Off for internal sessions.
 	 */
 	seedRoleFast?: boolean;
-	/** Families whose tier an explicit option pins (`--service-tier`: OpenAI); `/new` leaves their tier alone. */
+	/**
+	 * Families whose tier an explicit option pins (`--service-tier`: OpenAI); `/new` and the first model a
+	 * sign-in gives the session leave their tier alone.
+	 */
 	explicitServiceTierFamilies?: readonly ServiceTierFamily[];
 	/** Prompt templates for expansion. */
 	promptTemplates?: PromptTemplate[];
