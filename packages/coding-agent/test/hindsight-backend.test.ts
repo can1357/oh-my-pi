@@ -44,6 +44,7 @@ beforeEach(() => {
 	setAgentDir(agentDir.path());
 	resetSettingsForTest();
 	vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
+	vi.spyOn(HindsightApi.prototype, "getBankConfig").mockResolvedValue({ config: {} });
 });
 afterEach(async () => {
 	vi.restoreAllMocks();

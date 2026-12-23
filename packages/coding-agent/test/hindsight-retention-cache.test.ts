@@ -11,6 +11,7 @@ const bankId = "test-bank";
 function sessionState(stored: HindsightMessage[] = []) {
 	const client = new HindsightApi({ baseUrl: "http://localhost" });
 	spyOn(client, "createBank").mockResolvedValue({});
+	spyOn(client, "getBankConfig").mockResolvedValue({ config: {} });
 	const retain = spyOn(client, "retain").mockResolvedValue({});
 	const session = {
 		sessionId,
