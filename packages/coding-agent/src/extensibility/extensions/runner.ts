@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import type { AcpToolApprovals } from "../../session/acp-tool-approvals";
 import {
 	type AgentMessage,
@@ -9,8 +10,10 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	type EarlierToolCall,
 	isNonBlankContext,
 	joinAdditionalContext,
+	type ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
@@ -44,6 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
+import { earlierCalls, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -167,6 +171,46 @@ export interface ToolCallPreflight {
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
 	cancel?: (toolCallId: string) => void;
 	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
+}
+
+/** The agent run whose refusals count together, when it is not the session's own (an advisor's review). */
+export interface RefusalRun {
+	/** Stops that run after too many refusals; `reason` names them. */
+	stop(reason: string): void;
+}
+
+/** A call the approval gate allowed, with the arguments that will run. */
+export interface ToolGuardCall {
+	toolCallId: string;
+	tool: AgentTool;
+	/** The arguments that run, secrets restored; only local checks read them. */
+	args: unknown;
+	/** What a judge may see of `args`, configured secrets masked; `args` when unset. */
+	judgmentArgs?: unknown;
+	/** Masks configured secrets in other text a judge is shown about the call; unset when there are none. */
+	sanitizeText?: (text: string) => string;
+	/** The run the call belongs to; the session's own when unset. */
+	refusalRun?: RefusalRun;
+	tier: ToolTier;
+	/** The user approved this call in a prompt. */
+	prompted?: boolean;
+	/**
+	 * The name the model called the tool by (`tool.name`, or its custom wire name `apply_patch`); unset for a
+	 * call that is not the model's own (bridged from an eval cell), which may have used either.
+	 */
+	name?: string;
+	/** Waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
+	earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined;
+	/** Told the files the gate judged the call on; the call must then run with them as its `judgedTargets`. */
+	onTargets?: (targets: EditTarget[]) => void;
+}
+
+/**
+ * Screens a call the approval gate allowed. Returns the refusal shown to the model in place of the
+ * result, or undefined to run the call.
+ */
+export interface ToolCallGuard {
+	check(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
@@ -863,6 +907,7 @@ export class ExtensionRunner {
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
+	#toolGuard?: ToolCallGuard;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -873,6 +918,15 @@ export class ExtensionRunner {
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
+	}
+
+	setToolGuard(guard: ToolCallGuard | undefined): void {
+		this.#toolGuard = guard;
+	}
+
+	/** The installed tool guard's refusal for an approved call; undefined when none is installed or it allows the call. */
+	async runToolGuard(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined> {
+		return this.#toolGuard?.check(call, signal);
 	}
 
 	async runToolCallPreflightBefore(
@@ -922,7 +976,8 @@ export class ExtensionRunner {
 	 * Run the native built-in of `name` with `params` and return its result — the delegation target
 	 * of a same-tool `ctx.invokeTool`. Calls the unwrapped native `execute` directly with the loop's
 	 * ordinary tool context, so it inherits the caller's already-granted approval (the caller is the
-	 * same tool) rather than re-running the gate. `depth` guards a wrapper that recurses into itself;
+	 * same tool) rather than re-running the approval gate. A native tool that finds its files on disk
+	 * is still judged by the rule gates, on `params`, which the caller's own call need not show. `depth` guards a wrapper that recurses into itself;
 	 * it is per call chain (threaded from the caller), not session-global, so concurrent independent
 	 * delegations do not interfere.
 	 */
@@ -949,12 +1004,36 @@ export class ExtensionRunner {
 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
 		}
 		const toolCallId = `invoke-${name}-${Date.now().toString(36)}-${depth}`;
+		let context = options?.callerContext ?? resolved.makeContext();
+		if (findsTargets(resolved.tool)) {
+			const { toolCall, toolSecrets: secrets, refusalRun } = context;
+			const refusal = await this.runToolGuard(
+				{
+					// The caller's id: its own call passing the gates does not end a run of refusals.
+					toolCallId: toolCall?.toolCalls[toolCall.index]?.id ?? toolCallId,
+					tool: resolved.tool,
+					args: params,
+					judgmentArgs: secrets?.sanitizeArguments(params, name),
+					sanitizeText: secrets?.sanitizeText,
+					refusalRun,
+					tier: "write",
+					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
+					prompted: true,
+					earlier: matches => earlierCalls(context, options?.signal, matches),
+					onTargets: judgedTargets => {
+						context = { ...context, judgedTargets };
+					},
+				},
+				options?.signal,
+			);
+			if (refusal !== undefined) throw new Error(refusal);
+		}
 		return (await resolved.tool.execute(
 			toolCallId,
 			params as never,
 			options?.signal,
 			options?.onUpdate as never,
-			options?.callerContext ?? resolved.makeContext(),
+			context,
 		)) as AgentToolResult<TDetails>;
 	}
 

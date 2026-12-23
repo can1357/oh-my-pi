@@ -206,6 +206,9 @@ export interface Capability<T> {
 	 */
 	key(item: T): string | undefined;
 
+	/** Whether a project-level item with the same key may win over `item`, from outside the project. Default: true. */
+	projectMayReplace?(item: T): boolean;
+
 	/** Treat items with different keys as aliases; the first equivalent item wins. */
 	equivalent?(left: T, right: T): boolean;
 

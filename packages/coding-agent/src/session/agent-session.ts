@@ -237,6 +237,7 @@ import { extensionEventFromSessionEvent } from "../extensibility/extensions/life
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
+import type { RefusalRun } from "../extensibility/extensions/runner";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
 import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
@@ -329,7 +330,8 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
-import { type AskToolDetails } from "../tools/details/ask";
+import { ASK_CONSENT_ENTRY, type AskToolDetails, isAskConsent } from "../tools/details/ask";
+import { isParentRequest, PARENT_REQUEST_ENTRY } from "./parent-request";
 import { recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
@@ -363,6 +365,7 @@ import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
+import { ToolGuard } from "../tools/tool-guard";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
@@ -625,7 +628,7 @@ import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
-import { isUserRequestEntry, userTurnDraft } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry, userTurnDraft } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
@@ -3519,6 +3522,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionGeneration: () => this.#sessionGeneration,
 		};
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
+		if (config.ttsrManager?.hasJudgedGateRules() && !this.ruleJudge()) {
+			logger.warn("TTSR gate rules have no judge (ttsr.judge); each rule's onJudgeError decides its calls");
+		}
 		this.#extensionRunner?.setToolCallPreflight?.({
 			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
@@ -3548,6 +3554,75 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 			},
 		});
+		this.#extensionRunner?.setToolGuard?.(
+			new ToolGuard({
+				settings: this.settings,
+				cwd: () => this.sessionManager.getCwd(),
+				messages: () => this.agent.state.messages,
+				judge: () => {
+					const judge = resolveJudge({
+						settings: this.settings,
+						registry: this.#modelRegistry,
+						sessionModel: this.model,
+						sessionId: this.sessionId,
+						metadataResolver: provider => this.agent.metadataForProvider(provider),
+						purpose: "tool-guard",
+						onUsage: journalJudgmentUsage(this.sessionManager),
+						telemetry: this.agent.telemetry,
+						cache: sharedJudgmentCache(),
+						costGate: this.#costGate,
+					});
+					// The judgment carries the user's requests, so it follows the session's credential redaction and
+					// masks configured secrets.
+					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
+					const obfuscator = this.#obfuscator;
+					return {
+						judge: (request, options) => {
+							const masked =
+								obfuscator?.obfuscates() && isRecord(request.state)
+									? {
+											...request,
+											state: obfuscateToolArguments(obfuscator, request.state) as typeof request.state,
+										}
+									: request;
+							return withCredentialRedaction(redact, () => judge.judge(masked, options));
+						},
+					};
+				},
+				stop: reason => {
+					void this.abort({ reason });
+				},
+				gate: (call, signal) => this.#ttsr.gateToolCall(call, signal),
+				// The built-in `ask` form's own records, kept per answer on the branch: an extension's `ask`, a
+				// result hook, or a tool registered later cannot add or forge one.
+				askConsents: () =>
+					this.sessionManager
+						.getBranch()
+						.flatMap(entry =>
+							entry.type === "custom" && entry.customType === ASK_CONSENT_ENTRY && isAskConsent(entry.data)
+								? [entry.data]
+								: [],
+						),
+				// The IRC bridge's own records, for the same reason.
+				parentRequests: () =>
+					this.sessionManager
+						.getBranch()
+						.flatMap(entry =>
+							entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
+								? [entry.data]
+								: [],
+						),
+				sessionId: () => this.sessionManager.getSessionId(),
+				// Compaction replaces the context, not the branch: the requests stay readable there.
+				requestMessages: () =>
+					this.sessionManager.getBranch().flatMap(entry => {
+						if (entry.type === "message") return [entry.message];
+						if (entry.type !== "custom_message") return [];
+						const message = customMessageEntryMessage(entry);
+						return message ? [message] : [];
+					}),
+			}),
+		);
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
@@ -3775,6 +3850,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
+			runToolGuard: async (call, signal) => this.#extensionRunner?.runToolGuard(call, signal),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
@@ -5177,6 +5253,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			costGate: this.#costGate,
 		});
 	}
 
@@ -17564,6 +17641,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
+		// The tool guard counts this turn's refusals on the turn, and stops only it.
+		const refusalRun: RefusalRun = { stop: reason => streamAbort.abort(new Error(reason)) };
 		const sideSessionId = args.conversationKey
 			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
@@ -17678,7 +17757,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const results = await Promise.all(
 					calls.map((call, index) =>
 						round < toolRounds
-							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+							? this.#runSideTool(call, sideTools, model, streamAbort, refusalRun, args.signal, {
 									batchId: batch.batchId,
 									index,
 									total: batch.total,
@@ -17688,6 +17767,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					),
 				);
 				roundMessages.push(roundMessage, ...results);
+				streamAbort.signal.throwIfAborted();
 				assertEphemeralTurnReady();
 				context = obfuscateProviderContext(this.#obfuscator, {
 					...sideContext,
@@ -17730,6 +17810,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tools: ReadonlyMap<string, AgentTool>,
 		model: Model,
 		abort: AbortController,
+		refusalRun: RefusalRun,
 		callerSignal: AbortSignal | undefined,
 		toolCall: ToolCallContext,
 	): Promise<ToolResultMessage> {
@@ -17749,7 +17830,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,
-				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
+				context && { ...context, abort: () => abort.abort(), refusalRun, toolNames: [...tools.keys()] },
 			);
 			const readsImages = model.input.includes("image");
 			return {

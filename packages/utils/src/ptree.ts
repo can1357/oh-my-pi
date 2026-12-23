@@ -408,6 +408,24 @@ export class ChildProcess<In extends InMask = InMask> {
 	}
 
 	/**
+	 * Hard-kill what a detached command left running, once the command itself
+	 * has exited (`proc.exited`). POSIX reaches the command's process group: a
+	 * descendant in a process group or session of its own survives. Call it right after the
+	 * exit, while the group's id cannot plausibly name another group.
+	 */
+	killRemaining(): void {
+		if (this.#windowsRootProcess) {
+			this.#windowsRootProcess.killTree();
+		} else if (this.#terminateGroup) {
+			try {
+				process.kill(-this.proc.pid, "SIGKILL");
+			} catch {
+				// Nothing was left in the group.
+			}
+		}
+	}
+
+	/**
 	 * Native tree termination. A native handle that cannot be resolved or used
 	 * — the PID left the process table, or a `bun test --isolate` realm whose
 	 * napi classes another realm superseded ("Value is not an instance of class

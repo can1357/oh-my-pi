@@ -210,6 +210,12 @@ impl FileCache {
 		std::mem::take(&mut self.recovery_misses)
 	}
 
+	/// Whether the host answered that no single file matches the missing
+	/// `authored` path.
+	pub fn is_unrecovered(&self, authored: &str) -> bool {
+		matches!(self.recovered.get(authored), Some(None))
+	}
+
 	/// Drop every host answer (URL and recovery) and recorded miss, plus
 	/// every cached read and resolution (some were made from those answers),
 	/// so URL targets and missing paths ask the host again.

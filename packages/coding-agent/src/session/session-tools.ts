@@ -848,7 +848,7 @@ export class SessionTools {
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
 			throw new Error("tool command state must reference the canonical session tool map");
 		}
-		if (this.#toolCommands) this.#toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
+		if (this.#toolCommands) this.#toolCommands.decorateExecution = tool => this.#decorateToolCommand(tool);
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
@@ -1471,6 +1471,12 @@ export class SessionTools {
 		return extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped;
 	}
 
+	/** The shell builds special commands (`resolve`) itself, so they get here the wrapper the registry's tools already have. */
+	#decorateToolCommand<T extends AgentTool>(tool: T): T {
+		const raw = SPECIAL_TOOL_NAMES.has(tool.name) && !(tool instanceof ExtensionToolWrapper);
+		return this.#wrapToolForAcpPermission(raw ? (this.#wrapRuntimeTool(tool) as T) : tool);
+	}
+
 	/** Installs and activates the ephemeral vibe tool set. */
 	activateVibeTools(baseToolNames: string[]): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -1617,7 +1623,10 @@ export class SessionTools {
 					}
 					// Preserve the exact arguments authorized by a selected or
 					// persisted ACP grant; inner handlers may mutate `args` in place.
-					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
+					const approvedCtx: AgentToolContext | undefined = ctx && {
+						...ctx,
+						acpApprovedArgs: structuredCloneJSON(args),
+					};
 					const command =
 						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
 							? stringProperty(args, "command")
@@ -1725,7 +1734,9 @@ export class SessionTools {
 						throw error;
 					}
 					await settleApproval(true);
-					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+					// A fresh approval in this dialog: the user asked for this input, so the tool guard skips it.
+					const promptedCtx: AgentToolContext | undefined = approvedCtx && { ...approvedCtx, acpPrompted: true };
+					return await target.execute(toolCallId, args as never, signal, onUpdate, promptedCtx);
 				};
 			},
 		}) as T;
@@ -3222,7 +3233,7 @@ export class SessionTools {
 			const toolCommandChanged = delta.toolCommands !== this.#toolCommands;
 			if (toolCommandChanged) {
 				this.#toolCommands = delta.toolCommands;
-				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
+				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#decorateToolCommand(tool);
 			}
 			const hasDelta = toolCommandChanged || delta.added.length > 0 || delta.removed.length > 0;
 			if (!refreshPrompt && !hasDelta) return;

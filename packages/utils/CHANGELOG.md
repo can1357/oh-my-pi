@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ChildProcess.killRemaining()` to `ptree`, which kills what a detached command left running after it exited ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

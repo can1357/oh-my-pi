@@ -18,7 +18,9 @@ use self::{
 };
 use crate::{
 	diff_string::{BlockContextSource, DiffOutput, generate_diff_string},
-	engine::{EditMode, FileOp, Inspection, ModeEngine, PreviewFile, StagedFile},
+	engine::{
+		EditMode, FileOp, Inspection, ModeEngine, PreviewFile, Resolved, StagedFile, resolve_each,
+	},
 	error::EditError,
 	files::{FileRead, FileSource},
 	store::EditStore,
@@ -266,25 +268,41 @@ impl ModeEngine for SloppyEngine {
 		}
 	}
 
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		// `*** Begin Patch` payloads take their paths literally.
+		let literal = args
+			.input
+			.as_deref()
+			.is_some_and(|input| update_patch::parse(input).is_some());
+		resolve_each(self.inspect(args).paths, !literal, files)
+	}
+
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
 		let input = args.input.as_deref().unwrap_or_default();
 		if let Some(result) = update_patch::parse(input) {
 			return update_patch::inspect(input, result);
 		}
-		let Ok(sections) = parse::all_sections(input, false) else {
+		let Ok(parsed) = parse::all_sections(input, false) else {
 			return Inspection { paths: parse::declared_paths(input), ..Inspection::default() };
 		};
+		let mut sections = Vec::new();
+		for section in &parsed {
+			super::push_section(&mut sections, &section.path, &section.body);
+		}
 		Inspection {
-			paths:    sections
-				.iter()
-				.map(|section| section.path.clone())
-				.collect(),
-			entries:  sections
+			paths: parsed.iter().map(|section| section.path.clone()).collect(),
+			entries: parsed
 				.into_iter()
 				.filter(|section| !section.body.is_empty())
 				.map(|section| (section.path, section.body))
 				.collect(),
 			file_ops: Vec::new(),
+			sections,
 		}
 	}
 }

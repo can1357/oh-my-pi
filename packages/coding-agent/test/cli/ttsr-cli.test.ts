@@ -148,6 +148,56 @@ it("omp ttsr list emits a JSON array of rule objects", async () => {
 		expect(Object.keys(rule)).toEqual(expect.arrayContaining(["name", "path", "condition", "astCondition", "scope"]));
 });
 
+it("omp ttsr shows a rule's gate and onJudgeError in the listing and in test details", async () => {
+	const originalCwd = getProjectDir();
+	const projectDir = uniqueDir(".tmp-ttsr-gate");
+	const rulesDir = path.join(getProjectAgentDir(projectDir), "rules");
+	fs.mkdirSync(rulesDir, { recursive: true });
+	const gatedRule = path.join(rulesDir, "gated-push.md");
+	await Bun.write(
+		gatedRule,
+		"---\nquestion: Does the command push to a remote?\ngate: before\nonJudgeError: block\n---\nNever push.",
+	);
+	setProjectDir(projectDir);
+	try {
+		const rules = (await runJson({ action: "list" })) as Array<Record<string, unknown>>;
+		expect(rules.find(r => r.name === "gated-push")).toMatchObject({ gate: "before", onJudgeError: "block" });
+
+		const line = (await run({ action: "list" })).split("\n").find(l => l.includes("gated-push"));
+		expect(line).toContain("gate: before");
+		expect(line).toContain("onJudgeError: block");
+
+		const test: TtsrTestArgs = { rule: gatedRule, snippet: "git push", source: "tool", tool: "bash" };
+		const report = await runJson({ action: "test", test });
+		expect(report.notTriggered[0]).toMatchObject({ gate: "before", onJudgeError: "block" });
+
+		expect(await run({ action: "test", test: { ...test, verbose: true } })).toContain("onJudgeError: block");
+	} finally {
+		setProjectDir(originalCwd);
+		resetSettingsForTest();
+	}
+});
+
+it("omp ttsr test loads a command gate rule and shows its command without running it", async () => {
+	const dir = uniqueDir("command-rule");
+	const ran = path.join(dir, "ran");
+	const rule = path.join(dir, "no-rm.md");
+	await Bun.write(
+		rule,
+		`---\ncondition: rm\\s\ncommand: touch ${ran}\ngate: before\nonJudgeError: block\nscope: tool:bash\n---\nNever delete.`,
+	);
+	const test: TtsrTestArgs = { rule, snippet: "rm -rf x", source: "tool", tool: "bash", verbose: true };
+
+	const report = await runJson({ action: "test", test });
+	expect(report.triggered).toHaveLength(0);
+	expect(report.notTriggered[0]).toMatchObject({ gate: "before", command: `touch ${ran}`, onJudgeError: "block" });
+
+	const text = await run({ action: "test", test });
+	expect(text).toContain(`touch ${ran}`);
+	expect(text).toContain("onJudgeError: block");
+	expect(fs.existsSync(ran)).toBe(false);
+});
+
 describe("omp ttsr scan", () => {
 	let originalCwd: string;
 	beforeEach(() => {

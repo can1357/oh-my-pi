@@ -3,7 +3,9 @@
 //! `modes/apply-patch.ts`.
 
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
+	path::PathBuf,
 	sync::Arc,
 };
 
@@ -16,7 +18,7 @@ use crate::{
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource},
 	notebook::notebook_to_editable_text,
-	path_policy::PathPolicy,
+	path_policy::{NamedFile, PathPolicy, PathRoots, canonical_key},
 	scan::{keyword, space},
 	store::EditStore,
 	stream_json::{ArgSnapshot, EditEntry},
@@ -551,42 +553,234 @@ fn natural_order_previews(input: &str) -> Vec<PreviewFile> {
 		.collect()
 }
 
-fn inspect_entries(input: &str) -> (Vec<String>, Vec<(String, String)>, Vec<FileOpIntent>) {
+/// Byte offset where the envelope's file sections end: the start of the
+/// closing `*** End Patch` line when it is the last line (inside an optional
+/// heredoc wrapper), the way `parse_with_options` reads the envelope, else the
+/// end of the input. Marker text inside a hunk line never ends a section.
+fn envelope_body_end(input: &str) -> usize {
+	let mut text = input.trim_end();
+	let last_line = |text: &str| text.rfind('\n').map_or(0, |at| at + 1);
+	// The parser reads the opener after CRLF normalization, so a `\r` before
+	// the first line break is not part of it.
+	let opener = js_trim(input)
+		.split('\n')
+		.next()
+		.map(|row| row.strip_suffix('\r').unwrap_or(row));
+	if matches!(opener, Some("<<EOF" | "<<'EOF'" | "<<\"EOF\""))
+		&& js_trim(&text[last_line(text)..]) == "EOF"
+	{
+		text = text[..last_line(text)].trim_end();
+	}
+	let line = last_line(text);
+	if js_trim(&text[line..]) == END_PATCH_MARKER {
+		line
+	} else {
+		input.len()
+	}
+}
+
+/// Start offset and path of each line before `body_end` that
+/// `parse_with_options` reads as a file header. Inside an update body only a
+/// column-0 `*** Add/Delete/Update File:` line ends the body, and inside an add
+/// body every `+` line is content, so header text on a hunk line never starts
+/// a section.
+fn section_headers(input: &str, body_end: usize) -> Vec<(String, usize)> {
+	enum Body {
+		None,
+		Add,
+		Update,
+	}
+	let mut headers = Vec::new();
+	let mut body = Body::None;
+	let mut offset = 0;
+	for raw in input[..body_end].split_inclusive('\n') {
+		let start = offset;
+		offset += raw.len();
+		let line = raw.strip_suffix('\n').unwrap_or(raw);
+		let in_body = match body {
+			Body::None => false,
+			Body::Add => line.starts_with('+'),
+			Body::Update => {
+				!(line.starts_with("*** Add File:")
+					|| line.starts_with("*** Delete File:")
+					|| line.starts_with("*** Update File:"))
+			},
+		};
+		if in_body {
+			continue;
+		}
+		let trimmed = js_trim(line);
+		let header = trimmed
+			.strip_prefix(ADD_FILE_MARKER)
+			.map(|path| (path, Body::Add))
+			.or_else(|| {
+				trimmed
+					.strip_prefix(DELETE_FILE_MARKER)
+					.map(|path| (path, Body::None))
+			})
+			.or_else(|| {
+				trimmed
+					.strip_prefix(UPDATE_FILE_MARKER)
+					.map(|path| (path, Body::Update))
+			});
+		body = Body::None;
+		if let Some((path, next)) = header {
+			headers.push((path.to_owned(), start));
+			body = next;
+		}
+	}
+	headers
+}
+
+/// Destination of a `*** Move to:` row directly under an update header, the
+/// way `parse_with_options` reads it from the CRLF-normalized rows.
+fn section_move_destination(section: &str) -> Option<&str> {
+	let mut rows = section.split('\n');
+	js_trim(rows.next()?).strip_prefix(UPDATE_FILE_MARKER)?;
+	let row = rows.next()?;
+	row.strip_suffix('\r')
+		.unwrap_or(row)
+		.strip_prefix(MOVE_TO_MARKER)
+}
+
+/// What the operations read so far put into each file that still holds it, in
+/// patch order: a move carries its source's text to the destination, and text
+/// written to the source path afterwards stays out.
+struct LiveText<'a> {
+	roots: Option<PathRoots<'a>>,
+	/// Canonical working directory; empty without `roots`.
+	cwd:   PathBuf,
+	texts: Vec<(NamedFile, Cow<'a, str>)>,
+}
+
+impl<'a> LiveText<'a> {
+	fn new(roots: Option<PathRoots<'a>>) -> Self {
+		let cwd = roots.map_or_default(|roots| canonical_key(roots.cwd));
+		Self { roots, cwd, texts: Vec::new() }
+	}
+
+	/// The file an operation on `path` reads. One an earlier operation created
+	/// is not on disk yet, but not missing either.
+	fn existing(&self, path: &str) -> NamedFile {
+		let mut file = NamedFile::new(path, self.roots);
+		if self
+			.texts
+			.iter()
+			.any(|(known, _)| known.recovery.is_none() && known.key == file.key)
+		{
+			file.recovery = None;
+		}
+		file
+	}
+
+	/// Records `text` in the file at `path`, which `op` creates or edits.
+	fn write(&mut self, path: &str, op: Operation, text: Cow<'a, str>) {
+		let file = if op == Operation::Create {
+			NamedFile { recovery: None, ..NamedFile::new(path, self.roots) }
+		} else {
+			self.existing(path)
+		};
+		self.texts.push((file, text));
+	}
+
+	fn delete(&mut self, path: &str) {
+		let deleted = self.existing(path);
+		self.texts.retain(|(file, _)| file.key != deleted.key);
+	}
+
+	/// Moves `from` to `to` and returns the text the destination receives. Text
+	/// a missing path only may have put into `from` is carried too, but stays
+	/// where it is.
+	fn rename(&mut self, from: &str, to: &str) -> String {
+		let source = self.existing(from);
+		let carried = self
+			.texts
+			.iter()
+			.filter(|(file, text)| !text.is_empty() && file.may_be(&source, &self.cwd))
+			.map(|(_, text)| text.as_ref())
+			.collect::<Vec<_>>()
+			.join("\n");
+		self.texts.retain(|(file, _)| file.key != source.key);
+		self.write(to, Operation::Create, Cow::Owned(carried.clone()));
+		carried
+	}
+}
+
+fn inspect_entries(input: &str, roots: Option<PathRoots<'_>>) -> Inspection {
 	let paths = envelope_paths(input).map(str::to_owned).collect::<Vec<_>>();
+	let body_end = envelope_body_end(input);
+	let headers = section_headers(input, body_end);
+	let mut sections = Vec::new();
+	let texts = headers
+		.iter()
+		.enumerate()
+		.map(|(index, (path, start))| {
+			let end = headers.get(index + 1).map_or(body_end, |(_, next)| *next);
+			let text = super::section_text(&input[*start..end]);
+			super::push_section(&mut sections, path, text);
+			(path, text)
+		})
+		.collect::<Vec<_>>();
 	let entries = parse_apply_patch(input)
 		.or_else(|_| parse_apply_patch_streaming(input))
 		.unwrap_or_default();
-	let mut order = Vec::new();
-	let mut digests = HashMap::<String, String>::new();
-	let mut file_ops = Vec::new();
-	for entry in entries {
-		if let Some(diff) = &entry.diff {
-			let added = super::added_lines(diff.split('\n')).unwrap_or_default();
-			if !added.is_empty() {
-				if !digests.contains_key(&entry.path) {
-					order.push(entry.path.clone());
-				}
-				digests
-					.entry(entry.path.clone())
-					.and_modify(|current| {
-						current.push('\n');
-						current.push_str(&added);
-					})
-					.or_insert(added);
+	// Only a move reads what the other operations wrote.
+	if texts
+		.iter()
+		.any(|(_, text)| section_move_destination(text).is_some())
+	{
+		let mut live = LiveText::new(roots);
+		for (path, text) in texts {
+			if text.starts_with(DELETE_FILE_MARKER) {
+				live.delete(path);
+				continue;
+			}
+			let op = if text.starts_with(ADD_FILE_MARKER) {
+				Operation::Create
+			} else {
+				Operation::Update
+			};
+			live.write(path, op, Cow::Borrowed(text));
+			if let Some(destination) = section_move_destination(text) {
+				super::push_section(&mut sections, destination, &live.rename(path, destination));
 			}
 		}
+	}
+	let mut live = entries
+		.iter()
+		.any(|entry| entry.rename.is_some())
+		.then(|| LiveText::new(roots));
+	let mut digests = Vec::<(String, String)>::new();
+	let mut file_ops = Vec::new();
+	for entry in entries {
 		if entry.op == Operation::Delete {
-			file_ops.push(FileOpIntent::Delete { path: entry.path.clone() });
+			if let Some(live) = &mut live {
+				live.delete(&entry.path);
+			}
+			file_ops.push(FileOpIntent::Delete { path: entry.path });
+			continue;
 		}
+		let added = entry
+			.diff
+			.as_ref()
+			.and_then(|diff| super::added_lines(diff.split('\n')))
+			.unwrap_or_default();
+		if !added.is_empty() {
+			super::push_section(&mut digests, &entry.path, &added);
+		}
+		let Some(live) = &mut live else {
+			continue;
+		};
+		live.write(&entry.path, entry.op, Cow::Owned(added));
 		if let Some(rename) = entry.rename {
+			let carried = live.rename(&entry.path, &rename);
+			if !carried.is_empty() {
+				super::push_section(&mut digests, &rename, &carried);
+			}
 			file_ops.push(FileOpIntent::Move { from: entry.path, to: rename });
 		}
 	}
-	let matcher_entries = order
-		.into_iter()
-		.map(|path| (path.clone(), digests.remove(&path).unwrap()))
-		.collect();
-	(paths, matcher_entries, file_ops)
+	Inspection { paths, entries: digests, file_ops, sections }
 }
 
 /// Codex envelope mode engine.
@@ -665,11 +859,47 @@ impl ModeEngine for ApplyPatchEngine {
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
-		let Some(input) = args.input.as_deref() else {
-			return Inspection::default();
+		inspect_entries(args.input.as_deref().unwrap_or_default(), None)
+	}
+
+	fn inspect_in(&self, args: &ArgSnapshot, roots: PathRoots<'_>) -> Inspection {
+		inspect_entries(args.input.as_deref().unwrap_or_default(), Some(roots))
+	}
+
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		let Ok(entries) = parse_apply_patch(args.input.as_deref().unwrap_or_default()) else {
+			return Vec::new();
 		};
-		let (paths, entries, file_ops) = inspect_entries(input);
-		Inspection { paths, entries, file_ops }
+		// Later sections resolve against what earlier ones leave, as in `stage`:
+		// a path the patch itself added or removed is never recovered.
+		let mut files = VirtualFiles { source: files, state: HashMap::new() };
+		let mut targets = Vec::with_capacity(entries.len());
+		for entry in entries {
+			// An internal URL has no answer here, but a move from one still
+			// creates its destination.
+			if let Ok(resolved) = files.resolve(&entry.path, entry.op != Operation::Create) {
+				let leaves = entry.op == Operation::Delete || entry.rename.is_some();
+				files.state.insert(
+					resolved.location.canonical_key(),
+					(!leaves).then(|| VirtualFile::Raw(String::new())),
+				);
+				targets.push((entry.path, resolved));
+			}
+			if let Some(rename) = entry.rename
+				&& let Ok(destination) = files.resolve(&rename, false)
+			{
+				files
+					.state
+					.insert(destination.location.canonical_key(), Some(VirtualFile::Raw(String::new())));
+				targets.push((rename, destination));
+			}
+		}
+		targets
 	}
 }
 
@@ -693,20 +923,22 @@ mod tests {
 
 	#[test]
 	fn inspect_paths_skip_update_context_rows() {
-		let (paths, ..) = inspect_entries(
+		let inspected = inspect_entries(
 			"*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** \
 			 Add File: b.ts\n+hello\n*** End Patch",
+			None,
 		);
-		assert_eq!(paths, ["a.ts", "b.ts"]);
+		assert_eq!(inspected.paths, ["a.ts", "b.ts"]);
 	}
 
 	#[test]
 	fn inspect_paths_accept_indented_entry_headers() {
-		let (paths, ..) = inspect_entries(
+		let inspected = inspect_entries(
 			"<<EOF\n*** Begin Patch\n  *** Add File: a.ts\n+hello\n  *** Update File: \
 			 b.ts\n@@\n-old\n+new\n*** End Patch\nEOF",
+			None,
 		);
-		assert_eq!(paths, ["a.ts", "b.ts"]);
+		assert_eq!(inspected.paths, ["a.ts", "b.ts"]);
 	}
 
 	#[test]

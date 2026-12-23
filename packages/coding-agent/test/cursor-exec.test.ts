@@ -1485,6 +1485,49 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 		}
 	});
 
+	it("lets the tool guard refuse native delete and download writes that approval allowed", async () => {
+		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-guard-"));
+		try {
+			const keepFile = path.join(workspace, "keep.txt");
+			await Bun.write(keepFile, "keep");
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const screened: { id: string; tool: string; args: unknown; tier: string; targets?: readonly string[] }[] = [];
+			const handlers = new CursorExecHandlers({
+				cwd: workspace,
+				tools: new Map(),
+				getToolContext: () => ({ settings }) as AgentToolContext,
+				runToolGuard: async ({ toolCallId, tool, args, tier }) => {
+					screened.push({
+						id: toolCallId,
+						tool: tool.name,
+						args,
+						tier,
+						targets: tool.approvalCacheTargets?.(args),
+					});
+					return "The tool guard refused this call; it did not run.";
+				},
+				mcpResources: {
+					serverNames: () => ["files"],
+					getServerResources: async () => undefined,
+					readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
+				},
+			});
+
+			const deleted = await handlers.delete({ path: "keep.txt", toolCallId: "del-1" });
+			expect(deleted.isError).toBe(true);
+			await expect(
+				handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath: "keep.txt" }),
+			).rejects.toThrow("The tool guard refused this call");
+			expect(await Bun.file(keepFile).text()).toBe("keep");
+			expect(screened).toEqual([
+				{ id: "del-1", tool: "delete", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
+				{ id: "cursor:write", tool: "write", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
+			]);
+		} finally {
+			await removeWithRetries(workspace);
+		}
+	});
+
 	it("materializes Cursor edit writes to internal URLs without resolving them as host paths", async () => {
 		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-internal-edit-"));
 		try {

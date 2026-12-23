@@ -1,5 +1,7 @@
 import type { AgentToolContext, AgentToolResult, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
+import type { RefusalRun } from "../extensibility/extensions/runner";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import type { ApprovalBroker } from "./approval";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
@@ -45,6 +47,12 @@ declare module "@oh-my-pi/pi-agent-core" {
 		approvalUnavailable?: string;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
+		/** The user approved `acpApprovedArgs` in a permission dialog for this call, not through a remembered answer. */
+		acpPrompted?: boolean;
+		/** The run whose refusals the tool guard counts this call under; the session's own when unset. */
+		refusalRun?: RefusalRun;
+		/** The files a rule gate judged this very call on: it writes to no other, and searches for none. */
+		judgedTargets?: EditTarget[];
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
 		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
 		/** Set only after an interactive prompt approves provider computer safety checks. */

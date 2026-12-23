@@ -264,8 +264,23 @@ async function loadImpl<T>(
 		}
 	}
 
+	// Keys whose first item from outside the project is one a project item may not replace.
+	const reserved = new Set<string>();
+	if (capability.projectMayReplace) {
+		const owned = new Set<string>();
+		for (const item of allItems) {
+			if (item._source.level === "project" || disabledItems.has(item) || suppressedItems.has(item)) continue;
+			const key = capability.key(item);
+			if (key === undefined || owned.has(key)) continue;
+			owned.add(key);
+			if (!capability.projectMayReplace(item)) reserved.add(key);
+		}
+	}
+
 	// Deduplicate by key or semantic equivalence (first wins = highest priority)
 	const seen = new Set<string>();
+	const isKeyTaken = (key: string, item: T & { _source: SourceMeta }): boolean =>
+		seen.has(key) || (item._source.level === "project" && reserved.has(key));
 	const deduped: Array<T & { _source: SourceMeta }> = [];
 	const equivalent = capability.equivalent;
 
@@ -279,7 +294,7 @@ async function loadImpl<T>(
 			// identity, the disabled row is a lower-priority loser: mark it
 			// shadowed so the dashboard treats it as a shadowed no-op instead of
 			// an independently toggleable row.
-			const keySeen = key !== undefined && seen.has(key);
+			const keySeen = key !== undefined && isKeyTaken(key, item);
 			const aliasSeen =
 				!keySeen &&
 				equivalent !== undefined &&
@@ -301,8 +316,8 @@ async function loadImpl<T>(
 			continue;
 		}
 
-		const keySeen = seen.has(key);
-		seen.add(key);
+		const keySeen = isKeyTaken(key, item);
+		if (!keySeen) seen.add(key);
 		const aliasSeen =
 			!keySeen &&
 			equivalent !== undefined &&

@@ -21,6 +21,7 @@ import {
 	type EditInspection,
 	type EditPolicy,
 	type EditPreviewBatch,
+	type EditTarget,
 	type EditUrlResolution,
 	type EditWriteRequest,
 	type EditWriteResponse,
@@ -49,7 +50,7 @@ import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
-import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
+import { earlierCalls, type FileTouchingTool, fileWriteOrder, type TargetFindingTool } from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
@@ -567,7 +568,7 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput>, FileTouchingTool {
+export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFindingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
@@ -714,15 +715,39 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return digest || undefined;
 	}
 
+	/** Every file the payload touches, as {@link approval} sees them: deleted and moved files too, not only those it adds lines to. */
 	matcherPaths(args: unknown): readonly string[] | undefined {
-		const inspection = this.#inspect(args);
-		const paths = inspection.entries.length > 0 ? inspection.entries.map(entry => entry.path) : inspection.paths;
-		return paths.length > 0 ? paths : undefined;
+		const targets = this.#writtenTargets(args);
+		return targets.length > 0 ? targets : undefined;
 	}
 
 	matcherEntries(args: unknown): readonly { path: string; digest: string }[] | undefined {
 		const entries = this.#inspect(args).entries;
 		return entries.length > 0 ? entries : undefined;
+	}
+
+	/** Each file's section of the payload, for per-file gating. */
+	matcherSections(args: unknown): readonly { path: string; text: string }[] | undefined {
+		const sections = this.#inspect(args).sections;
+		return sections.length > 0 ? sections : undefined;
+	}
+
+	async findTargets(args: unknown): Promise<EditTarget[]> {
+		// A magic call edits each file it names on its own, as a `replace` batch.
+		const edits = this.#magic ? this.#inspect(args).paths.map(path => ({ path, edits: [] })) : [args ?? {}];
+		const found = await Promise.all(
+			edits.map(async edit => {
+				const { native } = this.#openSession(false);
+				try {
+					native.setArgsJson(JSON.stringify(edit));
+					native.finish();
+					return await native.targets();
+				} finally {
+					native.close();
+				}
+			}),
+		);
+		return found.flat();
 	}
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
@@ -855,7 +880,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		let outcome;
 		try {
 			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
+				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false, targets: context?.judgedTargets },
 				async (_error, request) => {
 					if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
 						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
@@ -974,16 +999,24 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (this.#magic) {
 			// The payload names its files itself; the native inspectors do not know its syntax.
 			const input = (args as { input?: unknown } | null | undefined)?.input;
-			return { paths: typeof input === "string" ? magicEditPaths(input) : [], entries: [], fileOps: [] };
+			return {
+				paths: typeof input === "string" ? magicEditPaths(input) : [],
+				entries: [],
+				fileOps: [],
+				sections: [],
+			};
 		}
 		const tagged = typeof args === "object" && args !== null ? (args as InspectedArgs) : undefined;
 		const cached = tagged?.[kInspection];
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
+			inspection = editInspect(this.mode, JSON.stringify(args ?? {}), {
+				cwd: this.session.cwd,
+				homeDir: os.homedir(),
+			});
 		} catch {
-			inspection = { paths: [], entries: [], fileOps: [] };
+			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
 		}
 		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
 		if (tagged) {
@@ -1117,7 +1150,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		try {
 			inspection = editInspect(this.mode, argsJson);
 		} catch {
-			inspection = { paths: [], entries: [], fileOps: [] };
+			inspection = { paths: [], entries: [], fileOps: [], sections: [] };
 		}
 		call.argsView = { version: call.argsVersion, inspection, args: parsePartialArgs(argsJson) };
 		return call.argsView;

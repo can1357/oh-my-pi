@@ -155,6 +155,7 @@ import {
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
+import type { RefusalRun } from "./extensibility/extensions/runner";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import {
@@ -654,6 +655,7 @@ function buildMcpNotificationBatchMessage(entries: McpNotificationEntry[]): Agen
 		role: "user",
 		content: [{ type: "text", text: lines.join("\n") }],
 		attribution: "agent",
+		synthetic: true,
 		timestamp: Date.now(),
 	};
 }
@@ -1837,12 +1839,14 @@ const CAPTURE_DROPPED_KEYS = [
 	"matcherDigest",
 	"matcherPaths",
 	"matcherEntries",
+	"matcherSections",
 	"approval",
 	"formatApprovalDetails",
 	"approvalCacheTargets",
 	"approvalTargets",
 	"bindApprovalTargets",
 	"approvalRestrictionPaths",
+	"processDirectory",
 	"renderCall",
 	"renderResult",
 ] as const satisfies readonly (keyof AgentTool)[];
@@ -4592,8 +4596,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const tool of wanted) {
 				if (toolRegistry.has(tool.name)) continue;
 				const definition = customToolToDefinition(tool);
+				// Built-ins adapted like custom tools keep built-in provenance, so the tool guard's exemptions apply.
 				const [adapted] = wrapRegisteredTools(
-					[{ definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") }],
+					[
+						{
+							definition,
+							extensionPath: "<sdk>",
+							sourceInfo: {
+								path: `<builtin:${tool.name}>`,
+								source: "builtin",
+								scope: "temporary",
+								origin: "top-level",
+							},
+						},
+					],
 					extensionRunner,
 				);
 				if (!adapted) continue;
@@ -4804,6 +4820,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getEditReplaceTool: getCursorBridgeEditTool,
 				getToolContext: () => toolContextStore.getContext(undefined, true),
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
+				runToolGuard: (call, signal) => extensionRunner.runToolGuard(call, signal),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
@@ -5772,7 +5789,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Live-bound speculation config: the Agent captures this object once at
 		// construction but reads `enabled` per turn through a getter, so
 		// mid-session settings UI toggles take effect without a session recreate.
-		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
+		const speculativeToolExecution = createSpeculativeToolExecutionConfig(
+			settings,
+			toolSession,
+			extensionRunner,
+			() => ttsrManager.hasGateRules(),
+		);
 		let mainRequestProvider: string | undefined;
 
 		agent = new Agent({
@@ -6099,13 +6121,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return advisorAvailableToolNames;
 			},
-			create: (granted, agent = advisorAgent) => {
+			create: (granted, agent = advisorAgent, getToolContext) => {
 				const {
 					createBridgeEditTool,
 					createBridgeGrepFactory,
 				}: typeof CursorBridgeTools = require("./cursor-bridge-tools");
 				const advisorSession = createAdvisorToolSession();
 				advisorSession.getAgentId = () => agent.id;
+				if (getToolContext) advisorSession.getToolContext = getToolContext;
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
 				// unavailable built-in (lsp with language servers off) is not advertised.
@@ -7147,7 +7170,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
 				if (!captureModel || !captureSessionId) throw new Error("Auto-learn capture identity is incomplete");
-				return new Agent({
+				// The tool guard counts the capture's refusals on the capture, and stops only it.
+				const refusalRun: RefusalRun = { stop: reason => captureAgent.abort(new Error(reason)) };
+				const captureAgent = new Agent({
 					...captureOptions,
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
@@ -7169,7 +7194,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					serviceTierResolver: agent.serviceTierResolver,
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
-					getToolContext: toolCall => toolContextStore.getContext(toolCall),
+					getToolContext: toolCall => ({ ...toolContextStore.getContext(toolCall), refusalRun }),
 					// A side request over the primary's prefix: the same request shaping, cache-routed to it.
 					streamFn: (streamModel, context, streamOptions) => {
 						const request = session.prepareConversationRequest(streamModel, context, {
@@ -7193,6 +7218,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					textToolCalls: agent.textToolCalls,
 					abortOnFabricatedToolResult: cfgToolsAbortOnFabricatedResult.get(settings),
 				});
+				return captureAgent;
 			},
 		});
 

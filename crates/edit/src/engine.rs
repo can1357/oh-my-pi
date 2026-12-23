@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use crate::{error::EditError, files::FileSource, store::EditStore, stream_json::ArgSnapshot};
+use crate::{
+	error::EditError, files::FileSource, path_policy::PathRoots, store::EditStore,
+	stream_json::ArgSnapshot,
+};
 
 /// The edit variants the tool exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -233,7 +236,8 @@ pub struct PreviewFile {
 }
 
 /// Static projection of a payload (no filesystem access): target paths, the
-/// per-file added-lines digest for stream matchers, and delete/move intents.
+/// per-file added-lines digest for stream matchers, each file's section of the
+/// payload, and delete/move intents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inspection {
 	/// Every path the payload targets, one entry per section (duplicates kept).
@@ -243,6 +247,13 @@ pub struct Inspection {
 	pub entries:  Vec<(String, String)>,
 	/// Delete / move intents for the ACP permission gate.
 	pub file_ops: Vec<FileOpIntent>,
+	/// `(path, section)`: the payload text about each file, patch grammar kept,
+	/// so a check scoped to one file also sees what the payload removes from it,
+	/// deletes or moves, and nothing about its other files. A move destination
+	/// gets the sections whose content the move carries; same-path sections
+	/// merge. Empty for the single-file modes (`replace`, `patch`), whose whole
+	/// payload is about one file.
+	pub sections: Vec<(String, String)>,
 }
 
 /// A destructive file operation a payload declares.
@@ -280,6 +291,43 @@ pub trait ModeEngine: Send + Sync {
 		store: &EditStore,
 	) -> Result<Vec<StagedFile>, EditError>;
 
-	/// Static projection of the payload (no file reads).
+	/// Static projection of the payload (no filesystem access): paths are
+	/// compared as authored.
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection;
+
+	/// [`Self::inspect`] with paths resolved the way [`Self::stage`] resolves
+	/// them, so a move destination also gets the text written to its source
+	/// under another spelling. Reads no file content; a payload that moves
+	/// files has its paths looked up on disk.
+	fn inspect_in(&self, args: &ArgSnapshot, _roots: PathRoots<'_>) -> Inspection {
+		self.inspect(args)
+	}
+
+	/// The file [`Self::stage`] resolves each path it edits or moves a file to,
+	/// as `(authored, file)`, without staging or reading any. A path that fails
+	/// to resolve is left out; a missing one the host has not answered yet is
+	/// recorded in `files` and resolves as authored.
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<(String, Resolved)> {
+		resolve_each(self.inspect(args).paths, true, files)
+	}
+}
+
+/// `(authored, file)` for each of `paths` that resolves.
+pub(crate) fn resolve_each(
+	paths: Vec<String>,
+	must_exist: bool,
+	files: &mut dyn FileSource,
+) -> Vec<(String, Resolved)> {
+	paths
+		.into_iter()
+		.filter_map(|path| {
+			let resolved = files.resolve(&path, must_exist).ok()?;
+			Some((path, resolved))
+		})
+		.collect()
 }

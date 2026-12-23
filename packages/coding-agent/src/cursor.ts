@@ -37,6 +37,7 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
+import { type } from "@oh-my-pi/omptype";
 import { editDiffString } from "@oh-my-pi/pi-natives";
 import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
@@ -44,6 +45,7 @@ import type { Settings } from "./config/settings";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
+import type { ToolGuardCall } from "./extensibility/extensions/runner";
 import type { MCPResourceReadResult } from "./mcp/types";
 import {
 	approvalRestrictions,
@@ -109,6 +111,11 @@ interface CursorExecBridgeOptions {
 	getEditReplaceTool?: () => CursorBridgeTool | undefined;
 	getToolContext?: () => AgentToolContext | undefined;
 	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
+	/** The session's tool guard (`tools.guard`): its refusal of a call approval allowed, or undefined to run it. */
+	runToolGuard?: (
+		call: Pick<ToolGuardCall, "toolCallId" | "tool" | "args" | "tier">,
+		signal?: AbortSignal,
+	) => Promise<string | undefined>;
 	emitEvent?: (event: AgentEvent) => void;
 	/**
 	 * Whether frames that mutate the filesystem WITHOUT running a registry tool
@@ -488,6 +495,7 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
  */
 async function refuseByWritePolicy(
 	options: CursorExecBridgeOptions,
+	toolCallId: string,
 	toolName: string,
 	pathArg: string,
 	signal?: AbortSignal,
@@ -536,9 +544,30 @@ async function refuseByWritePolicy(
 			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
 		}
 	}
-	if (policy === "allow") return null;
-	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	if (policy !== "allow") return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	// No prompt is asked here, so the tool guard screens the mutation like any unprompted write.
+	const cwd = options.getCwd?.() ?? options.cwd;
+	// Describes the frame to the guard only; the frame itself mutates the file, so this tool never executes.
+	const frameTool: AgentTool = {
+		name: toolName,
+		label: toolName,
+		description: NATIVE_WRITE_DESCRIPTIONS[toolName] ?? toolName,
+		parameters: type({ path: "string" }),
+		approval: "write",
+		approvalCacheTargets: () => [resolveToCwd(pathArg, cwd)],
+		execute: async () => {
+			throw new Error(`The native "${toolName}" frame runs outside the tool registry.`);
+		},
+	};
+	const call = { toolCallId, tool: frameTool, args: { path: pathArg }, tier: "write" as const };
+	return (await options.runToolGuard?.(call, signal)) ?? null;
 }
+
+/** What the native frames that mutate the filesystem directly do, as the tool guard's judge reads them. */
+const NATIVE_WRITE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+	delete: "Deletes the file at `path` (Cursor's native delete).",
+	write: "Writes an MCP resource's contents to the file at `path` (Cursor's resource download).",
+};
 
 async function executeDelete(
 	options: CursorExecBridgeOptions,
@@ -557,7 +586,7 @@ async function executeDelete(
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
+	const refusal = await refuseByWritePolicy(options, toolCallId, toolName, pathArg, signal);
 	if (refusal) {
 		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
 	}
@@ -1106,7 +1135,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
+			// The frame reaches this handler without its call id.
+			const refusal = await refuseByWritePolicy(this.options, "cursor:write", "write", downloadPath, frame?.signal);
 			if (refusal) throw new Error(refusal);
 		}
 		if (frame?.signal?.aborted) {
