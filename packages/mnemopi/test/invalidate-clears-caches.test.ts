@@ -4,7 +4,7 @@ import { invalidate, remember } from "@oh-my-pi/pi-mnemopi/core/beam/store";
 import type { RecallResult } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { QueryCache } from "@oh-my-pi/pi-mnemopi/core/query-cache";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
-import { beamState, closing } from "./helpers/Umnemopi2";
+import { beamState, owned as closing } from "./helpers/Umnemopi1";
 
 test.each(["working", "episodic", "missing"] as const)(
 	"invalidating a %s row clears cached recall only on a match",
@@ -12,7 +12,7 @@ test.each(["working", "episodic", "missing"] as const)(
 		using db = closing(openDatabase(":memory:"));
 		using cache = closing(new QueryCache<RecallResult>());
 		initBeam(db);
-		const beam = beamState(db, "session-a");
+		const beam = beamState("session-a", db);
 		beam.caches.queryCache = cache;
 		const working = remember(beam, "quarterly corridor forecast");
 		db.run(
