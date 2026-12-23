@@ -1518,6 +1518,36 @@ describe("TTSR gate rules", () => {
 				expect(await Bun.file(path.join(cwd, "src/free.ts")).text()).toBe("dropAll();\n");
 			});
 
+			it.each([[["notes.txt", "src/guarded.ts"]], [["src/guarded.ts", "notes.txt"]]])(
+				"[gate-76] matches an astCondition in the language of each file conflict://* resolves, read as %j",
+				async files => {
+					const session = await reading(...files);
+					const fields = { astCondition: ["dropAll()"] };
+					const write = (content: string) => gatedWrite(session, { path: "conflict://*", content }, { fields });
+
+					expect(await write("dropAll();")).toContain("no-write guidance");
+					expect(await write("@ours")).toContain("no-write guidance");
+					expect(await guarded()).toBe(conflict);
+					expect(await Bun.file(path.join(cwd, "notes.txt")).text()).toBe(conflict);
+					expect(await write("keep();")).toBe("written");
+				},
+			);
+
+			it.skipIf(process.platform === "win32")(
+				"[gate-77] matches an astCondition in the language of the file a conflicted link leads to",
+				async () => {
+					await Bun.write(path.join(cwd, "src/guarded.ts"), conflict);
+					await fs.symlink("src/guarded.ts", path.join(cwd, "link.txt"));
+					const session = await reading("link.txt");
+					const fields = { astCondition: ["dropAll()"] };
+
+					expect(await gatedWrite(session, { path: "conflict://1", content: "dropAll();" }, { fields })).toContain(
+						"no-write guidance",
+					);
+					expect(await guarded()).toBe(conflict);
+				},
+			);
+
 			it("[gate-66] asks a prefiltered rule about a recorded side the content only names", async () => {
 				const session = await reading("src/guarded.ts");
 				const fields = { condition: ["dropAll"] };

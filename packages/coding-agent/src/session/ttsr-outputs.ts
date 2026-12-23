@@ -231,43 +231,51 @@ export class TtsrToolInspector {
 	}
 
 	/**
-	 * `output` once the call's `targets` are known: one about a path that is recovered to another file, or that is a
-	 * link to one, also matches as that file, which its subject then names, masked by `sanitizeText`.
+	 * `output` once the call's `targets` are known, once per file it changes: a path that is recovered to another file,
+	 * or that is a link to one, also matches as that file, which the subject then names, masked by `sanitizeText`. Files
+	 * are kept apart so each is matched in its own language.
 	 */
 	withTargets(
-		{ output, judged }: GateOutput,
+		gateOutput: GateOutput,
 		targets: EditTarget[],
 		sanitizeText: ((text: string) => string) | undefined,
-	): GateOutput {
+	): GateOutput[] {
+		const { output, judged } = gateOutput;
 		const filePaths = output.context.filePaths ?? [];
-		const written = new Set<string>();
+		/** By location, the names each changed file has besides `filePaths`; the last is where its links lead. */
+		const changed = new Map<string, Set<string>>();
 		for (const { path: named, file, location, canonical } of targets) {
 			if (file === undefined || location === undefined || canonical === undefined) continue;
 			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
-			if (file !== named) written.add(file);
+			let names = changed.get(location);
+			if (!names) {
+				names = new Set();
+				changed.set(location, names);
+			}
+			if (file !== named) names.add(file);
 			if (canonical === location && !path.isAbsolute(file)) continue;
 			// The working directory's own path may go through a link, which leads to no other file; an absolute path
 			// may name a file below it by where that link leads.
 			const cwd = this.#cwd();
 			const inside = path.relative(fs.realpathSync(cwd), canonical);
 			if (path.resolve(cwd, inside) === location) continue;
-			if (!inside.startsWith("..")) written.add(inside);
-			else if (canonical !== location) written.add(canonical);
+			if (!inside.startsWith("..")) names.add(inside);
+			else if (canonical !== location) names.add(canonical);
 		}
-		if (written.size === 0) return { output, judged };
-		const files = [...written];
-		const names = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
-		return {
-			output: {
-				...output,
-				context: {
-					...output.context,
-					// First, so an `astCondition` reads the content in the language of the file written.
-					filePaths: [...files.flatMap(file => this.#normalizePathCandidates(file)), ...filePaths],
-				},
-			},
-			judged: { ...judged, subject: `${judged.subject} (writes ${names})` },
-		};
+		const renamed = [...changed.values()].filter(names => names.size > 0);
+		// The files that only have the names the call gives them share the output as it is.
+		const plain = renamed.length === 0 || renamed.length < changed.size ? [gateOutput] : [];
+		const resolved = renamed.map(names => {
+			const files = [...names];
+			const shown = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
+			// The file written comes first, so an `astCondition` reads the content in its language, not a link's.
+			const written = files.reverse().flatMap(file => this.#normalizePathCandidates(file));
+			return {
+				output: { ...output, context: { ...output.context, filePaths: [...written, ...filePaths] } },
+				judged: { ...judged, subject: `${judged.subject} (writes ${shown})` },
+			};
+		});
+		return [...plain, ...resolved];
 	}
 
 	#gateOutputs(toolCall: ToolCall, tool: TtsrTool): TtsrOutput[] {

@@ -797,7 +797,7 @@ export class TtsrCoordinator {
 		const verdicts = await Promise.all(
 			this.#inspector
 				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
-				.map(output => this.#inspector.withTargets(output, targets, call.sanitizeText))
+				.flatMap(output => this.#inspector.withTargets(output, targets, call.sanitizeText))
 				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
