@@ -144,7 +144,7 @@ export class AuthBrokerClient {
 	 * after that connects anew (fresh DNS) and that connection is pooled until the next error.
 	 */
 	#dropConnection = false;
-	/** Last broker version seen in a response header; a change to a version unlike ours warns once. */
+	/** Broker version in its latest response, if it stamps one; a change to a version unlike ours warns once. */
 	#brokerVersion: string | undefined;
 
 	constructor(opts: AuthBrokerClientOptions) {
@@ -255,7 +255,7 @@ export class AuthBrokerClient {
 				body: contentType ?? "",
 			});
 		}
-		this.#noteBrokerVersion(response.headers);
+		this.#noteBrokerVersion(response);
 
 		let sawFirstEvent = false;
 		for await (const sse of readSseEvents(response.body, opts.signal)) {
@@ -334,28 +334,44 @@ export class AuthBrokerClient {
 	 * `x-omp-version`: that header names this process, and the broker records it
 	 * on the report's `clients` row. `client` goes only to a broker that stamps
 	 * its version: one from before the header drops the field at best, and its
-	 * strict report schema answers 400 to it at worst.
+	 * strict report schema answers 400 to it at worst. A broker downgraded since
+	 * its last answer gets the report again without `client`.
 	 */
-	reportClientUsage(
+	async reportClientUsage(
 		report: ClientUsageReportRequest,
 		signal?: AbortSignal,
 		opts: { relayed?: boolean } = {},
 	): Promise<ClientUsageReportResponse> {
-		return this.#request<ClientUsageReportResponse>("POST", "/v1/usage/observed", {
-			body:
-				report.client !== undefined && this.#brokerVersion === undefined
-					? { ...report, client: undefined }
-					: report,
-			schema: "clientUsageReportResponseSchema",
-			signal,
-			relayed: opts.relayed,
-		});
+		const send = (body: ClientUsageReportRequest) =>
+			this.#request<ClientUsageReportResponse>("POST", "/v1/usage/observed", {
+				body,
+				schema: "clientUsageReportResponseSchema",
+				signal,
+				relayed: opts.relayed,
+			});
+		if (report.client === undefined) return send(report);
+		if (this.#brokerVersion !== undefined) {
+			try {
+				return await send(report);
+			} catch (error) {
+				if (!(error instanceof AuthBrokerError) || error.status !== 400) throw error;
+			}
+		}
+		return send({ ...report, client: undefined });
 	}
 
-	/** Per-client token burn aggregates recorded by the broker host. */
-	fetchClientUsageSummary(query?: { sinceMs?: number }, signal?: AbortSignal): Promise<ClientUsageSummaryResponse> {
+	/**
+	 * Per-client token burn aggregates recorded by the broker host. `sources`
+	 * asks for each aggregate's split by gateway client and account, which names
+	 * accounts; a broker that predates it answers without.
+	 */
+	fetchClientUsageSummary(
+		query?: { sinceMs?: number; sources?: boolean },
+		signal?: AbortSignal,
+	): Promise<ClientUsageSummaryResponse> {
 		const params = new URLSearchParams();
 		if (query?.sinceMs !== undefined) params.set("sinceMs", String(query.sinceMs));
+		if (query?.sources) params.set("sources", "1");
 		const path = `/v1/usage/clients${params.size > 0 ? `?${params.toString()}` : ""}`;
 		return this.#request<ClientUsageSummaryResponse>("GET", path, {
 			schema: "clientUsageSummaryResponseSchema",
@@ -575,7 +591,7 @@ export class AuthBrokerClient {
 					body: payload,
 					signal,
 				});
-				this.#noteBrokerVersion(response.headers);
+				this.#noteBrokerVersion(response);
 				if (!response.ok && response.status !== 304) {
 					this.#dropConnection = true;
 					let text = "";
@@ -612,9 +628,14 @@ export class AuthBrokerClient {
 		});
 	}
 
-	#noteBrokerVersion(headers: Headers): void {
-		const brokerVersion = headers.get(AUTH_BROKER_VERSION_HEADER);
-		if (!brokerVersion || brokerVersion === this.#brokerVersion) return;
+	#noteBrokerVersion(response: Response): void {
+		const brokerVersion = response.headers.get(AUTH_BROKER_VERSION_HEADER);
+		if (!brokerVersion) {
+			// Only a success is surely the broker's own answer; a proxy's error page has no header either.
+			if (response.ok) this.#brokerVersion = undefined;
+			return;
+		}
+		if (brokerVersion === this.#brokerVersion) return;
 		this.#brokerVersion = brokerVersion;
 		if (brokerVersion === VERSION) return;
 		logger.warn("auth-broker runs a different omp version than this client", {

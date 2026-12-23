@@ -259,6 +259,12 @@ export function streamPiNative<TApi extends Api>(
 			for await (const frame of watchedSource) {
 				const event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
 				if (event.type === "done" || event.type === "error") sawTerminal = true;
+				// The gateway's row id goes back to it with the next turn, but means nothing to
+				// this process's store. A credential resolved here replaces it (`streamSimple`).
+				if (options?.credentialId === undefined) {
+					const message = "partial" in event ? event.partial : event.type === "done" ? event.message : event.error;
+					if (message?.credentialId !== undefined) message.gatewayCredential = true;
+				}
 				stream.push(event);
 				// `stream.push` resolves `.result()` on `done`/`error`; subsequent
 				// pushes are silently dropped by the base class. We still iterate

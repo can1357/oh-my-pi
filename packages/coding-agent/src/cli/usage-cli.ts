@@ -1790,28 +1790,24 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			// Prefer the broker's fleet-wide record; fall back to the local agent
 			// DB, which has rows only when this machine hosts the broker.
 			const broker = await resolveBrokerClient();
-			const recorded = broker
-				? (await broker.fetchClientUsageSummary({ sinceMs })).clients
+			const clients = broker
+				? (await broker.fetchClientUsageSummary({ sinceMs, sources: true })).clients
 				: authStorage.usage.clientSummary(sinceMs).clients;
-			const redaction = cmd.redact
-				? buildRedactionMap(
-						recorded.flatMap(client =>
-							client.providers.flatMap(usage => usage.sources?.flatMap(source => source.account ?? []) ?? []),
-						),
-					)
-				: undefined;
-			const clients = redaction
-				? recorded.map(client => ({
-						...client,
-						providers: client.providers.map(usage => ({
-							...usage,
-							sources: usage.sources?.map(source => ({
-								...source,
-								account: maskIdentity(redaction, source.account),
-							})),
-						})),
-					}))
-				: recorded;
+			if (cmd.redact) {
+				// Numbered, not masked: identity keys share their `email:`/`account:` prefix, so telling
+				// several apart by a revealed part can spell one out.
+				const aliases = new Map<string, string>();
+				for (const client of clients) {
+					for (const usage of client.providers) {
+						for (const source of usage.sources ?? []) {
+							if (source.account === undefined) continue;
+							const alias = aliases.get(source.account) ?? `account ${aliases.size + 1}`;
+							aliases.set(source.account, alias);
+							source.account = alias;
+						}
+					}
+				}
+			}
 			if (cmd.json) {
 				process.stdout.write(`${JSON.stringify({ generatedAt: nowMs, sinceMs, clients }, null, 2)}\n`);
 				return;

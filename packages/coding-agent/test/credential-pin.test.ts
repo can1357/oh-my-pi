@@ -1,6 +1,10 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
+import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
 import { credentialPinHash, recordCredentialPin, seedCredentialPins } from "../src/session/credential-pin";
 import { SessionManager } from "../src/session/session-manager";
@@ -148,6 +152,67 @@ describe("credential pins", () => {
 		const active = getAccounts().find(account => account.active);
 		expect(active?.accountId).toBe(expected);
 		if (sticky === "account-b") expect(active?.lastUsedAtMs).toBe(pinTime + Math.max(0, delta));
+	});
+
+	test("a turn served through a gateway is not credited to a local account with the same row id", async () => {
+		await storage.credentials.set("corp", mintOAuthCredential("local"));
+		const [local] = storage.credentials.list("corp");
+		const settings = Settings.isolated({ "compaction.enabled": false });
+		const registry = new ModelRegistry(storage, undefined, { settings });
+		using gateway = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				// The provider leaves the roster while its request is in flight.
+				registry.unregisterProvider("corp");
+				const message = { ...assistantMessage("corp", Date.now()), model: "m", credentialId: local?.id };
+				return new Response(
+					`data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\ndata: [DONE]\n\n`,
+					{
+						headers: { "Content-Type": "text/event-stream" },
+					},
+				);
+			},
+		});
+		registry.registerProvider("corp", {
+			baseUrl: `http://127.0.0.1:${gateway.port}`,
+			apiKey: "gateway-token",
+			api: "openai-completions",
+			transport: "pi-native",
+			models: [
+				{
+					id: "m",
+					name: "m",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 8192,
+					maxTokens: 128,
+				},
+			],
+		});
+		const model = registry.find("corp", "m");
+		if (!model) throw new Error("expected the registered model");
+		const observe = vi.spyOn(storage.usage, "observe");
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "gateway-token",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: registry,
+		});
+		try {
+			await session.prompt("hi");
+			await session.waitForIdle();
+			expect(observe.mock.calls.map(([entry]) => [entry.provider, entry.credentialId])).toEqual([
+				["corp", undefined],
+			]);
+		} finally {
+			await session.dispose();
+			vi.restoreAllMocks();
+		}
 	});
 
 	test("recording appends the serving account's hash once and dedupes repeats", () => {

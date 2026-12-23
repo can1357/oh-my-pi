@@ -31,33 +31,34 @@ function serveBroker() {
 	return { brokerStore, handle };
 }
 
-test("omp usage clients --redact masks the accounts it names and keeps the gateway client", async () => {
+test("omp usage clients --redact tells accounts apart without revealing any of them", async () => {
 	const { brokerStore, handle } = serveBroker();
+	// Keys contained in one another leave a revealing mask nothing to show but a whole key.
+	const accounts = ["account:123", "account:1234", "account:5", "email:dev@example.com|org:team"];
+	const at = Date.now();
 	brokerStore.recordClientUsage({
 		installId: "laptop",
 		client: "ci",
-		entries: [
-			{
-				at: Date.now(),
-				provider: "anthropic",
-				model: "claude-x",
-				account: "email:dev@example.com|org:team",
-				requests: 1,
-				inputTokens: 10,
-				outputTokens: 1,
-				cacheReadTokens: 0,
-				cacheWriteTokens: 0,
-				costUsd: 0,
-			},
-		],
+		entries: accounts.map((account, index) => ({
+			at,
+			provider: "anthropic",
+			model: "claude-x",
+			account,
+			requests: 1,
+			inputTokens: 10 - index,
+			outputTokens: 0,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			costUsd: 0,
+		})),
 	});
 	try {
-		const read = async (redact: boolean) =>
-			(await runUsageJson<ClientUsageSummary>({ action: "clients", redact })).clients[0]?.providers[0]?.sources?.[0];
-		expect(await read(false)).toMatchObject({ client: "ci", account: "email:dev@example.com|org:team" });
-		const redacted = await read(true);
-		expect(redacted?.client).toBe("ci");
-		expect(redacted?.account).not.toMatch(/dev|example|team/);
+		const read = async (redact: boolean) => {
+			const { clients } = await runUsageJson<ClientUsageSummary>({ action: "clients", redact });
+			return clients[0]?.providers[0]?.sources?.map(source => [source.client, source.account]);
+		};
+		expect(await read(false)).toEqual(accounts.map(account => ["ci", account]));
+		expect(await read(true)).toEqual(accounts.map((_, index) => ["ci", `account ${index + 1}`]));
 	} finally {
 		await handle.close();
 		brokerStore.close();

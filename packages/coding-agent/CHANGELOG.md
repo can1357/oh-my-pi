@@ -233,7 +233,7 @@
 
 ### Added
 
-- `omp usage clients` shows which account and which scoped auth-gateway client spent the tokens, and `--redact` masks the accounts
+- `omp usage clients` shows which account and which scoped auth-gateway client spent the tokens, and `--redact` numbers the accounts instead of naming them
 
 ## [19.8.11] - 2026-12-23
 

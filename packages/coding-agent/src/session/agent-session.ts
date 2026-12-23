@@ -6535,11 +6535,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						cacheWrite: assistantMsg.usage.cacheWrite,
 					},
 					costUsd: assistantMsg.usage.cost.total,
-					// A pi-native turn names the gateway's credential row, not one of this store's.
-					credentialId:
-						this.#modelRegistry.find(assistantMsg.provider, assistantMsg.model)?.transport === "pi-native"
-							? undefined
-							: assistantMsg.credentialId,
+					credentialId: assistantMsg.gatewayCredential ? undefined : assistantMsg.credentialId,
 				});
 				// Persist which account served this turn so a resumed process can
 				// re-pin it and keep the provider's account-scoped prompt cache

@@ -31,6 +31,7 @@
 ### Added
 
 - Usage reported to an auth broker now records the OAuth account that served each request and, behind an auth-gateway, the scoped client whose token sent it; `GET /v1/usage/clients` splits each total by them in `sources`
+- Usage reported to an auth broker now records the OAuth account that served each request and, behind an auth-gateway, the scoped client whose token sent it; `GET /v1/usage/clients?sources=1` splits each total by them
 
 ### Fixed
 

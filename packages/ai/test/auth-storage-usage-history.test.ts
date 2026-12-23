@@ -85,6 +85,23 @@ describe("SqliteAuthCredentialStore client usage", () => {
 		expect(db.query("SELECT COUNT(*) AS n FROM client_usage").get()).toEqual({ n: sources.length });
 	});
 
+	it("keeps a provider total equal to its sources when a report lands during the read", () => {
+		recordRequestAt(0, { account: "account:a" });
+		const query = db.query.bind(db);
+		vi.spyOn(db, "query").mockImplementation(((sql: string) => {
+			const statement = query(sql);
+			const all = statement.all.bind(statement);
+			statement.all = (...args) => {
+				const rows = all(...args);
+				recordRequestAt(0, { account: "account:a" });
+				return rows;
+			};
+			return statement;
+		}) as typeof db.query);
+		const usage = store.getClientUsageSummary(0).clients[0]?.providers[0];
+		expect(usage?.sources).toMatchObject([{ requests: usage?.requests }]);
+	});
+
 	it("adds a late report to its own bucket without moving that bucket's time back", () => {
 		for (const minute of [4, 5, 1]) recordRequestAt(minute);
 

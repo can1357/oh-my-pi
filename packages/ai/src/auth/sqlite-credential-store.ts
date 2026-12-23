@@ -2585,63 +2585,52 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const clients = this.#db
 			.query("SELECT install_id, hostname, first_seen, last_seen FROM clients ORDER BY last_seen DESC")
 			.all() as Array<{ install_id: string; hostname: string | null; first_seen: number; last_seen: number }>;
-		const aggregates = this.#db
-			.query(
-				`SELECT install_id, app, provider, SUM(requests) requests, SUM(input_tokens) input_tokens,
-					SUM(output_tokens) output_tokens, SUM(cache_read_tokens) cache_read_tokens,
-					SUM(cache_write_tokens) cache_write_tokens, SUM(cost_usd) cost_usd
-				 FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider
-				 ORDER BY install_id, SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC`,
-			)
-			.all(sinceMs) as Array<{
-			install_id: string;
-			app: string;
-			provider: string;
-			requests: number;
-			input_tokens: number;
-			output_tokens: number;
-			cache_read_tokens: number;
-			cache_write_tokens: number;
-			cost_usd: number;
-		}>;
-		const split = this.#db
+		// Totals are folded from their sources, one read, so a report landing meanwhile cannot
+		// make the two disagree. Largest aggregate first, then its largest source.
+		const rows = this.#db
 			.query(
 				`SELECT install_id, app, provider, client, account, SUM(requests) requests, SUM(input_tokens) inputTokens,
 					SUM(output_tokens) outputTokens, SUM(cache_read_tokens) cacheReadTokens,
-					SUM(cache_write_tokens) cacheWriteTokens, SUM(cost_usd) costUsd
+					SUM(cache_write_tokens) cacheWriteTokens, SUM(cost_usd) costUsd,
+					SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) tokens
 				 FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider, client, account
-				 ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC`,
+				 ORDER BY install_id, SUM(tokens) OVER (PARTITION BY install_id, app, provider) DESC, app, provider, tokens DESC`,
 			)
 			.all(sinceMs) as Array<
-			ClientUsageTotals & { install_id: string; app: string; provider: string; client: string; account: string }
+			ClientUsageTotals & {
+				install_id: string;
+				app: string;
+				provider: string;
+				client: string;
+				account: string;
+				tokens: number;
+			}
 		>;
-		const sourcesByAggregate = new Map<string, ClientUsageSource[]>();
-		for (const { install_id, app, provider, client, account, ...totals } of split) {
-			const key = `${install_id}\u0000${app}\u0000${provider}`;
-			const source = { client: client || undefined, account: account || undefined, ...totals };
-			const sources = sourcesByAggregate.get(key);
-			if (sources) sources.push(source);
-			else sourcesByAggregate.set(key, [source]);
-		}
 		const providersByInstall = new Map<string, ClientProviderUsage[]>();
-		for (const row of aggregates) {
-			let list = providersByInstall.get(row.install_id);
+		for (const { install_id, app, provider, client, account, tokens: _tokens, ...totals } of rows) {
+			let list = providersByInstall.get(install_id);
 			if (!list) {
 				list = [];
-				providersByInstall.set(row.install_id, list);
+				providersByInstall.set(install_id, list);
 			}
-			const sources = sourcesByAggregate.get(`${row.install_id}\u0000${row.app}\u0000${row.provider}`);
-			list.push({
-				app: row.app === "" ? undefined : row.app,
-				provider: row.provider,
-				requests: row.requests,
-				inputTokens: row.input_tokens,
-				outputTokens: row.output_tokens,
-				cacheReadTokens: row.cache_read_tokens,
-				cacheWriteTokens: row.cache_write_tokens,
-				costUsd: row.cost_usd,
-				sources: sources?.some(source => source.client || source.account) ? sources : undefined,
-			});
+			const source: ClientUsageSource = { client: client || undefined, account: account || undefined, ...totals };
+			const usage = list.at(-1);
+			if (usage && (usage.app ?? "") === app && usage.provider === provider) {
+				usage.requests += totals.requests;
+				usage.inputTokens += totals.inputTokens;
+				usage.outputTokens += totals.outputTokens;
+				usage.cacheReadTokens += totals.cacheReadTokens;
+				usage.cacheWriteTokens += totals.cacheWriteTokens;
+				usage.costUsd += totals.costUsd;
+				usage.sources?.push(source);
+			} else {
+				list.push({ app: app || undefined, provider, ...totals, sources: [source] });
+			}
+		}
+		for (const list of providersByInstall.values()) {
+			for (const usage of list) {
+				if (!usage.sources?.some(source => source.client || source.account)) delete usage.sources;
+			}
 		}
 		return {
 			clients: clients.map(client => ({
