@@ -1452,6 +1452,82 @@ describe("tool guard", () => {
 		expect(stops).toEqual(["The tool guard refused 20 tool calls in this run; the run stopped."]);
 	});
 
+	describe("when an eval cell makes the calls", () => {
+		/** Sends messages of one `eval` call each, whose cell then makes `calls`; a gate refuses the "bad" commands. */
+		function setup() {
+			const runner = new ExtensionRunner(
+				[],
+				new ExtensionRuntime(),
+				cwd,
+				SessionManager.inMemory(),
+				{} as ModelRegistry,
+			);
+			const { guard, settings } = guardWith(
+				fakeJudge({ routine: 1 }, 0),
+				{ "tools.approvalMode": "yolo" },
+				{
+					gate: async ({ args }) =>
+						(args as { command?: string }).command === "bad"
+							? { covered: true, refusal: "frozen" }
+							: { covered: false },
+				},
+			);
+			runner.setToolGuard(guard);
+			const wrap = (inner: AgentTool) => new ExtensionToolWrapper(inner, runner) as ExtensionToolWrapper<any>;
+			const [evalTool, bashTool] = [wrap(tool("eval", "exec")), wrap(bash)];
+			const run = (id: string, command: string, parentToolCallId: string) =>
+				bashTool
+					.execute(id, { command }, undefined, undefined, { settings, parentToolCallId } as AgentToolContext)
+					.catch(() => {});
+			const sendCell = async (id: string, calls: (cell: string) => Promise<unknown>) => {
+				await evalTool.execute(id, { code: "" }, undefined, undefined, {
+					settings,
+					toolCall: { batchId: `batch-${id}`, index: 0, total: 1, toolCalls: [{ id, name: "eval" }] },
+				} as unknown as AgentToolContext);
+				await calls(id);
+			};
+			return { sendCell, run };
+		}
+		const stopped = "The tool guard refused 3 tool calls in a row; the run stopped.";
+
+		it("stops the run after three messages whose cells were refused, each cell counting once", async () => {
+			const { sendCell, run } = setup();
+			const refusedTwice = async (cell: string) => {
+				await run(`js-bash-${cell}-1`, "bad", cell);
+				await run(`js-bash-${cell}-2`, "bad", cell);
+			};
+			await sendCell("outer-1", refusedTwice);
+			await sendCell("outer-2", refusedTwice);
+			expect(stops).toEqual([]);
+			await sendCell("outer-3", refusedTwice);
+			expect(stops[0]).toBe(stopped);
+		});
+
+		it("stops the run after three messages whose cells ran a refused tool command", async () => {
+			const { sendCell, run } = setup();
+			const refusedCommand = async (cell: string) => {
+				await run(`js-bash-${cell}`, "resolve", cell);
+				await run(`js-bash-${cell}:cmd:1`, "bad", `js-bash-${cell}`);
+			};
+			await sendCell("outer-1", refusedCommand);
+			await sendCell("outer-2", refusedCommand);
+			expect(stops).toEqual([]);
+			await sendCell("outer-3", refusedCommand);
+			expect(stops).toEqual([stopped]);
+		});
+
+		it("starts the row again after a cell whose call went through", async () => {
+			const { sendCell, run } = setup();
+			const refused = (cell: string) => run(`js-bash-${cell}`, "bad", cell);
+			await sendCell("outer-1", refused);
+			await sendCell("outer-2", refused);
+			await sendCell("outer-3", cell => run(`js-bash-${cell}`, "ok", cell));
+			await sendCell("outer-4", refused);
+			await sendCell("outer-5", refused);
+			expect(stops).toEqual([]);
+		});
+	});
+
 	describe("when an extension's tool delegates to the built-in it replaces", () => {
 		/** Sends one message whose calls each delegate to native edits of `files`; a gate refuses the "bad" ones. */
 		async function setup() {

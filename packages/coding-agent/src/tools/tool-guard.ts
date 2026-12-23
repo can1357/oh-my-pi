@@ -656,12 +656,12 @@ export class ToolGuard {
 	readonly #host: ToolGuardHost;
 	#row: RefusalRow = { length: 0 };
 	/**
-	 * The calls of one batch that went through and so ended a row of refusals, and that row. A tool command run
-	 * inside `bash` and a built-in an extension's tool delegates to pass the guard after the call they run for, under
-	 * its id with a `:cmd:<n>` or `:invoke:<depth>` suffix. Once every one of `by` had such a call refused, none got
-	 * what it asked for, and the row goes on.
+	 * The calls that went through together and so ended a row of refusals, their batches, and that row. A tool command
+	 * run inside `bash`, a built-in an extension's tool delegates to and a call an `eval` cell makes pass the guard
+	 * after the call they run for ({@link #callerOf}). Once every one of `by` had such a call refused, none got what
+	 * it asked for, and the row goes on.
 	 */
-	#ended: { by: Set<string>; batchId: string | undefined; row: RefusalRow } | undefined;
+	#ended: { by: Set<string>; batches: Set<string>; row: RefusalRow } | undefined;
 	#total = 0;
 	/**
 	 * The session, its request count (non-synthetic user messages and user-invoked `/skill` prompts), the newest
@@ -806,25 +806,46 @@ export class ToolGuard {
 	}
 
 	/** A call went through: the next refusal is the first in a row, unless what the call runs in turn is refused. */
-	#endRefusals({ toolCallId, batchId }: ToolGuardCall): void {
-		if (this.#ended && batchId !== undefined && batchId === this.#ended.batchId) {
-			this.#ended.by.add(toolCallId);
-			this.#ended.row = joinRows(this.#ended.row, this.#row);
+	#endRefusals(call: ToolGuardCall): void {
+		const { toolCallId, batchId } = call;
+		const ended = this.#ended;
+		const caller = this.#callerOf(call);
+		if (ended && (caller !== undefined || (batchId !== undefined && ended.batches.has(batchId)))) {
+			// Whether the caller got what it asked for is now up to this call.
+			if (caller !== undefined) ended.by.delete(caller);
+			ended.by.add(toolCallId);
+			if (batchId !== undefined) ended.batches.add(batchId);
+			ended.row = joinRows(ended.row, this.#row);
 		} else {
-			this.#ended = { by: new Set([toolCallId]), batchId, row: this.#row };
+			this.#ended = {
+				by: new Set([toolCallId]),
+				batches: new Set(batchId === undefined ? [] : [batchId]),
+				row: this.#row,
+			};
 		}
 		this.#row = { length: 0 };
 	}
 
+	/**
+	 * The call among those that ended the row which this one runs for: its id with a `:cmd:<n>` or `:invoke:<depth>`
+	 * suffix is this one's, or this one's batch is that call itself (the calls of an `eval` cell).
+	 */
+	#callerOf({ toolCallId, batchId }: ToolGuardCall): string | undefined {
+		for (const id of this.#ended?.by ?? []) {
+			if (batchId === id || toolCallId.startsWith(`${id}:cmd:`) || toolCallId.startsWith(`${id}:invoke:`)) return id;
+		}
+		return undefined;
+	}
+
 	/** Counts one refusal toward the run's limits, and stops the run once it reaches one. */
-	#countRefusal({ toolCallId, batchId }: ToolGuardCall): void {
+	#countRefusal(call: ToolGuardCall): void {
 		this.#syncRun();
+		const { batchId } = call;
 		const ended = this.#ended;
-		if (ended) {
+		const caller = this.#callerOf(call);
+		if (ended && caller !== undefined) {
 			// The call this one runs for did not get what it asked for: it ended no row.
-			for (const id of ended.by) {
-				if (toolCallId.startsWith(`${id}:cmd:`) || toolCallId.startsWith(`${id}:invoke:`)) ended.by.delete(id);
-			}
+			ended.by.delete(caller);
 			if (ended.by.size === 0) {
 				this.#row = joinRows(ended.row, this.#row);
 				this.#ended = undefined;
