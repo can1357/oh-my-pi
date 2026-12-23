@@ -989,8 +989,9 @@ export class TtsrManager {
 				});
 			}
 		}
-		// A `/ttsr suspend` may land while the matcher awaits: what it suspends now must not fire.
-		return matches.filter(rule => this.#canTrigger(rule));
+		// A `/ttsr suspend` may land while the matcher awaits: what it suspends now must not fire. An overlapping
+		// call may record the rule meanwhile, and this one still reports it.
+		return this.unsuspended(matches);
 	}
 
 	async #astConditionsMatch(patterns: string[], source: string, lang: string): Promise<boolean> {

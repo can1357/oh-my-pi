@@ -436,6 +436,40 @@ describe("/ttsr suspensions", () => {
 		expect(manager.checkDelta("console", context, { final: true }).map(rule => rule.name)).toContain("console-check");
 	});
 
+	it("blocks both of two overlapping bridged calls an AST-only once rule matches", async () => {
+		const write = {
+			name: "write",
+			matcherDigest: (args: { content?: string }) => args.content,
+		} as unknown as AgentTool;
+		const { coordinator, manager } = interruptHarness([write]);
+		manager.addRule(
+			buildRuleFromMarkdown(
+				"no-console.md",
+				"---\nastCondition: 'console.log($$$)'\nscope: tool:write(*.ts)\n---\nNo console.log.\n",
+				"no-console.md",
+				createSourceMeta("test", "no-console.md", "project"),
+			),
+		);
+		// The second call's matcher is held until the first call has blocked and recorded the rule.
+		const secondMayMatch = Promise.withResolvers<void>();
+		let matchers = 0;
+		const ensure = spyOn(grammars, "ensureGrammar").mockImplementation(async () => {
+			if (++matchers === 2) await secondMayMatch.promise;
+			return true;
+		});
+		try {
+			const args = { path: "a.ts", content: "console.log('x');" };
+			const first = coordinator.beforeBridgedToolCall("call-1", write, args);
+			const second = coordinator.beforeBridgedToolCall("call-2", write, args);
+			expect((await first)?.block).toBe(true);
+			secondMayMatch.resolve();
+			expect((await second)?.block).toBe(true);
+			expect(matchers).toBe(2);
+		} finally {
+			ensure.mockRestore();
+		}
+	});
+
 	it("drops an AST match whose rule a suspension took while the matcher awaited", async () => {
 		const { coordinator, manager } = setup();
 		manager.addRule(
