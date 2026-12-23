@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed saving settings and sessions failing with `Failed to acquire native file lock … Operation not permitted` in Linux sandboxes that deny creating Unix sockets ([#23983](https://github.com/can1357/oh-my-pi/issues/23983)).
+
 ## [19.8.10] - 2026-12-22
 
 ### Fixed
