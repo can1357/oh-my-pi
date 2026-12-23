@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Prompt history is no longer lost when only its write-ahead log (`history.db-wal`) is damaged while omp is running.
+- Prompts already saved in `history.db` are no longer lost when only its write-ahead log (`history.db-wal`) is damaged while omp is running.
 
 ## [19.8.11] - 2026-12-23
 
