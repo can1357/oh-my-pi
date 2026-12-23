@@ -36,7 +36,7 @@ import {
 	settleSessionReset,
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
-import { updateEvalState } from "../state";
+import { markEvalKernelDead, updateEvalState } from "../state";
 import type { CellTouchLog } from "../touch-log";
 import {
 	type EvalDisplayOutput,
@@ -163,7 +163,6 @@ interface JsSession {
 	packageEnvironment?: string;
 	worker: JsEvalWorkerHandle;
 	state: "alive" | "dead";
-	stateSessions: Set<ToolSession>;
 	pending: Map<string, PendingRun>;
 	ownerIds: Set<string>;
 	hasFallbackOwner: boolean;
@@ -259,7 +258,6 @@ export async function executeInVmContext(options: {
 		updateEvalState(options.session, {
 			language: "js",
 			kernelId: session.kernelId,
-			alive: true,
 			loadedPath: options.filename,
 		});
 	}
@@ -426,7 +424,6 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		cwd: process.cwd(),
 		worker,
 		state: "alive",
-		stateSessions: new Set(),
 		pending: new Map(),
 		ownerIds: new Set(),
 		hasFallbackOwner: false,
@@ -629,7 +626,6 @@ async function acquireSession(
 			packageEnvironment: snapshot.packageEnvironment,
 			worker,
 			state: "alive",
-			stateSessions: new Set(),
 			pending: new Map(),
 			ownerIds: new Set(),
 			hasFallbackOwner: false,
@@ -928,9 +924,7 @@ async function killSessionFor(session: JsSession, error: Error, options: { force
 async function killSession(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
 	if (session.state === "dead") return;
 	session.state = "dead";
-	for (const toolSession of session.stateSessions) {
-		updateEvalState(toolSession, { language: "js", kernelId: session.kernelId, alive: false });
-	}
+	markEvalKernelDead("js", session.kernelId);
 	// This kill is the sole settler of every run from here on. Mark them all before a single tool
 	// controller is aborted: an aborted bridge call's `finally` runs during the drain below, and an
 	// unmarked run would let it release a worker success the runtime never got to stand behind —
@@ -958,11 +952,9 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 
 function markJsSessionAlive(session: JsSession, toolSession: ToolSession, environment: string | undefined): void {
 	if (session.state !== "alive") return;
-	session.stateSessions.add(toolSession);
 	updateEvalState(toolSession, {
 		language: "js",
 		kernelId: session.kernelId,
-		alive: true,
 		environment,
 		interpreter: `Bun ${Bun.version}`,
 	});

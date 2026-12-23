@@ -27,11 +27,10 @@ const MAX_FIELD_CHARS = 512;
 /** Language identifiers used by retained-kernel lifecycle notifications. */
 export type EvalStateLanguage = "python" | "js";
 
-/** A backend's observed kernel lifecycle or successful script-load event. */
+/** A backend's report of a live kernel or a script successfully loaded into it. */
 export interface EvalStateUpdate {
 	language: EvalStateLanguage;
 	kernelId?: string;
-	alive: boolean;
 	environment?: string;
 	interpreter?: string;
 	loadedPath?: string;
@@ -138,13 +137,13 @@ function appendLoadedPath(runtime: MutableEvalRuntimeState, loadedPath: string):
 	}
 }
 
-function runtimeEntryByKernel(
+function runtimeByKernel(
 	bucket: EvalSessionBucket,
 	language: EvalStateLanguage,
 	kernelId: string,
-): [string, MutableEvalRuntimeState] | undefined {
-	for (const entry of bucket.runtimes) {
-		if (entry[1].language === language && entry[1].kernelId === kernelId) return entry;
+): MutableEvalRuntimeState | undefined {
+	for (const runtime of bucket.runtimes.values()) {
+		if (runtime.language === language && runtime.kernelId === kernelId) return runtime;
 	}
 	return undefined;
 }
@@ -172,7 +171,8 @@ function newestRuntimeValue(
 }
 
 /**
- * Records a real retained-runtime lifecycle transition.
+ * Records a retained runtime as alive in the session's current bucket.
+ * {@link markEvalKernelDead} reports its death.
  *
  * Actual kernel identities are retained separately. Owner membership keeps a
  * shared base kernel visible to parent and child sessions while an owner-scoped
@@ -188,26 +188,7 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 	const kernelId = normalizeOptional(update.kernelId);
 	const configKey = runtimeConfigKey(update.language, cwd, interpreter);
 	const bucket = touchBucket(sessionId);
-	const exact = kernelId ? runtimeEntryByKernel(bucket, update.language, kernelId) : undefined;
-	let runtime = exact?.[1];
-
-	if (!update.alive) {
-		if (!runtime && !kernelId) {
-			const candidates = Array.from(bucket.runtimes.entries()).filter(
-				([, candidate]) => candidate.configKey === configKey,
-			);
-			runtime =
-				newestRuntime(candidates, candidate => !candidate.shared && candidate.ownerIds.has(ownerId))?.[1] ??
-				newestRuntime(candidates, candidate => candidate.shared)?.[1];
-		}
-		if (!runtime) return;
-		runtime.alive = false;
-		runtime.environment = environment ?? runtime.environment;
-		runtime.interpreter = interpreter ?? runtime.interpreter;
-		runtime.updatedAt = Date.now();
-		bucket.updatedAt = runtime.updatedAt;
-		return;
-	}
+	let runtime = kernelId ? runtimeByKernel(bucket, update.language, kernelId) : undefined;
 
 	if (!runtime) {
 		const candidates = Array.from(bucket.runtimes.entries()).filter(
@@ -261,6 +242,23 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 	}
 	if (update.loadedPath) appendLoadedPath(runtime, update.loadedPath);
 	bucket.updatedAt = runtime.updatedAt;
+}
+
+/**
+ * Marks a retained kernel dead in every session that lists it.
+ *
+ * Takes no session: a tool session's eval session id changes on `/new` and
+ * `/resume`, so by the time its kernel dies it may name a different bucket.
+ */
+export function markEvalKernelDead(language: EvalStateLanguage, kernelId: string): void {
+	const now = Date.now();
+	for (const bucket of registry.values()) {
+		const runtime = runtimeByKernel(bucket, language, kernelId);
+		if (!runtime) continue;
+		runtime.alive = false;
+		runtime.updatedAt = now;
+		bucket.updatedAt = now;
+	}
 }
 
 function cloneRuntime(runtime: MutableEvalRuntimeState): EvalRuntimeState {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- After `/new` and then `/resume`, the model is no longer told that an eval kernel shut down in between is still alive with its variables ([#24024](https://github.com/can1357/oh-my-pi/issues/24024)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

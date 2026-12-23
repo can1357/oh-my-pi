@@ -6,6 +6,7 @@ import {
 	type EvalStateUpdate,
 	formatEvalStateContext,
 	getEvalState,
+	markEvalKernelDead,
 	updateEvalState,
 } from "../../src/eval/state";
 import type { ToolSession } from "../../src/tools";
@@ -20,14 +21,14 @@ function toolSession(sessionId: string, cwd: string, ownerId?: string): ToolSess
 	} as ToolSession;
 }
 
-/** Records a live (or, with `alive: false`, dead) runtime report for `session`. */
+/** Records a live runtime report for `session`. */
 function report(
 	session: ToolSession,
 	language: EvalStateLanguage,
 	kernelId: string,
 	extra: Partial<EvalStateUpdate> = {},
 ) {
-	updateEvalState(session, { language, kernelId, alive: true, ...extra });
+	updateEvalState(session, { language, kernelId, ...extra });
 }
 
 const runtimes = (session: ToolSession) => getEvalState(session)?.runtimes;
@@ -72,7 +73,7 @@ describe("eval state registry", () => {
 			loadedPaths: [path.join(cwd, "child.ts")],
 		});
 
-		report(parent, "js", "shared-js", { alive: false });
+		markEvalKernelDead("js", "shared-js");
 		expect(runtimes(parent)?.[0]?.alive).toBe(false);
 		expect(runtimes(child)?.[0]?.alive).toBe(true);
 	});
@@ -83,7 +84,7 @@ describe("eval state registry", () => {
 		const interpreter = "/managed/python";
 		report(session, "python", "old-kernel", { interpreter, loadedPath: path.join(cwd, "old.py") });
 		report(session, "python", "new-kernel", { interpreter, loadedPath: path.join(cwd, "new.py") });
-		report(session, "python", "old-kernel", { interpreter, alive: false });
+		markEvalKernelDead("python", "old-kernel");
 
 		expect(runtimes(session)).toEqual([
 			expect.objectContaining({
@@ -121,7 +122,7 @@ describe("eval state registry", () => {
 			interpreter: "Bun",
 			loadedPath: path.join(cwd, "loaded.ts"),
 		});
-		report(session, "js", "js-kernel", { alive: false });
+		markEvalKernelDead("js", "js-kernel");
 
 		const deadContext = formatEvalStateContext(session);
 		expect(deadContext).toContain("JavaScript: dead; state is unavailable");

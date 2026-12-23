@@ -23,7 +23,7 @@ import {
 } from "../executor-base";
 import type { JsStatusEvent } from "../js/shared/types";
 import { getEnabledEvalPreludes } from "../preludes";
-import { updateEvalState } from "../state";
+import { markEvalKernelDead, updateEvalState } from "../state";
 import { type EvalToolDescriptor, type EvalToolInvokeResult, parseEvalToolDescriptors } from "../types";
 import {
 	createKernelSessionRegistry,
@@ -174,9 +174,7 @@ interface SessionKernelReplacement {
 interface PythonSession extends KernelSession<PythonKernel> {
 	generation: number;
 	replacement?: SessionKernelReplacement;
-	/** Tool sessions told this session's kernels are alive; each kernel death is reported to all of them. */
-	stateSessions: Set<ToolSession>;
-	/** Kernel whose death is already wired to `stateSessions`. */
+	/** Kernel whose death is already wired to the eval state registry. */
 	watchedKernel?: PythonKernel;
 }
 
@@ -187,19 +185,13 @@ interface PythonSession extends KernelSession<PythonKernel> {
  */
 function reportKernelAlive(session: PythonSession, kernel: PythonKernel, toolSession: ToolSession | undefined): void {
 	if (!toolSession) return;
-	session.stateSessions.add(toolSession);
 	if (session.watchedKernel !== kernel) {
 		session.watchedKernel = kernel;
-		void kernel.whenDead().then(() => {
-			for (const stateSession of session.stateSessions) {
-				updateEvalState(stateSession, { language: "python", kernelId: kernel.id, alive: false });
-			}
-		});
+		void kernel.whenDead().then(() => markEvalKernelDead("python", kernel.id));
 	}
 	updateEvalState(toolSession, {
 		language: "python",
 		kernelId: kernel.id,
-		alive: true,
 		interpreter: kernel.pythonPath,
 	});
 }
@@ -444,7 +436,7 @@ const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutor
 		const normalizedCwd = normalizeKernelSessionCwd(cwd);
 		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, options.interpreter)}`;
 	},
-	createSession: session => ({ ...session, generation: 0, stateSessions: new Set() }),
+	createSession: session => ({ ...session, generation: 0 }),
 	startKernel,
 	executeWithKernel: async (kernel, code, options) => {
 		const result = await executeWithKernel(kernel, code, options);
@@ -459,7 +451,6 @@ const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutor
 			updateEvalState(options.toolSession, {
 				language: "python",
 				kernelId: kernel.id,
-				alive: true,
 				interpreter: kernel.pythonPath,
 				loadedPath: options.filename,
 			});
