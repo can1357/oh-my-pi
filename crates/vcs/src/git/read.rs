@@ -302,9 +302,8 @@ impl GitRepo {
 	/// Neither path runs a program the repository's config names; see
 	/// [`passive`](super::passive).
 	///
-	/// `cancel` ends the git this runs, its config preflight included, with
-	/// the processes that git started and still owns, and returns
-	/// [`Error::Canceled`].
+	/// `cancel` ends the git this runs, its config preflight included, and
+	/// returns [`Error::Canceled`].
 	pub fn status_porcelain(
 		&self,
 		options: &StatusOptions,
