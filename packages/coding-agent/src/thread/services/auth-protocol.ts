@@ -304,6 +304,8 @@ export type AuthStorageProtocol = {
 	"blocks.deleteAll": RpcMethod<[credentialId: number], void>;
 
 	setAccountPolicies: RpcMethod<[config: AuthAccountPolicyConfig], void>;
+	/** Hold main's storage open for an agent in the worker. Returns a sync release (`rpcSync`), or undefined when it is not shared. */
+	hold: RpcMethod<[], (() => void) | undefined>;
 };
 
 /**

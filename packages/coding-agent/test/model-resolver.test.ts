@@ -6,6 +6,8 @@ import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
+import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
+import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
 	expandRoleAlias,
@@ -646,6 +648,231 @@ describe("resolveModelOverride", () => {
 		const result = resolveModelOverride([pattern], registry);
 		expect(route(result.model)).toBe(expected);
 		expect(result).toMatchObject({ thinkingLevel, explicitThinkingLevel: true });
+	});
+});
+
+describe("resolveModelOverrideWithAuthFallback exact candidates", () => {
+	test.each([
+		{
+			name: "a later credentialed exact model",
+			candidate: "openai/gpt-4o:high",
+			credentialed: true,
+			selectsLater: true,
+		},
+		{ name: "a fuzzy near miss", candidate: "openai/gpt-4", credentialed: true, selectsLater: false },
+		{
+			name: "a later model without credentials",
+			candidate: "openai/gpt-4o:high",
+			credentialed: false,
+			selectsLater: false,
+		},
+	])("walks $name without falling back to the parent", async ({ candidate, credentialed, selectsLater }) => {
+		const [primary, later] = mockModels;
+		const parent = { ...primary, id: "parent" };
+		const getApiKey = vi.fn(async (model: Model, _sessionId?: string) =>
+			model === parent || (model === later && credentialed) ? "test-key" : undefined,
+		);
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			["anthropic/claude-sonnet-4-5", candidate],
+			"anthropic/parent",
+			{ getAvailable: () => [primary, later, parent], getApiKey },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true },
+		);
+		expect(resolved.model).toBe(selectsLater ? later : primary);
+		expect(resolved.authFallbackUsed).toBe(false);
+		expect(resolved.thinkingLevel).toBe(selectsLater ? Effort.High : undefined);
+		expect(getApiKey.mock.calls.every(([model, sessionId]) => model !== parent && sessionId === "spawn-id")).toBe(
+			true,
+		);
+	});
+
+	/**
+	 * A real in-memory credential store: `anthropic` holds only `oauth`, `openai` an API key. Credential
+	 * errors come from the auth cascade itself, never from the test.
+	 */
+	const withCredentialStore = async (
+		oauth: { access: string; refresh: string; expires: number; accountId: string },
+		run: (registry: ModelRegistry, auth: AuthStorage) => Promise<void>,
+	): Promise<void> => {
+		const envKeys = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+		const savedEnv = envKeys.map(key => [key, process.env[key]] as const);
+		for (const key of envKeys) delete process.env[key];
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			await auth.credentials.set("anthropic", [{ type: "oauth", ...oauth }]);
+			await auth.credentials.set("openai", [{ type: "api_key", key: "sk-openai" }]);
+			const registry = new ModelRegistry(auth, undefined, {
+				settings: Settings.isolated(),
+				ignoreLocalModelConfig: true,
+				cacheDbPath: ":memory:",
+			});
+			await run(registry, auth);
+		} finally {
+			vi.restoreAllMocks();
+			auth.close();
+			for (const [key, value] of savedEnv) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	};
+	const liveOAuth = {
+		access: "live-access",
+		refresh: "refresh-1",
+		expires: Date.now() + 3_600_000,
+		accountId: "acc-a",
+	};
+	const expiredOAuth = { ...liveOAuth, access: "expired-access", expires: Date.now() - 60_000 };
+	/** A host key callback on the request path, which surfaces a transient OAuth refresh failure. */
+	const requestKey = (registry: ModelRegistry) => async (model: Model) =>
+		(await registry.getApiKeyWithCredentialForProvider(model.provider, "spawn-id", { modelId: model.id }))?.apiKey;
+
+	test("treats a pool with no account for a candidate as a miss, not a failure", async () => {
+		await withCredentialStore(liveOAuth, async (registry, auth) => {
+			const [primary, later] = mockModels;
+			// The spawn's session may use only an anthropic account the store does not hold.
+			auth.sessions.restrict("anthropic", "spawn-id", ["account:acc-b"]);
+			await expect(registry.getApiKey(primary, "spawn-id")).rejects.toThrow("restricted to its OAuth account pool");
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+				undefined,
+				{ getAvailable: () => [primary, later], getApiKey: registry.getApiKey.bind(registry) },
+				undefined,
+				"spawn-id",
+				{ exactOnly: true },
+			);
+			expect(resolved.model).toBe(later);
+		});
+	});
+
+	test("skips a candidate whose OAuth refresh is unavailable for a later credentialed one", async () => {
+		await withCredentialStore(expiredOAuth, async registry => {
+			const [primary, later] = mockModels;
+			vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("fetch failed: ECONNRESET"));
+			const getApiKey = requestKey(registry);
+			await expect(getApiKey(primary)).rejects.toThrow(OAuthRefreshUnavailableError);
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+				undefined,
+				{ getAvailable: () => [primary, later], getApiKey: registry.getApiKey.bind(registry) },
+				undefined,
+				"spawn-id",
+				{ exactOnly: true, getApiKey },
+			);
+			expect(resolved.model).toBe(later);
+		});
+	});
+
+	test("leaves a transient OAuth refresh failure on the primary to the session's retries", async () => {
+		await withCredentialStore(expiredOAuth, async registry => {
+			const [primary, parent] = mockModels;
+			vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("fetch failed: ECONNRESET"));
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["anthropic/claude-sonnet-4-5"],
+				undefined,
+				{ getAvailable: () => [primary, parent], getApiKey: registry.getApiKey.bind(registry) },
+				undefined,
+				"spawn-id",
+				{ exactOnly: true, getApiKey: requestKey(registry) },
+			);
+			expect(resolved).toMatchObject({ model: primary, authFallbackUsed: false });
+		});
+	});
+
+	test("probes a later upstream pin of the same aggregator model", async () => {
+		const groq = "openrouter/z-ai/glm-4.7@groq";
+		const hostKey = vi.fn((model: Model) => (route(model) === groq ? "host-key" : undefined));
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			[GLM_CEREBRAS, groq],
+			undefined,
+			{
+				getAvailable: () => [getBundledModel("openrouter", "z-ai/glm-4.7")!],
+				getApiKey: async () => "registry-key",
+			},
+			undefined,
+			"spawn-id",
+			{ exactOnly: true, getApiKey: hostKey },
+		);
+		expect(route(resolved.model)).toBe(groq);
+	});
+
+	test.each([
+		{ name: "no key", primaryKey: undefined },
+		{ name: "a resolver that yields no key", primaryKey: async () => undefined },
+	])("skips a candidate whose host callback returns $name", async ({ primaryKey }) => {
+		const [primary, later] = mockModels;
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+			undefined,
+			{ getAvailable: () => [primary, later], getApiKey: async () => "registry-key" },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true, getApiKey: model => (model === later ? async () => "host-key" : primaryKey) },
+		);
+		expect(resolved.model).toBe(later);
+	});
+
+	test.each([
+		{ name: "a later candidate with a working key", patterns: ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"] },
+		{ name: "its own model when it is the only one", patterns: ["anthropic/claude-sonnet-4-5"] },
+	])("runs a candidate whose host key resolver fails on $name", async ({ patterns }) => {
+		const [primary, later] = mockModels;
+		const brokerDown = async (): Promise<string> => {
+			throw new Error("broker 503");
+		};
+		const resolved = await resolveModelOverrideWithAuthFallback(
+			[...patterns],
+			undefined,
+			{ getAvailable: () => [primary, later], getApiKey: async () => "registry-key" },
+			undefined,
+			"spawn-id",
+			{ exactOnly: true, getApiKey: model => (model === later ? "host-key" : brokerDown) },
+		);
+		expect(resolved.model).toBe(patterns.length > 1 ? later : primary);
+	});
+
+	test("stops the walk when the spawn is canceled while a host key resolver runs", async () => {
+		const [primary, later] = mockModels;
+		const controller = new AbortController();
+		const laterKey = vi.fn(() => "host-key");
+		const canceled = async (): Promise<string> => {
+			controller.abort();
+			throw new Error("request aborted");
+		};
+		await expect(
+			resolveModelOverrideWithAuthFallback(
+				["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+				undefined,
+				{ getAvailable: () => [primary, later], getApiKey: async () => "registry-key" },
+				undefined,
+				"spawn-id",
+				{
+					exactOnly: true,
+					getApiKey: model => (model === later ? laterKey() : canceled),
+					signal: controller.signal,
+				},
+			),
+		).rejects.toThrow();
+		expect(laterKey).not.toHaveBeenCalled();
+	});
+
+	test("skips a candidate the child's account pool refuses even when the host callback has a key for it", async () => {
+		await withCredentialStore(liveOAuth, async (registry, auth) => {
+			const [primary, later] = mockModels;
+			// The child's prompt asks this registry before the host callback, so it would reject the first candidate.
+			auth.sessions.restrict("anthropic", "spawn-id", ["account:acc-b"]);
+			const resolved = await resolveModelOverrideWithAuthFallback(
+				["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+				undefined,
+				{ getAvailable: () => [primary, later], getApiKey: registry.getApiKey.bind(registry) },
+				undefined,
+				"spawn-id",
+				{ exactOnly: true, getApiKey: () => "host-key" },
+			);
+			expect(resolved.model).toBe(later);
+		});
 	});
 });
 

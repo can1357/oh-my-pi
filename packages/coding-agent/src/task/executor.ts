@@ -66,7 +66,7 @@ import {
 } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { type OAuthAccountPools, SessionAccountPoolScope, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -186,7 +186,12 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+import {
+	assertPerCallModelApproved,
+	PerCallModelError,
+	type PerCallModelGrants,
+	resolveExactCandidate,
+} from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -571,7 +576,9 @@ export interface ExecutorOptions {
 	journalTaskLabel?: CompletionJournal;
 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
-	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
+	/** Per-call selectors preflight had no catalog to approve; each must be approved here, even when a spawn hook replaced them. */
+	unapprovedModelSelectors?: string[];
+	/** The dispatched model patterns are the caller's per-call selection, not a spawn-hook replacement; their explicit `:level`s are the caller's. */
 	callerSelectedModel?: boolean;
 	/**
 	 * The dispatched model pattern is the selector the user tagged this `m<N>` agent with. The spawn
@@ -5772,6 +5779,28 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
+			let candidatePatterns = modelPatterns;
+			const { perCallModelGrants: grants } = options;
+			if (grants) {
+				// Preflight skips approval while the registry is cold or absent, so hold every literal the call
+				// offered to it before any credential is looked up: an unapproved or non-chat one fails the
+				// call even when an approved one is ahead of it.
+				const available = modelRegistry.getAvailable("all");
+				const catalog = modelRegistry.getAll("all");
+				const approve = (pattern: string): boolean => {
+					const candidate = resolveExactCandidate(pattern, available, catalog).model;
+					if (candidate) assertPerCallModelApproved(candidate, grants, modelRegistry);
+					return candidate !== undefined;
+				};
+				options.unapprovedModelSelectors?.forEach(approve);
+				candidatePatterns = modelPatterns.filter(approve);
+			}
+			// The child's own account pools apply only once its session exists, so probe per-call
+			// candidates through them now rather than through the parent's scope.
+			const probeScope =
+				options.perCallModelGrants && options.oauthAccountPools
+					? new SessionAccountPoolScope(authStorage, options.oauthAccountPools, id)
+					: undefined;
 			const {
 				model,
 				thinkingLevel: resolvedThinkingLevel,
@@ -5780,13 +5809,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
-					modelPatterns,
+					candidatePatterns,
 					options.pinnedModel ? undefined : options.parentActiveModelPattern,
-					modelRegistry,
+					probeScope?.registry(modelRegistry) ?? modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
-				),
+					{
+						exactOnly: !!options.perCallModelGrants,
+						allowedProvider,
+						getApiKey: options.getApiKey,
+						signal: abortSignal,
+					},
+				).finally(() => probeScope?.release()),
 			);
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
@@ -5829,11 +5863,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					resolvedProvider: model.provider,
 					resolvedModel: model.id,
 				});
-			}
-			// Preflight skips these checks while the registry is cold, so hold the model
-			// a per-call child actually starts on to them before its session exists.
-			if (options.perCallModelGrants && model) {
-				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
 			}
 			// The tagged or exact-name override tier dispatch resolved for this
 			// agent. The session evaluates it against its final model —

@@ -26,7 +26,9 @@ import type { ModelSpeed } from "./service-tier";
 
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { MissingApiKeyError, OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -1873,6 +1875,14 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 	return candidates;
 }
 
+/** The model an override list selects, with the thinking level its matching pattern carries. */
+export interface ModelOverrideResolution {
+	model?: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	explicitThinkingLevel: boolean;
+	warning?: string;
+}
+
 /**
  * Resolve a list of override patterns to the first matching model.
  *
@@ -1886,7 +1896,7 @@ export function resolveModelOverride(
 	modelRegistry: ModelLookupRegistry,
 	settings?: Settings,
 	options?: { exactOnly?: boolean },
-): { model?: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel; explicitThinkingLevel: boolean; warning?: string } {
+): ModelOverrideResolution {
 	if (modelPatterns.length === 0) return { explicitThinkingLevel: false };
 	const availableModels = modelRegistry.getAvailable();
 	if (options?.exactOnly) {
@@ -2065,6 +2075,16 @@ export function sessionModelDiscoveryProviders(
  * If neither the subagent nor the parent has working auth, returns the
  * primary resolution unchanged so the existing error path still surfaces
  * a meaningful failure downstream.
+ *
+ * `exactOnly` lists (per-call `model` candidates) walk their own candidates
+ * for working credentials even without a parent pattern, matching each one
+ * exactly; they never fall back to a model outside the list.
+ *
+ * For those lists only, `getApiKey` is the key callback the child session will
+ * use (an SDK host's own resolver). The child's prompt checks the registry
+ * before a request reaches that callback, so a candidate needs a key from both.
+ *
+ * `signal` stops the walk: no further candidate is probed once it aborts.
  */
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
@@ -2072,7 +2092,12 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean; allowedProvider?: string | null },
+	options?: {
+		exactOnly?: boolean;
+		allowedProvider?: string | null;
+		getApiKey?: (model: Model<Api>) => Promise<ApiKey | undefined> | ApiKey | undefined;
+		signal?: AbortSignal;
+	},
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -2097,23 +2122,59 @@ export async function resolveModelOverrideWithAuthFallback(
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}
-	if (!primary.model || !parentActiveModelPattern) {
+	if (!primary.model || (!parentActiveModelPattern && !options?.exactOnly)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 
-	const primaryKey = await modelRegistry.getApiKey(primary.model, sessionId);
+	const signal = options?.signal;
+	const keyFor = async (model: Model<Api>): Promise<string | undefined> => {
+		signal?.throwIfAborted();
+		if (!options?.exactOnly) return modelRegistry.getApiKey(model, sessionId, { signal });
+		let key: string | undefined;
+		try {
+			key = await modelRegistry.getApiKey(model, sessionId, { signal });
+		} catch (error) {
+			// A pool-restricted session throws when none of its accounts can serve a provider, and a failed
+			// OAuth refresh may be transient. Either way a later candidate may serve; when none does, the
+			// selection stays put so the session's own error handling and retries apply.
+			if (error instanceof MissingApiKeyError || error instanceof OAuthRefreshUnavailableError) return undefined;
+			throw error;
+		}
+		if (!key || !options.getApiKey) return key;
+		signal?.throwIfAborted();
+		try {
+			return await resolveApiKeyOnce(await options.getApiKey(model), signal);
+		} catch (error) {
+			signal?.throwIfAborted();
+			// A host's key source fails in ways only the host can classify, so any failure counts as transient here.
+			logger.warn("Host API key lookup failed for a per-call model candidate", {
+				model: formatModelStringWithRouting(model),
+				error: String(error),
+			});
+			return undefined;
+		}
+	};
+	const primaryKey = await keyFor(primary.model);
 	if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 	// The ordered override list is the caller's own fallback chain: an
 	// authenticated later entry beats the parent's model.
-	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
-		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
-		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
+	const candidatePatterns = options?.exactOnly
+		? modelPatterns
+		: resolveConfiguredModelPatterns(modelPatterns, settings);
+	for (const pattern of candidatePatterns) {
+		const candidate = resolveModelOverride([pattern], lookupRegistry, settings, options);
+		// One aggregator model pinned to another upstream is a distinct candidate with its own credential.
+		const isPrimary = options?.exactOnly ? routedModelsAreEqual : modelsAreEqual;
+		if (!candidate.model || isPrimary(candidate.model, primary.model)) continue;
+		const candidateKey = await keyFor(candidate.model);
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
 			return { ...candidate, authFallbackUsed: false };
 		}
+	}
+	if (options?.exactOnly || !parentActiveModelPattern) {
+		return { ...primary, authFallbackUsed: false };
 	}
 
 	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
@@ -2123,8 +2184,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	if (modelsAreEqual(fallback.model, primary.model)) {
 		return { ...primary, authFallbackUsed: false };
 	}
-	const fallbackKey = await modelRegistry.getApiKey(fallback.model, sessionId);
-	if (!isAuthenticated(fallbackKey)) {
+	if (!isAuthenticated(await keyFor(fallback.model))) {
 		return { ...primary, authFallbackUsed: false };
 	}
 

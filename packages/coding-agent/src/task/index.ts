@@ -415,8 +415,9 @@ function validateModel(item: TaskItem | TaskParams, label: string, settings: Set
 }
 
 function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
-	// `validateModel` rejected anything but one string before dispatch.
-	return typeof params.model === "string" ? { perCallModel: params.model } : {};
+	if (params.model === undefined) return {};
+	// `validateModel` rejected anything but one selector or a list of them before dispatch.
+	return { perCallModel: params.model };
 }
 
 /**
@@ -779,8 +780,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (typeof params.name === "string" && params.name.trim()) {
 			lines.push(`Name: ${truncateForPrompt(params.name)}`);
 		}
-		if (typeof params.model === "string") {
-			lines.push(`Model: ${truncateForPrompt(params.model)}`);
+		// A candidate list selects a model too; show it as JSON so its order and boundaries stay visible.
+		if (params.model !== undefined) {
+			lines.push(
+				`Model: ${truncateForPrompt(typeof params.model === "string" ? params.model : JSON.stringify(params.model))}`,
+			);
 		}
 		if (typeof params.task === "string") {
 			lines.push(`Task:\n${truncateForPrompt(params.task)}`);
@@ -819,8 +823,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (isRecord(firstTask)) lines.push(...formatApprovalSteps(firstTask.steps));
 			}
 			for (const [index, item] of tasks.entries()) {
-				if (isRecord(item) && typeof item.model === "string") {
-					lines.push(`Task ${index + 1} model: ${truncateForPrompt(item.model)}`);
+				if (isRecord(item) && item.model !== undefined) {
+					const model = typeof item.model === "string" ? item.model : JSON.stringify(item.model);
+					lines.push(`Task ${index + 1} model: ${truncateForPrompt(model)}`);
 				}
 			}
 			if (tasks.length > 1) {
@@ -1105,7 +1110,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			blocking = (await this.#resolveSpawnPreflight(spawn, signal)).effectiveAgent.blocking === true;
 		} catch {
 			return undefined;
 		}
@@ -1135,7 +1140,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * normalized task params rather than smuggling internal policy over the
 	 * task wire contract.
 	 */
-	#resolveSpawnPreflight(params: TaskParams) {
+	#resolveSpawnPreflight(params: TaskParams, signal: AbortSignal | undefined) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
@@ -1146,6 +1151,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			...this.#resultParams(params),
 			...this.#effortParams(params),
 			...this.#sessionRunParams(params),
+			signal,
 		});
 	}
 
@@ -1228,7 +1234,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const preflights = await Promise.all(
 			normalizedSpawnParams.map(async spawn => {
 				try {
-					return { policy: await this.#resolveSpawnPreflight(spawn) };
+					return { policy: await this.#resolveSpawnPreflight(spawn, signal) };
 				} catch (error) {
 					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
 				}
@@ -1778,7 +1784,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						(singleResult.aborted ?? false) ||
 						singleResult.exitCode !== 0 ||
 						singleResult.error !== undefined;
-					progress.status = singleResult?.aborted ? "aborted" : resultFailed ? "failed" : "completed";
+					// A cancel during model discovery settles the spawn before there is a child result to mark aborted.
+					const aborted = singleResult ? singleResult.aborted === true : runSignal.aborted;
+					progress.status = aborted ? "aborted" : resultFailed ? "failed" : "completed";
 					progress.durationMs = singleResult?.durationMs ?? Math.max(0, Date.now() - startedAt);
 					progress.tokens = singleResult?.tokens ?? 0;
 					progress.requests = singleResult?.requests ?? 0;

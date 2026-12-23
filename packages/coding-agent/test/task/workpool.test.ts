@@ -17,6 +17,7 @@ import type { AgentDefinition } from "../../src/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { WorkPool, WorkPoolRegistry } from "../../src/task/workpool";
 import type { ToolSession } from "../../src/tools";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 
 const AGENT: AgentDefinition = {
 	name: "scout",
@@ -132,7 +133,7 @@ function cardMode(card: CustomMessage): string | undefined {
 	return typeof details.mode === "string" ? details.mode : undefined;
 }
 
-function pool(session: ToolSession, name = "review", model?: string): WorkPool {
+function pool(session: ToolSession, name = "review", model?: string | string[]): WorkPool {
 	return new WorkPool(session, { name, policy: POLICY, model });
 }
 
@@ -228,6 +229,23 @@ describe("WorkPool dispatch", () => {
 		expect(followUp?.message).not.toContain("todo");
 		follow.resolve();
 		await finishPool(session, workpool);
+	});
+
+	it("reports a batch canceled while its worker still discovers models as cancelled, not failed", async () => {
+		const session = makeSession([], 1);
+		const discovering = Promise.withResolvers<void>();
+		// Preflight rejects the way an aborted catalog wait does, before the executor has a result to return.
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(request => {
+			discovering.resolve();
+			return untilAborted(request.signal, Promise.withResolvers<StructuredSubagentResult>().promise);
+		});
+		const workpool = pool(session, "canceled", "@review");
+		workpool.push(["first"]);
+		await discovering.promise;
+		session.asyncJobManager?.cancel(workpool.batches[0]!.jobId, { ownerId: "Main" });
+		await until(() => workpool.batches[0]?.status !== "running");
+		expect(workpool.batches[0]?.status).toBe("cancelled");
+		expect(workpool.items[0]?.status).toBe("cancelled");
 	});
 
 	it("marks only the submitted error item failed after a mixed-result batch", async () => {
@@ -449,23 +467,26 @@ describe("WorkPool dispatch", () => {
 });
 
 describe("WorkPool model selection", () => {
-	const selected = "p/reviewer:high";
+	const selected = ["@review:high", "p/reviewer"];
 
-	it("forwards the pool model to every fresh worker", async () => {
-		const session = makeSession([], 1, true);
-		const initial = stubFirstTurns();
-		const follow = vi.spyOn(executor, "runSubagentFollowUpTurn");
-		const workpool = pool(session, "fresh-models", selected);
-		workpool.push(["one", "two", "three"]);
-		await finishPool(session, workpool);
+	it.each([{ model: "p/reviewer:high" }, { model: selected }])(
+		"forwards the pool selection to every fresh worker: $model",
+		async ({ model }) => {
+			const session = makeSession([], 1, true);
+			const initial = stubFirstTurns();
+			const follow = vi.spyOn(executor, "runSubagentFollowUpTurn");
+			const workpool = pool(session, "fresh-models", model);
+			workpool.push(["one", "two", "three"]);
+			await finishPool(session, workpool);
 
-		expect(initial.mock.calls.map(([request]) => [request.identity?.id, request.perCallModel])).toEqual([
-			["fresh-models-1", selected],
-			["fresh-models-2", selected],
-			["fresh-models-3", selected],
-		]);
-		expect(follow).not.toHaveBeenCalled();
-	});
+			expect(initial.mock.calls.map(([request]) => [request.identity?.id, request.perCallModel])).toEqual([
+				["fresh-models-1", model],
+				["fresh-models-2", model],
+				["fresh-models-3", model],
+			]);
+			expect(follow).not.toHaveBeenCalled();
+		},
+	);
 
 	it("selects each worker on the first turn and reuses its session on subsequent turns", async () => {
 		const session = makeSession([], 1);
@@ -483,6 +504,6 @@ describe("WorkPool model selection", () => {
 		expect(follow.mock.calls).toHaveLength(1);
 		const followUp = follow.mock.calls[0]?.[0];
 		expect(followUp?.id).toBe(initial.mock.calls[0]?.[0].identity?.id ?? "missing first turn id");
-		expect((followUp as { perCallModel?: string } | undefined)?.perCallModel).toBeUndefined();
+		expect(followUp).not.toHaveProperty("perCallModel");
 	});
 });

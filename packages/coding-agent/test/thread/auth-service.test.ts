@@ -6,6 +6,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
+import { shareAuthStorage } from "../../src/session/auth-storage-hold";
 import type { MainThreadLink } from "../../src/thread/protocol";
 import type { WorkerPeer } from "../../src/thread/services";
 import { authService } from "../../src/thread/services/auth";
@@ -114,6 +115,24 @@ describe("auth thread service", () => {
 		await probe.unrestrict(PROVIDER, "child", handle);
 		expect(storage.sessions.permits(PROVIDER, "child", a)).toBe(true);
 		expect(storage.sessions.permits(PROVIDER, "child", b)).toBe(true);
+	});
+
+	it("keeps shared storage open while an agent in the worker holds it, until it lets go or the worker exits", async () => {
+		const close = vi.spyOn(storage, "close").mockImplementation(() => {});
+		expect(await probe.hold()).toBe(false);
+
+		for (const end of ["release", "exit"] as const) {
+			close.mockClear();
+			const releaseRun = shareAuthStorage(storage);
+			expect(await probe.hold()).toBe(true);
+			releaseRun();
+			expect(close).not.toHaveBeenCalled();
+
+			if (end === "release") await probe.releaseHold();
+			else authService.onWorkerExit?.(peer, "exited");
+			expect(close).toHaveBeenCalledTimes(1);
+		}
+		close.mockRestore();
 	});
 
 	it("rebuilds main-thread auth errors by class in the worker", async () => {

@@ -8,15 +8,22 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
+	findOpenRouterRouteVariant,
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	getModelMatchPreferences,
+	formatModelStringWithRouting,
 	resolveModelOverride,
+	resolveModelRoleValue,
 } from "../config/model-resolver";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
+import { ModelRegistry } from "../config/model-registry";
+import { isKindRole } from "../config/model-roles";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
@@ -38,6 +45,8 @@ import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-h
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { discoverAuthStorage } from "../sdk";
+import { holdAuthStorage, shareAuthStorage } from "../session/auth-storage-hold";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
@@ -98,9 +107,11 @@ import {
 } from "./settings";
 import {
 	assertPerCallModelApproved,
+	configuredRoleSources,
 	parentModelGrantPattern,
 	PerCallModelError,
 	type PerCallModelGrants,
+	resolveExactCandidate,
 } from "./model-approval";
 
 /** A selected schema paired with its source and enforcement mode. */
@@ -145,10 +156,10 @@ export interface StructuredSubagentRequest {
 	model?: string | string[];
 	/**
 	 * Per-call `model` from the model-facing surfaces (task items, eval `agent()`
-	 * and `workpool()`): gated by `task.perCallModel`, exact-only, and limited to
-	 * operator-approved models.
+	 * and `workpool()`): gated by `task.perCallModel`, exact ids or configured
+	 * roles (one, or an ordered list), and limited to operator-approved models.
 	 */
-	perCallModel?: string;
+	perCallModel?: string | string[];
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -228,9 +239,15 @@ export interface EffectiveSubagentPolicy {
 	structured: boolean;
 	/** Present for a per-call `model`: every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
+	/** Per-call selectors preflight could not approve without a catalog; the executor approves them even when a spawn hook replaces {@link modelOverride}. */
+	unapprovedModelSelectors?: string[];
+	/** {@link modelOverride} is the caller's per-call selection, not a spawn-hook replacement; its explicit `:level`s are the caller's. */
+	callerSelectedModel?: boolean;
 	/** The selector the user tagged this `m<N>` agent with; absent for every other agent. */
 	taggedModel?: string;
 	schema: StructuredSubagentSchemaResolution;
+	/** Registry a per-call role was resolved against when the session had none; the child reuses it. */
+	modelRegistry?: ModelRegistry;
 	planMode: boolean;
 	isIsolated: boolean;
 	mergeMode: "patch" | "branch";
@@ -367,6 +384,21 @@ function perCallModelDisabledReason(settings: Settings, invocationKind: "task" |
 	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). Omit model to use the agent's configured model.`;
 }
 
+const EXACT_MODEL_SELECTOR = /^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/;
+const ROLE_MODEL_SELECTOR = /^@[^\s/@,*?[\]{}:]+(?::[^\s/@,*?[\]{}:]+)?$/;
+
+/** One string or string array; {@link invalidModelSelectorReason} checks the individual selectors. */
+export function isPerCallModelShape(model: unknown): model is string | string[] {
+	return typeof model === "string" || (Array.isArray(model) && model.every(entry => typeof entry === "string"));
+}
+
+/** Per-call `model` candidates in caller order: one selector, or a non-empty array of them. */
+function perCallModelCandidates(model: unknown): string[] | undefined {
+	if (!isPerCallModelShape(model)) return undefined;
+	if (typeof model === "string") return [model.trim()];
+	return model.length > 0 ? model.map(entry => entry.trim()) : undefined;
+}
+
 /**
  * A blank `model` is absence, not a selector: callers that emit JSON pad optional
  * fields with `""` or `[]`, and whitespace alone names no model.
@@ -377,9 +409,8 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 }
 
 /**
- * Why a per-call `model` cannot be used before dispatch: the `task.perCallModel` gate first, so a
- * caller is never told to fix a selector it may not send, then anything but one exact
- * `provider/model-id[:level]` selector. `undefined` when there is no problem.
+ * Check the gate before the selector: exact ids, configured roles, or an ordered list.
+ * Whether a role is configured in the operator's settings is checked at preflight.
  */
 export function invalidModelSelectorReason(
 	model: unknown,
@@ -389,27 +420,50 @@ export function invalidModelSelectorReason(
 	if (normalizeModelSelector(model) === undefined) return undefined;
 	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
 	if (disabled) return disabled;
+	const candidates = perCallModelCandidates(model);
 	if (
-		typeof model !== "string" ||
-		!/^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/.test(model.trim()) ||
-		// Settings make a legacy `pi/<custom role>` alias read as the role it names.
-		resolveExplicitModelRole(model.trim(), gate.settings) !== undefined
+		candidates?.every(
+			candidate =>
+				ROLE_MODEL_SELECTOR.test(candidate) ||
+				(EXACT_MODEL_SELECTOR.test(candidate) &&
+					resolveExplicitModelRole(candidate, gate.settings.grantAuthority()) === undefined),
+		)
 	) {
-		return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use one exact provider/model-id selector, optionally followed by a supported :level. Role aliases, patterns, and candidate arrays are not accepted.`;
+		return undefined;
 	}
-	return undefined;
+	return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use an exact provider/model-id or a configured @role, optionally followed by a supported :level, or an ordered array of them. Legacy pi/<role> aliases, globs, comma lists and partial ids are not accepted.`;
 }
 
-/** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
-function preflightPerCallModel(
+/** A per-call `model` that passed preflight. */
+interface PerCallModelSelection {
+	/** Grants the running child stays held to. */
+	grants: PerCallModelGrants;
+	/** Exact `provider/model-id[:level]` selectors in preference order; role candidates are expanded through their configured values. */
+	patterns: string[];
+	/** {@link patterns} still need approval: no catalog was available to check them against. */
+	deferred?: boolean;
+	/** The role of a request that is one `@role` selector, reported as the spawn's role; revival still pins the resolved model. */
+	role?: string;
+	/** Registry built for role resolution when the session had none; the child must run against the same catalog. */
+	modelRegistry?: ModelRegistry;
+}
+
+/**
+ * Gate, validate and approve a per-call `model`. Auth storage this opens for a session without one is
+ * registered on `cleanup`, which closes it unless the caller takes ownership of the resolved policy's registry.
+ */
+async function preflightPerCallModel(
 	request: StructuredSubagentRequest,
 	selector: unknown,
 	agent: AgentDefinition,
 	hasModelOverride: boolean,
 	userTaggedEffort: boolean,
 	parentModelPattern: string | undefined,
-): PerCallModelGrants {
-	const { settings, modelRegistry } = request.session;
+	cleanup: DisposableStack,
+): Promise<PerCallModelSelection> {
+	const { settings } = request.session;
+	let { modelRegistry } = request.session;
+	const operatorSettings = settings.grantAuthority();
 	const fail = (message: string): never => {
 		throw new StructuredSubagentError("preflight", message);
 	};
@@ -431,38 +485,200 @@ function preflightPerCallModel(
 		invocationKind: request.invocationKind,
 	});
 	if (selectorProblem) fail(selectorProblem);
-	const perCallModel = selector as string;
+	const candidates = perCallModelCandidates(selector) ?? [];
+	const roles = candidates.map(candidate => {
+		if (!ROLE_MODEL_SELECTOR.test(candidate)) return undefined;
+		const role = resolveExplicitModelRole(candidate, operatorSettings);
+		if (role === undefined) {
+			// An `@name` the resolver does not know is an unconfigured custom role.
+			if (candidate.startsWith("@")) fail(`\`model\` ${JSON.stringify(candidate)} names no configured model role.`);
+			return undefined;
+		}
+		if (role === "default") {
+			fail(
+				`\`model\` ${JSON.stringify(candidate)} is not a per-call selector: omit model to use the agent's configured model, or name the parent's model exactly.`,
+			);
+		}
+		if (isKindRole(role))
+			fail(`\`model\` ${JSON.stringify(candidate)} names a non-chat role; a subagent needs a chat model.`);
+		if (!operatorSettings.getModelRole(role)?.trim()) {
+			fail(
+				`\`model\` ${JSON.stringify(candidate)} names role "${role}", which has no modelRoles entry. Only configured roles are per-call selectors; built-in role defaults are not.`,
+			);
+		}
+		return role;
+	});
 	const grants: PerCallModelGrants = {
 		settings,
 		agentName: agent.name,
 		agentModel: agent.model,
 		agentSource: agent.source,
 		parentModelPattern,
-		matchPreferences: structuredClone(getModelMatchPreferences(settings.grantAuthority())),
+		matchPreferences: structuredClone(getModelMatchPreferences(operatorSettings)),
 	};
-	// A cold registry is checked again in the executor once models are loaded.
-	const available = modelRegistry?.getAvailable("all");
-	if (!modelRegistry || !available?.length) return grants;
-	const model = resolveModelOverride([perCallModel], { getAvailable: () => available }, settings, {
-		exactOnly: true,
-	}).model;
-	// Discovery still running may add it; the executor checks again once the refresh settles.
-	if (!model && modelRegistry.isBackgroundRefreshPending()) return grants;
-	if (!model || modelKind(model) !== "chat") {
-		throw new StructuredSubagentError(
-			"preflight",
-			model
-				? `\`model\` ${JSON.stringify(perCallModel)} is a ${modelKind(model)} model; a subagent needs a chat model.`
-				: `No available model matches \`model\` ${JSON.stringify(perCallModel)}. Use the exact provider/model-id and a supported thinking level. Stop and report an unavailable model instead of substituting another or dropping \`model\`.`,
+	const role = candidates.length === 1 ? roles[0] : undefined;
+	// Expand once: glob values route ordinary roles but never become per-call candidates. A role's `:level`
+	// is the caller's: its value is resolved to a model first, so the level applies to that model and never
+	// turns `<value>:<level>` into a distinct literal catalog id.
+	const roleLevels = candidates.map((candidate, index) =>
+		roles[index] ? splitThinkingSuffix(candidate, 0, MAX_THINKING_SUFFIX_OPTIONS).level : undefined,
+	);
+	const baseSources = candidates.map((candidate, index) => {
+		const candidateRole = roles[index];
+		return candidateRole ? configuredRoleSources(candidateRole, operatorSettings) : [candidate];
+	});
+	const candidateSources = baseSources.map((sources, index) => {
+		const level = roleLevels[index];
+		return level ? sources.map(source => `${source}:${level}`) : sources;
+	});
+	if (candidateSources.every(sources => sources.length === 0)) {
+		fail(
+			`No available approved model matches \`model\` ${JSON.stringify(selector)}. A role selects only its own configured models, never globs or another role's defaults.`,
 		);
 	}
-	try {
-		assertPerCallModelApproved(model, grants, modelRegistry);
-	} catch (error) {
-		if (error instanceof PerCallModelError) fail(error.message);
-		throw error;
+	// A role value is only a pattern until a catalog resolves it, and the executor matches per-call
+	// patterns exactly. Build the registry the executor would create now and hand it to the child.
+	let ownRegistry: ModelRegistry | undefined;
+	if (!modelRegistry && roles.some(Boolean)) {
+		let authStorage = request.session.authStorage;
+		if (!authStorage) {
+			// Discovery can wait on an unreachable auth broker; a canceled call stops waiting and closes what it opens.
+			const discovery = discoverAuthStorage();
+			try {
+				authStorage = await untilAborted(request.signal, discovery);
+			} catch (error) {
+				void discovery.then(
+					storage => storage.close(),
+					() => {},
+				);
+				throw error;
+			}
+			cleanup.defer(shareAuthStorage(authStorage));
+		}
+		ownRegistry = new ModelRegistry(authStorage);
+		ownRegistry.refreshInBackground();
+		modelRegistry = ownRegistry;
 	}
-	return grants;
+	if (!modelRegistry) return { grants, patterns: candidateSources.flat(), deferred: true, role };
+	// A role or list must see the complete catalog before expanding or skipping candidates.
+	// A single exact selector retains the existing cold/in-flight discovery deferral.
+	const discoverySettled = roles.some(Boolean) || Array.isArray(selector);
+	if (discoverySettled) await untilAborted(request.signal, modelRegistry.awaitBackgroundRefresh());
+	const available = modelRegistry.getAvailable("all");
+	if (available.length === 0 && !discoverySettled) {
+		return { grants, patterns: candidateSources.flat(), deferred: true, role };
+	}
+	const chat = modelRegistry.getAvailable("chat");
+	const catalog = modelRegistry.getAll();
+	const fullCatalog = modelRegistry.getAll("all");
+	const exact = { exactOnly: true };
+	const patterns: string[] = [];
+	for (const [index, candidate] of candidates.entries()) {
+		const candidateRole = roles[index];
+		for (const [sourceIndex, source] of candidateSources[index]!.entries()) {
+			const sourceBase = baseSources[index]![sourceIndex]!;
+			const literal = candidateRole
+				? resolveModelOverride([sourceBase], { getAvailable: () => catalog }, undefined, exact).model
+				: undefined;
+			// A synthesized OpenRouter route variant (`…:nitro`) has no catalog row: its base row resolves it.
+			// The resolved id has the value's thinking suffix and upstream pin already parsed off.
+			const literalChat = literal
+				? chat.filter(
+						model =>
+							model.provider === literal.provider &&
+							(model.id === literal.id ||
+								findOpenRouterRouteVariant(`${literal.provider}/${literal.id}`, [model]) !== undefined),
+					)
+				: catalog.some(model => model.id === sourceBase)
+					? chat.filter(model => model.id === sourceBase)
+					: chat;
+			// A fuzzy value resolves before the caller's level applies: `worker` + `:high` must stay on the model
+			// `worker` names, never fuzzy-match a distinct `…worker:high` catalog model.
+			const fuzzyBase =
+				candidateRole && !literal && roleLevels[index]
+					? resolveModelRoleValue(sourceBase, literalChat, {
+							roleLookup: operatorSettings,
+							matchPreferences: grants.matchPreferences,
+						}).model
+					: undefined;
+			// A synthesized route variant keeps its base row here too, as in the literal branch above.
+			const roleChat = fuzzyBase
+				? literalChat.filter(
+						model =>
+							model.provider === fuzzyBase.provider &&
+							(model.id === fuzzyBase.id ||
+								findOpenRouterRouteVariant(`${fuzzyBase.provider}/${fuzzyBase.id}`, [model]) !== undefined),
+					)
+				: literalChat;
+			// Role values remain configurable; absent captured preferences cannot inherit later settings.
+			const resolution = candidateRole
+				? resolveModelRoleValue(source, roleChat, {
+						roleLookup: operatorSettings,
+						matchPreferences: grants.matchPreferences,
+					})
+				: resolveExactCandidate(source, chat, fullCatalog);
+			const model = resolution.model;
+			if (!model) {
+				if (candidateRole) continue;
+				const other = resolveModelOverride([candidate], { getAvailable: () => available }, undefined, exact).model;
+				if (other && modelKind(other) !== "chat") {
+					fail(
+						`\`model\` ${JSON.stringify(candidate)} is a ${modelKind(other)} model; a subagent needs a chat model.`,
+					);
+				}
+				if (!Array.isArray(selector) && modelRegistry.isBackgroundRefreshPending()) {
+					return { grants, patterns: [candidate], deferred: true, role };
+				}
+				continue;
+			}
+			try {
+				assertPerCallModelApproved(model, grants, modelRegistry);
+			} catch (error) {
+				if (!(error instanceof PerCallModelError)) throw error;
+				// Unapproved role expansions are excluded; an unapproved literal fails the whole call.
+				if (candidateRole) continue;
+				fail(error.message);
+			}
+			const identity = formatModelStringWithRouting(model);
+			// A level from a role's configured value is the operator's, not the caller's: an `effort`
+			// hint picks the level instead, as it does over any configured model suffix.
+			const operatorLevel = candidateRole !== undefined && !candidate.includes(":") && request.effort !== undefined;
+			// Keep an explicit :inherit: omitting it would use the agent's configured effort instead.
+			const level = resolution.explicitThinkingLevel && !operatorLevel ? resolution.thinkingLevel : undefined;
+			if (!level) {
+				patterns.push(identity);
+				continue;
+			}
+			// The executor resolves this string again, and a literal catalog id wins over a level split: a level
+			// clamped onto another id (`worker:low` → `worker:high`) must not name a distinct `worker:high` model.
+			// The requested level is clamped the same way there, so it carries the selection when the clamp collides.
+			const requested = splitThinkingSuffix(source, -1, MAX_THINKING_SUFFIX_OPTIONS).level;
+			const leveled = [level, requested]
+				.filter(suffix => suffix !== undefined)
+				.map(suffix => `${identity}:${suffix}`)
+				.find(candidateSelector => {
+					const reresolved = resolveExactCandidate(candidateSelector, available, fullCatalog).model;
+					return reresolved !== undefined && formatModelStringWithRouting(reresolved) === identity;
+				});
+			if (!leveled) {
+				fail(
+					`\`model\` ${JSON.stringify(candidate)} selects ${identity} at level ${level}, but ${JSON.stringify(`${identity}:${level}`)} names a different catalog model. Request a level that does not collide with another model id.`,
+				);
+			}
+			patterns.push(leveled!);
+		}
+	}
+	if (patterns.length === 0) {
+		const subject =
+			candidates.length === 1
+				? `\`model\` ${JSON.stringify(candidates[0])}`
+				: `any \`model\` candidate in ${JSON.stringify(candidates)}`;
+		fail(
+			`No available ${roles.some(Boolean) ? "approved " : ""}model matches ${subject}. Use the exact provider/model-id or a configured role, and a supported thinking level. Stop and report an unavailable model instead of substituting another or dropping \`model\`.`,
+		);
+	}
+	// Unavailable candidates are skipped: the caller's later entries are its own fallback order.
+	return { grants, patterns: [...new Set(patterns)], role, modelRegistry: ownRegistry };
 }
 
 /**
@@ -497,9 +713,14 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
  * Resolve every policy shared by task and eval before allocating artifacts or
  * dispatching work. Callers translate {@link StructuredSubagentError} into
  * their own wire-level error surface.
+ *
+ * Without `owner` this is a preflight: auth storage it opens to resolve a role
+ * is closed before it returns, and the policy carries no registry. A caller
+ * that runs the child passes `owner`, which then holds that storage.
  */
 export async function resolveEffectiveSubagentPolicy(
 	request: StructuredSubagentRequest,
+	owner?: DisposableStack,
 ): Promise<EffectiveSubagentPolicy> {
 	// A per-call model is approved against the operator settings behind any overlay, so reload those too.
 	await request.session.settings.reloadFromDisk({
@@ -579,10 +800,12 @@ export async function resolveEffectiveSubagentPolicy(
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
-	const perCallModelGrants =
+	// Storage preflight opens belongs to this call until `owner` takes it.
+	using cleanup = new DisposableStack();
+	const perCall =
 		perCallSelector === undefined
 			? undefined
-			: preflightPerCallModel(
+			: await preflightPerCallModel(
 					request,
 					perCallSelector,
 					agent,
@@ -592,8 +815,10 @@ export async function resolveEffectiveSubagentPolicy(
 					parentActiveModel
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
+					cleanup,
 				);
-	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+	const perCallModelGrants = perCall?.grants;
+	const parentActiveModelPattern = perCall ? undefined : request.session.getActiveModelString?.();
 	const modelResolution = {
 		requestModel: request.model,
 		settingsOverride: agentModelOverrides[agentName],
@@ -605,9 +830,9 @@ export async function resolveEffectiveSubagentPolicy(
 	// Role identity and patterns come from one call so they cannot be derived
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
-	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+	// role was expanded at preflight and must not go through live role expansion again.
+	const { patterns: modelOverride, role: modelRole } = perCall
+		? { patterns: perCall.patterns, role: perCall.role }
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
@@ -617,6 +842,7 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
+	if (owner) owner.use(cleanup.move());
 	return {
 		discovery,
 		agentName,
@@ -630,6 +856,9 @@ export async function resolveEffectiveSubagentPolicy(
 		oauthAccountPools,
 		parentActiveModelPattern,
 		perCallModelGrants,
+		unapprovedModelSelectors: perCall?.deferred ? perCall.patterns : undefined,
+		callerSelectedModel: perCall !== undefined,
+		modelRegistry: owner ? perCall?.modelRegistry : undefined,
 		taggedModel: userTagged ? agent.model?.[0] : undefined,
 		structured,
 		schema,
@@ -684,7 +913,15 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	const unchanged =
+		replacement.length === policy.modelOverride?.length &&
+		replacement.every((pattern, index) => pattern === policy.modelOverride?.[index]);
+	return {
+		...policy,
+		modelOverride: replacement,
+		modelRoute: spawnResult.note,
+		callerSelectedModel: policy.callerSelectedModel === true && unchanged,
+	};
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -763,6 +1000,19 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 	return { releaseResult: holder(), releaseAgent: holder() };
 }
 
+/** The child's hold on auth storage a run discovered, once the lifecycle keeps that child past the run. */
+interface KeptRegistry {
+	owner?: DisposableStack;
+}
+
+/** `onRelease` of a child. Built here, not in the run: a parked child retains it, and must not retain its spawner. */
+function releaseWithAgent(kept: KeptRegistry, holds: TemporaryArtifactHolds | undefined): () => Promise<void> {
+	return async () => {
+		kept.owner?.dispose();
+		await holds?.releaseAgent();
+	};
+}
+
 /**
  * Agents are rediscovered on every spawn, but the session's skill list is
  * fixed at startup. Rediscover skills once when an agent autoloads a skill the
@@ -831,10 +1081,8 @@ function buildExecutorOptions(
 		parentActiveProvider: session.getActiveModel?.()?.provider,
 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
 		perCallModelGrants: policy.perCallModelGrants,
-		callerSelectedModel:
-			request.perCallModel !== undefined &&
-			policy.modelOverride?.length === 1 &&
-			policy.modelOverride[0] === request.perCallModel.trim(),
+		unapprovedModelSelectors: policy.unapprovedModelSelectors,
+		callerSelectedModel: policy.callerSelectedModel,
 		// An operator override, a per-call model or a spawn-hook reroute replaces the tag's selector and lifts the pin.
 		pinnedModel:
 			policy.taggedModel !== undefined &&
@@ -872,7 +1120,7 @@ function buildExecutorOptions(
 		onToolResult: request.onToolResult,
 		onWakeJob: request.onWakeJob,
 		authStorage: session.authStorage,
-		modelRegistry: session.modelRegistry,
+		modelRegistry: policy.modelRegistry ?? session.modelRegistry,
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		backgroundLifecycle: session.backgroundLifecycle,
@@ -1066,9 +1314,16 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+	// Auth storage discovered for a run stays open for as long as an agent can use it. The run holds what it
+	// discovers, or what an ancestor's run discovered and this session inherited, until the run ends, or until
+	// the lifecycle releases the agent it keeps for revival.
+	using registryOwner = new DisposableStack();
+	const inheritedHold = holdAuthStorage(request.session.modelRegistry?.authStorage ?? request.session.authStorage);
+	if (inheritedHold) registryOwner.defer(inheritedHold);
+	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request, registryOwner));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
+	const keptRegistry: KeptRegistry = {};
 	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
@@ -1103,7 +1358,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.promptCacheMember = promptCacheMember;
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
-		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
+		if (temporaryHolds || policy.modelRegistry || inheritedHold) {
+			baseOptions.onRelease = releaseWithAgent(keptRegistry, temporaryHolds);
+		}
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1224,11 +1481,20 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		);
 	} finally {
 		promptCacheMember?.leave();
+		// Only an agent the lifecycle adopted still holds the lease and the registry; it releases them with the agent.
+		const adopted = agentId !== undefined && AgentLifecycleManager.global().has(agentId);
+		if (adopted) {
+			keptRegistry.owner = registryOwner.move();
+		} else if (deferredCleanup) {
+			// A session still shutting down past its deadline can use the registry until it settles.
+			const lateRegistry = registryOwner.move();
+			trackLateCleanup(
+				deferredCleanup.then(() => lateRegistry.dispose()),
+				{ id: agentId, resource: "auth-storage" },
+			);
+		}
 		if (temporaryHolds) {
-			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
-			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {
-				await temporaryHolds.releaseAgent();
-			}
+			if (!adopted) await temporaryHolds.releaseAgent();
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||

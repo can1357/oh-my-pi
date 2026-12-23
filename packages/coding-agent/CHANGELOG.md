@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Per-call `model` accepts configured `@role[:level]` selectors and ordered candidate lists, and `task.perCallModelAllow` accepts roles and scoped globs ([#19921](https://github.com/can1357/oh-my-pi/pull/19921) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

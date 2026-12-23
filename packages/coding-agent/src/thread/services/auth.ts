@@ -44,6 +44,7 @@ import {
 	AnthropicSlowModeLanes,
 	anthropicSlowModeLanes,
 } from "../../session/anthropic-slow-mode";
+import { forwardAuthStorageHolds, holdAuthStorage } from "../../session/auth-storage-hold";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
 import { type RemoteObject, type RpcServe, registerRpcError, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
@@ -66,6 +67,7 @@ import {
 	RemoteAuthStorageBackend,
 	RemoteSlowModeLane,
 	RemoteSlowModeLanes,
+	remoteUnsubscribe,
 } from "./auth-remote";
 import { fromWireMirrorBatch, RemoteModelRegistryOwner, toWireMirrorBatch } from "./model-registry-mirror";
 import { trackWorkerSubscription, type WireCallback } from "./support";
@@ -339,6 +341,10 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"blocks.deleteAll": (storage, credentialId) => storage.blocks.deleteAll(credentialId),
 
 		setAccountPolicies: (storage, config) => storage.setAccountPolicies(config),
+		hold: storage => {
+			const release = holdAuthStorage(storage);
+			return release && trackWorkerSubscription(state.subscriptions, release);
+		},
 	};
 }
 
@@ -513,10 +519,14 @@ export const authService: ThreadService = {
 
 	installWorker(link: WorkerThreadLink): void {
 		registerAuthErrors();
-		link.importClass<AuthStorage, AuthStorageProtocol>(
-			AUTH_STORAGE_KIND,
-			remote => new AuthStorage(new RemoteAuthStorageBackend(remote)),
-		);
+		link.importClass<AuthStorage, AuthStorageProtocol>(AUTH_STORAGE_KIND, remote => {
+			const storage = new AuthStorage(new RemoteAuthStorageBackend(remote));
+			forwardAuthStorageHolds(storage, () => {
+				const release = remote.callSync("hold");
+				return release && remoteUnsubscribe(release);
+			});
+			return storage;
+		});
 		link.importClass<ModelRegistry, ModelRegistryProtocol>(MODEL_REGISTRY_KIND, mirrorModelRegistry);
 		link.importClass<RemoteSlowModeLanes, SlowModeLanesProtocol>(
 			SLOW_MODE_LANES_KIND,
