@@ -5,6 +5,14 @@
 ### Fixed
 
 - JS `eval` now loads packages added or upgraded during a live session (including with `%bun add`) without restarting the worker or clearing variables, and resolves transitive bare imports inside workspace packages ([#23784](https://github.com/can1357/oh-my-pi/pull/23784) by [@eggpeat](https://github.com/eggpeat))
+### Changed
+
+- Automatic forked side turns (`title-fork`, subagent completion probes, speculative/bridge/idle `handoff`, composer and precise predictions, and idle recaps) now respect each model's `side-turn-cache` capability, avoiding cold full-transcript replays on stateful transports such as `antigravity-acp` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932), [#21841](https://github.com/can1357/oh-my-pi/issues/21841)).
+
+### Fixed
+
+- Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+
 ## [19.8.10] - 2026-12-22
 
 ### Added
