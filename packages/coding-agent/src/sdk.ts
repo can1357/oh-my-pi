@@ -3686,23 +3686,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
-		if (!restrictToolNames) {
-			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
-			modelRegistry.syncExtensionSources(activeExtensionSources);
-			modelRegistry.clearSourceRegistrations(new Set(activeExtensionSources));
-		}
-		if (extensionsResult.runtime.pendingProviderRegistrations.length > 0) {
-			for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
+		const providerRegistrations = extensionsResult.runtime.pendingProviderRegistrations;
+		extensionsResult.runtime.pendingProviderRegistrations = [];
+		// Both branches hydrate cached runtime (extension) provider catalogs before
+		// model resolution. Dynamic-only providers have no synchronous registration
+		// side effect, so a cold --model/provider resume must see the same fresh
+		// SQLite cache that `omp models find` uses before the online refresh
+		// continues in the background.
+		if (restrictToolNames) {
+			for (const { name, config, sourceId } of providerRegistrations) {
 				modelRegistry.registerProvider(name, config, sourceId);
 			}
-			extensionsResult.runtime.pendingProviderRegistrations = [];
+			await modelRegistry.refreshRuntimeProviders("offline");
+		} else {
+			await modelRegistry.replaceSourceRegistrations(
+				extensionsResult.extensions.map(extension => extension.path),
+				providerRegistrations,
+			);
 		}
-		// Hydrate cached runtime (extension) provider catalogs before model
-		// resolution. Dynamic-only providers have no synchronous registration side
-		// effect, so a cold --model/provider resume must see the same fresh SQLite
-		// cache that `omp models find` uses before the online refresh continues in
-		// the background.
-		await modelRegistry.refreshRuntimeProviders("offline");
 		// Online runtime discovery must not steal the event loop from the first UI
 		// frame. Explicit deferred model selectors still start it immediately
 		// because they await it below; normal UI startup receives a one-shot

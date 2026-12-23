@@ -459,6 +459,154 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(metrics(mirror)).toEqual([revision, int, tps]);
 	});
 
+	const replaceRuntime = (provider: string, configs: ProviderConfigInput[], target = registry) =>
+		target.replaceSourceRegistrations(
+			["ext://runtime"],
+			configs.map(config => ({ name: provider, config, sourceId: "ext://runtime" })),
+		);
+	const headerRow = async () => [spec("with-headers", { headers: { "x-model": "secret" } })];
+
+	test("source replacement keeps the rows of an unchanged provider, also those the cache cannot restore", async () => {
+		const provider = "header-bearing-provider";
+		// A child session runs the extension factory again: equal configs, new closures.
+		const configs = () => [
+			runtime({ fetchDynamicModels: async () => [spec("plain"), ...(await headerRow())] }),
+			{ headers: { "x-project": "a" } },
+		];
+		// Restricted children register the same calls again without a replacement.
+		for (const config of [...configs(), ...configs()]) register(provider, config);
+		await registry.refreshRuntimeProviders("online");
+		const check = async () => {
+			expect(ids(provider)).toEqual(["plain", "with-headers"]);
+			const model = registry.find(provider, "with-headers");
+			expect(model && (await registry.resolveModelHeaders(model))).toMatchObject({
+				"x-model": "secret",
+				"x-project": "a",
+			});
+			expect(registry.getProviderDiscoveryState(provider)?.status).toBe("ok");
+		};
+		await check();
+		const replacement = replaceRuntime(provider, configs());
+		expect(ids(provider)).toEqual(["plain", "with-headers"]);
+		await replacement;
+		await check();
+	});
+
+	test("a mirror keeps the rows its owner keeps through a source replacement", async () => {
+		const provider = "mirrored-provider";
+		register(provider, runtime({ fetchDynamicModels: headerRow }));
+		await registry.refreshRuntimeProviders("online");
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner: registry });
+		const { snapshot, unsubscribe } = registry.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
+		mirror.applyMirrorBatch(snapshot);
+		await replaceRuntime(provider, [runtime({ fetchDynamicModels: headerRow })]);
+		await Promise.resolve();
+		unsubscribe();
+		expect(getProviderModels(mirror, provider).map(model => model.id)).toEqual(["with-headers"]);
+	});
+
+	test("source replacement removes providers and sources it leaves out", async () => {
+		const config = runtime({ fetchDynamicModels: async () => [baseModel] });
+		// Clearing a source keeps the rows of credential-scoped providers such as github-copilot.
+		for (const provider of ["kept-provider", "removed-provider", "github-copilot"]) register(provider, config);
+		await registry.refreshRuntimeProviders("online");
+		expect(ids("github-copilot")).toContain(baseModel.id);
+		await replaceRuntime("kept-provider", [config]);
+		expect(ids("kept-provider")).toEqual([baseModel.id]);
+		expect(ids("removed-provider")).toEqual([]);
+		expect(ids("github-copilot")).not.toContain(baseModel.id);
+		await registry.replaceSourceRegistrations([], []);
+		expect(ids("kept-provider")).toEqual([]);
+	});
+
+	test("source replacement keeps the cached models.yml discovery of a provider an extension stops extending", async () => {
+		const provider = "configured-provider";
+		const discovered = {
+			baseUrl: runtimeUrl,
+			apiKey: "K",
+			api: "openai-completions",
+			discovery: { type: "openai-models-list" },
+		};
+		const target = withConfig({ [provider]: discovered }, async () => Response.json({ data: [{ id: "listed" }] }));
+		register(provider, runtime({ fetchDynamicModels: async () => [baseModel] }), "ext://runtime", target);
+		await target.refresh("online");
+		expect(target.find(provider, "listed")).toBeDefined();
+		await target.replaceSourceRegistrations([], []);
+		expect(target.find(provider, "listed")).toBeDefined();
+		expect(target.getProviderDiscoveryState(provider)?.models).toEqual(["listed"]);
+	});
+
+	const movedUrl = "https://moved.example.com/v1";
+	for (const provider of ["moved-provider", "github-copilot"]) {
+		for (const change of ["its own call", "a separate call", "the same config object"]) {
+			test(`source replacement drops the rows of ${provider} when ${change} changes the endpoint`, async () => {
+				const dynamic = runtime({ fetchDynamicModels: headerRow });
+				const configs = change === "a separate call" ? [dynamic, { baseUrl: runtimeUrl }] : [dynamic];
+				for (const config of configs) register(provider, config);
+				await registry.refreshRuntimeProviders("online");
+				expect(ids(provider)).toContain("with-headers");
+				if (change === "the same config object") dynamic.baseUrl = movedUrl;
+				else configs[configs.length - 1] = { ...configs[configs.length - 1], baseUrl: movedUrl };
+				const replacement = replaceRuntime(provider, configs);
+				expect(ids(provider)).not.toContain("with-headers");
+				await replacement;
+				expect(ids(provider)).not.toContain("with-headers");
+			});
+		}
+	}
+
+	for (const provider of ["moved-in-flight-provider", "github-copilot"]) {
+		test(`source replacement does not keep rows of ${provider} fetched before the endpoint changed`, async () => {
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const fetchHeld = async () => {
+				started.resolve();
+				await release.promise;
+				return headerRow();
+			};
+			register(provider, runtime({ fetchDynamicModels: fetchHeld }));
+			const refresh = registry.refreshRuntimeProviders("online");
+			await started.promise;
+			const moved = runtime({ baseUrl: movedUrl, fetchDynamicModels: headerRow });
+			await replaceRuntime(provider, [moved]);
+			release.resolve();
+			await refresh;
+			await replaceRuntime(provider, [moved]);
+			expect(ids(provider)).not.toContain("with-headers");
+		});
+	}
+
+	for (const reload of ["the replacement itself", "an unrelated provider's removal before it"]) {
+		test(`source replacement applies a models.yml edit loaded by ${reload}`, async () => {
+			const provider = "tenant-provider";
+			const withTenant = (tenant: string) => ({ [provider]: { headers: { "x-tenant": tenant } } });
+			const target = withConfig(withTenant("old"));
+			const config = () => runtime({ fetchDynamicModels: async () => [spec("tenant-model")] });
+			register(provider, config(), "ext://runtime", target);
+			register("unrelated-provider", runtime({ models: [baseModel] }), "ext://atomic", target);
+			await target.refreshRuntimeProviders("online");
+			const tenant = async () => {
+				const model = target.find(provider, "tenant-model");
+				return model && (await target.resolveModelHeaders(model))?.["x-tenant"];
+			};
+			expect(await tenant()).toBe("old");
+
+			fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers: withTenant("new") }));
+			if (reload !== "the replacement itself") target.unregisterProvider("unrelated-provider");
+			await replaceRuntime(provider, [config()], target);
+			expect(await tenant()).toBe("new");
+		});
+	}
+
+	test("overlapping source replacements apply in call order", async () => {
+		const provider = "overlapping-provider";
+		const config = runtime({ fetchDynamicModels: async () => [baseModel] });
+		await Promise.all([replaceRuntime(provider, [config]), registry.replaceSourceRegistrations([], [])]);
+		expect(registry.getDiscoveryProviderId(provider)).toBeUndefined();
+		await Promise.all([registry.replaceSourceRegistrations([], []), replaceRuntime(provider, [config])]);
+		expect(registry.getDiscoveryProviderId(provider)).toBeDefined();
+	});
+
 	test("static fallback models combine with dynamic discovery, which retryUnavailableDiscovery recovers", async () => {
 		const provider = "flaky-runtime-provider";
 		let failing = true;
