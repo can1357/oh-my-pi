@@ -11,10 +11,11 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { runYtDlp } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { askVideoQuestion, splitVideoUrlQuestionTarget } from "@oh-my-pi/pi-coding-agent/utils/video-question";
 import { resolveSocialVideo, type SocialVideoPost } from "@oh-my-pi/pi-coding-agent/utils/video-social";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const MP4 = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]);
 const MAX = 1024;
+const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
 /**
  * A fetch stand-in serving `routes` by exact URL; every request is recorded, unknown URLs answer 404. Like `fetch`,
@@ -348,6 +349,78 @@ describe("resolveSocialVideo", () => {
 			expect(net.requests).toEqual([redditJson, hlsMaster]);
 			expect(await fs.readdir(dir)).toEqual([]);
 		}
+	});
+
+	it("localizes a Reddit playlist's unquoted URI attribute and the entry after a bare carriage return", async () => {
+		const net = routes({
+			[redditJson]: redditVideo({ hls_url: hlsMaster }),
+			[hlsMaster]: playlistText(
+				"#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=key.bin,IV=0x1\n#EXTINF:4,\n#x\rHLS_720.ts\n#EXT-X-ENDLIST\n",
+			),
+			"https://v.redd.it/abc/key.bin": bytes(MP4),
+			"https://v.redd.it/abc/HLS_720.ts": bytes(MP4),
+		});
+		let playlist = "";
+		await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async args => {
+				playlist = await Bun.file(args[args.indexOf("-i") + 1]!).text();
+				await Bun.write(args.at(-1)!, MP4);
+			},
+		});
+		expect(playlist).toBe(
+			'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="1.bin",IV=0x1\n#EXTINF:4,\n#x\n2.ts\n#EXT-X-ENDLIST\n',
+		);
+	});
+
+	it.skipIf(!hasFfmpeg)("keeps ffmpeg from reading a local media file a Reddit playlist names", async () => {
+		const secret = path.join(dir, "secret.ts");
+		const make = Bun.spawn(
+			["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=10", "-c:v", "mpeg2video", secret],
+			{ stdin: "ignore" },
+		);
+		expect(await make.exited).toBe(0);
+		const segment = await Bun.file(secret).bytes();
+		const media = (entry: string) =>
+			`#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n${entry}\n#EXT-X-ENDLIST\n`;
+		const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant\n";
+		const dash = `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"><Period><AdaptationSet contentType="video"><Representation id="0" bandwidth="1" mimeType="video/mp2t" width="64" height="64"><BaseURL>${secret}</BaseURL></Representation></AdaptationSet></Period></MPD>`;
+		const results: Record<string, string> = {};
+		for (const [form, url, playlist] of [
+			["ordinary segment", hlsMaster, media("ok.ts")],
+			["bare carriage return", hlsMaster, media(`#x\r${secret}`)],
+			["NUL", hlsMaster, media(`#x\0${secret}`)],
+			["unquoted URI", hlsMaster, media("ok.ts").replace("#EXTINF", `#EXT-X-MAP:URI=${secret}\n#EXTINF`)],
+			["unterminated URI", hlsMaster, media("ok.ts").replace("#EXTINF", `#EXT-X-MAP:URI="${secret}\n#EXTINF`)],
+			["playlist without an extension", hlsMaster, master],
+			["DASH manifest", "https://v.redd.it/abc/manifest", dash],
+		] as const) {
+			const out = await fs.mkdtemp(path.join(dir, "out-"));
+			const net = routes({
+				[redditJson]: redditVideo({ hls_url: url }),
+				[url]: playlistText(playlist),
+				"https://v.redd.it/abc/ok.ts": bytes(segment),
+				"https://v.redd.it/abc/variant": playlistText(media(secret)),
+			});
+			results[form] = await resolveSocialVideo(post("https://redd.it/1vzijco"), out, 1024 * 1024, undefined, {
+				fetchImpl: net.fetchImpl,
+				findYtDlp: () => null,
+			}).then(
+				() => "read",
+				() => "refused",
+			);
+		}
+		expect(results).toEqual({
+			"ordinary segment": "read",
+			"bare carriage return": "refused",
+			NUL: "refused",
+			"unquoted URI": "refused",
+			"unterminated URI": "refused",
+			"playlist without an extension": "refused",
+			"DASH manifest": "refused",
+		});
 	});
 
 	it("refuses a Reddit segment on the media host that redirects elsewhere, before following it", async () => {

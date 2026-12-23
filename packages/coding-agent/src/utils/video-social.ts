@@ -252,11 +252,36 @@ function selectHlsVariant(lines: readonly string[]): string[] {
 	});
 }
 
+/** Line ends as ffmpeg reads a playlist: a bare `\r` and a NUL end a line too. */
+const HLS_LINE_END = /\r\n|[\r\n\0]/;
+/** The start ffmpeg requires of a playlist, whatever its URL or content type says. */
+const HLS_SIGNATURE = "#EXTM3U";
+/** One tag attribute as ffmpeg reads it: a quoted value may hold `\` escapes or lack its closing quote. */
+const HLS_ATTRIBUTE = /([^=]*=)(?:"((?:[^"\\]|\\.)*)"?|([^ \t\v\f,]*))([ \t\v\f,]*)/gsy;
+
+/** `tag` with each `URI` attribute, quoted or not, replaced by the local name `localize` resolves for it. */
+async function localizeTagUris(tag: string, localize: (uri: string) => Promise<string>): Promise<string> {
+	const prefix = /^#EXT-X-[^:]*:[ \t\v\f,]*/.exec(tag)?.[0];
+	if (prefix === undefined) return tag;
+	let rewritten = prefix;
+	let parsed = prefix.length;
+	for (const [attribute, key, quoted, bare, separator] of tag.slice(prefix.length).matchAll(HLS_ATTRIBUTE)) {
+		parsed += attribute.length;
+		rewritten +=
+			key === "URI="
+				? `URI="${await localize(quoted?.replace(/\\(.)/gs, "$1") ?? bare!)}"${separator}`
+				: attribute;
+	}
+	return rewritten + tag.slice(parsed);
+}
+
 /**
  * Copy the HLS video at `url` into `dir` so ffmpeg never touches the network. The playlist, the one variant it plays
- * ({@link selectHlsVariant}) and every segment, key and map they name, `URI="…"` attributes included, are fetched
+ * ({@link selectHlsVariant}) and every segment, key and map they name, `URI` attributes included, are fetched
  * through {@link mediaFetch}: each URL and each redirect hop must be https on the platform's media host. The copies
- * point at the local files, and the downloaded media stays within `maxBytes`. Resolves the local master playlist.
+ * point at the local files, and the downloaded media stays within `maxBytes`. Lines and attributes are read by ffmpeg's
+ * rules, so no entry it would open is missed, and a playlist without the `.m3u8` extension is refused. Resolves the
+ * local master playlist.
  */
 async function localizeHls(
 	post: SocialVideoPost,
@@ -288,7 +313,12 @@ async function localizeHls(
 				if (error instanceof DownloadTooLargeError) throw tooLarge(post, maxBytes);
 				throw error;
 			}
-			budget -= (await fs.stat(dest)).size;
+			const media = Bun.file(dest);
+			// ffmpeg follows a playlist whatever it is called, and this copy's entries are unchecked.
+			if ((await media.slice(0, HLS_SIGNATURE.length).text()) === HLS_SIGNATURE) {
+				throw new Error(`the video of ${post.url} names a playlist without the .m3u8 extension`);
+			}
+			budget -= media.size;
 			return name;
 		}
 		if (playlists >= MAX_HLS_PLAYLISTS) throw new Error(`the video of ${post.url} names too many playlists`);
@@ -310,19 +340,11 @@ async function localizeHls(
 		// Charged before its entries are fetched, so a deep or wide manifest runs out of budget before it descends.
 		budget -= bytes.length;
 		const rewritten: string[] = [];
-		for (const line of selectHlsVariant(new TextDecoder().decode(bytes).split(/\r?\n/))) {
-			const entry = line.trim();
-			if (entry === "") {
-				rewritten.push(line);
-			} else if (!entry.startsWith("#")) {
-				rewritten.push(await localize(entry, served));
-			} else {
-				let tag = line;
-				for (const match of line.matchAll(/URI="([^"]*)"/g)) {
-					tag = tag.replace(match[0], `URI="${await localize(match[1]!, served)}"`);
-				}
-				rewritten.push(tag);
-			}
+		for (const line of selectHlsVariant(new TextDecoder().decode(bytes).split(HLS_LINE_END))) {
+			if (line.trim() === "") rewritten.push(line);
+			// Only a `#` in the first column makes a tag or comment; ffmpeg opens an indented one as an entry.
+			else if (!line.startsWith("#")) rewritten.push(await localize(line.trim(), served));
+			else rewritten.push(await localizeTagUris(line, uri => localize(uri, served)));
 		}
 		await Bun.write(dest, rewritten.join("\n"));
 		return name;
@@ -421,6 +443,8 @@ async function downloadRedditVideo(
 		// Reddit's own media host serves the playlists and everything they name, over https, and every URL and redirect
 		// hop is checked before it is requested; ffmpeg then reads only the local copies, so it never opens the network
 		// or a file outside them. `allowed_extensions` lets it open the local key files its own copies name.
+		// The protocol whitelist cannot tell those copies from other local files: only the rewritten entries keep it
+		// inside the directory. `-f hls` keeps it from probing the download as another manifest type, such as DASH.
 		// Removed with retries once the remux is done: a segment Windows still holds briefly must not fail the video.
 		await using playlists = await TempDir.create(path.join(dir, "hls-"));
 		const playlist = await localizeHls(post, mediaUrl(post, video.hls_url), playlists.path(), maxBytes, signal, deps);
@@ -431,6 +455,8 @@ async function downloadRedditVideo(
 				"file,crypto",
 				"-allowed_extensions",
 				"ALL",
+				"-f",
+				"hls",
 				"-i",
 				playlist,
 				"-c",
