@@ -1231,11 +1231,55 @@ describe("lsp regressions", () => {
 		expect(await resolveSymbolColumn(filePath, 1, "foo")).toBe(0);
 		expect(await resolveSymbolColumn(filePath, 1, "foo#2")).toBe(8);
 		await expect(resolveSymbolColumn(filePath, 1, "nonexistent_symbol")).rejects.toThrow(
-			'Symbol "nonexistent_symbol" not found on line 1',
+			'Symbol "nonexistent_symbol" not found on line 1; occurs nowhere in the file',
 		);
 		await expect(resolveSymbolColumn(filePath, 1, "foo#3")).rejects.toThrow(
 			'Symbol "foo" occurrence 3 is out of bounds on line 1 (found 2)',
 		);
+	});
+
+	it.each<[string, string, number, string, string]>([
+		["an off-by-one line", "run();\nstop();\n", 2, "run", 'Symbol "run" not found on line 2; nearest: line 1'],
+		[
+			"more than three matching lines, with a tie and repeated matches on one line",
+			["run();", "", "run();", "", "run(); run();", "", "run();", "run();"].join("\n"),
+			6,
+			"run",
+			'Symbol "run" not found on line 6; nearest: lines 5, 7, 8',
+		],
+		[
+			"nearer compound identifiers",
+			"run();\nrunner();\n\nrerun();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; nearest: line 1',
+		],
+		[
+			"a case-insensitive-only match",
+			"RUNNER();\n\nRUN();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 3',
+		],
+		[
+			"a farther exact match taking precedence over a nearer differently cased match",
+			"RUN();\n\n\nrun();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 4',
+		],
+		["a line past EOF", "run();\n\nrun();\n", 10, "run", 'Symbol "run" not found on line 10; nearest: lines 3, 1'],
+		[
+			"an occurrence selector on a miss",
+			"\n\nrun();\n",
+			1,
+			"run#2",
+			'Symbol "run" not found on line 1; nearest: line 3',
+		],
+	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
+		const filePath = path.join(cwd, "nearest.ts");
+		await Bun.write(filePath, contents);
+		expect(await rejectionOf(resolveSymbolColumn(filePath, line, spec))).toHaveProperty("message", message);
 	});
 
 	it("feeds document symbol identifier lines into references after Javadoc and annotations", async () => {
