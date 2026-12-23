@@ -85,10 +85,10 @@ const note = (value: BtwHistoryRecord, folded: boolean, inject?: BtwInjectState)
 		/>
 	));
 
-const aside = (answer: string, folded: boolean) =>
+const aside = (answer: string, folded: boolean, status: BtwHistoryRecord["status"] = "complete") =>
 	show(() => (
 		<BtwAside
-			turn={() => ({ question: `Log in with ${TOKEN}`, answer, status: "complete" })}
+			turn={() => ({ question: `Log in with ${TOKEN}`, answer, status })}
 			delivery={() => "sent"}
 			handBack={() => undefined}
 			folded={() => folded}
@@ -205,5 +205,30 @@ describe("secret placeholders in /btw", () => {
 		for (let end = 1; end < TOKEN.length; end++)
 			expect(answered(`Using ${TOKEN.slice(0, end)}`, true).markdown[0]!.text.trim()).toBe("Using");
 		expectMasked(answered(`Using ${TOKEN}`, true), 1);
+	});
+
+	it("keep the dollars that end a finished part of an aside while its turn still runs", () => {
+		for (const dollars of ["$", "$$"]) {
+			const request = `Print the shell pid with echo ${dollars}`;
+			for (const after of ["", "\nPassing that on"]) {
+				const shown = aside(`<inject>${request}</inject>${after}`, false, "running");
+				expect(shown.native.split("\n")).toContain(`→ ${request}`);
+				expect(shown.terminal).toContain(`→ ${request}`);
+			}
+			// The prose before a block is finished once the block opens, and stays so when it closes.
+			const prose = `The pid is ${dollars}`;
+			for (const block of ["<inject>Print", "<inject>Print it</inject>", "<inject>Print it</inject>\n"])
+				expect(aside(`${prose}\n${block}`, false, "running").markdown[0]!.text).toBe(prose);
+		}
+	});
+
+	it("never show half-received in the part of an aside that still grows", () => {
+		for (let end = 1; end < TOKEN.length; end++) {
+			const part = TOKEN.slice(0, end);
+			const request = aside(`Passing on.\n<inject>Log in with ${part}`, false, "running");
+			expect(request.native.split("\n").map(line => line.trim())).toContain("→ Log in with");
+			const prose = aside(`<inject>Log in</inject>\nUsing ${part}`, false, "running");
+			expect(prose.markdown[0]!.text.trim()).toBe("Using");
+		}
 	});
 });

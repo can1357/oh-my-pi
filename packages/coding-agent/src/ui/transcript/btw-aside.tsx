@@ -250,12 +250,19 @@ export function shownInAsideCard(message: object): boolean {
 	return asideCards.get(message)?.() ?? false;
 }
 
-/** The answer's prose (the `<inject>` block taken out) and the block's text, while it streams too. */
-function answerParts(answer: string): { prose: string; request?: string } {
+/**
+ * The answer's prose (the `<inject>` block taken out) and the block's text, while it streams too. `last` is the part
+ * the answer ends in: the only one whose end may still be cut off mid-stream.
+ */
+function answerParts(answer: string): { prose: string; request?: string; last?: "prose" | "request" } {
 	const parts = splitBtwInject(answer);
-	if (!parts) return { prose: answer.trim() };
+	if (!parts) return { prose: answer.trim(), last: "prose" };
 	const request = formatBtwInjectText(parts.inject);
-	return { prose: `${parts.before}${parts.after}`.trim(), ...(request ? { request } : {}) };
+	return {
+		prose: `${parts.before}${parts.after}`.trim(),
+		...(request ? { request } : {}),
+		last: !parts.closed ? "request" : parts.after.trim() ? "prose" : undefined,
+	};
 }
 
 export function BtwAside(props: BtwAsideProps): JSXNode {
@@ -277,7 +284,7 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 				const native = props.native();
 				const foldKey = props.foldKey();
 				return untrack(() => {
-					const { prose, request } = answerParts(turn.answer);
+					const { prose, request, last } = answerParts(turn.answer);
 					const running = turn.status === "running";
 					const delivery = request === undefined ? undefined : rawDelivery;
 					const sent = delivery === "sent" && !handBack;
@@ -310,7 +317,7 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 										<md
 											key="answer"
 											role="omp.btw.aside.answer"
-											{...sideMarkdown(prose, props.obfuscator, running)}
+											{...sideMarkdown(prose, props.obfuscator, running && last === "prose")}
 											stream={running ? true : undefined}
 										/>
 									),
@@ -321,7 +328,14 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 											wrap="word"
 											spans={[
 												{ s: "accent", t: "→ " },
-												{ s: "muted", t: providerDisplayText(request, props.obfuscator?.(), running) },
+												{
+													s: "muted",
+													t: providerDisplayText(
+														request,
+														props.obfuscator?.(),
+														running && last === "request",
+													),
+												},
 											]}
 										/>
 									),
