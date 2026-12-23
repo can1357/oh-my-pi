@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The built-in `perl` no longer garbles other non-ASCII text in a file when it inserts an environment variable ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Added
