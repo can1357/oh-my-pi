@@ -11,14 +11,14 @@ export interface AuthServiceExtensionFlags {
 /**
  * The extensions the broker and the gateway load: installed and project ones as a session discovers them, plus
  * `--extension` files. Ambient hooks stay out, as in `omp usage`: they wrap tool calls, and neither service runs any.
- * An unreadable extension path is skipped with a warning and one that fails to load is logged, so one broken
- * extension cannot stop either service.
+ * An unreadable extension path, a plugin with a malformed manifest or an invalid provider is skipped with a warning,
+ * and an extension that fails to load is logged, so one broken extension cannot stop either service.
  */
 export function authServiceExtensionDiscovery(flags: AuthServiceExtensionFlags): ExtensionDiscoveryOptions {
 	return {
 		additionalExtensionPaths: flags.extensions,
 		disableExtensionDiscovery: flags.noExtensions,
 		includeAmbientHooks: false,
-		skipUnreadablePaths: true,
+		skipInvalid: true,
 	};
 }

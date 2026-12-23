@@ -1403,7 +1403,8 @@ type CliExtensionProviderOptions = ExtensionDiscoveryOptions & {
  * session / `omp models` path: drain the queued provider registrations, then
  * `refreshRuntimeProviders` so dynamically-discovered models exist before
  * selectors are resolved, unless `discoverModels: false` (e.g. `omp usage`,
- * which needs only registered usage providers).
+ * which needs only registered usage providers). A provider the registry rejects
+ * fails the load, unless `skipInvalid` is set: then it is skipped with a warning.
  */
 export async function loadCliExtensionProviders(
 	modelRegistry: ModelRegistry,
@@ -1417,7 +1418,16 @@ export async function loadCliExtensionProviders(
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
 	for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
-		modelRegistry.registerProvider(name, config, sourceId);
+		try {
+			modelRegistry.registerProvider(name, config, sourceId);
+		} catch (error) {
+			if (!options.skipInvalid) throw error;
+			logger.warn("Skipping invalid extension provider", {
+				provider: name,
+				path: sourceId,
+				error: String(error),
+			});
+		}
 	}
 	extensionsResult.runtime.pendingProviderRegistrations = [];
 	if (options.discoverModels !== false) await modelRegistry.refreshRuntimeProviders();
