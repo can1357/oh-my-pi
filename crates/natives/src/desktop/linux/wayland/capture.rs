@@ -255,26 +255,25 @@ fn rgba_from_buffer(
 
 /// What the stream callbacks share with the loop waiting for a frame.
 struct Listener {
-	pw:     &'static PipeWire,
-	stream: *mut pipewire::Stream,
-	pixels: bool,
-	format: Option<VideoFormat>,
-	frame:  Option<CoreResult<CapturedFrame>>,
+	pw:       &'static PipeWire,
+	stream:   *mut pipewire::Stream,
+	pixels:   bool,
+	format:   Option<VideoFormat>,
+	frame:    Option<CoreResult<CapturedFrame>>,
+	deadline: Instant,
 }
 
 static STREAM_EVENTS: StreamEvents = StreamEvents::new(on_param_changed, on_process);
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const SpaPod) {
-	if id != pipewire::SPA_PARAM_FORMAT || param.is_null() {
+	if id != pipewire::SPA_PARAM_FORMAT {
 		return;
 	}
 	// SAFETY: `data` is the stream's live `Listener`, and PipeWire calls back
 	// only from inside `pipewire::iterate`, while nothing else borrows it.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
-	// SAFETY: PipeWire passes a valid POD for the duration of the call.
-	if let Some(format) = pipewire::parse_video_format(unsafe { pipewire::pod_bytes(param) }) {
-		listener.format = Some(format);
-	}
+	// SAFETY: a non-null format POD is valid for the duration of this callback.
+	listener.format = unsafe { pipewire::negotiated_format(param) };
 }
 
 unsafe extern "C" fn on_process(data: *mut c_void) {
@@ -292,16 +291,19 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 	let received = Instant::now();
 	// SAFETY: `buffer` stays dequeued until it is queued back below.
 	if let Some(plane) = unsafe { pipewire::first_plane(buffer) } {
-		let format = listener
-			.format
-			.unwrap_or(VideoFormat { format: 0, width: 0, height: 0 });
+		let format = listener.format.unwrap_or_default();
+		let deadline = listener.deadline;
 		listener.frame = Some(if format.width == 0 || format.height == 0 {
 			Err(DesktopError::capture_failed("PipeWire negotiated an empty frame"))
 		} else if listener.pixels {
 			plane
-				.with_memory(|bytes| rgba_from_buffer(format, plane.chunk, bytes))
+				.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
 				.unwrap_or_else(|| {
-					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
+					Err(if Instant::now() >= deadline {
+						"PipeWire frame timed out".to_string()
+					} else {
+						"PipeWire frame buffer is not memory-mapped readable".to_string()
+					})
 				})
 				.map(|image| CapturedFrame {
 					received: Some(received),
@@ -436,8 +438,8 @@ impl<L: StreamListener> Connection<L> {
 		}
 		connection.hook = Box::into_raw(Box::new(SpaHook::new()));
 		connection.listener = Box::into_raw(Box::new(listener(connection.stream)));
-		let format = pipewire::enum_format();
-		let mut params = [format.as_ptr().cast::<SpaPod>()];
+		let formats = pipewire::enum_formats();
+		let mut params = formats.each_ref().map(|pod| pod.as_ptr().cast::<SpaPod>());
 		// SAFETY: the stream is live; the hook and listener stay allocated until
 		// `Connection::drop` has destroyed the stream; the events table is
 		// static and reads `data` as `L`; the stream copies `params` during the
@@ -475,15 +477,15 @@ fn grab_pipewire_frame(
 	pixels: bool,
 ) -> CoreResult<CapturedFrame> {
 	control::check()?;
+	let deadline = Instant::now() + FRAME_TIMEOUT;
 	let connection = Connection::open(
 		pw,
 		node,
 		fd,
 		pipewire::PW_STREAM_FLAG_AUTOCONNECT | pipewire::PW_STREAM_FLAG_MAP_BUFFERS,
-		|stream| Listener { pw, stream, pixels, format: None, frame: None },
+		|stream| Listener { pw, stream, pixels, format: None, frame: None, deadline },
 	)?;
 	let pw_loop = connection.pw_loop;
-	let deadline = Instant::now() + FRAME_TIMEOUT;
 	loop {
 		control::check()?;
 		// SAFETY: the callbacks run only inside `pipewire::iterate`, so nothing
