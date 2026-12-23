@@ -1053,6 +1053,68 @@ describe("browser tool on a cloud browser", () => {
 	}, 30_000);
 
 	itWithChromium(
+		"ends an open at its deadline when the vendor's live view lookup stalls, keeping the tab",
+		async () => {
+			const names = ["BROWSERBASE_API_KEY", "BROWSERBASE_BASE_URL"] as const;
+			const before = names.map(name => process.env[name]);
+			const stalled = Promise.withResolvers<void>();
+			// The open's own deadline (17 s, less the time already spent), expired by the test.
+			const deadline = new AbortController();
+			const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+			const timeouts = vi
+				.spyOn(AbortSignal, "timeout")
+				.mockImplementation(ms => (ms > 16_000 && ms <= 17_000 ? deadline.signal : realTimeout(ms)));
+			using server = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				idleTimeout: 0,
+				async fetch(req) {
+					const { pathname } = new URL(req.url);
+					if (pathname === "/v1/sessions") return Response.json({ id: "bb", connectUrl: headless().wsEndpoint });
+					if (pathname === "/v1/sessions/bb") return Response.json({});
+					deadline.abort(new DOMException("deadline", "TimeoutError"));
+					await stalled.promise;
+					return new Response("{}");
+				},
+			});
+			process.env.BROWSERBASE_API_KEY = API_KEY;
+			process.env.BROWSERBASE_BASE_URL = `http://127.0.0.1:${server.port}`;
+			const tool = session(undefined, {
+				settings: Settings.isolated({
+					"browser.enabled": true,
+					"browser.relay": false,
+					"browser.cmux": false,
+					"browser.provider": "browserbase",
+					"tools.maxTimeout": 0,
+				}),
+			});
+			const prelude = createBrowserPrelude(tool);
+			try {
+				const opened = await prelude.invoke(
+					{ action: "open", name: "stalled-view", url: "about:blank", timeout: 17 },
+					{ session: tool, toolCallId: "stalled-view" },
+				);
+				expect(deadline.signal.aborted).toBe(true);
+				const text = opened.content.map(part => ("text" in part ? part.text : "")).join("\n");
+				expect(text).toContain('Opened tab "stalled-view"');
+				expect(text).not.toContain("live view");
+			} finally {
+				stalled.resolve();
+				timeouts.mockRestore();
+				await prelude.invoke(
+					{ action: "close", name: "stalled-view" },
+					{ session: tool, toolCallId: "stalled-view-close" },
+				);
+				for (const [i, name] of names.entries()) {
+					if (before[i] === undefined) delete process.env[name];
+					else process.env[name] = before[i];
+				}
+			}
+		},
+		20_000,
+	);
+
+	itWithChromium(
 		"keeps the session's CDP URL out of a tab worker's failed connection",
 		async () => {
 			using gateway = startRefusingGateway(headless().wsEndpoint);

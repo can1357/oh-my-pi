@@ -851,7 +851,8 @@ async function openOnKind(
 		let liveView: string | undefined;
 		if (cloud && result.created) {
 			const ui = session.eventBus?.hasListeners(BROWSER_LIVE_VIEW_EVENT_CHANNEL) ? session.eventBus : undefined;
-			const link = await cloud.liveView(tab.targetId);
+			// The tab is open already: a lookup the deadline or a cancel cuts short only costs the link.
+			const link = await untilAborted(openSignal, () => cloud.liveView(tab.targetId)).catch(() => undefined);
 			if (link && ui) {
 				const event: BrowserLiveViewEvent = { tab: name, vendor: cloud.label, session: cloud.id, url: link };
 				ui.emit(BROWSER_LIVE_VIEW_EVENT_CHANNEL, event);
