@@ -21,6 +21,9 @@
 ### Fixed
 
 - Sessions and auto-compactions waiting for a usage limit to reset now continue within seconds when you sign in with another usable account, including from a different omp process ([#24007](https://github.com/can1357/oh-my-pi/issues/24007)).
+### Fixed
+
+- `omp plugin doctor` now reports an error for an enabled npm, git, or linked plugin whose extension fails to load, such as one importing `@earendil-works/pi-tui` ([#23995](https://github.com/can1357/oh-my-pi/issues/23995)).
 
 ## [19.8.11] - 2026-12-23
 
