@@ -364,7 +364,7 @@ import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
-import { ToolGuard } from "../tools/tool-guard";
+import { ToolGuard, type ToolGuardAgent } from "../tools/tool-guard";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
@@ -3551,72 +3551,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.#extensionRunner?.setToolGuard?.(
-			new ToolGuard({
-				settings: this.settings,
-				cwd: () => this.sessionManager.getCwd(),
+			this.createToolGuard({
 				messages: () => this.agent.state.messages,
-				judge: () => {
-					const judge = resolveJudge({
-						settings: this.settings,
-						registry: this.#modelRegistry,
-						sessionModel: this.model,
-						sessionId: this.sessionId,
-						metadataResolver: provider => this.agent.metadataForProvider(provider),
-						purpose: "tool-guard",
-						onUsage: journalJudgmentUsage(this.sessionManager),
-						telemetry: this.agent.telemetry,
-						cache: sharedJudgmentCache(),
-						costGate: this.#costGate,
-					});
-					// The judgment carries the user's requests, so it follows the session's credential redaction and
-					// masks configured secrets in what the guard does not mask itself (the directories, the host).
-					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
-					const obfuscator = this.#obfuscator;
-					return {
-						judge: (request, options) => {
-							const masked =
-								obfuscator?.obfuscates() && isRecord(request.state)
-									? {
-											...request,
-											state: obfuscateToolArguments(obfuscator, request.state) as typeof request.state,
-										}
-									: request;
-							return withCredentialRedaction(redact, () => judge.judge(masked, options));
-						},
-					};
-				},
-				mask: text => this.#obfuscator?.obfuscate(text) ?? text,
 				stop: reason => {
 					void this.abort({ reason });
 				},
-				// The built-in `ask` form's own records, kept per answer on the branch: an extension's `ask`, a
-				// result hook, or a tool registered later cannot add or forge one.
-				askConsents: () =>
-					this.sessionManager
-						.getBranch()
-						.flatMap(entry =>
-							entry.type === "custom" && entry.customType === ASK_CONSENT_ENTRY && isAskConsent(entry.data)
-								? [entry.data]
-								: [],
-						),
-				// The IRC bridge's own records, for the same reason.
-				parentRequests: () =>
-					this.sessionManager
-						.getBranch()
-						.flatMap(entry =>
-							entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
-								? [entry.data]
-								: [],
-						),
-				sessionId: () => this.sessionManager.getSessionId(),
-				// Compaction replaces the context, not the branch: the requests stay readable there.
-				requestMessages: () =>
-					this.sessionManager.getBranch().flatMap(entry => {
-						if (entry.type === "message") return [entry.message];
-						if (entry.type !== "custom_message") return [];
-						const message = customMessageEntryMessage(entry);
-						return message ? [message] : [];
-					}),
 			}),
 		);
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
@@ -3846,8 +3785,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
-			runToolGuard: async (tool, args, tier, signal) =>
-				this.#extensionRunner?.runToolGuard(tool, args, tier, signal),
+			createToolGuard: agent => this.createToolGuard(agent),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
@@ -4987,6 +4925,77 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queueDrainWaiters.add(resolve);
 			await promise;
 		}
+	}
+
+	/**
+	 * A tool guard for one agent of this session, with counts of its own. What the user asked for (requests, consents,
+	 * allowances) is the session's for every agent: an advisor's own input quotes tool output, which asks for nothing.
+	 */
+	createToolGuard(agent: ToolGuardAgent): ToolGuard {
+		return new ToolGuard({
+			...agent,
+			settings: this.settings,
+			cwd: () => this.sessionManager.getCwd(),
+			judge: () => {
+				const judge = resolveJudge({
+					settings: this.settings,
+					registry: this.#modelRegistry,
+					sessionModel: this.model,
+					sessionId: this.sessionId,
+					metadataResolver: provider => this.agent.metadataForProvider(provider),
+					purpose: "tool-guard",
+					onUsage: journalJudgmentUsage(this.sessionManager),
+					telemetry: this.agent.telemetry,
+					cache: sharedJudgmentCache(),
+					costGate: this.#costGate,
+				});
+				// The judgment carries the user's requests, so it follows the session's credential redaction and
+				// masks configured secrets in what the guard does not mask itself (the directories, the host).
+				const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
+				const obfuscator = this.#obfuscator;
+				return {
+					judge: (request, options) => {
+						const masked =
+							obfuscator?.obfuscates() && isRecord(request.state)
+								? {
+										...request,
+										state: obfuscateToolArguments(obfuscator, request.state) as typeof request.state,
+									}
+								: request;
+						return withCredentialRedaction(redact, () => judge.judge(masked, options));
+					},
+				};
+			},
+			mask: text => this.#obfuscator?.obfuscate(text) ?? text,
+			// The built-in `ask` form's own records, kept per answer on the branch: an extension's `ask`, a
+			// result hook, or a tool registered later cannot add or forge one.
+			askConsents: () =>
+				this.sessionManager
+					.getBranch()
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === ASK_CONSENT_ENTRY && isAskConsent(entry.data)
+							? [entry.data]
+							: [],
+					),
+			// The IRC bridge's own records, for the same reason.
+			parentRequests: () =>
+				this.sessionManager
+					.getBranch()
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
+							? [entry.data]
+							: [],
+					),
+			sessionId: () => this.sessionManager.getSessionId(),
+			// Compaction replaces the context, not the branch: the requests stay readable there.
+			requestMessages: () =>
+				this.sessionManager.getBranch().flatMap(entry => {
+					if (entry.type === "message") return [entry.message];
+					if (entry.type !== "custom_message") return [];
+					const message = customMessageEntryMessage(entry);
+					return message ? [message] : [];
+				}),
+		});
 	}
 
 	/** Run session work outside an agent run (prompt setup, manual maintenance) under the agent's log context. */
@@ -17698,6 +17707,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
 		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
 		const roundMessages: Message[] = [];
+		const toolGuard = this.createToolGuard({
+			messages: () => [...snapshot, ...roundMessages],
+			stop: reason => streamAbort.abort(new Error(reason)),
+		});
 		try {
 			for (let round = 0; ; round++) {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
@@ -17751,7 +17764,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const results = await Promise.all(
 					calls.map((call, index) =>
 						round < toolRounds
-							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+							? this.#runSideTool(call, sideTools, toolGuard, model, streamAbort, args.signal, {
 									batchId: batch.batchId,
 									index,
 									total: batch.total,
@@ -17801,6 +17814,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runSideTool(
 		call: ToolCall,
 		tools: ReadonlyMap<string, AgentTool>,
+		toolGuard: ToolGuard,
 		model: Model,
 		abort: AbortController,
 		callerSignal: AbortSignal | undefined,
@@ -17822,7 +17836,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,
-				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
+				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()], toolGuard },
 			);
 			const readsImages = model.input.includes("image");
 			return {

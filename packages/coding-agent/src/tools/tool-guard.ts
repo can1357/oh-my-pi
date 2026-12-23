@@ -265,16 +265,21 @@ export interface GuardJudge {
 	judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>>;
 }
 
-/** What the guard reads from its session. */
-export interface ToolGuardHost {
+/** The agent a guard screens: the session's own, or an advisor or side loop beside it. */
+export interface ToolGuardAgent {
+	/** The agent's own transcript, shown to the judge as the recent session. */
+	messages(): readonly AgentMessage[];
+	/** Stops the agent's run after too many refusals; `reason` names them. */
+	stop(reason: string): void;
+}
+
+/** What the guard reads from its agent and the session. */
+export interface ToolGuardHost extends ToolGuardAgent {
 	readonly settings: Settings;
 	cwd(): string;
-	messages(): readonly AgentMessage[];
 	judge(): GuardJudge;
 	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
 	mask(text: string): string;
-	/** Stops the run after too many refusals; `reason` names them. */
-	stop(reason: string): void;
 	/**
 	 * The machine's resource pressure, with disk space for `dir` (where the call runs), read only for calls
 	 * that reach the judge; undefined when unknown. Defaults to {@link readHostPressure}.
@@ -576,7 +581,7 @@ function isExtensionTool(tool: AgentTool): boolean {
 }
 
 /**
- * One session's tool guard: screens each call approval allowed and counts what it refused. A run is
+ * One agent's tool guard: screens each call approval allowed and counts what it refused. A run is
  * one request: the counts restart when a new one arrives.
  */
 export class ToolGuard {
@@ -595,6 +600,11 @@ export class ToolGuard {
 
 	constructor(host: ToolGuardHost) {
 		this.#host = host;
+	}
+
+	/** Restarts the counts at the next judged call, for an agent whose runs no new request marks (an advisor's reviews). */
+	startRun(): void {
+		this.#runKey = undefined;
 	}
 
 	/**

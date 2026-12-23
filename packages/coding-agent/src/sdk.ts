@@ -6114,13 +6114,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return advisorAvailableToolNames;
 			},
-			create: (granted, agent = advisorAgent) => {
+			create: (granted, agent = advisorAgent, toolGuard) => {
 				const {
 					createBridgeEditTool,
 					createBridgeGrepFactory,
 				}: typeof CursorBridgeTools = require("./cursor-bridge-tools");
 				const advisorSession = createAdvisorToolSession();
 				advisorSession.getAgentId = () => agent.id;
+				// Tools it calls through `eval` run in this context: its own guard screens them, not the primary's.
+				if (toolGuard) advisorSession.getToolContext = () => ({ ...toolContextStore.getContext(), toolGuard });
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
 				// unavailable built-in (lsp with language servers off) is not advertised.
@@ -7162,7 +7164,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
 				if (!captureModel || !captureSessionId) throw new Error("Auto-learn capture identity is incomplete");
-				return new Agent({
+				const toolGuard = session.createToolGuard({
+					messages: () => captureAgent.state.messages,
+					stop: reason => captureAgent.abort(new Error(reason)),
+				});
+				const captureAgent: Agent = new Agent({
 					...captureOptions,
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
@@ -7184,7 +7190,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					serviceTierResolver: agent.serviceTierResolver,
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
-					getToolContext: toolCall => toolContextStore.getContext(toolCall),
+					getToolContext: toolCall => ({ ...toolContextStore.getContext(toolCall), toolGuard }),
 					// A side request over the primary's prefix: the same request shaping, cache-routed to it.
 					streamFn: (streamModel, context, streamOptions) => {
 						const request = session.prepareConversationRequest(streamModel, context, {
@@ -7208,6 +7214,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					textToolCalls: agent.textToolCalls,
 					abortOnFabricatedToolResult: cfgToolsAbortOnFabricatedResult.get(settings),
 				});
+				return captureAgent;
 			},
 		});
 
