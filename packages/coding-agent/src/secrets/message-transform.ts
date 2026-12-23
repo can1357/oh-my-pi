@@ -9,7 +9,7 @@ import type {
 	ToolResultMessage,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
-import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { dropReasoningDetailsEnvelopes, isReasoningSourceSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
@@ -664,10 +664,14 @@ export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
  * drops the turn's chat-completions `reasoning_details` envelope, which holds
  * the raw reasoning text and every call's signature.
  * https://ai.google.dev/gemini-api/docs/thought-signatures
+ *
+ * `keepSignedThinking` leaves signed thinking as received, for transforms that
+ * redact nothing and so do not justify losing the signature.
  */
 export function transformAssistantReplayText(
 	content: AssistantMessage["content"],
 	transform: (text: string) => string,
+	options?: { keepSignedThinking?: boolean },
 ): AssistantMessage["content"] {
 	let changed = false;
 	let replayStateChanged = false;
@@ -679,6 +683,8 @@ export function transformAssistantReplayText(
 			return { ...block, text };
 		}
 		if (block.type === "thinking") {
+			const signature = block.thinkingSignature;
+			if (options?.keepSignedThinking && signature && !isReasoningSourceSignature(signature)) return block;
 			const thinking = transform(block.thinking);
 			if (thinking === block.thinking) return block;
 			changed = true;
