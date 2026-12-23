@@ -612,7 +612,10 @@ describe("role model fast mode", () => {
 					});
 					await Bun.write(plan, "# Foo\n");
 					await planning.peekPlanProposalHandler()!("foo");
-					expect(planning.getPlanModeState()).toMatchObject({ enabled: true, planFilePath: "local://foo-plan.md" });
+					expect(planning.getPlanModeState()).toMatchObject({
+						enabled: true,
+						planFilePath: "local://foo-plan.md",
+					});
 				},
 			);
 		});
