@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Test harnesses can observe input held by the terminal tokenizer through `TokenizerOptions.observePending` without changing key delivery or timers ([#23928](https://github.com/can1357/oh-my-pi/pull/23928) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

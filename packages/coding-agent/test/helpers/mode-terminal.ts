@@ -58,8 +58,8 @@ export interface ModeTerminal {
 	mouse(event: MouseEventSpec): void;
 	resize(columns: number, rows: number): void;
 	/**
-	 * Resolves once the renderer has presented a frame showing every change made before the call and has
-	 * then stopped writing for a short real-time window; throws when that takes more than {@link SETTLE_POLLS} polls.
+	 * Resolves once held input has been delivered, its frame presented, and output has stopped writing
+	 * for a short real-time window; throws when that takes more than {@link SETTLE_POLLS} polls.
 	 */
 	settle(): Promise<void>;
 	/** Resolves once `ready` holds for the viewport rows (polled as frames arrive); throws with the screen after `timeoutMs`. */
@@ -72,8 +72,18 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 	const rows = options.rows ?? 30;
 	const engine = KittyTerminal.createSync({ columns, rows, scrollback: 2000, wasm: kittyModule, onEvent: () => {} });
 	let disposed = false;
-	// A shell still stopping may write after the test disposed the engine.
-	const memory = memoryTerminal({ columns, rows, onWrite: data => disposed || engine.write(data) });
+	const pendingInput: (() => boolean)[] = [];
+	const memory = memoryTerminal({
+		columns,
+		rows,
+		driver: { decoder: { observePending: pending => pendingInput.push(pending) } },
+		// A shell still stopping may write after the test disposed the engine.
+		onWrite: data => disposed || engine.write(data),
+	});
+	let inputVersion = 0;
+	memory.options.stdin!.on("data", () => {
+		inputVersion++;
+	});
 	const frame = new AppFrame({
 		version: options.version ?? "test",
 		shape: options.settings ? cfgComposerShape.get(options.settings) : "box",
@@ -111,17 +121,39 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 			memory.resize(nextColumns, nextRows);
 		},
 		async settle() {
-			// A change's frame waits on a timer for up to 1000 / tui.maxFps ms. The next frame the renderer
-			// presents shows every change made before this call: a request while one is owed joins that frame.
-			let drawn = false;
-			void frame.shell.nextFrame().then(() => {
-				drawn = true;
-			});
+			let frameWait: { drawn: boolean } | undefined;
+			let awaitingInput = false;
+			let observedInput = inputVersion;
 			let bytes = -1;
 			let stableSince = 0;
 			for (let poll = 0; poll < SETTLE_POLLS; poll++) {
 				await Bun.sleep(5);
-				if (!drawn) continue;
+				awaitingInput = false;
+				for (const pending of pendingInput) {
+					if (pending()) {
+						awaitingInput = true;
+						break;
+					}
+				}
+				// A complete key consumed between polls leaves no held input to see: any new stdin restarts the frame wait.
+				if (awaitingInput || observedInput !== inputVersion) {
+					observedInput = inputVersion;
+					frameWait = undefined;
+					bytes = -1;
+					if (awaitingInput) continue;
+				}
+				if (!frameWait) {
+					// A change's frame waits on a timer for up to 1000 / tui.maxFps ms. The next frame the renderer presents
+					// shows every change made before this request: a request while one is owed joins that frame. A frame
+					// drawn while the tokenizer still held a key cannot cover that key's change.
+					const waiting = { drawn: false };
+					frameWait = waiting;
+					void frame.shell.nextFrame().then(() => {
+						waiting.drawn = true;
+					});
+					continue;
+				}
+				if (!frameWait.drawn) continue;
 				const now = Bun.nanoseconds() / 1e6;
 				if (memory.bytes() !== bytes) {
 					bytes = memory.bytes();
@@ -130,7 +162,11 @@ export function createModeTerminal(options: ModeTerminalOptions = {}): ModeTermi
 					return;
 				}
 			}
-			const waiting = drawn ? "the renderer kept writing" : "the renderer never presented the frame it owes";
+			const waiting = awaitingInput
+				? "the tokenizer still held input"
+				: !frameWait?.drawn
+					? "the renderer never presented the frame it owes"
+					: "the renderer kept writing";
 			throw new Error(`settle(): ${waiting} within ${SETTLE_POLLS} polls; viewport:\n${screen().join("\n")}`);
 		},
 		async waitFor(ready, timeoutMs = 5000) {
