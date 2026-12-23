@@ -276,13 +276,19 @@ export async function requestAnthropicNativeCompaction(
 				request.reasoning,
 			)
 		: request.reasoning;
+	// Claude 5.6 cuts a summary off, or omits it, below 16K output tokens (64K at xhigh and max).
+	// The provider adds the effort's thinking allowance (4K at low, 32K at xhigh and max) to this cap.
+	const minSummaryTokens = reasoning === "xhigh" || reasoning === "max" ? 32_000 : 12_000;
+	const maxTokens = isAnthropicMessagesModel(model)
+		? Math.max(request.maxTokens, minSummaryTokens)
+		: request.maxTokens;
 	const response = await instrumentedCompleteSimple(
 		model,
 		request.context,
 		{
 			apiKey,
 			signal,
-			maxTokens: request.maxTokens,
+			maxTokens,
 			reasoning,
 			initiatorOverride: options.initiatorOverride,
 			metadata: options.metadata,
@@ -291,6 +297,7 @@ export async function requestAnthropicNativeCompaction(
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
+			cursorRole: "fork",
 			forceReasoningOff: options.forceReasoningOff,
 			omitDemotedReasoning: options.omitDemotedReasoning,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },

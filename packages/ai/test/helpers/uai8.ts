@@ -1,25 +1,12 @@
-import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai/types";
+import { assistant } from "./uai5";
+import { withAuthStorage } from "./uai9";
 
 export function assistantTurn(
 	turn: Pick<AssistantMessage, "api" | "provider" | "model" | "content"> & Partial<AssistantMessage>,
 ): AssistantMessage {
-	return {
-		role: "assistant",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 0,
-		...turn,
-	};
+	return assistant(turn.content, turn);
 }
 
 /** Inspect serialization without sending a request. */
@@ -47,16 +34,7 @@ export async function capturePayload<
 	return captured.payload;
 }
 
-export async function withAuth(run: (storage: AuthStorage) => Promise<void>) {
-	const store = new SqliteAuthCredentialStore(new Database(":memory:"));
-	try {
-		const auth = new AuthStorage(store);
-		await auth.credentials.reload();
-		await run(auth);
-	} finally {
-		store.close();
-	}
-}
+export const withAuth = withAuthStorage;
 
 export function verifyKeyLogin(provider: string, label: string, modelsUrl: string, status: number) {
 	return withAuth(async auth => {

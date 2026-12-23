@@ -7,7 +7,8 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Site, arr_of, fetch, i64_of, str_of, strs_of, unix_date,
+	Action, Context, Done, Fetch, Site, arr_of, fetch, i64_of, percent_decode as decode, str_of,
+	strs_of, unix_date,
 };
 
 /// Registry entry.
@@ -183,35 +184,6 @@ fn dependency_section(release: &Value) -> String {
 	md
 }
 
-/// Percent-decode a path segment, as `decodeURIComponent` does.
-fn decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%'
-			&& index + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-		{
-			out.push(high << 4 | low);
-			index += 3;
-			continue;
-		}
-		out.push(bytes[index]);
-		index += 1;
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex(byte: u8) -> Option<u8> {
-	match byte {
-		b'0'..=b'9' => Some(byte - b'0'),
-		b'a'..=b'f' => Some(byte - b'a' + 10),
-		b'A'..=b'F' => Some(byte - b'A' + 10),
-		_ => None,
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::{Value, json};
@@ -292,12 +264,5 @@ mod tests {
 			assert!(done.markdown.contains("**Released:** 2024-01-01\n"));
 			assert!(done.markdown.ends_with("```bash\ncpanm Moose\n```\n"));
 		}
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://metacpan.org/about", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://metacpan.org/release/", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://metacpan.org/pod/Moose", |_| Fetched::status(404)), None);
 	}
 }

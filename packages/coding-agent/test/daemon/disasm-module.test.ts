@@ -28,7 +28,7 @@ const PYTHON3 = Bun.which("python3");
 const FIXTURE = path.join(import.meta.dir, "..", "fixtures", "fake-disasm-worker.py");
 
 interface JournalEvent {
-	event: "start" | "open" | "recv" | "done" | "interrupted" | "save" | "close" | "orphaned";
+	event: "start" | "opening" | "open" | "recv" | "done" | "interrupted" | "save" | "close" | "orphaned";
 	pid: number;
 	tag?: string | null;
 	save?: boolean;
@@ -231,6 +231,39 @@ describe.skipIf(!PYTHON3 || process.platform === "win32")("daemon disasm module"
 		await waitUnitGone(key);
 		// An owner that vanished cannot say whether to keep its edits, so the close saves.
 		expect(eventsOf("close").map(event => event.save)).toEqual([true]);
+	});
+
+	it("kills a worker still opening once the last client waiting for it disconnects", async () => {
+		const { id, key } = newKey();
+		const params = unitParams(id);
+		params.runtime.env.FAKE_DISASM_OPEN_S = "120";
+		await startUnit(key, params);
+		const first = new AbortController();
+		const second = new AbortController();
+		const waits = [first, second].map(abort => DisasmDatabase.attach(key, "open", abort.signal));
+		await waitFor(() => eventsOf("opening").length > 0, "the analysis to start");
+		const [{ pid }] = eventsOf("start");
+
+		// Another client still waits: the analysis keeps going.
+		first.abort();
+		await expect(waits[0]).rejects.toThrow();
+		// No event marks "the daemon handled the close and kept the unit"; give a wrong stop time to land.
+		await Bun.sleep(500);
+		expect(isLive(await describeUnit(key))).toBe(true);
+
+		// Regression: nobody waits anymore, yet the analysis ran on for hours after omp exited.
+		second.abort();
+		await expect(waits[1]).rejects.toThrow();
+		await waitUnitGone(key);
+		await waitFor(() => {
+			try {
+				process.kill(pid, 0);
+				return false;
+			} catch {
+				return true;
+			}
+		}, "the worker to be killed");
+		expect(eventsOf("open")).toEqual([]);
 	});
 
 	it("saves and closes an unreferenced database once it sat idle for idleCloseMs", async () => {

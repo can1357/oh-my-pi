@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import {
+	AGGRESSIVE_SHAKE_CONFIG,
+	Agent,
+	type AgentMessage,
+	RESCUE_SHAKE_CONFIG,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -874,6 +880,88 @@ describe("AgentSession shake", () => {
 			}
 		});
 
+		it("keeps live Antigravity conversation intact after compacting tool results", async () => {
+			const model = bundled("antigravity-cli", "gemini-4-neon");
+			session.agent.setModel(model);
+			const conversationId = crypto.randomUUID();
+			const prompts: ContentBlock[][] = [];
+			const stopped = Promise.withResolvers<number>();
+			const host = new AgyHost({
+				startTransport: async options => {
+					const connection: AgyConnection = {
+						signal: new AbortController().signal,
+						initialize: async () => ({ protocolVersion: 1 }),
+						newSession: async () => ({ sessionId: conversationId }),
+						loadSession: async () => ({}),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						cancel: async () => {},
+						prompt: async ({ prompt, sessionId }) => {
+							prompts.push(prompt);
+							options.onUpdate({
+								sessionId,
+								update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
+							});
+							return { stopReason: "end_turn" };
+						},
+					};
+					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
+				},
+			});
+			session.agent.providerSessionState?.set(`antigravity-acp:${session.sessionId}`, host);
+			const step = async () => {
+				const writer = new StepWriter(model, new AssistantMessageEventStream());
+				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
+				await host.step(model, { messages }, { geminiDir: tempDir.path() }, writer);
+				return writer.output;
+			};
+			const bigText = (label: string) =>
+				Array.from({ length: 80 }, (_, index) => `${label} line ${index}: ${"payload ".repeat(6)}`).join("\n");
+			const result = (toolCallId: string, text: string, toolName: string): ToolResultMessage => ({
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				content: [{ type: "text", text }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			try {
+				sessionManager.appendMessage(userText("inspect files"));
+				for (const name of ["first", "second", "third"]) {
+					sessionManager.appendMessage(
+						assistant(
+							[{ type: "toolCall", id: `call_${name}`, name: "read", arguments: { path: `${name}.txt` } }],
+							{ stopReason: "toolUse" },
+							model,
+						),
+					);
+					sessionManager.appendMessage(result(`call_${name}`, bigText(name), "read"));
+				}
+				const answer = await step();
+				sessionManager.appendMessage(answer);
+				syncAgent();
+
+				const elision = await session.shake("elide", {
+					config: { ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0 },
+				});
+				expect(elision.toolResultsCompacted).toBeGreaterThanOrEqual(1);
+				const afterShake = sessionManager.buildSessionContext().messages;
+				expect(
+					afterShake.some(
+						message =>
+							message.role === "toolResult" &&
+							message.compactedAt !== undefined &&
+							message.prunedAt === undefined,
+					),
+				).toBe(true);
+				sessionManager.appendMessage(userText("latest request"));
+				await step();
+				expect(prompts[1]).toEqual([{ type: "text", text: "latest request" }]);
+			} finally {
+				host.close();
+			}
+		});
+
 		// GitHub Copilot binds native items to one connection (an answer item with an id is bound), so the
 		// session starts cold and the turn is rebuilt from `content`: its thinking leaves the wire form.
 		it.each([
@@ -1093,6 +1181,29 @@ describe("AgentSession shake", () => {
 				/trying the next preferred compaction method/i,
 			);
 			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
+		});
+
+		it.each([
+			// ~11K trigger, 10K threshold → 8K recovery band. Each 1.8K trim alone leaves ~9.2K,
+			// but both together land at ~7.4K — inside the band, so the chain must stop at shake.
+			{ name: "stops once spotlight + shake savings reach the recovery band", tokensFreed: 1_800, fallsBack: false },
+			{
+				name: "still advances when spotlight + shake savings stay above the band",
+				tokensFreed: 1_000,
+				fallsBack: true,
+			},
+		])("$name", async ({ tokensFreed, fallsBack }) => {
+			useShake({ tokens: 10_000 });
+			cfgCompactionMethodOrder.set(session.settings, ["spotlight", "shake", "soft"]);
+			vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+			const shakeSpy = shakeResult(tokensFreed);
+
+			endTurn();
+			await session.waitForIdle();
+
+			expect(shakeSpy).toHaveBeenCalledTimes(2);
+			expect(shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight)).toEqual([true, false]);
+			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
 		});
 
 		it("counts pre-shake prune savings when deciding whether to fall back to context-full", async () => {
