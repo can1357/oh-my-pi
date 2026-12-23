@@ -2349,8 +2349,8 @@ export class EventController {
 			this.#readToolCallArgs = anchors.readArgs;
 			this.#readToolCallAssistantComponents = anchors.readAssistants;
 		} else {
-			// An idle view hands no clock on to the next run, as an idle replay does.
-			anchors.turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
+			// An idle view hands no clock on to the next run, as an idle replay does; a pending rewind's rerun keeps it.
+			if (!this.ctx.viewSession.isTtsrAbortPending) anchors.turnUsage.dropStaleStart(Number.POSITIVE_INFINITY);
 			anchors.todo?.seal();
 		}
 		this.markBackgroundCalls(anchors.backgroundCallIds);
