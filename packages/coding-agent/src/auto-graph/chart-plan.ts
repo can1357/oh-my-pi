@@ -508,14 +508,22 @@ const MONTH = new RegExp(`^${MONTH_NAME}`, "i");
 
 /** Month names of row labels that {@link DAY_FIRST_MONTHS} leaves out. */
 const OTHER_MONTHS = [
+	"styczeń|luty|marzec|kwiecień|czerwiec|lipiec|sierpień|wrzesień|październik|listopad|grudzień", // Polish nominative
 	"januari|februari|augusti|maart|mrt|mei|augustus|marts|desember", // Swedish, Dutch, Danish and Norwegian
 	"enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre", // Spanish
 	"gennaio|febbraio|aprile|maggio|giugno|luglio|settembre|ottobre|dicembre", // Italian
 	"janeiro|fevereiro|março|maio|junho|julho|setembro|outubro|novembro|dezembro", // Portuguese
 ].join("|");
 
-/** Row labels starting with a month's name as a whole word (`Juni`, `maj 2026`), not a word it starts (`Market`). */
-const MONTH_ROW = new RegExp(`^(?:${DAY_FIRST_MONTHS}|${OTHER_MONTHS})(?![\\p{L}\\p{N}_])`, "iu");
+/**
+ * Row labels naming a month: one starting with an English name as a whole word (`June target`, not `Market`), or
+ * another language's name with at most a day and year after it (`Juni`, `maj 2026`, `mayo de 2026`). Those names are
+ * also ordinary words and titles, so other text after one (`Lip balm`, `Maj. Smith`) names something else.
+ */
+const MONTH_ROW = new RegExp(
+	`^(?:${MONTH_NAME}(?![\\p{L}\\p{N}_])|(?:${DAY_FIRST_MONTHS}|${OTHER_MONTHS})(?:[\\s.,/'’\\p{Pd}]+(?:de\\s+)?(?:\\d{4}|\\d{1,2})){0,2}\\.?$)`,
+	"iu",
+);
 
 /** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
 const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;

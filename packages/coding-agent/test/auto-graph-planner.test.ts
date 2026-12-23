@@ -255,20 +255,41 @@ describe("local guess", () => {
 		expect(lines(["Region", ...months], filledMarch)).toBe(true);
 	});
 
+	const monthRowKind = (names: string[], values = ["120", "181", "152", "213"], measure = "Umsatz") =>
+		planChart(
+			analyzeTable(
+				["Name", measure],
+				names.map((name, at) => [name, values[at % values.length]!]),
+			),
+		)?.kind;
+
 	it("draws a line down rows of month names in other languages, not of words that start like one", () => {
-		const kind = (names: string[]) =>
-			planChart(
-				analyzeTable(
-					["Name", "Umsatz"],
-					names.map((name, at) => [name, `${[120, 180, 150, 210][at % 4]! + at}`]),
-				),
-			)?.kind;
-		expect(kind(["Juni", "Juli", "August", "September"])).toBe("line");
-		expect(kind(["März", "April", "Mai", "Juni"])).toBe("line");
+		expect(monthRowKind(["Juni", "Juli", "August", "September"])).toBe("line");
+		expect(monthRowKind(["März", "April", "Mai", "Juni"])).toBe("line");
 		const swedish = "januari februari mars april maj juni juli augusti september oktober november december";
-		expect(kind(swedish.split(" "))).toBe("line");
-		expect(kind(["mayo", "junio", "julio", "agosto"])).toBe("line");
-		expect(kind(["Market 1", "Market 2", "Market 3", "Market 4"])).not.toBe("line");
+		expect(monthRowKind(swedish.split(" "))).toBe("line");
+		expect(monthRowKind(["mayo", "junio", "julio", "agosto"])).toBe("line");
+		expect(monthRowKind(["mayo de 2026", "junio de 2026", "julio de 2026", "agosto de 2026"])).toBe("line");
+		expect(monthRowKind(["Okt. 2025", "Nov. 2025", "Dez. 2025", "Jan. 2026"])).toBe("line");
+		expect(monthRowKind(["June target", "July target", "August target", "September target"])).toBe("line");
+		expect(monthRowKind(["Market 1", "Market 2", "Market 3", "Market 4"])).not.toBe("line");
+	});
+
+	it("compares rows whose names only begin with another language's month", () => {
+		const lips = ["Lip balm", "Lip gloss", "Lip liner", "Lip tint"];
+		expect(monthRowKind(lips)).toBe("bar");
+		expect(monthRowKind([...lips, "Mascara"])).toBe("bar");
+		expect(monthRowKind(lips, ["-12%", "8%", "-3%", "15%"], "Change")).toBe("diverging");
+		expect(monthRowKind(["Maj. Smith", "Maj. Jones", "Maj. Lee", "Maj. Brown"])).toBe("bar");
+		expect(monthRowKind(["Mars Express", "Mars Odyssey", "Mars Pathfinder", "Mars Rover"])).toBe("bar");
+		expect(monthRowKind(["Lip 5 ml", "Lip 10 ml", "Lip 15 ml", "Lip 20 ml"])).toBe("bar");
+		expect(monthRowKind(["Marża brutto", "Marża netto", "Marża operacyjna", "Marża EBITDA"])).toBe("bar");
+	});
+
+	it("draws a line down rows of Polish month names in the nominative", () => {
+		expect(monthRowKind(["styczeń", "luty", "marzec", "kwiecień"])).toBe("line");
+		const rest = "maj czerwiec lipiec sierpień wrzesień październik listopad grudzień";
+		expect(monthRowKind(rest.split(" "))).toBe("line");
 	});
 
 	it("keeps rows a status column badges or a focus highlights in a chart of the rows", () => {

@@ -26,6 +26,7 @@
 - A command that writes into a file or pipe instead of printing (`cmd > build.log`, `cmd | tail`) now shows that output live, under the file's name, on its bash card and in a wait card's job console, instead of "No output yet". This also covers a finished background job that printed nothing itself, where the "(no output)" notice used to show, in the jobs sheet too.
 - Local HTML files that declare no charset no longer show garbled text such as `Â·` for `·` in browser tabs driven through Chromium (omp's own Chromium, an attached Chrome, or the relay). A page that is valid UTF-8 now loads as UTF-8, while pages that name their own encoding or aren't UTF-8 load as before.
 - Table cells such as `Market 1` are no longer read as dates in auto-graph charts; only month names and their abbreviations start a date ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
+- Tables with month rows in Polish, German, French, Spanish and other European languages (`Juni`, `luty`, `mayo 2026`) now chart as lines, as English months do ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
