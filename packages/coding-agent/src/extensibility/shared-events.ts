@@ -26,6 +26,7 @@ import type { EditToolDetails } from "../tools/details/edit";
 import type { GlobToolDetails } from "../tools/details/glob";
 import type { GrepToolDetails } from "../tools/details/grep";
 import type { ReadToolDetails } from "../tools/details/read";
+import type { WriteToolDetails } from "../tools/details/write";
 
 // ============================================================================
 // Session Events
@@ -408,7 +409,7 @@ export interface EditToolResultEvent extends ToolResultEventBase {
 /** Tool result event for write tool */
 export interface WriteToolResultEvent extends ToolResultEventBase {
 	toolName: "write";
-	details: undefined;
+	details: WriteToolDetails | undefined;
 }
 
 /** Tool result event for grep tool */

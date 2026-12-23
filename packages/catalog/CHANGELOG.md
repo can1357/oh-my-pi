@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/login neuralwatt` now opens the Neuralwatt API key page before asking for a key ([#23930](https://github.com/can1357/oh-my-pi/pull/23930) by [@thmtz](https://github.com/thmtz)).
+
 ### Fixed
 
 - Fixed Claude models on GitHub Copilot losing prompt-cache warming, so their cache entries expire while idle instead of refreshing ([#22638](https://github.com/can1357/oh-my-pi/issues/22638)).
