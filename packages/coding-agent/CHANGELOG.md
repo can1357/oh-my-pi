@@ -6,6 +6,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- Switching sessions or working directories during a tool prompt now discards the pending approval instead of applying it in the new context ([#23884](https://github.com/can1357/oh-my-pi/pull/23884) by [@geibos](https://github.com/geibos)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
@@ -100,7 +104,6 @@
 
 ### Fixed
 
-- Switching sessions or working directories during a tool prompt now discards the pending approval instead of applying it in the new context ([#23884](https://github.com/can1357/oh-my-pi/pull/23884) by [@geibos](https://github.com/geibos)).
 - Bash calls in Zed and other ACP editors now always run in omp's own shell, so built-in utilities, internal URLs and persistent shell state work there. Zed still shows a live terminal for each command, with its colors
 - When an editor starts omp on another machine (`ssh host omp acp`), omp now reads and writes its own files instead of same-named files on the editor's machine, and says so
 - Starting omp from a source checkout no longer repoints Chrome's browser relay at that checkout
