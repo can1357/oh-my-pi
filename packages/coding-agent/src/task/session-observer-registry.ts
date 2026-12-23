@@ -192,6 +192,11 @@ export class SessionObserverRegistry {
 
 	/** Clear all tracked sessions (e.g. on session switch). Keeps EventBus subscriptions and listeners. */
 	resetSessions(): void {
+		// A dropped row lets go of its run data, as an ended run's does: whatever still holds the row (a
+		// renderer's last input) must not keep the run's yield payloads and nested results alive.
+		for (const session of this.#sessions.values()) {
+			if (session.progress) session.progress = endedProgress(session.progress);
+		}
 		this.#sessions.clear();
 		this.#sortOrderById.clear();
 		this.#parentSortOrderById.clear();
