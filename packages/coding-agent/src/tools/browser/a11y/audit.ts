@@ -1,17 +1,5 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { Frame, Page } from "puppeteer-core";
-import axeSourcePath from "axe-core/axe.min.js" with { type: "file" };
-
-let cachedAxeSource: string | undefined;
-function getAxeSource(): string {
-	if (cachedAxeSource !== undefined) return cachedAxeSource;
-	const resolved =
-		path.isAbsolute(axeSourcePath) || path.win32.isAbsolute(axeSourcePath)
-			? axeSourcePath
-			: new URL(axeSourcePath, import.meta.url);
-	return (cachedAxeSource = fs.readFileSync(resolved, "utf8"));
-}
+import axeSource from "axe-core/axe.min.js" with { type: "text" };
 
 /** Options accepted by the browser accessibility audit helper. */
 export interface BrowserA11yOptions {
@@ -105,7 +93,7 @@ try {
 	Object.defineProperty(window, "axe", { value: undefined, writable: true, enumerable, configurable: true });
 	const module = { exports: {} };
 	const define = undefined;
-	${getAxeSource()}
+	${axeSource}
 	agentAxe = module.exports;
 } finally {
 	if (previousAxe) Object.defineProperty(window, "axe", previousAxe);
