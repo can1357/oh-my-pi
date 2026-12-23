@@ -32,6 +32,7 @@
 
 ### Changed
 
+- Repeated single-provider model listings are faster after the full catalog loads ([#23026](https://github.com/can1357/oh-my-pi/pull/23026) by [@itskaism](https://github.com/itskaism))
 - Changed the `advisor` role to try its own model preferences before the `slow` chain when no advisor or slow role is configured, so Claude-only logins review with a different model than the default
 - In Tern, interactive (`pty`) commands open in a compact terminal floating at the top of the pane instead of a sheet covering the chat.
 - In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.

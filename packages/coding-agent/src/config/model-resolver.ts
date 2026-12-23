@@ -550,6 +550,15 @@ export function groupModelCandidates(
 	return groups;
 }
 
+/** Read-only bucket for a lowercased provider name, valid for this ordered model snapshot. */
+export function providerModelCandidates(
+	models: readonly Model<Api>[],
+	normalizedProvider: string,
+): readonly Model<Api>[] | undefined {
+	const indexes = indexesForPool(models);
+	return (indexes.providers ??= groupModelCandidates(models, "provider")).get(normalizedProvider);
+}
+
 export function resolveProviderModelReference(
 	provider: string,
 	modelId: string,
@@ -561,9 +570,7 @@ export function resolveProviderModelReference(
 		return undefined;
 	}
 
-	const indexes = indexesForPool(availableModels);
-	const providers = (indexes.providers ??= groupModelCandidates(availableModels, "provider"));
-	const providerModels = providers.get(normalizedProvider);
+	const providerModels = providerModelCandidates(availableModels, normalizedProvider);
 	if (!providerModels) return undefined;
 	const exactCase = lookupProviderId(providerModels, trimmedModelId, providerExactIndexes);
 	if (exactCase !== undefined) return exactCase ?? undefined; // duplicate exact ids are also ambiguous folded
@@ -957,7 +964,6 @@ function matchPartialModel(
 	availableModels: Model<Api>[],
 	context: ModelPreferenceContext,
 ): Model<Api> | undefined {
-	const indexes = indexesForPool(availableModels);
 	// A `provider/modelId` selector naming a known provider resolves exactly or
 	// not at all: the exact phases above already covered its ids and aliases, and
 	// fuzzy-matching within the provider would silently run a sibling model
@@ -972,7 +978,7 @@ function matchPartialModel(
 		// pool, its selector must still not fall through to another provider's raw
 		// ids (`google/gemini-2.5` → OpenRouter's `google/gemini-2.5-*`).
 		if (
-			(indexes.providers ??= groupModelCandidates(availableModels, "provider")).has(lowerProvider) ||
+			providerModelCandidates(availableModels, lowerProvider) ||
 			providerEntry(lowerProvider) ||
 			context.isKnownProvider?.(lowerProvider)
 		) {
@@ -985,6 +991,7 @@ function matchPartialModel(
 	// Cache candidates, not a choice: usage order and provider preferences are live on every call.
 	// Keep the cache bounded even for arbitrary user-entered selectors.
 	const lowerPattern = modelPattern.toLowerCase();
+	const indexes = indexesForPool(availableModels);
 	const cache = (indexes.partial ??= new Map());
 	let candidates = cache.get(lowerPattern);
 	if (!candidates) {
