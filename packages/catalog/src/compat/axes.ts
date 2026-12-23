@@ -439,6 +439,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
 	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
+	"voice-fallback-ids": { key: "voiceFallbackIds", set: "catalog", shape: "array" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.
@@ -594,6 +595,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: [true, false],
 	},
 	/**
+	 * The provider's own endpoint is known to support native tool calls, so a call its models write as text is
+	 * never run or offered. Applied only while the request reaches that endpoint (see `endpoint-hosts`).
+	 * Unassigned: unknown.
+	 */
+	"native-tool-calls": { key: "nativeToolCalls", set: "catalog", shape: "scalar", values: [true, false] },
+	/**
 	 * Supported formats and size bounds for judgment-request images; `mime-types`
 	 * is comma-separated because object payloads have no array shape.
 	 */
@@ -676,7 +683,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: ["always", "turn-end", "never"],
 	},
 	/**
-	 * Which provider session an automatic handoff between turns runs on.
+	 * Which provider session a blocking threshold handoff between turns runs on.
 	 * "fork" (default): its own `:side:` session.
 	 * "live": the conversation's own session id, reading its warm prefix. Declares
 	 * that the host treats each request's `context` as the truth: when it no longer
