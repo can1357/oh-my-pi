@@ -134,15 +134,23 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 }
 
 /**
- * The status words of a line's or scatter's rows that place no point (`beta: OOM`); bars print theirs in their own
- * rows ({@link textChartProps}).
+ * The status words of a line's or scatter's rows that place no point (`beta: OOM`), after the names of the series they
+ * stand in where other series of the row do not share them (`beta: Latency OOM`); bars print theirs in their own rows
+ * ({@link textChartProps}).
  */
 function unplottedNotes({ kind, series, categories, x }: ChartSpec): string {
 	if (kind !== "line" && kind !== "scatter") return "";
 	return categories
 		.flatMap((name, at) => {
-			const notes = new Set([x?.notes?.[at], ...series.map(entry => entry.notes[at])].filter(Boolean));
-			return notes.size ? [`${name}: ${[...notes].join(" · ")}`] : [];
+			const xNote = x?.notes?.[at];
+			const notes = xNote ? [xNote] : [];
+			for (const [note, entries] of Map.groupBy(series, entry => entry.notes[at])) {
+				if (!note || note === xNote) continue;
+				notes.push(
+					entries.length === series.length ? note : `${entries.map(entry => entry.name).join(", ")} ${note}`,
+				);
+			}
+			return notes.length ? [`${name}: ${notes.join(" · ")}`] : [];
 		})
 		.join("   ");
 }
@@ -154,9 +162,10 @@ function chartLine(text: string | undefined, style: string): JSXNode {
 
 /**
  * A planned chart in text cells, for terminals that show no images, under its title and over its unplotted rows' notes
- * and its caption. A chart text cannot draw leaves an empty placeholder, so the prose split around its table stays a
- * paragraph apart, as around a raster chart. A smart pick still on its way holds the block's settling, as a raster
- * chart does, so the chart is not left out of scrollback.
+ * and its caption; its role's painter drops those lines where the chart itself draws nothing. A chart text cannot draw
+ * leaves an empty placeholder, so the prose split around its table stays a paragraph apart, as around a raster chart. A
+ * smart pick still on its way holds the block's settling, as a raster chart does, so the chart is not left out of
+ * scrollback.
  */
 export function TextChart(props: {
 	readonly spec: Reactive<ChartSpec | Promise<void> | undefined>;

@@ -26,8 +26,9 @@
  * legend, so they stay apart without color; stacked segments and their legend
  * keys take `█▓▒░▚▞` instead. A bar without a value prints its written text
  * (`TIMEOUT`) in its place. Labels, names, units and value texts print as
- * plain text on one line (controls and escape sequences dropped). Values beyond what a domain can span draw nothing. Rows
- * never exceed the width. A `summary` follows as a muted line.
+ * plain text on one line (controls and escape sequences dropped). Values
+ * beyond what a domain can span draw nothing. Rows never exceed the width. A
+ * `summary` follows as a muted line.
  */
 import type { TspChartBar, TspChartPoint, TspChartProps, TspChartSeries, TspTone } from "@oh-my-pi/pi-wire";
 import { formatBytes, formatNumber } from "@oh-my-pi/pi-utils";
