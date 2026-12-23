@@ -9,7 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Switching to an agent whose turn just ended on a refused response now shows every message that turn added, such as background job reports, instead of leaving some out of the transcript.
+- Switching to an agent whose turn just ended on a refused response now shows every message that turn added, such as background job reports, instead of leaving some out of the transcript ([#23960](https://github.com/can1357/oh-my-pi/pull/23960) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.10] - 2026-12-22
 
