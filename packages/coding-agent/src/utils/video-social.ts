@@ -268,9 +268,7 @@ async function localizeTagUris(tag: string, localize: (uri: string) => Promise<s
 	for (const [attribute, key, quoted, bare, separator] of tag.slice(prefix.length).matchAll(HLS_ATTRIBUTE)) {
 		parsed += attribute.length;
 		rewritten +=
-			key === "URI="
-				? `URI="${await localize(quoted?.replace(/\\(.)/gs, "$1") ?? bare!)}"${separator}`
-				: attribute;
+			key === "URI=" ? `URI="${await localize(quoted?.replace(/\\(.)/gs, "$1") ?? bare!)}"${separator}` : attribute;
 	}
 	return rewritten + tag.slice(parsed);
 }

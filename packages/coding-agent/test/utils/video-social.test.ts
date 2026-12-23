@@ -377,13 +377,23 @@ describe("resolveSocialVideo", () => {
 	it.skipIf(!hasFfmpeg)("keeps ffmpeg from reading a local media file a Reddit playlist names", async () => {
 		const secret = path.join(dir, "secret.ts");
 		const make = Bun.spawn(
-			["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=10", "-c:v", "mpeg2video", secret],
+			[
+				"ffmpeg",
+				"-loglevel",
+				"error",
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc=d=1:s=64x64:r=10",
+				"-c:v",
+				"mpeg2video",
+				secret,
+			],
 			{ stdin: "ignore" },
 		);
 		expect(await make.exited).toBe(0);
 		const segment = await Bun.file(secret).bytes();
-		const media = (entry: string) =>
-			`#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n${entry}\n#EXT-X-ENDLIST\n`;
+		const media = (entry: string) => `#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n${entry}\n#EXT-X-ENDLIST\n`;
 		const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant\n";
 		const dash = `<?xml version="1.0"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"><Period><AdaptationSet contentType="video"><Representation id="0" bandwidth="1" mimeType="video/mp2t" width="64" height="64"><BaseURL>${secret}</BaseURL></Representation></AdaptationSet></Period></MPD>`;
