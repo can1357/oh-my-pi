@@ -1246,7 +1246,11 @@ export class InputController {
 				const cancelRetry = (): void => safeAbort("retry", () => viewSession.abortRetry());
 				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
 				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
-				else cancelRetry();
+				else {
+					// Background work can keep the run open past the cancelled wait.
+					this.ctx.returnAsides();
+					cancelRetry();
+				}
 				aborted = true;
 			}
 			if (aborted) return;

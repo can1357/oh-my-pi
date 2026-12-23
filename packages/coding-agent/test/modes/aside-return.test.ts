@@ -489,6 +489,28 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe(joined(kind === "skill" ? "" : next.text, returned));
 		});
 
+		it("when Esc cancels the wait before a retry", async () => {
+			job = Promise.withResolvers<string>();
+			jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+			const reply = Promise.withResolvers<MockResponse>();
+			mainReply = reply.promise;
+			void h.session.prompt("Long task").catch(() => {});
+			await h.term.waitFor(() => h.session.agent.state.isStreaming);
+			await ask("");
+			const sent = vi.spyOn(h.session, "prompt");
+			reply.resolve({ throw: new Error("503 service unavailable: overloaded_error") });
+			await h.term.waitFor(() => h.session.isRetrying);
+			const cancel = vi.spyOn(h.session, "abortRetry");
+			h.term.press("escape");
+			await h.term.waitFor(() => cancel.mock.calls.length > 0 && !h.session.isStreaming);
+			await h.term.settle();
+			expect(h.session.isRunActive).toBe(true);
+			expect(h.mode.composer.text()).toBe(returned);
+			await finishJob();
+			expect(sent).not.toHaveBeenCalled();
+			expect(h.mode.composer.text()).toBe(returned);
+		});
+
 		it("not at all when the prompt being prepared starts", async () => {
 			await waiting();
 			const next = await preparing("prompt");
