@@ -1171,6 +1171,7 @@ function streamCursorWithWireMode(
 				resolvedMcpToolCallIds: previousState?.resolvedMcpToolCallIds ?? new Set<string>(),
 				handedOffToolCallIds,
 				unheldExternalCalls: previousState?.unheldExternalCalls ?? (relay ? new Map() : undefined),
+				toolCallMarkupRefusal: previousState?.toolCallMarkupRefusal,
 				// A relayed run takes the options of the request that resumes it.
 				get omitThinking() {
 					return options?.hideThinkingSummary === true && model.replaysCursorThinkingFromContent !== true;
@@ -1387,6 +1388,8 @@ function streamCursorWithWireMode(
 				// request bringing the results resumes it.
 				const parkUntilResumed = async (): Promise<boolean> => {
 					await drainInFlightDispatches();
+					// The refusal ends this response. A park would carry the flag into the resumed response, which drops its text.
+					if (state.toolCallMarkupRefusal) throw new Error(state.toolCallMarkupRefusal);
 					endTextBlocks(output, stream, state);
 					// The held calls went out whole as their exec frames were held (`streamUnheldExternalCall`), and go out
 					// only once: a late announcement must not reopen one in a later response.
@@ -1530,6 +1533,8 @@ function streamCursorWithWireMode(
 			// The transport is done, but a handler decoded from the last chunk may still be running: exec handlers and
 			// `onToolResult` transformers are async.
 			await drainInFlightDispatches();
+			// A dispatch that refused tool-call markup cannot throw here: its rejection is swallowed.
+			if (state.toolCallMarkupRefusal) throw new Error(state.toolCallMarkupRefusal);
 
 			endTextBlocks(output, stream, state);
 			// A call the server never completed gets its result from the flush, which no checkpoint holds.
@@ -1935,6 +1940,12 @@ export interface BlockState {
 	setTextBlock: (b: (TextContent & { [kStreamingBlockIndex]: number }) | null) => void;
 	setThinkingBlock: (b: (ThinkingContent & { [kStreamingBlockIndex]: number }) | null) => void;
 	setToolCall: (t: ToolCallState | null) => void;
+	/**
+	 * Set when the text path refuses Cursor's tool-call markup (issue 8495). Nothing after the marker is
+	 * stored, and the turn ends with this message once the transport drains. Optional so existing test
+	 * harnesses stay valid.
+	 */
+	toolCallMarkupRefusal?: string;
 	setFirstTokenTime: () => void;
 	/** Mirror a server-confirmed todo snapshot into local session state. */
 	onTodoSnapshot?: CursorTodoSyncHandler;
@@ -4155,6 +4166,9 @@ async function pairSynthesizedExecResult(
 	await (onToolResult ?? state.onToolResult)?.(textToolResult(toolCallId, toolName, text, isError));
 }
 
+// Cursor's tool-call dialect; cursor-agent sometimes returns it as text instead of a tool call (issue 8495).
+const TOOL_CALL_MARKUP_LEAK = "<|open|>toolscall";
+
 /** Exported for tests: drives one Cursor interaction update through the streaming state machine. */
 export function processInteractionUpdate(
 	update: any,
@@ -4170,6 +4184,14 @@ export function processInteractionUpdate(
 	if (updateCase === "textDelta") {
 		state.setFirstTokenTime();
 		const delta = value.text || "";
+		if (state.toolCallMarkupRefusal) return;
+		// The marker can straddle two deltas, so check the stored tail plus this delta before anything is stored.
+		const seam = (state.currentTextBlock?.text.slice(-(TOOL_CALL_MARKUP_LEAK.length - 1)) ?? "") + delta;
+		if (seam.includes(TOOL_CALL_MARKUP_LEAK)) {
+			state.toolCallMarkupRefusal =
+				"Cursor emitted tool-call markup as text instead of a native tool call; the call did not run.";
+			return;
+		}
 		let block = state.currentTextBlock;
 		if (!block) {
 			block = { type: "text", text: "", [kStreamingBlockIndex]: output.content.length };
