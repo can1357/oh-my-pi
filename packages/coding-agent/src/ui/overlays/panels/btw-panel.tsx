@@ -108,7 +108,7 @@ function footerOf(props: BtwPanelProps): Footer {
 		}
 		if (!hasText) return { hints: [close] };
 		const hints: KeyHint[] = [];
-		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to inject" });
+		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to steer" });
 		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
 		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
 		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });

@@ -685,6 +685,81 @@ describe("AgentSession handoff", () => {
 		expect(streamOptions.parentSessionId).toBe(session.sessionId);
 	});
 
+	describe("handoff-session live", () => {
+		/** A session whose next turn ends over the compaction threshold. */
+		async function rebuildLive(handoffSession: "fork" | "live" = "live") {
+			await rebuild({
+				agent: { initialState: { model: { ...model, handoffSession } } },
+				settings: {
+					"compaction.idleMethodOrder": ["handoff"],
+					"compaction.methodOrder": ["handoff"],
+					"compaction.thresholdPercent": 1,
+					"contextPromotion.enabled": false,
+				},
+			});
+			return vi.spyOn(session, "releaseSideSession");
+		}
+		const overThreshold = { content: ["main reply"], stopReason: "stop" as const, usage: usage(190_000, 1_000) };
+
+		it("runs a turn-end threshold handoff on the session main turns use, without releasing it", async () => {
+			const release = await rebuildLive();
+			const main = useMock([overThreshold]);
+			const spy = mockHandoff();
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+
+			const mainSessionId = main.calls[0]!.options?.sessionId;
+			if (!mainSessionId) throw new Error("Expected the main turn to send a session id");
+			const options = spy.mock.calls[0]![2];
+			expect(options.liveSession).toBe(true);
+			expect(options.streamOptions.sessionId).toBe(mainSessionId);
+			expect(options.streamOptions.cursorRole).toBe("fork");
+			expect(release).not.toHaveBeenCalled();
+			expect(hasCompaction()).toBe(true);
+		});
+
+		it("keeps a rejected live handoff out of the next turn", async () => {
+			await rebuildLive();
+			const spy = mockHandoff("not a handoff document");
+			useMock([overThreshold]);
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+			expect(spy.mock.calls[0]![2].liveSession).toBe(true);
+			expect(hasCompaction()).toBe(false);
+
+			const mock = useMock([{ content: ["next reply"] }]);
+			await session.prompt("next question");
+			const sent = JSON.stringify(mock.calls[0]!.context.messages);
+			expect(sent).toContain("next question");
+			expect(sent).not.toContain("not a handoff document");
+			expect(sent).not.toContain("## Goal");
+		});
+
+		it("still forks, and releases the fork, for manual, idle, and not opted-in handoffs", async () => {
+			const spy = mockHandoff();
+			const expectFork = (release: { mock: { calls: string[][] } }) => {
+				const options = spy.mock.calls.at(-1)![2];
+				expect(options.liveSession).toBe(false);
+				expect(options.streamOptions.sessionId).toContain(":side:");
+				expect(release.mock.calls).toEqual([[options.streamOptions.sessionId!]]);
+			};
+			let release = await rebuildLive();
+			await session.compact(undefined, { mode: "handoff" });
+			expectFork(release);
+
+			release = await rebuildLive();
+			await session.runIdleCompaction();
+			expectFork(release);
+
+			release = await rebuildLive("fork");
+			useMock([overThreshold]);
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+			expectFork(release);
+			expect(spy).toHaveBeenCalledTimes(3);
+		});
+	});
+
 	it("saves auto-handoff but not manual handoff when artifact writing is enabled", async () => {
 		cfgCompactionHandoffSaveToDisk.set(session.settings, true);
 		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
