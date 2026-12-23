@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)) ([#24068](https://github.com/can1357/oh-my-pi/pull/24068) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
@@ -19,9 +23,6 @@
 - The auth gateway’s Responses endpoint no longer runs function or custom tool calls cut off by the output limit. The turn ends with a `length` stop reason instead ([#23460](https://github.com/can1357/oh-my-pi/pull/23460) by [@sjawhar](https://github.com/sjawhar)).
 - `pi-native` delta tunnels now honor configured provider `headers` and preserve each provider’s delta state when switching between providers that share a gateway URL ([#23391](https://github.com/can1357/oh-my-pi/pull/23391) by [@joshrzemien](https://github.com/joshrzemien)).
 - Fixed Codex WebSocket connection reuse so requests stay on the correct prompt-cache route ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
-### Fixed
-
-- A briefly locked local `agent.db` no longer blocks a signed-in account for five minutes in every running omp session ([#23751](https://github.com/can1357/oh-my-pi/issues/23751)).
 
 ## [19.8.12] - 2026-12-23
 
