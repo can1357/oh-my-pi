@@ -2574,6 +2574,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
 	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
+	/** Masks the session's secrets in job texts that are cut or flattened once stored. */
+	const maskJobText = (text: string): string => secrets.obfuscator?.obfuscate(text) ?? text;
 	startupCleanup.defer(() => secrets.dispose());
 
 	// An abnormal process exit after a non-terminal message tail is durable
@@ -3187,7 +3189,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			workPoolWorker:
 				options.workPoolWorker ?? extractSessionInit(sessionManager.getEntries())?.workPoolYieldItems !== undefined,
-			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
+			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId, maskJobText),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
 				return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
@@ -4363,6 +4365,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getSnapshot: () => (hasSession ? session.getAsyncJobSnapshot() : null),
 				cancel: id => hasSession && session.cancelAsyncJob(id),
 				manager: scopedAsyncJobManager,
+				mask: maskJobText,
 				agents: toolSession.agentOutputManager && {
 					registry: agentRegistry,
 					bus: () => IrcBus.global(),

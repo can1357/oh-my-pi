@@ -76,6 +76,7 @@ const COMMAND_CHARS = 400;
 
 /** The judge's answer for one job at one look; every look logs them all. */
 export interface ProcessWatchVerdictRecord {
+	/** The job's id as the judge saw it, masked like the command. */
 	jobId: string;
 	command: string;
 	ageMs: number;
@@ -91,8 +92,13 @@ export interface ProcessWatchHost {
 	runningJobs(): AsyncJob[];
 	/** The judge for one look; resolved per look so role and credential changes apply. */
 	judge(): Judge;
-	/** The session's recent conversation, shown to the judge beside the jobs. */
+	/** The session's recent conversation, already masked, shown to the judge beside the jobs. */
 	recent(): JsonValue;
+	/**
+	 * `text` with the session's secrets masked. Applied to each job text whole:
+	 * once it is cut or its lines are joined, a secret no longer matches.
+	 */
+	mask(text: string): string;
 	/** Host resource snapshot shown to the judge as `host`; omitted or `undefined` leaves it out. */
 	hostPressure?(): Promise<HostPressure | undefined>;
 	/**
@@ -103,9 +109,12 @@ export interface ProcessWatchHost {
 	notify(notice: ProcessWatchNotice): void;
 }
 
+/** A job as one look shows it, every text masked. `id` is what the judge sees; `job.id` stays the agent's handle. */
 interface ShownJob {
 	job: AsyncJob;
+	id: string;
 	command: string;
+	intent?: string;
 	ageMs: number;
 	quietMs?: number;
 	lastOutput?: string;
@@ -235,13 +244,13 @@ export class ProcessWatch {
 
 	async #check(jobs: readonly AsyncJob[], signal: AbortSignal): Promise<void> {
 		const now = Date.now();
-		const shown = jobs.map(job => describe(job, now));
+		const shown = jobs.map(job => describe(job, now, text => this.#host.mask(text)));
 		const questions: Record<string, (typeof QUESTIONS)["check"]> = {};
 		for (const [i, entry] of shown.entries()) {
 			// Named by id only: the command sits in `state.processes`, which the judge
 			// redacts, while question text goes out as written.
 			questions[`p${i}`] = renderQuestion(QUESTIONS.check, {
-				id: entry.job.id,
+				id: entry.id,
 				age: formatDuration(entry.ageMs),
 				quiet: entry.quietMs === undefined ? undefined : formatDuration(entry.quietMs),
 			});
@@ -255,9 +264,9 @@ export class ProcessWatch {
 			recent: this.#host.recent(),
 			...(pressure ? { host: summarizeHostPressure(pressure) } : {}),
 			processes: shown.map(entry => ({
-				id: entry.job.id,
+				id: entry.id,
 				command: entry.command,
-				...(entry.job.intent ? { intent: entry.job.intent } : {}),
+				...(entry.intent ? { intent: entry.intent } : {}),
 				running_for: formatDuration(entry.ageMs),
 				...(entry.quietMs === undefined ? {} : { quiet_for: formatDuration(entry.quietMs) }),
 				...(entry.lastOutput ? { last_output: entry.lastOutput } : {}),
@@ -275,13 +284,13 @@ export class ProcessWatch {
 			const answer = answers[`p${i}`];
 			if (answer?.type !== "choice") continue;
 			if (!fits(answer)) {
-				logger.debug("process-watch: malformed answer", { jobId: entry.job.id });
+				logger.debug("process-watch: malformed answer", { jobId: entry.id });
 				continue;
 			}
 			const flagProbability = flagShare(answer);
 			const isFlagged = flagProbability >= threshold;
 			verdicts.push({
-				jobId: entry.job.id,
+				jobId: entry.id,
 				command: entry.command,
 				ageMs: entry.ageMs,
 				verdict: answer.choice,
@@ -305,12 +314,21 @@ export class ProcessWatch {
 	}
 }
 
-function describe(job: AsyncJob, now: number): ShownJob {
-	const command = truncate((job.process?.command ?? job.label).trim().replace(/\s*\r?\n\s*/g, " "), COMMAND_CHARS);
-	const lastOutput = lastLines(job.progressText);
+function describe(job: AsyncJob, now: number, mask: (text: string) => string): ShownJob {
+	// A `/tan` label is a cut preview of its request, so the request is what can still be masked.
+	const source = job.process?.command ?? (job.request === undefined ? job.label : `/tan ${job.request}`);
+	const command = truncate(
+		mask(source)
+			.trim()
+			.replace(/\s*\r?\n\s*/g, " "),
+		COMMAND_CHARS,
+	);
+	const lastOutput = job.progressText ? lastLines(mask(job.progressText)) : undefined;
 	return {
 		job,
+		id: mask(job.id),
 		command,
+		...(job.intent ? { intent: mask(job.intent) } : {}),
 		ageMs: Math.max(0, now - job.startTime),
 		...(job.lastProgressAt === undefined ? {} : { quietMs: Math.max(0, now - job.lastProgressAt) }),
 		...(lastOutput ? { lastOutput } : {}),
@@ -318,8 +336,7 @@ function describe(job: AsyncJob, now: number): ShownJob {
 }
 
 /** The last non-blank lines of a job's output tail, each clipped. */
-function lastLines(text: string | undefined): string | undefined {
-	if (!text) return undefined;
+function lastLines(text: string): string | undefined {
 	const lines = text
 		.split(/\r?\n/)
 		.map(line => line.trimEnd())

@@ -118,6 +118,43 @@ describe("EvalTool auto-background", () => {
 		await asyncJobManager.dispose();
 	});
 
+	it("masks secrets in a job's label and id before either is cut", async () => {
+		const secret = "hunterfront-hunterback-pw";
+		const asyncJobManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const cell = mockGatedCell("done\n");
+		const context: AgentToolContext = {
+			...steeringContext(new AbortController().signal),
+			toolSecrets: {
+				prepareArguments: args => args,
+				sanitizeArguments: args => args,
+				transformResult: result => result,
+				deliverUpdate: (update, _toolName, deliver) => deliver(update),
+				sanitizeText: text => text.replaceAll(secret, "MASKED"),
+			},
+		};
+		const labels: string[] = [];
+		for (const cellInput of [
+			{ title: `${secret} login`, code: "work()" },
+			{ code: `${"x".repeat(105)} ${secret}` },
+		]) {
+			const result = await evalTool(asyncJobManager).execute(
+				"call-secret",
+				{ language: "js", timeout: 1.05, ...cellInput },
+				undefined,
+				undefined,
+				context,
+			);
+			const job = asyncJobManager.getJob(result.details!.async!.jobId)!;
+			labels.push(`${job.id} ${job.label}`);
+		}
+		cell.release();
+		await asyncJobManager.dispose();
+
+		expect(labels).toHaveLength(2);
+		expect(labels.join("\n")).toContain("MASKED login");
+		expect(labels.join("\n")).not.toContain("hunter");
+	});
+
 	it("backgrounds a cell that outlives the threshold and delivers its result", async () => {
 		const deliveries: Array<{ jobId: string; text: string }> = [];
 		const updates: Array<{ text: string; state?: string }> = [];

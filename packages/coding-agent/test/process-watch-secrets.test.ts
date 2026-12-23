@@ -1,0 +1,197 @@
+/** The process watch's judge may be another provider than the session's: no configured secret reaches it, whole or in part. */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { type JudgmentRequest, tokenUsage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager, type AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { startExtensionJob } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/async-jobs";
+import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
+import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { logger } from "@oh-my-pi/pi-utils";
+import { type } from "@oh-my-pi/omptype";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+
+const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const TOKEN = "hunterfront-hunterback-pw";
+const KEY = "BEGINKEY-front\nmiddlekeypart\nENDKEY-back";
+/** Any part of a secret a cut could leave behind. */
+const LEAK = /hunter|BEGINKEY|middlekeypart|ENDKEY/;
+
+let session: AgentSession | undefined;
+let manager: AsyncJobManager | undefined;
+let auth: AuthStorage | undefined;
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await session?.dispose();
+	await manager?.dispose();
+	auth?.close();
+	session = manager = auth = undefined;
+	AsyncJobManager.resetForTests();
+});
+
+interface Watched {
+	prompt?: string;
+	label?: string;
+	output?: string;
+	options?: AsyncJobRegisterOptions;
+}
+
+/** Runs one job in a real session until the watch has looked at it; returns what the judge, the log and the agent got. */
+async function look({ prompt = "start it and wait", label = "job", output = "working", options }: Watched) {
+	const asked = Promise.withResolvers<JudgmentRequest>();
+	const logged = Promise.withResolvers<unknown>();
+	const info = logger.info;
+	vi.spyOn(logger, "info").mockImplementation((message, context) => {
+		if (message === "process-watch: look") logged.resolve(context);
+		else info(message, context);
+	});
+	vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
+		asked.resolve(request);
+		const answer = { type: "choice", choice: "stalled", probabilities: { stalled: 1 }, confidence: 1 };
+		const answers = { p0: answer } as never;
+		return { api: "fake", provider: "fake", model: "judge", answers, usage: tokenUsage(0, 0) };
+	});
+
+	manager = new AsyncJobManager({ onJobComplete: async () => {} });
+	const jobs = manager;
+	const wait: AgentTool = {
+		name: "hold",
+		label: "Hold",
+		description: "Starts the job",
+		parameters: type({}),
+		execute: async () => {
+			jobs.register(
+				"bash",
+				label,
+				async ({ signal, reportProgress }) => {
+					await reportProgress(output);
+					const ended = Promise.withResolvers<string>();
+					signal.addEventListener("abort", () => ended.resolve("stopped"), { once: true });
+					return await ended.promise;
+				},
+				{ id: "bg1", ownerId: "Lead", ...options },
+			);
+			return { content: [{ type: "text", text: "started" }] };
+		},
+	};
+	auth = createInMemoryAuthStorage();
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"async.processWatch.enabled": true,
+		"async.processWatch.schedule": [0.01],
+		"async.processWatch.everySeconds": 3600,
+	});
+	const mock = createMockModel({
+		responses: [
+			{ content: [{ type: "toolCall", id: "t1", name: "hold", arguments: {} }] },
+			{ content: ["Waiting."] },
+		],
+	});
+	session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: MODEL, systemPrompt: ["Test"], tools: [wait] },
+			convertToLlm,
+			streamFn: mock.stream,
+		}),
+		sessionManager: SessionManager.inMemory(),
+		settings,
+		modelRegistry: new ModelRegistry(auth, undefined, { settings }),
+		agentId: "Lead",
+		asyncJobManager: manager,
+		obfuscator: new SecretObfuscator([
+			{ type: "plain", content: TOKEN },
+			{ type: "plain", content: KEY },
+		]),
+	});
+	const enqueue = vi.spyOn(session.yieldQueue, "enqueue");
+	await session.prompt(prompt);
+	const request = await asked.promise;
+	const log = await logged.promise;
+	const notices = enqueue.mock.calls.filter(([kind]) => kind === PROCESS_WATCH_MESSAGE_TYPE);
+	return { request: JSON.stringify(request), log: JSON.stringify(log), notice: JSON.stringify(notices) };
+}
+
+const process = (command: string) => ({ command, cwd: "/repo", pids: () => [] });
+
+describe("process watch secrets", () => {
+	it.each<[string, Watched, string]>([
+		["in the conversation", { prompt: `use password ${TOKEN} please` }, "use password"],
+		["on two lines of the conversation", { prompt: `the key is ${KEY} ok` }, "the key is"],
+		["at the cut of a conversation turn", { prompt: `${"word ".repeat(197)}${TOKEN} and on` }, "word word"],
+		["in a command", { options: { process: process(`login --password ${TOKEN}`) } }, "login --password"],
+		["on two lines of a command", { options: { process: process(`cat <<X\n${KEY}\nX`) } }, "cat <<X"],
+		["at the cut of a command", { options: { process: process(`${"a".repeat(388)} ${TOKEN} b`) } }, "aaaa"],
+		["in the intent", { options: { intent: `Logging in with ${TOKEN}` } }, "Logging in"],
+		["in the label", { label: `eval ${TOKEN}` }, "eval"],
+		[
+			"in the request a label previews",
+			{ label: "/tan use hunterfro…", options: { request: `use ${TOKEN}` } },
+			"/tan use",
+		],
+		["in the output", { output: `token ${TOKEN}` }, "token"],
+		["on two output lines, one above the last three", { output: `key\n${KEY}\ntail one` }, "tail one"],
+		["at the cut of an output line", { output: `${"b".repeat(188)} ${TOKEN} c` }, "bbbb"],
+	])("never sends a secret %s", async (_where, watched, kept) => {
+		const seen = await look(watched);
+
+		expect(seen.request).toContain(kept);
+		expect(seen.request).not.toMatch(LEAK);
+		expect(seen.log).toContain("bg1");
+		expect(seen.log).not.toMatch(LEAK);
+		expect(seen.notice).toContain("bg1");
+		expect(seen.notice).not.toMatch(LEAK);
+	});
+
+	it("masks an extension job's label and intent before they are cut to one line", () => {
+		const registered: { label: string; intent?: string }[] = [];
+		const obfuscator = new SecretObfuscator([
+			{ type: "plain", content: TOKEN },
+			{ type: "plain", content: KEY },
+		]);
+		startExtensionJob(
+			{
+				manager: {
+					register: (_type, label, _run, options) => {
+						registered.push({ label, intent: options?.intent });
+						return "ext";
+					},
+				},
+				mask: text => obfuscator.obfuscate(text),
+				ownerId: "Lead",
+				settings: undefined,
+				sessionManager: SessionManager.inMemory(),
+			},
+			`${"d".repeat(105)} ${TOKEN} e`,
+			async () => "done",
+			{ intent: `Using ${KEY}` },
+		);
+
+		const { label, intent } = registered[0]!;
+		expect(label).toContain("dddd");
+		expect(label).not.toMatch(LEAK);
+		expect(intent).toContain("Using");
+		expect(intent).not.toMatch(LEAK);
+	});
+
+	it("masks a call's intent before its lines are joined", () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: KEY }]);
+		const message = createAssistantMessage("");
+		message.content = [{ type: "toolCall", id: "t1", name: "bash", arguments: {}, intent: `Using ${KEY}` }];
+
+		const intent = resolveToolCallIntent([message], "t1", text => obfuscator.obfuscate(text));
+		expect(intent).toContain("Using");
+		expect(intent).not.toMatch(LEAK);
+	});
+});

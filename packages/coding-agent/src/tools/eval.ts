@@ -461,7 +461,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				? resolveAutoBackgroundWaitMs(deadlineSec === undefined ? undefined : deadlineSec * 1000)
 				: undefined;
 
-		const rawLabel = params.title?.trim() || params.code.trim().split("\n", 1)[0] || "eval cell";
+		// Masked before the label is cut and the job id derived: neither can be masked afterwards.
+		const sanitize = ctx?.toolSecrets?.sanitizeText;
+		const title = params.title && (sanitize?.(params.title) ?? params.title);
+		const rawLabel =
+			title?.trim() || (sanitize?.(params.code) ?? params.code).trim().split("\n", 1)[0] || "eval cell";
 		const label = rawLabel.length > 120 ? `${rawLabel.slice(0, 117)}...` : rawLabel;
 
 		let latestText = notice ?? "";
@@ -525,9 +529,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				}
 			},
 			{
-				slug: deriveEvalJobSlug(params.title, language),
+				slug: deriveEvalJobSlug(title, language),
 				origin: "eval",
-				outputs: runJobOutputs(journal, undefined, ctx?.toolSecrets?.sanitizeText),
+				outputs: runJobOutputs(journal, undefined, sanitize),
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: true,
 				intent: session.getToolCallIntent?.(toolCallId),

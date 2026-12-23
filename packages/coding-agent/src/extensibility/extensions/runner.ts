@@ -2184,6 +2184,7 @@ export class ExtensionRunner {
 		// an advisor-scoped `agent` would strand them where nothing waits, delivers, or cancels.
 		const jobHost = jobManager && {
 			manager: jobManager,
+			mask: this.#asyncJobs?.mask,
 			ownerId: this.agent.id,
 			settings: this.settings,
 			sessionManager: this.sessionManager,

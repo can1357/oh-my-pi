@@ -97,7 +97,7 @@ export async function startExtensionAgent(
 ): Promise<ExtensionAgentStarted> {
 	const { registry, manager, ownerId } = host;
 	const agent = (spec.agent && extensionJobText(spec.agent)) || "external";
-	const description = (spec.description && extensionJobText(spec.description)) || undefined;
+	const description = (spec.description && extensionJobText(spec.description, host.mask)) || undefined;
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
 
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));

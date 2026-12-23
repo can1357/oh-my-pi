@@ -104,6 +104,7 @@ describe("ProcessWatch", () => {
 		watch = new ProcessWatch({
 			settings,
 			runningJobs: () => jobs,
+			mask: text => text,
 			judge: () => judge,
 			recent: () => [{ role: "user", text: "run the integration suite" }],
 			...(host ? { hostPressure: async () => host } : {}),

@@ -84,7 +84,8 @@ import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { richTextToLlmText } from "../atoms/format";
-import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { JsonValue as SecretJson, SecretObfuscator } from "../secrets/obfuscator";
+import { mapJsonStrings } from "../secrets/placeholder-scan";
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
@@ -225,16 +226,22 @@ export function buildReplanTitleContext(messages: AgentMessage[]): string {
  * peer's prompt (a web client's first instruction included), or a `/skill:`
  * invocation as its chip (never the expanded skill body). Images never count.
  * `undefined` for agent-attributed, text-less, and non-user messages, which
- * automatic titles never name.
+ * automatic titles never name. `mask` is applied to the text as stored, before
+ * it is trimmed.
  */
-export function operatorTitleText(message: AgentMessage): string | undefined {
+export function operatorTitleText(message: AgentMessage, mask?: (text: string) => string): string | undefined {
 	if (message.role === "custom") {
-		if (message.customType !== COLLAB_PROMPT_MESSAGE_TYPE) return titleTextFromSkillPrompt(message);
+		if (message.customType !== COLLAB_PROMPT_MESSAGE_TYPE) {
+			const text = titleTextFromSkillPrompt(message);
+			return text && mask
+				? titleTextFromSkillPrompt({ ...message, details: mapJsonStrings(message.details as SecretJson, mask) })
+				: text;
+		}
 	} else if (message.role !== "user") {
 		return undefined;
 	}
 	if (message.attribution !== "user") return undefined;
-	return textFromContent(message.content) || undefined;
+	return textFromContent(message.content, mask) || undefined;
 }
 
 /** One turn of the recent conversation the title-drift judge compares with the session title. */
@@ -246,14 +253,18 @@ export type TitleDriftTurn = { role: "user" | "assistant"; text: string };
  * thinking), newest turns kept until {@link TITLE_DRIFT_CONTEXT_CHARS}. The
  * latest operator prompt leads when the window holds none, since the notes of a
  * long tool loop rarely say what was asked; it displaces the oldest turns it
- * would push past the window.
+ * would push past the window. `mask` hides secrets in each message as stored:
+ * once a turn is cleaned and cut, a secret no longer matches.
  */
-export function buildTitleDriftTurns(messages: readonly AgentMessage[]): TitleDriftTurn[] {
+export function buildTitleDriftTurns(
+	messages: readonly AgentMessage[],
+	mask?: (text: string) => string,
+): TitleDriftTurn[] {
 	const turns: TitleDriftTurn[] = [];
 	let chars = 0;
 	let i = messages.length - 1;
 	for (; i >= 0; i--) {
-		const turn = titleDriftTurn(messages[i]);
+		const turn = titleDriftTurn(messages[i], mask);
 		if (!turn) continue;
 		if (turns.length > 0 && chars + turn.text.length > TITLE_DRIFT_CONTEXT_CHARS) break;
 		turns.push(turn);
@@ -262,7 +273,7 @@ export function buildTitleDriftTurns(messages: readonly AgentMessage[]): TitleDr
 	turns.reverse();
 	if (turns.some(turn => turn.role === "user")) return turns;
 	for (; i >= 0; i--) {
-		const anchor = titleDriftTurn(messages[i]);
+		const anchor = titleDriftTurn(messages[i], mask);
 		if (anchor?.role !== "user") continue;
 		let start = 0;
 		while (start < turns.length - 1 && chars + anchor.text.length > TITLE_DRIFT_CONTEXT_CHARS) {
@@ -273,17 +284,20 @@ export function buildTitleDriftTurns(messages: readonly AgentMessage[]): TitleDr
 	return turns;
 }
 
-function titleDriftTurn(message: AgentMessage | undefined): TitleDriftTurn | undefined {
+function titleDriftTurn(
+	message: AgentMessage | undefined,
+	mask: ((text: string) => string) | undefined,
+): TitleDriftTurn | undefined {
 	if (!message) return undefined;
 	let role: TitleDriftTurn["role"];
 	let raw: string | undefined;
 	if (message.role === "assistant") {
 		if (message.stopReason === "aborted" || message.stopReason === "error") return undefined;
 		role = "assistant";
-		raw = textFromContent(message.content);
+		raw = textFromContent(message.content, mask);
 	} else {
 		role = "user";
-		raw = operatorTitleText(message);
+		raw = operatorTitleText(message, mask);
 	}
 	const text = raw ? cleanTinyMessage(raw).slice(0, TITLE_DRIFT_TURN_CHARS) : "";
 	return text ? { role, text } : undefined;
@@ -316,13 +330,13 @@ export function didSessionMessagesChange(previousMessages: AgentMessage[], nextM
 	);
 }
 
-function textFromContent(content: unknown): string {
-	if (typeof content === "string") return content.trim();
+function textFromContent(content: unknown, mask?: (text: string) => string): string {
+	if (typeof content === "string") return (mask?.(content) ?? content).trim();
 	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
 	for (const block of content) {
 		if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
-		const text = block.text.trim();
+		const text = (mask?.(block.text) ?? block.text).trim();
 		if (text) parts.push(text);
 	}
 	return parts.join("\n\n");

@@ -3649,11 +3649,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Process watch (`async.processWatch.*`): the judge looks at this agent's running
 			// jobs on a schedule and its notices ride this session's yield queue.
 			const ownerId = this.#agentId;
+			const mask = (text: string) => this.#obfuscateTextForProvider(text) ?? text;
 			this.#processWatch = new ProcessWatch({
 				settings: this.settings,
 				runningJobs: () => manager.getRunningJobs({ ownerId }),
-				judge: () =>
-					resolveJudge({
+				judge: () => {
+					const judge = resolveJudge({
 						settings: this.settings,
 						registry: this.#modelRegistry,
 						sessionModel: this.model,
@@ -3663,8 +3664,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						onUsage: journalJudgmentUsage(this.sessionManager),
 						telemetry: this.agent.telemetry,
 						costGate: this.#costGate,
-					}),
-				recent: () => buildTitleDriftTurns(this.agent.state.messages),
+					});
+					// The judgment carries user text and output, so it follows the session's credential redaction, and a
+					// value a secret pattern finds in one text is masked in the others too.
+					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
+					const obfuscator = this.#obfuscator;
+					return {
+						label: judge.label,
+						judge: (request, options) => {
+							const masked =
+								obfuscator?.obfuscates() && isRecord(request.state)
+									? {
+											...request,
+											state: obfuscateToolArguments(obfuscator, request.state) as typeof request.state,
+										}
+									: request;
+							return withCredentialRedaction(redact, () => judge.judge(masked, options));
+						},
+					};
+				},
+				recent: () => buildTitleDriftTurns(this.agent.state.messages, mask),
+				mask,
 				hostPressure: () => readHostPressure(this.sessionManager.getCwd()),
 				notify: registerProcessWatchDelivery(this.yieldQueue, jobId => manager.getJob(jobId)?.status === "running"),
 			});

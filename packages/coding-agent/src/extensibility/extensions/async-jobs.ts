@@ -20,15 +20,17 @@ import type { ExtensionAsyncJobRunContext } from "./types";
 /** Where an extension job registers and whom it delivers to. */
 export interface ExtensionJobHost {
 	manager: Pick<AsyncJobManagerApi, "register">;
+	/** Masks the session's secrets in the job's label and intent. */
+	mask?: (text: string) => string;
 	/** Agent that owns the job: waits on it, receives its result, may cancel it. */
 	ownerId: string;
 	settings: Settings | undefined;
 	sessionManager: Pick<SessionManager, "saveArtifact">;
 }
 
-/** An extension-supplied label or intent as one bounded, escape-free display line. */
-export function extensionJobText(text: string): string {
-	return formatAsyncJobLabel(sanitizeDisplayLine(text));
+/** An extension-supplied label or intent as one bounded, escape-free display line; `mask` applies before the cut. */
+export function extensionJobText(text: string, mask?: (text: string) => string): string {
+	return formatAsyncJobLabel(sanitizeDisplayLine(mask?.(text) ?? text));
 }
 
 /**
@@ -108,8 +110,8 @@ export function startExtensionJob(
 	const cap = extensionJobResultCap(host);
 	const body: AsyncJobRun = ({ jobId, signal, reportProgress }) =>
 		capExtensionJobOutcome(() => run(extensionJobRunContext(jobId, signal, reportProgress)), cap);
-	return host.manager.register("extension", extensionJobText(label), body, {
+	return host.manager.register("extension", extensionJobText(label, host.mask), body, {
 		ownerId: host.ownerId,
-		intent: options?.intent ? extensionJobText(options.intent) : undefined,
+		intent: options?.intent ? extensionJobText(options.intent, host.mask) : undefined,
 	});
 }
