@@ -52,3 +52,52 @@ describe("RpcClient session event filter", () => {
 		}
 	});
 });
+
+describe("RpcClient listener dispatch", () => {
+	test.each(["waiter", "collector"])("shares one agent_end with the %s registered first", async first => {
+		const agent = fakeAgent();
+		const client = new RpcClient({ spawn: () => agent.proc });
+		try {
+			await client.start();
+			const pending =
+				first === "waiter"
+					? [client.waitForIdle(1000), client.collectEvents(1000)]
+					: [client.collectEvents(1000), client.waitForIdle(1000)];
+			const end = { type: "agent_end" as const, messages: [] };
+			agent.emit(end);
+			expect(await Promise.all(pending)).toContainEqual([end]);
+		} finally {
+			await client.stop();
+		}
+	});
+
+	test("applies session listener changes on the next queue update", async () => {
+		const agent = fakeAgent();
+		const client = new RpcClient({ spawn: () => agent.proc });
+		try {
+			await client.start();
+			const calls: string[] = [];
+			const drained = Promise.withResolvers<void>();
+			const unsubscribe = client.onSessionEvent(event => {
+				if (event.type !== "queue_update") return;
+				calls.push(`once:${event.liveSteered}`);
+				client.onSessionEvent(next => {
+					if (next.type === "queue_update") calls.push(`late:${next.liveSteered}`);
+				});
+				unsubscribe();
+			});
+			client.onSessionEvent(event => {
+				if (event.type !== "queue_update") return;
+				calls.push(`persistent:${event.liveSteered}`);
+				if (event.liveSteered === 1) drained.resolve();
+			});
+
+			agent.emit({ type: "queue_update", steering: [], followUp: [], liveSteered: 0 });
+			agent.emit({ type: "queue_update", steering: ["adopted"], followUp: [], liveSteered: 1 });
+			await drained.promise;
+			expect(calls).toEqual(["once:0", "persistent:0", "persistent:1", "late:1"]);
+		} finally {
+			await client.stop();
+		}
+	});
+});
