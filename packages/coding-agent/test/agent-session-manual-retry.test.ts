@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -463,6 +463,7 @@ describe("AgentSession manual retry", () => {
 		const tempDirs: string[] = [];
 
 		afterEach(async () => {
+			vi.restoreAllMocks();
 			for (const dir of tempDirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 		});
 
@@ -477,6 +478,7 @@ describe("AgentSession manual retry", () => {
 			const started: Array<PromiseWithResolvers<void>> = steps.map(() => Promise.withResolvers<void>());
 			let calls = 0;
 			let probes = 0;
+			const sent: Array<ReturnType<typeof wire>> = [];
 			const session = startSession(mock, {
 				sessionManager,
 				convertToLlm,
@@ -488,6 +490,7 @@ describe("AgentSession manual retry", () => {
 				],
 				streamFn: (requested, context, options) => {
 					const index = calls++;
+					sent.push(wire(context.messages));
 					const step = steps[Math.min(index, steps.length - 1)];
 					if (typeof step === "string") {
 						return hangingReply(step === "silent" ? undefined : step, options?.signal, () =>
@@ -508,15 +511,25 @@ describe("AgentSession manual retry", () => {
 				await session.waitForIdle();
 			}
 
-			async function reopenedRequest() {
+			/** The request a reload builds, on the file's own leaf or on the branch ending at `leafId`. */
+			async function reopenedRequest(leafId?: string) {
 				await sessionManager.flush();
 				const reopened = await SessionManager.open(sessionManager.getSessionFile()!, dir);
+				if (leafId) reopened.branch(leafId);
 				const messages = reopened.buildSessionContext().messages;
 				await reopened.close();
 				return wire(messages);
 			}
 
-			return { session, escape, reopenedRequest, requests: () => calls, toolRuns: () => probes };
+			return {
+				session,
+				sessionManager,
+				escape,
+				reopenedRequest,
+				sent,
+				requests: () => calls,
+				toolRuns: () => probes,
+			};
 		}
 
 		function expectDiscarded(rebuilt: ReturnType<typeof wire>, session: AgentSession) {
@@ -552,15 +565,47 @@ describe("AgentSession manual retry", () => {
 			},
 		);
 
-		it("when Esc lands right after /retry, before any request", async () => {
-			const { session, escape, reopenedRequest } = await startScripted(["text", "silent"]);
+		it("keeps the reply on a sibling branch that was taken before /retry", async () => {
+			const { session, sessionManager, escape, reopenedRequest, sent } = await startScripted([
+				"text",
+				{ content: ["follow-up answer"], stopReason: "stop" },
+				{ content: ["retried answer"], stopReason: "stop" },
+			]);
 			await escape(0, session.prompt("explain"));
+			const reply = sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (!reply) throw new Error("Expected the interrupted reply to be persisted");
+			await prompt(session, "follow-up");
+			const siblingLeaf = sessionManager.getLeafId();
+			if (!siblingLeaf) throw new Error("Expected the follow-up branch to be persisted");
 
+			await session.navigateTree(reply.id, { summarize: false });
 			await expect(session.retry()).resolves.toBe(true);
-			await session.abort({ reason: USER_INTERRUPT_LABEL });
 			await session.waitForIdle();
 
-			expectDiscarded(await reopenedRequest(), session);
+			const [, siblingRequest, retryRequest] = sent;
+			expect(JSON.stringify(siblingRequest)).toContain("DISCARDED");
+			expect(JSON.stringify(retryRequest)).not.toContain("DISCARDED");
+			// Each rebuild is its branch's live request followed by the reply that request got.
+			expect((await reopenedRequest()).slice(0, -1)).toEqual(retryRequest);
+			expect((await reopenedRequest(siblingLeaf)).slice(0, -1)).toEqual(siblingRequest);
+		});
+
+		it("keeps the reply and sends nothing when recording the /retry fails", async () => {
+			const { session, sessionManager, escape, requests } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+			vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValue(new Error("disk full"));
+
+			await expect(session.retry()).rejects.toThrow("disk full");
+			// Well past the 1ms delay of a scheduled continuation.
+			await Bun.sleep(50);
+			await session.waitForIdle();
+
+			expect(requests()).toBe(1);
+			const live = wire(session.agent.state.messages);
+			expect(JSON.stringify(live)).toContain("DISCARDED");
+			expect(wire(sessionManager.buildSessionContext().messages)).toEqual(live);
 		});
 
 		it("when Esc lands in the same tick as /retry", async () => {

@@ -65,14 +65,14 @@ const msg = (text: string, stopReason: "stop" | "aborted" = "stop"): AssistantMe
 	timestamp: Date.now(),
 });
 
-/** First request streams `firstText` until aborted; later requests finish cleanly. */
-function createSession(firstText: string): AgentSession {
+/** Request number `hanging` streams `firstText` until aborted; the others finish cleanly. */
+function createSession(firstText: string, hanging = 0): AgentSession {
 	let calls = 0;
 	const streamFn: AgentOptions["streamFn"] = (_model, _context, options) => {
-		const first = calls++ === 0;
+		const hang = calls++ === hanging;
 		const stream = new AssistantMessageEventStream();
 		queueMicrotask(() => {
-			if (!first) {
+			if (!hang) {
 				stream.push({ type: "start", partial: msg("") });
 				stream.push({ type: "done", reason: "stop", message: msg("clean reply") });
 				return;
@@ -118,9 +118,11 @@ function createSession(firstText: string): AgentSession {
 	return session;
 }
 
-/** The first assistant turn as persisted, and the context a reload rebuilds from the session. */
-function persistedAndRebuilt(s: AgentSession) {
-	const entry = s.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "assistant");
+/** Assistant turn number `index` as persisted, and the context a reload rebuilds from the session. */
+function persistedAndRebuilt(s: AgentSession, index = 0) {
+	const entry = s.sessionManager.getBranch().filter(e => e.type === "message" && e.message.role === "assistant")[
+		index
+	];
 	if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("no assistant entry");
 	// Assistant turns only: the TTSR reminder legitimately quotes the matched text.
 	const rebuilt = s.sessionManager.buildSessionContext().messages.filter(m => m.role === "assistant");
@@ -139,6 +141,32 @@ describe("user interrupt labelling", () => {
 		expect(turn.stopReason).toBe("aborted");
 		expect(isUserInterruptAbort(turn)).toBe(false);
 		expect(rebuilt).toContain("clean reply");
+		expect(rebuilt).not.toContain(UNWRAP);
+	});
+
+	it("does not label a TTSR-discarded turn after an interrupt that landed once the reply had ended", async () => {
+		const s = createSession(UNWRAP, 1);
+		const yielding = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		s.agent.setOnBeforeYield(() => {
+			yielding.resolve();
+			return release.promise;
+		});
+
+		const first = s.prompt("Say hello");
+		await yielding.promise;
+		const aborted = s.abort({ reason: USER_INTERRUPT_LABEL });
+		release.resolve();
+		await aborted;
+		await first;
+		await s.waitForIdle();
+
+		await s.prompt("Write some Rust code");
+		await s.waitForIdle();
+
+		const { turn, rebuilt } = persistedAndRebuilt(s, 1);
+		expect(turn.stopReason).toBe("aborted");
+		expect(isUserInterruptAbort(turn)).toBe(false);
 		expect(rebuilt).not.toContain(UNWRAP);
 	});
 

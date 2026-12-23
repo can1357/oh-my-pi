@@ -837,40 +837,39 @@ describe("buildSessionContext with aborted turns", () => {
 		expect(roles(ctx)).toEqual(["user", "user"]);
 	});
 
-	const superseded = {
-		...interrupted,
-		retryRecovery: {
-			kind: "auto-retry",
-			status: "superseded",
-			attempt: 1,
-			recovery: "plain",
-			note: "retried",
-		} as const,
-	};
-
-	it("drops an interrupted reply and its result once /retry recorded that it replaced it", () => {
-		const u1 = msg("u1", null, "user", "run it");
-		// The replacement reuses the call id: only the discarded turn's result goes.
-		const a2 = asst("a2", "r1", [call("call_1")], "toolUse", source);
-		const r2 = toolResult("r2", "a2", "call_1", "bash", "replacement result");
-		const u2 = msg("u2", "r2", "user", "thanks");
-		const rebuilt = wire(
-			buildSessionContext([
-				u1,
-				asst("a1", "u1", [{ type: "text", text: "discarded" }, call("call_1")], "aborted", superseded),
-				toolResult("r1", "a1", "call_1", "bash", "discarded result"),
-				a2,
-				r2,
-				u2,
-			]).messages,
-		);
-		expect(rebuilt).toEqual(wire([u1.message, a2.message, r2.message, u2.message]));
+	/** What /retry appends on the branch where it replaced an interrupted reply. */
+	const retryDiscard = (id: string, parentId: string, entryId: string): SessionEntry => ({
+		type: "custom",
+		customType: "retry-discard",
+		data: { entryId },
+		id,
+		parentId,
+		timestamp: T,
 	});
 
-	it("drops a recorded reply when nothing follows it", () => {
+	it("drops an interrupted reply and its result only on the path where /retry discarded it", () => {
+		const u1 = msg("u1", null, "user", "run it");
+		const a1 = asst("a1", "u1", [{ type: "text", text: "discarded" }, call("call_1")], "aborted", interrupted);
+		const r1 = toolResult("r1", "a1", "call_1", "bash", "discarded result");
+		// The replacement reuses the call id: only the discarded turn's result goes.
+		const a2 = asst("a2", "m1", [call("call_1")], "toolUse", source);
+		const r2 = toolResult("r2", "a2", "call_1", "bash", "replacement result");
+		const u2 = msg("u2", "r2", "user", "thanks");
+		const sibling = msg("u3", "r1", "user", "go on");
+		const entries = [u1, a1, r1, sibling, retryDiscard("m1", "r1", "a1"), a2, r2, u2];
+
+		const retried = wire(buildSessionContext(entries, "u2").messages);
+		expect(retried).toEqual(wire([u1.message, a2.message, r2.message, u2.message]));
+
+		const kept = wire(buildSessionContext(entries, "u3").messages);
+		expect(kept).toEqual(wire([u1.message, a1.message, r1.message, sibling.message]));
+	});
+
+	it("drops a discarded reply when nothing follows the marker", () => {
 		const ctx = buildSessionContext([
 			msg("u1", null, "user", "explain"),
-			asst("a1", "u1", [{ type: "text", text: "discarded" }], "aborted", superseded),
+			asst("a1", "u1", [{ type: "text", text: "discarded" }], "aborted", interrupted),
+			retryDiscard("m1", "a1", "a1"),
 		]);
 		expect(roles(ctx)).toEqual(["user"]);
 	});
