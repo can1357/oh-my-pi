@@ -230,7 +230,7 @@ describe("AgentSession plan-mode convergence", () => {
 		expect(session.getPlanModeState()?.enabled).toBe(true);
 	});
 
-	it("keeps PlanYolo's PLAN fast tier out of the transcript, so a resume before approval does not restore it", async () => {
+	it("leaves the tier alone in PlanYolo's plan mode, which stays on the session's model", async () => {
 		const { session } = createPlanSession([], {
 			yolo: {},
 			settings: {
@@ -241,8 +241,7 @@ describe("AgentSession plan-mode convergence", () => {
 		await run(session, "make a plan");
 
 		expect(session.getPlanModeState()?.enabled).toBe(true);
-		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
-		expect(session.sessionManager.buildSessionContext().serviceTier).toBeUndefined();
+		expect(session.serviceTierByFamily).toEqual({});
 	});
 
 	it("rolls back a failed PlanYolo entry, keeps a failed exit retryable, then restores the pre-plan tools", async () => {
