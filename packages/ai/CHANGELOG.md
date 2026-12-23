@@ -5,6 +5,7 @@
 ### Fixed
 
 - `omp usage invalidate` and other usage refreshes no longer drop a provider's saved usage while its usage endpoint is rate limited: nothing could be fetched to replace it, so its accounts showed no usage until the limit lifted, up to an hour for Claude. The refresh is applied to all of its accounts once the limit lifts. ([#23727](https://github.com/can1357/oh-my-pi/pull/23727) by [@baekjosh](https://github.com/baekjosh))
+- Fixed `/login antigravity-cli` on macOS failing with "did not write its isolated credential file" after a successful Google sign-in. agy 1.5.16 and later stored the grant in the login keychain, replacing the user's own agy sign-in, and wrote its log under a doubled path; omp now asks agy for file token storage and stops passing an absolute `--app-data-dir` ([#23996](https://github.com/can1357/oh-my-pi/pull/23996) by [@shryu1994](https://github.com/shryu1994)).
 
 ## [19.8.12] - 2026-12-23
 
