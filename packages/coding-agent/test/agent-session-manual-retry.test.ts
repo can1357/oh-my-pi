@@ -16,6 +16,7 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInputContext } from "./helpers/tcodingagen16";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 const refusal: MockResponse = {
@@ -632,6 +633,23 @@ describe("AgentSession manual retry", () => {
 
 			expect(showError).toHaveBeenCalledTimes(1);
 			expect(showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+			expect(requests()).toBe(1);
+		});
+
+		it("keeps the draft and shows an error for a focused follow-up /retry that cannot be recorded", async () => {
+			const { session, sessionManager, escape, requests } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			failNextPublish();
+			const t = createInputContext({ ctx: { viewSession: session, focusedAgentId: "Worker", collabGuest: false } });
+			const controller = new InputController(t.ctx);
+			t.editor.setText("/retry");
+
+			await expect(controller.handleFollowUp()).resolves.toBeUndefined();
+			await session.waitForIdle();
+
+			expect(t.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+			expect(t.editor.text()).toBe("/retry");
 			expect(requests()).toBe(1);
 		});
 
