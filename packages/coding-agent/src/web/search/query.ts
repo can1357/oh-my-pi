@@ -144,12 +144,15 @@ const DIRECTIVE_PATTERN = /^([+-]?)([a-z][a-z-]*):(.*)$/i;
 
 type AllMode = "inTitle" | "inUrl" | "inText";
 
-interface RawToken {
+/** One token as {@link parseSearchQuery} reads it. */
+export interface RawToken {
 	text: string;
 	/** Entire token was a quoted phrase. */
 	quoted: boolean;
 	/** Directive value was quoted (`intitle:"a b"`). */
 	quotedValue?: boolean;
+	/** Characters follow the quoted value without a space (`intext:"a"|b`), and are part of `text`. */
+	gluedText?: boolean;
 }
 
 function isQuote(ch: string): boolean {
@@ -160,7 +163,7 @@ function isQuote(ch: string): boolean {
 const WHITESPACE = /\s/;
 
 /** Split a raw query into whitespace-delimited tokens, honoring quoted spans and standalone parens. */
-function tokenize(raw: string): RawToken[] {
+export function tokenize(raw: string): RawToken[] {
 	const tokens: RawToken[] = [];
 	const n = raw.length;
 	let i = 0;
@@ -185,6 +188,7 @@ function tokenize(raw: string): RawToken[] {
 		// into the same token (`intitle:"budget tips"`).
 		let buf = "";
 		let quotedValue = false;
+		let gluedText = false;
 		while (i < n && !WHITESPACE.test(raw[i])) {
 			const c = raw[i];
 			if (isQuote(c) && buf.endsWith(":")) {
@@ -199,9 +203,10 @@ function tokenize(raw: string): RawToken[] {
 			}
 			if (isQuote(c)) break; // `foo"bar` — stop the word, let the quote start a phrase
 			buf += c;
+			gluedText = quotedValue;
 			i++;
 		}
-		if (buf.length > 0) tokens.push({ text: buf, quoted: false, quotedValue });
+		if (buf.length > 0) tokens.push({ text: buf, quoted: false, quotedValue, gluedText });
 	}
 	return splitParens(tokens);
 }
@@ -320,7 +325,7 @@ const ALL_MODES: Record<string, AllMode> = {
 };
 
 /** True for operator/paren tokens and recognized directives — anything a bare `name:` must not adopt as its value. */
-function isReservedToken(text: string): boolean {
+export function isReservedToken(text: string): boolean {
 	if (
 		text === "(" ||
 		text === ")" ||
@@ -707,16 +712,21 @@ function hostAndPath(url: string): { host: string; path: string } | undefined {
 	}
 }
 
+/** A `site:` path that is one filer's EDGAR archive directory. */
+const EDGAR_FILER_PATH = /^\/archives\/edgar\/data\/\d+$/i;
+
 /**
  * `site:` matcher: exact host or subdomain of `site`; when `site` carries a
- * path (`github.com/anthropics`), the URL path must start with it.
+ * path (`github.com/anthropics`), the URL path must start with it. An EDGAR
+ * filer's directory matches only as a whole: CIK 1800 is not CIK 1800227.
  */
 export function matchesSite(url: string, site: string): boolean {
 	const parsed = hostAndPath(url);
 	if (!parsed) return false;
 	const slash = site.indexOf("/");
 	const siteHost = slash === -1 ? site : site.slice(0, slash);
-	const sitePath = slash === -1 ? "" : site.slice(slash);
+	let sitePath = slash === -1 ? "" : site.slice(slash);
+	if (EDGAR_FILER_PATH.test(sitePath) && parsed.path.length > sitePath.length) sitePath += "/";
 	if (parsed.host !== siteHost && !parsed.host.endsWith(`.${siteHost}`)) return false;
 	if (sitePath && !parsed.path.toLowerCase().startsWith(sitePath.toLowerCase())) return false;
 	return true;

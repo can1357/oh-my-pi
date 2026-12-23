@@ -6,7 +6,16 @@
  * routes queries scoped to `site:sec.gov/Archives` or `site:efts.sec.gov` here first.
  */
 import { $env, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
-import { matchesQueryConstraints, parseSearchQuery, scopeConstraints, type StructuredQuery } from "../query";
+import {
+	applyQueryConstraints,
+	isReservedToken,
+	matchesQueryConstraints,
+	parseDateValue,
+	parseSearchQuery,
+	scopeConstraints,
+	type StructuredQuery,
+	tokenize,
+} from "../query";
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
 import { clampNumResults, dateToAgeSeconds, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
@@ -33,6 +42,9 @@ const FILER_SITE_PATTERN =
 
 /** A `site:` value that filings can be inside of. */
 const FILINGS_SITE_PATTERN = /^(?:(?:www\.)?sec\.)?gov(?:\/archives(?:\/|$)|$)/;
+
+/** Directives whose repeated values are any-of, so `OR` between two of them changes nothing. */
+const ANY_OF_DIRECTIVES = [/^(?:site|domain|host):./i, /^(?:filetype|ext):./i];
 
 /** One hit of the full-text search API, as far as omp reads it. */
 interface EdgarHit {
@@ -77,7 +89,9 @@ function edgarTerm(text: string, prefix = false): string {
 	const term = text.toLowerCase().replace(/^[-\s]+/, "");
 	if (!/[\p{L}\p{N}]/u.test(term))
 		throw unsupported(`cannot search for \`${text}\`: it indexes words only, so quote the phrase it belongs to`);
-	if (text.startsWith("NEAR(")) throw unsupported("is not offered with NEAR(n): use a quoted phrase");
+	if (/^(?:NEAR|AROUND)\(/.test(text)) {
+		throw unsupported("is not offered with NEAR(n) or AROUND(n): use a quoted phrase");
+	}
 	if (term.includes("*") && !(prefix && /^[\p{L}\p{N}]+\*$/u.test(term))) {
 		throw unsupported(`cannot apply the wildcard in \`${text}\`: \`*\` works only at the end of one required word`);
 	}
@@ -89,26 +103,102 @@ function edgarTerm(text: string, prefix = false): string {
 	return /\s/.test(term) ? `"${term}"` : term;
 }
 
+/** Whether every `(` in `text` is closed in it, and nothing else is. */
+function hasBalancedParens(text: string): boolean {
+	let depth = 0;
+	for (const char of text) {
+		if (char === "(") depth++;
+		else if (char === ")" && --depth < 0) return false;
+	}
+	return depth === 0;
+}
+
 /**
- * Reject the operators the parsed query no longer shows: an exclusion of a
- * group or a date bound, and an `OR` that did not become an alternative.
- * `OR` between `site:` or `filetype:` values is their any-of meaning.
+ * Reject what the query's author wrote as an operator or directive but the
+ * lenient parser reads as text, applies to one word of several, or drops.
+ * Walks the parser's own tokens, so quoted text is never taken for syntax.
  */
 function rejectLostOperators(parsed: StructuredQuery): void {
-	const raw = parsed.raw.replace(/["\u201c\u201d][^"\u201c\u201d]*["\u201c\u201d]?/g, "x");
-	if (/(?:^|[\s(])(?:-+|!\s*|NOT\s+)(?:\(|(?:before|until|after|since|allin[a-z]+):)/.test(raw)) {
-		throw unsupported("cannot exclude a group, a date range, or an allin...: list: exclude each word on its own");
+	const tokens = tokenize(parsed.raw);
+	const bare = (index: number) => (tokens[index]?.quoted ? undefined : tokens[index]?.text);
+	const excludedGroup = () =>
+		unsupported("cannot exclude a group, a date range, or an allin...: list: exclude each word on its own");
+	const strayOr = () => unsupported("takes OR only between single words and quoted phrases");
+	const bounds = new Set<string>();
+	let ors = 0;
+
+	for (const [index, { text, quoted, quotedValue, gluedText }] of tokens.entries()) {
+		if (quoted || text === "(" || text === ")" || text === "AND" || text === "&&") continue;
+		const previous = bare(index - 1);
+		const next = bare(index + 1);
+
+		if (text === "OR" || text === "|" || text === "||") {
+			if (previous === ")" || next === "(") throw strayOr();
+			const anyOf = ANY_OF_DIRECTIVES.some(kind => kind.test(previous ?? "") && kind.test(next ?? ""));
+			if (!anyOf) ors++;
+			else if (/^(?:NOT|!)$/.test(bare(index - 2) ?? "")) throw unsupported("cannot exclude an OR alternative");
+			continue;
+		}
+		if (/^(?:NOT|!|-|\+)$/.test(text)) {
+			if (tokens[index + 1]?.quoted) continue;
+			if (next === "(" && text !== "+") throw excludedGroup();
+			// The parser skips a lone sign, and reads two negations as one.
+			if (text === "-" || text === "+" || !next || /^(?:[-!)|]|&&|(?:OR|AND|NOT)$)/.test(next)) {
+				throw unsupported(`cannot tell what \`${text}\` applies to: exclude a word as \`-word\``);
+			}
+			continue;
+		}
+
+		if (/^(?:-|!|NOT)\(/.test(text)) throw excludedGroup();
+		if (/^(?:[!\u2010-\u2015\u2212]|[-+][-+!])/.test(text)) {
+			throw unsupported(`cannot read the operator in \`${text}\`: exclude a word as \`-word\``);
+		}
+		if (gluedText || (!quotedValue && /\||&&|^(?:AND|OR)\(/.test(text))) {
+			throw unsupported(`would search for \`${text}\` as text: put spaces around operators and quoted values`);
+		}
+
+		const [, sign, name, value] = /^([-+]?)([a-z]+):(.*)$/i.exec(text) ?? [];
+		const directive = name !== undefined && isReservedToken(`${name}:`) ? name.toLowerCase() : undefined;
+		if (
+			text.startsWith("(") ||
+			(!quotedValue && (!hasBalancedParens(text) || (directive && value?.startsWith("("))))
+		) {
+			throw unsupported(
+				`cannot apply the parentheses in \`${text}\`: write one directive per word or quoted phrase, and put spaces around a group`,
+			);
+		}
+		if (!directive) continue;
+
+		const list = directive.startsWith("allin");
+		const bound = /^(?:before|until)$/.test(directive)
+			? "before"
+			: /^(?:after|since)$/.test(directive)
+				? "after"
+				: undefined;
+		if ((list || bound) && (sign === "-" || previous === "NOT" || previous === "!")) throw excludedGroup();
+		if (!value) {
+			// The parser takes the next word as the value, and drops the directive when there is none.
+			const missing =
+				next === undefined ? !tokens[index + 1] : !list && (isReservedToken(next) || /^[-!]/.test(next));
+			if (missing || quotedValue) throw unsupported(`needs a word or quoted phrase after \`${text}\``);
+		} else if (!quotedValue && /^[-+!]/.test(value)) {
+			throw unsupported(`cannot read the operator in \`${text}\`: exclude it as \`-${name}:word\``);
+		}
+		if (bound) {
+			const date = parseDateValue(value || (tokens[index + 1]?.text ?? ""));
+			// `Date` rolls a day the month does not have over into the next month.
+			const day = date ? new Date(date) : undefined;
+			if (day ? Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== date : value) {
+				throw unsupported(`cannot read the date in \`${text}\`: write it as YYYY-MM-DD`);
+			}
+			if (date && bounds.has(bound)) throw unsupported(`takes one \`${bound}:\` date`);
+			if (date) bounds.add(bound);
+		}
 	}
-	const ors = raw
-		.replace(/(?<=(?:^|[\s(])(?:site|domain|host):\S+\s+)(?:OR|\|\|?)(?=\s+(?:site|domain|host):)/gi, "")
-		.replace(/(?<=(?:^|[\s(])(?:filetype|ext):\S+\s+)(?:OR|\|\|?)(?=\s+(?:filetype|ext):)/gi, "")
-		.split(/[\s()]+/)
-		.filter(token => token === "OR" || token === "|" || token === "||").length;
+
 	const grouped = parsed.terms.filter(term => term.group !== undefined);
 	const honoured = grouped.length - new Set(grouped.map(term => term.group)).size;
-	if (ors > honoured || /\)\s*(?:OR\b|\|)|(?:\bOR|\|)\s*\(/.test(raw)) {
-		throw unsupported("takes OR only between single words and quoted phrases");
-	}
+	if (ors > honoured) throw strayOr();
 }
 
 /**
@@ -123,6 +213,18 @@ function rejectLostOperators(parsed: StructuredQuery): void {
 function edgarQuery(parsed: StructuredQuery, accession: string | undefined): string {
 	rejectLostOperators(parsed);
 	if (parsed.lang) throw unsupported("has no language filter");
+	const checked = parsed.sites.concat(
+		parsed.inUrl,
+		parsed.inTitle,
+		parsed.filetypes,
+		parsed.excludedSites,
+		parsed.excludedInUrl,
+		parsed.excludedInTitle,
+		parsed.excludedFiletypes,
+	);
+	const wildcard = checked.find(value => value.includes("*"));
+	if (wildcard)
+		throw unsupported(`cannot apply the wildcard in \`${wildcard}\`: directive values are compared as text`);
 	const accessions = new Set(accession ? [accession] : []);
 	const required: string[] = [];
 	const addRequired = (text: string) => {
@@ -213,13 +315,10 @@ function toSource(hit: EdgarHit, filer: number): SearchSource | undefined {
 /**
  * The hit as one filer's document: a joint filing is archived under each of
  * its filers, so prefer one that meets all of the query's conditions, then one
- * inside its scope. `ciks`, when not empty, are the only filers asked for;
- * `site:` compares URL prefixes, so it alone would take CIK 1318605 for 1318.
+ * inside its scope.
  */
-function toLinkedSource(hit: EdgarHit, ciks: readonly string[], parsed: StructuredQuery): SearchSource | undefined {
-	const sources = (hit._source?.ciks ?? []).flatMap((cik, filer) =>
-		ciks.length > 0 && !ciks.includes(cik) ? [] : (toSource(hit, filer) ?? []),
-	);
+function toLinkedSource(hit: EdgarHit, parsed: StructuredQuery): SearchSource | undefined {
+	const sources = (hit._source?.ciks ?? []).flatMap((_cik, filer) => toSource(hit, filer) ?? []);
 	const scope = scopeConstraints(parsed);
 	return (
 		sources.find(source => matchesQueryConstraints(source, parsed)) ??
@@ -278,19 +377,21 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 	if (data.error) throw new SearchProviderError("sec", `SEC EDGAR rejected the query: ${data.error}`, 400);
 	const hits = data.hits?.hits ?? [];
 	// Check the page before cutting it to `count`, so hits that fail do not use up
-	// the slots. With none left, the search pipeline reports the miss
-	// or relaxes `intitle:` and `filetype:` with a note.
-	const sources = hits.flatMap(hit => toLinkedSource(hit, ciks, parsed) ?? []);
-	const matching = sources.filter(source => matchesQueryConstraints(source, parsed));
+	// the slots. The search pipeline repeats the check on what is returned, which
+	// notes a relaxed `intitle:` or `filetype:`, or reports that nothing is in scope.
+	const sources = hits.flatMap(hit => toLinkedSource(hit, parsed) ?? []);
+	const scope = scopeConstraints(parsed);
+	const inScope = scope ? sources.filter(scope.matches) : sources;
+	const { sources: kept, dropped } = applyQueryConstraints(inScope, parsed);
 	const total = data.hits?.total;
-	if (matching.length === 0 && total && total.value > hits.length) {
+	if ((kept.length === 0 || dropped.length > 0) && total && total.value > hits.length) {
 		throw new SearchProviderError(
 			"sec",
 			`SEC EDGAR search is incomplete: none of the first ${hits.length} of ${total.value}${total.relation === "gte" ? "+" : ""} matches meets the query's site, URL, title, and file type conditions, and the rest were not checked. Narrow the query by filer, filing, or filing date.`,
 			204,
 		);
 	}
-	return { provider: "sec", sources: (matching.length > 0 ? matching : sources).slice(0, count) };
+	return { provider: "sec", sources: (kept.length > 0 ? kept : sources).slice(0, count) };
 }
 
 /** Search provider for SEC EDGAR filing text (EDGAR full-text search, no API key). */
