@@ -1198,6 +1198,8 @@ export interface InteractiveModeContext {
 	handleBtwFoldKey(): boolean;
 	/** Tab on an empty draft: minimize the mid-turn aside above the composer (`steeringTarget: aside`); false when Tab is the composer's. */
 	handleBtwTabKey(): boolean;
+	/** Fold and park a settled held aside at its query anchor (e.g. before ask/approval takes the tail). */
+	retireHeldAside?(): void;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,
