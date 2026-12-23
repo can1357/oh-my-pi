@@ -213,9 +213,13 @@ fn translate_msys_segment(segment: &str, install_roots: &[GitRoot]) -> Option<Pa
 
 #[cfg(test)]
 mod tests {
-	use std::fs;
+	use std::{fs, process::Command};
 
 	use super::*;
+	use crate::{
+		cancel::CancelToken,
+		shell::{ShellExecuteOptions, execute_shell},
+	};
 
 	fn git_install_fixture() -> tempfile::TempDir {
 		let root = tempfile::tempdir().expect("Git installation fixture");
@@ -293,5 +297,72 @@ mod tests {
 		assert_eq!(translate_msys_segment("C:\\Windows\\System32", &[]), None);
 		assert_eq!(translate_msys_segment("\\\\server\\share", &[]), None);
 		assert_eq!(translate_msys_segment("relative\\path", &[]), None);
+	}
+
+	/// A child of the shell must inherit the same `HOME` bash sees. The host
+	/// env is process-global, so each scenario re-runs this test in its own
+	/// process with a controlled environment.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn child_processes_inherit_home() {
+		const MARKER: &str = "PI_SHELL_TEST_HOME_SCENARIO";
+		const HOME: &str = r"C:\omp-test-home";
+		const PROFILE: &str = r"C:\omp-test-profile";
+		const SESSION: &str = r"C:\omp-test-session";
+		// (host env, session env, expected `HOME`)
+		let scenarios: [(&[(&str, &str)], &[(&str, &str)], &str); 3] = [
+			(&[("USERPROFILE", PROFILE)], &[], PROFILE),
+			(&[("Home", HOME), ("USERPROFILE", PROFILE)], &[], HOME),
+			(&[("USERPROFILE", PROFILE)], &[("UserProfile", SESSION)], SESSION),
+		];
+
+		if let Ok(index) = env::var(MARKER) {
+			let (_, session_env, expected) = scenarios[index.parse::<usize>().expect("scenario")];
+			let session_env = session_env
+				.iter()
+				.map(|&(key, value)| (key.to_owned(), value.to_owned()))
+				.collect();
+			let (tx, rx) = flume::unbounded();
+			let result = execute_shell(
+				ShellExecuteOptions {
+					command: r#"printf 'bash:%s\n' "$HOME"; cmd.exe /d /c echo child:%HOME%"#.to_owned(),
+					session_env: Some(session_env),
+					..Default::default()
+				},
+				Some(tx),
+				CancelToken::default(),
+			)
+			.await
+			.expect("shell execution");
+			let output: String = rx.try_iter().collect();
+			assert_eq!(result.exit_code, Some(0), "{output:?}");
+			assert_eq!(
+				output.lines().collect::<Vec<_>>(),
+				[format!("bash:{expected}"), format!("child:{expected}")],
+				"{output:?}"
+			);
+			return;
+		}
+
+		for (index, (host_env, ..)) in scenarios.iter().enumerate() {
+			let mut command = Command::new(env::current_exe().expect("test binary"));
+			// Rebuilt from empty rather than `env_remove`d: a removed key keeps
+			// its spelling when set again, which would turn `Home` into `HOME`.
+			command
+				.args(["windows::tests::child_processes_inherit_home", "--exact", "--nocapture"])
+				.env_clear()
+				.envs(env::vars_os().filter(|(key, _)| {
+					!key.eq_ignore_ascii_case("HOME") && !key.eq_ignore_ascii_case("USERPROFILE")
+				}))
+				.envs(host_env.iter().copied())
+				.env(MARKER, index.to_string());
+			let run = command.output().expect("run scenario");
+			let stdout = String::from_utf8_lossy(&run.stdout);
+			assert!(
+				run.status.success() && stdout.contains("1 passed"),
+				"scenario {index} failed ({})\nstdout:\n{stdout}\nstderr:\n{}",
+				run.status,
+				String::from_utf8_lossy(&run.stderr)
+			);
+		}
 	}
 }
