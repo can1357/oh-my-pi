@@ -89,6 +89,23 @@ describe("SessionManager labels", () => {
 		expect(contents()).toContain("kept");
 	});
 
+	it("createBranchedSession keeps the turns after a provider compaction that ends at a label", () => {
+		const { session, ids } = threeMessages();
+		const label = session.appendLabelChange(ids[2], "x");
+		session.appendMessage({ role: "user", content: "sent while compacting", timestamp: 4 });
+		session.appendCompaction("summary", undefined, "", 100, {
+			preserveData: { anthropicCompaction: { provider: "anthropic", content: "summary", exactTail: true } },
+			providerReplayThroughEntryId: label,
+		});
+		const leaf = session.appendMessage({ role: "user", content: "later", timestamp: 5 });
+		const contents = () =>
+			session.buildSessionContext().messages.flatMap(message => ("content" in message ? [message.content] : []));
+		expect(contents()).toEqual(["sent while compacting", "later"]);
+
+		session.createBranchedSession(leaf);
+		expect(contents()).toEqual(["sent while compacting", "later"]);
+	});
+
 	it("createBranchedSession roots the branch at the first entry after a leading label", () => {
 		const { session, ids } = threeMessages();
 		session.resetLeaf();

@@ -5471,24 +5471,36 @@ export class SessionManager {
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
 		let droppedIds: string[] = [];
-		// A compaction may name a label as its first kept entry; the entry after the label stands in for it.
-		const standIns = new Map<string, string>();
+		// A compaction may name a label as the entry its kept turns start at, or as the last one its provider
+		// replay covers. The entry after the label stands in for that start, the one before it for that end.
+		const starts = new Map<string, string>();
+		const ends = new Map<string, string>();
 		for (const entry of branchPath) {
 			if (entry.type === "label") {
 				droppedIds.push(entry.id);
+				const previous = entriesToKeep.at(-1);
+				if (previous) ends.set(entry.id, previous.id);
 				continue;
 			}
 			// A dropped label's child hangs off the entry before it, or the walk to root would stop there.
 			const parentId = droppedIds.length > 0 ? (entriesToKeep.at(-1)?.id ?? null) : entry.parentId;
-			for (const id of droppedIds) standIns.set(id, entry.id);
+			for (const id of droppedIds) starts.set(id, entry.id);
 			droppedIds = [];
 			const kept =
 				entry.activeLeafId === undefined && parentId === entry.parentId
 					? entry
 					: { ...entry, parentId, activeLeafId: undefined };
-			const firstKeptEntryId = kept.type === "compaction" ? standIns.get(kept.firstKeptEntryId) : undefined;
+			if (kept.type !== "compaction") {
+				entriesToKeep.push(kept);
+				continue;
+			}
+			const firstKeptEntryId = starts.get(kept.firstKeptEntryId) ?? kept.firstKeptEntryId;
+			const replayEnd = kept.providerReplayThroughEntryId;
+			const providerReplayThroughEntryId = (replayEnd && ends.get(replayEnd)) ?? replayEnd;
 			entriesToKeep.push(
-				kept.type === "compaction" && firstKeptEntryId !== undefined ? { ...kept, firstKeptEntryId } : kept,
+				firstKeptEntryId === kept.firstKeptEntryId && providerReplayThroughEntryId === replayEnd
+					? kept
+					: { ...kept, firstKeptEntryId, providerReplayThroughEntryId },
 			);
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
