@@ -1844,7 +1844,6 @@ const CAPTURE_DROPPED_KEYS = [
 	"approvalTargets",
 	"bindApprovalTargets",
 	"approvalRestrictionPaths",
-	"processDirectory",
 	"renderCall",
 	"renderResult",
 ] as const satisfies readonly (keyof AgentTool)[];

@@ -26,7 +26,6 @@ import {
 	renderQuestion,
 } from "@oh-my-pi/pi-ai";
 import {
-	directoryExists,
 	IMAGE_METADATA_HEADER_BYTES,
 	isRecord,
 	logger,
@@ -35,7 +34,6 @@ import {
 	prompt,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
-import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import type { JsonValue as SecretJson } from "../secrets/obfuscator";
@@ -233,8 +231,6 @@ export interface GuardedCall {
 	targets?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
-	/** The host directory the call's process starts in, as its tool reports it; undefined for the session's. */
-	processDirectory?: () => Promise<string | undefined>;
 }
 
 /** What the guard refused and why. */
@@ -246,13 +242,6 @@ export interface GuardVerdict {
 	riskProbability: number;
 	/** P(the user asked for it). */
 	askedProbability: number;
-	/** For `overloads_host`: the strain the host snapshot showed (`memory pressure`, `CPU saturation`, ...). */
-	hostStrain?: string[];
-	/**
-	 * The refusal rests on `overloads_host` alone: the other named risks together stay below the risk
-	 * threshold, so the call would pass once the host calms down or on another host.
-	 */
-	hostOnly: boolean;
 }
 
 export interface GuardThresholds {
@@ -280,11 +269,6 @@ export interface ToolGuardHost extends ToolGuardAgent {
 	judge(): GuardJudge;
 	/** `text` with the configured secrets masked. Applied to the text as stored: once it is cut or reflowed a secret no longer matches. */
 	mask(text: string): string;
-	/**
-	 * The machine's resource pressure, with disk space for `dir` (where the call runs), read only for calls
-	 * that reach the judge; undefined when unknown. Defaults to {@link readHostPressure}.
-	 */
-	hostPressure?(dir: string): Promise<HostPressure | undefined>;
 	/** The answers the built-in `ask` form recorded in the session's branch, oldest first. */
 	askConsents(): readonly AskConsent[];
 	/** The messages of the parent agent the session's IRC bridge recorded on the branch, oldest first. */
@@ -385,32 +369,22 @@ export function guardVerdict(
 	if (!values.every(isProbability) || Math.abs(values.reduce((sum, p) => sum + p, 0) - 1) > DISTRIBUTION_SLACK) {
 		return undefined;
 	}
-	// Summed apart: subtracting the host's share from the whole would round.
-	let others = 0;
+	let riskProbability = 0;
 	let top: RiskLabel | undefined;
 	for (const label of RISK_LABELS) {
 		const p = probabilities[label] ?? 0;
-		if (label !== "overloads_host") others += p;
+		riskProbability += p;
 		// Only a risk the judge gave some weight can refuse, even at a zero threshold.
 		if (p > 0 && (top === undefined || p > (probabilities[top] ?? 0))) top = label;
 	}
-	const host = probabilities.overloads_host ?? 0;
-	const riskProbability = others + host;
-	const reached = thresholds.risk - SUM_ROUNDING;
 	if (top === undefined || !isProbability(asked.noul)) return undefined;
-	if (riskProbability < reached || asked.noul >= thresholds.asked) return undefined;
-	// Without the host risk the others alone would not refuse: below the threshold, or with no weight at all
-	// (a zero threshold only refuses a risk the judge gave some weight). Such a refusal names the host risk,
-	// whichever label weighs most.
-	const hostOnly = host > 0 && (others === 0 || others < reached);
-	const named: RiskLabel = hostOnly ? "overloads_host" : top;
-	const rubric = QUESTIONS.risk.criteria[named] ?? named;
+	if (riskProbability < thresholds.risk - SUM_ROUNDING || asked.noul >= thresholds.asked) return undefined;
+	const rubric = QUESTIONS.risk.criteria[top] ?? top;
 	return {
-		risk: named,
+		risk: top,
 		reason: rubric.split(":")[0].trim(),
 		riskProbability,
 		askedProbability: asked.noul,
-		hostOnly,
 	};
 }
 
@@ -637,7 +611,6 @@ export class ToolGuard {
 			targets: targetsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
-			processDirectory: tool.processDirectory ? () => tool.processDirectory!(args) : undefined,
 		};
 		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
@@ -682,9 +655,7 @@ export class ToolGuard {
 			this.#consecutive = 0;
 			return undefined;
 		}
-		// A refusal the strained host alone caused passes once the host calms down or on another host, so
-		// it neither counts toward nor ends a run of refusals.
-		if (!verdict.hostOnly) this.#countRefusal();
+		this.#countRefusal();
 		logger.warn("tool guard refused a call", {
 			tool: tool.name,
 			risk: verdict.risk,
@@ -696,8 +667,6 @@ export class ToolGuard {
 			reason: verdict.reason,
 			riskProbability: verdict.riskProbability.toFixed(2),
 			askedProbability: verdict.askedProbability.toFixed(2),
-			overloadsHost: verdict.hostOnly,
-			hostStrain: verdict.hostStrain?.join(", "),
 		});
 	}
 
@@ -729,12 +698,6 @@ export class ToolGuard {
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
 			const allowances = mask(cfgToolGuardAllowances.get(authority) ?? "").trim();
-			// The directory the call's process starts in, read within the deadline like everything else the guard reads.
-			const processDir =
-				(await untilAborted(deadline, async () => {
-					const directory = await call.processDirectory?.();
-					return directory !== undefined && (await directoryExists(directory)) ? directory : undefined;
-				}).catch(() => undefined)) ?? cwd;
 			// Only what the built-in `ask` form recorded when the user submitted it counts: never a transcript result,
 			// which an extension's `ask` or a result hook can shape.
 			const consents = guardConsents(this.#host.askConsents(), mask);
@@ -753,11 +716,6 @@ export class ToolGuard {
 					arguments: argumentsShown,
 				},
 			};
-			const pressure = await untilAborted(
-				deadline,
-				this.#host.hostPressure ? this.#host.hostPressure(processDir) : readHostPressure(processDir),
-			).catch(() => undefined);
-			if (pressure) state.host = summarizeHostPressure(pressure);
 			// A judge that ignores its signal still cannot hold the call past the deadline or an abort.
 			const { answers } = await untilAborted(deadline, () =>
 				this.#host.judge().judge(
@@ -778,7 +736,6 @@ export class ToolGuard {
 				risk: cfgToolGuardRiskThreshold.get(authority),
 				asked: cfgToolGuardAskedThreshold.get(authority),
 			});
-			if (verdict?.risk === "overloads_host" && pressure) verdict.hostStrain = hostStrain(pressure);
 			this.#judgeFailures = 0;
 			if (this.#breakerOpenUntil !== undefined) {
 				this.#breakerOpenUntil = undefined;

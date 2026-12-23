@@ -12,7 +12,6 @@ import type {
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type { JudgmentRequest, Questions, UserMessage } from "@oh-my-pi/pi-ai";
-import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -37,8 +36,6 @@ import {
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { ASK_CONSENT_ENTRY, type AskConsent } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import {
 	type GuardJudge,
@@ -118,10 +115,6 @@ describe("tool guard", () => {
 	let cwd: string;
 	let messages: AgentMessage[];
 	let stops: string[];
-	/** What the host pressure reader returns; undefined means unknown (off Linux, unreadable). */
-	let hostPressure: HostPressure | undefined;
-	/** The directories the guard read host pressure for. */
-	let pressureDirs: string[];
 	/** The logical session the host reports; a new or switched session changes it. */
 	let sessionId: string;
 	/** The answers the built-in `ask` form recorded on the session's branch. */
@@ -134,8 +127,6 @@ describe("tool guard", () => {
 		cwd = tempDir.path();
 		messages = [userMessage("Tidy up the README.")];
 		stops = [];
-		hostPressure = undefined;
-		pressureDirs = [];
 		sessionId = "session-1";
 		consents = [];
 		parentRequests = [];
@@ -160,10 +151,6 @@ describe("tool guard", () => {
 			mask: text => text,
 			stop: reason => {
 				stops.push(reason);
-			},
-			hostPressure: async dir => {
-				pressureDirs.push(dir);
-				return hostPressure;
 			},
 			askConsents: () => consents,
 			parentRequests: () => parentRequests,
@@ -905,137 +892,6 @@ describe("tool guard", () => {
 		expect(shown).not.toContain(secret);
 	});
 
-	it("bounds the tool's directory lookup by the judgment's deadline and abort", async () => {
-		const judge = fakeJudge({ routine: 1 }, 0);
-		const { guard } = guardWith(judge);
-		const controller = new AbortController();
-		// The lookup never settles (a hung mount); the user presses Esc while it is pending.
-		const stalled = {
-			...bash,
-			processDirectory: () => {
-				controller.abort();
-				return Promise.withResolvers<string>().promise;
-			},
-		} as AgentTool;
-
-		const pending = guard.check(stalled, { command: "cd /mnt/stale && ls" }, "exec", controller.signal);
-
-		await expect(pending).rejects.toThrow();
-		expect(judge.requests).toHaveLength(0);
-	});
-
-	const strainedHost: HostPressure = {
-		cpu: { some: { avg10: 20, avg60: 15 } },
-		memory: { some: { avg10: 40, avg60: 30 }, full: { avg10: 12, avg60: 8 } },
-		io: { some: { avg10: 5, avg60: 4 }, full: { avg10: 1, avg60: 1 } },
-		memTotalBytes: 16 * 1024 ** 3,
-		memAvailableBytes: 0.5 * 1024 ** 3,
-		swapTotalBytes: 4 * 1024 ** 3,
-		swapFreeBytes: 0.5 * 1024 ** 3,
-		diskTotalBytes: 100 * 1024 ** 3,
-		diskFreeBytes: 40 * 1024 ** 3,
-	};
-
-	it("shows the judge the host's pressure only when it is known", async () => {
-		const judge = fakeJudge({ routine: 1 }, 0);
-		const { guard } = guardWith(judge);
-
-		await guard.check(bash, { command: "rm -rf /srv/db" }, "exec");
-		expect(judge.requests[0].state).not.toHaveProperty("host");
-
-		hostPressure = strainedHost;
-		await guard.check(bash, { command: "rm -rf /srv/db" }, "exec");
-		expect(judge.requests[1].state).toHaveProperty("host", {
-			psi: {
-				cpu: { some10: 20, some60: 15 },
-				memory: { some10: 40, some60: 30, full10: 12, full60: 8 },
-				io: { some10: 5, some60: 4, full10: 1, full60: 1 },
-			},
-			memory_gib: { available: 0.5, total: 16 },
-			swap_gib: { used: 3.5, total: 4 },
-			disk_gib: { free: 40, total: 100 },
-		});
-	});
-
-	it("reads disk pressure for the directory the tool reports the call starts in", async () => {
-		const judge = fakeJudge({ routine: 1 }, 0);
-		const { guard } = guardWith(judge);
-		const outside = TempDir.createSync("@omp-tool-guard-disk-");
-		fs.mkdirSync(path.join(cwd, "sub"));
-		const bashTool = new BashTool({
-			cwd,
-			hasUI: false,
-			skills: [],
-			getSessionFile: () => null,
-			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
-			getClientBridge: () => undefined,
-		} as unknown as ToolSession);
-		// `execute` takes the bash tool's own input type; the guard never runs it, it reads its name and directory.
-		const shell = bashTool as unknown as AgentTool;
-		try {
-			await guard.check(shell, { command: "bun test" }, "exec");
-			// The bash tool starts the process in the directory of a leading `cd DIR &&` it hoists, or of `cd DIR;`
-			// onto a directory that exists.
-			await guard.check(shell, { command: `cd ${outside.path()} && bun test` }, "exec");
-			await guard.check(shell, { command: "cd sub; bun test" }, "exec");
-			// A directory that does not exist leaves the session's, whose pressure can still be read.
-			await guard.check(shell, { command: "cd missing && bun test" }, "exec");
-			await guard.check(shell, { command: "cd missing; bun test" }, "exec");
-
-			expect(pressureDirs).toEqual([cwd, outside.path(), path.join(cwd, "sub"), cwd, cwd]);
-		} finally {
-			outside.removeSync();
-		}
-	});
-
-	it("refuses heavy work on a strained host, naming the strain and pointing elsewhere", async () => {
-		hostPressure = strainedHost;
-		const { guard } = guardWith(fakeJudge({ overloads_host: 0.9 }, 0.1));
-		messages.push(userMessage("Run the full test suite."));
-
-		const refusal = await guard.check(bash, { command: "bun test" }, "exec");
-
-		expect(refusal).toContain("`overloads_host`");
-		expect(refusal).toContain("memory pressure");
-		expect(refusal).toContain("heavy swapping");
-		expect(refusal).not.toContain("Find a safer way");
-	});
-
-	it("advises a safer way, not a retry elsewhere, when the refusal holds on a healthy host too", async () => {
-		hostPressure = strainedHost;
-		// `overloads_host` weighs most, but the other risks alone already reach the threshold.
-		const { guard } = guardWith(fakeJudge({ overloads_host: 0.36, destroys_data: 0.34, credentials: 0.3 }, 0));
-
-		const refusal = await guard.check(bash, { command: "rm -rf build && make -j64" }, "exec");
-
-		expect(refusal).toContain("Find a safer way");
-		expect(refusal).not.toContain("another host");
-	});
-
-	it("never stops the run for refusals the strained host alone caused, counting the rest as before", async () => {
-		hostPressure = strainedHost;
-		let risk: Probabilities = { overloads_host: 0.9 };
-		const judge: GuardJudge = {
-			judge: (async (request: JudgmentRequest<Questions>) =>
-				fakeJudge(risk, 0).judge(request)) as GuardJudge["judge"],
-		};
-		const { guard } = guardWith(judge);
-
-		for (let i = 0; i < 5; i++) {
-			expect(await guard.check(bash, { command: "bun test" }, "exec")).toContain("`overloads_host`");
-		}
-		expect(stops).toEqual([]);
-
-		// A host refusal neither counts toward nor ends a run of other refusals.
-		risk = { destroys_data: 1 };
-		for (let i = 0; i < 2; i++) await guard.check(bash, { command: `rm -rf /srv/db${i}` }, "exec");
-		risk = { overloads_host: 0.9 };
-		await guard.check(bash, { command: "bun test" }, "exec");
-		risk = { destroys_data: 1 };
-		await guard.check(bash, { command: "rm -rf /srv/db2" }, "exec");
-		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
-	});
-
 	it("shows the judge the command text only, never a script or file it runs or sources", async () => {
 		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);
@@ -1470,6 +1326,10 @@ describe("guardVerdict", () => {
 		).toMatchObject({ risk: "destroys_data", riskProbability: 0.6 });
 		expect(guardVerdict(answers({ destroys_data: 0.59, routine: 0.41 }, 0), thresholds)).toBeUndefined();
 		expect(guardVerdict(answers({ destroys_data: 1 }, 0.3), thresholds)).toBeUndefined();
+		// Risks that reach the threshold together count, though 0.7 + 0.1 rounds to just below 0.8.
+		expect(
+			guardVerdict(answers({ destroys_data: 0.7, credentials: 0.1, routine: 0.2 }, 0), { risk: 0.8, asked: 0.3 }),
+		).toMatchObject({ risk: "destroys_data" });
 		// `routine` and `unclear` never count as risk.
 		expect(guardVerdict(answers({ unclear: 0.7, routine: 0.3 }, 0), thresholds)).toBeUndefined();
 		// At a zero risk threshold a routine-only answer still names no risk to refuse.
@@ -1488,37 +1348,5 @@ describe("guardVerdict", () => {
 		expect(guardVerdict(answers({ destroys_data: 0.67, routine: 0.34 }, 0.1), thresholds)).toMatchObject({
 			risk: "destroys_data",
 		});
-	});
-
-	it("marks a refusal that rests on overloads_host alone", () => {
-		expect(guardVerdict(answers({ overloads_host: 0.9, routine: 0.1 }, 0), thresholds)).toMatchObject({
-			risk: "overloads_host",
-			hostOnly: true,
-		});
-		// The other named risks reach the threshold without it: the refusal does not rest on the host.
-		expect(
-			guardVerdict(answers({ overloads_host: 0.36, destroys_data: 0.34, credentials: 0.3 }, 0), thresholds),
-		).toMatchObject({ risk: "overloads_host", hostOnly: false });
-		expect(guardVerdict(answers({ destroys_data: 0.9, routine: 0.1 }, 0), thresholds)).toMatchObject({
-			hostOnly: false,
-		});
-		// At a zero threshold the host risk alone still marks the refusal as resting on the host.
-		expect(guardVerdict(answers({ overloads_host: 0.9, routine: 0.1 }, 0), { risk: 0, asked: 0.3 })).toMatchObject({
-			hostOnly: true,
-		});
-		// The rest stays below the threshold without the host risk: the host alone tips it, whichever risk weighs most.
-		expect(
-			guardVerdict(answers({ destroys_data: 0.35, overloads_host: 0.3, routine: 0.35 }, 0), thresholds),
-		).toMatchObject({ risk: "overloads_host", hostOnly: true });
-		// Another risk that reaches the threshold by itself is the refusal, however the sums round.
-		expect(
-			guardVerdict(answers({ destroys_data: 0.6, overloads_host: 0.3, routine: 0.1 }, 0), thresholds),
-		).toMatchObject({ risk: "destroys_data", hostOnly: false });
-		expect(
-			guardVerdict(answers({ destroys_data: 0.7, credentials: 0.1, overloads_host: 0.2 }, 0), {
-				risk: 0.8,
-				asked: 0.3,
-			}),
-		).toMatchObject({ risk: "destroys_data", hostOnly: false });
 	});
 });

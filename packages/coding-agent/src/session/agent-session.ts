@@ -4950,7 +4950,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					costGate: this.#costGate,
 				});
 				// The judgment carries the user's requests, so it follows the session's credential redaction and
-				// masks configured secrets in what the guard does not mask itself (the directories, the host).
+				// masks configured secrets in what the guard does not mask itself (the directories).
 				const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
 				const obfuscator = this.#obfuscator;
 				return {
