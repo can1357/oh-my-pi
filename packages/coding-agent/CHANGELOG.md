@@ -12,7 +12,7 @@
 
 ### Fixed
 
-- A second message sent while the agent works gets a side answer again instead of a 400 about an invalid thinking signature once the main task has moved on ([#24109](https://github.com/can1357/oh-my-pi/issues/24109) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- A second message sent while the agent works gets a side answer again instead of a 400 about an invalid thinking signature once the main task has moved on ([#24109](https://github.com/can1357/oh-my-pi/issues/24109), [#24115](https://github.com/can1357/oh-my-pi/pull/24115) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.12] - 2026-12-23
 
