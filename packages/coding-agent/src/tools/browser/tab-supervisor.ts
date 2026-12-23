@@ -608,7 +608,8 @@ export type TabOpener = Pick<
  * on a thread, so an open may reuse its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a
  * subagent by name), and is refused any other: it would drive or close a page that agent is still using. An ancestor's
  * tab is only reused as it is: an open that would close it to reopen it (`"replace"`) is refused, since the reopened
- * tab would belong to the caller and close the page the ancestor may still be using. A tab already being closed holds
+ * tab would belong to the caller and close the page the ancestor may still be using. So is one whose cloud session omp
+ * cannot reconnect to (`"unreachable"`), which an open could only replace. A tab already being closed holds
  * no claim: the open joins its release and opens its own, as on any dead tab.
  *
  * The tab's creator is an ancestor when its session key is among the caller's ancestors (`ancestorAgentKeys`).
@@ -616,12 +617,17 @@ export type TabOpener = Pick<
  * Ownerless tabs and ownerless openers (an SDK host that passes no `ownerSessionId`) are not checked: names are then
  * shared as before ownership existed, and the caller keeps them apart.
  */
-export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
+export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace" | "unreachable"): void {
 	if (tab.state !== "alive" || !tab.ownerSessionId || !opener.ownerSessionId) return;
 	if (tab.ownerSessionId === opener.ownerSessionId) return;
 	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
 	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) {
 		if (use === "reuse") return;
+		if (use === "unreachable") {
+			throw new ToolError(
+				`Tab ${JSON.stringify(tab.name)} was opened by an agent this one descends from${owner}, and omp cannot reconnect to its cloud browser session; open your own tab under another name.`,
+			);
+		}
 		throw new ToolError(
 			`Tab ${JSON.stringify(tab.name)} was opened by an agent this one descends from${owner}; reopen it with the app and options it was opened with to reuse it, or open your own tab under another name.`,
 		);

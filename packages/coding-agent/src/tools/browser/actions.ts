@@ -25,6 +25,7 @@ import { displayCdpUrl } from "./cdp-url";
 import {
 	acquireBrowser,
 	browserKey,
+	cloudHandleReachable,
 	type BrowserKind,
 	type BrowserKindTag,
 	holdBrowser,
@@ -705,7 +706,7 @@ async function openOnKind(
 	// parent's tab may get another. Tabs without an owner are not checked above, so those stay apart by account.
 	const reuse =
 		kind.kind === "cloud" && bound?.state === "alive" && bound.ownerSessionId && opener.ownerSessionId
-			? bound.browser
+			? bound
 			: undefined;
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
 	const boundKind = bound?.browser.kind;
@@ -752,16 +753,20 @@ async function openOnKind(
 			matchingTab(name, kind, opener);
 			stage = `launching or connecting to the browser (${describeKind(kind)})`;
 		}
-		const browser = await untilAborted(openSignal, () =>
-			acquireBrowser(kind, {
-				cwd: session.cwd,
-				viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
-				signal: openSignal,
-				authStorage: session.authStorage,
-				sessionId: session.getSessionId?.() ?? undefined,
-				reuse,
-			}),
-		);
+		const reachable = reuse && (await cloudHandleReachable(reuse.browser, openSignal));
+		// The open would now replace the tab. Refused here when it may not, before a session it cannot use is billed.
+		if (reuse && !reachable) claimTabName(reuse, opener, "unreachable");
+		const browser = reachable
+			? reuse.browser
+			: await untilAborted(openSignal, () =>
+					acquireBrowser(kind, {
+						cwd: session.cwd,
+						viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
+						signal: openSignal,
+						authStorage: session.authStorage,
+						sessionId: session.getSessionId?.() ?? undefined,
+					}),
+				);
 
 		// Hold one open-acquisition lease across the whole tab acquisition.
 		// A freshly-created browser sits in the registry at refCount 0 until a

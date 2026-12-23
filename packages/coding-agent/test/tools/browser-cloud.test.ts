@@ -13,7 +13,11 @@ import {
 	releaseCloudBrowserSessions,
 	resolveCloudCredential,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/index";
-import { type CloudProfileStore, fileProfileStore } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
+import {
+	CloudApiError,
+	type CloudProfileStore,
+	fileProfileStore,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
 import { BROWSER_LIVE_VIEW_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/live-view";
 import {
 	acquireBrowser,
@@ -278,14 +282,21 @@ describe("cloud browser vendors", () => {
 		]);
 	});
 
-	it("Browserbase: warns that deleting a context whose name is taken loses its logins", async () => {
-		const vendor = fakeVendor({
-			"POST /v1/contexts": { status: 409, body: { message: "Context name already exists" } },
-		});
-		const failure = await open("browserbase", vendor, { profile: "work" }).catch((error: unknown) => error);
-		expect(failure).toBeInstanceOf(ToolError);
-		expect((failure as Error).message).not.toContain("did not create");
-		expect((failure as Error).message).toContain("remove any logins saved in it");
+	it("Browserbase: reports a taken context name as the profile's problem, creating no session and recording nothing", async () => {
+		const refuse = async (status: number) => {
+			const vendor = fakeVendor({ "POST /v1/contexts": { status, body: { message: "refused" } } });
+			const profiles = memoryProfiles();
+			const failure = await open("browserbase", vendor, { profile: "work", profiles }).catch(
+				(error: unknown) => error,
+			);
+			expect(vendor.routes()).toEqual(["POST /v1/contexts"]);
+			expect(profiles.ids.size).toBe(0);
+			return failure;
+		};
+		const taken = await refuse(409);
+		expect(taken).toBeInstanceOf(ToolError);
+		expect(taken).not.toBeInstanceOf(CloudApiError);
+		expect(await refuse(500)).toBeInstanceOf(CloudApiError);
 	});
 
 	it("Browserbase: two omp processes opening a new profile at once create one context", async () => {
@@ -1155,6 +1166,38 @@ describe("browser tool on a cloud browser", () => {
 		});
 	}
 
+	/** An agent of `registry` with its own omp session, calling the browser tool. */
+	function browserAgent(
+		registry: AgentRegistry,
+		id: string,
+		parent?: { id: string; key: string },
+		overrides: Partial<ToolSession> = {},
+	) {
+		const { session: agentSession } = createTestSession();
+		registry.register({
+			id,
+			displayName: id,
+			kind: parent === undefined ? "main" : "sub",
+			parentId: parent?.id,
+			parentSessionKey: parent?.key,
+			session: agentSession,
+		});
+		const tool = session(undefined, {
+			agentRegistry: registry,
+			getAgentId: () => id,
+			getAgentSession: () => agentSession,
+			getEvalKernelOwnerId: () => `kernel-${id}`,
+			...overrides,
+		});
+		const prelude = createBrowserPrelude(tool);
+		return {
+			id,
+			key: agentSession.instanceKey,
+			invoke: (parameters: { action: string; [key: string]: unknown }) =>
+				prelude.invoke(parameters, { session: tool, toolCallId: `${id}-call` }),
+		};
+	}
+
 	/** Drops omp's own connection to the cloud browser, leaving the tab workers' alone, and waits until omp noticed. */
 	async function dropOwnConnection(gateway: { drop(connection: number): void }): Promise<void> {
 		const handle = [...getBrowsersMapForTest().values()].find(entry => entry.kind.kind === "cloud");
@@ -1317,31 +1360,6 @@ describe("browser tool on a cloud browser", () => {
 			delete process.env.STEEL_API_KEY;
 			const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 			const registry = new AgentRegistry();
-			const agent = (id: string, sessionId: string, parentId?: string, parentSessionKey?: string) => {
-				const { session: agentSession } = createTestSession();
-				registry.register({
-					id,
-					displayName: id,
-					kind: parentId === undefined ? "main" : "sub",
-					parentId,
-					parentSessionKey,
-					session: agentSession,
-				});
-				const tool = session(undefined, {
-					authStorage,
-					agentRegistry: registry,
-					getSessionId: () => sessionId,
-					getAgentId: () => id,
-					getAgentSession: () => agentSession,
-					getEvalKernelOwnerId: () => `kernel-${id}`,
-				});
-				const prelude = createBrowserPrelude(tool);
-				return {
-					key: agentSession.instanceKey,
-					invoke: (parameters: { action: string; [key: string]: unknown }) =>
-						prelude.invoke(parameters, { session: tool, toolCallId: `${id}-call` }),
-				};
-			};
 			try {
 				await authStorage.credentials.set("steel", [
 					{ type: "api_key", key: API_KEY },
@@ -1356,8 +1374,9 @@ describe("browser tool on a cloud browser", () => {
 				}
 				if (childId === undefined) throw new Error("Expected a session id that resolves the other key");
 
-				const parent = agent("Main", "parent");
-				const child = agent("Child", childId, "Main", parent.key);
+				const parent = browserAgent(registry, "Main", undefined, { authStorage, getSessionId: () => "parent" });
+				const childSession = childId;
+				const child = browserAgent(registry, "Child", parent, { authStorage, getSessionId: () => childSession });
 				await parent.invoke({ action: "open", name: "handed", url: "about:blank", timeout: 20 });
 				const reused = await child.invoke({ action: "open", name: "handed", timeout: 20 });
 				const text = reused.content.map(part => ("text" in part ? part.text : "")).join("\n");
@@ -1605,6 +1624,49 @@ describe("browser tool on a cloud browser", () => {
 				expect(steel.released).toEqual(["sess-1", "sess-2"]);
 			} finally {
 				await invoke({ action: "close", all: true });
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	itWithChromium(
+		"creates no session for a subagent reopening its parent's tab whose session cannot be reconnected to",
+		async () => {
+			// Connections 1 and 2 are omp's and the parent tab's; 3 is the reconnect.
+			using gateway = startGateway(headless().wsEndpoint, connection => connection === 3);
+			const steel = startSteel(gateway.url);
+			const registry = new AgentRegistry();
+			const parent = browserAgent(registry, "Main");
+			const child = browserAgent(registry, "Child", parent);
+			try {
+				await parent.invoke({
+					action: "open",
+					name: "handed",
+					url: "data:text/html,<title>held</title>",
+					timeout: 20,
+				});
+				await dropOwnConnection(gateway);
+				for (let attempt = 0; attempt < 3; attempt++) {
+					const failure = await child
+						.invoke({ action: "open", name: "handed", timeout: 20 })
+						.catch((error: unknown) => error);
+					expect(failure).toBeInstanceOf(ToolError);
+					expect(steel.createdBy).toHaveLength(1);
+				}
+				const held = await parent.invoke({ action: "run", name: "handed", code: "return await page.title()" });
+				expect(held.details).toMatchObject({ value: "held" });
+				expect(steel.released).toEqual([]);
+
+				// The parent may replace its own tab, and the subagent may open one of its own.
+				await parent.invoke({ action: "open", name: "handed", url: "about:blank", timeout: 20 });
+				await child.invoke({ action: "open", name: "own", url: "about:blank", timeout: 20 });
+				expect(steel.createdBy).toHaveLength(2);
+				expect(steel.released).toEqual(["sess-1"]);
+			} finally {
+				await releaseTabsForOwner("kernel-Child");
+				await releaseTabsForOwner("kernel-Main");
+				await disposeTestSessions();
 				steel.server.stop(true);
 			}
 		},
