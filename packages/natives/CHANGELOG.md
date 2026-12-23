@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `statusPorcelain` and `statusSummary` letting a running `git status` finish after their abort signal fired; the abort now ends git
+- Fixed `statusPorcelain` and `statusSummary` letting a running `git status` finish after their abort signal fired; the abort now ends git ([#23967](https://github.com/can1357/oh-my-pi/pull/23967) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.10] - 2026-12-22
 
