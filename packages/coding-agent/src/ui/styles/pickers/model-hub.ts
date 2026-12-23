@@ -221,7 +221,13 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 				const branch = theme.style("dim", `${"".padEnd(tagWidth + 3)}↳`);
 				const model = theme.style(selected ? "accent" : "muted", row.model);
 				const level = row.thinkingLevel === undefined ? "" : effort(row.thinkingLevel);
-				lines.push(finishRow(theme, withRight(` ${cursor} ${branch} ${model}`, level), width, hovered));
+				// The effort keeps its cells: a long entry loses the end of its model instead.
+				const line = truncate(
+					` ${cursor} ${branch} ${model}`,
+					level ? width - visibleWidth(level) - 2 : width,
+					theme.symbols.ellipsis,
+				);
+				lines.push(finishRow(theme, withRight(line, level), width, hovered));
 				continue;
 			}
 			case "role":

@@ -66,8 +66,8 @@ function footer(hub: LayerTerminal, width = 220): string {
 	return frame[frame.length - 2] ?? "";
 }
 
-function rowWith(hub: LayerTerminal, needle: string): string {
-	return lines(hub).find(line => line.includes(needle)) ?? "";
+function rowWith(hub: LayerTerminal, needle: string, width = 220): string {
+	return lines(hub, width).find(line => line.includes(needle)) ?? "";
 }
 
 function expectText(text: string, has: readonly string[], lacks: readonly string[] = []): void {
@@ -1094,6 +1094,11 @@ describe("ModelHub", () => {
 				{ label: "test/model-b", detail: "fallback 3", thinking: undefined },
 				{ label: "test/model-c", detail: "fallback 4", thinking: "auto" },
 			]);
+		});
+
+		test("a fallback row too long for the pane cuts the model, never its effort", () => {
+			const { hub } = rolesHub([MODEL_A, ...glm], { default: ["openrouter/z-ai/glm-4.7:high@fireworks"] });
+			expect(rowWith(hub, "↳", 80)).toMatch(/↳ openrouter\/z-ai\/glm\S*…\s+\S+ high\b/);
 		});
 
 		test("reordering and removing entries writes the untouched ones back as authored", () => {
