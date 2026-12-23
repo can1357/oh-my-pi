@@ -253,6 +253,25 @@ fn rgba_from_buffer(
 		.ok_or_else(|| "failed to construct PipeWire RGBA frame".to_string())
 }
 
+/// Copy a dequeued frame out as RGBA, waiting for its producer to finish it no
+/// later than `deadline`.
+fn rgba_from_plane(
+	plane: &pipewire::Plane<'_>,
+	format: VideoFormat,
+	deadline: Instant,
+) -> CoreResult<RgbaImage> {
+	plane
+		.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
+		.unwrap_or_else(|| {
+			Err(if Instant::now() >= deadline {
+				"PipeWire frame timed out".to_string()
+			} else {
+				"PipeWire frame buffer is not memory-mapped readable".to_string()
+			})
+		})
+		.map_err(DesktopError::capture_failed)
+}
+
 /// What the stream callbacks share with the loop waiting for a frame.
 struct Listener {
 	pw:       &'static PipeWire,
@@ -292,26 +311,15 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 	// SAFETY: `buffer` stays dequeued until it is queued back below.
 	if let Some(plane) = unsafe { pipewire::first_plane(buffer) } {
 		let format = listener.format.unwrap_or_default();
-		let deadline = listener.deadline;
 		listener.frame = Some(if format.width == 0 || format.height == 0 {
 			Err(DesktopError::capture_failed("PipeWire negotiated an empty frame"))
 		} else if listener.pixels {
-			plane
-				.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
-				.unwrap_or_else(|| {
-					Err(if Instant::now() >= deadline {
-						"PipeWire frame timed out".to_string()
-					} else {
-						"PipeWire frame buffer is not memory-mapped readable".to_string()
-					})
-				})
-				.map(|image| CapturedFrame {
-					received: Some(received),
-					image:    Some(image),
-					width:    format.width,
-					height:   format.height,
-				})
-				.map_err(DesktopError::capture_failed)
+			rgba_from_plane(&plane, format, listener.deadline).map(|image| CapturedFrame {
+				received: Some(received),
+				image:    Some(image),
+				width:    format.width,
+				height:   format.height,
+			})
 		} else {
 			// Validation needs the negotiated pixel extent, not a copy or
 			// conversion of the compositor's image buffer.

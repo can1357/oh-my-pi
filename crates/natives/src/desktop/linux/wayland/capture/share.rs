@@ -12,7 +12,7 @@ use image::RgbaImage;
 
 use super::{
 	CapturedFrame, Connection, FRAME_TIMEOUT, ScreenCast, StreamListener, loaded, open_screencast,
-	rgba_from_buffer,
+	rgba_from_plane,
 };
 use crate::desktop::{
 	control,
@@ -320,22 +320,14 @@ impl Feed for PipeWireFeed {
 		Some(match (format, plane) {
 			(None, _) => Err(DesktopError::capture_failed("PipeWire negotiated an empty frame")),
 			(Some(_), None) => Err(DesktopError::capture_failed("PipeWire frame has no data plane")),
-			(Some(format), Some(plane)) => plane
-				.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
-				.unwrap_or_else(|| {
-					Err(if Instant::now() >= deadline {
-						"PipeWire frame timed out".to_string()
-					} else {
-						"PipeWire frame buffer is not memory-mapped readable".to_string()
-					})
-				})
-				.map(|image| CapturedFrame {
+			(Some(format), Some(plane)) => {
+				rgba_from_plane(&plane, format, deadline).map(|image| CapturedFrame {
 					received: listener.received,
 					image:    Some(image),
 					width:    format.width,
 					height:   format.height,
 				})
-				.map_err(DesktopError::capture_failed),
+			},
 		})
 	}
 }
