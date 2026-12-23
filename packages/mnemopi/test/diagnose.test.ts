@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { type DiagnosticSummary, inspectDatabase, runDiagnostics } from "@oh-my-pi/pi-mnemopi/diagnose";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { closing } from "./helpers/Umnemopi2";
+import { owned as closing } from "./helpers/Umnemopi1";
 
 function status(summary: DiagnosticSummary, check: string): string | undefined {
 	return summary.entries.find(entry => entry.check === check)?.status;

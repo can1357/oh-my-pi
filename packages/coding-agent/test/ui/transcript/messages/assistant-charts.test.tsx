@@ -23,7 +23,7 @@ import * as figure from "../../../../src/ui/transcript/figures/svg";
 import { AssistantMessageBlock } from "../../../../src/ui/transcript/messages/assistant-message";
 import { createAssistantMessage } from "../../../helpers/agent-session-setup";
 import { nativeShell } from "../../../helpers/native-shell";
-import { KITTY } from "../figures/harness";
+import { KITTY } from "./harness";
 import "../../../../src/ui/styles/messages";
 import { buildChart, type ChartPlan, planChart } from "../../../../src/auto-graph/chart-plan";
 import { analyzeTable } from "../../../../src/auto-graph/table-data";
