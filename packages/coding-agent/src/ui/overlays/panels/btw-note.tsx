@@ -50,6 +50,7 @@ function BtwTurnBody(props: {
 	readonly inject: BtwInjectState | undefined;
 	readonly sendAction?: string;
 	readonly sendKey?: string;
+	readonly obfuscator: BtwNoteHost["obfuscator"];
 }): JSXNode {
 	const { turn } = props;
 	const running = turn.status === "running";
@@ -64,6 +65,7 @@ function BtwTurnBody(props: {
 				stream={running}
 				sendAction={props.sendAction}
 				sendKey={props.sendKey}
+				obfuscator={props.obfuscator}
 			/>,
 		);
 	if (turn.status === "error") {
@@ -132,6 +134,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 						foldKey,
 						menu,
 						toggle: folded ? "btw-expand" : "btw-fold",
+						obfuscator: props.host.obfuscator,
 					};
 					const tool = (key: string, name: string, title: string) => (
 						<icon
@@ -145,7 +148,8 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 					return {
 						line,
 						folded,
-						foldedSummary: sentSteer !== undefined ? steerSummarySpans(sentSteer) : undefined,
+						foldedSummary:
+							sentSteer !== undefined ? steerSummarySpans(sentSteer, props.host.obfuscator) : undefined,
 						foldedStatus: sentSteer !== undefined ? undefined : foldedStatus,
 						headClick: "btw-focus",
 						headTools: [
@@ -172,7 +176,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 													<text
 														role="omp.btw.aside.question"
 														wrap="word"
-														spans={sideQuestionSpans(btwQuestionText(turn))}
+														spans={sideQuestionSpans(btwQuestionText(turn), props.host.obfuscator)}
 													/>
 												)}
 												<BtwImages images={turn.images} showImages={props.showImages} />
@@ -181,6 +185,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 													inject={props.host.injectState(record, index)}
 													sendAction={isLatest && canInject ? "btw-inject" : undefined}
 													sendKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
+													obfuscator={props.host.obfuscator}
 												/>
 											</col>
 										);

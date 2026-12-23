@@ -16,7 +16,8 @@ import type { TspMenuEntry, TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../extensibility/inventory/display-text";
 import { type BtwHistoryTurn, formatBtwInjectText } from "../../session/btw-history-model";
 import { splitBtwInject } from "../../session/btw-inject";
-import { topicSpans } from "../overlays/panels/btw-answer";
+import { type SideAnswerSecrets, sideMarkdown, topicSpans } from "../overlays/panels/btw-answer";
+import { providerDisplayText } from "./provider-text";
 import css from "./btw-aside.css" with { type: "text" };
 
 installNativeStylesheet("omp-btw-aside", css);
@@ -37,6 +38,7 @@ export interface BtwAsideProps {
 	/** Whether the surface takes clicks on icons (Tern); a terminal shows the key instead. */
 	readonly native: Accessor<boolean>;
 	readonly toggle: () => void;
+	readonly obfuscator?: SideAnswerSecrets;
 }
 
 /** What the head and the folded line of a side answer (a mid-turn aside or a /btw note) share. */
@@ -51,18 +53,20 @@ export interface SideAnswerLineProps {
 	/** The action that folds it (head) or opens it (folded line). */
 	readonly toggle: string;
 	readonly menu?: readonly TspMenuEntry[];
+	readonly obfuscator?: SideAnswerSecrets;
 }
 
 /** A side answer's question as muted spans, its code in `mono`. */
-export function sideQuestionSpans(question: string): TspSpan[] {
-	return topicSpans(sanitizeDisplayText(question)).map(span => ({ s: "muted", ...span }));
+export function sideQuestionSpans(question: string, obfuscator?: SideAnswerSecrets): TspSpan[] {
+	const shown = providerDisplayText(sanitizeDisplayText(question), obfuscator?.());
+	return topicSpans(shown).map(span => ({ s: "muted", ...span }));
 }
 
 /** Inline trailing spans for a steer passed to main on a single collapsed line. */
-export function steerSummarySpans(request: string): TspSpan[] {
+export function steerSummarySpans(request: string, obfuscator?: SideAnswerSecrets): TspSpan[] {
 	return [
 		{ s: "accent", t: "  → " },
-		{ s: "muted", t: sanitizeDisplayText(request).replace(/\s+/g, " ").trim() },
+		{ s: "muted", t: providerDisplayText(sanitizeDisplayText(request), obfuscator?.()).replace(/\s+/g, " ").trim() },
 	];
 }
 
@@ -124,11 +128,11 @@ export function SideAnswerShell(props: {
 	);
 }
 
-function labelledQuestion(name: SideAnswerLineProps["name"], question: string): TspSpan[] {
+function labelledQuestion({ name, obfuscator }: SideAnswerLineProps, question: string): TspSpan[] {
 	return [
 		{ s: "accent", t: `${currentTheme().symbols.symbol("btw.aside")} ${name}`.trimStart() },
 		{ s: "muted", t: "  " },
-		...sideQuestionSpans(question),
+		...sideQuestionSpans(question, obfuscator),
 	];
 }
 
@@ -157,7 +161,7 @@ export function SideAnswerHead(
 			align="center"
 			actions={click || menu ? { ...(click ? { click } : {}), ...(menu ? { menu, hold: menu } : {}) } : undefined}
 		>
-			<text role="omp.btw.aside.question" wrap="word" spans={labelledQuestion(props.name, props.question)} />
+			<text role="omp.btw.aside.question" wrap="word" spans={labelledQuestion(props, props.question)} />
 			{props.running && <spinner key="spinner" />}
 			{props.native && (
 				<row key="tools" role="omp.btw.aside.tools" align="center" gap="xs">
@@ -185,10 +189,7 @@ export function SideAnswerFolded(
 	},
 ): JSXNode {
 	const { menu, foldKey } = props;
-	const spans = [
-		...labelledQuestion(props.name, props.question.replace(/\s+/g, " ").trim()),
-		...(props.summary ?? []),
-	];
+	const spans = [...labelledQuestion(props, props.question.replace(/\s+/g, " ").trim()), ...(props.summary ?? [])];
 	return (
 		<row
 			key="folded"
@@ -224,13 +225,14 @@ const DELIVERY_NOTE: Readonly<Record<BtwAsideDelivery, TspSpan>> = {
  */
 export function BtwToMain(props: {
 	readonly content: string | readonly { readonly type: string; readonly text?: string }[];
+	readonly obfuscator?: SideAnswerSecrets;
 }): JSXNode {
 	const { content } = props;
 	const text = typeof content === "string" ? content : content.map(part => part.text ?? "").join("");
 	return (
 		<col role="omp.btw.aside" tone="success" gap="sm">
 			<text key="head" role="omp.btw.aside.question" spans={[{ s: "accent", t: "btw → main" }]} />
-			<md key="body" role="omp.btw.aside.answer" text={sanitizeDisplayText(text)} />
+			<md key="body" role="omp.btw.aside.answer" {...sideMarkdown(text, props.obfuscator)} />
 		</col>
 	);
 }
@@ -291,11 +293,13 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 						native,
 						foldKey,
 						toggle: "aside-toggle",
+						obfuscator: props.obfuscator,
 					};
 					return {
 						line,
 						folded,
-						foldedSummary: sent && request !== undefined ? steerSummarySpans(request) : undefined,
+						foldedSummary:
+							sent && request !== undefined ? steerSummarySpans(request, props.obfuscator) : undefined,
 						foldedStatus: sent
 							? undefined
 							: (note ?? (turn.status === "error" ? { s: "error", t: "Failed" } : undefined)),
@@ -306,7 +310,7 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 										<md
 											key="answer"
 											role="omp.btw.aside.answer"
-											text={sanitizeDisplayText(prose)}
+											{...sideMarkdown(prose, props.obfuscator, running)}
 											stream={running ? true : undefined}
 										/>
 									),
@@ -317,7 +321,7 @@ export function BtwAside(props: BtwAsideProps): JSXNode {
 											wrap="word"
 											spans={[
 												{ s: "accent", t: "→ " },
-												{ s: "muted", t: sanitizeDisplayText(request) },
+												{ s: "muted", t: providerDisplayText(request, props.obfuscator?.(), running) },
 											]}
 										/>
 									),

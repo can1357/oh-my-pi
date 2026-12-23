@@ -1876,6 +1876,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		this.hud.status.onInterrupt = () => this.interruptFromPointer();
 		const host = this;
+		const obfuscator = () => {
+			const view = this.viewSession;
+			return isLocalAgentSession(view) ? view.obfuscator : undefined;
+		};
 		this.#messageEnv = {
 			expanded: () => this.#display.toolOutputExpanded(),
 			activityVisible: () => this.#display.toolActivity() !== "hidden",
@@ -1886,6 +1890,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
 			audioFile: source => resolveSessionMediaPath(source, this.viewSession.sessionManager),
 			showImages: this.#display.showImages,
+			obfuscator,
 			skillPath: name => this.skillCommands.get(`skill:${name}`)?.filePath,
 			actions: () => true,
 			hour12: this.shell.hour12,
@@ -1910,10 +1915,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			display: this.#display,
 			pendingShellRuns: this.#frame.pendingShellRuns,
 			linkTargets: () => getAssistantMessageLinkTargets(this),
-			obfuscator: () => {
-				const view = this.viewSession;
-				return isLocalAgentSession(view) ? view.obfuscator : undefined;
-			},
+			obfuscator,
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
 			messages: this.#messageEnv,

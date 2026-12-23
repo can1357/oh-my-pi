@@ -201,9 +201,12 @@ export class BtwController {
 	#notes = new Map<string, BtwNoteView>();
 	/** The topic whose note the composer talks to (Tern): drafts become its follow-ups (reactive: the composer follows). */
 	readonly #focus = signal<string | undefined>(undefined);
+	/** Side questions belong to the main session: its secrets name the placeholders they show. */
+	readonly #obfuscator = () => this.ctx.session.obfuscator;
 	readonly #noteHost: BtwNoteHost = {
 		menu: (record, folded) => this.#noteMenu(record, folded),
 		injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
+		obfuscator: this.#obfuscator,
 		canInject: record => this.#canSend(record),
 		injectKey: () => actionKey("app.btw.inject", this.ctx.keybindings),
 		canSteer: record => this.#canSteer(record),
@@ -641,6 +644,7 @@ export class BtwController {
 
 	#asideCard(view: BtwAsideView): JSXNode {
 		return BtwAside({
+			obfuscator: this.#obfuscator,
 			turn: view.turn,
 			delivery: view.delivery,
 			handBack: view.handBack,
@@ -1333,6 +1337,7 @@ export class BtwController {
 			records: this.#historyRecords(store),
 			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
 			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
+			obfuscator: this.#obfuscator,
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -1435,6 +1440,7 @@ export class BtwController {
 				question: btwQuestionText(request),
 				images: request.images,
 				showImages: this.#showImages,
+				obfuscator: this.#obfuscator,
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
