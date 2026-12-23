@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { vercelAiGatewayModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { discoverById, jsonFetch, listFetch } from "./helpers/ucatalog2";
 
@@ -41,7 +42,7 @@ describe("Vercel AI Gateway provider", () => {
 			},
 		]);
 		const models = await discoverById(vercelAiGatewayModelManagerOptions({ fetch }));
-		expect(models.get("meta/muse-spark-1.2-contributor")).toMatchObject({
+		expect(buildModel(models.get("meta/muse-spark-1.2-contributor")!)).toMatchObject({
 			contextWindow: 1_048_576,
 			maxTokens: 131_072,
 		});
