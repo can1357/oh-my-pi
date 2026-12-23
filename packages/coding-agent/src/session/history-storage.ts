@@ -264,7 +264,10 @@ function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]):
 		const time = listed
 			.map(entry => entry.created_at)
 			.find(time => typeof time === "number" && time !== row.created_at);
-		return time === undefined ? row : { ...row, created_at: time, cwd: null, session_id: null };
+		// A row over about 4000 bytes continues on other pages, where its project and session can be mixed up too.
+		const long = Buffer.byteLength(`${row.prompt}${row.cwd}${row.session_id}`) > 4000;
+		if (time === undefined && !long) return row;
+		return { ...row, created_at: time ?? row.created_at, cwd: null, session_id: null };
 	});
 }
 

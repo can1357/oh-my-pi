@@ -745,6 +745,23 @@ it("does not store a mix of two long prompts when a checkpoint was cut short bef
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 });
 
+it("restores a long prompt without the project and session that a checkpoint cut short can have mixed up", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-partial-details-");
+	const dbPath = tempDir.join("history.db");
+	const long = "long ".repeat(850).trim();
+	const storage = await openWithPartialCheckpoint(dbPath, long, async store => {
+		// The second new row takes the overflow page of the row in `history.db`.
+		await store.add(long, "/another/project", "session-b");
+		await store.add(long, "/b", "session-c");
+	});
+	await storage.add("alpha prompt 0", "/project", "session-c");
+
+	const restored = storage.getRecent(100).find(entry => entry.prompt === long);
+	expect(restored).toBeDefined();
+	expect(restored?.cwd).toBeUndefined();
+	expect(restored?.sessionId).toBeUndefined();
+});
+
 it.each([
 	["the chronological index", ["history"]],
 	["the full-text index alone", ["history", "idx_history_created_at"]],
