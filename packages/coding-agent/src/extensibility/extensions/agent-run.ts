@@ -465,7 +465,7 @@ export async function startExtensionAgent(
 				},
 				setActivity: text => {
 					if (turnEnded) return;
-					const line = extensionJobText(text);
+					const line = extensionJobText(text, host.mask);
 					progress.lastIntent = line || undefined;
 					registry.setActivity(id, line, ref);
 					publishProgress();

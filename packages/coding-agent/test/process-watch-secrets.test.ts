@@ -9,6 +9,8 @@ import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { startExtensionJob } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/async-jobs";
+import { startExtensionAgent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/agent-run";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
@@ -19,6 +21,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
@@ -47,6 +50,7 @@ afterEach(async () => {
 	AsyncJobManager.resetForTests();
 	VibeSessionRegistry.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
 });
 
 interface Watched {
@@ -262,6 +266,37 @@ describe("process watch secrets", () => {
 		expect(label).not.toMatch(LEAK);
 		expect(intent).toContain("Using");
 		expect(intent).not.toMatch(LEAK);
+	});
+
+	it("masks an extension agent's activity before it is cut to the progress text the watch reads", async () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: TOKEN }]);
+		manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const { jobId } = await startExtensionAgent(
+			{
+				manager,
+				mask: text => obfuscator.obfuscate(text),
+				ownerId: "Lead",
+				settings: undefined,
+				sessionManager: SessionManager.inMemory(),
+				registry: AgentRegistry.global(),
+				bus: () => IrcBus.global(),
+				lifecycle: undefined,
+				outputManager: new AgentOutputManager(() => null),
+				emitFrame: () => {},
+				cwd: "/repo",
+				onTeardown: () => () => {},
+			},
+			{ name: "Helper" },
+			async agent => {
+				agent.setActivity(`${"d".repeat(105)} ${TOKEN}`);
+				return "done";
+			},
+		);
+		const job = manager.getJob(jobId)!;
+		await job.promise;
+
+		expect(job.progressText).toContain("dddd");
+		expect(job.progressText).not.toMatch(LEAK);
 	});
 
 	it("masks a call's intent before its lines are joined", () => {

@@ -20,7 +20,7 @@ import type { ExtensionAsyncJobRunContext } from "./types";
 /** Where an extension job registers and whom it delivers to. */
 export interface ExtensionJobHost {
 	manager: Pick<AsyncJobManagerApi, "register">;
-	/** Masks the session's secrets in the job's label and intent. */
+	/** Masks the session's secrets in the job's label and intent, and in an agent's name, description and activity. */
 	mask?: (text: string) => string;
 	/** Agent that owns the job: waits on it, receives its result, may cancel it. */
 	ownerId: string;
