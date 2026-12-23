@@ -536,8 +536,11 @@ export class ModelControls {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const nextModel = availableModels[nextIndex];
 
-		const apiKey = await this.#host.modelRegistry.getApiKey(nextModel, this.#host.sessionId());
-		if (!apiKey) {
+		const hasKey = await this.#host.modelRegistry.hasApiKeyForProvider(nextModel.provider, this.#host.sessionId(), {
+			baseUrl: nextModel.baseUrl,
+			modelId: nextModel.id,
+		});
+		if (!hasKey) {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
 

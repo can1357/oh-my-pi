@@ -5905,13 +5905,13 @@ export class ModelRegistry {
 	 * Whether a request of `sessionId` to `provider` has a credential. Like {@link getApiKeyForProvider} it refreshes an
 	 * expired login, but one that refreshes only on use counts by being stored.
 	 */
-	async hasApiKeyForProvider(provider: string, sessionId?: string): Promise<boolean> {
+	async hasApiKeyForProvider(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<boolean> {
 		if (refreshesOnUseOnly(provider) && !this.#isProviderDisabled(provider)) {
 			const { credentials, sessions } = this.authStorage;
 			const stored = credentials.list(provider).filter(({ credential }) => credential.type === "oauth");
 			if (stored.some(({ id }) => sessionId === undefined || sessions.permits(provider, sessionId, id))) return true;
 		}
-		return !!(await this.getApiKeyForProvider(provider, sessionId));
+		return !!(await this.getApiKeyForProvider(provider, sessionId, options));
 	}
 
 	/** Refresh every expired account of a login that refreshes only on use. One that fails does not stop the others. */

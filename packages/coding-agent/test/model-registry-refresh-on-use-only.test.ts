@@ -193,6 +193,30 @@ test.each([
 	}
 });
 
+test.each([
+	["that refreshes only on use, without refreshing it", "acme-on-use", STATIC, []],
+	["without the flag, refreshing it", "acme-eager", EAGER, ["a"]],
+] as const)("unscoped model cycling reaches an expired login %s", async (_label, provider, config, exchanged) => {
+	await fx.auth.credentials.set(provider, login("a", -HOUR_MS));
+	fx.auth.keys.setRuntime("acme-key", "k");
+	const modelRegistry = openRegistry(provider, config, notFound);
+	modelRegistry.registerProvider("acme-key", { ...STATIC, oauth: undefined, apiKey: "k" }, "test");
+	const models = [modelRegistry.find("acme-key", "chat")!, modelRegistry.find(provider, "chat")!];
+	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(models);
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { model: models[0], systemPrompt: ["Test"], tools: [], messages: [] } }),
+		sessionManager: SessionManager.inMemory(),
+		settings: Settings.isolated(),
+		modelRegistry,
+	});
+	try {
+		expect((await session.cycleModel())?.model.provider).toBe(provider);
+		expect(exchanges).toEqual([...exchanged]);
+	} finally {
+		await session.dispose();
+	}
+});
+
 test("a provider without a login is still discovered without a key", async () => {
 	const keys: (string | undefined)[] = [];
 	const fetchDynamicModels = async (key?: string) => {
