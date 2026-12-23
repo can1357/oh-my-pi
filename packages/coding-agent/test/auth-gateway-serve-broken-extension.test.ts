@@ -26,12 +26,12 @@ async function listeningUrl(stream: ReadableStream<Uint8Array>): Promise<string>
 
 /**
  * Runs `omp auth-gateway serve` with the extension `source` against a broker that holds one `acme` login. `run` gets a
- * function that lists the `acme` models the gateway serves.
+ * function that lists the models of a provider, `acme` by default, that the gateway serves.
  */
 async function withGateway(
 	dir: TempDir,
 	source: string,
-	run: (acmeModels: () => Promise<string[]>) => Promise<void>,
+	run: (models: (provider?: string) => Promise<string[]>) => Promise<void>,
 ): Promise<void> {
 	const home = dir.join("home");
 	fs.mkdirSync(home);
@@ -78,11 +78,11 @@ async function withGateway(
 	);
 	try {
 		const url = await listeningUrl(proc.stdout);
-		await run(async () => {
+		await run(async (provider = "acme") => {
 			const response = await fetch(new URL("/v1/models", url));
 			expect(response.status).toBe(200);
 			const { data } = (await response.json()) as { data: { id: string }[] };
-			return data.map(model => model.id).filter(id => id.startsWith("acme/"));
+			return data.map(model => model.id).filter(id => id.startsWith(`${provider}/`));
 		});
 	} finally {
 		proc.kill("SIGKILL");
@@ -94,13 +94,13 @@ async function withGateway(
 }
 
 /** Waits until the gateway serves `expected`. */
-async function serves(acmeModels: () => Promise<string[]>, expected: string[]): Promise<void> {
+async function serves(models: () => Promise<string[]>, expected: string[]): Promise<void> {
 	const deadline = Date.now() + 8_000;
-	let served = await acmeModels();
+	let served = await models();
 	while (!Bun.deepEquals(served, expected) && Date.now() < deadline) {
 		// Real time: the gateway is another process, and it signals no catalog rebuild to wait for.
 		await Bun.sleep(50);
-		served = await acmeModels();
+		served = await models();
 	}
 	expect(served).toEqual(expected);
 }
@@ -154,18 +154,23 @@ export default pi => pi.registerProvider("acme", {
 }, 40_000);
 
 /** Lends one login under a fixed key. `login` holds its account and token; `discovered` logs each token discovery saw. */
-const lendingSource = (login: string, discovered: string) => `import * as fs from "node:fs";
+const lendingSource = (
+	login: string,
+	discovered: string,
+	provider = "acme",
+	email?: string,
+) => `import * as fs from "node:fs";
 const read = () => fs.readFileSync(${JSON.stringify(login)}, "utf8").split(" ");
 const every = globalThis.setInterval;
 globalThis.setInterval = (run, ms, ...args) => every(run, ms === 10_000 ? 100 : ms, ...args);
-export default pi => pi.registerProvider("acme", {
+export default pi => pi.registerProvider(${JSON.stringify(provider)}, {
 	baseUrl: "http://127.0.0.1:9/v1",
 	api: "openai-completions",
 	credentials: {
 		pollMs: 50,
 		list: async () => {
 			const [accountId, access] = read();
-			return [{ key: "current", credential: { access, expires: Date.now() + 3_600_000, accountId } }];
+			return [{ key: "current", credential: { access, expires: Date.now() + 3_600_000, accountId, email: ${JSON.stringify(email)} } }];
 		},
 		fetch: async () => null,
 	},
@@ -177,18 +182,28 @@ export default pi => pi.registerProvider("acme", {
 });
 `;
 
-test("auth-gateway serve lists the models of an account that replaces another under the same lent key", async () => {
-	using dir = TempDir.createSync("omp-gateway-replaced-account-");
-	const login = dir.join("login");
-	fs.writeFileSync(login, "a token-a");
-	await withGateway(dir, lendingSource(login, dir.join("discovered")), async acmeModels => {
-		await serves(acmeModels, ["acme/a-chat"]);
-		// Past the rebuild for the first listing, so only the replaced account can cause the next one.
-		await Bun.sleep(1_000);
-		fs.writeFileSync(login, "b token-b");
-		await serves(acmeModels, ["acme/b-chat"]);
-	});
-}, 30_000);
+test.each([
+	{ provider: "acme", email: undefined },
+	// Its identity key is the email alone while the login names no organization.
+	{ provider: "openai-codex", email: "a@example.com" },
+])(
+	"auth-gateway serve lists the models of an account that replaces another under the same lent $provider key",
+	async ({ provider, email }) => {
+		using dir = TempDir.createSync("omp-gateway-replaced-account-");
+		const login = dir.join("login");
+		fs.writeFileSync(login, "a token-a");
+		await withGateway(dir, lendingSource(login, dir.join("discovered"), provider, email), async models => {
+			// Without the bundled models of openai-codex.
+			const discovered = async () => (await models(provider)).filter(id => id.endsWith("-chat"));
+			await serves(discovered, [`${provider}/a-chat`]);
+			// Past the rebuild for the first listing, so only the replaced account can cause the next one.
+			await Bun.sleep(1_000);
+			fs.writeFileSync(login, "b token-b");
+			await serves(discovered, [`${provider}/b-chat`]);
+		});
+	},
+	30_000,
+);
 
 test("auth-gateway serve does not discover models again when a lent login only gets a new token", async () => {
 	using dir = TempDir.createSync("omp-gateway-new-token-");
