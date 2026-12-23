@@ -110,7 +110,11 @@ async function runChill(): Promise<void> {
 async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
 	const dir = await installRelayExtension(args.dir ?? defaultRelayExtensionDir());
-	await registerRelayNativeHost(await registeredRelayExtensionIds());
+	for (const { manifest, error } of await registerRelayNativeHost(await registeredRelayExtensionIds())) {
+		console.error(
+			`Skipped the native host manifest ${manifest}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
 	console.log(`Installed the omp extension to ${dir}`);
 	const extensionId = extensionIdForPath(dir);
 	const browserName = preference === "auto" ? "Chrome" : relayBrowserName(preference);

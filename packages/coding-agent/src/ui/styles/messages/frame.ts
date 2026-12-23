@@ -14,8 +14,9 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { replaceTabs, spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { TspMarkdownProps } from "@oh-my-pi/pi-wire";
 import { terminalPaddingX } from "../terminal-padding";
 import { fillRow, propsOf, termOf } from "./fill";
 
@@ -57,7 +58,8 @@ function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 		content.push(...wrap(theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m`), contentWidth), "");
 	}
 	const body = node.children().find(child => child.kind === "md");
-	let text = body ? (propsOf<{ text: string }>(body).text ?? "") : "";
+	const shown = body ? propsOf<Pick<TspMarkdownProps, "text" | "marks">>(body) : undefined;
+	let text = shown?.text ?? "";
 	const fold = term.collapseAfterLines;
 	let folded = false;
 	if (fold !== undefined && props.collapsed === true) {
@@ -65,9 +67,10 @@ function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 		folded = lines.length > fold;
 		if (folded) text = lines.slice(0, fold).join("\n");
 	}
-	const { rows } = renderMarkdownFrame(replaceTabs(text), contentWidth, {
+	const { rows } = renderMarkdownFrame(text, contentWidth, {
 		theme,
 		textStyle: "customMessageText",
+		marks: shown?.marks,
 		hyperlinks: cx.hyperlinks,
 	});
 	content.push(...rows);
