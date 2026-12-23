@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { errorMessage, getAgentDir, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { writeFileAtomically } from "../../../utils/atomic-file";
-import { ToolError } from "../../tool-errors";
+import { throwIfAborted, ToolError } from "../../tool-errors";
 
 /** Cloud browser vendors `browser.provider` can name. */
 export const CLOUD_BROWSER_PROVIDERS = ["steel", "browserbase", "kernel", "browser-use"] as const;
@@ -39,7 +39,12 @@ export interface CloudSessionRequest {
 	env: Record<string, string | undefined>;
 	/** How long to wait between checks of a profile the vendor is still saving. */
 	pollIntervalMs: number;
-	/** Call right before the request that creates the session: throws once omp's exit has begun, else exit waits for it. */
+	/** Aborts once the caller gave up on the open: no session is created for it from then on. */
+	signal?: AbortSignal;
+	/**
+	 * Call right before the request that creates the session: throws once the caller gave up or omp's exit has begun,
+	 * else exit waits for it.
+	 */
 	beginCreate(): void;
 	/**
 	 * Call as soon as the vendor's session id is known: omp's exit releases the session until a release is confirmed.
@@ -207,6 +212,8 @@ export async function liveStoredId(
 	headers: Record<string, string>,
 	state: (body: unknown) => StoredProfileState | Promise<StoredProfileState> = () => "ready",
 ): Promise<string | undefined> {
+	// The caller may have given up while this open waited for the profile store's lock.
+	throwIfAborted(request.signal);
 	const ids = await request.profiles.get(key);
 	for (const [index, id] of ids.entries()) {
 		const started = Date.now();
@@ -230,6 +237,7 @@ export async function liveStoredId(
 				);
 			}
 			await Bun.sleep(request.pollIntervalMs);
+			throwIfAborted(request.signal);
 		}
 		if (found !== "ready") continue;
 		// The account in use usually stays, so its id is checked first next time.

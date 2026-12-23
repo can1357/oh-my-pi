@@ -5,7 +5,7 @@ import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { THREAD_SERVICES } from "../../src/thread/services/index";
 import { type CloudBrowserSession, openCloudBrowserSession } from "../../src/tools/browser/cloud/index";
-import { ToolError } from "../../src/tools/tool-errors";
+import { ToolAbortError, ToolError } from "../../src/tools/tool-errors";
 
 /** Worker-side operations the test drives; each crosses to main as an async function. */
 export interface CloudSessionProbe {
@@ -13,6 +13,9 @@ export interface CloudSessionProbe {
 	open(baseUrl: string): Promise<{ id: string; liveView?: string } | { toolError: boolean; message: string }>;
 	/** Releases the session opened last. */
 	release(): Promise<void>;
+	/** Opens a session with the Steel profile `work` and gives up at `abandon()`; answers whether the open aborted. */
+	openThenAbandon(baseUrl: string): Promise<boolean>;
+	abandon(): Promise<void>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: CloudSessionProbe): void } {
@@ -20,6 +23,7 @@ function isTestGlobals(value: unknown): value is { ready(probe: CloudSessionProb
 }
 
 let session: CloudBrowserSession | undefined;
+const caller = new AbortController();
 const probe: CloudSessionProbe = {
 	async open(baseUrl) {
 		try {
@@ -33,6 +37,16 @@ const probe: CloudSessionProbe = {
 	},
 	async release() {
 		await session?.release();
+	},
+	async openThenAbandon(baseUrl) {
+		const failure = await openCloudBrowserSession("steel", "work", {
+			credential: { provider: "steel", apiKey: "sk-worker", baseUrl, scope: "test" },
+			signal: caller.signal,
+		}).catch((error: unknown) => error);
+		return failure instanceof ToolAbortError;
+	},
+	async abandon() {
+		caller.abort();
 	},
 };
 

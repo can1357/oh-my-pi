@@ -64,7 +64,8 @@ async function profileId(request: CloudSessionRequest, profile: string, headers:
 /**
  * Browser Use cloud browsers (https://docs.browser-use.com/cloud/browser/playwright-puppeteer-selenium): API v4
  * `POST /browsers` returns `cdpUrl` and `liveUrl`; closing CDP does not stop the browser, `PATCH /browsers/{id}` with
- * `action: "stop"` does. A `profileId` loads and keeps the profile's cookies and storage.
+ * `action: "stop"` does. `cdpUrl` is an `https://` URL that also takes a websocket under `wss://`. A `profileId` loads
+ * and keeps the profile's cookies and storage.
  */
 export const browserUseProvider: CloudBrowserProvider = {
 	id: "browser-use",
@@ -86,7 +87,8 @@ export const browserUseProvider: CloudBrowserProvider = {
 			});
 		});
 		return await releaseOnFailure(release, async () => {
-			const cdpUrl = requireString(browser, "cdpUrl", "Browser Use", "browser");
+			// omp's HTTP discovery speaks plain HTTP to local browsers only, so connect to the websocket directly.
+			const cdpUrl = requireString(browser, "cdpUrl", "Browser Use", "browser").replace(/^https:/i, "wss:");
 			const liveViewUrl = optionalString(browser, "liveUrl");
 			return { id, cdpUrl, liveView: async () => liveViewUrl, release };
 		});

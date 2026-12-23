@@ -20,7 +20,7 @@ import {
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { selectBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser/select-kind";
-import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { chromiumAvailable } from "./chromium-probe";
@@ -85,7 +85,7 @@ function memoryProfiles(): CloudProfileStore & { ids: Map<string, string[]> } {
 async function open(
 	provider: CloudBrowserProviderId,
 	vendor: FakeVendor,
-	opts: { profile?: string; profiles?: CloudProfileStore; env?: Record<string, string> } = {},
+	opts: { profile?: string; profiles?: CloudProfileStore; env?: Record<string, string>; signal?: AbortSignal } = {},
 ) {
 	return await openCloudBrowserSession(provider, opts.profile, {
 		env: {
@@ -97,6 +97,7 @@ async function open(
 		},
 		fetch: vendor.fetch,
 		profiles: opts.profiles ?? memoryProfiles(),
+		signal: opts.signal,
 		pollIntervalMs: 1,
 	});
 }
@@ -307,12 +308,18 @@ describe("cloud browser vendors", () => {
 			},
 			"POST /api/v4/browsers": {
 				status: 201,
-				body: { id: "b1", cdpUrl: "wss://cdp.browser-use.com/b1", liveUrl: "https://live.browser-use.com/b1" },
+				body: {
+					id: "b1",
+					cdpUrl: "https://b1.cdp.browser-use.com/?token=t1",
+					liveUrl: "https://live.browser-use.com/b1",
+				},
 			},
 			"PATCH /api/v4/browsers/b1": { body: { id: "b1", status: "stopped" } },
 		});
 		const profiles = memoryProfiles();
 		const session = await open("browser-use", vendor, { profile: "work", profiles });
+		// Documented as https; its websocket form is the one omp can connect to.
+		expect(session.cdpUrl).toBe("wss://b1.cdp.browser-use.com/?token=t1");
 		await session.release();
 		expect(vendor.routes()).toEqual([
 			"GET /api/v4/profiles?query=work&pageSize=100&pageNumber=1",
@@ -447,6 +454,58 @@ describe("cloud browser vendors", () => {
 
 	it("Steel: opens a new profile whose creating session is just being released", async () => {
 		expect((await openUnsavedSteelProfile(3_000, 8_000)).opened).toBe(true);
+	});
+
+	it("creates no session once the caller gave up while the profile was being prepared", async () => {
+		const created = { status: 201, body: { id: "x" } };
+		for (const provider of ["steel", "browserbase", "kernel", "browser-use"] as const) {
+			const caller = new AbortController();
+			let checks = 0;
+			const giveUp = (body: unknown) => () => {
+				caller.abort();
+				return { body };
+			};
+			const vendor = fakeVendor({
+				// Steel: still uploading when the caller gives up, ready on the next check.
+				"GET /v1/profiles/p": () => {
+					caller.abort();
+					return { body: { id: "p", status: ++checks === 1 ? "UPLOADING" : "READY" } };
+				},
+				"GET /v1/contexts/p": giveUp({ id: "p" }),
+				"POST /profiles": giveUp({ name: "work" }),
+				"GET /api/v4/profiles/p": giveUp({ id: "p" }),
+				"POST /v1/sessions": created,
+				"POST /browsers": created,
+				"POST /api/v4/browsers": created,
+			});
+			const profiles = memoryProfiles();
+			profiles.ids.set(`${provider}:work`, ["p"]);
+			const failure = await open(provider, vendor, { profile: "work", profiles, signal: caller.signal }).catch(
+				(error: unknown) => error,
+			);
+			expect(failure).toBeInstanceOf(ToolAbortError);
+			// One request, the one preparing the profile.
+			expect(vendor.calls).toHaveLength(1);
+		}
+	});
+
+	it("prepares no profile for a caller that gave up while waiting for the profile lock", async () => {
+		for (const provider of ["browserbase", "browser-use"] as const) {
+			const caller = new AbortController();
+			const vendor = fakeVendor({});
+			const profiles: CloudProfileStore = {
+				...memoryProfiles(),
+				async exclusive(allocate) {
+					caller.abort();
+					return await allocate();
+				},
+			};
+			const failure = await open(provider, vendor, { profile: "work", profiles, signal: caller.signal }).catch(
+				(error: unknown) => error,
+			);
+			expect(failure).toBeInstanceOf(ToolAbortError);
+			expect(vendor.calls).toEqual([]);
+		}
 	});
 
 	it("releases a session whose response lacks its CDP URL, and keeps the key out of vendor errors", async () => {
@@ -797,12 +856,10 @@ describe("cloud browser selection", () => {
 		expect(operator).toEqual({ kind: "cloud", provider: "browserbase", profile: undefined });
 	});
 
-	it('names the cloud browser as what app: "auto" opens while the relay is on', async () => {
+	it('opens the cloud browser for app: "auto" while the relay is on', async () => {
 		const tool = await sessionWith("", { "browser.relay": true, "browser.provider": "steel" });
-		const guidance = createBrowserPrelude(tool).guidance ?? "";
-		expect(guidance).toContain("Browser Relay");
-		expect(guidance).toContain("Steel");
-		expect(guidance).not.toContain('`app: "auto"` for a throwaway managed browser');
+		expect(selectBrowserKind({ action: "open" }, tool, {}).kind).toBe("relay");
+		expect(selectBrowserKind({ action: "open", app: "auto" }, tool, {}).kind).toBe("cloud");
 	});
 });
 

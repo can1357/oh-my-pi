@@ -6,7 +6,7 @@
  */
 import { type AuthStorage, resolveApiKeyOnce } from "@oh-my-pi/pi-ai";
 import { $env, errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
-import { ToolError } from "../../tool-errors";
+import { throwIfAborted, ToolError } from "../../tool-errors";
 import { browserUseProvider } from "./browser-use";
 import { browserbaseProvider } from "./browserbase";
 import {
@@ -118,6 +118,7 @@ export type CloudSessionOpener = (
 	provider: CloudBrowserProviderId,
 	profile: string | undefined,
 	credential: CloudCredential,
+	signal: AbortSignal | undefined,
 ) => Promise<CloudBrowserSession>;
 
 let remoteOpener: CloudSessionOpener | undefined;
@@ -162,10 +163,11 @@ function trackSession(label: string, id: string, requestRelease: () => Promise<v
 }
 
 /**
- * Create a session at `provider`, starting from (and saving back to) `profile` when set. The create request is not
- * tied to `opts.signal`: dropping its response would leave a session omp cannot release, billed until the vendor's
- * timeout. A caller that aborted meanwhile disposes the handle, which releases the session. omp's exit waits for
- * creates in flight and releases what they made; an open still preparing its profile then creates none.
+ * Create a session at `provider`, starting from (and saving back to) `profile` when set. Nothing is created once
+ * `opts.signal` aborted, but a create already sent is not tied to it: dropping its response would leave a session omp
+ * cannot release, billed until the vendor's timeout. A caller that aborted meanwhile disposes the handle, which releases
+ * the session. omp's exit waits for creates in flight and releases what they made; an open still preparing its profile
+ * then creates none.
  */
 export async function openCloudBrowserSession(
 	provider: CloudBrowserProviderId,
@@ -175,7 +177,7 @@ export async function openCloudBrowserSession(
 	const vendor = PROVIDERS[provider];
 	const env = opts.env ?? $env;
 	const credential = opts.credential ?? (await resolveCloudCredential(provider, { ...opts, env }));
-	if (remoteOpener) return await remoteOpener(provider, profile, credential);
+	if (remoteOpener) return await remoteOpener(provider, profile, credential, opts.signal);
 	const { apiKey } = credential;
 	cancelExitRelease ??= postmortem.register(
 		"browser-cloud-sessions",
@@ -196,7 +198,9 @@ export async function openCloudBrowserSession(
 			fetch: opts.fetch ?? fetch,
 			env,
 			pollIntervalMs: opts.pollIntervalMs ?? 1_000,
+			signal: opts.signal,
 			beginCreate() {
+				throwIfAborted(opts.signal);
 				if (exiting) throw new ToolError(`omp is exiting; no ${vendor.label} browser session was created`);
 				pendingCreates.add(settled.promise);
 			},

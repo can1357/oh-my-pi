@@ -11,7 +11,7 @@ import {
 	setCloudSessionOpener,
 } from "../../tools/browser/cloud/index";
 import { CloudApiError } from "../../tools/browser/cloud/common";
-import { ToolError } from "../../tools/tool-errors";
+import { ToolAbortError, ToolError } from "../../tools/tool-errors";
 import { registerRpcError } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { ignoreSettle, PeerCleanups } from "./support";
@@ -35,8 +35,9 @@ export const browserCloudThreadService: ThreadService = {
 	globals(peer: WorkerPeer): BrowserCloudGlobals {
 		const sessions = (cleanups ??= new PeerCleanups(SERVICE_NAME));
 		return {
-			async open(provider, profile, credential) {
-				const session = await openCloudBrowserSession(provider, profile, { credential });
+			async open(provider, profile, credential, signal) {
+				// The link aborts `signal` when it closes, so a worker that went away starts no session either.
+				const session = await openCloudBrowserSession(provider, profile, { credential, signal });
 				// The worker went away while the vendor created the session: nobody else will release it.
 				if (peer.link.closed) await session.release();
 				// Releasing is idempotent, so one the worker already released costs nothing here.
@@ -52,6 +53,7 @@ export const browserCloudThreadService: ThreadService = {
 
 	installWorker(): void {
 		registerRpcError("ToolError", message => new ToolError(message));
+		registerRpcError("ToolAbortError", message => new ToolAbortError(message));
 		// The real status follows as an own field.
 		registerRpcError("CloudApiError", message => new CloudApiError(message, 0));
 	},
