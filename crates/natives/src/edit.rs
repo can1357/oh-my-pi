@@ -135,6 +135,8 @@ pub struct EditUrlResolution {
 	pub error:         Option<String>,
 	/// Writable while plan mode is active (sandbox-scoped scheme).
 	pub plan_writable: bool,
+	/// `path` is a local copy of a remote file, which the host writes instead.
+	pub mirror:        Option<bool>,
 }
 
 /// One file's streamed diff preview.
@@ -555,6 +557,9 @@ async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlAnswer {
 		Err(err) => Err(err),
 	};
 	match answer {
+		Ok(EditUrlResolution { path: Some(path), error: None, mirror: Some(true), .. }) => {
+			UrlAnswer::Mirror(PathBuf::from(path))
+		},
 		Ok(answer) => UrlAnswer::from_host(
 			url,
 			answer.path.map(PathBuf::from),
@@ -652,7 +657,8 @@ pub struct EditTarget {
 	/// The path as the arguments spell it.
 	pub path:      String,
 	/// The file, relative to the working directory when it is recovered below
-	/// it. Undefined for a missing path with no single file to recover it to.
+	/// it or backs an internal URL from there. Undefined for a missing path with
+	/// no single file to recover it to.
 	pub file:      Option<String>,
 	/// Absolute path of `file`.
 	pub location:  Option<String>,
@@ -847,17 +853,25 @@ impl EditSession {
 	/// The file the edit would write for each path its arguments name, move
 	/// destinations included, found the way `apply` finds it. Searches the
 	/// working directory only for paths that are missing, and changes nothing.
-	/// Internal URLs are left out. Pass the answer to `apply` to keep the edit
-	/// to these files.
+	/// An internal URL is resolved to the local file behind it, and left out
+	/// when it is refused or edits a remote file. Pass the answer to `apply` to
+	/// keep the edit to these files.
 	#[napi]
 	pub async fn targets(&self) -> Vec<EditTarget> {
 		let shared = Arc::clone(&self.shared);
 		let mut session = shared.session.lock().await;
 		shared.drain_into(&mut session);
-		// Every pass follows newly answered paths, and an answered path never
-		// misses again.
+		let resolver = shared.resolver();
+		let mut resolved = HashSet::new();
+		// Every pass follows newly answered URLs or paths, and an answered one
+		// never misses again.
 		loop {
 			let targets = session.targets();
+			if let Some(resolver) = &resolver
+				&& resolve_misses(&mut session, resolver, &mut resolved).await
+			{
+				continue;
+			}
 			let missing = session.take_recovery_misses();
 			if missing.is_empty() {
 				return targets.into_iter().map(Into::into).collect();

@@ -22,6 +22,8 @@ import type {
 	ExtensionUIContext,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { InternalUrlRouter, VaultProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import * as vaultProtocol from "@oh-my-pi/pi-coding-agent/internal-urls/vault-protocol";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import type { GatedCall, TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
@@ -1454,6 +1456,66 @@ describe("TTSR gate rules", () => {
 				expect(await Bun.file(path.join(cwd, "src/free.ts")).text()).toBe(conflict);
 			});
 		});
+	});
+
+	describe("on the file behind a URL an edit names", () => {
+		let vault: string;
+
+		beforeEach(async () => {
+			vault = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-url-")));
+			await Bun.write(path.join(vault, "notes/a.md"), "old\n");
+			await Bun.write(path.join(vault, "notes/b.md"), "old\n");
+			vi.spyOn(vaultProtocol, "isVaultEnabled").mockReturnValue(true);
+			VaultProtocolHandler.resetForTests();
+			InternalUrlRouter.resetForTests();
+			VaultProtocolHandler.setVaultDirectoryForTests({ Work: vault });
+		});
+
+		afterEach(async () => {
+			VaultProtocolHandler.resetForTests();
+			InternalUrlRouter.resetForTests();
+			await fs.rm(vault, { recursive: true, force: true });
+		});
+
+		it.each([
+			{ url: "vault://Work/notes/a.md", covered: true, linked: false },
+			{ url: "vault://Work/notes/b.md", covered: false, linked: false },
+			...(process.platform === "win32" ? [] : [{ url: "vault://Work/notes/a.md", covered: true, linked: true }]),
+		])(
+			"[gate-68] asks a rule on notes/a.md about an edit of $url: $covered (linked cwd: $linked)",
+			async ({ url, covered, linked }) => {
+				const cwd = linked ? `${vault}-link` : vault;
+				if (linked) await fs.symlink(vault, cwd);
+				try {
+					const edit = new EditTool(
+						toolSession(cwd, { enableLsp: false, settings: Settings.isolated() }),
+						"replace",
+					);
+					const tool = edit as unknown as AgentTool;
+					const args = { path: url, old_string: "old", new_string: "new" };
+					const rule = gateRule("no-edit", { scope: ["tool:edit"], globs: ["notes/a.md"] });
+					const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+					let context = {} as AgentToolContext;
+
+					const verdict = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall({
+						tool,
+						args,
+						toolCallId: "call-1",
+						onTargets: judgedTargets => {
+							context = { ...context, judgedTargets };
+						},
+					});
+
+					expect(verdict).toEqual({ covered });
+					expect(requests.length > 0).toBe(covered);
+					const result = await edit.execute("call-1", args, undefined, undefined, context);
+					expect(result.isError).not.toBe(true);
+					expect(await Bun.file(path.join(vault, new URL(url).pathname)).text()).toBe("new\n");
+				} finally {
+					if (linked) await fs.rm(cwd);
+				}
+			},
+		);
 	});
 
 	it("[gate-60] judges an extension tool's partial section that equals the file's digest", async () => {

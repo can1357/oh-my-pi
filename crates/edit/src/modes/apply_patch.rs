@@ -881,7 +881,7 @@ impl ModeEngine for ApplyPatchEngine {
 		let mut files = VirtualFiles { source: files, state: HashMap::new() };
 		let mut targets = Vec::with_capacity(entries.len());
 		for entry in entries {
-			// An internal URL has no answer here, but a move from one still
+			// An internal URL may have no answer yet, but a move from one still
 			// creates its destination.
 			if let Ok(resolved) = files.resolve(&entry.path, entry.op != Operation::Create) {
 				let leaves = entry.op == Operation::Delete || entry.rename.is_some();

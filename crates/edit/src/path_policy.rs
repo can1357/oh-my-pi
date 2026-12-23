@@ -33,6 +33,9 @@ pub enum UrlAnswer {
 	/// A local backing file; normal filesystem canonicalization and stamps
 	/// apply.
 	Backed { path: PathBuf, plan_writable: bool },
+	/// A local copy of a remote file: edits read and stage it, and the host
+	/// writes them back to the remote file, so no local file is edited.
+	Mirror(PathBuf),
 	/// A model-facing host refusal, propagated verbatim.
 	Refused(String),
 }
@@ -111,7 +114,9 @@ impl PathPolicy {
 					.get(url.as_ref())
 					.ok_or_else(|| EditError::UnresolvedUrl(url.as_ref().to_owned()))?;
 				match resolution {
-					UrlAnswer::Backed { path, .. } => Location::Disk(path.clone()),
+					UrlAnswer::Backed { path, .. } | UrlAnswer::Mirror(path) => {
+						Location::Disk(path.clone())
+					},
 					UrlAnswer::Refused(error) => return Err(EditError::apply(error.clone())),
 				}
 			},
@@ -122,7 +127,7 @@ impl PathPolicy {
 	}
 
 	/// [`Self::url_target`] for an already-unwrapped display path.
-	fn url_key<'a>(&self, display: &'a str) -> Option<Cow<'a, str>> {
+	pub(crate) fn url_key<'a>(&self, display: &'a str) -> Option<Cow<'a, str>> {
 		match self.address(display) {
 			Address::Url(url) => Some(url),
 			Address::Path | Address::Refused(_) => None,

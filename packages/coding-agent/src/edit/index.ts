@@ -1135,7 +1135,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 				call.deferred.add(url);
 				return { error: deferredPreview(url), planWritable: false };
 			}
-			return { path: mirror, planWritable: false };
+			return { path: mirror, planWritable: false, mirror: true };
 		}
 		let source: RemoteEditSource;
 		try {
@@ -1148,7 +1148,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 		}
 		const mirror = await writeRemoteMirror(source, source.content);
 		call.fetched.set(mirror, { url: source.url, checksum: source.checksum });
-		return { path: mirror, planWritable: false };
+		return { path: mirror, planWritable: false, mirror: true };
 	}
 
 	/** The call's current arguments, inspected and parsed once per version (not once per URL resolution). */

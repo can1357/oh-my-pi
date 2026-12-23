@@ -245,11 +245,14 @@ export class TtsrToolInspector {
 			if (file === undefined || location === undefined || canonical === undefined) continue;
 			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
 			if (file !== named) written.add(file);
-			if (canonical === location) continue;
-			// The working directory's own path may go through a link, which leads to no other file.
+			if (canonical === location && !path.isAbsolute(file)) continue;
+			// The working directory's own path may go through a link, which leads to no other file; an absolute path
+			// may name a file below it by where that link leads.
 			const cwd = this.#cwd();
 			const inside = path.relative(fs.realpathSync(cwd), canonical);
-			if (path.resolve(cwd, inside) !== location) written.add(inside.startsWith("..") ? canonical : inside);
+			if (path.resolve(cwd, inside) === location) continue;
+			if (!inside.startsWith("..")) written.add(inside);
+			else if (canonical !== location) written.add(canonical);
 		}
 		if (written.size === 0) return { output, judged };
 		const files = [...written];

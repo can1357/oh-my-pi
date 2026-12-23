@@ -774,6 +774,11 @@ async fn settled_patch_edits_the_file_it_moved_from_an_internal_url() {
 	// The host's search would find the other notes.md.
 	let mut lookup = session_of();
 	lookup.targets();
+	for url in lookup.take_unresolved() {
+		lookup
+			.provide(url, UrlAnswer::Backed { path: backing.clone(), plan_writable: false });
+	}
+	lookup.targets();
 	for authored in lookup.take_recovery_misses() {
 		let display = format!("deep/{authored}");
 		let location = ws.cwd().join(&display).into();
@@ -917,5 +922,40 @@ async fn settled_edit_does_not_create_the_new_destination_of_a_dangling_link() {
 		let result = session.apply(ApplyRequest::default(), &writer).await;
 		assert_eq!(!writer.requests.lock().is_empty(), applies, "{then}");
 		assert_eq!(result.is_ok(), applies, "{then}");
+	}
+}
+
+#[tokio::test]
+async fn settled_edit_of_an_internal_url_writes_only_the_file_it_was_settled_on() {
+	let mut ws = Workspace::new(EditMode::Replace);
+	ws.config.policy.url_schemes = vec!["local".into()];
+	ws.write("judged.md", "one\n");
+	ws.write("other.md", "one\n");
+	let url = "local://notes.md";
+	let session_of = || {
+		let mut session = ws.session();
+		session.set_args_json(
+			&serde_json::json!({ "path": url, "old_string": "one", "new_string": "two" }).to_string(),
+		);
+		session.finish();
+		session
+	};
+	let backed =
+		|file: &str| UrlAnswer::Backed { path: ws.cwd().join(file), plan_writable: false };
+	for (judged, applied, applies) in [
+		(backed("judged.md"), backed("other.md"), false),
+		(backed("judged.md"), backed("judged.md"), true),
+	] {
+		let mut lookup = session_of();
+		lookup.provide(url.into(), judged.clone());
+		let settled = lookup.targets();
+		let mut session = session_of();
+		session.settle_targets(settled);
+		session.begin_apply_url_targets();
+		session.provide(url.into(), applied);
+		let writer = DiskWriter::default();
+		let result = session.apply(ApplyRequest::default(), &writer).await;
+		assert_eq!(result.is_ok(), applies, "{judged:?}");
+		assert_eq!(!writer.requests.lock().is_empty(), applies, "{judged:?}");
 	}
 }

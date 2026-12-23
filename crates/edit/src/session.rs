@@ -313,8 +313,10 @@ impl Session {
 
 	/// The file the arguments edit for each path they name, move destinations
 	/// included, resolved as staging resolves it. Stages and reads nothing.
-	/// Internal URLs without a host answer are left out; paths missing without a
-	/// recovery answer are left for [`Self::take_recovery_misses`].
+	/// An internal URL is reported with the local file behind it, and left out
+	/// when it edits none (a remote file) or has no host answer, which
+	/// [`Self::take_unresolved`] then lists; paths missing without a recovery
+	/// answer are left for [`Self::take_recovery_misses`].
 	pub fn targets(&mut self) -> Vec<EditTarget> {
 		self.files.clear();
 		let snapshot = self.args.snapshot();
@@ -322,9 +324,15 @@ impl Session {
 			.engine
 			.resolve_targets(&snapshot, &mut self.files, &self.store)
 			.into_iter()
-			.map(|(authored, file)| {
+			.filter(|(_, file)| !self.files.is_mirror(&file.display))
+			.map(|(authored, mut file)| {
 				let file = (!self.files.is_unrecovered(&authored)).then(|| {
+					let policy = &self.config.policy;
 					let Location::Disk(path) = &file.location;
+					if policy.url_key(&file.display).is_some() {
+						let shown = path.strip_prefix(&policy.cwd).unwrap_or(path);
+						file.display = shown.to_string_lossy().into_owned();
+					}
 					let canonical =
 						write_destination(path).map_or_else(|| file.location.clone(), Location::Disk);
 					TargetFile { canonical, resolved: file }
@@ -334,9 +342,9 @@ impl Session {
 			.collect()
 	}
 
-	/// Refuse files the edit was not settled on, among them one a symlink leads
-	/// to only since. Internal URLs are resolved per call and never recovered,
-	/// so they always pass.
+	/// Refuse files the edit was not settled on, among them one a symlink or an
+	/// internal URL leads to only since. Remote files always pass: only their
+	/// local copy has a location, and the host fetches it anew for each call.
 	fn check_settled(&self, staged: &[StagedFile]) -> EditResult<()> {
 		let Some(settled) = &self.settled else {
 			return Ok(());
@@ -358,9 +366,7 @@ impl Session {
 				std::iter::once((&file.display, &file.location))
 					.chain(moved.map(|to| (&to.display, &to.location)))
 			})
-			.find(|(display, location)| {
-				!self.config.policy.is_internal_url(display) && !is_settled(location)
-			});
+			.find(|(display, location)| !self.files.is_mirror(display) && !is_settled(location));
 		let Some((display, _)) = changed else {
 			return Ok(());
 		};

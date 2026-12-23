@@ -374,8 +374,9 @@ export declare class EditSession {
    * The file the edit would write for each path its arguments name, move
    * destinations included, found the way `apply` finds it. Searches the
    * working directory only for paths that are missing, and changes nothing.
-   * Internal URLs are left out. Pass the answer to `apply` to keep the edit
-   * to these files.
+   * An internal URL is resolved to the local file behind it, and left out
+   * when it is refused or edits a remote file. Pass the answer to `apply` to
+   * keep the edit to these files.
    */
   targets(): Promise<Array<EditTarget>>
   /** Stop the preview pump and release buffers. */
@@ -3139,7 +3140,8 @@ export interface EditTarget {
   path: string
   /**
    * The file, relative to the working directory when it is recovered below
-   * it. Undefined for a missing path with no single file to recover it to.
+   * it or backs an internal URL from there. Undefined for a missing path with
+   * no single file to recover it to.
    */
   file?: string
   /** Absolute path of `file`. */
@@ -3156,6 +3158,8 @@ export interface EditUrlResolution {
   error?: string
   /** Writable while plan mode is active (sandbox-scoped scheme). */
   planWritable: boolean
+  /** `path` is a local copy of a remote file, which the host writes instead. */
+  mirror?: boolean
 }
 
 /** Host write request; the host owns the bytes. */
