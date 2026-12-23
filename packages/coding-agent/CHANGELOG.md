@@ -4,14 +4,20 @@
 
 ### Added
 
-- Threshold handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23948](https://github.com/can1357/oh-my-pi/issues/23948)).
-- Extensions can use new rule directives without failing on omp versions that lack them, through `optionalRules` in `registerProvider` or a `pi.supportsCatalogRule(name)` check ([#23949](https://github.com/can1357/oh-my-pi/issues/23949)).
-- `sideTurnCache` can be set per model in `models.yml` and by extensions ([#23950](https://github.com/can1357/oh-my-pi/issues/23950)).
 - An opt-in tool guard (`tools.guard.enabled`) asks the judge model about risky tool calls and refuses those the user did not ask for ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
 - On Linux the tool guard also refuses heavy work started while the host is strained, without stopping the run ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
 
+## [19.8.11] - 2026-12-23
+
+### Added
+
+- Threshold handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23948](https://github.com/can1357/oh-my-pi/issues/23948)).
+- Extensions can use new rule directives without failing on omp versions that lack them, through `optionalRules` in `registerProvider` or a `pi.supportsCatalogRule(name)` check ([#23949](https://github.com/can1357/oh-my-pi/issues/23949)).
+- `sideTurnCache` can be set per model in `models.yml` and by extensions ([#23950](https://github.com/can1357/oh-my-pi/issues/23950)).
+
 ### Changed
 
+- Mid-turn asides now park at their query position in the transcript as soon as they are minimized, when `ask`/approval or main's answer takes over, or once stale during long runs; collapsed asides and `/btw` notes render as a thin single line, `/btw` offers actionable steers by default with a clickable send action and `Alt+I` in Tern, and both rewrite steers into concrete standalone prompts.
 - Automatic threshold compaction now skips `handoff` in favor of the next usable method when the handoff would miss the model's prompt cache ([#23947](https://github.com/can1357/oh-my-pi/issues/23947)).
 - Automatic forked side turns (`title-fork`, subagent completion probes, speculative/bridge/idle `handoff`, composer and precise predictions, and idle recaps) now respect each model's `side-turn-cache` capability, avoiding cold full-transcript replays on stateful transports such as `antigravity-acp` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932), [#21841](https://github.com/can1357/oh-my-pi/issues/21841)).
 
