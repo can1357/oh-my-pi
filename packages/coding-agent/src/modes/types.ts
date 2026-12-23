@@ -929,7 +929,7 @@ export interface InteractiveModeContext {
 	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
 	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
 	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
-	 * the turn already produced output; the caller then stops it the ordinary way.
+	 * the turn already produced output or no user prompt started it; the caller then stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
@@ -1047,8 +1047,6 @@ export interface InteractiveModeContext {
 	handleAdvisorStatusCommand(): Promise<void>;
 	handleJobsCommand(options?: { full?: boolean }): Promise<void>;
 	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
-	/** Open the omp Wrapped recap of `year` (default: the season's year, else this year). */
-	handleWrappedCommand(year: number | undefined): Promise<void>;
 	handleChangelogCommand(args?: string): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
@@ -1196,6 +1194,10 @@ export interface InteractiveModeContext {
 	handleBtwFollowUpKey(): boolean;
 	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
 	handleBtwInjectKey(): boolean;
+	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest mid-turn aside or /btw note, or open it again. */
+	handleBtwFoldKey(): boolean;
+	/** Tab on an empty draft: minimize the mid-turn aside above the composer (`steeringTarget: aside`); false when Tab is the composer's. */
+	handleBtwTabKey(): boolean;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,

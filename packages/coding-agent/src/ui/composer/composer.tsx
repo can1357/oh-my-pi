@@ -135,7 +135,7 @@ import {
 	inSubmittedSlashContext,
 } from "./autocomplete";
 import type { VimMode } from "./vim";
-import { type Addressee, type DraftAddress, draftAddress } from "./address";
+import { type Addressee, type DraftAddress, addressPrefix, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
@@ -1410,38 +1410,23 @@ export class Composer {
 	/** Who a leading agent mention addresses (the app's fleet); unset: drafts address nobody. */
 	readonly #addressee = signal<((id: string) => Addressee | undefined) | undefined>(undefined);
 
-	/**
-	 * The agent the draft is addressed to (it starts with that agent's mention) and what the
-	 * composer shows of it (`omp.composer.to`); undefined when it addresses nobody.
-	 */
+	/** Who the composer sends this draft to (`omp.composer.to`), with activity for a single recipient. */
 	readonly address: Accessor<(DraftAddress & Addressee) | undefined> = computed(() => {
-		const address = this.#displayAddress(this.#document());
-		const who = address && this.#addressee()?.(address.id);
-		return address && who ? { ...address, ...who } : undefined;
+		const { text, atoms } = this.#document();
+		const address = draftAddress(text, atoms);
+		if (!address) return undefined;
+		if (address.ids.length > 1) return { ...address, doing: "" };
+		const who = this.#addressee()?.(address.ids[0]!);
+		return who ? { ...address, ...who } : undefined;
 	});
 
-	#displayAddress(document: AtomDocument): DraftAddress | undefined {
-		const first = document.atoms[0];
-		if (first?.data.type === "mention" && document.text.slice(0, first.from).trim() === "") {
-			const tail = document.text.slice(first.to);
-			const address = draftAddress(first.data.url + tail);
-			return address && { id: address.id, bodyFrom: first.to + address.bodyFrom - first.data.url.length };
-		}
-		return draftAddress(document.text);
-	}
-
-	/** Address the draft to agent `id` (a Steer), keeping its structured message. */
-	addressTo(id: string): void {
+	/** Address one draft to the Steer recipients, keeping its structured message. */
+	addressTo(ids: readonly string[]): void {
 		const document = this.#document.peek();
-		const body = this.#displayAddress(document)?.bodyFrom ?? document.text.length - document.text.trimStart().length;
-		const atom: RichTextAtom = {
-			type: "mention",
-			category: "chat",
-			url: `agent://${id}`,
-			agent: id,
-			label: this.#typedRichText?.mentionHost?.localAgentLabel?.(id) ?? id,
-		};
-		const next = document.insertRichText(0, body, [atom, " "], this.#symbols);
+		const { text, atoms } = document;
+		const body = draftAddress(text, atoms)?.bodyFrom ?? text.length - text.trimStart().length;
+		const prefix = addressPrefix(ids, id => this.#typedRichText?.mentionHost?.localAgentLabel?.(id));
+		const next = document.insertRichText(0, body, prefix, this.#symbols);
 		this.#commitEdit(next.document, next.document.text.length, "edit");
 	}
 
@@ -1581,6 +1566,11 @@ export class Composer {
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
+
+	/** Whether Tab has nothing to accept here: an empty draft, no completion open and no prediction shown (reactive). */
+	tabIdle(): boolean {
+		return this.#text() === "" && this.#completion() === null && this.#shownPrediction() === undefined;
+	}
 
 	/** Insert the rest of the shown prediction (never submits). */
 	#acceptPrediction(): boolean {
@@ -3261,18 +3251,20 @@ export class Composer {
 		const addressPart = (): JSXNode => {
 			const to = this.address();
 			if (!to) return null;
+			const recipient = to.ids.length === 1 ? to.ids[0] : undefined;
+			const name = recipient ?? `${to.ids.length} agents`;
 			const back = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
 			return (
 				<row
 					key="to"
 					role="omp.composer.to"
-					propRef={to.id}
+					propRef={recipient}
 					status={to.status}
 					align="center"
 					gap="xs"
-					title={`Sending to ${to.id} without leaving this view  ·  ${back} clears it`}
+					title={`Sending to ${name} without leaving this view  ·  ${back} clears it`}
 				>
-					<text key="name" role="omp.composer.to.name" text={to.id} wrap="none" />
+					<text key="name" role="omp.composer.to.name" text={name} wrap="none" />
 					{to.doing !== "" && (
 						<text key="doing" role="omp.composer.to.doing" text={to.doing} wrap="none" truncate="end" />
 					)}

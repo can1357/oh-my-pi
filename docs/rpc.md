@@ -100,7 +100,7 @@ Clients MUST keep reading stdout, including after closing stdin. Normal EOF and 
 13.   Builtin slash-command side channels (`command_output`, `session_info_update`, `config_update`)
 14.   Transport overflow notifications (`rpc_frame_error`), when an event cannot fit within the transport limits
 15.   Live voice frames (`live_phase`, `live_levels`, `live_transcript`, `live_end`); see [Live Voice Sub-Protocol](#live-voice-sub-protocol)
-16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
+16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_levels`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
 
 Protocol v2 may wrap oversized logical frames from these categories in `rpc_chunk` frames.
 
@@ -497,9 +497,10 @@ Both wait behind user input received before them, so a `prompt` sent just before
 `tokensPerSecond` is a number when output throughput is available and `null`
 otherwise. `fastModeEnabled` reports the session's selected model-family tier
 (`priority` or `ultrafast`), while `fastModeActive` reports the actual computed
-active state. For Fireworks, `providers.fireworksTier: priority` is independent
-of the `/fast` family setting, so `fastModeActive` may remain `true` for a model
-that `/fast` cannot toggle. Fireworks `-fast` serving variants do not use priority.
+active state. For Fireworks and Fireworks Nexus, `providers.fireworksTier: priority`
+is independent of the `/fast` family setting, so `fastModeActive` may remain `true`
+for a model that `/fast` cannot toggle. Fireworks `-fast` variants and Fireworks Nexus
+models without a discovered `priority` lane do not use priority.
 
 For direct Anthropic, a provider rejection of `speed: "fast"` uses a sticky
 fallback scoped by the resolved endpoint and exact model: `fastModeEnabled` may
@@ -514,6 +515,15 @@ Entering is refused while `plan.enabled` is off, in a `--no-tools` or
 `--plan-yolo` session, for a `--no-ui` host (which cannot show the plan
 approval), or while a goal is set. Plan mode belongs to one transcript: a new,
 switched, forked or reopened session starts outside it.
+
+Prompting `/goal <objective>` creates a goal and runs the objective as the
+goal's first turn; `/goal set <objective>` replaces the active goal the same
+way. `/goal show`, `pause`, `resume`, `drop` and `budget <N|off>` manage the
+goal without a turn and answer with `command_output`. `/guided-goal [idea]`
+exposes the `goal` tool and prompts the interview that ends with the agent's
+`goal create`. Both are refused while `goal.enabled` is off, in plan mode or a
+`--no-tools` session. While a turn runs, a command that starts a turn needs a
+`streamingBehavior`; without one it is refused before the goal changes.
 
 `fastModeSupported` reports whether turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support while `fastModeActive` stays `true` until the endpoint rejects Fast. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Hosts that predate the field omit it, and support is then unknown.
 
@@ -690,6 +700,17 @@ turn, sent as a hidden `goal-continuation` message.
 
 When the agent completes the goal, the goal tool is removed again and
 `get_state.goal` becomes `null`.
+
+### `/loop` over RPC
+
+Prompting `/loop` runs loop mode as in the interactive TUI: after every yield the loop prompt is sent again as a normal user message (a `/skill:` prompt runs as its skill each time), bounded by a count or duration or gated by a `--while`/`--until` command, with `loop.mode` deciding whether the session is compacted first. The `reset` loop mode is not supported over RPC: `/loop` is refused while it is set, and a loop ends if it is set while the loop runs.
+
+- `/loop` with no prompt turns the loop on and waits: the next host prompt that reaches the agent becomes the loop prompt (a prompt an extension or custom command handles locally does not, and one refused before its turn runs, or taken back from a queue with `remove_queued_message`, is given back). `/loop <prompt>` turns it on and sends the prompt. On an active loop, `/loop <prompt>` replaces the prompt and a bare `/loop` ends it. `/loop off` always ends it.
+- `get_state.loop` is `null` when the loop is off, otherwise `{ state: "waiting" | "running" | "paused", limit?, condition? }`. Every change is also sent as `{ type: "loop_updated", loop }`. Why a loop ended (limit reached, condition halted or failed, session changed) is sent as a `notice` with `source: "loop"`.
+- `abort`, `abort_and_restore_queue` and `abort_and_prompt` pause the loop; the next host prompt becomes the loop prompt and resumes it. A provider error also pauses it, and so does a repeat that fails before its turn starts, with a `notice` saying why.
+- An iteration waits for any turn, compaction or session change in progress, and is counted only once. While it is decided but not yet started, the session is not reported as settled.
+- A loop belongs to one transcript: `new_session`, `switch_session`, `branch`, `fork`, `open_session` and the same changes made by extensions end it.
+- Goal continuation waits while a loop is on.
 
 ### `set_slow_mode` payload
 
@@ -879,8 +900,9 @@ The response payload is:
 These tools are registered before the next model call. New non-hidden tools
 are enabled automatically; new hidden tools are registered without being enabled.
 Re-sending `set_host_tools` replaces the previous host-owned set, preserving the
-enabled state of surviving host tools. Names must be unique and cannot conflict
-with an existing non-host tool.
+enabled state of surviving host tools. Names must be unique, cannot conflict
+with an existing non-host tool, and cannot start with `mcp__` (reserved for MCP
+tools); a violating request fails without changing the registered set.
 
 Definitions also accept `hidden?: boolean`,
 `loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.
@@ -945,7 +967,7 @@ Common event types:
 - `advisor_cost_changed`, `advisor_yielded`
 - `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
-- `todo_reminder`, `todo_auto_clear`
+- `todo_reminder`, `todo_auto_clear`, `todo_updated` (`phases`: the list after a change made outside the `todo` tool result, such as a `todo` call inside an eval cell, `/todo`, or `set_todos`)
 - `irc_message`, `notice`, `goal_updated`
 - `queue_update`
 
@@ -1628,7 +1650,8 @@ microphone track while that phase lasts. The server sends no `live_levels` and
 no `speaking` phase for these sessions. `voice`, `instructions`, `live_stop` and
 the frames work as for `live_start`. The server cannot see the client's peer, so
 send `live_stop` when that peer disconnects (`connectionstatechange` to `failed`
-or `closed`); otherwise the session stays open.
+or `closed`); otherwise the session stays open. `live.idleStopMinutes` does not end
+these sessions, because the server cannot hear the peer's playback.
 
 `live_stop` responds after the session has stopped and succeeds when none is
 active. `live_mute` sets the microphone mute, or toggles it when `muted` is
@@ -1656,7 +1679,10 @@ process exits.
 Live sessions run on the service `live.provider` picks: Codex with the session's
 ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
 omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
-Stencil Cloud). Set `live.endpoint` to a server's base URL (for example
+Stencil Cloud). `live.model` picks the voice model on Stencil Cloud; with
+`xai/grok-voice-3.0` only `/live` and `live_start` on this machine's own
+microphone work, since that model has no WebRTC for a peer or a remote viewer
+to connect with. Set `live.endpoint` to a server's base URL (for example
 `http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
 `live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
 sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
@@ -1707,6 +1733,7 @@ These unsolicited frames bypass `set_event_filter`:
 
 - `{ type: "dictation_state", captureId, state: "starting" | "recording" | "transcribing" }`
 - `{ type: "dictation_transcript", captureId, text }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
+- `{ type: "dictation_levels", captureId, level: number }` — microphone RMS in `[0, 1]` while the capture is `recording`, at most one frame per 100 ms. Intermediate values are dropped. A value still pending when recording ends is dropped, so no level follows `transcribing` or `dictation_end`.
 - `{ type: "dictation_end", captureId, text, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
 
 Session changes stop and flush dictation before changing sessions, including
