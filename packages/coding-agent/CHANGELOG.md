@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Web search now uses the session's own settings for search engines, timeouts and provider options, so a host running several sessions no longer mixes them, and a one-off search works without loading global settings; a SearXNG login is only sent to the server its own settings name ([#23842](https://github.com/can1357/oh-my-pi/pull/23842) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
@@ -20,7 +24,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Web search now uses the session's own settings for search engines, timeouts and provider options, so a host running several sessions no longer mixes them, and a one-off search works without loading global settings; a SearXNG login is only sent to the server its own settings name ([#23842](https://github.com/can1357/oh-my-pi/pull/23842) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.10] - 2026-12-22
 
