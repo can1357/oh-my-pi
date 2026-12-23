@@ -95,7 +95,7 @@ afterEach(() => {
 });
 
 /** Drive the change through the real `replace` engine against a file on disk, with scripted assistant turns. */
-async function run(turns: AssistantMessage[], content = SOURCE, change = "described change") {
+async function run(turns: AssistantMessage[], content = SOURCE, change = "described change", textToolCalls = true) {
 	const tempDir = TempDir.createSync("omp-magic-edit-");
 	tempDirs.push(tempDir);
 	const file = path.join(tempDir.path(), "sample.ts");
@@ -106,6 +106,7 @@ async function run(turns: AssistantMessage[], content = SOURCE, change = "descri
 		path: "sample.ts",
 		change,
 		content,
+		textToolCalls,
 		complete: async messages => {
 			transcripts.push([...messages]);
 			const next = turns.shift();
@@ -755,6 +756,19 @@ search(query='${changedReturn}')]`,
 			text: expect.stringContaining("already applied"),
 		});
 		expect(await read()).toBe(SOURCE.replace("return sum;", "// once\n\treturn sum;"));
+	});
+
+	it("does not run a call written as text while text tool calls are off", async () => {
+		const written = fenced("tool_code", '[replace(old_string="return sum;", new_string="return 0;")]');
+		const { transcripts, read, outcome } = await run(
+			[textMsg(written), toolMsg([updateReturn]), DONE],
+			SOURCE,
+			"described change",
+			false,
+		);
+		await outcome;
+		expect(lastText(transcripts[1])).not.toContain("fenced block");
+		expect(await read()).toBe(revised);
 	});
 
 	it.each([
