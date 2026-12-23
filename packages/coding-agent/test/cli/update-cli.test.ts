@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { removeWithRetries, setAgentDir, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
 import { currentBuildHost, OMP_BUILD } from "../../src/cli/build-service";
 import { fixedNpmRegistry } from "../../src/cli/npm-registry";
+import * as updateCli from "../../src/cli/update-cli";
 import { getLatestRelease, runUpdateCommand } from "../../src/cli/update-cli";
 import { cfgUpdateChannel } from "../../src/modes/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
@@ -354,5 +355,27 @@ describe("getLatestRelease configured registry", () => {
 		await expect(getLatestRelease({ channel: "canary", registries: feed })).rejects.toThrow(
 			"No canary release has been published",
 		);
+	});
+});
+
+describe("update-cli package manager commands", () => {
+	it("tells brew not to ask for confirmation on the upgrade and reinstall child", async () => {
+		const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		if (!descriptor) throw new Error("process.platform descriptor missing");
+		const readEnv = (platform: NodeJS.Platform) => {
+			Object.defineProperty(process, "platform", { ...descriptor, value: platform });
+			try {
+				return updateCli.buildHomebrewUpdateEnv({ PATH: "/bin" });
+			} finally {
+				Object.defineProperty(process, "platform", descriptor);
+			}
+		};
+		expect(readEnv("darwin")).toEqual({ PATH: "/bin", HOMEBREW_NO_ASK: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1" });
+		expect(readEnv("linux")).toEqual({ PATH: "/bin", HOMEBREW_NO_ASK: "1" });
+	});
+
+	it("never passes --yes in brew argv, which brew 5.1.x rejects", () => {
+		expect(updateCli.buildHomebrewUpdateArgs(false)).not.toContain("--yes");
+		expect(updateCli.buildHomebrewUpdateArgs(true)).not.toContain("--yes");
 	});
 });

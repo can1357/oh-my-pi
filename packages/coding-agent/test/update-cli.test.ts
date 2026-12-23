@@ -318,7 +318,7 @@ describe("update-cli package manager commands", () => {
 	it("suppresses automatic cleanup during macOS Homebrew self-updates without changing the caller's environment", async () => {
 		const base = { PATH: "/bin", HOMEBREW_NO_CLEANUP_FORMULAE: "node" };
 		const env = await withPlatform("darwin", () => updateCli.buildHomebrewUpdateEnv(base));
-		expect(env).toEqual({ ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" });
+		expect(env).toEqual({ ...base, HOMEBREW_NO_ASK: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1" });
 		expect(base).not.toHaveProperty("HOMEBREW_NO_INSTALL_CLEANUP");
 	});
 
