@@ -6269,9 +6269,13 @@ name = "omp-voice"
 version = "19.8.12"
 dependencies = [
  "async-trait",
+ "block2",
  "bytes",
  "flume",
  "libc",
+ "objc2",
+ "objc2-core-audio-types",
+ "objc2-foundation",
  "opus",
  "parking_lot",
  "rtc",

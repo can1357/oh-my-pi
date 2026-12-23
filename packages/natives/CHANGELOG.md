@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- iOS apps that embed the `omp-voice` Rust crate can run live calls through the device’s microphone and speaker or a Bluetooth headset; this npm package still ships no iOS addon ([#24106](https://github.com/can1357/oh-my-pi/pull/24106) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.12] - 2026-12-23
 
 ### Added
