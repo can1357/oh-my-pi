@@ -5575,10 +5575,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #applyPlanExecutionModel(entry: ResolvedRoleModel | undefined): Promise<void> {
+	/** Switches to the picked execution role; `prePlanTiers` are the tiers a deferred pre-plan restore still owes. */
+	async #applyPlanExecutionModel(
+		entry: ResolvedRoleModel | undefined,
+		prePlanTiers?: PrePlanServiceTiers,
+	): Promise<void> {
 		if (!entry) return;
 		try {
 			await this.session.applyRoleModel(entry);
+			if (prePlanTiers) {
+				// Only once the switch landed: a failed one stays on the PLAN model with its tier. The execution
+				// role sets only its own family's tier, on top of the pre-plan ones.
+				this.session.restorePrePlanServiceTiers(prePlanTiers);
+				this.session.applyRoleFastMode(entry.role);
+			}
 			this.statusLine.refresh();
 			this.updateEditorBorderColor();
 		} catch (error) {
@@ -5616,9 +5626,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const deferredPrev = this.#planModePreviousModelState;
 			this.#planModePreviousModelState = undefined;
 			if (options.executionModel) {
-				// The execution role sets only its own family's tier.
-				this.session.restorePrePlanServiceTiers(deferredPrev?.serviceTiers);
-				await this.#applyPlanExecutionModel(options.executionModel);
+				await this.#applyPlanExecutionModel(options.executionModel, deferredPrev?.serviceTiers);
 			} else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
 		};
 		try {

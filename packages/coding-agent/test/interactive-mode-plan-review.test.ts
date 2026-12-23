@@ -1612,6 +1612,27 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(session.serviceTierByFamily).toEqual(tiers);
 	});
 
+	it("approve-and-compact keeps the PLAN model on its own tier when the execution model cannot be switched to", async () => {
+		session.settings.setModelRoleFast("plan", true);
+		await enterPlanMode({ default: SONNET, slow: "anthropic/claude-haiku-4-5", plan: OPUS });
+		contextUsage(undefined);
+		stubPrompt();
+		pickOnTier("compact", "slow");
+		vi.spyOn(mode, "handleCompactCommand").mockImplementation(async (_i, _m, beforeFlush) => {
+			// The execution model's credentials went away while planning.
+			vi.spyOn(modelRegistry, "hasConfiguredAuth").mockReturnValue(false);
+			await beforeFlush?.("ok");
+			return "ok";
+		});
+		const warning = vi.spyOn(mode, "showWarning");
+
+		await approve();
+
+		expect(warning).toHaveBeenCalledWith(expect.stringContaining("Could not switch to the slow model"));
+		expect(session.model?.id).toBe(OPUS_ID);
+		expect(session.serviceTierByFamily).toEqual({ anthropic: "priority" });
+	});
+
 	it("surfaces a compaction throw and still clears the internal-abort flag", async () => {
 		await planReady();
 		pick("compact");
