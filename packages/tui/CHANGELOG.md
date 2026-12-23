@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `resetSamplingProfilerForTest()` to `@oh-my-pi/pi-tui/diag/loop-sampler`: call it from your `bun test` preload so that, on Linux under `--isolate`, a test file that ends with a TUI host still started no longer keeps every later test file in memory. Elsewhere it leaves the profiler alone, so a profile you asked for with `--cpu-prof` is kept.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
