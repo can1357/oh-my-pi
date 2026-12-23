@@ -469,6 +469,30 @@ describe("daemon client", () => {
 		},
 	);
 
+	it("does not respawn a daemon that hangs before its first hello", async () => {
+		const preload = path.join(harness.dir, "hang-daemon.ts");
+		const log = path.join(harness.dir, "hang-pids.log");
+		await fs.writeFile(
+			preload,
+			`import { appendFile } from "node:fs/promises";\nawait appendFile(process.env.HANG_DAEMON_LOG!, String(process.pid) + "\n");\nawait new Promise(() => {});\n`,
+		);
+		const previousOptions = process.env.BUN_OPTIONS;
+		const previousLog = process.env.HANG_DAEMON_LOG;
+		process.env.BUN_OPTIONS = `--preload ${preload}`;
+		process.env.HANG_DAEMON_LOG = log;
+		try {
+			await expect(daemonClient("startup-only")).rejects.toThrow(/did not answer/);
+			await Bun.sleep(100);
+			const pids = (await fs.readFile(log, "utf8")).trim().split("\n").filter(Boolean);
+			expect(pids).toHaveLength(1);
+		} finally {
+			if (previousOptions === undefined) delete process.env.BUN_OPTIONS;
+			else process.env.BUN_OPTIONS = previousOptions;
+			if (previousLog === undefined) delete process.env.HANG_DAEMON_LOG;
+			else process.env.HANG_DAEMON_LOG = previousLog;
+		}
+	});
+
 	it("reports a daemon that fails to start and backs off instead of respawning it per dial", async () => {
 		// A store that is not a database fails every start the same way, before the daemon listens.
 		// Everything stays local: no endpoint is ever reachable, so each dial fails at once.

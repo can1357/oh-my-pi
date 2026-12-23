@@ -756,6 +756,9 @@ class DaemonConnection implements DaemonClient {
 	async #establish(token: string, mode: DialMode): Promise<Link> {
 		const deadline = Date.now() + START_TIMEOUT_MS;
 		let launchCheckedAt: number | undefined;
+		// A daemon that hangs before its hello is still a live start attempt. Do not
+		// create another detached process every RESPAWN_MS while waiting for it.
+		let spawned = false;
 		let lastError: Error | undefined;
 		for (;;) {
 			let conn: IpcConnection | undefined;
@@ -774,7 +777,12 @@ class DaemonConnection implements DaemonClient {
 					}
 					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					// A silent candidate must not be joined by another detached daemon from this
+					// connection; one failed start is enough to reach the existing backoff path.
+					if (!spawned && !(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) {
+						spawned = true;
+						spawnDaemon();
+					}
 				}
 			}
 			if (conn) {
