@@ -786,7 +786,8 @@ export interface SummaryOptions {
 	 * Prompt-cache key for remote compaction requests, gated against the request
 	 * they send (`remoteCompaction.api`/`model` override, see
 	 * `remoteCompactionPolicyModel`). Defaults to {@link promptCacheKey} only when
-	 * omitted; an explicit `undefined` means the remote target gets no key.
+	 * omitted; an explicit `undefined` means the remote target gets no explicit
+	 * prompt-cache key (falling back to `sessionId`, never `promptCacheKey`).
 	 */
 	remotePromptCacheKey?: string;
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
@@ -1240,6 +1241,12 @@ export interface HandoffFromContextOptions {
 	 * instead of resolving the effort from {@link thinkingLevel}.
 	 */
 	conversationShaped?: boolean;
+	/**
+	 * The request runs on the conversation's own provider session, so it is sent once. After a failed
+	 * attempt that session may already hold the handoff turn: a resend would no longer match it and replay
+	 * cold, and the auto-`tool_choice` retry could call tools inside the live conversation.
+	 */
+	liveSession?: boolean;
 }
 
 /**
@@ -1281,9 +1288,9 @@ export async function generateHandoffFromContext(
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
-		retry: {},
+		retry: options.liveSession ? undefined : {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
@@ -1836,6 +1843,30 @@ function compactionV2NativeInput(input: unknown, keepItemStatus: boolean): Array
 	return degradeUnresolvedBlobHistoryItems(stripOpenAIResponsesOutputOnlyStatusesForReplay(items, { keepItemStatus }));
 }
 
+/**
+ * Apply the remote-gated `prompt_cache_key` onto a body that inherited a frozen
+ * live wire root. Uses the serializer-resolved key (`remotePromptCacheKey ?? sessionId`,
+ * normalized and breakpoint-model-gated) so normal sessions keep their `sessionId`
+ * fallback while an explicit `remotePromptCacheKey: undefined` never leaks a live
+ * turn's shared family key. Keeps the field omitted when the live root itself sent
+ * no key (e.g. `cacheRetention: "none"`) and no explicit remote key was supplied.
+ */
+function applyInheritedCompactionPromptCacheKey(
+	body: OpenAICodexCompactionBody,
+	liveRoot: Readonly<Record<string, unknown>>,
+	serializedKey: unknown,
+	remotePromptCacheKey: string | undefined,
+): void {
+	const resolvedKey = typeof serializedKey === "string" ? serializedKey : undefined;
+	const effectiveKey =
+		liveRoot.prompt_cache_key === undefined && remotePromptCacheKey === undefined ? undefined : resolvedKey;
+	if (effectiveKey !== undefined) {
+		body.prompt_cache_key = effectiveKey;
+	} else {
+		delete body.prompt_cache_key;
+	}
+}
+
 /** One native protocol's failure, and whether its transport already retried transient errors. */
 interface NativeCompactionFailure {
 	error: unknown;
@@ -2168,11 +2199,12 @@ export async function compact(
 					? { ...liveCodex.root, model: codexBody.model, input: nativeInput }
 					: { ...codexBody, input: nativeInput };
 				if (liveCodex) {
-					if (summaryOptions.remotePromptCacheKey !== undefined) {
-						turnBody.prompt_cache_key = summaryOptions.remotePromptCacheKey;
-					} else {
-						delete turnBody.prompt_cache_key;
-					}
+					applyInheritedCompactionPromptCacheKey(
+						turnBody,
+						liveCodex.root,
+						codexBody.prompt_cache_key,
+						summaryOptions.remotePromptCacheKey,
+					);
 				}
 				for (const message of userMessages) {
 					const userBody = await buildTransformedCodexRequestBody(
@@ -2235,11 +2267,12 @@ export async function compact(
 					model: turnBody.model,
 					input: nativeInput,
 				};
-				if (summaryOptions.remotePromptCacheKey !== undefined) {
-					resolvedBody.prompt_cache_key = summaryOptions.remotePromptCacheKey;
-				} else {
-					delete resolvedBody.prompt_cache_key;
-				}
+				applyInheritedCompactionPromptCacheKey(
+					resolvedBody,
+					liveResponsesRoot,
+					turnBody.prompt_cache_key,
+					summaryOptions.remotePromptCacheKey,
+				);
 			} else {
 				if (summaryOptions.thinkingLevel === ThinkingLevel.Off) {
 					// Off sends no reasoning: a normal turn retries an effort the host

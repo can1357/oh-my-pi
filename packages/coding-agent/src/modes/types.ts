@@ -929,7 +929,7 @@ export interface InteractiveModeContext {
 	 * Withdraw a turn the model has not answered yet — no text, reasoning, or tool call — and
 	 * hand its prompt back to the editor, as a cancelled submission would. `beforeAbort` runs
 	 * first so the caller can drain the queues the interrupt would otherwise drop. False when
-	 * the turn already produced output; the caller then stops it the ordinary way.
+	 * the turn already produced output or no user prompt started it; the caller then stops it the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
@@ -1032,8 +1032,11 @@ export interface InteractiveModeContext {
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
-	/** Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in place). */
-	rebuildChatFromMessages(): void;
+	/**
+	 * Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in
+	 * place). `reuseRows`: in Tern, keep the rows whose message and presentation did not change (a compaction).
+	 */
+	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;
@@ -1198,6 +1201,8 @@ export interface InteractiveModeContext {
 	handleBtwFoldKey(): boolean;
 	/** Tab on an empty draft: minimize the mid-turn aside above the composer (`steeringTarget: aside`); false when Tab is the composer's. */
 	handleBtwTabKey(): boolean;
+	/** Fold and park a settled held aside at its query anchor (e.g. before ask/approval takes the tail). */
+	retireHeldAside?(): void;
 	handleBtwBranch(
 		question: string,
 		assistantMessage: AssistantMessage,

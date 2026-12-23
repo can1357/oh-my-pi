@@ -1419,6 +1419,7 @@ const streamOpenAICompletionsOnce = (
 							toolCallPattern: callGrammar?.pattern ?? streamMarkupHealingPattern,
 							reasoning: streamMarkupHealingPattern !== undefined,
 							callsRun: callGrammar?.runs,
+							textCallLacksIntent: options?.textCallLacksIntent,
 							context,
 						})
 					: undefined;
