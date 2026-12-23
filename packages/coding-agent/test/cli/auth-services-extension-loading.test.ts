@@ -193,6 +193,28 @@ test("the gateway serves the models of an extension provider it holds a login fo
 	}
 });
 
+test("the gateway registry skips an extension provider that declares models without a baseUrl", async () => {
+	using dir = TempDir.createSync("omp-gateway-invalid-ext-");
+	const invalid = dir.join("invalid.ts");
+	await Bun.write(
+		invalid,
+		`export default pi => pi.registerProvider("acme-invalid", { api: "openai-completions", apiKey: "sk-acme", models: [{ id: "nowhere" }] });\n`,
+	);
+	const valid = await writeProviderExtension(dir);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const registry = await createGatewayModelRegistry(storage, Settings.isolated(), {
+			extensions: [invalid, valid],
+			noExtensions: true,
+		});
+		expect(gatewayRoutableModels(registry).map(model => `${model.provider}/${model.id}`)).toContain(
+			`${PROVIDER}/acme-chat`,
+		);
+	} finally {
+		storage.close();
+	}
+});
+
 test("the broker skips configured extensions with --no-extensions but loads --extension files", async () => {
 	using dir = TempDir.createSync("omp-broker-no-ext-");
 	const configured = await writeProviderExtension(dir, CONFIGURED_PROVIDER);
