@@ -5,7 +5,7 @@
 ### Fixed
 
 - Secrets in `/btw` questions and answers now show as their label, as in the main transcript, instead of as math. ([#23972](https://github.com/can1357/oh-my-pi/pull/23972) by [@Xytronix](https://github.com/Xytronix))
-- Secrets in summaries, collab guest prompts, custom message cards, agent messages, tangent reports, and advisor notes now show as their label instead of as math or a raw token.
+- Secrets in summaries, collab guest prompts, custom message cards, agent messages, tangent reports, and advisor notes now show as their label instead of as math or a raw token. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 
