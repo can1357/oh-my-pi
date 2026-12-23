@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { resolveSideTurnCache } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -1065,29 +1066,34 @@ describe("ModelRegistry runtime provider registration", () => {
 		registry.unregisterProvider(provider);
 	});
 
-	test("modelRules override provider rules per model, and unregistering drops them", () => {
-		const provider = "model-rules-provider";
-		const models = ["claude-a", "claude-b", "gemini-a"].map(id => spec(id));
-		const caches = () => models.map(({ id }) => resolveSideTurnCache(registry.find(provider, id)!));
-		register(
-			provider,
-			runtime({
-				models,
-				rules: { "side-turn-cache": "never" },
-				modelRules: {
-					"claude-b": { rules: { "side-turn-cache": "always" } },
-					"*": { optionalRules: { "from-a-newer-omp": true } },
-					"claude-*": { rules: { "side-turn-cache": "never" } },
-					"CLAUDE*": { rules: { "side-turn-cache": "turn-end" } },
-				},
-			}),
-		);
-		expect(caches()).toEqual(["turn-end", "always", "never"]);
+	test("a model's own sideTurnCache and omitMaxOutputTokens beat the provider's rules", () => {
+		const provider = "model-policy-provider";
+		const policies = (target: ModelRegistry) =>
+			getProviderModels(target, provider).map(model => [
+				model.id,
+				resolveSideTurnCache(model),
+				supportsOutputTokenLimit(model),
+			]);
+		const models = [spec("a"), spec("b", { sideTurnCache: "always", omitMaxOutputTokens: false })];
+		const rules = { "side-turn-cache": "never", "omit-max-output-tokens": true };
+		register(provider, runtime({ models, rules }));
+		expect(policies(registry)).toEqual([
+			["a", "never", false],
+			["b", "always", true],
+		]);
+		registry.unregisterProvider(provider);
 
-		registry.unregisterProvider(provider);
-		register(provider, runtime({ models }));
-		expect(caches()).toEqual(["always", "always", "always"]);
-		registry.unregisterProvider(provider);
+		const configured = withConfig({
+			[provider]: {
+				...runtime(),
+				models: [spec("a"), spec("b", { sideTurnCache: "turn-end" })],
+				modelOverrides: { a: { sideTurnCache: "never" } },
+			},
+		});
+		expect(policies(configured)).toEqual([
+			["a", "never", true],
+			["b", "turn-end", true],
+		]);
 	});
 
 	describe("auth-gated discovery and the model cache", () => {
