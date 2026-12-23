@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The background jobs sheet: one tab per job, with facts, command and
- * output, and a live widget for the selected job. A tab can cancel its
- * running job without switching to it.
+ * output, and a live widget for the selected job. A tab can stop its running
+ * job without switching to it; the sheet asks first.
  *
  * Until the user picks a source or a command step, the output follows where
  * the command writes now: `just e2e > e2e.log 2>&1` shows `e2e.log` while
@@ -45,7 +45,8 @@ import { JobWidget } from "../../tools/jobs/widget";
 import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
-import { QuietButton } from "../panels/common";
+import { ActionButton, QuietButton } from "../panels/common";
+import { countRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 
 /** One async job as the session snapshots it. */
 export interface JobsPanelJob {
@@ -180,7 +181,7 @@ function shownOutput(sources: readonly OutputSource[], pin: OutputPin | undefine
 interface JobsView {
 	readonly rows: readonly JobTreeRow<JobsPanelJob>[];
 	readonly jobs: readonly JobsPanelJob[];
-	readonly running: number;
+	readonly running: RunningWork;
 }
 
 /** Background jobs opens in a large centered sheet, named for assistive technology. */
@@ -200,6 +201,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	let held: JobsPanelJob | undefined;
 	const pin = signal<OutputPin | undefined>(undefined);
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
+	/** The job whose stop waits for an answer. */
+	const asked = signal<string | undefined>(undefined);
 
 	const snapshot = computed(() => {
 		props.refresh?.();
@@ -210,13 +213,13 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		const { jobs } = snapshot();
 		const selected = selectedId();
 		const listed = [...jobs.running, ...jobs.recent];
-		let running = jobs.running.length;
 		const current = listed.find(job => job.id === selected);
 		if (current) held = current;
-		else if (held && held.id === selected) {
-			listed.push(held);
-			if (held.status === "running") running++;
-		}
+		else if (held && held.id === selected) listed.push(held);
+		const running = countRunningWork(
+			[],
+			listed.filter(job => job.status === "running"),
+		);
 		const rows = buildJobTree(listed, jobs.agents ?? [], jobs.rootId);
 		const selectable: JobsPanelJob[] = [];
 		for (const row of rows) if (row.kind === "job") selectable.push(row.job);
@@ -241,6 +244,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	});
 
 	const select = (id: string | undefined): void => {
+		asked.set(undefined);
 		if (id === undefined || id === selectedId()) return;
 		if (!view().jobs.some(job => job.id === id)) return;
 		held = undefined;
@@ -255,15 +259,33 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		select(next?.id);
 	};
 
-	const cancel = (id: string | undefined): void => {
-		// An evicted job can stay selected for inspection, but cannot be cancelled.
-		if (id !== undefined && snapshot().jobs.running.some(job => job.id === id)) source.cancel?.(id);
+	/** {@link asked} while that job still runs: a settled or evicted job cannot be stopped. */
+	const asking = computed(() => {
+		const id = asked();
+		return snapshot().jobs.running.some(job => job.id === id) ? id : undefined;
+	});
+
+	const askStop = (id: string | undefined): void => {
+		if (source.cancel) asked.set(id);
+	};
+
+	const stop = (): void => {
+		const id = asking();
+		asked.set(undefined);
+		if (id !== undefined) source.cancel?.(id);
+	};
+
+	const askedTitle = (id: string): string => {
+		const job = view().jobs.find(entry => entry.id === id);
+		return job ? sanitizeDisplaySingleLine(jobTitle(job)) : id;
 	};
 
 	const onAction = (act: string, event: { readonly key: string; readonly value?: unknown }): void => {
 		// The step view's controls arrive as `shell-viz` actions carrying the control's action.
 		if (act === "shell-viz" && typeof event.value === "string") act = event.value;
-		if (act === "close-tab" && typeof event.value === "string") cancel(event.value);
+		if (act === "close-tab" && typeof event.value === "string") askStop(event.value);
+		else if (act === "stop-confirm") stop();
+		else if (act === "stop-cancel") asked.set(undefined);
 		else if (act === "follow") pin.set(undefined);
 		else if (act.startsWith(SOURCE_ACT)) pin.set({ source: act.slice(SOURCE_ACT.length) });
 		else if (act.startsWith(STEP_ACT)) pin.set({ step: act.slice(STEP_ACT.length) });
@@ -272,7 +294,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (matchesSelectCancel(key)) {
-			source.close();
+			if (asking() !== undefined) asked.set(undefined);
+			else source.close();
 			return true;
 		}
 		switch (selectKeyId(key)) {
@@ -285,7 +308,11 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				move(1);
 				return true;
 			case "x":
-				cancel(selectedId());
+				askStop(selectedId());
+				return true;
+			case "enter":
+				if (asking() === undefined) return false;
+				stop();
 				return true;
 		}
 		return false;
@@ -295,6 +322,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		const { now: at } = snapshot();
 		const { rows, jobs, running } = view();
 		const selected = selectedJob();
+		const stopping = asking();
 		const termRows = rows.map((entry): JobsTermRow => {
 			if (entry.kind === "agent")
 				return { kind: "agent", place: entry, label: sanitizeDisplaySingleLine(entry.agent.id) };
@@ -313,6 +341,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
+			confirm: stopping === undefined ? undefined : askedTitle(stopping),
 			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
 		};
 	});
@@ -362,12 +391,31 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			{() => {
 				const job = selectedJob();
 				const output = shown();
+				const id = asking();
 				if (!job || !output) return null;
 				return (
-					<JobDetail job={job} detail={detail()} now={snapshot().now} shown={output} preferences={preferences()} />
+					<JobDetail
+						job={job}
+						detail={detail()}
+						now={snapshot().now}
+						shown={output}
+						preferences={preferences()}
+						stopping={id === undefined ? undefined : askedTitle(id)}
+					/>
 				);
 			}}
 		</col>
+	);
+}
+
+/** The question before a running job is stopped, as `omp ps` asks before a kill. */
+function StopConfirm(props: { readonly title: string }): JSXNode {
+	return (
+		<row key="confirm" role="omp.app.confirm" tone="error" gap="sm" align="center">
+			<text spans={[{ s: "strong", t: `Stop “${props.title}”?` }]} truncate="end" grow={1} shrink={1} />
+			<ActionButton id="stop-cancel" label="Keep running" />
+			<ActionButton id="stop-confirm" label="Stop" tone="error" />
+		</row>
 	);
 }
 
@@ -389,7 +437,7 @@ function jobTab(
 		tone: STATUS_TONE[job.status],
 		aria: `${label}, ${state}, ${age}`,
 		title: [label, job.caption, `${state} · ${job.type} · ${job.id}`].filter(Boolean).join("\n"),
-		close: cancellable && job.status === "running" ? `Cancel job: ${title}` : undefined,
+		close: cancellable && job.status === "running" ? `Stop job: ${title}` : undefined,
 	};
 }
 
@@ -451,6 +499,8 @@ function JobDetail(props: {
 	now: number;
 	shown: ShownOutput;
 	preferences: ShellVizPreferences;
+	/** Title of the job whose stop waits for an answer. */
+	stopping: string | undefined;
 }): JSXNode {
 	const { job, detail, shown } = props;
 	const running = job.status === "running";
@@ -459,6 +509,7 @@ function JobDetail(props: {
 	const presentation = stepPresentation(detail?.trace, props.preferences);
 	return (
 		<col key={stableKey(job.id)} role="omp.jobs.detail">
+			{props.stopping !== undefined && <StopConfirm title={props.stopping} />}
 			{facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
 			{job.type === "task" && (
 				<col key="about" role="omp.jobs.about" gap="xs">

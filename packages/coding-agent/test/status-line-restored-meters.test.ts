@@ -36,7 +36,7 @@ function widget(updatedAt: number, headline: string, values: number[]): JobWidge
 }
 
 describe("jobs badge glance", () => {
-	it("appends the freshest live widget's headline and sparkline after the count", () => {
+	it("appends the freshest live widget's sparkline after the count, without its unlabelled figure", () => {
 		const running = [{ id: "j1", type: "bash", status: "running", label: "j1", startTime: 0 }];
 		const line = statusLine(
 			statusSession({
@@ -51,7 +51,8 @@ describe("jobs badge glance", () => {
 		const facts = line.facts();
 		expect(facts.jobGlance?.updatedAt).toBe(5);
 		const text = statusText(line.settings(), facts);
-		expect(text).toContain("1 new 9 tok/s");
+		expect(text).toContain("1 job");
+		expect(text).not.toContain("9 tok/s");
 		expect(text).toMatch(/[▁▂▃▄▅▆▇█]{3}/);
 	});
 

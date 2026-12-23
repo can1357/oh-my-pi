@@ -279,6 +279,7 @@ import { OAuthManualInputManager } from "./oauth-manual-input";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
 import {
+	countRunningWork,
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
@@ -1008,23 +1009,33 @@ export class InteractiveMode implements InteractiveModeContext {
 		const pills = this.hud.pills;
 		const showAgents = cfgDisplayPinnedAgents.get(this.settings) !== "off";
 		pills.showAgents.set(showAgents);
-		pills.agentsRunning.set(showAgents ? this.#runningSubagentCount : 0);
 		pills.agentsInSession.set(showAgents ? this.#inspectableSubagentCount : 0);
 		this.#syncJobWidgetsListener();
 		const background = new Set<string>();
 		for (const job of this.session.getAsyncJobSnapshot()?.running ?? []) {
 			if (job.agentId === undefined) background.add(job.id);
 		}
-		pills.jobsRunning.set(background.size);
 		pills.jobWidgets.set(this.session.getRunningJobWidgets().filter(entry => background.has(entry.id)));
 		this.statusLine.refreshJobs();
 		this.#syncJobLines();
 	}
-	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
+	/**
+	 * Feed the job lines (the main session's live background jobs that run no agent: an agent's job is its
+	 * card's) and the pills' counts, so a job counts as soon as its line shows.
+	 */
 	#syncJobLines(): void {
 		const manager = this.session.asyncJobManager;
+		const running = this.session.getAsyncJobSnapshot()?.running ?? [];
+		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
+		const work = countRunningWork(getRunningSubagentBadgeAgentIds(registry), running);
+		const pills = this.hud.pills;
+		pills.agentsRunning.set(pills.showAgents.peek() ? work.agents : 0);
+		if (pills.jobsRunning.peek() !== work.jobs) {
+			pills.jobsRunning.set(work.jobs);
+			this.statusLine.refreshJobs();
+		}
 		const jobs: AsyncJob[] = [];
-		for (const entry of this.session.getAsyncJobSnapshot()?.running ?? []) {
+		for (const entry of running) {
 			const job = entry.agentId === undefined ? manager?.getJob(entry.id) : undefined;
 			if (job && !job.foreground) jobs.push(job);
 		}

@@ -1,15 +1,17 @@
 /**
  * The jobs sheet in the terminal (`term.role = "omp.jobs.sheet"`): a heading
- * with the running count, the job tree (`>` marks the selected job), then
- * the selected job's caption or command, its facts on one line, its widget
- * and the tail of the output it shows.
+ * with the running count, the job tree (`>` marks the selected job), the
+ * question before a job is stopped, then the selected job's caption or
+ * command, its facts on one line, its widget and the tail of the output it
+ * shows.
  */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { jobTreeGuide, type JobTreePlace } from "../../../modes/view-model/overlays/job-tree";
+import { describeRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { jobWidgetRows } from "../tools/jobs/widget";
-import { termOf } from "../panels/common";
+import { bindingGlyph, termOf } from "../panels/common";
 
 /** A job or subagent heading in the job tree. */
 export type JobsTermRow = {
@@ -35,10 +37,12 @@ export interface JobsTermDetail {
 /** The sheet's term facts. */
 export type JobsSheetTerm = {
 	readonly role: "omp.jobs.sheet";
-	readonly running: number;
+	readonly running: RunningWork;
 	readonly rows: readonly JobsTermRow[];
 	/** Index of the selected job, not counting headings (-1: none). */
 	readonly selected: number;
+	/** The job whose stop waits for an answer. */
+	readonly confirm?: string;
 	readonly detail?: JobsTermDetail;
 };
 
@@ -55,7 +59,8 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	const term = termOf<JobsSheetTerm>(node);
 	const width = cx.width;
 	const theme = cx.theme;
-	const rows = [truncate(` Background jobs · ${term.running ?? 0} running`, width)];
+	const running = term.running && describeRunningWork(term.running);
+	const rows = [truncate(` Background jobs · ${running ?? "none"} running`, width)];
 	const entries = term.rows ?? [];
 	if (entries.length === 0) {
 		rows.push(truncate(" No background jobs", width));
@@ -70,6 +75,12 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 		}
 		const marker = jobIndex++ === term.selected ? "> " : "  ";
 		rows.push(truncate(`${marker}${guide}${entry.status}  ${entry.type} ${entry.age}  ${entry.label}`, width));
+	}
+	if (term.confirm !== undefined) {
+		const stop = bindingGlyph("tui.select.confirm", "enter");
+		const keep = bindingGlyph("tui.select.cancel", "escape");
+		rows.push(truncate(theme.fg("warning", ` Stop “${term.confirm}”?`), width));
+		rows.push(truncate(theme.fg("dim", ` ${stop} stop · ${keep} keep running`), width));
 	}
 	const detail = term.detail;
 	if (!detail) return { rows };

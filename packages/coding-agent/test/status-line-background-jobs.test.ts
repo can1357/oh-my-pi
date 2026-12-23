@@ -1,6 +1,6 @@
 /**
  * The status line's background-job badge: running jobs beside the running
- * subagents, a task job counted once its subagent is not yet registered.
+ * subagents, a task job counted as its agent.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import type { AsyncJobType } from "@oh-my-pi/pi-coding-agent/async";
@@ -22,10 +22,10 @@ describe("status-line background-job badge", () => {
 			expected: { subagents: 1, jobs: 2 },
 		},
 		{
-			name: "counts queued task jobs before their subagent is registered",
+			name: "counts a queued task job as its agent before that is registered",
 			jobs: ["task"],
 			subagents: [],
-			expected: { subagents: 0, jobs: 1 },
+			expected: { subagents: 1, jobs: 0 },
 		},
 	])("$name", ({ jobs, subagents, expected }) => {
 		const running = jobs.map((type, index) => ({

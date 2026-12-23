@@ -47,6 +47,7 @@ import {
 	type CodexResetUsageSnapshot,
 	detectCodexResetFireworks,
 } from "../view-model/overlays/codex-reset-fireworks";
+import { countRunningWork } from "../view-model/overlays/running-subagent-badge";
 import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
@@ -88,7 +89,15 @@ type StatusSession = AgentViewSession & StatusSessionExtras;
 
 type SessionFacts = Omit<
 	StatusFacts,
-	"context" | "compaction" | "tokensPerSecond" | "promptCache" | "jobs" | "jobGlance" | "speculation" | "slowModeLabel"
+	| "context"
+	| "compaction"
+	| "tokensPerSecond"
+	| "promptCache"
+	| "subagents"
+	| "jobs"
+	| "jobGlance"
+	| "speculation"
+	| "slowModeLabel"
 >;
 
 /** One viewed session's active-processing meter. */
@@ -222,18 +231,17 @@ export class SessionStatusLine implements StatusLineModel {
 
 	readonly #sessionFacts = computed(() => this.#buildSessionFacts());
 	readonly #context = computed((previous: StatusFacts["context"] | undefined) => this.#readContext(previous));
-	readonly #jobs = computed((previous: Pick<StatusFacts, "jobs" | "jobGlance"> | undefined) => {
+	readonly #jobs = computed((previous: Pick<StatusFacts, "subagents" | "jobs" | "jobGlance"> | undefined) => {
 		this.#revision();
 		this.#toolRevision();
-		const subagents = this.#subagents();
-		let jobs = 0;
-		for (const job of this.#session.getAsyncJobSnapshot({ recentLimit: 0 })?.running ?? []) {
-			if (job.type !== "task" || job.agentId === undefined || !subagents.has(job.agentId)) jobs++;
-		}
+		const { agents: subagents, jobs } = countRunningWork(
+			this.#subagents(),
+			this.#session.getAsyncJobSnapshot({ recentLimit: 0 })?.running ?? [],
+		);
 		const jobGlance = jobs > 0 ? latestJobWidget(this.#session.getRunningJobWidgets?.() ?? [])?.view : undefined;
-		return previous?.jobs === jobs && previous.jobGlance === jobGlance
+		return previous?.subagents === subagents && previous.jobs === jobs && previous.jobGlance === jobGlance
 			? previous
-			: { jobs, ...(jobGlance ? { jobGlance } : {}) };
+			: { subagents, jobs, ...(jobGlance ? { jobGlance } : {}) };
 	});
 	// A long tool wait can cross a quota TTL or the active account's usage-limit reset.
 	readonly #accountLabel = computed(() => {
@@ -739,7 +747,6 @@ export class SessionStatusLine implements StatusLineModel {
 		const thinkingLevel = session.state.thinkingLevel;
 		const sessionManager = session.sessionManager;
 		const forkBaseline = sessionManager.getForkBaseline();
-		const subagents = this.#subagents();
 		const turnStartedAt = this.#meter().since;
 		const activeMs = this.activeMs(now);
 		this.#syncPricingTimer(segments.includes("cost") ? model?.cost : undefined, now);
@@ -824,7 +831,6 @@ export class SessionStatusLine implements StatusLineModel {
 			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),
 			...(modes.stream ? { stream: modes.stream } : {}),
 			...(modes.recording ? { recording: true } : {}),
-			subagents: subagents.size,
 			activeMs,
 			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),

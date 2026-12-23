@@ -15,6 +15,7 @@ import type { AgentSessionEvent } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
+import { AgentRegistry } from "../../registry/agent-registry";
 import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
 import { describeFallbackApplied } from "../../session/retry-fallback-reason";
@@ -86,6 +87,13 @@ import {
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
+import {
+	countRunningWork,
+	describeRunningWork,
+	getRunningSubagentBadgeAgentIds,
+	getRunningSubagentBadgeRegistry,
+	type RunningWork,
+} from "../view-model/overlays/running-subagent-badge";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
@@ -274,7 +282,7 @@ function workingIntentLabel(intent: unknown): string | undefined {
 	return typeof intent === "string" ? normalizeIntent(toolIntentLabel(intent)) : undefined;
 }
 
-/** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
+/** Advisors the review wait names before collapsing the rest to `+N`. */
 const ASYNC_WAIT_LISTED_IDS = 3;
 
 function describeWaitedIds(ids: readonly string[], noun: string): string | undefined {
@@ -290,12 +298,8 @@ function describeWaitedIds(ids: readonly string[], noun: string): string | undef
  * jobs, child agents, queued results or peer messages); short enough for a
  * narrow terminal.
  */
-function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
-	const parts = [
-		describeWaitedIds(sources?.jobs ?? [], "background job"),
-		describeWaitedIds(sources?.agents ?? [], "agent"),
-	].filter(part => part !== undefined);
-	if (parts.length > 0) return `Waiting for ${parts.join("; ")}`;
+function formatAsyncWaitLabel(sources: WakeSources | undefined, running: string | undefined): string {
+	if (running && sources && sources.jobs.length + sources.agents.length > 0) return `Waiting for ${running}`;
 	return sources?.queued ? "Delivering queued results" : "Waiting for background work";
 }
 
@@ -3261,12 +3265,8 @@ export class EventController {
 		}
 		if (stoppedWaiting) {
 			await this.#finishAgentEnd(event, { interrupted: true });
-			const running = this.ctx.session.getAsyncJobSnapshot()?.running.length ?? 0;
-			if (running > 0) {
-				this.ctx.showStatus(
-					`Stopped waiting · ${running} background ${running === 1 ? "job" : "jobs"} still running (/jobs)`,
-				);
-			}
+			const running = describeRunningWork(this.#runningWork());
+			if (running) this.ctx.showStatus(`Stopped waiting · ${running} still running (/jobs)`);
 		} else {
 			await this.#finishAgentEnd(event);
 		}
@@ -3278,8 +3278,8 @@ export class EventController {
 
 	/**
 	 * When the main session's run is paused waiting only on outside sources, the
-	 * working row says so and names the jobs and child agents, instead of
-	 * repeating the last tool call's intent. The label is live, so a job
+	 * working row says so and counts the running agents and jobs as the pills
+	 * do, instead of repeating the last tool call's intent. The label is live, so a job
 	 * cancelled without a wake (`/jobs kill`) leaves the row at once. Shown
 	 * when the run yields into the wait (its `agent_pause`, a focus return), and
 	 * again by {@link restoreWaitLabel}; the next loop or the run's `agent_end`
@@ -3290,7 +3290,18 @@ export class EventController {
 		if (this.ctx.viewSession !== session || !this.isAwaitingAsyncWork()) return;
 		this.#waitPhase = "async";
 		this.ctx.ensureWorkingRow();
-		this.ctx.setWorkingMessage(() => formatAsyncWaitLabel(session.wakeSources));
+		this.ctx.setWorkingMessage(() =>
+			formatAsyncWaitLabel(session.wakeSources, describeRunningWork(this.#runningWork())),
+		);
+	}
+
+	/** The main session's running agents and jobs. */
+	#runningWork(): RunningWork {
+		const registry = getRunningSubagentBadgeRegistry(this.ctx.collabGuest, AgentRegistry.global());
+		return countRunningWork(
+			getRunningSubagentBadgeAgentIds(registry),
+			this.ctx.session.getAsyncJobSnapshot({ recentLimit: 0 })?.running ?? [],
+		);
 	}
 
 	/**

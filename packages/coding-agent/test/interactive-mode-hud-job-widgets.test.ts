@@ -81,7 +81,7 @@ describe("InteractiveMode HUD pills", () => {
 		);
 	};
 
-	it("shows the freshest headline and a mini spark, lists every widget in the title and stacks them in a hover card", () => {
+	it("draws a mini spark and no unlabelled figure, lists every widget in the title and stacks them in a hover card", () => {
 		spyOn(h.session, "getAsyncJobSnapshot").mockReturnValue(running("bg_1", "bg_2"));
 		spyOn(h.session, "getRunningJobWidgets").mockReturnValue([
 			{ id: "bg_1", type: "bash", view: evalRun },
@@ -89,11 +89,8 @@ describe("InteractiveMode HUD pills", () => {
 		]);
 
 		const segment = jobsSegment()!;
-		const glance = nodes(segment).find(node => prop(node, "role") === "omp.hud.glance");
-		expect(prop(glance, "spans")).toEqual([
-			{ t: "186 tok/s", s: "num strong" },
-			{ t: " ▲ 15%", s: "success" },
-		]);
+		const texts = nodes(segment).filter(node => node.k === "text");
+		expect(texts.map(node => prop(node, "spans"))).toEqual([[{ t: "2 jobs", s: "num" }]]);
 		const spark = nodes(segment).find(node => node.k === "chart");
 		expect(spark?.p).toMatchObject({ kind: "spark", min: 0, max: 220 });
 		expect(prop(spark, "series")).toHaveLength(16);
@@ -119,8 +116,6 @@ describe("InteractiveMode HUD pills", () => {
 		entries = [{ id: "bg_1", type: "bash", view: { ...decode, headline: { text: "171 tok/s" } } }];
 
 		const next = jobsSegment()!;
-		const glance = nodes(next).find(node => prop(node, "role") === "omp.hud.glance");
-		expect(prop(glance, "spans")).toEqual([{ t: "171 tok/s", s: "num strong" }]);
 		expect(prop(next, "title")).toBe("1 job running  /jobs\nbg_1  loadtest · decode — 171 tok/s");
 	});
 

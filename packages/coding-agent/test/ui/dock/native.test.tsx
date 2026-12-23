@@ -669,14 +669,31 @@ describe("HUD pills", () => {
 						key: "running",
 						p: { align: "center", role: "omp.hud.pill" },
 						c: [
-							segment("agents", "2 agents running", "←←", "users", "accent", "2"),
-							segment("jobs", "1 job running", "/jobs", "job", "warning", "1"),
+							segment("agents", "2 agents running", "←←", "users", "accent", "2 agents"),
+							segment("jobs", "1 job running", "/jobs", "job", "warning", "1 job"),
 						],
 					},
 				],
 			},
 			described(() => <HudPills model={model} />),
 		);
+	});
+	test("the agents part opens the agent list, the jobs part the job window", () => {
+		const model = new HudPillsModel();
+		const opened: string[] = [];
+		model.agentsRunning.set(3);
+		model.jobsRunning.set(6);
+		model.onOpenAgents = () => void opened.push("agents");
+		model.onOpenJobs = () => void opened.push("jobs");
+		createRoot(dispose => {
+			const root = resolveChildren(<HudPills model={model} />)()[0]!;
+			for (const segment of root.children()[0]!.children()) {
+				const { click } = (segment.props() as { actions: { click: string } }).actions;
+				root.handlers.onAction?.(click, { type: "action", key: "", act: click, mods: [] });
+			}
+			dispose();
+		});
+		expect(opened).toEqual(["agents", "jobs"]);
 	});
 	test("idle agents keep a muted icon; nothing running hides the row; a tray host hides it", () => {
 		const model = new HudPillsModel();
