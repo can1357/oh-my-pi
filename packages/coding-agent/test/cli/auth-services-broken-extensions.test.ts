@@ -192,6 +192,12 @@ test.each([
 	}
 });
 
+test("the gateway serves a declared model whose optional fields are null", async () => {
+	const nulls = `{ ${ACME}, models: [{ id: "chat", name: null, baseUrl: null, input: null, cost: null }], fetchDynamicModels: async () => [] }`;
+	const extension = await writeExtension(dir.join("nulls.ts"), "acme-nulls", nulls);
+	expect(await gatewayModels([extension])).toContain("acme-nulls/chat");
+});
+
 test("the broker skips an extension provider registered without a config and loads the rest", async () => {
 	const invalid = await writeExtension(dir.join("invalid.ts"), "acme-invalid", "undefined");
 	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);

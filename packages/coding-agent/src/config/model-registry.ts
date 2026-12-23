@@ -616,7 +616,8 @@ function declaredModelOverlays(
 			config.compat,
 			undefined,
 			config.remoteCompaction,
-			modelDef as CustomModelDefinitionLike,
+			// A null name (from an untyped extension) falls back to the id, also over a discovered row.
+			{ ...modelDef, name: modelDef.name ?? undefined } as CustomModelDefinitionLike,
 			resolveProviderEndpointType(providerName, config, detectedType),
 		);
 		if (!overlay) throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
@@ -648,8 +649,12 @@ function checkModelsBuild(
 		for (const overlay of overlays) {
 			let existing = bundled.get(overlay.id);
 			if (!existing) {
-				const { name = overlay.id, input = ["text"], cost = NO_COST } = overlay;
-				existing = finalizeCustomModel({ ...overlay, name, input, cost }, { useDefaults: false });
+				const defaults = {
+					name: overlay.name ?? overlay.id,
+					input: overlay.input ?? ["text"],
+					cost: overlay.cost ?? NO_COST,
+				};
+				existing = finalizeCustomModel({ ...overlay, ...defaults }, { useDefaults: false });
 				// Only a discovered row of the same id would make this definition a replacement.
 				if (bundled.size === 0 && !fetchDynamicModels) continue;
 			}
