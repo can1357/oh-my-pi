@@ -3566,6 +3566,32 @@ async function driveSessionToResult(
 	};
 }
 
+/** Per agent id, settles when every turn that ended so far has published its result; see {@link reservePublication}. */
+const publications = new Map<string, Promise<void>>();
+
+/** An ended turn's place in its agent's publication order: await `earlier` before finalizing, `release` after. */
+interface PublicationSlot {
+	/** Settles once every earlier turn of the agent has published; absent when none is pending. */
+	earlier: Promise<void> | undefined;
+	release(): void;
+}
+
+/**
+ * Take the next place in agent `id`'s publication order, synchronously as a turn ends. The initial run, wake
+ * turns and follow-up turns all finalize in the order they ended, so a slow proof check of an older turn cannot
+ * publish over the result of a newer turn that settled in the meantime.
+ */
+function reservePublication(id: string): PublicationSlot {
+	const earlier = publications.get(id);
+	const own = Promise.withResolvers<void>();
+	const tail = earlier ? earlier.then(() => own.promise) : own.promise;
+	publications.set(id, tail);
+	void tail.then(() => {
+		if (publications.get(id) === tail) publications.delete(id);
+	});
+	return { earlier, release: () => own.resolve() };
+}
+
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
 	/**
@@ -4276,9 +4302,6 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 	const maxRuntimeMs = options.maxRuntimeMs ?? 0;
 	const softRequestBudget = options.softRequestBudget ?? 0;
 	const softRequestBudgetNotice = options.softRequestBudgetNotice ?? softRequestBudget > 0;
-	// Each turn finalizes after the one before it: a slow proof check of an older turn must not
-	// publish over the result of a newer turn that settled in the meantime.
-	let finalizing: Promise<void> = Promise.resolve();
 	session.setIrcWakeTurnObserver(records => {
 		// Autonomous IRC wake turns reuse the session's YieldTool just like
 		// runSubagentFollowUpTurn; clear the prior run's incremental-section flag
@@ -4468,10 +4491,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const abortReason = aborted ? turnMonitor.resolveAbortReasonText() : undefined;
 			let result: SingleResult | undefined;
 			let finalizeError: unknown;
-			const previous = finalizing;
-			const finalized = Promise.withResolvers<void>();
-			finalizing = finalized.promise;
-			await previous;
+			const publication = reservePublication(id);
+			await publication.earlier;
 			try {
 				result = await finalizeRunResult({
 					monitor: turnMonitor,
@@ -4615,7 +4636,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					});
 				} finally {
 					relay.resolve();
-					finalized.resolve();
+					publication.release();
 				}
 			}
 		};
@@ -4959,6 +4980,7 @@ async function driveFollowUpTurn(
 	const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 	let outcome: DriveOutcome | undefined;
 	let releaseIrcWakes: (() => void) | undefined;
+	let publication: PublicationSlot | undefined;
 	try {
 		let attemptUnsubscribe: (() => void) | undefined;
 		try {
@@ -5021,6 +5043,8 @@ async function driveFollowUpTurn(
 			monitor.finish();
 		}
 
+		publication = reservePublication(id);
+		await publication.earlier;
 		const result = await finalizeRunResult({
 			monitor,
 			done: { ...outcome, abortReason: outcome.abortReasonText, durationMs: Date.now() - startTime },
@@ -5047,6 +5071,7 @@ async function driveFollowUpTurn(
 		lifecycle.markSettled();
 		return result;
 	} finally {
+		publication?.release();
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || outcome?.aborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
 		lifecycle.emitFallbackSettled(fallbackStatus, monitor.progress.description);
@@ -5811,6 +5836,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
 	let lateCleanupsSettled: Promise<void> | undefined;
 	let lifecycle: StartedSubagentLifecycle | undefined;
+	/** Taken before wake turns are observed: one may end while this run still cleans up or checks its report. */
+	let publication: PublicationSlot | undefined;
 	let runAborted = false;
 
 	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
@@ -6693,6 +6720,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (session) {
 				monitor.captureSalvage(session);
 				if (options.keepAlive !== false) {
+					publication = reservePublication(id);
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
 				await finalizeSubagentLifecycle({
@@ -6785,6 +6813,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		runAborted = Boolean(done.aborted);
 		monitor.finish();
 
+		await publication?.earlier;
 		const result = await finalizeRunResult({
 			monitor,
 			done,
@@ -6814,6 +6843,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		return result;
 	} finally {
 		driver.publishing = false;
+		publication?.release();
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || runAborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
 		lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
