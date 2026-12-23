@@ -1,8 +1,8 @@
 /**
  * `OMP_DAEMON_IDLE_GRACE_MS` is the daemon's idle-exit wait after its last client
- * disconnects: `0` exits at once, negative / non-numeric values fall back to the
- * 3 s default, and a long grace (including one past `setTimeout`'s 32-bit limit)
- * does not collapse into a near-instant exit.
+ * disconnects: `-1` exits at once, `0` / other negative / non-numeric values fall
+ * back to the 3 s default, and a long grace (including one past `setTimeout`'s
+ * 32-bit limit) does not collapse into a near-instant exit.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -28,12 +28,12 @@ async function startDaemon(env: Record<string, string>): Promise<{ daemon: TestD
 }
 
 describe("daemon idle grace from env", () => {
-	it("parses OMP_DAEMON_IDLE_GRACE_MS as a JavaScript number, honoring 0 and falling back on blank, negative, non-finite, or non-numeric values", () => {
+	it("parses OMP_DAEMON_IDLE_GRACE_MS as a JavaScript number, honoring -1 as 0 and falling back on 0, other negatives, blank, non-finite, or non-numeric values", () => {
 		const saved = process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
 		try {
 			for (const [value, expected] of [
-				["0", 0],
-				["-0", 0],
+				["-1", 0],
+				[" -1 ", 0],
 				["1", 1],
 				["3000", 3000],
 				["2.5", 2.5],
@@ -45,7 +45,7 @@ describe("daemon idle grace from env", () => {
 				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
 				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(expected);
 			}
-			for (const value of ["-1", "5s", "abc", "", "   ", "Infinity", "-Infinity", "NaN"]) {
+			for (const value of ["0", "-0", "-2", "5s", "abc", "", "   ", "Infinity", "-Infinity", "NaN"]) {
 				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
 				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(DEFAULT_GRACE_MS);
 			}
@@ -57,16 +57,16 @@ describe("daemon idle grace from env", () => {
 		}
 	});
 
-	it("exits at once when OMP_DAEMON_IDLE_GRACE_MS is 0", async () => {
-		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "0" });
+	it("exits at once when OMP_DAEMON_IDLE_GRACE_MS is -1", async () => {
+		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "-1" });
 		await conn.close();
-		// The shutdown clears the lock on exit; a 0 grace must not linger for the 3 s default.
-		await until(() => (d.running ? undefined : true), "daemon to exit with a 0 idle grace", 3_000);
+		// The shutdown clears the lock on exit; -1 disables the 3 s default grace.
+		await until(() => (d.running ? undefined : true), "daemon to exit with -1 idle grace", 3_000);
 		expect(d.running).toBe(false);
 	}, 30_000);
 
-	it("waits the 3 s default after the last client leaves when the grace is -1", async () => {
-		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "-1" });
+	it("waits the 3 s default after the last client leaves when the grace is 0", async () => {
+		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "0" });
 		await conn.close();
 		await Bun.sleep(1_200);
 		expect(d.running).toBe(true);
@@ -103,8 +103,8 @@ describe("daemon idle grace from env", () => {
 		expect(d.running).toBe(true);
 	}, 30_000);
 
-	it("keeps the startup wait when an unauthenticated socket closes before sending hello with a 0 grace", async () => {
-		const started = await TestDaemon.startRaw({ env: { [DAEMON_IDLE_EXIT_GRACE_ENV]: "0" } });
+	it("keeps the startup wait when an unauthenticated socket closes before sending hello with a -1 grace", async () => {
+		const started = await TestDaemon.startRaw({ env: { [DAEMON_IDLE_EXIT_GRACE_ENV]: "-1" } });
 		daemon = started.daemon;
 		started.raw.destroy();
 		await Bun.sleep(1_000);
