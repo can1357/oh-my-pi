@@ -90,7 +90,7 @@ export interface TaskModelInfo {
 	readonly model: Model | undefined;
 	/** `modelRoles.task` names this model. */
 	readonly isDefault: boolean;
-	/** Chat roles whose values grant it; empty means a per-call pick is refused. Globs aren't resolved. */
+	/** Chat roles whose values grant it; when empty, only an agent's or the parent's model can grant it. Globs aren't resolved. */
 	readonly grantedBy: readonly string[];
 	/**
 	 * Whether dispatch can admit a per-call pick through this entry. The allowlist matches entries
@@ -759,10 +759,10 @@ export class ModelHubState {
 	 */
 	taskFootnote(): string {
 		const taskModels = this.source.taskModels;
-		if ((taskModels?.allow.length ?? 0) > 0) return "Per-call picks need a listed model a role grants";
+		if ((taskModels?.allow.length ?? 0) > 0) return "Picks also need a role, agent or parent grant";
 		return (taskModels?.liveAllow.length ?? 0) > 0
 			? "Empty here; the project's list still narrows picks"
-			: "Empty: picks may use any model a chat role grants";
+			: "Empty: any model a role, agent or parent grants";
 	}
 
 	/** A fallback entry's model, explicit effort and routing; undefined for wildcards and unknown models. */

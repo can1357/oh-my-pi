@@ -1553,6 +1553,13 @@ describe("ModelHub", () => {
 			return { root, settings };
 		}
 
+		test.each([[["openai/gpt-5.6"]], [[]]])("the footnote names every grant source for the list %j", allow => {
+			const settings = Settings.isolated({ "task.perCallModel": "on", "task.perCallModelAllow": allow });
+			withTaskState(settings, [GPT_55, GPT_56], state => {
+				expect(state.taskFootnote()).toContain("role, agent or parent");
+			});
+		});
+
 		test("an empty Global list says the project list still narrows per-call picks", async () => {
 			const { root, settings } = await withProjectList([], ["openai/gpt-5.6"]);
 			await using _ = root;
