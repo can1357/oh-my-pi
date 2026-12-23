@@ -148,6 +148,31 @@ const rows: Array<[string, boolean, Row?]> = [
 		{ settings: { modelRoles: { review: "mock/other", smol: "mock/target" }, ...allow("@review") } },
 	],
 	["allowlist entry for an unconfigured role admits nothing", false, review("mock/target", allow("@smol"))],
+	[
+		"allowlist entry for an alias role admits the aliased role's model",
+		true,
+		{ settings: { modelRoles: { review: "@smol", smol: "mock/target" }, ...allow("@review") } },
+	],
+	[
+		"allowlist entry for an alias role excludes models outside the aliased role",
+		false,
+		{ settings: { modelRoles: { review: "@smol", smol: "mock/other", slow: "mock/target" }, ...allow("@review") } },
+	],
+	[
+		"allowlist entry for an alias role does not borrow the default role's model",
+		false,
+		{ settings: { modelRoles: { review: "@default", default: "mock/target" }, ...allow("@review") } },
+	],
+	[
+		"allowlist entry for the default role admits its own model",
+		true,
+		{ settings: { modelRoles: { default: "mock/target" }, ...allow("@default") } },
+	],
+	[
+		"allowlist entry for a role in an alias cycle keeps the cycle's concrete model",
+		true,
+		{ settings: { modelRoles: { review: "@smol", smol: "@review, mock/target" }, ...allow("@review") } },
+	],
 	["allowlist glob entry", true, review("mock/target", allow("mock/t*"))],
 	["allowlist `?` matches one character", true, review("mock/target", allow("mock/t*g?t"))],
 	["allowlist `?` never matches an empty run", false, review("mock/target", allow("mock/targe?t"))],
@@ -523,6 +548,24 @@ describe("per-call model grants", () => {
 		});
 		expect(approved(literal, { settings, agentName: "worker" }, modelRegistry)).toBe(false);
 		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).toEqual([]);
+	});
+
+	it.each([
+		{ name: "with a registry", modelRegistry: registry },
+		{ name: "without a registry", modelRegistry: undefined },
+	])("advertises what an allowlisted alias role admits $name", ({ modelRegistry }) => {
+		const settings = Settings.isolated({
+			modelRoles: { review: "@smol:low", smol: "mock/target:high", slow: "mock/other" },
+			"task.perCallModelAllow": ["@review"],
+		});
+		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry)).toEqual({
+			roles: [{ role: "smol", patterns: ["mock/target:high"] }],
+			allowlist: ["@review"],
+			parentModelWithheld: false,
+		});
+		// A project glob must overlap the alias role's models, not the alias text.
+		const narrowed = settings.overlay({ "task.perCallModelAllow": ["mock/t*"] }, { derived: true });
+		expect(getPerCallModelAdvertisement(narrowed, undefined, modelRegistry).allowlist).toEqual(["@review"]);
 	});
 
 	it("never expands a glob-valued allowlisted role, even with an independent literal grant", () => {

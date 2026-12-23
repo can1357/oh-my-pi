@@ -987,6 +987,18 @@ describe("per-call model preflight", () => {
 		expect(policy.modelOverride).toEqual(["mock/target:low"]);
 	});
 
+	it("runs an alias role that task.perCallModelAllow names", async () => {
+		const policy = await resolvePerCall(
+			pick("@review", {
+				config: {
+					modelRoles: { review: "@smol", smol: "mock/target" },
+					"task.perCallModelAllow": ["@review"],
+				},
+			}),
+		);
+		expect(policy.modelOverride).toEqual(["mock/target"]);
+	});
+
 	it("skips an unavailable literal candidate instead of running its base model at that level", async () => {
 		mockDiscovery();
 		const worker = createMockModel({ id: "worker", reasoning: true });

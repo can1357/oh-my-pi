@@ -18,7 +18,6 @@ import {
 	resolveExplicitModelRole,
 	getModelMatchPreferences,
 	formatModelStringWithRouting,
-	normalizeModelPatternList,
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
@@ -108,6 +107,7 @@ import {
 } from "./settings";
 import {
 	assertPerCallModelApproved,
+	configuredRoleSources,
 	parentModelGrantPattern,
 	PerCallModelError,
 	type PerCallModelGrants,
@@ -446,25 +446,6 @@ interface PerCallModelSelection {
 	role?: string;
 	/** Registry built for role resolution when the session had none; the child must run against the same catalog. */
 	modelRegistry?: ModelRegistry;
-}
-
-/**
- * The non-glob model values a role is configured with. An alias is followed only to another configured
- * chat role: `modelRoles.default` and built-in defaults are borrowed values, not this role's own.
- */
-function configuredRoleSources(role: string, settings: Settings, visited: ReadonlySet<string> = new Set()): string[] {
-	if (role === "default" || isKindRole(role) || visited.has(role)) return [];
-	const seen = new Set(visited).add(role);
-	return normalizeModelPatternList(settings.getModelRole(role)).flatMap(pattern => {
-		const alias = resolveExplicitModelRole(pattern, settings);
-		if (alias === undefined) {
-			const bare = pattern.toLowerCase();
-			return bare === "default" || bare === "inherit" || /[*?]/.test(pattern) ? [] : [pattern];
-		}
-		const sources = configuredRoleSources(alias, settings, seen);
-		const { level } = splitThinkingSuffix(pattern, 0, MAX_THINKING_SUFFIX_OPTIONS);
-		return level ? sources.map(source => `${source}:${level}`) : sources;
-	});
 }
 
 /**

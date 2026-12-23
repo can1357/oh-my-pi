@@ -152,6 +152,31 @@ function modelGrantPatterns(source: string | string[] | undefined, settings: Set
 	return [...patterns];
 }
 
+/**
+ * The non-glob model values a role is configured with, shared by `@role` selectors and allowlist entries.
+ * An alias is followed only to another configured chat role: `modelRoles.default` and built-in defaults
+ * are borrowed values, not this role's own.
+ */
+export function configuredRoleSources(
+	role: string,
+	settings: Settings,
+	visited: ReadonlySet<string> = new Set(),
+): string[] {
+	if (isKindRole(role) || visited.has(role)) return [];
+	const seen = new Set(visited).add(role);
+	return normalizeModelPatternList(settings.getModelRole(role)).flatMap(pattern => {
+		const alias = resolveExplicitModelRole(pattern, settings);
+		if (alias === undefined) {
+			const bare = pattern.toLowerCase();
+			return bare === "default" || bare === "inherit" || /[*?]/.test(pattern) ? [] : [pattern];
+		}
+		if (alias === "default") return [];
+		const sources = configuredRoleSources(alias, settings, seen);
+		const { level } = splitThinkingSuffix(pattern, 0, MAX_THINKING_SUFFIX_OPTIONS);
+		return level ? sources.map(source => `${source}:${level}`) : sources;
+	});
+}
+
 function configuredRoleGrantPatterns(settings: Settings): PerCallModelAdvertisement["roles"] {
 	return Object.entries(settings.getModelRoles()).flatMap(([role, value]) => {
 		if (isKindRole(role)) return [];
@@ -190,12 +215,7 @@ function allowlistAdmitsIdentity(
 			const selector = entry.trim();
 			const role = selector.startsWith("@") ? resolveExplicitModelRole(selector, authority) : undefined;
 			if (role !== undefined) {
-				return (
-					!isKindRole(role) &&
-					modelGrantPatterns(authority.getModelRole(role), authority).some(
-						pattern => grantPatternIdentity(pattern, resolution) === identity,
-					)
-				);
+				return configuredRoleAdmits(role, authority, resolution, admitted => admitted === identity);
 			}
 			return selector === identity || (/[*?]/.test(selector) && globAdmitsIdentity(selector, identity));
 		})
@@ -244,6 +264,27 @@ function grantPatternIdentity(pattern: string, resolution?: GrantResolution): st
 	return resolved && formatModelStringWithRouting(resolved);
 }
 
+/** Whether an allowlisted role names a model `admits` accepts, following the same aliases as an `@role` selector. */
+function configuredRoleAdmits(
+	role: string,
+	authority: Settings,
+	resolution: GrantResolution | undefined,
+	admits: (identity: string) => boolean,
+): boolean {
+	return configuredRoleSources(role, authority).some(pattern => {
+		let identity = grantPatternIdentity(pattern, resolution);
+		while (identity !== undefined) {
+			if (admits(identity)) return true;
+			if (resolution) return false;
+			// Without a catalog, an alias level stacked on the value's own level leaves one suffix per split.
+			const base = grantPatternIdentity(identity);
+			if (base === identity) return false;
+			identity = base;
+		}
+		return false;
+	});
+}
+
 /** Whether a configured allowlist selector can survive the other narrowing layer. */
 function allowlistSelectorAdmitted(
 	selector: string,
@@ -253,12 +294,8 @@ function allowlistSelectorAdmitted(
 ): boolean {
 	const role = selector.startsWith("@") ? resolveExplicitModelRole(selector, authority) : undefined;
 	if (role !== undefined) {
-		return (
-			!isKindRole(role) &&
-			modelGrantPatterns(authority.getModelRole(role), authority).some(pattern => {
-				const identity = grantPatternIdentity(pattern, resolution);
-				return identity !== undefined && allowlistsAdmitIdentity(allowlists, identity, authority, resolution);
-			})
+		return configuredRoleAdmits(role, authority, resolution, identity =>
+			allowlistsAdmitIdentity(allowlists, identity, authority, resolution),
 		);
 	}
 	if (!/[*?]/.test(selector)) return allowlistsAdmitIdentity(allowlists, selector, authority, resolution);
@@ -269,12 +306,8 @@ function allowlistSelectorAdmitted(
 				const other = entry.trim();
 				const otherRole = other.startsWith("@") ? resolveExplicitModelRole(other, authority) : undefined;
 				if (otherRole !== undefined) {
-					return (
-						!isKindRole(otherRole) &&
-						modelGrantPatterns(authority.getModelRole(otherRole), authority).some(pattern => {
-							const identity = grantPatternIdentity(pattern, resolution);
-							return identity !== undefined && globAdmitsIdentity(selector, identity);
-						})
+					return configuredRoleAdmits(otherRole, authority, resolution, identity =>
+						globAdmitsIdentity(selector, identity),
 					);
 				}
 				if (!/[*?]/.test(other)) return globAdmitsIdentity(selector, other);
