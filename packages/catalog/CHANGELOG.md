@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.11] - 2026-12-23
+
 ### Added
 
 - Added the `side-turn-cache` compatibility axis (`"always"`, `"turn-end"`, or `"never"`) to declare whether forked side turns share the live conversation's prompt cache, defaulting `antigravity-acp` to `"turn-end"` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).

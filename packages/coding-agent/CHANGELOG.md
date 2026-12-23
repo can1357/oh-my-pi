@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.11] - 2026-12-23
+
 ### Added
 
 - Threshold handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23948](https://github.com/can1357/oh-my-pi/issues/23948)).
