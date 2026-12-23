@@ -48,6 +48,8 @@ export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
 	bound?: LedgerCheckpoint;
+	/** Owning omp session id recorded when the ledger was written; only that session may resume in place. */
+	ownerSessionId?: string;
 }
 
 /** New user-side input for agy. */
