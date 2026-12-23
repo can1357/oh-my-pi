@@ -134,20 +134,20 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 }
 
 /**
- * The status words of a line's or scatter's rows that place no point (`beta: OOM`), after the names of the series they
- * stand in where other series of the row do not share them (`beta: Latency OOM`); bars print theirs in their own rows
- * ({@link textChartProps}).
+ * The status words of a line's or scatter's rows that place no point (`beta: OOM`), after the names of the measures they
+ * stand in where the row's other measures, a scatter's x among them, do not share them (`beta: Latency OOM`); bars print
+ * theirs in their own rows ({@link textChartProps}).
  */
 function unplottedNotes({ kind, series, categories, x }: ChartSpec): string {
 	if (kind !== "line" && kind !== "scatter") return "";
+	const measures = x?.notes ? [{ name: x.name, notes: x.notes }, ...series] : series;
 	return categories
 		.flatMap((name, at) => {
-			const xNote = x?.notes?.[at];
-			const notes = xNote ? [xNote] : [];
-			for (const [note, entries] of Map.groupBy(series, entry => entry.notes[at])) {
-				if (!note || note === xNote) continue;
+			const notes: string[] = [];
+			for (const [note, entries] of Map.groupBy(measures, entry => entry.notes[at])) {
+				if (!note) continue;
 				notes.push(
-					entries.length === series.length ? note : `${entries.map(entry => entry.name).join(", ")} ${note}`,
+					entries.length === measures.length ? note : `${entries.map(entry => entry.name).join(", ")} ${note}`,
 				);
 			}
 			return notes.length ? [`${name}: ${notes.join(" · ")}`] : [];

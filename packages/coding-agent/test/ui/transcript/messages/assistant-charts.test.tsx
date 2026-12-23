@@ -486,18 +486,25 @@ test("a text chart shows the status word of a row that holds no value", () => {
 	];
 	expect(paintedText(["Tool", "Time (s)"], tools)).toMatch(/^b +TIMEOUT$/m);
 	// Points have no row of their own: their notes follow the plot.
-	const scatter = paintedText(
-		["Model", "Cost ($)", "Accuracy (%)"],
-		[
-			["alpha", "1", "70"],
-			["beta", "2", "OOM"],
-			["gamma", "4", "85"],
-			["delta", "8", "91"],
-			["epsilon", "16", "93"],
-		],
-		{ kind: "scatter", series: [1, 2] },
-	);
-	expect(scatter).toContain("beta: OOM");
+	const scatter = (cost: string, accuracy: string) =>
+		paintedText(
+			["Model", "Cost ($)", "Accuracy (%)"],
+			[
+				["alpha", "1", "70"],
+				["beta", cost, accuracy],
+				["gamma", "4", "85"],
+				["delta", "8", "91"],
+				["epsilon", "16", "93"],
+			],
+			{ kind: "scatter", series: [1, 2] },
+		)
+			.split("\n")
+			.at(-1);
+	// Either measure can lack the value, so a word names its own unless both hold it.
+	expect(scatter("2", "OOM")).toBe("beta: Accuracy (%) OOM");
+	expect(scatter("TIMEOUT", "80")).toBe("beta: Cost ($) TIMEOUT");
+	expect(scatter("TIMEOUT", "OOM")).toBe("beta: Cost ($) TIMEOUT · Accuracy (%) OOM");
+	expect(scatter("OOM", "OOM")).toBe("beta: OOM");
 	const months = tools.map(([, value], at) => [`${["Jan", "Feb", "Mar", "Apr", "May"][at]} 2026`, value!]);
 	expect(paintedText(["Month", "Time (s)"], months, { kind: "line" })).toMatch(/Feb 2026: TIMEOUT$/);
 });
