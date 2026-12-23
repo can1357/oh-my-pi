@@ -238,9 +238,10 @@ describe("the setup page in Tern", () => {
 		expect(events).toEqual(["setModel parity/alpha", "intro"]);
 	});
 
-	it("picks a changed default's card on click, and saves the double-clicked one", async () => {
+	it("picks a changed default's card on click, and applies the double-clicked one", async () => {
 		await using ui = await nativeShell();
 		const { ctx, settings } = setupContext(ui.shell);
+		cfgSteeringTarget.set(settings, "steer");
 		const change: DefaultChange = {
 			setting: cfgSteeringTarget,
 			previous: "steer",
@@ -252,15 +253,15 @@ describe("the setup page in Tern", () => {
 		ui.type(ENTER);
 		await settle();
 
-		ui.click("col", "keep");
+		ui.click("col", "new");
 		await settle();
-		expect(ui.node("col", "keep").p.tone).toBe("accent");
-		expect(ui.node("col", "new").p.tone).toBeUndefined();
-		expect(settings.isConfiguredGlobally(cfgSteeringTarget)).toBe(false);
+		expect(ui.node("col", "new").p.tone).toBe("accent");
+		expect(ui.node("col", "keep").p.tone).toBeUndefined();
+		expect(settings.globalValue(cfgSteeringTarget)).toBe("steer");
 
-		ui.click("col", "keep", "dblclick");
+		ui.click("col", "new", "dblclick");
 		await settle();
-		expect(cfgSteeringTarget.get(settings)).toBe("steer");
+		expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
 		expect(screen(ui.page())).toEqual(["col:omp.setup.outro"]);
 		ui.type(ENTER);
 		await done;

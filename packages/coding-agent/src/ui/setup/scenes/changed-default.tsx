@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Changed default: after an update, try a setting's new default or keep the old one. Two cards side
- * by side say what each value does; arrows, a digit or a click pick one, Enter confirms.
+ * Changed default: after an update, keep your own value of a setting or try its new default. Two
+ * cards side by side say what each does; arrows, a digit or a click pick one, Enter confirms.
  *
  * Terminal look: `omp.setup.changed-default` (`src/ui/styles/setup/changed-default.ts`), where the
  * wizard frame already shows the title and key hints; Tern: `changed-default.css`.
@@ -10,6 +10,7 @@ import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import "../../styles/setup";
 import type { AnySetting } from "../../../config/registry";
+import type { SubmenuOption } from "../../../config/settings-defs";
 import { ActionButton } from "../../overlays/panels/common";
 import type { ChoiceCardTerm } from "../../styles/setup/changed-default";
 import type { SetupScene } from "../types";
@@ -27,7 +28,7 @@ type Answer = "new" | "keep";
 export interface ChangedDefaultCopy {
 	/** What the setting decides. */
 	readonly about: string;
-	/** What omp did under the old default. */
+	/** What omp does under the old default: shown to users whose own value is that one. */
 	readonly before: string;
 	/** What omp does under the new one. */
 	readonly now: string;
@@ -35,29 +36,47 @@ export interface ChangedDefaultCopy {
 	readonly why: string;
 }
 
+/** The settings panel's entry for a value, when it lists one. */
+function optionOf(setting: AnySetting, value: unknown): SubmenuOption | undefined {
+	const options = setting.ui?.options;
+	return Array.isArray(options) ? options.find(candidate => candidate.value === String(value)) : undefined;
+}
+
 /** A setting's value as the settings panel words it. */
 function valueLabel(setting: AnySetting, value: unknown): string {
-	const options = setting.ui?.options;
-	const option = Array.isArray(options) ? options.find(candidate => candidate.value === String(value)) : undefined;
+	if (setting.isCredential) return "hidden";
+	const option = optionOf(setting, value);
 	if (option) return option.label;
+	if (value === undefined || value === "") return "not set";
 	if (typeof value === "boolean") return value ? "on" : "off";
 	return typeof value === "string" ? value : JSON.stringify(value);
 }
 
 export function changedDefaultScene(options: {
 	readonly setting: AnySetting;
+	/** The user's own value. */
+	readonly current: unknown;
+	/** The default they last knew. */
 	readonly previous: unknown;
 	readonly copy: ChangedDefaultCopy;
 	readonly minVersion: number;
-	/** Save the old default as the user's own value. */
-	readonly keepPrevious: () => Promise<void>;
+	/** Drop the user's own value, so the setting follows its default. */
+	readonly useDefault: () => Promise<void>;
 }): SetupScene {
-	const { setting, copy } = options;
+	const { setting, current, previous, copy } = options;
+	const kept = Bun.deepEquals(current, previous)
+		? copy.before
+		: (optionOf(setting, current)?.description ?? "Stays the way you set it.");
 	const name = setting.ui?.label ?? setting.id;
 	const title = `${name} has a new default`;
 	const cards: readonly (ChoiceCardTerm & { readonly answer: Answer })[] = [
-		{ answer: "new", tag: "New default", value: valueLabel(setting, setting.default), detail: copy.now },
-		{ answer: "keep", tag: "Previous default", value: valueLabel(setting, options.previous), detail: copy.before },
+		{ answer: "keep", tag: "Your setting", value: valueLabel(setting, current), detail: kept },
+		{
+			answer: "new",
+			tag: `New default (was ${valueLabel(setting, previous)})`,
+			value: valueLabel(setting, setting.default),
+			detail: copy.now,
+		},
 	];
 	return {
 		id: `changed-default-${setting.id}`,
@@ -70,16 +89,15 @@ export function changedDefaultScene(options: {
 			const model = new ChoiceModel<Answer>({
 				context,
 				choices: cards.map(card => ({ value: card.answer, label: card.value, detail: card.detail })),
-				initial: "new",
-				commit: answer => (answer === "keep" ? options.keepPrevious() : undefined),
+				initial: "keep",
+				commit: answer => (answer === "new" ? options.useDefault() : undefined),
 			});
 			const onKey = (key: KeyEvent): boolean => {
 				if (key.id !== "left" && key.id !== "right") return model.key(key);
 				model.move(key.id === "left" ? -1 : 1);
 				return true;
 			};
-			const confirmLabel = (): string =>
-				model.selected() === "new" ? "Try the new default" : "Keep the previous default";
+			const confirmLabel = (): string => (model.selected() === "new" ? "Try the new default" : "Keep my setting");
 			return {
 				body: (
 					<col
@@ -124,6 +142,7 @@ export function changedDefaultScene(options: {
 										key="value"
 										role="omp.setup.changed-default.value"
 										wrap="none"
+										truncate="end"
 										spans={[{ s: "strong", t: card.value }]}
 									/>
 									<text key="detail" wrap="word" spans={[{ s: "muted", t: card.detail }]} />

@@ -4,7 +4,7 @@
 
 ### Added
 
-- After an update that changes a default, omp now asks once whether to try the new one or keep the previous one, and says why it changed. The first is `steeringTarget` (`steer` → `aside`). Settings you set yourself are left alone.
+- When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
 ## [19.8.12] - 2026-12-23
 

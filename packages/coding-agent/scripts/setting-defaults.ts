@@ -3,7 +3,9 @@
  * Fails when a setting users see in /settings has another default than in the last stable release and
  * nobody wrote what that means for them (`src/modes/default-changes.ts`).
  *
- * `--release` records the current defaults as released; `scripts/release.ts` runs it.
+ * `--release` records the current defaults as released; `scripts/release.ts` runs it. Loading the
+ * settings needs the native addon, which CI's type-check job lacks: there, the setup wizard tests run
+ * {@link findProblems}.
  */
 import "../src/config/all-settings";
 import { all } from "../src/config/registry";
@@ -18,7 +20,7 @@ function stored(value: unknown): unknown {
 	return value === undefined ? null : JSON.parse(JSON.stringify(value));
 }
 
-function findProblems(): string[] {
+export function findProblems(): string[] {
 	const problems: string[] = [];
 	const defaults: Record<string, unknown> = released.defaults;
 	for (const setting of all()) {
@@ -49,21 +51,26 @@ function findProblems(): string[] {
 	return problems;
 }
 
-const problems = findProblems();
-if (problems.length > 0) {
-	console.error(`Changed defaults need a blurb:\n\n${problems.map(problem => `  - ${problem}`).join("\n")}
+async function main(): Promise<void> {
+	const problems = findProblems();
+	if (problems.length > 0) {
+		console.error(`Changed defaults need a blurb:\n\n${problems.map(problem => `  - ${problem}`).join("\n")}
 
 Add an entry to DEFAULT_CHANGES in packages/coding-agent/src/modes/default-changes.ts that tells
-users what omp did before, what it does now, and why they might want it. They are asked once, after
-the update. If asking would be wrong, give the entry \`{ unannounced: "<reason>" }\` instead.`);
-	process.exit(1);
+users what the old default did, what the new one does, and why they might want it. Those who set
+their own value are asked once, after the update, whether to keep it. If asking would be wrong, give
+the entry \`{ unannounced: "<reason>" }\` instead.`);
+		process.exit(1);
+	}
+
+	if (process.argv.includes("--release")) {
+		const visible = all()
+			.filter(setting => setting.ui)
+			.toSorted((a, b) => (a.id < b.id ? -1 : 1));
+		const defaults = Object.fromEntries(visible.map(setting => [setting.id, stored(setting.default)]));
+		await Bun.write(SNAPSHOT, `${JSON.stringify({ setupVersion: CURRENT_SETUP_VERSION, defaults }, null, "\t")}\n`);
+		console.log(`Recorded ${visible.length} released defaults.`);
+	}
 }
 
-if (process.argv.includes("--release")) {
-	const visible = all()
-		.filter(setting => setting.ui)
-		.toSorted((a, b) => (a.id < b.id ? -1 : 1));
-	const defaults = Object.fromEntries(visible.map(setting => [setting.id, stored(setting.default)]));
-	await Bun.write(SNAPSHOT, `${JSON.stringify({ setupVersion: CURRENT_SETUP_VERSION, defaults }, null, "\t")}\n`);
-	console.log(`Recorded ${visible.length} released defaults.`);
-}
+if (import.meta.main) await main();

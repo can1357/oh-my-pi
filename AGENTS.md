@@ -203,9 +203,9 @@ Rules for TS code:
 
 ## Changing a Setting's Default
 
-Changing the default of any setting shown in `/settings` MUST come with an entry in `DEFAULT_CHANGES` (`packages/coding-agent/src/modes/default-changes.ts`): after the update, omp asks users who were on the old default whether to keep it. `bun check` fails without one.
+Changing the default of any setting shown in `/settings` MUST come with an entry in `DEFAULT_CHANGES` (`packages/coding-agent/src/modes/default-changes.ts`): after the update, omp asks users who set their own value whether to keep it or try the new default. Users on the default move to the new one without a question. `bun check` fails without an entry.
 
-- Write four short texts for the user, in terms of what they will notice: `about` (what the setting decides), `before` (what omp did), `now` (what omp does), `why` (why they might want the new default). Read the code behind both values first; NEVER guess from the setting's name or copy its description.
+- Write four short texts for the user, in terms of what they will notice: `about` (what the setting decides), `before` (what omp does under the old default), `now` (what it does under the new one), `why` (why they might want the new default). Read the code behind both values first; NEVER guess from the setting's name or copy its description.
 - `why` names a benefit for the user, not for the implementation. If the new default costs them something, say so in `now`.
 - Keep `about` to one line and the rest short: everything must fit an 80x24 terminal (a test checks).
 - Give it the next setup version no release has, canary included, and raise `CURRENT_SETUP_VERSION` to match.
