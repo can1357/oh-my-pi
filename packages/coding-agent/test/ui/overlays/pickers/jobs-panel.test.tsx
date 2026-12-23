@@ -183,6 +183,29 @@ test("names no home path in the stop question, the tab or its tooltip", () => {
 	});
 });
 
+test("names no home path in the detail pane of a task job", () => {
+	createRoot(dispose => {
+		try {
+			const label = `/tan fix ${path.join(os.homedir(), "maple", "build.ts")}`;
+			const source: JobsPanelSource = {
+				load: () => ({ running: [{ ...OWN_JOBS.running[0]!, type: "task", label }], recent: [], rootId: "root" }),
+				inspect: () => undefined,
+				cancel() {},
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const native = JSON.stringify(describeTree(root, staticEnvironment(currentTheme()), 80));
+			// The window's detail pane, which the terminal does not draw, names the job in its text and its tooltip.
+			expect(native).toContain('"text":"/tan fix ~/maple/build.ts"');
+			expect(native).toContain('"title":"/tan fix ~/maple/build.ts"');
+			expect(native).not.toContain(os.homedir());
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("shows the stop question for a job that started after the sheet opened empty", () => {
 	createRoot(dispose => {
 		try {

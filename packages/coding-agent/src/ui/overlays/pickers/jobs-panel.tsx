@@ -534,7 +534,7 @@ function JobDetail(props: {
 			{facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
 			{job.type === "task" && (
 				<col key="about" role="omp.jobs.about" gap="xs">
-					<text role="omp.jobs.title" text={jobTitle(job)} title={jobTitle(job)} wrap="word" />
+					<text role="omp.jobs.title" text={displayTitle(job)} title={displayTitle(job)} wrap="word" />
 					{job.caption && (
 						<text
 							role="omp.jobs.caption"
