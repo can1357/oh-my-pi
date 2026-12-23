@@ -33,6 +33,9 @@
 ### Fixed
 
 - Fixed sessions getting stuck on repeated HTTP 500s after a shake with proxies that check signed history, such as Gemini behind an Anthropic-compatible bridge: shortening a reply now also drops its signed thinking when the thinking text is empty ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
+### Fixed
+
+- A run whose reasoning-only `length` stops are separated by completed tool calls now keeps recovering instead of giving up ([#23962](https://github.com/can1357/oh-my-pi/pull/23962) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.11] - 2026-12-23
 
