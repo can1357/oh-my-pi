@@ -664,13 +664,17 @@ describe("ExtensionUiController tool approval", () => {
 		return { h, pending };
 	}
 
-	it.each(["terminal", "Tern"])("%s shows the reviewer's reason once, before and after expansion", async face => {
+	it.each([
+		["terminal", "a long call", "\nFull-only detail"],
+		["Tern", "a long call", "\nFull-only detail"],
+		["terminal", "a short call", ""],
+	])("%s shows the reviewer's reason for %s once, whole on demand", async (face, _name, detail) => {
 		const native = nativeRendering();
 		setNativeRenderingForTest(face === "Tern");
 		const { h, pending } = approving({
 			compact: "Allow tool: write\nReason: Protected path\nSummary line",
-			full: "Allow tool: write\nReason: Protected path\nSummary line\nFull-only detail",
-			review: "The destination needs a check.",
+			full: `Allow tool: write\nReason: Protected path\nSummary line${detail}`,
+			review: `The destination needs a check. ${"Confirm the intended environment. ".repeat(9)}End of review.`,
 		});
 		const shown = () =>
 			face === "Tern" ? JSON.stringify(describeTree(h.ctx.shell.focused()!, corpusEnvironment("dark"))) : h.screen();
@@ -679,11 +683,14 @@ describe("ExtensionUiController tool approval", () => {
 			expect(compact.split("Reviewer: The destination needs a check.")).toHaveLength(2);
 			expect(compact).toContain("Summary line");
 			expect(compact).not.toContain("Full-only detail");
+			// Tern clips the reason as it paints, so its tree holds the whole text.
+			if (face === "terminal") expect(compact).not.toContain("End of review.");
 
 			h.press("ctrl+o");
 			const expanded = shown();
 			expect(expanded.split("Reviewer: The destination needs a check.")).toHaveLength(2);
-			expect(expanded).toContain("Full-only detail");
+			expect(expanded).toContain("End of review.");
+			expect(expanded).toContain(detail.trim());
 
 			h.press("ctrl+o");
 			expect(shown()).toBe(compact);

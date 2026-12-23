@@ -433,7 +433,7 @@ it("tells a guest why the reviewer handed the call on right below the heading, b
 	const pending = controller.showCollabAwareApproval({
 		full: `Allow tool: write\n${details}`,
 		compact: "Allow tool: write\nPath: notes.txt",
-		review: `The destination needs ${advice}`,
+		review: `The destination\nneeds ${advice}`,
 	});
 
 	const { title } = await answerSelect(guest, "Approve");

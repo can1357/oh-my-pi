@@ -12,6 +12,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
+import { submitForm } from "./guard/harness";
 
 const TEST_MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const ASK_ID = "ask-call-1";
@@ -44,7 +45,7 @@ function createTestSession(options: { extensionRunner?: ExtensionRunner; obfusca
 		}),
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
-		modelRegistry: {} as never,
+		modelRegistry: { getAvailable: () => [], hasConfiguredAuth: () => false } as never,
 		...options,
 	});
 	sessions.push(session);
@@ -121,6 +122,25 @@ function seedRead(sm: SessionManager): string {
 }
 
 describe("AgentSession tree navigation onto an ask toolResult", () => {
+	it.each(["submitted", "timed-out", "untrusted"])("replaces the old permission on a %s re-answer", async kind => {
+		const { session, sm } = createTestSession();
+		session.setApprovalMode("guard");
+		const permissions = () => session.guardDelegation()?.entries.map(entry => entry.text);
+		const submitted = () => {
+			sm.appendAskSubmission({ toolCallId: ASK_ID, answers: answer("staging").details!.answers });
+			sm.appendCustomEntry("tool_execution_end", { toolCallId: ASK_ID });
+		};
+		const { tr1Id } = seedAsk(sm, { between: submitted, reply: false });
+		const submission = { data: { deploy_target: "production" }, timedOut: kind === "timed-out" };
+		const reanswerAskResult =
+			kind === "untrusted" ? answer("production") : await submitForm(undefined, "again", ORIGINAL_HTML, submission);
+		await session.navigateTree(tr1Id, { allowAskReopen: true, reanswerAskResult });
+		const replaced = kind === "submitted" ? [expect.stringContaining("production")] : [];
+		expect(permissions()).toEqual(["please deploy", ...replaced]);
+		sm.branch(tr1Id);
+		expect(permissions()).toEqual(["please deploy", expect.stringContaining("staging")]);
+	});
+
 	it.each<[string, SeedOptions]>([
 		["is the toolResult's direct parent", {}],
 		// One assistant turn can emit another tool call first; its toolResult becomes the ask result's parent.

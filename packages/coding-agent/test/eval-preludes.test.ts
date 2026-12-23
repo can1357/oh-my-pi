@@ -145,7 +145,7 @@ describe("eval prelude host invocation", () => {
 	it.each([
 		["allow", 1, /^$/],
 		["deny", 0, /^Blocked by reviewer: Check the ref/],
-		["ask", 0, /Reviewer: Check the ref.*Stop and ask the user/s],
+		["ask", 0, /Reviewer: Check the ref.*say what you need approved/s],
 	] as const)("follows the session reviewer's %s where nobody can be asked", async (decision, runs, told) => {
 		const reviewer = scriptedReviewer({ decision, via: "model", reason: "Check the ref." });
 		const { runPrelude, ran } = await approvalGate({ reviewer });

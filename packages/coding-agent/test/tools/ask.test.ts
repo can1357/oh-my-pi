@@ -7,6 +7,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionUIDialogOptions,
@@ -115,6 +116,18 @@ afterEach(() => {
 });
 
 describe("AskTool form dialog", () => {
+	it.each([
+		["outside guard mode", "write", false],
+		["under auto-approve", "guard", true],
+	])("does not journal the submission %s", async (_name, mode, autoApprove) => {
+		const sessionManager = SessionManager.inMemory();
+		const settings = Settings.isolated({ "tools.approvalMode": mode, "ask.notify": "off" });
+		const context = createContext({ formDialog: async () => ({ data: { store: "redis" } }) });
+		const tool = new AskTool(createSession({ sessionManager, settings }));
+		await tool.execute("ask", { html: DB_FORM }, undefined, undefined, { ...context, autoApprove });
+		expect(sessionManager.getBranchView()).toEqual([]);
+	});
+
 	it("returns JSON and field labels, keeping normalized option notes separate", async () => {
 		const data = { store: "redis", ttl: 7 };
 		const note = {

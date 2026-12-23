@@ -184,6 +184,9 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			expect(boundary).toBeGreaterThan(prompt.indexOf(SERVER_INSTRUCTIONS));
 			expect(prompt.slice(prompt.indexOf(INSTRUCTIONS_SECTION), boundary)).not.toContain(USER_APPEND_MARKER);
 			expect(prompt.slice(boundary)).toContain(USER_APPEND_MARKER);
+			// Guard's reviewer takes this prompt for the user's words, and no server's instructions.
+			session.setApprovalMode("guard");
+			expect(session.guardDelegation()?.entries.map(entry => entry.text)).toEqual([USER_APPEND_MARKER]);
 		});
 	}, 20_000);
 

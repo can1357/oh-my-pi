@@ -21,8 +21,9 @@ const ask: ApprovalReview = { decision: "ask", via: "failure", reason: "The revi
 const args = { command: "make deploy" };
 
 describe("a session reviewer's answer", () => {
-	const blocked = /^Blocked by reviewer: Deploys without being asked to\.\n.*workaround.*ask the user/;
-	const unapproved = /\nReviewer: The reviewer timed out\.\n.*Stop and ask the user\.$/;
+	const blocked =
+		/^Blocked by reviewer: Deploys without being asked to\.\n.*workaround.*stop and ask the user for input\.$/;
+	const unapproved = /\nReviewer: The reviewer timed out\.\n.*say what you need approved\.$/;
 
 	it.each([
 		{ review: allow, person: undefined, runs: true, by: "reviewer", told: /^$/ },
