@@ -260,9 +260,10 @@ export class UsageCache {
 		return report && Date.now() < retentionDeadline(report) ? report : null;
 	}
 
-	set<T>(key: string, entry: UsageCacheEntry<T>): void {
+	/** `retainNull` keeps a null value's row for the report retention instead of dropping it at `expiresAt`. */
+	set<T>(key: string, entry: UsageCacheEntry<T>, retainNull = false): void {
 		const value = withoutRawPayload(entry.value);
-		const deadline = value === null ? undefined : retentionDeadline(value);
+		const deadline = value === null && !retainNull ? undefined : retentionDeadline(value);
 		// Failure cooldowns must not make a last-good report fresh beyond retention.
 		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
 		const payload = JSON.stringify({ value, expiresAt, refreshNotBefore: entry.refreshNotBefore });

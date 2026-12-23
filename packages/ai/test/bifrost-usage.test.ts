@@ -193,7 +193,9 @@ function memoryStore(): AuthCredentialStore {
 		setCache(key, value, expiresAtSec) {
 			cache.set(key, { value, expiresAtSec });
 		},
-		cleanExpiredCache() {},
+		cleanExpiredCache() {
+			for (const [key, entry] of cache) if (entry.expiresAtSec * 1000 <= Date.now()) cache.delete(key);
+		},
 	};
 }
 
@@ -206,8 +208,8 @@ describe("Bifrost model usage health for a config key", () => {
 		vi.restoreAllMocks();
 	});
 
-	function configKeyStorage(routes: Routes): AuthStorage {
-		const storage = new AuthStorage(memoryStore(), {
+	function configKeyStorage(routes: Routes, store = memoryStore()): AuthStorage {
+		const storage = new AuthStorage(store, {
 			configValueResolver: async value => value,
 			usageFetch: routedFetch(routes),
 		});
@@ -249,8 +251,8 @@ describe("Bifrost model usage health for a config key", () => {
 		const storage = configKeyStorage({ [QUOTA]: response.promise });
 		const health = () => storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" });
 		try {
-			const first = await Promise.race([health(), Bun.sleep(1_000).then(() => "waited on the quota endpoint")]);
-			expect(first).toMatchObject({ state: "unknown" });
+			// The endpoint has not answered yet, so a read that waited on it would never settle.
+			expect((await health()).state).toBe("unknown");
 		} finally {
 			response.resolve(quota({ is_active: false }));
 		}
@@ -277,7 +279,8 @@ describe("Bifrost model usage health for a config key", () => {
 		const start = Date.now();
 		const now = vi.spyOn(Date, "now").mockReturnValue(start);
 		const routes: Routes = { [QUOTA]: quota({ is_active: false }) };
-		const storage = configKeyStorage(routes);
+		const store = memoryStore();
+		const storage = configKeyStorage(routes, store);
 		await refresh(storage);
 		expect((await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" })).state).toBe("depleted");
 
@@ -286,14 +289,20 @@ describe("Bifrost model usage health for a config key", () => {
 		await refresh(storage);
 		expect((await storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" })).state).toBe("unknown");
 
-		// The next refresh, still loading after the failure's cooldown, does not bring the old report back.
+		// The next refresh, still loading after the failure's cooldown, does not bring the old report back,
+		// neither in this process nor after a restart, which sweeps expired cache rows.
 		const retry = Promise.withResolvers<Response>();
 		routes[QUOTA] = retry.promise;
 		now.mockReturnValue(start + 11 * 60_000);
-		const pending = storage.health.model("bifrost", { ...options, modelId: "openai/gpt-5" });
-		const settled = await Promise.race([pending, Bun.sleep(1_000).then(() => "waited on the quota endpoint")]);
-		retry.resolve(quota({}));
-		expect(settled).toMatchObject({ state: "unknown" });
+		try {
+			for (const reader of [storage, configKeyStorage(routes, store)]) {
+				expect((await reader.health.model("bifrost", { ...options, modelId: "openai/gpt-5" })).state).toBe(
+					"unknown",
+				);
+			}
+		} finally {
+			retry.resolve(quota({}));
+		}
 	});
 
 	it("ignores a full counter whose window has elapsed", async () => {
