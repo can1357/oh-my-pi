@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed a `git status` started for @-mention suggestions or the status line continuing to run for up to 5 minutes after the session closed ([#23967](https://github.com/can1357/oh-my-pi/pull/23967) by [@sjawhar](https://github.com/sjawhar))
+- Fixed a `git status` started for @-mention suggestions or the status line, and the pull request lookup the status line ran after it, continuing to run for up to 5 minutes after the session closed ([#23967](https://github.com/can1357/oh-my-pi/pull/23967) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.10] - 2026-12-22
 

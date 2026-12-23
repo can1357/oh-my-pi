@@ -926,6 +926,9 @@ export class SessionStatusLine implements StatusLineModel {
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
 				const status = (await repository.statusSummary(this.#lifetime.signal).catch(() => null)) ?? null;
+				// Disposed while it read: the default-branch read and the pull request lookup (`gh pr view`) would run
+				// after the session closed.
+				if (this.#lifetime.signal.aborted) return;
 				const worktree = linkedWorktreeNames(git?.linkedWorktree());
 				// The default branch has no pull request of its own: no lookup for it.
 				const pr =
