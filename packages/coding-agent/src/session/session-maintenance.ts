@@ -32,6 +32,7 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	getAnthropicCompactionPayload,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
 	NativeCompactionError,
@@ -503,6 +504,31 @@ function findCompactionSnapshot(branch: readonly SessionEntry[], leafId: string)
 }
 
 /**
+ * Whether a compaction result stands for the whole history it was sent (an OpenAI replacement history, or an
+ * Anthropic native summary with no kept tail), so the rebuilt context can replay what follows its preparation from a
+ * provider replay boundary. The payload is read with the decoders `buildSessionContext` uses: a payload they reject
+ * rebuilds as an ordinary summary, which ignores that boundary.
+ */
+function isWholeHistoryResult(result: Pick<CompactionResult, "firstKeptEntryId" | "preserveData">): boolean {
+	return (
+		getOpenAiRemoteCompactionPayload(result) !== undefined ||
+		(getAnthropicCompactionPayload(result.preserveData) !== undefined && result.firstKeptEntryId === "")
+	);
+}
+
+/** Why a compaction kept nothing: the branch it would replace changed while the result was prepared. */
+const CONVERSATION_CHANGED_WHILE_COMPACTING = "Conversation changed while compacting; discarded the summary";
+
+/** The `errorMessage` of an automatic compaction that failed for `message` while running for `reason`. */
+function autoCompactionFailure(reason: "overflow" | "threshold" | "idle" | "incomplete", message: string): string {
+	return reason === "overflow"
+		? `Context overflow recovery failed: ${message}`
+		: reason === "incomplete"
+			? `Incomplete response recovery failed: ${message}`
+			: `Auto-compaction failed: ${message}`;
+}
+
+/**
  * `preserveData` without the snapcompact archive and the retained-prompt budget
  * sized for it, or `undefined` when nothing else remains.
  */
@@ -806,6 +832,8 @@ export class SessionMaintenance {
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
 	#deferredResumeGeneration: number | undefined;
 	#autoCompactionAbortController: AbortController | undefined;
+	/** `auto_compaction_start` events emitted so far; tells a pass whether the pass it ran again started. */
+	#autoCompactionStarts = 0;
 	/**
 	 * Live tool-loop contexts parked after mid-turn maintenance hit a no-progress
 	 * dead end. Membership suppresses the repeated rescue + warning while no cut
@@ -1030,6 +1058,7 @@ export class SessionMaintenance {
 			event: Extract<AgentSessionEvent, { type: "auto_compaction_start" | "auto_compaction_end" }>,
 			detach: boolean,
 		) => {
+			if (event.type === "auto_compaction_start") this.#autoCompactionStarts++;
 			setCompactionPresentation(event, facts);
 			return this.#emitLifecycleEvent(event, detach);
 		};
@@ -1925,6 +1954,7 @@ export class SessionMaintenance {
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			const preparedLeafId = pathEntries.at(-1)?.id;
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -2150,6 +2180,10 @@ export class SessionMaintenance {
 
 			const commit = async (activeMessages?: AgentMessage[]): Promise<void> => {
 				await this.#host.landQueuedMessageSaves();
+				providerReplayThroughEntryId = this.#replayBoundaryPastPreparation(
+					{ firstKeptEntryId, preserveData, providerReplayThroughEntryId },
+					preparedLeafId,
+				);
 				if (compactionSignal.aborted) {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
@@ -2167,8 +2201,11 @@ export class SessionMaintenance {
 						firstKept < 0 ||
 						firstKept > last
 					) {
-						throw new Error("Conversation changed while compacting; discarded the summary");
+						throw new Error(CONVERSATION_CHANGED_WHILE_COMPACTING);
 					}
+				}
+				if (this.#dropsExtension({ firstKeptEntryId, preserveData }, preparedLeafId)) {
+					throw new CompactionCancelledError(CONVERSATION_CHANGED_WHILE_COMPACTING);
 				}
 				markCommitted();
 				await this.#commitCompactionEntry({
@@ -2300,19 +2337,15 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether the branch changed since `sourceLeafId` in a way that invalidates
-	 * the prepared compaction: the source leaf left the branch entirely, or an
-	 * entry carrying model-facing content (transcript message, branch summary,
-	 * another compaction, a reset boundary) was appended after it.
+	 * Whether the branch was rewritten since `sourceLeafId`, the last entry a preparation read: the source leaf left
+	 * the branch, or an entry that changes what the context is built from follows it (a shake delta, a branch summary,
+	 * another compaction, a reset boundary).
 	 *
-	 * Pure journal appends — goal usage bookkeeping (`mode_change`), notes,
-	 * tier/thinking changes — legitimately race the compaction window:
-	 * agent-core dispatches event handlers fire-and-forget, so a
-	 * `tool_execution_end` handler may still be appending while the rollover
-	 * awaits its hooks (#20063). Aborting the rollover on them silently
-	 * dropped explicit `new_context` requests with no trace; they are not
-	 * history rewrites, so the prepared boundary stays valid against the
-	 * new leaf.
+	 * Every other entry only extends the branch: messages and custom messages, from the save queue or from any other
+	 * writer, and journal records such as `model_usage`, `mode_change`, notes or tier and thinking changes. They race
+	 * the compaction window (agent-core dispatches event handlers fire-and-forget, so a `tool_execution_end` handler
+	 * may still be appending while the rollover awaits its hooks, #20063). The summary does not cover them and they
+	 * stay after its boundary, so the prepared compaction is still valid.
 	 */
 	#branchRewrittenSince(sourceLeafId: string | undefined): boolean {
 		const branch = this.#host.sessionManager.getBranch();
@@ -2322,12 +2355,50 @@ export class SessionMaintenance {
 			.slice(start)
 			.some(
 				entry =>
-					isTranscriptEntry(entry) ||
 					(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) ||
 					entry.type === "branch_summary" ||
 					entry.type === "compaction" ||
 					entry.type === "reset_boundary",
 			);
+	}
+
+	/**
+	 * The replay boundary of a whole-history result ({@link isWholeHistoryResult}) that names none itself:
+	 * `preparedLeafId`, the last entry the preparation read, when the branch was extended past it with at least one
+	 * message or custom message and not rewritten, so the rebuilt context replays those after the summary. Otherwise
+	 * the result's own boundary.
+	 */
+	#replayBoundaryPastPreparation(
+		result: Pick<CompactionResult, "firstKeptEntryId" | "preserveData" | "providerReplayThroughEntryId">,
+		preparedLeafId: string | undefined,
+	): string | undefined {
+		if (result.providerReplayThroughEntryId !== undefined) return result.providerReplayThroughEntryId;
+		if (!isWholeHistoryResult(result) || !preparedLeafId || this.#branchRewrittenSince(preparedLeafId)) {
+			return undefined;
+		}
+		const branch = this.#host.sessionManager.getBranch();
+		const extension = branch.slice(branch.findIndex(entry => entry.id === preparedLeafId) + 1);
+		return extension.some(isTranscriptEntry) ? preparedLeafId : undefined;
+	}
+
+	/**
+	 * Whether committing `result` would leave out of the rebuilt context the messages appended after
+	 * `preparedLeafId`: its `firstKeptEntryId` is not on the branch, so it keeps no tail, and it is not a whole-history
+	 * result, so no replay boundary brings them back. The paths that can commit such a result (manual and background
+	 * `/compact`, the automatic commit step and both rollovers) treat that as a rewrite: they skip or cancel, except
+	 * that outside experimental context management an automatic retry pass prepares once more, so the hook sees those
+	 * messages. A prepared leaf that left the branch returns false: the rollovers and background `/compact` catch it
+	 * with their own branch checks; the other paths do not check for it.
+	 */
+	#dropsExtension(
+		result: Pick<CompactionResult, "firstKeptEntryId" | "preserveData">,
+		preparedLeafId: string | undefined,
+	): boolean {
+		if (isWholeHistoryResult(result)) return false;
+		const branch = this.#host.sessionManager.getBranch();
+		const leafIndex = branch.findIndex(entry => entry.id === preparedLeafId);
+		if (leafIndex < 0 || branch.some(entry => entry.id === result.firstKeptEntryId)) return false;
+		return branch.slice(leafIndex + 1).some(isTranscriptEntry);
 	}
 
 	/**
@@ -2340,7 +2411,8 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
-		// A save still queued would land after the source leaf captured below and read as a branch rewrite.
+		// Saves still queued when /compact starts land first, so the rollover is prepared from every message shown
+		// before it.
 		await this.#host.landQueuedMessageSaves();
 		const entries = this.#host.sessionManager.getModelBranch();
 		const settings = this.#compactionSettings;
@@ -2383,7 +2455,15 @@ export class SessionMaintenance {
 		throwIfSuperseded();
 		const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, signal);
 		await this.#host.landQueuedMessageSaves();
+		const retention =
+			prepared.kind === "fromHook"
+				? prepared
+				: { firstKeptEntryId: preparation.firstKeptEntryId, preserveData: prepared.preserveData };
+		const providerReplayThroughEntryId = this.#replayBoundaryPastPreparation(retention, sourceLeafId);
 		throwIfSuperseded();
+		if (this.#dropsExtension(retention, sourceLeafId)) {
+			throw new CompactionCancelledError(undefined, { cause: signal.reason });
+		}
 		const result =
 			prepared.kind === "fromHook"
 				? {
@@ -2397,7 +2477,7 @@ export class SessionMaintenance {
 							hookDetails: prepared.details,
 						},
 						preserveData: prepared.preserveData,
-						providerReplayThroughEntryId: prepared.providerReplayThroughEntryId,
+						providerReplayThroughEntryId,
 					}
 				: {
 						summary: experimentalContextRolloverPrompt,
@@ -2406,6 +2486,7 @@ export class SessionMaintenance {
 						tokensBefore: preparation.tokensBefore,
 						details: { kind: "experimental-context-rollover", version: 1 },
 						preserveData: prepared.preserveData,
+						providerReplayThroughEntryId,
 					};
 		// Report before `#commitCompactionEntry`, as the direct path does: it appends
 		// the entry and then awaits post-append bookkeeping and the `session_compact`
@@ -2443,8 +2524,6 @@ export class SessionMaintenance {
 			idleTrigger?: IdleCompactionTrigger;
 		},
 	): Promise<CompactionCheckResult> {
-		// A save still queued would land after the source leaf captured below and read as a branch rewrite.
-		await this.#host.landQueuedMessageSaves();
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
@@ -2469,6 +2548,9 @@ export class SessionMaintenance {
 		const emitAuto = this.#autoCompactionEmitter(undefined, options.idleTrigger);
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action: "context-full" }, false);
+			// Landed only now, with the controller installed and the start delivered, so a cancel issued right after the
+			// call reaches this pass.
+			await this.#host.landQueuedMessageSaves();
 			if (controller.signal.aborted) {
 				await emitAuto(
 					{
@@ -2489,7 +2571,7 @@ export class SessionMaintenance {
 				const hookResult = (await this.#host.extensionRunner.emit({
 					type: "session_before_compact",
 					preparation,
-					branchEntries: this.#host.sessionManager.getModelBranch(),
+					branchEntries: branch,
 					customInstructions: undefined,
 					signal: controller.signal,
 				})) as SessionBeforeCompactResult | undefined;
@@ -2528,7 +2610,13 @@ export class SessionMaintenance {
 
 			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, controller.signal);
 			await this.#host.landQueuedMessageSaves();
-			const branchRewritten = this.#branchRewrittenSince(sourceLeafId);
+			const retention =
+				prepared.kind === "fromHook"
+					? prepared
+					: { firstKeptEntryId: preparation.firstKeptEntryId, preserveData: prepared.preserveData };
+			const providerReplayThroughEntryId = this.#replayBoundaryPastPreparation(retention, sourceLeafId);
+			const branchRewritten =
+				this.#branchRewrittenSince(sourceLeafId) || this.#dropsExtension(retention, sourceLeafId);
 			if (
 				controller.signal.aborted ||
 				!this.#usesExperimentalContextManagement() ||
@@ -2578,7 +2666,7 @@ export class SessionMaintenance {
 								hookDetails: prepared.details,
 							},
 							preserveData: prepared.preserveData,
-							providerReplayThroughEntryId: prepared.providerReplayThroughEntryId,
+							providerReplayThroughEntryId,
 						}
 					: {
 							summary: experimentalContextRolloverPrompt,
@@ -2587,6 +2675,7 @@ export class SessionMaintenance {
 							tokensBefore: options.triggerContextTokens ?? preparation.tokensBefore,
 							details: { kind: "experimental-context-rollover", version: 1 },
 							preserveData: prepared.preserveData,
+							providerReplayThroughEntryId,
 						};
 			await this.#commitCompactionEntry({
 				...result,
@@ -6702,6 +6791,8 @@ export class SessionMaintenance {
 			idleTrigger?: IdleCompactionTrigger;
 			/** First method tried in this pass, for the idle divider's fallback label. */
 			fallbackFromMethod?: CompactionMethod;
+			/** This retry pass already prepared once more after a result that would have dropped landed entries. */
+			preparedAgain?: boolean;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
@@ -6838,6 +6929,10 @@ export class SessionMaintenance {
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
+		const prepareAgain =
+			willRetry && options.preparedAgain !== true
+				? () => this.runAutoCompaction(reason, willRetry, { ...options, methodIndex, preparedAgain: true })
+				: undefined;
 
 		// Shake and Spotlight trim inline (no remote summary LLM). If they cannot
 		// recover enough context, resume from the next configured method instead of
@@ -6934,6 +7029,7 @@ export class SessionMaintenance {
 							this.#host.sessionManager.getBranch().at(-1)?.id !== armedSpec.snapshotLeafId)
 							? armedSpec.snapshotLeafId
 							: undefined),
+					preparedLeafId: armedSpec.snapshotLeafId,
 					action,
 					reason,
 					willRetry,
@@ -6946,6 +7042,7 @@ export class SessionMaintenance {
 					fallbackFromMethod: options.fallbackFromMethod,
 					detachPostCommit: options.detachPostCommit === true,
 					pendingContextTokens: options.pendingContextTokens,
+					prepareAgain,
 					autoCompactionSignal,
 					onCommitted: () => {
 						compactionCommitted = true;
@@ -6988,6 +7085,7 @@ export class SessionMaintenance {
 
 			let pathEntriesForCompaction = pathEntries;
 			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			let preparedLeafId = pathEntriesForCompaction.at(-1)?.id;
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -7047,6 +7145,7 @@ export class SessionMaintenance {
 									this.#model,
 									this.#tokenizer,
 								);
+								preparedLeafId = pathEntriesForCompaction.at(-1)?.id;
 								return preparation !== undefined;
 							},
 						});
@@ -7742,7 +7841,12 @@ export class SessionMaintenance {
 				fromExtension,
 				codexCompaction,
 				method: fromExtension ? undefined : method,
-				providerReplayThroughEntryId,
+				providerReplayThroughEntryId: () =>
+					this.#replayBoundaryPastPreparation(
+						{ firstKeptEntryId, preserveData, providerReplayThroughEntryId },
+						preparedLeafId,
+					),
+				preparedLeafId,
 				action,
 				reason,
 				willRetry,
@@ -7755,6 +7859,7 @@ export class SessionMaintenance {
 				fallbackFromMethod: options.fallbackFromMethod,
 				detachPostCommit: options.detachPostCommit === true,
 				pendingContextTokens: options.pendingContextTokens,
+				prepareAgain,
 				autoCompactionSignal,
 				onCommitted: () => {
 					compactionCommitted = true;
@@ -7775,12 +7880,7 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
-			const contextErrorMessage =
-				reason === "overflow"
-					? `Context overflow recovery failed: ${errorMessage}`
-					: reason === "incomplete"
-						? `Incomplete response recovery failed: ${errorMessage}`
-						: `Auto-compaction failed: ${errorMessage}`;
+			const contextErrorMessage = autoCompactionFailure(reason, errorMessage);
 			if (!compactionCommitted && methodIndex + 1 < methods.length) {
 				logger.warn("Automatic compaction method failed; trying next preference", {
 					method,
@@ -7837,6 +7937,8 @@ export class SessionMaintenance {
 		method: CompactionMethod | undefined;
 		/** A function is resolved after the queued saves land, for a boundary that reads the branch tail. */
 		providerReplayThroughEntryId?: string | (() => string | undefined);
+		/** The last entry the preparation read; entries appended after it must stay in the rebuilt context. */
+		preparedLeafId: string | undefined;
 		action: "context-full" | "handoff" | "snapcompact" | "remote" | "smolscan";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
 		willRetry: boolean;
@@ -7852,10 +7954,16 @@ export class SessionMaintenance {
 		onCommitted: () => void;
 		/** A pre-prompt pass's prompt, not yet in the session. */
 		pendingContextTokens?: number;
+		/** Runs the pass once more on the current branch; offered to a retry pass that has not prepared again yet. */
+		prepareAgain?: () => Promise<CompactionCheckResult>;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
 		const emitAuto = this.#autoCompactionEmitter(args.method, args.idleTrigger);
 		await this.#host.landQueuedMessageSaves();
+		const providerReplayThroughEntryId =
+			typeof args.providerReplayThroughEntryId === "function"
+				? args.providerReplayThroughEntryId()
+				: args.providerReplayThroughEntryId;
 		if (autoCompactionSignal.aborted) {
 			await emitAuto(
 				{
@@ -7869,11 +7977,76 @@ export class SessionMaintenance {
 			);
 			return COMPACTION_CHECK_NONE;
 		}
+		if (this.#dropsExtension(args, args.preparedLeafId)) {
+			if (!willRetry) {
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						skipped: true,
+						errorMessage: CONVERSATION_CHANGED_WHILE_COMPACTING,
+					},
+					detachPostCommit,
+				);
+				return COMPACTION_CHECK_NONE;
+			}
+			// Skipping would leave the failed turn without its retry. The result read a branch without the landed
+			// entries, so the pass prepares once more on the branch that holds them; a second such result fails the
+			// pass as any failed retry compaction does.
+			if (!args.prepareAgain) throw new Error(CONVERSATION_CHANGED_WHILE_COMPACTING);
+			await emitAuto(
+				{
+					type: "auto_compaction_end",
+					action,
+					result: undefined,
+					aborted: false,
+					willRetry: false,
+					errorMessage: `${CONVERSATION_CHANGED_WHILE_COMPACTING}; preparing the compaction again.`,
+				},
+				detachPostCommit,
+			);
+			// The second preparation installs its own controller and aborts this one, so it never sees a cancel
+			// issued while this end was being handled.
+			if (autoCompactionSignal.aborted) {
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					},
+					detachPostCommit,
+				);
+				return COMPACTION_CHECK_NONE;
+			}
+			const startsBefore = this.#autoCompactionStarts;
+			const outcome = await args.prepareAgain();
+			// The "preparing again" end promises that another end of this compaction follows. A pass that returns before
+			// its start (compaction turned off, experimental context management turned on, no usable method from this one
+			// on) emits none, so this pass sends it; a pass that started sends its own.
+			if (this.#autoCompactionStarts === startsBefore) {
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						errorMessage: autoCompactionFailure(
+							reason,
+							`${CONVERSATION_CHANGED_WHILE_COMPACTING}; the compaction did not start again`,
+						),
+					},
+					detachPostCommit,
+				);
+			}
+			return outcome;
+		}
 
-		const providerReplayThroughEntryId =
-			typeof args.providerReplayThroughEntryId === "function"
-				? args.providerReplayThroughEntryId()
-				: args.providerReplayThroughEntryId;
 		args.onCommitted();
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
@@ -8145,6 +8318,7 @@ export class SessionMaintenance {
 				fromExtension: false,
 				codexCompaction: undefined,
 				method: "smolscan",
+				preparedLeafId: branchEntries.at(-1)?.id,
 				action: "smolscan",
 				reason,
 				willRetry,
