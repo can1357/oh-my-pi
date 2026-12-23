@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Secrets in `/btw` questions and answers now show as their label, as in the main transcript, instead of as math.
+- Secrets in `/btw` questions and answers now show as their label, as in the main transcript, instead of as math. ([#23972](https://github.com/can1357/oh-my-pi/pull/23972) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 
