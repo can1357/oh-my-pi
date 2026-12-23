@@ -10,6 +10,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- Edits to a valid Dockerfile no longer warn about a syntax error at `RUN --mount` options without a value or at some heredocs ([#24093](https://github.com/can1357/oh-my-pi/pull/24093) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
