@@ -11,7 +11,7 @@ use windows_sys::Win32::{
 use super::{
 	super::{
 		backend::{DeliveryMode, ElementInput, Modifiers, MouseButton, PointerEvent},
-		control,
+		control, cursor,
 		error::{CoreResult, DesktopError},
 		keys::{KeyDirection, KeyName, hold_keys as with_held_keys},
 		types::Target,
@@ -148,10 +148,14 @@ fn global_pointer(event: PointerEvent) -> CoreResult<()> {
 			with_global_keys(&keys, || {
 				foreground::move_pointer(start_x, start_y)?;
 				control::check()?;
+				let mut held = cursor::Pressed::default();
 				let movement = global_button(button, true).and_then(|()| {
+					held = cursor::begin_drag((start_x, start_y));
 					path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(Duration::from_millis(16))?;
-						foreground::move_pointer(x, y)
+						foreground::move_pointer(x, y)?;
+						held.dragged((x, y));
+						Ok(())
 					})
 				});
 				let release = control::cleanup(|| global_button(button, false));
@@ -200,7 +204,7 @@ mod background {
 
 	use super::{
 		CoreResult, DesktopError, KeyDirection, KeyName, Modifiers, MouseButton, PointerEvent,
-		control, with_held_keys,
+		control, cursor, with_held_keys,
 	};
 	use crate::desktop::win32::{
 		ax::Win32Ax,
@@ -501,6 +505,7 @@ mod background {
 				with_keys(target, &keys, || {
 					post(target, WM_MOUSEMOVE, 0, start)?;
 					post(target, down, button_flag, start)?;
+					let held = cursor::begin_drag((x, y));
 					let mut end = start;
 					let movement = (|| {
 						control::wait(CLICK_HOLD)?;
@@ -513,6 +518,7 @@ mod background {
 								control::check()?;
 								let next = client_point(target, x, y)?;
 								post(target, WM_MOUSEMOVE, button_flag, next)?;
+								held.dragged((x, y));
 								end = next;
 								control::sent_gap_wait(DRAG_STEP, index == last)
 							})
@@ -986,6 +992,7 @@ mod foreground {
 
 	use super::{
 		CoreResult, DesktopError, KeyName, Modifiers, MouseButton, PointerEvent, background, control,
+		cursor,
 	};
 	use crate::desktop::{
 		types::DesktopFocusReturn,
@@ -1503,9 +1510,12 @@ mod foreground {
 				let (down, up) = button_flags(button);
 				with_keys(Some(target), &keys, || {
 					send_to(target, &[start, mouse_event(down, 0)])?;
+					let held = cursor::begin_drag((x, y));
 					let movement = path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(DRAG_STEP)?;
-						send_to(target, &[move_event(x, y)?])
+						send_to(target, &[move_event(x, y)?])?;
+						held.dragged((x, y));
+						Ok(())
 					});
 					// Releases must still reach the system input state when
 					// focus changed or the operation was cancelled during a drag.

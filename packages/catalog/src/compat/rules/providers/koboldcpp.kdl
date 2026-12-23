@@ -16,6 +16,8 @@ provider "koboldcpp" priority=-1 {
 		detect server="KoboldCppServer"
 		detect owned-by="koboldcpp"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	thinking-efforts "minimal" "low" "medium" "high"
 
 	on-api "openai-completions" {

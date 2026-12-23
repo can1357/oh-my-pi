@@ -118,6 +118,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	#endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
+	readonly toolCallId?: string;
 	readonly resultText?: string;
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
@@ -128,6 +129,8 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	readonly deliveryGroup?: string;
+	readonly waveHeldUntil?: number;
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
@@ -151,6 +154,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		if (wire.hasOutputs) this.outputs = local?.outputs ?? manager.outputsFor(wire.id, wire.generation);
 		this.label = wire.label;
 		this.intent = wire.intent;
+		this.toolCallId = wire.toolCallId;
 		this.resultText = wire.resultText;
 		this.errorText = wire.errorText;
 		this.structured = wire.structured;
@@ -161,6 +165,8 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
+		this.deliveryGroup = wire.deliveryGroup;
+		this.waveHeldUntil = wire.waveHeldUntil;
 		this.#foregroundWindowSpent = wire.foregroundWindowSpent;
 		const pids = wire.process?.pids ?? [];
 		this.process =
@@ -357,7 +363,9 @@ export class RemoteAsyncJobManager
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,
+			deliveryGroup: options?.deliveryGroup,
 			intent: options?.intent,
+			toolCallId: options?.toolCallId,
 			feed: feed?.wire(),
 			origin: options?.origin,
 			holdsRun: options?.holdsRun,

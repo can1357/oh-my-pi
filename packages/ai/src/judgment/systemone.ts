@@ -1,13 +1,16 @@
 /**
  * TypeSafe and OpenRouter use the `{ model, state, questions }` body. Images
- * join `state` without replacing it (see {@link stateWithImages}): TypeSafe as
- * references to a top-level `assets` map, OpenRouter as `image_url` data URL
- * parts. Cloudflare optionally accepts image data URLs in its envelope.
+ * join `state` without replacing it: TypeSafe as references to a top-level
+ * `assets` map (see {@link stateWithImages}), OpenRouter as `image_url` data URL
+ * parts of an array. Cloudflare optionally accepts image data URLs in its envelope.
  *
  * - `typesafe`: `POST {baseUrl}/v1/systemone` — TypeSafe and every System One
  *   server (OpenJEV, Kev, self-hosted Clef, OpenCode Zen, Command Code).
  * - `openrouter-decisions`: `POST {baseUrl}/decisions` under OpenRouter's
  *   `/api/alpha`; usage adds the billed `cost` in USD.
+ * - `stencil-systemone`: Stencil Cloud's `POST {baseUrl}/v1/systemone`, which
+ *   takes the OpenRouter Decisions body whichever provider answers: images ride as
+ *   `image_url` parts of `state`, and Cloud refuses TypeSafe's image header (422).
  * - `workers-ai-systemone`: Cloudflare Workers AI's `POST {baseUrl}/{model}`
  *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`, or a proxy
  *   base URL without the placeholder). The body names the model by its last
@@ -25,8 +28,18 @@
  *   go in a top-level array of base64 data URLs. Drex also rejects any text
  *   holding a base64 media data URL, so each one in `state`, `instructions` or
  *   `criteria` is replaced by a description (see {@link describeMediaDataUrls}).
+ * - `ollama-systemone`: local Ollama and Ollama Cloud at
+ *   `POST {baseUrl}/v1/systemone`. The same body; images are a top-level array
+ *   of bare base64 strings, as Ollama does not accept data URLs. Box questions
+ *   are not part of the API.
+ * - `subq-systemone`: SubQ Snap at `POST {baseUrl}/v1/systemone`. The same
+ *   typed body as System One; images are top-level `{ mediaType, base64 }`
+ *   objects rather than assets, data URLs, or `image_url` parts. Box questions
+ *   are not part of the API.
  */
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+import { normalizeStencilCloudOrigin } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { subqSystemOneBaseUrl } from "@oh-my-pi/pi-catalog/wire/subq";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
@@ -40,7 +53,7 @@ import {
 	type Questions,
 	tokenUsage,
 } from "./types";
-import { type DecodedJudgment, finiteNumber, type JudgmentImageAssets, type JudgmentWire } from "./wire";
+import { type DecodedJudgment, finiteNumber, type JudgmentImageAssets, type JudgmentWire, questionKey } from "./wire";
 
 function decodeSystemOne(payload: unknown): DecodedJudgment | undefined {
 	if (!isRecord(payload) || !isRecord(payload.answers)) return undefined;
@@ -48,9 +61,19 @@ function decodeSystemOne(payload: unknown): DecodedJudgment | undefined {
 	return {
 		model: typeof payload.model === "string" ? payload.model : undefined,
 		answers: payload.answers,
-		refused: [],
+		refused: refusedQuestions(payload.answers),
 		usage: tokenUsage(finiteNumber(usage.input_tokens), finiteNumber(usage.output_tokens), finiteNumber(usage.cost)),
 	};
+}
+
+/** Ids whose answer is OpenRouter's `{ type: "refusal" }`: the provider declined the question. */
+function refusedQuestions(answers: Readonly<Record<string, unknown>>): string[] {
+	const refused: string[] = [];
+	for (const id in answers) {
+		const answer = answers[id];
+		if (isRecord(answer) && answer.type === "refusal") refused.push(id);
+	}
+	return refused;
 }
 
 /**
@@ -101,12 +124,17 @@ interface SystemOneImageAsset {
 	data_base64: string;
 }
 
+/** The image's bytes as padded standard base64, which strict decoders require. */
+function canonicalBase64(image: ImageContent): string {
+	return Buffer.from(image.data, "base64").toString("base64");
+}
+
 function encodeSystemOneImage(image: ImageContent): SystemOneImageAsset {
 	const mimeType = image.mimeType.toLowerCase();
 	return {
 		type: "image",
 		format: mimeType === "image/png" ? "png" : "jpeg",
-		data_base64: Buffer.from(image.data, "base64").toString("base64"),
+		data_base64: canonicalBase64(image),
 	};
 }
 
@@ -167,7 +195,42 @@ export const typesafeWire: JudgmentWire = {
 	},
 };
 
-/** OpenRouter Decisions: System One body under `/api/alpha`, with image parts preserved in state. */
+/** Question ids every OpenRouter decision model and Ollama Cloud take; some (Gemini Decision) reject any other. */
+const PORTABLE_QUESTION_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Whether `questions` travel under their positions because an id of theirs is not portable. Ids never reach the model. */
+function needsQuestionKeys(questions: Questions): boolean {
+	for (const id in questions) if (!PORTABLE_QUESTION_ID.test(id)) return true;
+	return false;
+}
+
+/** {@link wireQuestions} under ids the server takes: the caller's, or positions when one is not portable. */
+function portableQuestions(questions: Questions): Record<string, WireQuestion> {
+	const wire = wireQuestions(questions);
+	if (!needsQuestionKeys(questions)) return wire;
+	const keyed: Record<string, WireQuestion> = {};
+	let index = 0;
+	for (const id in wire) keyed[questionKey(index++)] = wire[id];
+	return keyed;
+}
+
+/** Decodes the response to a {@link portableQuestions} request back under the caller's ids. */
+function decodePortable(payload: unknown, request: JudgmentRequest): DecodedJudgment | undefined {
+	const decoded = decodeSystemOne(payload);
+	if (!decoded || !needsQuestionKeys(request.questions)) return decoded;
+	const answers: Record<string, unknown> = idMap();
+	let index = 0;
+	for (const id in request.questions) {
+		const answer = decoded.answers[questionKey(index++)];
+		if (answer !== undefined) answers[id] = answer;
+	}
+	return { ...decoded, answers, refused: refusedQuestions(answers) };
+}
+
+/**
+ * OpenRouter Decisions: System One body under `/api/alpha`. Images follow the state as parts of an array, the one
+ * placement every model reads: Gemini Decision rejects parts nested in an object.
+ */
 export const openrouterDecisionsWire: JudgmentWire = {
 	...systemOneWire("/decisions"),
 	images: {},
@@ -181,12 +244,17 @@ export const openrouterDecisionsWire: JudgmentWire = {
 				...(image.detail !== undefined ? { detail: image.detail === "original" ? "auto" : image.detail } : {}),
 			},
 		}));
-		return {
-			state: imageParts.length ? stateWithImages(request.state, imageParts) : request.state,
-			model,
-			questions: wireQuestions(request.questions),
-		};
+		let state = request.state;
+		if (imageParts.length) state = Array.isArray(state) ? [...state, ...imageParts] : [state, ...imageParts];
+		return { state, model, questions: portableQuestions(request.questions) };
 	},
+	decode: decodePortable,
+};
+
+/** Stencil Cloud's System One route: the OpenRouter Decisions dialect posted to `/v1/systemone`. */
+export const stencilSystemOneWire: JudgmentWire = {
+	...openrouterDecisionsWire,
+	target: (baseUrl, _model, key) => ({ url: `${normalizeStencilCloudOrigin(baseUrl)}/v1/systemone`, token: key }),
 };
 
 /** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */
@@ -285,4 +353,65 @@ export const naceWire: JudgmentWire = {
 			},
 			model,
 		),
+};
+
+/**
+ * Decision models on a local Ollama server or Ollama Cloud (`clef`, `nimble`).
+ * https://docs.ollama.com/api/systemone
+ */
+export const ollamaWire: JudgmentWire = {
+	// A provider base URL override may name the OpenAI-compatible `/v1` or native `/api` root;
+	// System One sits at the server root's `/v1`.
+	target: (baseUrl, _model, key) => ({ url: `${baseUrl.replace(/\/(?:v1|api)$/, "")}/v1/systemone`, token: key }),
+	decode: decodePortable,
+	// The server takes 32 MiB per request including base64 and JSON. Ollama Cloud's tighter bounds are
+	// `judgment-image-input` rules.
+	images: {
+		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+		maxTotalBytes: 23 * 1024 * 1024,
+	},
+	ignoresImageDetail: true,
+	encode: (request, model) => ({
+		state: request.state,
+		model,
+		questions: portableQuestions(request.questions),
+		...(request.images?.length ? { images: request.images.map(canonicalBase64) } : {}),
+	}),
+};
+
+/**
+ * SubQ Snap decision models (`subq-snap-1.3`, `subq-snap-latest`, and the
+ * retired ids the API routes to 1.3). SubQ posts the System One body to
+ * `/v1/systemone` and takes images as `{ mediaType, base64 }` objects rather
+ * than TypeSafe's asset map, a data-URL array, or an `image_url` part.
+ * https://docs.subq.ai/endpoints/decisions-api
+ */
+export const subqWire: JudgmentWire = {
+	// A provider base URL override names the chat endpoint, which Snap rows
+	// inherit: post beside its `/v1`, not under it.
+	target: (baseUrl, _model, key) => ({ url: `${subqSystemOneBaseUrl(baseUrl)}/v1/systemone`, token: key }),
+	decode: decodeSystemOne,
+	images: {
+		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+		maxCount: 16,
+		maxBytes: 4 * 1024 * 1024,
+		maxTotalBytes: 23 * 1024 * 1024,
+	},
+	ignoresImageDetail: true,
+	encode(request, model) {
+		const images = request.images ?? [];
+		return {
+			state: request.state,
+			model,
+			questions: wireQuestions(request.questions),
+			...(images.length > 0
+				? {
+						images: images.map(image => ({
+							mediaType: image.mimeType.toLowerCase(),
+							base64: image.data,
+						})),
+					}
+				: {}),
+		};
+	},
 };

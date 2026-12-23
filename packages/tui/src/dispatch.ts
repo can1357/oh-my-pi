@@ -64,6 +64,9 @@ function deliver(node: UiNode, event: UiEvent): boolean {
 		case "send":
 			if (h.onSend) return (h.onSend(event.text, event), true);
 			break;
+		case "hold":
+			if (h.onHold) return (h.onHold(event), true);
+			break;
 		case "focus":
 			if (h.onFocus) return (h.onFocus(event), true);
 			break;

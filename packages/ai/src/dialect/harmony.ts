@@ -1,3 +1,4 @@
+import { literalOpeners } from "./markup";
 import type { Message, ToolCall } from "../types";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { asRecord, emitTextHolding, mintToolCallId, partialSuffixOverlapAny } from "./coercion";
@@ -327,6 +328,8 @@ function renderTranscript(messages: readonly Message[], options: DialectRenderOp
 const definition: DialectDefinition = {
 	dialect: "harmony",
 	prompt: dialectPrompt,
+	resultOpeners: [`${START}functions.`],
+	markup: literalOpeners(ALL_TOKENS),
 	createScanner: () => new HarmonyInbandScanner(),
 	renderToolCall,
 	renderAssistantToolCalls,

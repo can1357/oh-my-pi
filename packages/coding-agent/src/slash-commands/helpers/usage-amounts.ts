@@ -40,10 +40,17 @@ export function isRemainingOnlyAbsoluteAmount(limit: UsageLimit): boolean {
 const compactAmount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 const fractionalAmount = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 });
 
-function formatQuantity(value: number, unit: UsageLimit["amount"]["unit"], suffix: string): string {
-	if (unit === "usd") return `$${value.toFixed(2)} ${suffix}`;
+/** `"$9.20 left"`, or `"$1.50 debt"` for an overdrawn dollar balance. */
+export function formatRemaining(value: number, unit: UsageLimit["amount"]["unit"]): string {
+	if (unit === "usd") return value < 0 ? `$${(-value).toFixed(2)} debt` : `$${value.toFixed(2)} left`;
+	if (unit === "kwh") return `${formatKwh(value)} left`;
 	const formatted = (Math.abs(value) < 1 ? fractionalAmount : compactAmount).format(value);
-	return `${formatted} ${unit} ${suffix}`;
+	return `${formatted} ${unit} left`;
+}
+
+/** Four decimals: a single request uses a tiny fraction of a kWh. */
+export function formatKwh(value: number): string {
+	return `${Number(value.toFixed(4))} kWh`;
 }
 
 /**
@@ -81,5 +88,5 @@ export function totalRemainingOnly(
 /** `"100 credits left"` for a bucket of remaining-only limits, else `undefined`. */
 export function formatRemainingOnlyTotal(limits: readonly UsageLimit[]): string | undefined {
 	const total = totalRemainingOnly(limits);
-	return total === undefined ? undefined : formatQuantity(total.value, total.unit, "left");
+	return total === undefined ? undefined : formatRemaining(total.value, total.unit);
 }

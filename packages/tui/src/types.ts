@@ -2,7 +2,7 @@
  * The `JSX` namespace TypeScript checks TSX against, and what a JSX
  * expression evaluates to.
  */
-import type { TspKind, TspProps } from "@oh-my-pi/pi-wire";
+import type { TspKind, TspOverlayAnchor, TspProps } from "@oh-my-pi/pi-wire";
 import type { CanvasProps, Reveal, RevealAt, ScrollRequest, UiHandlers, UiNode } from "./node";
 import type { Reactive } from "./reactive";
 
@@ -47,10 +47,21 @@ export interface PageProps {
 	readonly dock?: number;
 }
 
-/** `overlay` attributes that never travel as props. */
+/**
+ * An overlay anchored to `node` wherever it is drawn (another region's composer chip from a layer),
+ * where a keypath anchor only reaches the overlay's own structural relatives. Natively the node's wire
+ * id goes out once it is placed; until then the overlay has no anchor.
+ */
+export interface NodeAnchor {
+	readonly node: UiNode;
+	readonly side: "above" | "below";
+}
+
+/** `overlay` attributes that never travel as props, and its anchor, which may name a node. */
 export interface OverlayAttributes {
 	/** Draw this full-size overlay as a page: see {@link PageProps}. */
 	page?: Reactive<PageProps | undefined>;
+	anchor?: Reactive<TspOverlayAnchor | NodeAnchor | undefined>;
 }
 
 /** `md` attributes that never travel as props. */
@@ -72,8 +83,8 @@ export declare namespace JSX {
 	interface IntrinsicAttributes {
 		key?: Reactive<string | undefined>;
 	}
-	type IntrinsicElements = { [K in TspKind]: KindAttributes<TspProps<K>> } & {
-		overlay: KindAttributes<TspProps<"overlay">> & OverlayAttributes;
+	type IntrinsicElements = { [K in Exclude<TspKind, "overlay">]: KindAttributes<TspProps<K>> } & {
+		overlay: KindAttributes<Omit<TspProps<"overlay">, "anchor">> & OverlayAttributes;
 		md: KindAttributes<TspProps<"md">> & MdAttributes;
 		canvas: Omit<KindAttributes<CanvasProps>, "paint" | "onMouse"> & Pick<CanvasProps, "paint" | "onMouse">;
 	};

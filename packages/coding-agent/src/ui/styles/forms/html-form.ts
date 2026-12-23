@@ -18,7 +18,7 @@ import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/te
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
 import { fitColumns, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -401,12 +401,16 @@ export function blockLines(
 	}
 }
 
-/** Preformatted text indented two cells, each line cut to `width`. */
+/** Preformatted text indented two cells, each line wider than `width` wrapped under that indent. */
 function codeLines(theme: Theme, text: string, width: number): string[] {
+	const room = Math.max(1, width - 2);
 	return text
 		.replaceAll("\t", "   ")
 		.split("\n")
-		.map(line => `  ${truncate(theme.fg("mdCodeBlock", line), Math.max(1, width - 2), "…")}`);
+		.flatMap(line => {
+			const rows = wrap(theme.fg("mdCodeBlock", line), room);
+			return (rows.length > 0 ? rows : [""]).map(row => `  ${row}`);
+		});
 }
 
 // ─── Folded fields ──────────────────────────────────────────────────────────

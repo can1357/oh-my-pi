@@ -353,15 +353,27 @@ function report(sock, id, file) {
 	worker.postMessage(frame, [frame.buffer]);
 	// The worker moves -1 to -2 once the frame is written, then to the ACK. Only the host's answer is
 	// held to the ACK budget: a cold relay must not cost a cell its tracking (a failed report ends the route).
-	if (
-		Atomics.wait(ack, 0, -1, SEND_TIMEOUT_MS) === "timed-out" ||
-		Atomics.wait(ack, 0, -2, ACK_TIMEOUT_MS) === "timed-out"
-	) {
+	if (!waitPast(ack, -1, SEND_TIMEOUT_MS) || !waitPast(ack, -2, ACK_TIMEOUT_MS)) {
 		// A late ACK must not satisfy the next route's request.
 		stopRelay(client);
 		return 2;
 	}
 	return Atomics.load(ack, 0);
+}
+
+/**
+ * Wait until `word[0]` is no longer `state`; false once `timeoutMs` passes first. The worker stores an ACK before it
+ * notifies, so that notify can land after this thread has seen the ACK and started the next report: "ok" alone does
+ * not mean the word changed. Taken as an answer, the report would pass on its frame's ACK to the next frame.
+ */
+function waitPast(word, state, timeoutMs) {
+	const deadline = performance.now() + timeoutMs;
+	for (;;) {
+		if (Atomics.load(word, 0) !== state) return true;
+		const left = deadline - performance.now();
+		if (left <= 0) return false;
+		Atomics.wait(word, 0, state, left);
+	}
 }
 
 // POSIX keys map each filesystem byte to one character. `/`, `.` and `..` still work

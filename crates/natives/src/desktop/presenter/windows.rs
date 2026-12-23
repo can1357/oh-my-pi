@@ -149,7 +149,10 @@ fn current(a: Anchor, overlay: HWND) -> bool {
 					size_of::<u32>() as u32,
 				) >= 0
 					&& cloak != 0;
-				if !hidden && (GetWindowRect(above, &mut r) == 0 || overlaps(r, a.bounds)) {
+				if !hidden
+					&& (GetWindowRect(above, &mut r) == 0 || overlaps(r, a.bounds))
+					&& !crate::desktop::cursor::owns_window(above)
+				{
 					return false;
 				}
 			}

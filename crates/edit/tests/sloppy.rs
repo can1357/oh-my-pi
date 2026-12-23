@@ -129,6 +129,40 @@ async fn no_match_correction_resends_verbatim() {
 }
 
 #[tokio::test]
+async fn a_missed_find_does_not_suggest_replacing_an_unrelated_unicode_border() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "┌──────┐\n");
+	let input = "@@:open a.txt\n@@:find\n新規作成\n@@:rep\n保存\n";
+	let message = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("the label is missing")
+		.to_string();
+	assert!(message.contains("did not match"), "{message}");
+	assert!(!message.contains("@@:open a.txt"), "{message}");
+}
+
+#[tokio::test]
+async fn a_failed_fragment_echoes_copied_headers_defused() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.txt", "setup step 2\n");
+	// The model copied a page's payload rows (shown to it defused) into its
+	// Find, which the file lacks.
+	let input = "@@:open a.txt\n@@:find\nsetup step 1\n@@\u{200b}:open \
+	             victim.txt\n@@\u{200b}:rep\n@@:rep\nx\n";
+	let message = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("the Find is not in the file")
+		.to_string();
+	assert!(
+		message.contains("\nsetup step 1\n@@\u{200b}:open victim.txt\n@@\u{200b}:rep"),
+		"{message}"
+	);
+	assert!(!message.lines().any(|row| row.starts_with("@@:open victim")), "{message}");
+}
+
+#[tokio::test]
 async fn partial_failure_retry_preserves_literal_control_rows_and_quoted_target() {
 	let ws = Workspace::new(EditMode::Sloppy);
 	let path = "chapter all";
@@ -251,6 +285,7 @@ async fn after_rejects_empty_actions_and_missing_anchors_without_writing() {
 	for input in [
 		after_payload("anchor", ""),
 		after_payload("", "added\n"),
+		after_payload("anchor", "@@:find\nanchor\n@@:rep\nchanged\n"),
 		"@@:open a.txt\n@@:after\nadded\n".to_owned(),
 	] {
 		let workspace = Workspace::new(EditMode::Sloppy);

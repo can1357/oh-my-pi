@@ -202,7 +202,7 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 | Setting | Default | What it does |
 |---|---|---|
 | `modelRoles` | `{}` | Map of role names to model selectors, comma lists, or `@role` aliases. |
-| `modelRoleStorage` | `global` | `global` saves hub edits to the active profile; `project` prompts between global and `.omp/config.yml`. |
+| `modelRoleStorage` | `global` | `global` saves hub edits to the active profile; `project` prompts between global and `.omp/config.yml`; `session` keeps role edits and preset switches local to the session. |
 | `defaultThinkingLevel` | `high` | Default reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, `auto`). |
 | `cycleOrder` | `[smol, default, slow]` | Role order for `Ctrl+P` / `Shift+Ctrl+P`. |
 | `modelPresets` | `{}` | Named snapshots of `modelRoles` and `defaultThinkingLevel`, managed by `/modelpreset`. |

@@ -7,6 +7,8 @@ provider "xinference" {
 		// The client's unauthenticated auth probe.
 		detect get="/v1/cluster/auth" json-key="auth"
 	}
+	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// Top-level `enable_thinking` is normalized across templates (Qwen

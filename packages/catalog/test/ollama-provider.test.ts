@@ -33,9 +33,27 @@ describe("ollama local provider discovery", () => {
 			input: ["text", "image"],
 		});
 		// The ladder is rule-owned and derived at build time: DeepSeek V4's wire-exact low/high/max lineage
-		// ladder (`classes/deepseek.kdl`) outranks the generic local-Ollama fallback (`providers/ollama.kdl`).
+		// ladder and its medium/xhigh → high folds (`classes/deepseek.kdl`) outrank the generic local-Ollama
+		// fallback (`providers/ollama.kdl`).
 		expect(model.thinking).toBeUndefined();
-		expect(buildModel(model).thinking).toEqual({ mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max] });
+		expect(buildModel(model).thinking).toEqual({
+			mode: "effort",
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+			effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.High },
+		});
+	});
+
+	test("serves decision models as System One judges from the server root", async () => {
+		const { byId } = await discover(["nimble:latest", "llama-plain:latest"], model => ({
+			capabilities: model === "nimble:latest" ? ["decision"] : ["completion"],
+		}));
+		expect(byId.get("nimble:latest")).toMatchObject({
+			api: "ollama-systemone",
+			kind: "judge",
+			baseUrl: "http://127.0.0.1:11434",
+			input: ["text"],
+		});
+		expect(byId.get("llama-plain:latest")).toMatchObject({ api: "openai-responses", baseUrl: LOCAL_V1 });
 	});
 
 	test("derives the rules ladder for thinking models and skips non-reasoning models", async () => {

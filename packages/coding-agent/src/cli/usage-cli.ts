@@ -82,6 +82,7 @@ import {
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
+import { formatRemaining } from "../slash-commands/helpers/usage-amounts";
 
 import { cfgRetryUsageReservePct } from "../session/settings";
 
@@ -280,6 +281,7 @@ const UNIT_SUFFIX: Record<UsageUnit, string> = {
 	bytes: " bytes",
 	percent: "",
 	usd: "",
+	kwh: " kWh",
 	unknown: "",
 };
 
@@ -294,6 +296,8 @@ function describeAmount(limit: UsageLimit): string {
 		parts.push(
 			`${formatUnitValue(amount.used, amount.unit)} / ${formatUnitValue(amount.limit, amount.unit)}${UNIT_SUFFIX[amount.unit]}`,
 		);
+	} else if (amount.unit === "usd" && amount.remaining !== undefined) {
+		parts.push(formatRemaining(amount.remaining, amount.unit));
 	} else if (absoluteUnit && amount.remaining !== undefined) {
 		parts.push(`${formatUnitValue(amount.remaining, amount.unit)}${UNIT_SUFFIX[amount.unit]} left`);
 	} else if (
@@ -776,7 +780,11 @@ function computePolicyDiagnostics(
 				? "inside-reserve"
 				: "eligible";
 	// Rounded exactly as the text view prints it (`toFixed(1)`), so JSON carries 9 rather than 8.999999999999996.
-	return { ...base, state, remainingPct: Number((remainingFraction * 100).toFixed(1)) };
+	return {
+		...base,
+		state,
+		remainingPct: Number((remainingFraction * 100).toFixed(1)),
+	};
 }
 
 function formatPolicyLine(policy: UsagePolicyDiagnostics, limits?: UsageLimit[]): string {
@@ -801,7 +809,9 @@ export function annotateUsagePolicy(
 	options: UsagePolicyDiagnosticsOptions,
 ): {
 	reports: (UsageReport & { policy?: UsagePolicyDiagnostics })[];
-	accountsWithoutUsage: (UsageAccountIdentity & { policy?: UsagePolicyDiagnostics })[];
+	accountsWithoutUsage: (UsageAccountIdentity & {
+		policy?: UsagePolicyDiagnostics;
+	})[];
 } {
 	const enabled = policyEnabledProviders(reports, accounts, options);
 	return {
@@ -880,8 +890,10 @@ function formatResetExpiryBanner(
 		const stored = options
 			.accounts(warning.provider)
 			.filter(account => reportMatchesStatus(report, { ...account, provider: warning.provider }));
+		// Claude accounts can bank resets that clear different limits; name the warned one.
+		const credit = warning.provider === "anthropic" && warning.creditId ? `:${warning.creditId}` : "";
 		const command =
-			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}` : "/usage reset";
+			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}${credit}` : "/usage reset";
 		lines.push(
 			`    ${verdicts[index]!.kind === "off" ? "spend it" : "or now"}:  ${chalk.cyan(command)} ${chalk.dim("in omp")}`,
 		);
@@ -1485,7 +1497,7 @@ async function runUsageResetCommand(
 	settings: Settings,
 	authStorage: AuthStorage,
 ): Promise<void> {
-	let providers = ["openai-codex", "anthropic"];
+	let providers = ["openai-codex", "anthropic", "stencil"];
 	if (cmd.target) {
 		const target = parseResetUsageTarget(cmd.target, RESET_COMMAND);
 		if ("error" in target) {
@@ -1503,7 +1515,7 @@ async function runUsageResetCommand(
 		const provider = normalizeResetProvider(cmd.provider);
 		if (!provider) {
 			failUsageReset(
-				"Saved resets exist only for Codex and Claude accounts. Use --provider openai-codex or anthropic.",
+				"Saved resets exist only for Codex, Claude and omp pass accounts. Use --provider openai-codex, anthropic or stencil.",
 			);
 			return;
 		}
@@ -1519,7 +1531,7 @@ async function runUsageResetCommand(
 				authStorage.resets.list({
 					provider,
 					baseUrlResolver,
-					signal: provider === "openai-codex" ? AbortSignal.timeout(10_000) : undefined,
+					signal: provider === "anthropic" ? undefined : AbortSignal.timeout(10_000),
 				}),
 			),
 		)
@@ -1545,6 +1557,7 @@ async function runUsageResetCommand(
 			label: maskText(account.label),
 			error: maskOptionalText(account.error),
 			unavailableReason: maskOptionalText(account.unavailableReason),
+			credits: account.credits?.map(credit => ({ ...credit, title: maskOptionalText(credit.title) })),
 		};
 	});
 
@@ -1592,7 +1605,10 @@ async function runUsageResetCommand(
 			return;
 		}
 		const lines = ["Saved rate-limit resets:", ...accounts.map(formatResetUsageAccountLine)];
-		lines.push("", `Spend one with \`${RESET_COMMAND} <provider>/<credential id>\`.`);
+		lines.push(
+			"",
+			`Spend one with \`${RESET_COMMAND} <provider>/<credential id>\`, or name the reset with \`${RESET_COMMAND} <provider>/<credential id>:<credit id>\`.`,
+		);
 		process.stdout.write(`${lines.join("\n")}\n`);
 		return;
 	}
@@ -1635,22 +1651,41 @@ async function runUsageResetCommand(
 			const { outcome } = await markedRedeem(async () => {
 				try {
 					// Bounded like the session executor's redeem: the fence is held until it settles.
-					return await authStorage.resets.redeem({ target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
+					return await authStorage.resets.redeem({
+						target,
+						baseUrlResolver,
+						signal: AbortSignal.timeout(15_000),
+					});
 				} catch (error) {
 					// A transport failure can land after the provider applied the reset.
 					recorded = { code: "error", error: String(error) };
-					return { ok: false, code: "network_error", provider, reason: errorMessage(error) };
+					return {
+						ok: false,
+						code: "network_error",
+						provider,
+						reason: errorMessage(error),
+					};
 				}
 			});
 			return outcome;
 		},
 	).catch(error => {
 		// The marker write after a spend can fail too; the attempt still gets its record.
-		logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });
+		logResetSpend({
+			trigger: "manual",
+			target,
+			code: "error",
+			error: String(error),
+		});
 		throw error;
 	});
 	if ("state" in result) {
-		logResetSpend({ trigger: "manual", target, code: "fenced", marker: result.state });
+		logResetSpend({
+			trigger: "manual",
+			target,
+			code: "fenced",
+			marker: result.state,
+		});
 		const ago = formatDuration(Date.now() - result.atMs);
 		failUsageReset(
 			result.state === "reset"
@@ -1808,10 +1843,22 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			getAccountPolicy: (provider, identity) => authStorage.oauth.policy(provider, identity),
 		};
 		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+		let brokerFailed = false;
 		const reports =
 			(await authStorage.usage.reports({
 				baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
+				onStoreFetchFailed: () => {
+					brokerFailed = true;
+				},
 			})) ?? [];
+		if (brokerFailed) {
+			// The store's aggregate fetch (the auth broker) failed. A report without
+			// its accounts would say they have no usage; a poller keeps its last good
+			// report on a failure instead.
+			process.stderr.write(`${chalk.red("Error: usage fetch failed: the auth broker did not answer.")}\n`);
+			process.exitCode = 1;
+			return;
+		}
 		const storedAccounts = collectStoredAccounts(authStorage);
 		let accounts = selectReportableAccounts(
 			storedAccounts,

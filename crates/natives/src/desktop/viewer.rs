@@ -24,7 +24,7 @@ mod windows;
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "linux")]
-pub(super) use linux::{capturing_viewer_window, x11_owner, x11_owner_pid};
+pub(super) use linux::{capturing_viewer_window, x11_client_owner, x11_owner, x11_owner_pid};
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(target_os = "windows")]

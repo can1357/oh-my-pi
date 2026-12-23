@@ -28,14 +28,33 @@ Say what you want, the same way you would type it. A realtime voice model listen
 | Key | During a call |
 | --- | --- |
 | `Space` | Mute or unmute your microphone |
+| `M` | Switch the voice model |
 | `Esc` or `Ctrl+C` | End the call |
 | `Ctrl+L` | End the call |
 
 Live voice uses your ChatGPT account. Sign in with `/login openai-codex`. See [Providers](/docs/providers).
 
+### Change the voice model
+
+Press `M` during a call, or click the model's name in Tern, and pick one:
+
+| Voice model | Account | How it talks |
+| --- | --- | --- |
+| GPT-Live 1.1 | ChatGPT or Stencil | Speaks and listens at once |
+| Grok Voice 3.0 | Stencil | Takes turns. Uses this machine's microphone and speaker only. |
+
+The call reconnects and keeps the conversation so far. Your choice lasts until you close omp. To keep it, set it in the config:
+
+```sh
+omp config set live.provider stencil
+omp config set live.model xai/grok-voice-3.0
+```
+
+This changes only who you talk to. The work still runs on your session's model.
+
 ### Change the voice
 
-Set `live.voice`. The default is `sol`. The other voices are `arbor`, `aube`, `breeze`, `bubbie`, `cove`, `ember`, `haetsal`, `hanul`, `himari`, `juniper`, `leher`, `maple`, `marin`, `miko`, `neer`, `porto`, `rindo`, `rio`, `rivage`, `selva`, `sonna`, `spruce`, `tinta`, `vale`, and `viola`.
+Leave `live.voice` unset to use the voice selected in your ChatGPT account. To choose a different voice, set its name or ID. Codex also accepts additional Live voices such as `haetsal` and `hanul` even when the account's voice picker omits them.
 
 ```sh
 omp config set live.voice maple
@@ -164,7 +183,7 @@ The tool uses the `speech` role. By default that is the local voice, which write
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `live.voice` | `sol` | Voice of live calls. |
+| `live.voice` | unset | Voice of live calls. Defaults to your ChatGPT account's voice on Codex. |
 | `live.endpoint` | unset | Your own realtime voice server. Unset uses ChatGPT. |
 | `live.apiKey` | unset | Key sent to `live.endpoint`. |
 | `stt.enabled` | `false` | Turns dictation on. |

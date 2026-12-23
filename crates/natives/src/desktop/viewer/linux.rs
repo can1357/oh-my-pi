@@ -28,9 +28,16 @@ impl Drop for CaptureScope {
 	}
 }
 
+pub(in crate::desktop) fn x11_owner(conn: &RustConnection, id: &str) -> CoreResult<(u32, u32)> {
+	x11_client_owner(conn, id.parse().map_err(|_| unsupported())?)
+}
+
 /// Query on the SAME X server as capture. An X client's `_NET_WM_PID` property
 /// is arbitrary client text, not proof. Remote X servers' PIDs are not local.
-pub(in crate::desktop) fn x11_owner(conn: &RustConnection, id: &str) -> CoreResult<(u32, u32)> {
+pub(in crate::desktop) fn x11_client_owner(
+	conn: &RustConnection,
+	client: u32,
+) -> CoreResult<(u32, u32)> {
 	let mut family = 0i32;
 	let mut size = size_of_val(&family) as libc::socklen_t;
 	// SAFETY: live borrowed fd; output and size are writable for the call.
@@ -44,17 +51,11 @@ pub(in crate::desktop) fn x11_owner(conn: &RustConnection, id: &str) -> CoreResu
 		)
 	} != 0
 		|| family != libc::AF_UNIX
+		|| client == 0
 	{
 		return Err(unsupported());
 	}
-	let spec = ClientIdSpec {
-		client: id
-			.parse()
-			.ok()
-			.filter(|id| *id != 0)
-			.ok_or_else(unsupported)?,
-		mask:   ClientIdMask::LOCAL_CLIENT_PID,
-	};
+	let spec = ClientIdSpec { client, mask: ClientIdMask::LOCAL_CLIENT_PID };
 	let reply = conn
 		.res_query_client_ids(&[spec])
 		.map_err(|_| unsupported())?

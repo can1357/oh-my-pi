@@ -2,8 +2,8 @@
  * `mcp` daemon module: the MCP host shared by every omp session.
  *
  * One unit is one upstream MCP server ({@link McpEndpoint}), keyed by
- * `mcpUnitKey`: a modern server is a single unit for all sessions, a
- * handshake-era one a unit per MCP manager. Sessions ask
+ * `mcpUnitKey`: a modern server and a handshake-era stdio server are a single
+ * unit for all sessions, a handshake-era remote one a unit per MCP manager. Sessions ask
  * {@link MCP_RESOLVE_METHOD} for a server's era, `open` its unit and `attach`
  * a tunnel speaking newline-delimited MCP 2026-07-28. The store with era
  * records and cached results lives in the module's state directory.

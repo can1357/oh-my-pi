@@ -8,9 +8,8 @@
  *
  * Terminal look: `ask` (`src/ui/styles/tools/ask.ts`), fed by {@link AskTerm}.
  */
-import { formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatCount, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import {
 	cardQuestion,
@@ -200,21 +199,36 @@ function DraftField(props: { readonly field: FormField; readonly nodeKey: string
 }
 
 /**
- * A draft content block. An `<svg>` is a fence Tern draws as it grows (the parser closes what is still open, so
- * each update is a whole picture); the rest draw as the panel draws them, an `<img>` as its stand-in.
+ * A draft content block. An `<svg>` is a fence Tern draws as it grows: the one the streaming args may still be
+ * writing is an open fence of its markup short of the end tags the parser closed it with, so each update extends
+ * the last; the rest draw as the panel draws them, an `<img>` as its stand-in.
  */
-function DraftBlock(props: { readonly block: FormBlock; readonly nodeKey: string }): JSXNode {
+function DraftBlock(props: {
+	readonly block: FormBlock;
+	readonly nodeKey: string;
+	readonly streaming: boolean;
+}): JSXNode {
 	const { block, nodeKey } = props;
-	if (block.kind === "svg") return <md key={nodeKey} role="omp.ask.figure" text={fenced("svg", block.markup)} />;
+	if (block.kind === "svg") {
+		const open = props.streaming && block.last;
+		const text = open
+			? `\`\`\`svg\n${block.markup.replace(/(?:\s*<\/[^<>]+>)+\s*$/, "")}`
+			: fenced("svg", block.markup);
+		return <md key={nodeKey} role="omp.ask.figure" text={text} stream={open} />;
+	}
 	return Block({ nodeKey, block, maxLines: 0 });
 }
 
 /** A draft deck card: its content over its swipe directions. */
-function DraftCard(props: { readonly card: SwipeCard; readonly nodeKey: string }): JSXNode {
-	const { card, nodeKey } = props;
+function DraftCard(props: {
+	readonly card: SwipeCard;
+	readonly nodeKey: string;
+	readonly streaming: boolean;
+}): JSXNode {
+	const { card, nodeKey, streaming } = props;
 	return (
 		<col key={nodeKey} role="omp.ask.field" gap="xs">
-			{card.blocks.map((block, at) => DraftBlock({ block, nodeKey: `${nodeKey}.${at}` }))}
+			{card.blocks.map((block, at) => DraftBlock({ block, nodeKey: `${nodeKey}.${at}`, streaming }))}
 			<text
 				key="swipe"
 				role="omp.ask.text"
@@ -229,11 +243,11 @@ function DraftCard(props: { readonly card: SwipeCard; readonly nodeKey: string }
 }
 
 /**
- * The form as it streams in: its sections in order (legends, content, fields) and its deck's cards. Nothing is
- * answerable; the ask panel takes over once the call runs.
+ * The form as it streams in (`streaming` until its args complete): its sections in order (legends, content,
+ * fields) and its deck's cards. Nothing is answerable; the ask panel takes over once the call runs.
  */
-function DraftForm(props: { readonly form: HtmlForm }): JSXNode {
-	const { form } = props;
+function DraftForm(props: { readonly form: HtmlForm; readonly streaming: boolean }): JSXNode {
+	const { form, streaming } = props;
 	return (
 		<col gap="md">
 			{form.sections.map((section, s) => (
@@ -244,11 +258,11 @@ function DraftForm(props: { readonly form: HtmlForm }): JSXNode {
 					{section.blocks.map((block, at) =>
 						block.kind === "field"
 							? DraftField({ field: block.field, nodeKey: `q${form.fields.indexOf(block.field)}` })
-							: DraftBlock({ block, nodeKey: `c${s}.${at}` }),
+							: DraftBlock({ block, nodeKey: `c${s}.${at}`, streaming }),
 					)}
 				</col>
 			))}
-			{form.cards.map((card, k) => DraftCard({ card, nodeKey: `k${k}` }))}
+			{form.cards.map((card, k) => DraftCard({ card, nodeKey: `k${k}`, streaming }))}
 		</col>
 	);
 }
@@ -304,7 +318,7 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		return {
 			head,
 			inline: true,
-			...(drawn ? { body: <DraftForm form={drawn} /> } : {}),
+			...(drawn ? { body: <DraftForm form={drawn} streaming={!state.argsComplete && !state.cancelled} /> } : {}),
 			term: { look: "ask", ...(drawn ? { draft: drawn } : {}), spinning: !state.argsComplete } satisfies AskTerm,
 		};
 	},
