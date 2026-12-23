@@ -15353,7 +15353,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// So does an aside waiting to start a turn: it is recorded without one.
 		const stopsWaitingWork =
 			!this.isStreaming &&
-			(this.#runActive || this.#unreadMessages.values().some(message => this.#isAsideQueued(message)));
+			(this.#runActive || Array.from(this.#unreadMessages).some(message => this.#isAsideQueued(message)));
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || stopsWaitingWork)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
