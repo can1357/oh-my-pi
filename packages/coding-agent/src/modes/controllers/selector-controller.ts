@@ -2313,7 +2313,10 @@ export class SelectorController {
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
 				loadAllSessions: () =>
-					SessionManager.listAllForPicker(undefined, allProjectsRootFor(this.ctx.sessionManager.getSessionDir())),
+					SessionManager.listAllForPicker(
+						undefined,
+						allProjectsRootFor(this.ctx.sessionManager.getLaunchSessionDir()),
+					),
 				loadFamilyTree: paths => readFamilyTree(paths),
 				pinnedIds,
 				// Tolerant of partial contexts and in-memory sessions (undefined file means no marker).

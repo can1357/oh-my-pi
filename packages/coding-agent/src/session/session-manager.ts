@@ -1318,6 +1318,8 @@ export class SessionManager {
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
 	#sessionDir: string;
+	/** The session dir this manager was constructed with (`--session-dir`, `""` for in-memory); resume and move reassign `#sessionDir` but not this. */
+	#launchSessionDir: string;
 	// A picked session file may sit beside project source. Its inferred parent
 	// is not a storage directory; only directories designated for sessions are.
 	#sessionStorageDirs: readonly string[];
@@ -1515,6 +1517,7 @@ export class SessionManager {
 		// Absolute, so session files (and `PI_SESSION_FILE` in bash and eval) stay
 		// valid after a command changes directory: `--session-dir` may be relative.
 		this.#sessionDir = sessionDir ? path.resolve(sessionDir) : sessionDir;
+		this.#launchSessionDir = this.#sessionDir;
 		this.#sessionStorageDirs = sessionStorageDirs ?? (persist && this.#sessionDir ? [this.#sessionDir] : []);
 		this.#persist = persist;
 		this.#storage = storage;
@@ -4323,6 +4326,11 @@ export class SessionManager {
 
 	getSessionDir(): string {
 		return this.#sessionDir;
+	}
+
+	/** The session dir the launch configured (`--session-dir`, `""` for in-memory); unlike {@link getSessionDir}, resume and move never reassign it. */
+	getLaunchSessionDir(): string {
+		return this.#launchSessionDir;
 	}
 
 	/** Backend used to read and write this session's transcript and its child transcripts. */

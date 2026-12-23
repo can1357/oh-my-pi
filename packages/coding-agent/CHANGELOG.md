@@ -267,6 +267,7 @@
 ### Fixed
 
 - The resume picker's all-projects scope lists every project under a `--session-dir` override instead of always scanning the default sessions store, and a custom root's loose top-level transcripts join its project buckets.
+- The all-projects resume picker no longer lists subagent transcripts under a custom `--session-dir` (per-session artifact dirs are not project buckets), and the in-session picker keeps the launch's `--session-dir` scope after a cross-project resume instead of narrowing to the resumed session's bucket; with `--no-session`, its all-projects listing falls back to the default store instead of scanning the working directory.
 
 ## [19.8.6] - 2026-12-20
 

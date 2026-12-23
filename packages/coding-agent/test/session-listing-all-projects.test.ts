@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { allProjectsRootFor, listAllSessionsForPicker } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { useTempAgentDir, writeJsonl } from "./helpers/session-dirs-3";
@@ -46,15 +47,31 @@ describe("all-projects listing", () => {
 			const idLoose = "0198aaaa-0000-7000-8000-000000000003";
 			await writeJsonl(path.join(bucketA, NAME(idA)), session(idA, "/proj/a", "alpha prompt"));
 			await writeJsonl(path.join(bucketB, NAME(idB)), session(idB, "/proj/b", "beta prompt"));
-			const loosePath = await writeJsonl(
-				root.join(NAME(idLoose)),
-				session(idLoose, "/proj/c", "loose prompt"),
-			);
+			const loosePath = await writeJsonl(root.join(NAME(idLoose)), session(idLoose, "/proj/c", "loose prompt"));
 
 			const listing = await listAllSessionsForPicker(storage, new Set(), root.path());
 			const sessions = await listing.complete;
 			expect(sessions.map(s => s.id).sort()).toEqual([idA, idB, idLoose].sort());
 			expect(sessions.find(s => s.path === loosePath)?.cwd).toBe("/proj/c");
+		} finally {
+			root.removeSync();
+		}
+	});
+
+	it("does not descend into a per-session artifact dir beside its transcript, keeping subagent transcripts out of the listing", async () => {
+		const root = TempDir.createSync("omp-session-artifact-root-");
+		try {
+			const idMain = "0198aaaa-0000-7000-8000-000000000004";
+			const idSub = "0198aaaa-0000-7000-8000-000000000005";
+			await writeJsonl(root.join(NAME(idMain)), session(idMain, "/proj/a", "main prompt"));
+			// A transcript `<ts>_<id>.jsonl` keeps its subagent transcripts in the artifact dir
+			// `<ts>_<id>/` beside it (`<AgentId>.jsonl`, `__advisor.jsonl`), like task/executor.ts writes them.
+			const artifactsDir = root.join(NAME(idMain).slice(0, -".jsonl".length));
+			await writeJsonl(path.join(artifactsDir, NAME(idSub)), session(idSub, "/proj/a", "subagent prompt"));
+
+			const listing = await listAllSessionsForPicker(storage, new Set(), root.path());
+			const sessions = await listing.complete;
+			expect(sessions.map(s => s.id)).toEqual([idMain]);
 		} finally {
 			root.removeSync();
 		}
@@ -81,5 +98,30 @@ describe("all-projects listing", () => {
 		expect(allProjectsRootFor(path.join(getSessionsDir(), "proj-a"))).toBeUndefined();
 		expect(allProjectsRootFor(custom)).toBe(custom);
 		expect(allProjectsRootFor(getSessionsDir())).toBeUndefined();
+		// In-memory sessions (`--no-session`) carry no session dir: the listing falls back to the default store.
+		expect(allProjectsRootFor("")).toBeUndefined();
+		expect(SessionManager.inMemory(dirs.cwd).getLaunchSessionDir()).toBe("");
+	});
+
+	it("keeps the launch root as the in-session all-projects scope after a cross-project resume", async () => {
+		const launchRoot = path.join(dirs.dir, "custom-sessions");
+		const idResumed = "0198aaaa-0000-7000-8000-000000000007";
+		// The recorded cwd exists, so the resume hops into the session's own bucket, as a cross-project resume does.
+		const recordedCwd = path.join(dirs.dir, "proj-b");
+		await Bun.write(path.join(recordedCwd, ".keep"), "");
+		const resumedFile = await writeJsonl(
+			path.join(dirs.dir, "--beta----proj-b--", NAME(idResumed)),
+			session(idResumed, recordedCwd, "resumed prompt"),
+		);
+		// Launch with a custom `--session-dir`, then resume a cross-project session the way the
+		// in-session picker does: a `setSessionFile` switch on the live manager.
+		const manager = SessionManager.create(dirs.cwd, launchRoot);
+		await manager.setSessionFile(resumedFile);
+		expect(manager.getSessionDir()).toBe(path.dirname(resumedFile));
+		expect(manager.getCwd()).toBe(recordedCwd);
+		// The in-session all-projects picker keeps the launch-configured root, not the resumed session's bucket.
+		expect(manager.getLaunchSessionDir()).toBe(launchRoot);
+		expect(allProjectsRootFor(manager.getSessionDir())).toBe(path.dirname(resumedFile));
+		expect(allProjectsRootFor(manager.getLaunchSessionDir())).toBe(launchRoot);
 	});
 });

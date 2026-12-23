@@ -1081,6 +1081,8 @@ export async function listAllSessionsForPicker(
  */
 export function allProjectsRootFor(sessionDir: string): string | undefined {
 	if (sessionDir === getSessionsDir()) return undefined;
+	// An in-memory session (`--no-session`) has no session dir: fall back to the default store.
+	if (sessionDir === "") return undefined;
 	return path.dirname(sessionDir) === getSessionsDir() ? undefined : sessionDir;
 }
 
@@ -1775,6 +1777,12 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  *
  * Unavailable buckets are skipped individually. Unexpected enumeration errors
  * propagate so callers can distinguish a failed scan from an empty result.
+ *
+ * A directory with a sibling `<name>.jsonl` is an artifact dir, not a bucket:
+ * under a custom sessions root each transcript pairs with `<ts>_<id>/` beside
+ * `<ts>_<id>.jsonl`, and its subagent transcripts (`<AgentId>.jsonl`,
+ * `__advisor.jsonl`) are not resumable sessions. The default store has no such
+ * file/directory pairs, so its buckets never hit this skip.
  */
 async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
 	let entries: fs.Dirent[];
@@ -1785,11 +1793,15 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 		throw err;
 	}
 	const glob = new Bun.Glob(pattern);
+	// readdir already enumerated the siblings: artifact dirs are found by name,
+	// without one stat per directory.
+	const fileSiblings = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
 	// Buckets scan concurrently: thousands of project directories listed one
 	// after another dominate every cross-project listing.
 	const buckets = await Promise.all(
 		entries.map(async entry => {
 			if (entry.isSymbolicLink() || !entry.isDirectory()) return [];
+			if (fileSiblings.has(`${entry.name}.jsonl`)) return [];
 			const dir = path.join(root, entry.name);
 			try {
 				return await Array.fromAsync(glob.scan({ cwd: dir, followSymlinks: true }), name => path.join(dir, name));

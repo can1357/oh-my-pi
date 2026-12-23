@@ -2153,7 +2153,8 @@ export async function runRootCommand(
 			}
 			if (outputSchema !== undefined) throw schemaLaunchPickerError("--resume");
 			pauseStartupWatchdog();
-			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker({ sessionsRoot: parsedArgs.sessionDir }));
+			const selectSessionImpl =
+				deps.selectSession ?? (await loadSessionPicker({ sessionsRoot: parsedArgs.sessionDir }));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
 				allSessions: preloadedAllSessions,
