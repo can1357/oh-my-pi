@@ -7,7 +7,7 @@ import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hoo
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { getAgentDir, getPluginsDir, getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils/dirs";
-import { runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
+import { loadBrokerExtensionProviders, runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
 import { gatewayRoutableModels } from "../../src/cli/auth-gateway-cli";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
@@ -110,7 +110,11 @@ test("the gateway skips an extension provider that declares models without a bas
 test.each([
 	["an unknown rule directive", `rules: { "not-a-directive": true }`],
 	["a header that is no string", `headers: { "x-acme": 1 }`],
-])("a provider the gateway skips for %s leaves no stream hook or login behind", async (_label, invalidField) => {
+	[
+		"a stream handler for a built-in api",
+		`api: "anthropic-messages", streamSimple: () => { throw new Error("unused"); }`,
+	],
+])("a provider the services skip for %s leaves no stream hook or login behind", async (_label, invalidField) => {
 	const invalid = await writeExtension(
 		dir.join("invalid.ts"),
 		"anthropic",
@@ -124,6 +128,11 @@ test.each([
 	try {
 		expect(await gatewayModels([invalid, valid])).toContain(MODEL);
 		expect(getProviderHooks("anthropic")).toBeUndefined();
+		expect(getOAuthProviders().map(provider => provider.name)).not.toContain("Skipped");
+
+		unregisterOAuthProvider(PROVIDER);
+		await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [invalid, valid], noExtensions: true });
+		expect(getOAuthProviders().map(provider => provider.id)).toContain(PROVIDER);
 		expect(getOAuthProviders().map(provider => provider.name)).not.toContain("Skipped");
 	} finally {
 		setProviderHooks("anthropic", undefined);
@@ -154,6 +163,16 @@ test.each([
 		"a promotion target that is no string",
 		"acme-invalid",
 		`${ACME}, models: [{ id: "chat", contextPromotionTarget: 5 }]`,
+	],
+	[
+		"a repeated model id whose second definition has invalid thinking",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat" }, { id: "chat", thinking: {} }]`,
+	],
+	[
+		"a repeated model id whose second definition cannot replace the first",
+		"acme-invalid",
+		`${ACME}, api: "openai-embeddings", models: [{ id: "chat", api: "openai-completions", reasoning: true }, { id: "chat", thinking: {} }]`,
 	],
 	["thinking that is null", "acme-invalid", `${ACME}, models: [{ id: "chat", thinking: null }]`],
 	[
@@ -207,6 +226,74 @@ test("the gateway keeps a provider's models when its extension then sets a rule 
 		expect(await gatewayModels([file, valid])).toEqual(expect.arrayContaining(["acme-twice/chat", MODEL]));
 	} finally {
 		setRuntimeProviderRule("acme-twice", undefined);
+	}
+});
+
+const LOGIN = (name: string) =>
+	`oauth: { name: "${name}", login: async () => { throw new Error("no login in tests"); } }`;
+
+/** Loads `calls`, one extension per inner list, into the broker and the gateway; returns each one's login name. */
+async function takeoverLogins(calls: string[][]): Promise<{ broker?: string; gateway?: string }> {
+	const extensions = await Promise.all(
+		calls.map(async (configs, index) => {
+			const file = dir.join(`takeover-${index}.ts`);
+			const body = configs.map(config => `pi.registerProvider("${PROVIDER}", { ${config} });`).join(" ");
+			await Bun.write(file, `export default pi => { ${body} };\n`);
+			return file;
+		}),
+	);
+	const login = () => getOAuthProviders().find(provider => provider.id === PROVIDER)?.name;
+	try {
+		await loadBrokerExtensionProviders(Settings.isolated(), { extensions, noExtensions: true });
+		const broker = login();
+		unregisterOAuthProvider(PROVIDER);
+		await gatewayModels(extensions);
+		return { broker, gateway: login() };
+	} finally {
+		setRuntimeProviderRule(PROVIDER, undefined);
+	}
+}
+
+const CHAT = `${ACME}, models: [{ id: "chat" }]`;
+
+test.each([
+	[
+		"another extension's invalid takeover",
+		[[`${CHAT}, ${LOGIN("First")}`], [`headers: { "x-acme": 1 }, ${LOGIN("Second")}`]],
+		"First",
+	],
+	[
+		"a rule its earlier models cannot be priced under",
+		[[`${CHAT}, ${LOGIN("First")}`, `${BAD_PRICES}, ${LOGIN("Second")}`]],
+		"First",
+	],
+	[
+		"models its earlier rule cannot price",
+		[[`${BAD_PRICES}, ${LOGIN("First")}`, `${CHAT}, ${LOGIN("Second")}`]],
+		"First",
+	],
+	[
+		"a valid takeover from a provider with such a rule",
+		[[`${BAD_PRICES}, ${LOGIN("First")}`], [`${CHAT}, ${LOGIN("Second")}`]],
+		"Second",
+	],
+])("the broker and the gateway keep the same login after %s", async (_label, calls, expected) => {
+	expect(await takeoverLogins(calls)).toEqual({ broker: expected, gateway: expected });
+});
+
+test("the broker drops an extension's usage hook when another extension takes over its provider", async () => {
+	const usage = `usage: { id: "${PROVIDER}", fetchUsage: async () => null }`;
+	const first = await writeExtension(dir.join("first.ts"), PROVIDER, `{ ${CHAT}, ${LOGIN("First")}, ${usage} }`);
+	const second = await writeExtension(dir.join("second.ts"), PROVIDER, `{ ${CHAT}, ${LOGIN("Second")} }`);
+	const storage = await AuthStorage.create(":memory:");
+	try {
+		const settings = Settings.isolated();
+		await loadBrokerExtensionProviders(settings, { extensions: [first], noExtensions: true }, storage);
+		expect(storage.usage.providerFor(PROVIDER)).toBeDefined();
+		await loadBrokerExtensionProviders(settings, { extensions: [first, second], noExtensions: true }, storage);
+		expect(storage.usage.providerFor(PROVIDER)).toBeUndefined();
+	} finally {
+		storage.close();
 	}
 });
 
