@@ -3,14 +3,7 @@ import { normalizeLiteLLMManagementBaseUrl } from "@oh-my-pi/pi-catalog/provider
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { ProviderHttpError } from "../error";
 import type { Provider } from "../types";
-import type {
-	RequestLimitContext,
-	UsageFetchContext,
-	UsageFetchParams,
-	UsageLimit,
-	UsageProvider,
-	UsageReport,
-} from "../usage";
+import type { UsageFetchContext, UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "../usage";
 import { buildUsageAmount, parseIsoTimestamp, usageStatus } from "./shared";
 
 /** LiteLLM budget durations (`30s`, `7d`, `1mo`); other values are not trusted as display labels. */
@@ -133,13 +126,13 @@ async function fetchLiteLLMUsage(params: UsageFetchParams, ctx: UsageFetchContex
 }
 
 /**
- * Budgets LiteLLM enforces on a request. It checks none for a model priced at
- * zero, and by default checks the user's own budget only for a key outside any
- * team. `apply_user_budget_to_team_keys` is not visible to a client, so the
- * user budget counts only for a key known to be personal.
+ * Budgets LiteLLM enforces on a request. By default it checks the user's own
+ * budget only for a key outside any team. `apply_user_budget_to_team_keys` is
+ * not visible to a client, so the user budget counts only for a key known to
+ * be personal. LiteLLM also waives budgets for a group that declares a zero
+ * price, but its model metadata cannot prove that, so every model counts.
  */
-function litellmRequestLimits(report: UsageReport, { freeModel }: RequestLimitContext): UsageLimit[] {
-	if (freeModel) return [];
+function litellmRequestLimits(report: UsageReport): UsageLimit[] {
 	if (report.metadata?.personalKey === true) return report.limits;
 	const userBudget = `${report.provider}:user:budget`;
 	return report.limits.filter(limit => limit.id !== userBudget);

@@ -765,8 +765,9 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
-	it("switches to a zero-cost LiteLLM model although the key's budget is spent", async () => {
+	it("walks past a LiteLLM model priced at zero by the cost map once the key's budget is spent", async () => {
 		const baseUrl = "https://litellm.example.net/v1";
+		const zeroPrice = { input_cost_per_token: 0, output_cost_per_token: 0 };
 		const routes: Record<string, unknown> = {
 			"https://litellm.example.net/key/info": { info: { spend: 50, max_budget: 50 } },
 			"https://litellm.example.net/model_group/info": {
@@ -776,10 +777,13 @@ describe("AgentSession retry fallback", () => {
 						mode: "chat",
 						max_input_tokens: 200_000,
 						max_output_tokens: 32_000,
-						input_cost_per_token: 0,
-						output_cost_per_token: 0,
+						...zeroPrice,
 					},
 				],
+			},
+			// No declared price: LiteLLM still checks the budget.
+			"https://litellm.example.net/model/info": {
+				data: [{ model_name: "local-llama", model_info: { ...zeroPrice, pricing_overrides: [] } }],
 			},
 		};
 		const gatewayFetch = Object.assign(
@@ -789,10 +793,11 @@ describe("AgentSession retry fallback", () => {
 			},
 			{ preconnect: fetch.preconnect },
 		);
-		using dir = TempDir.createSync("omp-fallback-gateway-free-");
+		using dir = TempDir.createSync("omp-fallback-gateway-zero-");
 		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"), { usageFetch: gatewayFetch });
 		try {
 			auth.keys.setRuntime("anthropic", "anthropic-test-key");
+			auth.keys.setRuntime("openai", "openai-test-key");
 			const config = await writeLitellmConfig(dir, "gateway-models.json", {
 				baseUrl,
 				apiKey: "sk-gateway",
@@ -802,14 +807,15 @@ describe("AgentSession retry fallback", () => {
 			await h.registry.refreshProvider("litellm", "online");
 			await auth.usage.reports({ provider: "litellm", baseUrlResolver: () => baseUrl });
 			const { session, requested } = h.fallback({
-				chains: ["litellm/local-llama"],
+				chains: ["litellm/local-llama", GPT4O],
 				settings: USAGE_AWARE,
 				respond: { [SONNET]: { throw: OVERLOADED_503 } },
 			});
 
-			await turn(session, "Recover on the free gateway model");
+			await turn(session, "Recover past the zero-priced gateway model");
 
-			expect(requested).toEqual([SONNET, "litellm/local-llama"]);
+			expect(h.registry.find("litellm", "local-llama")).toBeDefined();
+			expect(requested).toEqual([SONNET, GPT4O]);
 			await session.dispose();
 		} finally {
 			auth.close();

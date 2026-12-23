@@ -3949,7 +3949,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					try {
 						usageHealth = await modelRegistry.authStorage.health.model(primary.model.provider, {
 							modelId: primary.model.id,
-							freeModel: primary.model.pricingStatus === "free",
 							baseUrl: primary.model.baseUrl,
 							reserveFraction: cfgRetryUsageReservePct.get(settings) / 100,
 						});

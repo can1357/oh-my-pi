@@ -440,8 +440,7 @@ describe("AuthStorage model usage health", () => {
 		{ name: "ignores the user budget for a team key", team: "t1", keySpend: 1, state: "healthy" },
 		{ name: "applies the user budget to a personal key", team: null, keySpend: 1, state: "depleted" },
 		{ name: "applies a team key's own budget", team: "t1", keySpend: 100, state: "depleted" },
-		{ name: "ignores spent budgets for a free model", team: null, keySpend: 100, freeModel: true, state: "unknown" },
-	])("LiteLLM config key: $name", async ({ team, keySpend, freeModel, state }) => {
+	])("LiteLLM config key: $name", async ({ team, keySpend, state }) => {
 		const routes: Record<string, unknown> = {
 			"https://gw.example/key/info": { info: { team_id: team, spend: keySpend, max_budget: 100 } },
 			"https://gw.example/v2/user/info": { user_id: "u1", spend: 20, max_budget: 20 },
@@ -458,7 +457,6 @@ describe("AuthStorage model usage health", () => {
 		await storage.usage.reports({ provider: "litellm", baseUrlResolver: () => "https://gw.example/v1" });
 		const health = await storage.health.model("litellm", {
 			modelId: "gpt-5",
-			freeModel,
 			baseUrl: "https://gw.example/v1",
 			reserveFraction: 0.1,
 			requestKeyOnly: true,

@@ -53,7 +53,7 @@ function quota(body: Record<string, unknown>) {
 }
 
 function scopedIds(report: UsageReport | null, modelId?: string) {
-	return report ? bifrostUsageProvider.requestLimits!(report, { modelId }).map(limit => limit.id) : [];
+	return report ? bifrostUsageProvider.requestLimits!(report, modelId).map(limit => limit.id) : [];
 }
 
 describe("bifrostUsageProvider", () => {

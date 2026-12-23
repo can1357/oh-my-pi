@@ -2555,7 +2555,6 @@ export class TurnRecovery {
 		try {
 			health = await this.#host.modelRegistry.authStorage.health.model(currentModel.provider, {
 				modelId: currentModel.id,
-				freeModel: currentModel.pricingStatus === "free",
 				sessionId: this.#host.sessionId(),
 				baseUrl: currentModel.baseUrl,
 				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
@@ -2692,7 +2691,6 @@ export class TurnRecovery {
 						candidateModel.provider,
 						{
 							modelId: candidateModel.id,
-							freeModel: candidateModel.pricingStatus === "free",
 							sessionId: this.#host.sessionId(),
 							baseUrl: candidateModel.baseUrl,
 							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
@@ -3023,7 +3021,6 @@ export class TurnRecovery {
 					try {
 						const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(candidate.provider, {
 							modelId: candidate.id,
-							freeModel: candidate.pricingStatus === "free",
 							sessionId: this.#host.sessionId(),
 							baseUrl: candidate.baseUrl,
 							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
@@ -3794,12 +3791,14 @@ export class TurnRecovery {
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
-				// Usage probes and the model swap can wait; register their signal as
-				// the retry controller so `abortRetry()` cancels the hop like the
-				// backoff sleep below.
-				const walkAbortController = this.#armRetryWait();
+				// Under usage-aware fallback the walk can wait on usage probes; register
+				// its signal as the retry controller so `abortRetry()` cancels the hop
+				// like the backoff sleep below.
+				const walkAbortController = cfgRetryUsageAwareFallback.get(this.#host.settings)
+					? this.#armRetryWait()
+					: undefined;
 				try {
-					walkAbortController.signal.throwIfAborted();
+					walkAbortController?.signal.throwIfAborted();
 					switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 						exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 						pinFallback: classifierRefusal,
@@ -3828,15 +3827,17 @@ export class TurnRecovery {
 									? parsedRetryAfterMs
 									: delayMs,
 							),
-						signal: walkAbortController.signal,
+						signal: walkAbortController?.signal,
 					});
-					walkAbortController.signal.throwIfAborted();
+					walkAbortController?.signal.throwIfAborted();
 				} catch (error) {
-					if (!walkAbortController.signal.aborted) throw error;
+					if (!walkAbortController?.signal.aborted) throw error;
 					if (this.#retryAbortController !== walkAbortController) return false;
 					return this.#endCancelledRetry();
 				} finally {
-					if (this.#retryAbortController === walkAbortController) this.#retryAbortController = undefined;
+					if (walkAbortController && this.#retryAbortController === walkAbortController) {
+						this.#retryAbortController = undefined;
+					}
 				}
 			}
 			// Auto fallback from a Fireworks Fast variant to its base model. Independent

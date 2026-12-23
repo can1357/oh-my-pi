@@ -3,7 +3,6 @@ import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { ProviderHttpError } from "../error";
 import type { Provider } from "../types";
 import type {
-	RequestLimitContext,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -282,11 +281,11 @@ async function fetchBifrostUsage(params: UsageFetchParams, ctx: UsageFetchContex
 }
 
 /**
- * Limits that gate `context.modelId`: key-wide ones, its route's provider
+ * Limits that gate `modelId`: key-wide ones, its route's provider
  * config, and its model config. Without a model only key-wide limits apply,
  * so one exhausted route never reads as the whole gateway being exhausted.
  */
-function bifrostRequestLimits(report: UsageReport, { modelId }: RequestLimitContext): UsageLimit[] {
+function bifrostRequestLimits(report: UsageReport, modelId?: string): UsageLimit[] {
 	return report.limits.filter(limit => {
 		const { modelId: scoped, tier } = limit.scope;
 		if (scoped === undefined && tier === undefined) return true;

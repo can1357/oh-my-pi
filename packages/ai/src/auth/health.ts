@@ -247,9 +247,7 @@ export class CredentialHealth implements HealthApi {
 			report = null;
 		}
 		const limits =
-			report && usageProvider.requestLimits
-				? usageProvider.requestLimits(report, { modelId: options.modelId, freeModel: options.freeModel })
-				: report?.limits;
+			report && usageProvider.requestLimits ? usageProvider.requestLimits(report, options.modelId) : report?.limits;
 		const account: ModelUsageAccountHealth = {
 			credentialId: STATIC_KEY_CREDENTIAL_ID,
 			credentialType: "api_key",

@@ -511,18 +511,11 @@ export interface UsageProvider {
 	 */
 	usesRequestKey?: boolean;
 	/**
-	 * For a `usesRequestKey` adapter: the limits of `report` that can refuse the
-	 * described request. Read only for the health of a static key, never to rank
-	 * or block stored credentials. Defaults to every limit.
+	 * For a `usesRequestKey` adapter: the limits of `report` that can refuse a
+	 * request for `modelId`. Read only for the health of a static key, never to
+	 * rank or block stored credentials. Defaults to every limit.
 	 */
-	requestLimits?(report: UsageReport, context: RequestLimitContext): UsageLimit[];
-}
-
-/** The request a {@link UsageProvider.requestLimits} hook selects limits for. */
-export interface RequestLimitContext {
-	modelId?: string;
-	/** The provider reports the model as free of charge. */
-	freeModel?: boolean;
+	requestLimits?(report: UsageReport, modelId?: string): UsageLimit[];
 }
 
 /** Request context used when ranking usage for a specific model. */
