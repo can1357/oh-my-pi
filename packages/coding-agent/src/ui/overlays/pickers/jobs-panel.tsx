@@ -389,19 +389,15 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				)
 			}
 			{() => {
+				const id = asking();
+				return id === undefined ? null : <StopConfirm title={askedTitle(id)} />;
+			}}
+			{() => {
 				const job = selectedJob();
 				const output = shown();
-				const id = asking();
 				if (!job || !output) return null;
 				return (
-					<JobDetail
-						job={job}
-						detail={detail()}
-						now={snapshot().now}
-						shown={output}
-						preferences={preferences()}
-						stopping={id === undefined ? undefined : askedTitle(id)}
-					/>
+					<JobDetail job={job} detail={detail()} now={snapshot().now} shown={output} preferences={preferences()} />
 				);
 			}}
 		</col>
@@ -499,8 +495,6 @@ function JobDetail(props: {
 	now: number;
 	shown: ShownOutput;
 	preferences: ShellVizPreferences;
-	/** Title of the job whose stop waits for an answer. */
-	stopping: string | undefined;
 }): JSXNode {
 	const { job, detail, shown } = props;
 	const running = job.status === "running";
@@ -509,7 +503,6 @@ function JobDetail(props: {
 	const presentation = stepPresentation(detail?.trace, props.preferences);
 	return (
 		<col key={stableKey(job.id)} role="omp.jobs.detail">
-			{props.stopping !== undefined && <StopConfirm title={props.stopping} />}
 			{facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
 			{job.type === "task" && (
 				<col key="about" role="omp.jobs.about" gap="xs">

@@ -152,6 +152,36 @@ test("asks which job to stop and keeps it running on Escape, a tab switch or onc
 	});
 });
 
+test("shows the stop question for a job that started after the sheet opened empty", () => {
+	createRoot(dispose => {
+		try {
+			const jobs = signal<JobsPanelSnapshot>({ running: [], recent: [] });
+			const cancelled: string[] = [];
+			const source: JobsPanelSource = {
+				load: () => jobs(),
+				inspect: () => undefined,
+				cancel: id => void cancelled.push(id),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			jobs.set({
+				running: [{ id: "bg_1", type: "bash", status: "running", label: "run suite", startTime: NOW - 1_000 }],
+				recent: [],
+			});
+			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+			bubbleEvent(strip, { type: "action", key: TABS_PATH, act: "close-tab", value: "bg_1", mods: [] });
+
+			const question = root.children().find(child => child.key() === "confirm");
+			expect(question?.children()[0]?.props()).toMatchObject({ spans: [{ t: "Stop “run suite”?" }] });
+			expect(question?.children().map(child => child.key())).toEqual([undefined, "stop-cancel", "stop-confirm"]);
+			expect(cancelled).toEqual([]);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("follows the log a running command redirects into until its own output takes over or the user picks it", () => {
 	createRoot(dispose => {
 		try {
