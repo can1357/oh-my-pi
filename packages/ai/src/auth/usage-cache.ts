@@ -50,7 +50,13 @@ export type UsageRequestDescriptor = {
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 /** Cached value and its logical expiry; used by UsageService. */
-export type UsageCacheEntry<T> = { value: T; expiresAt: number; refreshNotBefore?: number };
+export type UsageCacheEntry<T> = {
+	value: T;
+	expiresAt: number;
+	refreshNotBefore?: number;
+	/** Hash of the secret that a 401/403 failure entry rejected. */
+	secretHash?: string;
+};
 /**
  * A confirmed saved-reset spend; used by ResetCredits to invalidate the spent
  * account's snapshot. Without `credentialId` no snapshot is rewritten: the call
@@ -62,11 +68,17 @@ export type SpentReset = { credentialId?: number; cleared?: readonly string[]; s
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
-		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown; refreshNotBefore?: unknown };
+		const parsed = JSON.parse(raw) as {
+			value?: T;
+			expiresAt?: unknown;
+			refreshNotBefore?: unknown;
+			secretHash?: unknown;
+		};
 		const expiresAt = typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined;
 		if (!expiresAt || !Number.isFinite(expiresAt)) return undefined;
 		const refreshNotBefore = typeof parsed.refreshNotBefore === "number" ? parsed.refreshNotBefore : undefined;
-		return { value: parsed.value as T, expiresAt, refreshNotBefore };
+		const secretHash = typeof parsed.secretHash === "string" ? parsed.secretHash : undefined;
+		return { value: parsed.value as T, expiresAt, refreshNotBefore, secretHash };
 	} catch {
 		return undefined;
 	}
@@ -265,7 +277,8 @@ export class UsageCache {
 		const deadline = value === null ? undefined : retentionDeadline(value);
 		// Failure cooldowns must not make a last-good report fresh beyond retention.
 		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
-		const payload = JSON.stringify({ value, expiresAt, refreshNotBefore: entry.refreshNotBefore });
+		const { refreshNotBefore, secretHash } = entry;
+		const payload = JSON.stringify({ value, expiresAt, refreshNotBefore, secretHash });
 		this.#store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor((deadline ?? expiresAt) / 1000));
 	}
 

@@ -613,6 +613,10 @@ export class UsageService implements UsageApi {
 			const invalidated = usageCacheEpoch !== this.#deps.cache.probeEpoch(floor > 0);
 			if (result !== null && typeof result !== "number") {
 				const report = result;
+				// Success ends a recorded rejection, even when the report itself is discarded.
+				if (this.#deps.cache.get<number | null>(failureKey)?.value) {
+					this.#deps.cache.set(failureKey, { value: null, expiresAt: 0 });
+				}
 				if (invalidated) return floor > 0 ? null : report;
 				this.#deps.blocks.reconcileRequest(request, report);
 				// Success: stagger per-credential cache expiry so all accounts don't
@@ -651,7 +655,20 @@ export class UsageService implements UsageApi {
 			if (recoveryEpoch === this.#deps.cache.recoveryEpoch(request.provider)) {
 				// The cooldown owns its reason. A subsequent process can explain a cached
 				// rejection without resolving the stored reference again for display.
-				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
+				const secret = request.credential.accessToken ?? request.credential.apiKey ?? "";
+				const secretHash = Bun.hash(secret).toString(16);
+				let rejection = result;
+				// A transient failure says nothing about auth: keep this secret's rejection
+				// unless a report has landed since (probe or response headers).
+				if (rejection === null && this.#deps.cache.lastGood(cacheKey) === null) {
+					const prior = this.#deps.cache.get<401 | 403 | null>(failureKey);
+					if (prior?.secretHash === secretHash) rejection = prior.value;
+				}
+				this.#deps.cache.set(failureKey, {
+					value: rejection,
+					expiresAt: coolDown,
+					secretHash: rejection === null ? undefined : secretHash,
+				});
 			}
 			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
 			return lastGood;
