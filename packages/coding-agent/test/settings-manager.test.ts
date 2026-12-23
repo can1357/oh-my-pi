@@ -56,7 +56,12 @@ import {
 	cfgTaskAgentModelOverrides,
 } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
-import { cfgModelRoles, cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import {
+	cfgComposerPredictionModel,
+	cfgModelRoles,
+	cfgDisabledProviders,
+	cfgEnabledModels,
+} from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { cfgCompactionIdleEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
@@ -377,6 +382,14 @@ describe("Settings", () => {
 	const readSettings = async (): Promise<Record<string, unknown>> =>
 		(await Bun.file(getConfigPath()).exists()) ? readYaml(getConfigPath()) : {};
 	const brokenBackups = (dir: string) => fs.readdirSync(dir).filter(name => name.startsWith("config.yml.broken-"));
+
+	it("does not let a project redirect predictions or a malformed override silently select the main model", async () => {
+		await writeYaml(projectConfigPath(), { composer: { predictionModel: "other/large" } });
+		await writeSettings({ composer: { predictionModel: "@smol" } });
+		expect(cfgComposerPredictionModel.get(await init())).toBe("@smol");
+		await writeSettings({ composer: { predictionModel: false } });
+		await expect(Settings.loadReadOnly({ cwd: agentDir, agentDir })).rejects.toThrow(/composer\.predictionModel/);
+	});
 	/** Touches an unrelated key so the (migrated) tree is written back, then returns config.yml. */
 	const saveTouched = async (settings: Settings) => {
 		cfgDisplayCacheMissMarker.set(settings, true);

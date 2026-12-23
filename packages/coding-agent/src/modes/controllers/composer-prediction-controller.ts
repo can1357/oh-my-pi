@@ -4,6 +4,7 @@ import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-c
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger } from "@oh-my-pi/pi-utils";
+import { cfgComposerPredictionModel } from "../../config/model-settings";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import {
@@ -68,9 +69,8 @@ interface Prediction {
 type PredictionContext = Pick<InteractiveModeContext, "settings" | "viewSession" | "focusedAgentId" | "composer">;
 
 /**
- * Composer predictions: once a turn completes, run an ephemeral side turn on
- * the session's model and context (the same prompt prefix, so it reads the
- * prompt cache) asking for the user's likely next message, or with
+ * Composer predictions: once a turn completes, ask the session model over its
+ * warm prefix or a configured model over a redacted excerpt for the user's likely next message, or with
  * `composer.predictionAlternatives` up to four of them, then offer them in the
  * empty composer. Tab or Right inserts one; nothing is sent.
  */
@@ -177,14 +177,9 @@ export class ComposerPredictionController {
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
 		const model = session.model;
-		if (
-			!model ||
-			!canCacheTurnEndSideTurn(model) ||
-			session.isStreaming ||
-			session.isCompacting ||
-			this.#ctx.composer.text()
-		)
-			return;
+		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		const selector = cfgComposerPredictionModel.get(this.#ctx.settings);
+		if (!selector && !canCacheTurnEndSideTurn(model)) return;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {
@@ -270,11 +265,14 @@ export class ComposerPredictionController {
 		// A finished reply's usage is journaled once the request settles, so its record can say whether the reply was
 		// offered. Attempts that did not finish are journaled as they arrive.
 		let pendingUsage: AssistantMessage | undefined;
+		const configured = cfgComposerPredictionModel.get(this.#ctx.settings) !== undefined;
 		try {
 			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
 				promptText: renderComposerPredictionPrompt(alternatives),
-				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
+				maxTokens:
+					!configured && composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
+				composerPrediction: configured || undefined,
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => {
 					if (pendingUsage) this.#recordUsage(source, pendingUsage);
@@ -283,6 +281,10 @@ export class ComposerPredictionController {
 					else this.#recordUsage(source, message);
 				},
 			});
+			if (configured) {
+				source.model = `${assistantMessage.provider}/${assistantMessage.model}`;
+				deadline.throwIfAborted();
+			}
 			const choices = parseComposerPredictionReply(replyText, alternatives);
 			if (!choices && assistantMessage.stopReason === "length") {
 				logger.debug("Composer prediction ran out of output tokens before a usable reply", {

@@ -2,11 +2,14 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { logger } from "@oh-my-pi/pi-utils";
-import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { assistantMessage, messageTexts, stubTool, userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { rejectionOf } from "./helpers/rejection";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** A completed Responses stream that answers `text`. */
@@ -280,6 +283,116 @@ it("keeps the Anthropic main prefix and thinking parameters on composer predicti
 	expect(prediction!.tools).toEqual(main!.tools);
 	expect(prediction!.messages.slice(0, main!.messages.length)).toEqual(main!.messages);
 	expect(JSON.stringify(prediction!.messages.slice(main!.messages.length))).toContain(promptText);
+});
+
+describe("composer predictions on another model", () => {
+	const harness = useSessionHarness();
+	beforeAll(() => {
+		harness.modelRegistry.registerProvider("prediction-fixture", {
+			api: "openai-completions",
+			apiKey: "prediction-test-key",
+			baseUrl: "https://prediction.invalid/v1",
+			models: [
+				{ id: "small", contextWindow: 8192 },
+				{ id: "tiny", contextWindow: 512 },
+			].map(({ id, contextWindow }) => ({
+				id,
+				name: id,
+				input: ["text"],
+				reasoning: false,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow,
+				maxTokens: 2048,
+			})),
+		});
+	});
+
+	it("sends only bounded, masked conversation text under the prediction model's own credentials and limits", async () => {
+		const side = createMockModel({
+			provider: "prediction-fixture",
+			id: "small",
+			responses: [{ content: ["Continue"], responseHeaders: { "x-test": "received" } }],
+		});
+		const excluded = { ...userMessage("private display row"), excludeFromContext: true };
+		const billed: string[] = [];
+		let responseHeader: string | undefined;
+		const { session } = harness.create({
+			settings: { "composer.predictionModel": "prediction-fixture/small", "secrets.enabled": "off" },
+			agent: { promptCacheKey: "main-cache" },
+			tools: [stubTool("private_tool")],
+			messages: [
+				userMessage(`${"x".repeat(500)} sk-${"z".repeat(60)} private suffix`),
+				{
+					...userMessage("private expanded attachment"),
+					richText: ["Look here", { type: "paste", n: 1, wrapped: true, content: "private paste" }],
+				},
+				{ ...userMessage("private synthetic"), synthetic: true },
+				{ ...userMessage("private instruction"), attribution: "agent" },
+				excluded,
+				{
+					role: "toolResult",
+					toolCallId: "call",
+					toolName: "private_tool",
+					content: [{ type: "text", text: "private output" }],
+					isError: false,
+					timestamp: 1,
+				},
+				assistantMessage([
+					{ type: "thinking", thinking: "private reasoning" },
+					{
+						type: "text",
+						text: `private prefix ${"y".repeat(2048)} Continue?`,
+						textSignature: "private signature",
+					},
+				]),
+			],
+			config: {
+				onResponse: response => {
+					responseHeader = response.headers["x-test"];
+				},
+				sideStreamFn: (model, context, options) => {
+					expect([model.provider, model.id]).toEqual([side.provider, side.id]);
+					return side.stream(model, context, options);
+				},
+			},
+		});
+		const result = await session.runEphemeralTurn({
+			composerPrediction: true,
+			promptText: "Predict.",
+			minimizeEffort: true,
+			onUsage: message => billed.push(message.model),
+		});
+		expect(result.replyText).toBe("Continue");
+		expect(billed).toEqual(["small"]);
+		expect(responseHeader).toBe("received");
+		const { context, options } = side.calls[0]!;
+		expect(await resolveApiKeyOnce(options?.apiKey)).toBe("prediction-test-key");
+		expect(options?.maxTokens).toBe(2048);
+		expect(options?.promptCacheKey).toBeUndefined();
+		expect(options?.parentSessionId).toBeUndefined();
+		expect(options?.providerSessionState).toBeUndefined();
+		expect(context.systemPrompt).toBeUndefined();
+		expect(context.tools).toEqual([]);
+		expect(JSON.stringify(context)).not.toMatch(/private|sk-/);
+		expect(messageTexts(context.messages)).toEqual([
+			expect.stringMatching(/^x{500}/),
+			"Look here",
+			expect.stringMatching(/y+ Continue\?$/),
+			"Predict.",
+		]);
+	});
+
+	it("skips inference when the selected model's window leaves no room for a reply", async () => {
+		const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+		const { session } = harness.create({
+			settings: { "composer.predictionModel": "prediction-fixture/tiny" },
+			messages: [userMessage("Status?"), assistantMessage("Ready.")],
+			config: { sideStreamFn: side.stream },
+		});
+		const error = await rejectionOf(session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." }));
+		expect(String(error)).toContain("context window");
+		expect(side.calls).toHaveLength(0);
+	});
 });
 
 describe("one-shot side request state", () => {

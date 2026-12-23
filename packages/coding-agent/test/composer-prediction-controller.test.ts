@@ -87,6 +87,7 @@ interface HarnessOptions {
 	/** What `ephemeralMaxTokensPreservesRequest()` reports for the session. */
 	capPreservesRequest?: boolean;
 	model?: Model;
+	settings?: Settings;
 	thinkingLevel?: ThinkingLevel;
 	deadlineMs?: number;
 	/** Value of the `composer.predictionTimeoutMs` setting; unset leaves the setting unconfigured. */
@@ -128,13 +129,15 @@ function harness(options: HarnessOptions = {}) {
 	};
 	const editor = new Composer({ text: options.draft ?? "" });
 	const ctx = {
-		settings: Settings.isolated({
-			"composer.predictions": options.enabled ?? true,
-			"composer.predictionAlternatives": options.alternatives ?? false,
-			...(options.predictionTimeoutMs === undefined
-				? {}
-				: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
-		}),
+		settings:
+			options.settings ??
+			Settings.isolated({
+				"composer.predictions": options.enabled ?? true,
+				"composer.predictionAlternatives": options.alternatives ?? false,
+				...(options.predictionTimeoutMs === undefined
+					? {}
+					: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
+			}),
 		viewSession: session,
 		focusedAgentId: options.focusedAgentId,
 		composer: editor,
@@ -208,6 +211,27 @@ async function offer(options: HarnessOptions = {}, text = "now run the tests", t
 }
 
 describe("ComposerPredictionController", () => {
+	it("offers predictions from a configured model even when the active model cannot share its cache", async () => {
+		const { controller, turns, usageEntries } = harness({
+			settings: Settings.isolated({ "composer.predictionModel": "@smol" }),
+			model: { ...MODEL, sideTurnCache: "never" },
+		});
+		controller.request();
+		const turn = turns[0]!;
+		expect(turn.options.composerPrediction).toBe(true);
+		const message = createAssistantMessage("run the tests");
+		message.provider = "openai";
+		message.model = "gpt-4o-mini";
+		turn.options.onUsage?.(message);
+		turn.resolve({ replyText: "run the tests", assistantMessage: message, messages: [message] });
+		await turn.promise;
+		expect(controller.choices).toEqual(["run the tests"]);
+		expect(usageEntries()[0]).toMatchObject({
+			provider: "openai",
+			model: "gpt-4o-mini",
+			completion: { offered: true },
+		});
+	});
 	it("offers the reply for the conversation it was predicted from", async () => {
 		const { controller, reply, renders } = harness();
 		controller.request();

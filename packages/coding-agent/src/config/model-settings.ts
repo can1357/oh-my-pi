@@ -231,6 +231,20 @@ export const cfgModelPresets = register({
 	default: EMPTY_MODEL_PRESETS_RECORD,
 });
 
+// A repository must not be able to redirect conversation excerpts to a different provider.
+export const cfgComposerPredictionModel = operatorValue(
+	register({
+		id: "composer.predictionModel",
+		type: "string",
+		default: undefined,
+		validate(value) {
+			if (value != null && (typeof value !== "string" || !value.trim())) {
+				throw new Error("composer.predictionModel must name a provider/model or @role");
+			}
+		},
+	}),
+);
+
 /** The configured preset new sessions start on. */
 export const cfgModelPreset = register({ id: "modelPreset", type: "string", default: undefined });
 
