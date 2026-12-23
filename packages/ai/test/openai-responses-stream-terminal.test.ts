@@ -12,9 +12,9 @@ import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-respo
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { readSse, streamOf } from "./helpers/tai7";
 
 type Ev = Record<string, unknown>;
 type Emitted = { type?: string } & Record<string, unknown>;
@@ -254,39 +254,28 @@ describe("processResponsesStream: terminal events", () => {
 		expect(output.content).toEqual([...content]);
 	});
 
-	// The auth gateway's Responses encoder sends a call's streamed text as its `arguments.done` when the call
-	// ends, and closes the item `completed`; at a `length` stop that text is the cut JSON prefix. The client
-	// must not read that `.done` as proof the call finished.
-	test("keeps a call that the gateway encoder cut at max output at length", async () => {
-		const call: ToolCall = { type: "toolCall", id: "call_1", name: "read", arguments: {} };
-		const message: AssistantMessage = {
-			...makeOutput(),
-			api: "openai-completions",
-			content: [call],
-			stopReason: "length",
-		};
-		const providerEvents: AssistantMessageEvent[] = [
+	// The auth gateway's Responses encoder closes every call when the provider ends it, also one the output
+	// limit cut. The client must not read that as proof the call finished.
+	const patchTool = { name: "edit", customWireName: "apply_patch" };
+	test.each<[string, Pick<ToolCall, "name" | "customWireName">, string, "length" | "toolUse"]>([
+		["cut function call", { name: "read" }, '{"path":"a.tx', "length"],
+		["cut custom call", patchTool, "*** Begin Patch\n*** Add File: a", "length"],
+		["finished custom call", patchTool, "*** Begin Patch\n*** End Patch", "toolUse"],
+	])("keeps the stop reason of the gateway encoder's %s", async (_name, tool, delta, reason) => {
+		const call: ToolCall = { type: "toolCall", id: "call_1", arguments: {}, ...tool };
+		const message: AssistantMessage = { ...makeOutput(), content: [call], stopReason: reason };
+		const events: AssistantMessageEvent[] = [
 			{ type: "start", partial: message },
 			{ type: "toolcall_start", contentIndex: 0, partial: message },
-			{ type: "toolcall_delta", contentIndex: 0, delta: '{"path":"a.tx', partial: message },
+			{ type: "toolcall_delta", contentIndex: 0, delta, partial: message },
 			{ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message },
-			{ type: "done", reason: "length", message },
+			{ type: "done", reason, message },
 		];
-		const providerStream = new AssistantMessageEventStream();
-		queueMicrotask(() => {
-			for (const event of providerEvents) providerStream.push(event);
-			providerStream.end();
-		});
-		const sse = await new Response(encodeStream(providerStream, "gpt-test")).text();
-		const events: Ev[] = sse
-			.split("\n")
-			.filter(line => line.startsWith("data: ") && line !== "data: [DONE]")
-			.map(line => JSON.parse(line.slice("data: ".length)) as Ev);
-		expect(events.map(event => event.type)).toContain("response.function_call_arguments.done");
+		const frames = await readSse(encodeStream(streamOf(events), "gpt-test"));
 
-		const { output } = await run(events);
+		const { output } = await run(frames.filter(frame => frame.event).map(frame => frame.data));
 
-		expect(output.stopReason).toBe("length");
+		expect(output.stopReason).toBe(reason);
 	});
 
 	test.each([
