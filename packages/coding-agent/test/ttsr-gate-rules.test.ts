@@ -13,14 +13,14 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { createToolCommandHandler } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { cfgTtsrGateTimeoutMs } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
 	ExtensionActions,
 	ExtensionContextActions,
 	ExtensionUIContext,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import type { GatedCall, TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
@@ -30,6 +30,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import * as grammars from "@oh-my-pi/pi-coding-agent/utils/grammars";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as natives from "@oh-my-pi/pi-natives";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
@@ -1147,6 +1148,38 @@ describe("TTSR gate rules", () => {
 		const notices = events.filter(event => event.type === "notice");
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toMatchObject({ level: "warning", source: "ttsr" });
+	});
+
+	it("[gate-60] judges an extension tool's partial section that equals the file's digest", async () => {
+		const definition = {
+			name: "relocate",
+			label: "Relocate",
+			description: "Moves a file and appends a line",
+			parameters: type({ line: "string" }),
+			execute: async () => ({ content: [] }),
+			matcherEntries: ({ line }: { line: string }) => [{ path: "src/guarded.ts", digest: line }],
+			matcherSections: ({ line }: { line: string }) => [{ path: "src/guarded.ts", text: line, partial: true }],
+		};
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => pi.registerTool(definition),
+			"/work",
+			new EventBus(),
+			runtime,
+		);
+		const runner = new ExtensionRunner([extension], runtime, "/work", SessionManager.inMemory(), {} as ModelRegistry);
+		const [tool] = wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
+		const rule = gateRule("no-drop", {
+			scope: ["tool:relocate"],
+			globs: ["src/guarded.ts"],
+			condition: ["dropAll"],
+			onJudgeError: "block",
+		});
+		const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [tool]);
+
+		const { refusal } = await coordinator.gateToolCall({ tool, args: { line: "ok()" }, toolCallId: "call-1" });
+
+		expect(refusal).toContain("no-drop guidance");
 	});
 
 	it("asks nothing and runs a call outside the gate's scope, globs or prefilter", async () => {

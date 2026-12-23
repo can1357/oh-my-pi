@@ -273,8 +273,13 @@ export class TtsrToolInspector {
 		if (sections && sections.length > 0) {
 			const outputs = entries ? this.#toolCallOutputs(toolCall, 0, tool) : [];
 			for (const section of sections) {
-				// A section that is only added lines was judged as its digest.
-				if (entries?.some(entry => entry.path === section.path && entry.digest === section.text)) continue;
+				// A section that is only added lines was judged as its digest, unless the file gets more text.
+				if (
+					!section.partial &&
+					entries?.some(entry => entry.path === section.path && entry.digest === section.text)
+				) {
+					continue;
+				}
 				outputs.push({
 					content: section.text,
 					context: { ...this.perFileContext(context, section.path), partial: section.partial },
