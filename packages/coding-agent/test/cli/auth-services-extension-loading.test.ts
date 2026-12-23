@@ -133,10 +133,10 @@ test("the broker skips configured extensions by default and with --no-extensions
 
 	// Enabled via config.yml, overridden by --no-extensions.
 	unregisterOAuthProvider(PROVIDER);
-	await loadBrokerExtensionProviders(
-		Settings.isolated({ extensions: [configured], "auth.broker.extensions": true }),
-		{ extensions: [explicit], noExtensions: true },
-	);
+	await loadBrokerExtensionProviders(Settings.isolated({ extensions: [configured], "auth.broker.extensions": true }), {
+		extensions: [explicit],
+		noExtensions: true,
+	});
 	expect(getOAuthProviders().map(provider => provider.id)).toContain(PROVIDER);
 	expect(getOAuthProviders().map(provider => provider.id)).not.toContain(CONFIGURED_PROVIDER);
 
