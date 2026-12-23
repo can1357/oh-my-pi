@@ -593,6 +593,39 @@ describe("role model fast mode", () => {
 			});
 		});
 
+		it.each([
+			["standard", null, true],
+			["Priority", "priority", false],
+		] as const)("keeps the %s tier an earlier print run was given", async (_name, tier, defaultFast) => {
+			await reopenPlan(
+				{ openAIServiceTier: tier },
+				async first => {
+					const chosen = tier ? { openai: tier } : {};
+					await runPrintMode(first, { mode: "text" });
+					expect(first.serviceTierByFamily).toEqual(chosen);
+					await first.sessionManager.flush();
+
+					const sessionManager = await SessionManager.open(first.sessionFile!, path.dirname(first.sessionFile!));
+					await startSession(
+						{ settings: first.settings, seedRoleFast: true, sessionManager },
+						async second => {
+							await runPrintMode(second, { mode: "text" });
+							expect(second.serviceTierByFamily).toEqual(chosen);
+						},
+						gpt(),
+					);
+					// The TUI can still resume planning from the saved transcript.
+					const saved = await SessionManager.open(first.sessionFile!, path.dirname(first.sessionFile!));
+					expect(saved.buildSessionContext()).toMatchObject({
+						mode: "plan",
+						modeData: { planFilePath: "local://PLAN.md" },
+					});
+					await saved.close();
+				},
+				defaultFast,
+			);
+		});
+
 		it("returns the standard tier after a refined plan moved to a new file", async () => {
 			await reopenPlan(
 				{},

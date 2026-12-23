@@ -10612,11 +10612,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Returns the service tiers planning replaced, for a host that opens a transcript saved in plan mode without
-	 * resuming the mode: the open restored PLAN's.
+	 * resuming the mode: the open restored PLAN's. A host that records no exit passes `staysInPlanMode`, which
+	 * drops the returned tiers from the journal: the transcript's own are current from here on.
 	 */
-	restorePrePlanServiceTiers(): void {
+	restorePrePlanServiceTiers(options?: { staysInPlanMode?: boolean }): void {
 		const tiers = this.journaledPrePlanServiceTiers();
-		if (tiers) this.#models.setServiceTiers(tiers);
+		if (!tiers) return;
+		this.#models.setServiceTiers(tiers);
+		if (options?.staysInPlanMode) this.#rejournalPrePlanServiceTiers(undefined);
+	}
+
+	/** Records `tiers` as the pre-plan ones of the plan mode this transcript's journal ends in, if it does. */
+	#rejournalPrePlanServiceTiers(tiers: ServiceTierByFamily | undefined): void {
+		const entry = this.sessionManager.getBranchView().findLast(item => item.type === "mode_change");
+		if (entry?.type !== "mode_change" || entry.mode !== "plan") return;
+		this.sessionManager.appendModeChange("plan", { ...entry.data, prePlanServiceTier: tiers });
 	}
 
 	/**
@@ -16361,13 +16371,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.settings.getRoleSwitchFast(role) !== undefined
 		) {
 			this.#prePlanServiceTiers = this.serviceTierByFamily;
-			const entry = this.sessionManager.getBranchView().findLast(item => item.type === "mode_change");
-			if (entry?.type === "mode_change" && entry.mode === "plan") {
-				this.sessionManager.appendModeChange("plan", {
-					...entry.data,
-					prePlanServiceTier: this.#prePlanServiceTiers,
-				});
-			}
+			this.#rejournalPrePlanServiceTiers(this.#prePlanServiceTiers);
 		}
 		this.#models.applyRoleFastMode(role);
 		const primary = this.#recovery.retryFallbackPrimary();
