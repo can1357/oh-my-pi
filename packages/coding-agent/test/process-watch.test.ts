@@ -275,7 +275,7 @@ describe("ProcessWatch", () => {
 
 	it("leaves host strain out once the stalled job it explains has ended", async () => {
 		jobs = [job("bg1", "cargo build"), job("bg2", "bun run dev")];
-		judge.answer = id => (id === "bg1" ? { stalled: 1 } : { ready: 1 });
+		judge.answer = id => ({ [id === "bg1" ? "stalled" : "ready"]: 1 });
 		const calm = { some: { avg10: 0, avg60: 0 } };
 		start(
 			{},
