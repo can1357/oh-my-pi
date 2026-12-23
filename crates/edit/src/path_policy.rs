@@ -427,6 +427,11 @@ impl PathRoots<'_> {
 		if expanded.chars().all(|c| c == '/') {
 			return self.cwd.to_path_buf();
 		}
+		// `/tmp` names the directory the shell and the other file tools use.
+		#[cfg(windows)]
+		if let Some(temp) = omp_vfs::msys::tmp_alias(expanded.as_bytes()) {
+			return temp;
+		}
 		lexical_absolute(Path::new(&expanded), self.cwd)
 	}
 }
@@ -471,7 +476,7 @@ impl NamedFile {
 fn expand_path(value: &str, home: &Path) -> String {
 	// Native Windows paths are preserved, but the TypeScript-only WSL and
 	// `normalizeWindowsDriveAliasPath` environment probes are intentionally
-	// omitted.
+	// omitted; only its `/tmp` alias applies, in `PathRoots::resolve`.
 	let mut value = value.to_owned();
 	if value.starts_with(':') {
 		let rest = &value[1..];
@@ -1346,6 +1351,17 @@ mod tests {
 		assert_eq!(
 			strip_windows_verbatim_path(PathBuf::from(r"C:\proj\a.ts")),
 			PathBuf::from(r"C:\proj\a.ts")
+		);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolves_tmp_under_the_temp_dir() {
+		let tmp = tempfile::tempdir().unwrap();
+		let p = policy(tmp.path());
+		let resolved = p.resolve("/tmp/a.txt", &HashMap::new()).unwrap();
+		assert!(
+			matches!(&resolved.location, Location::Disk(path) if *path == std::env::temp_dir().join("a.txt"))
 		);
 	}
 

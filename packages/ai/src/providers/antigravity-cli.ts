@@ -92,6 +92,15 @@ async function runStep(
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
+	if (options.oneOff) {
+		const host = new AgyHost();
+		try {
+			await host.step(model, context, stepOptions, writer);
+		} finally {
+			await host.dispose();
+		}
+		return;
+	}
 	const sessions = options.providerSessionState;
 	const sessionId = options.sessionId ?? "default";
 	const key = sessionKey(sessionId);

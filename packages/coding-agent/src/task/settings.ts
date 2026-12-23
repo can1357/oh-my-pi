@@ -72,7 +72,7 @@ export const cfgIsolationBackend = register({
 			{
 				value: "block-clone",
 				label: "Block clone",
-				description: "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)",
+				description: "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)",
 			},
 			{
 				value: "rcopy",

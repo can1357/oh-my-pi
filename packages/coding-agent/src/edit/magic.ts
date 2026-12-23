@@ -47,6 +47,7 @@ import { type FileView, fileViews } from "./magic-view";
 import { normalizeToLF, stripBom } from "./normalize";
 import type { ReplaceBatchParams } from "./schemas";
 import { cfgEditMagicModel } from "./settings";
+import { cfgToolsTextToolCalls } from "../session/context-settings";
 
 /** Maximum model turns for one file's edit session. */
 const MAX_TURNS = 12;
@@ -158,6 +159,8 @@ export async function applyDescribedChange(options: {
 	content: string;
 	/** Initial views of `content`, narrowest first; at least one view. */
 	views?: FileView[];
+	/** Whether calls the model writes as text run (`tools.textToolCalls`); off, it is told to use the tools. */
+	textToolCalls: boolean;
 	/** Run one model completion turn with the current conversation and tools. */
 	complete: (messages: Message[], tools: Tool[]) => Promise<AssistantMessage>;
 	apply: (edits: ReplaceEdit[]) => Promise<AgentToolResult<EditToolDetails>>;
@@ -206,8 +209,8 @@ export async function applyDescribedChange(options: {
 						.join("")
 						.trim();
 					const written = parseWrittenToolCalls(text);
-					if (written.calls.length === 0) {
-						feedback.callFormat = written.attempted;
+					if (written.calls.length === 0 || !options.textToolCalls) {
+						feedback.callFormat = written.attempted || written.calls.length > 0;
 					} else {
 						calls = written.calls.map((call, n) => ({ type: "toolCall", id: `written_${turn}_${n}`, ...call }));
 						reply = withWrittenToolCalls(response, calls);
@@ -301,7 +304,9 @@ export async function applyDescribedChange(options: {
 				messages.push(response);
 			}
 
-			const correction = prompt.render(applyFeedbackPrompt, feedback).trim();
+			const correction = prompt
+				.render(applyFeedbackPrompt, { ...feedback, textToolCalls: options.textToolCalls })
+				.trim();
 			if (turn === MAX_TURNS || correction === lastFeedback) {
 				throw new ToolError(`The change to ${path} did not finish; the file is unchanged. ${correction}`);
 			}
@@ -441,6 +446,7 @@ async function applySection(options: {
 		change,
 		content,
 		views: fileViews(content, change, limit),
+		textToolCalls: cfgToolsTextToolCalls.get(session.settings.grantAuthority()),
 		complete: applier.complete,
 		apply: edits => options.apply(edits, raw),
 	});
