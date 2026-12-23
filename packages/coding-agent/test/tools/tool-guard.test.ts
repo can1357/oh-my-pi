@@ -288,6 +288,74 @@ describe("tool guard", () => {
 		]);
 	});
 
+	it("marks a note on an option the user did not choose", async () => {
+		const judge = fakeJudge({ affects_others: 0.9 }, 0.9);
+		const { guard } = guardWith(judge);
+		consents = [
+			{
+				toolCallId: "ask-1",
+				answers: [{ name: "target", question: "Target?", answer: "staging" }],
+				notes: [
+					{
+						name: "target",
+						question: "Target?",
+						option: "production",
+						unchosen: true,
+						text: "deploy after the backup",
+					},
+				],
+			},
+		];
+		await guard.check(bash, { command: "deploy production" }, "exec");
+		expect(judge.requests[0].state).toHaveProperty("consents", [
+			"Target? → staging; note on production (not chosen): deploy after the backup",
+		]);
+	});
+
+	it("counts only the latest answer to a form answered again through /tree", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-reanswer-");
+		const judge = fakeJudge({ destroys_data: 0.9 }, 0.9);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const session = await kit.start({
+			settings: Settings.isolated({ "tools.guard.enabled": true }),
+			interactivePrompts: true,
+		});
+		const html = '<form><label>Drop the staging database? <input type="text" name="drop"></label></form>';
+		const answers = (answer: string) => [{ name: "drop", question: "Drop the staging database?", answer }];
+		const sm = session.sessionManager;
+		sm.appendMessage(userMessage("Free some disk space.") as never);
+		sm.appendMessage({
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html } }],
+			stopReason: "toolUse",
+		});
+		sm.appendCustomEntry(ASK_CONSENT_ENTRY, { toolCallId: "ask-1", answers: answers("Yes") } satisfies AskConsent);
+		const resultId = sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "ask-1",
+			toolName: "ask",
+			content: [{ type: "text", text: "Yes" }],
+			details: { answers: answers("Yes") },
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const stateAfter = async (answer: string, timedOut?: boolean): Promise<unknown> => {
+			await session.navigateTree(resultId, {
+				allowAskReopen: true,
+				reanswerAskResult: {
+					content: [{ type: "text", text: answer }],
+					details: { answers: answers(answer), ...(timedOut ? { timedOut } : {}) },
+				},
+			});
+			await session.extensionRunner!.runToolGuard(bash, { command: "dropdb staging" }, "exec");
+			return judge.requests.at(-1)!.state;
+		};
+
+		expect(await stateAfter("No")).toHaveProperty("consents", ["Drop the staging database? → No"]);
+		// What the timeout submitted is no consent, and the replaced answer is none either.
+		expect(await stateAfter("Yes", true)).not.toHaveProperty("consents");
+	});
+
 	it("reads consents from what the built-in ask recorded on the branch, across a later `ask` replacement", async () => {
 		await using kit = new LeanSessionKit("@omp-tool-guard-ask-");
 		const judge = fakeJudge({ rewrites_shared_history: 0.9 }, 0.9);

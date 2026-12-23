@@ -329,7 +329,13 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
-import { ASK_CONSENT_ENTRY, type AskToolDetails, isAskConsent } from "../tools/details/ask";
+import {
+	ASK_CONSENT_ENTRY,
+	type AskConsent,
+	type AskToolDetails,
+	isAskConsent,
+	maskAskConsent,
+} from "../tools/details/ask";
 import { isParentRequest, PARENT_REQUEST_ENTRY } from "./parent-request";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -4968,15 +4974,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			mask: text => this.#obfuscator?.obfuscate(text) ?? text,
 			// The built-in `ask` form's own records, kept per answer on the branch: an extension's `ask`, a
-			// result hook, or a tool registered later cannot add or forge one.
-			askConsents: () =>
-				this.sessionManager
-					.getBranch()
-					.flatMap(entry =>
-						entry.type === "custom" && entry.customType === ASK_CONSENT_ENTRY && isAskConsent(entry.data)
-							? [entry.data]
-							: [],
-					),
+			// result hook, or a tool registered later cannot add or forge one. A form answered again through /tree
+			// keeps its call id, and only its latest answer counts.
+			askConsents: () => {
+				const latest = new Map<string, AskConsent>();
+				for (const entry of this.sessionManager.getBranch()) {
+					if (entry.type !== "custom" || entry.customType !== ASK_CONSENT_ENTRY || !isAskConsent(entry.data))
+						continue;
+					latest.delete(entry.data.toolCallId);
+					latest.set(entry.data.toolCallId, entry.data);
+				}
+				return [...latest.values()];
+			},
 			// The IRC bridge's own records, for the same reason.
 			parentRequests: () =>
 				this.sessionManager
@@ -19108,9 +19117,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isError: reanswer.isError === true,
 				timestamp: Date.now(),
 			};
+			// The form ran outside a turn and recorded no consent. The branch still holds the replaced answer's, so
+			// record this one's ahead of the result, as a live `ask` does. An answer the timeout submitted is no
+			// consent: its record is empty and only retires the old one.
+			const given = reanswer.details?.timedOut ? undefined : reanswer.details;
+			const consent: AskConsent = {
+				toolCallId: targetEntry.message.toolCallId,
+				answers: given?.answers ?? [],
+				...(given?.notes ? { notes: given.notes } : {}),
+			};
+			const consentId = this.sessionManager.appendCustomEntryToBranch(
+				ASK_CONSENT_ENTRY,
+				maskAskConsent(consent, text => this.#obfuscator?.obfuscate(text) ?? text),
+				targetEntry.parentId,
+			);
 			// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
 			// so it must not record the pre-navigation leaf as its own.
-			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, targetEntry.parentId, {
+			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, consentId, {
 				preserveActiveLeaf: false,
 			});
 			isAskReanswerCompletion = true;

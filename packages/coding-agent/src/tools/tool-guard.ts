@@ -546,7 +546,9 @@ export function guardConsents(consents: readonly AskConsent[], mask: Mask): stri
 	const texts = consents.flatMap(recorded => {
 		const consent = maskAskConsent(recorded, mask);
 		const parts = consent.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
-		for (const note of consent.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
+		for (const note of consent.notes ?? []) {
+			parts.push(`note on ${note.option}${note.unchosen ? " (not chosen)" : ""}: ${note.text}`);
+		}
 		return parts.length > 0 ? [parts.join("; ")] : [];
 	});
 	return newestFitting(texts, text => text, CONSENT_CHARS, CONSENTS_CHARS);
