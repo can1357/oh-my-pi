@@ -54,15 +54,22 @@ describe("auth-gateway diagnostic response headers", () => {
 		expect(res.headers.get("retry-after")).toBe(expected);
 	});
 
+	const wait = new Headers({ "retry-after": "120" });
 	it.each([
-		[429, "120"],
-		[503, null],
-	])("a %i the provider stream throws with a wait answers Retry-After %p", async (status, expected) => {
+		["a 429", new ProviderHttpError("slow down", 429, { headers: wait }), 429, "120"],
+		["a 503", new ProviderHttpError("slow down", 503, { headers: wait }), 503, null],
+		[
+			"a 429 beside request text naming another wait",
+			{ status: 429, headers: wait, request: { prompt: "try again in 6h" } },
+			429,
+			"120",
+		],
+	])("%s thrown by the provider stream answers with its own wait", async (_case, error, status, expected) => {
 		await using gw = await startMockGateway({
 			provider: "openrouter",
 			id: "mock/header-model",
 			handler: () => {
-				throw new ProviderHttpError("slow down", status, { headers: new Headers({ "retry-after": "120" }) });
+				throw error;
 			},
 		});
 		const res = await gw.post("/v1/chat/completions", chat({ stream: false }));

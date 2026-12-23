@@ -48,7 +48,7 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
-import { extractProviderRetryHint, formatErrorMessageWithRetryAfter } from "../utils/retry-after";
+import { appendRetryAfterHint, extractProviderRetryHint, getHeadersFromError } from "../utils/retry-after";
 import { TUNNEL_SUBPROTOCOL } from "../providers/delta-tunnel-frame";
 import { applyCallerTrust } from "./caller-options";
 import { type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
@@ -377,20 +377,23 @@ interface GatewayTurn {
 }
 
 /**
- * A failed turn in its wire's envelope. A 429 whose provider said when to retry, in its headers
- * (which `errorDetail` carries as a trailing hint) or its text, repeats that wait as `Retry-After`.
+ * A failed turn in its wire's envelope. A 429 whose provider said when to retry, in `message` or in
+ * the headers of the thrown `error`, repeats that wait as `Retry-After`.
  */
 function turnErrorResponse(
 	turn: GatewayTurn,
 	status: number,
 	type: string,
 	message: string,
-	errorDetail: string,
+	error?: unknown,
 ): Response {
 	const response = turn.wire.errorResponse(status, type, message);
 	if (status === 429) {
-		const retryAfterMs = extractProviderRetryHint(turn.model.provider, errorDetail, turn.model.baseUrl);
-		if (retryAfterMs) response.headers.set("Retry-After", String(Math.ceil(retryAfterMs / 1000)));
+		const detail = appendRetryAfterHint(message, getHeadersFromError(error));
+		const retryAfterMs = extractProviderRetryHint(turn.model.provider, detail, turn.model.baseUrl) ?? 0;
+		const seconds = Math.ceil(retryAfterMs / 1000);
+		// Provider text can name any number; `Retry-After` only takes decimal digits.
+		if (seconds > 0 && Number.isSafeInteger(seconds)) response.headers.set("Retry-After", String(seconds));
 	}
 	return response;
 }
@@ -434,7 +437,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
 				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return turnErrorResponse(turn, classified.status, classified.type, errorMessage, errorMessage);
+				return turnErrorResponse(turn, classified.status, classified.type, errorMessage);
 			}
 			return json(
 				200,
@@ -445,13 +448,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
-			return turnErrorResponse(
-				turn,
-				classified.status,
-				classified.type,
-				classified.message,
-				formatErrorMessageWithRetryAfter(error),
-			);
+			return turnErrorResponse(turn, classified.status, classified.type, classified.message, error);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
