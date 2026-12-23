@@ -774,7 +774,10 @@ async function runInteractiveMode(
 			force: forceSetupWizard,
 		};
 		const setupScenes = setupWizard
-			? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
+			? [
+					...(await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)),
+					...setupWizard.selectDefaultChangeScenes(storedSetupVersion, settings, setupOptions),
+				]
 			: [];
 		// Every newer scene declined to run here: record the version as seen, or every launch
 		// would load the wizard only to skip it again.
