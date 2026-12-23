@@ -13,7 +13,7 @@ import {
 	resolveCanonicalMissingPath,
 	UrlContainmentError,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/filesystem-resource";
-import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("LocalProtocolHandler", () => {
 	let tmp: TempDir;
