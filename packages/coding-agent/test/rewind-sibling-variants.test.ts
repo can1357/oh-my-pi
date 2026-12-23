@@ -5,9 +5,9 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { nativeShell } from "./helpers/native-shell";
-import { useModeHarness } from "./helpers/ucodingagen28";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
-const h = useModeHarness("pi-rewind-siblings-", 40);
+const h = useModeHarness({ terminal: { columns: 120, rows: 40 }, settingsOverrides: { "git.enabled": false } });
 afterEach(() => vi.restoreAllMocks());
 
 /** Both variants reused the same call and job IDs. Each completion follows its last visible row. */
