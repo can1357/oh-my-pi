@@ -374,9 +374,9 @@ impl Drop for UnitDrain {
 	}
 }
 
-/// A request to the pump of a unit pipe that forwards to a run's stream:
-/// forward the bytes already in the pipe, then answer `ack`; with `stop`,
-/// forward nothing after them.
+/// A request to the pump of a unit pipe: pass on the bytes already in the
+/// pipe, then answer `ack`; with `stop`, forward nothing after them to the
+/// run's stream, only to the unit.
 struct Boundary {
 	ack:  tokio::sync::oneshot::Sender<()>,
 	stop: bool,
@@ -390,10 +390,10 @@ struct RunBinding {
 	commands:   Option<SessionCommands>,
 }
 
-/// The pumps forwarding one unit's output to the running command's stream,
-/// and the flush a reap of the unit awaits ([`PiHost::poll_unit_output`]).
+/// The pumps reading one unit's output, and the flush a reap of the unit
+/// awaits ([`PiHost::poll_unit_output`]).
 #[derive(Default)]
-struct UnitForward {
+struct UnitPumps {
 	pumps:   Vec<Cut>,
 	flushes: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
@@ -402,10 +402,11 @@ async fn drain_unit(
 	mut reader: crate::sys::OsPipe,
 	drain: Arc<UnitDrain>,
 	mut forward: Option<Box<dyn File>>,
-	mut requests: Option<tokio::sync::mpsc::UnboundedReceiver<Boundary>>,
+	requests: tokio::sync::mpsc::UnboundedReceiver<Boundary>,
 ) {
 	use std::future::poll_fn;
 	let mut buf = vec![0; 16 * 1024];
+	let mut requests = Some(requests);
 	let mut boundary: Option<Boundary> = None;
 	let mut left = 0;
 	loop {
@@ -414,7 +415,6 @@ async fn drain_unit(
 		{
 			if stop {
 				forward = None;
-				requests = None;
 			}
 			let _ = ack.send(());
 		}
@@ -479,8 +479,8 @@ pub struct PiHost {
 	pub(crate) units:     Units,
 	pub(crate) observing: Option<Admission>,
 	capture_cuts:         Vec<Cut>,
-	/// Units whose output the running command's stream receives.
-	forwards:             HashMap<JobToken, UnitForward>,
+	/// The output pumps of each live unit.
+	unit_pumps:           HashMap<JobToken, UnitPumps>,
 	/// What each live run serves ([`PiHost::bind_run`]).
 	runs:                 HashMap<RunId, RunBinding>,
 	/// The run whose bindings the filesystem slot and the session commands
@@ -697,7 +697,7 @@ impl PiHost {
 			units: Units::default(),
 			observing: None,
 			capture_cuts: Vec::new(),
-			forwards: HashMap::new(),
+			unit_pumps: HashMap::new(),
 			runs: HashMap::new(),
 			entered: None,
 			pipe_tap: None,
@@ -706,11 +706,28 @@ impl PiHost {
 		}
 	}
 
+	/// Wait for the flushes that reaps of ended units asked for, so the next
+	/// step reaps them. False when none was asked for.
+	pub(crate) async fn flush_ended_units(&mut self) -> bool {
+		let mut flushed = false;
+		for unit in self
+			.unit_pumps
+			.values_mut()
+			.filter(|u| !u.flushes.is_empty())
+		{
+			for done in unit.flushes.drain(..) {
+				let _ = done.await;
+			}
+			// Nothing is left to ask: `poll_unit_output` answers `Ready`.
+			unit.pumps.clear();
+			flushed = true;
+		}
+		flushed
+	}
+
 	/// Stop forwarding to the old run once bytes already in each unit pipe
 	/// reach its sink. Do not wait for outstanding writers to exit.
 	pub(crate) async fn finish_unit_capture(&mut self) {
-		// Reaps no longer wait on a stream that is going away.
-		self.forwards.clear();
 		let mut pending = Vec::new();
 		for cut in self.capture_cuts.drain(..) {
 			let (ack, done) = tokio::sync::oneshot::channel();
@@ -1043,7 +1060,7 @@ impl crate::bash::Host for PiHost {
 		let streams = Arc::new(PipeTaps::new());
 		let output = streams.open_output();
 		let drain = Arc::new(UnitDrain(Arc::downgrade(&output)));
-		let mut forward = UnitForward::default();
+		let mut unit_pumps = UnitPumps::default();
 		let mut make = |fd| -> io::Result<UnitFile> {
 			let (reader, writer) = crate::sys::pump_pipe(false)?;
 			let sink = self
@@ -1052,15 +1069,14 @@ impl crate::bash::Host for PiHost {
 				.map(|_| self.streams().file(fd, self.events.clone(), self.start));
 			let file = StdFile::new(writer);
 			let key = Arc::as_ptr(&drain).addr();
-			let requests = sink.as_ref().map(|_| {
-				let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+			let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
+			if sink.is_some() {
 				if self.capture_cuts.len() == self.capture_cuts.capacity() {
 					self.capture_cuts.retain(|tx| !tx.is_closed());
 				}
 				self.capture_cuts.push(tx.clone());
-				forward.pumps.push(tx);
-				rx
-			});
+			}
+			unit_pumps.pumps.push(tx);
 			self
 				.runtime
 				.spawn(drain_unit(reader, drain.clone(), sink, requests));
@@ -1094,8 +1110,8 @@ impl crate::bash::Host for PiHost {
 		match captured {
 			Ok(io) => match self.units.start(unit, origin, streams, output) {
 				Ok(Some(token)) => {
-					if !forward.pumps.is_empty() {
-						self.forwards.insert(token, forward);
+					if !unit_pumps.pumps.is_empty() {
+						self.unit_pumps.insert(token, unit_pumps);
 					}
 					UnitAdmission::Tracked { token, io }
 				},
@@ -1119,23 +1135,23 @@ impl crate::bash::Host for PiHost {
 	}
 
 	fn poll_unit_output(&mut self, token: JobToken, cx: &mut Context<'_>) -> Poll<()> {
-		let Some(forward) = self.forwards.get_mut(&token) else {
+		let Some(unit) = self.unit_pumps.get_mut(&token) else {
 			return Poll::Ready(());
 		};
-		if forward.flushes.is_empty() {
-			for pump in &forward.pumps {
+		if unit.flushes.is_empty() {
+			for pump in &unit.pumps {
 				let (ack, done) = tokio::sync::oneshot::channel();
 				if pump.send(Boundary { ack, stop: false }).is_ok() {
-					forward.flushes.push(done);
+					unit.flushes.push(done);
 				}
 			}
 		}
 		// A pump that ended (its pipe at EOF) answers by dropping `ack`.
-		forward
+		unit
 			.flushes
 			.retain_mut(|done| std::pin::Pin::new(done).poll(cx).is_pending());
-		if forward.flushes.is_empty() {
-			self.forwards.remove(&token);
+		if unit.flushes.is_empty() {
+			self.unit_pumps.remove(&token);
 			Poll::Ready(())
 		} else {
 			Poll::Pending
@@ -1143,7 +1159,7 @@ impl crate::bash::Host for PiHost {
 	}
 
 	fn unit_ended(&mut self, token: JobToken, status: i32) {
-		self.forwards.remove(&token);
+		self.unit_pumps.remove(&token);
 		self.units.ended(token, status);
 	}
 

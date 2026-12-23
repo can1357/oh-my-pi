@@ -51,6 +51,7 @@ import {
 	automaticThinkingLevel,
 	clampAutoThinkingEffort,
 	clampThinkingLevelToCeiling,
+	canTurnThinkingOff,
 	effortCeilingFor,
 	modelSupportsEffortCeiling,
 	resolveProvisionalAutoLevel,
@@ -122,14 +123,17 @@ export function resolveRoleModelCycle(
  * `tiers`. Fireworks models take the Priority serving path only when the
  * Providers › Fireworks Tier setting is `"priority"` (and never for `-fast`
  * variants, whose Fast serving path is mutually exclusive with Priority).
+ * The same setting covers Fireworks Nexus models that have a Priority lane.
  */
 export function serviceTierForModel(
 	settings: Settings,
 	model: Model,
 	tiers: ServiceTierByFamily,
 ): ServiceTier | undefined {
-	if (model.provider === "fireworks") {
-		return cfgProvidersFireworksTier.get(settings) === "priority" && !isFireworksFastModelId(model.id)
+	if (model.provider === "fireworks" || model.provider === "fireworks-nexus") {
+		return cfgProvidersFireworksTier.get(settings) === "priority" &&
+			!isFireworksFastModelId(model.id) &&
+			shouldSendServiceTier("priority", model)
 			? "priority"
 			: undefined;
 	}
@@ -722,7 +726,9 @@ export class ModelControls {
 			ceiling === undefined
 				? efforts
 				: efforts.filter(level => THINKING_EFFORTS.indexOf(level) <= THINKING_EFFORTS.indexOf(ceiling));
-		return [ThinkingLevel.Off, AUTO_THINKING, ...selectable];
+		return canTurnThinkingOff(this.#model)
+			? [ThinkingLevel.Off, AUTO_THINKING, ...selectable]
+			: [AUTO_THINKING, ...selectable];
 	}
 
 	/**
