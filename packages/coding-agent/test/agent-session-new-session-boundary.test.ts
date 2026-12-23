@@ -174,6 +174,29 @@ describe("AgentSession.newSession boundary", () => {
 		}
 	});
 
+	// Failure mode: a save still queued when a transition replaces the transcript lands in the replacement: in the new
+	// session after `/new`, or past the boundary after `/clear`, where the next model context picks it up again.
+	it.each(["new", "reset"] as const)(
+		"keeps saves still queued at %s out of the replaced transcript",
+		async transition => {
+			const { agent, session, sessionManager } = await createHarness();
+			const transitions = {
+				new: () => session.newSession(),
+				reset: async () => (await session.resetSessionContext()) !== undefined,
+			};
+			// Saves run one after another, so most of a burst is still queued when a transition starts in the same job.
+			for (let row = 1; row <= 50; row++) {
+				agent.emitExternalEvent({ type: "message_end", message: assistantMsg(`previous conversation row ${row}`) });
+			}
+			expect(await transitions[transition]()).toBe(true);
+			await session.settleInFlightMessagePersistence();
+
+			expect(JSON.stringify(sessionManager.buildSessionContext().messages)).not.toContain(
+				"previous conversation row",
+			);
+		},
+	);
+
 	it.each([
 		{ transition: "new", expected: [] },
 		{ transition: "fork", expected: ["ancestor", "branch point"] },

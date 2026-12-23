@@ -551,6 +551,26 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(s.queuedMessageCount).toBe(0);
 	});
 
+	// Failure mode: a run stopped from its own message_end (the subagent request budget does this) keeps the reply in
+	// context but leaves it out of the session file, so a resumed session has lost it.
+	it("saves the reply whose message_end listener aborts the run", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const s = start({ agent: mockAgent(doneModel()), sessionManager });
+		let abortPromise: Promise<void> | undefined;
+		s.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "assistant") abortPromise = s.abort();
+		});
+
+		await s.prompt("First message");
+		await abortPromise;
+		await s.waitForIdle();
+
+		expect(s.agent.state.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		expect(
+			sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message.role] : [])),
+		).toEqual(["user", "assistant"]);
+	});
+
 	it("queues extension follow-up user messages on an idle session without starting a turn", async () => {
 		const mock = doneModel();
 		const s = start({ agent: mockAgent(mock) });
