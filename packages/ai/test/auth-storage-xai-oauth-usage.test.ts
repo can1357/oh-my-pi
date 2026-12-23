@@ -78,14 +78,22 @@ describe("xAI OAuth usage", () => {
 		expected: UsageFetchParams["credential"][];
 	}[])("uses the correct SuperGrok bearer when $label", async ({ env, credentials, expected }) => {
 		const seen: UsageFetchParams["credential"][] = [];
+		const discovered: string[] = [];
 		await withEnv({ XAI_OAUTH_TOKEN: env, XAI_API_KEY: env ? undefined : "paid-api-key" }, async () => {
 			const auth = await open(credentials, async ({ credential }) => {
 				seen.push(credential);
 				return report();
 			});
-			await auth.usage.reports();
+			await auth.usage.reports({
+				baseUrlResolver(provider) {
+					discovered.push(provider);
+					return "https://api.example/v1";
+				},
+				skipUnconfiguredProviders: true,
+			});
 		});
 		expect(seen).toEqual(expected);
+		expect(discovered).toEqual(expected.length ? [PROVIDER] : []);
 	});
 
 	it("ranks accounts by weekly drain rate rather than tied usage fraction", async () => {

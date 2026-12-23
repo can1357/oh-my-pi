@@ -19495,6 +19495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!authStorage.usage.reports) return null;
 		const reports = await authStorage.usage.reports({
 			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+			skipUnconfiguredProviders: true,
 			background,
 			signal,
 		});

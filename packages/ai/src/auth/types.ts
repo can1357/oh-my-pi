@@ -1417,6 +1417,8 @@ export interface UsageApi {
 		/** A periodic status refresh: only cached data for on-demand providers. */
 		background?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
+		/** Skip local endpoint lookups without candidate credentials. Only opt in for resolvers that cannot supply credentials. */
+		skipUnconfiguredProviders?: boolean;
 		signal?: AbortSignal;
 		/**
 		 * Called when the store's aggregate fetch (an auth broker) failed. The
