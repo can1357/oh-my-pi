@@ -3290,6 +3290,289 @@ describe("agentLoop passive additionalContext", () => {
 		expect(textOf(result)).toMatch(/split|chunk/i);
 	});
 
+	const cut = (id: string): MockResponse => ({
+		content: [call("write", { value: "cut" }, id)],
+		stopReason: "length",
+	});
+
+	it("ends the run on a length turn after three cut-call resamples in a row", async () => {
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [cut("cut-1"), cut("cut-2"), cut("cut-3"), cut("cut-4"), cut("cut-5"), DONE],
+		});
+
+		// The first cut and three resamples, each call paired with its `length` result; the run then
+		// ends on the fourth cut turn for the caller's length recovery.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(4);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["cut-1", "cut-2", "cut-3", "cut-4"]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("does not restart the cut-call resample count on text in a cut reply", async () => {
+		const cutWithText = (id: string): MockResponse => ({
+			content: ["Writing the file now.", call("write", { value: "cut" }, id)],
+			stopReason: "length",
+		});
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cutWithText("cut-1"),
+				cutWithText("cut-2"),
+				cutWithText("cut-3"),
+				cutWithText("cut-4"),
+				cutWithText("cut-5"),
+				DONE,
+			],
+		});
+
+		// Text before a call the output limit cut is no progress: the run still ends on the fourth cut.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(4);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("restarts the cut-call resample count after a text reply and a follow-up", async () => {
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				{ content: ["first task done"] },
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				DONE,
+			],
+			getFollowUpMessages: async () => queuedFollowUps.splice(0),
+		});
+
+		// The text reply ends the first run of cuts, so the follow-up task gets its own three
+		// resamples: three cuts, the text, then four cuts before the run ends.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
+	it("restarts the cut-call resample count for new input after the cap ends a run of cuts", async () => {
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				cut("cut-8"),
+				DONE,
+			],
+			getFollowUpMessages: async () => queuedFollowUps.splice(0),
+		});
+
+		// The cap ends the first task on its fourth cut; the follow-up task taken in the same run
+		// gets its own three resamples before the cap ends it too.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+			"cut-8",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-8" });
+	});
+
+	it("does not restart the cut-call resample count on a pause with no visible text", async () => {
+		const silentPause: MockResponse = { content: [], stopReason: "stop", stopDetails: { type: "pause_turn" } };
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				silentPause,
+				cut("cut-2"),
+				silentPause,
+				cut("cut-3"),
+				silentPause,
+				cut("cut-4"),
+				silentPause,
+				cut("cut-5"),
+				silentPause,
+				cut("cut-6"),
+				DONE,
+			],
+		});
+
+		// A silent pause is no progress, so the cuts around it still count in a row: the run ends
+		// on the fourth cut, after three pauses.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(7);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["cut-1", "cut-2", "cut-3", "cut-4"]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("restarts the cut-call resample count on a pause with visible text", async () => {
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				{ content: ["Still reading the files."], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				DONE,
+			],
+		});
+
+		// Visible text is progress the person sees, so the cuts after it get their own three
+		// resamples: three cuts, the pause, then four cuts.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
+	it("restarts the cut-call resample count after a tool call runs", async () => {
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				{ content: [call("write", { value: "real" }, "real-1")] },
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				DONE,
+			],
+		});
+
+		// The call that runs is progress, so the cuts after it get their own three resamples.
+		expect(executed).toEqual(["real"]);
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
+	it("does not restart the cut-call resample count on a call the hook blocks", async () => {
+		const blocked = (id: string): MockResponse => ({ content: [call("write", { value: "real" }, id)] });
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				blocked("blocked-1"),
+				cut("cut-2"),
+				blocked("blocked-2"),
+				cut("cut-3"),
+				blocked("blocked-3"),
+				cut("cut-4"),
+				blocked("blocked-4"),
+				cut("cut-5"),
+				blocked("blocked-5"),
+				cut("cut-6"),
+				DONE,
+			],
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+		});
+
+		// A blocked call never runs, so it is no progress: the run ends on the fourth cut.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	const blockedCall = (id: string, text?: string): MockResponse => ({
+		content: [...(text ? [text] : []), call("write", { value: "real" }, id)],
+	});
+	/** Runs `responses`, then a final answer, with every tool call blocked by `beforeToolCall`. */
+	const runBlocked = async (responses: MockResponse[]) => {
+		const executed: string[] = [];
+		const run = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [...responses, DONE],
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+		});
+		expect(executed).toEqual([]);
+		return run;
+	};
+	const pairs = (count: number, pair: (n: number) => MockResponse[]): MockResponse[] =>
+		Array.from({ length: count }, (_, i) => pair(i + 1)).flat();
+
+	it("ends cuts that alternate with visible text and a blocked call", async () => {
+		const { mock, messages } = await runBlocked(
+			pairs(12, n => [cut(`cut-${n}`), blockedCall(`blocked-${n}`, "Writing it now.")]),
+		);
+
+		// Text beside a call that never starts is no progress: the run ends on the fourth cut.
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("does not restart the cut-call resample count on a pause of only zero-width text", async () => {
+		const { mock, messages } = await runBlocked([
+			cut("cut-1"),
+			cut("cut-2"),
+			cut("cut-3"),
+			{ content: ["\u200B\u200B"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+			cut("cut-4"),
+			cut("cut-5"),
+			cut("cut-6"),
+		]);
+
+		// Zero-width text takes no columns, so it is not progress the person sees: the run ends on the
+		// fourth cut, after the pause.
+		expect(mock.calls).toHaveLength(5);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("restarts the cut-call resample count on a pause with only an image", async () => {
+		const scriptedCut = (n: number) =>
+			createAssistantMessage([call("write", { value: "cut" }, `cut-${n}`)], "length");
+		const imagePause: AssistantMessage = {
+			...createAssistantMessage([{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }]),
+			stopDetails: { type: "pause_turn" },
+		};
+		const replies = [scriptedCut(1), scriptedCut(2), scriptedCut(3), imagePause];
+		replies.push(scriptedCut(4), scriptedCut(5), scriptedCut(6), scriptedCut(7));
+		const streamFn = scriptedStream(...replies.map(completed));
+		const executed: string[] = [];
+		const { messages } = await runLoop({ tools: [echoTool(executed, { name: "write" })], streamFn });
+
+		// An image is visible output, so the cuts after it get their own three resamples: three cuts,
+		// the pause, then four cuts.
+		expect(executed).toEqual([]);
+		expect(streamFn.calls).toBe(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const { events } = await runLoop({
 			tools: [

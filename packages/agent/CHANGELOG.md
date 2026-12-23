@@ -5,6 +5,7 @@
 ### Fixed
 
 - Compaction and branch summaries mark files changed by `edit` as modified even when the call names them only inside the patch ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
+- The agent loop asks again at most three times in a row after an output-limit (`length`) turn whose tool calls were cut; then the run ends on that turn ([#23388](https://github.com/can1357/oh-my-pi/pull/23388) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.12] - 2026-12-23
 
