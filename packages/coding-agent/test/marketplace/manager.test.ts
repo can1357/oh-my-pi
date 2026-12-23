@@ -473,6 +473,50 @@ describe("MarketplaceManager", () => {
 		expect(fs.realpathSync(link)).toBe(fs.realpathSync(pkg));
 	});
 
+	/** Installs a plugin whose runtime name differs from its catalog name, then loses its cache dir and link. */
+	async function installThenLoseCache() {
+		const name = "@scope/my-plugin";
+		await manager.addMarketplace(namedMarketplace(path.join(root, "scoped"), "mkt", "my-plugin", name));
+		const entry = await manager.installPlugin("my-plugin", "mkt");
+		await manager.setPluginEnabled("my-plugin@mkt", false);
+		await editJson(path.join(root, "omp-plugins.lock.json"), json => {
+			(json.plugins as Record<string, Json>)[name].enabledFeatures = ["extra"];
+		});
+		const link = path.join(root, "node_modules", name);
+		fs.unlinkSync(link);
+		removeSyncWithRetries(entry.installPath);
+		const reinstall = () => manager.installPlugin("my-plugin", "mkt", { force: true });
+		return { name, link, reinstall };
+	}
+
+	it("a forced reinstall repairs a plugin whose cache and link are gone, keeping its state", async () => {
+		const { name, reinstall } = await installThenLoseCache();
+
+		await manager.validateInstallPlugin("my-plugin", "mkt", { force: true });
+		const repaired = await reinstall();
+
+		expect(realLink(name)).toBe(fs.realpathSync(repaired.installPath));
+		expect((await lock()).plugins[name]).toEqual({ version: "1.0.0", enabledFeatures: ["extra"], enabled: false });
+	});
+
+	it.each(["an npm dependency", "a working link to another package"])(
+		"a forced reinstall with a lost cache still refuses a runtime name that is %s",
+		async occupant => {
+			const { name, link, reinstall } = await installThenLoseCache();
+			const other = path.join(root, "other-package");
+			put(path.join(other, "package.json"), { name, version: "1.0.0" });
+			if (occupant === "an npm dependency")
+				put(path.join(root, "package.json"), { dependencies: { [name]: "1.0.0" } });
+			else fs.symlinkSync(other, link, "dir");
+			const before = await lock();
+
+			await expect(reinstall()).rejects.toThrow(`conflicts with installed package "${name}"`);
+			if (occupant === "a working link to another package")
+				expect(fs.realpathSync(link)).toBe(fs.realpathSync(other));
+			expect(await lock()).toEqual(before);
+		},
+	);
+
 	it("a case-only runtime rename on forced reinstall migrates links, lock keys, features, and settings in both scopes", async () => {
 		const source = namedMarketplace(path.join(root, "rename"), "rename-market", "widget", "Widget");
 		const project = path.join(root, "project");

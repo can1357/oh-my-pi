@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, pathExists, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
 import { linkPluginDirectory } from "../directory-link";
 import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
@@ -371,7 +371,7 @@ export class MarketplaceManager {
 		// A source the install must fetch keeps its name and its version unknown until then.
 		if (sourcePath === undefined) return;
 		const packageName = await this.#resolvePluginPackageName(sourcePath, name);
-		const previousPackageNames = await this.#resolveInstalledPackageNames(existing ?? [], name);
+		const previousPackageNames = await this.#resolveReplacedPackageNames(scope, existing ?? [], name, packageName);
 		await this.#assertRuntimePackageNameAvailable(scope, packageName, instReg, pluginId, previousPackageNames);
 		const version = (await this.#resolveCatalogVersion(pluginEntry, sourcePath)) ?? "0.0.0";
 		const prospectiveCachePath = getCachedPluginPath(this.#opts.pluginsCacheDir, marketplace, name, version);
@@ -407,7 +407,6 @@ export class MarketplaceManager {
 		const otherScope: "user" | "project" = scope === "user" ? "project" : "user";
 		const otherRegistryPath =
 			otherScope === "project" ? this.#opts.projectInstalledRegistryPath : this.#opts.installedRegistryPath;
-		const otherScopeOldNames = new Map<string, string>();
 
 		// 5. Resolve registration identity before replacing an active cache. A
 		// forced reinstall can reuse the same cache key, so validation after
@@ -416,17 +415,16 @@ export class MarketplaceManager {
 		let cachePath!: string;
 		let packageName!: string;
 		let previousPackageNames!: Set<string>;
-		let otherScopeEntries: readonly InstalledPluginEntry[] = [];
+		// The other scope's entries that share the cache being replaced, and the runtime names they hold.
+		let otherSharedEntries: readonly InstalledPluginEntry[] = [];
+		let otherScopeOldNames!: Set<string>;
 		try {
 			// Inspecting the other scope reads its manifest and can throw on a
 			// malformed package.json; keep it inside the cleanup guard so the temp
 			// clone created by resolvePluginSource is still removed on failure.
-			otherScopeEntries = otherRegistryPath
+			const otherScopeEntries = otherRegistryPath
 				? (getInstalledPlugin(await readInstalledPluginsRegistry(otherRegistryPath), pluginId) ?? [])
 				: [];
-			for (const entry of otherScopeEntries) {
-				otherScopeOldNames.set(entry.installPath, await this.#resolvePluginPackageName(entry.installPath, name));
-			}
 
 			version = (await this.#resolveCatalogVersion(pluginEntry, sourcePath)) ?? "0.0.0";
 			packageName = await this.#resolvePluginPackageName(sourcePath, name);
@@ -434,7 +432,7 @@ export class MarketplaceManager {
 			// can overwrite the existing cache. A forced reinstall reuses the same cache
 			// key, so reading afterward would see only the new name and strand the old
 			// runtime link and lockfile key (e.g. a case-only rename Foo → foo).
-			previousPackageNames = await this.#resolveInstalledPackageNames(existing ?? [], name);
+			previousPackageNames = await this.#resolveReplacedPackageNames(scope, existing ?? [], name, packageName);
 			const targetReg = await readInstalledPluginsRegistry(registryPath);
 			await this.#assertRuntimePackageNameAvailable(scope, packageName, targetReg, pluginId, previousPackageNames);
 			// The cache dir is keyed by marketplace/name/version. On case-insensitive
@@ -448,6 +446,13 @@ export class MarketplaceManager {
 					? [targetReg, await readInstalledPluginsRegistry(otherRegistryPath)]
 					: [targetReg];
 			this.#assertCachePathAvailable(prospectiveCachePath, pluginId, registriesToCheck);
+			otherSharedEntries = otherScopeEntries.filter(entry => entry.installPath === prospectiveCachePath);
+			otherScopeOldNames = await this.#resolveReplacedPackageNames(
+				otherScope,
+				otherSharedEntries,
+				name,
+				packageName,
+			);
 			cachePath = await cachePlugin(sourcePath, this.#opts.pluginsCacheDir, marketplace, name, version);
 			await this.#writeEmbeddedLspConfig(pluginEntry, cachePath);
 			await this.#writeEmbeddedDapConfig(pluginEntry, cachePath);
@@ -508,19 +513,19 @@ export class MarketplaceManager {
 		// If this reinstall renamed the runtime key and the other scope references
 		// the same (now-replaced) cache, migrate that scope's link and lockfile key
 		// too, so it does not resolve the new cache content under the stale name.
-		for (const entry of otherScopeEntries) {
-			if (entry.installPath !== cachePath) continue;
-			const oldName = otherScopeOldNames.get(entry.installPath);
-			if (oldName === undefined || oldName === packageName) continue;
-			const removed = await this.#removeRuntimePlugin(otherScope, oldName);
-			await this.#registerRuntimePlugin(
-				otherScope,
-				packageName,
-				cachePath,
-				entry.version,
-				entry.enabled === false ? false : undefined,
-				removed,
-			);
+		for (const entry of otherSharedEntries) {
+			for (const oldName of otherScopeOldNames) {
+				if (oldName === packageName) continue;
+				const removed = await this.#removeRuntimePlugin(otherScope, oldName);
+				await this.#registerRuntimePlugin(
+					otherScope,
+					packageName,
+					cachePath,
+					entry.version,
+					entry.enabled === false ? false : undefined,
+					removed,
+				);
+			}
 		}
 
 		this.#clearCache();
@@ -1095,6 +1100,46 @@ export class MarketplaceManager {
 			}
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
+		}
+		return names;
+	}
+
+	/**
+	 * The runtime names an install of this plugin id replaces in `scope`. A lost cache has no manifest to
+	 * read, and the catalog name may belong to someone else, so for such entries a runtime-config key
+	 * matching the catalog or new name is claimed only when it is not an npm dependency, its link no
+	 * longer resolves, and it records a lost entry's version. Otherwise a repair would be refused as a
+	 * conflict with the plugin's own key.
+	 */
+	async #resolveReplacedPackageNames(
+		scope: "user" | "project",
+		entries: readonly InstalledPluginEntry[],
+		fallbackName: string,
+		packageName: string,
+	): Promise<Set<string>> {
+		const names = new Set<string>();
+		const lostVersions = new Set<string>();
+		for (const entry of entries) {
+			if (await pathExists(entry.installPath)) {
+				names.add(await this.#resolvePluginPackageName(entry.installPath, fallbackName));
+			} else {
+				lostVersions.add(entry.version);
+			}
+		}
+		if (lostVersions.size === 0) return names;
+
+		const candidates = new Set([fallbackName.toLowerCase(), packageName.toLowerCase()]);
+		const dependencies = new Set<string>();
+		for (const dependency of await this.#readRuntimeDependencyNames(scope)) {
+			dependencies.add(dependency.toLowerCase());
+		}
+		const config = await this.#loadRuntimeConfig(scope);
+		for (const configuredName in config.plugins) {
+			const key = configuredName.toLowerCase();
+			if (!candidates.has(key) || dependencies.has(key)) continue;
+			if (!lostVersions.has(config.plugins[configuredName].version)) continue;
+			if (await pathExists(this.#runtimePackagePath(scope, configuredName))) continue;
+			names.add(configuredName);
 		}
 		return names;
 	}
