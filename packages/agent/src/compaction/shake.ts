@@ -1496,8 +1496,9 @@ export type ShakeApplicationRegion =
  * Pure mutation: replace a single region's content in place.
  *
  * - `toolResult`: replaces its first non-empty text block with `replacement`,
- *   removes other text blocks, preserves non-text blocks, and stamps `prunedAt`
- *   on full elision (`level === "elide"`).
+ *   removes other text blocks, preserves non-text blocks, stamps `prunedAt`
+ *   on full elision (`level === "elide"`), and stamps `compactedAt` on
+ *   structural compaction (`level === "compact"`).
  * - `toolExchange`: keeps the paired `toolCall` on `assistantEntry` with elided
  *   arguments and rewrites the paired `toolResult` content to a compact note.
  *   The note must live in the **tool result** (harness voice), never in the
@@ -1529,6 +1530,7 @@ export function applyShakeRegion(
 		}
 		message.content = kept;
 		if (level === "elide") message.prunedAt = now;
+		else if (level === "compact") message.compactedAt = now;
 		invalidateMessageCache(message as AgentMessage);
 		return;
 	}

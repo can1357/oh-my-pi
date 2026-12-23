@@ -6,7 +6,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { TodoItem } from "../tools/details/todo";
+import type { TodoItem, TodoPhase } from "../tools/details/todo";
 import type { CustomMessage } from "./messages";
 import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-warmer";
 
@@ -108,6 +108,8 @@ export type AgentSessionEvent =
 	| { type: "ttsr_rewind_cancelled" }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
+	// The list was committed outside the native `todo` tool result path (eval cell, Cursor todo sync, `/todo`, RPC `set_todos`); live only, never persisted.
+	| { type: "todo_updated"; phases: TodoPhase[] }
 	| { type: "irc_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| {

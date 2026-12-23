@@ -288,10 +288,10 @@ describe("LiteLLM provider discovery", () => {
 
 	test("never borrows the base model's price for an unpriced TEE route", async () => {
 		const resolveReference = (id: string) => resolveModelReference(id, getBundledModelReferenceIndex());
-		// Only the base model's row is bundled: it names the weights, not the route's price.
-		expect(resolveReference("kimi-k3.1-pro:tee")?.cost.input).toBeGreaterThan(0);
+		// Closed weights never gain a bundled TEE row, so only the base model's matches: it is not the route's price.
+		expect(resolveReference("claude-opus-4-5:tee")?.cost.input).toBeGreaterThan(0);
 		const { models } = await rich(
-			{ [GROUP]: rows({ model_group: "kimi-k3.1-pro:tee", model_info: { max_input_tokens: 200_000 } }) },
+			{ [GROUP]: rows({ model_group: "claude-opus-4-5:tee", model_info: { max_input_tokens: 200_000 } }) },
 			{ referenceResolver: id => resolveReference(id) as ModelSpec<Api> | undefined },
 		);
 		expect(models?.[0]?.cost).toEqual(FREE);
