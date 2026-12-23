@@ -92,6 +92,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { FileSessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
@@ -3822,19 +3823,20 @@ export class AcpAgent implements Agent {
 
 	async #deleteSession(sessionId: string): Promise<Record<string, unknown>> {
 		const record = this.#sessions.get(sessionId);
-		let manager: SessionManager;
-		let sessionPath: string | undefined;
 		if (record) {
-			manager = record.session.sessionManager;
-			sessionPath = manager.getSessionFile();
+			const manager = record.session.sessionManager;
+			const sessionPath = manager.getSessionFile();
 			await this.#closeManagedSession(sessionId, record);
-		} else {
-			const stored = await this.#findStoredSessionById(sessionId);
-			if (!stored) throw RequestError.resourceNotFound(sessionId);
-			sessionPath = stored.path;
-			manager = await SessionManager.open(stored.path);
+			if (sessionPath) await manager.dropSession(sessionPath);
+			return {};
 		}
-		if (sessionPath) await manager.dropSession(sessionPath);
+		const stored = await this.#findStoredSessionById(sessionId);
+		if (!stored) throw RequestError.resourceNotFound(sessionId);
+		try {
+			await new FileSessionStorage().deleteSessionWithArtifacts(stored.path);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
 		return {};
 	}
 
