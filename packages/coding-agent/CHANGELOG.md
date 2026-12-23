@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `/btw` questions and answers now show secret placeholders as secrets, as the main transcript does, instead of as math.
+- Secrets in `/btw` questions and answers now show as their label, as in the main transcript, instead of as math.
 
 ## [19.8.11] - 2026-12-23
 
