@@ -1024,25 +1024,27 @@ function collectModalities(values: readonly unknown[]): Set<string> {
 }
 
 /**
- * Read image-input support from an OpenAI-compatible `/v1/models` row. Handles
- * direct `input` arrays, Synthetic-style top-level `input_modalities`, and
- * OpenRouter-style `architecture.input_modalities`; returns undefined when none
- * is present so the bundled reference (or the `["text"]` default) can take over.
+ * Read image-input support from an OpenAI-compatible `/v1/models` row. Prefer
+ * `input` and top-level or nested `input_modalities`, then fall back to
+ * TensorFold's `input_types`. Return undefined if no modalities are listed so
+ * the bundled reference or the `["text"]` default can take over.
  */
 function extractOpenAIModelsListInputCapabilities(item: {
 	input?: unknown;
 	input_modalities?: unknown;
+	input_types?: unknown;
 	architecture?: unknown;
 	metadata?: unknown;
 }): ("text" | "image")[] | undefined {
 	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	const modalities = collectModalities([
+	const primary = collectModalities([
 		item.input,
 		item.input_modalities,
 		architecture?.input_modalities,
 		metadata?.input_modalities,
 	]);
+	const modalities = primary.size === 0 ? collectModalities([item.input_types]) : primary;
 	if (modalities.size === 0) return undefined;
 	return modalities.has("image") ? ["text", "image"] : ["text"];
 }
@@ -1279,6 +1281,7 @@ export async function discoverOpenAIModelsList(
 						top_provider?: unknown;
 						input?: unknown;
 						input_modalities?: unknown;
+						input_types?: unknown;
 						output?: unknown;
 						output_modalities?: unknown;
 						architecture?: unknown;
@@ -1567,6 +1570,7 @@ export async function discoverProxyModels(
 					top_provider?: unknown;
 					input?: unknown;
 					input_modalities?: unknown;
+					input_types?: unknown;
 					architecture?: unknown;
 					metadata?: unknown;
 					supported_reasoning_levels?: unknown;
@@ -1609,10 +1613,8 @@ export async function discoverProxyModels(
 			reference?.name ??
 			stripBracketedModelIdAffixes(id) ??
 			id;
-		// Same row shapes the generic list discovery reads: Synthetic-style
-		// `input_modalities`, OpenRouter-style `architecture.input_modalities`,
-		// and a flat `input` array. Keep the bundled reference as the fallback so
-		// silent rows behave exactly as before.
+		// Use the same precedence as generic list discovery: `input` and
+		// `input_modalities` first, then TensorFold's `input_types`, then the bundled reference.
 		const input = extractOpenAIModelsListInputCapabilities(item) ??
 			(reference && inheritReferenceInput(reference, providerConfig.provider)) ?? ["text"];
 		const limits = isRecord(item.limits) ? item.limits : undefined;
