@@ -12,8 +12,8 @@
 //! raising is on, finishes its setup in the child before the exec (umask,
 //! extra fds, dispositions, `setsid`, out-of-memory score). On Linux that
 //! child is a `CLONE_VM | CLONE_VFORK` one, which copies no page tables
-//! ([`clone_exec`]); elsewhere it is std's `Command` with an
-//! async-signal-safe `pre_exec` hook (`fork_exec`). A spec with
+//! ([`clone_exec`]); elsewhere, and with glibc < 2.29, it is std's `Command`
+//! with an async-signal-safe `pre_exec` hook (`fork_exec`). A spec with
 //! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
 //! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
 //! and an open in the child may wait for a FIFO's other end, which only the
@@ -57,7 +57,7 @@ use std::{
 	thread,
 	time::{Duration, Instant},
 };
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
 use std::{
 	os::unix::process::CommandExt,
 	process::{Command, Stdio},
@@ -843,6 +843,13 @@ fn launch(
 	}
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
+	// Before 2.24, glibc's `clone` with `CLONE_VM` overwrites the calling
+	// thread's cached thread id. Every libc with `add_chdir` (2.29+) is past
+	// that; musl never did it.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	if state.add_chdir.is_none() {
+		return fork_exec(prog, fds, place, seccomp.cloned());
+	}
 	#[cfg(target_os = "linux")]
 	return clone_exec(prog, fds, place, seccomp);
 	#[cfg(not(target_os = "linux"))]
@@ -1126,10 +1133,11 @@ impl Exec {
 
 /// The fork path: std's `Command` (fork, stdio, cwd, process group) plus an
 /// async-signal-safe `pre_exec` that finishes the setup and calls `execve`
-/// itself. Linux uses [`clone_exec`]. std would `execvp`, whose libc retries a
-/// file without `#!` as a `/bin/sh` script; the engine must see `ENOEXEC`
-/// instead and run such a script in-engine, like bash.
-#[cfg(not(target_os = "linux"))]
+/// itself. Linux uses [`clone_exec`] unless its glibc is too old. std would
+/// `execvp`, whose libc retries a file without `#!` as a `/bin/sh` script; the
+/// engine must see `ENOEXEC` instead and run such a script in-engine, like
+/// bash.
+#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
 fn fork_exec(
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],
