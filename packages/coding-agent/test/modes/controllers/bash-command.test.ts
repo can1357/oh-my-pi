@@ -255,169 +255,169 @@ describe("bash shortcut command", () => {
 
 	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () =>
 		withPtyEnv(async () => {
-		const { ctx, executeBash, run } = createCwdContext("/tmp", { shellPath: "/bin/zsh" });
-		// This run must take the PTY path, so its resolved shell is supported.
-		let interceptors: ((event: InputEvent) => boolean)[] = [];
-		let globalExpansions = 0;
-		const ctrlO = key("ctrl+o", "\x0f");
-		// Keys no interceptor takes reach the app-wide shortcuts (Ctrl+O expands tool output).
-		const press = (event: InputEvent): boolean => {
-			if (interceptors.some(handler => handler(event))) return true;
-			if (event.type === "key" && event.key.id === "ctrl+o") globalExpansions++;
-			return false;
-		};
-		const field = {};
-		let passthrough = false;
-		let focused: unknown = field;
-		Object.assign(ctx, {
-			composer: { field, setKeyPassthrough: (on: boolean) => (passthrough = on) },
-			keybindings: { matches: (event: KeyEvent, id: string) => id === "app.interrupt" && event.id === "escape" },
-			shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => focused },
-			interceptInput: (handler: (event: InputEvent) => boolean) => {
-				interceptors = [handler, ...interceptors];
-				return () => {
-					interceptors = interceptors.filter(entry => entry !== handler);
+			const { ctx, executeBash, run } = createCwdContext("/tmp", { shellPath: "/bin/zsh" });
+			// This run must take the PTY path, so its resolved shell is supported.
+			let interceptors: ((event: InputEvent) => boolean)[] = [];
+			let globalExpansions = 0;
+			const ctrlO = key("ctrl+o", "\x0f");
+			// Keys no interceptor takes reach the app-wide shortcuts (Ctrl+O expands tool output).
+			const press = (event: InputEvent): boolean => {
+				if (interceptors.some(handler => handler(event))) return true;
+				if (event.type === "key" && event.key.id === "ctrl+o") globalExpansions++;
+				return false;
+			};
+			const field = {};
+			let passthrough = false;
+			let focused: unknown = field;
+			Object.assign(ctx, {
+				composer: { field, setKeyPassthrough: (on: boolean) => (passthrough = on) },
+				keybindings: { matches: (event: KeyEvent, id: string) => id === "app.interrupt" && event.id === "escape" },
+				shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => focused },
+				interceptInput: (handler: (event: InputEvent) => boolean) => {
+					interceptors = [handler, ...interceptors];
+					return () => {
+						interceptors = interceptors.filter(entry => entry !== handler);
+					};
+				},
+			});
+			const written: string[] = [];
+			const pressed: Record<string, boolean> = {};
+			let onStdin: BashPtyOptions["onStdin"];
+			let armPty: BashPtyOptions["onPtyArming"];
+			executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
+				onStdin = options?.pty?.onStdin;
+				armPty = options?.pty?.onPtyArming;
+				// The interceptor arms only when the executor commits to the PTY:
+				// nothing is registered (and passthrough is off) until then, so a
+				// hook-supplied result or an executor throw never takes the draft.
+				expect(passthrough).toBe(false);
+				expect(interceptors).toHaveLength(0);
+				// The executor's writer queues keys typed before the native session
+				// spawns; the controller arms its interceptor from onPtyArming.
+				const queued: string[] = [];
+				// The mock stands in for the executor's queuing writer: keys it is
+				// handed before the native start land in `queued`; at start the
+				// executor flushes them through the starter writer (here `written`).
+				let started = false;
+				const executorWrite = (data: string): void => {
+					if (!started) queued.push(data);
+					else written.push(data);
 				};
-			},
-		});
-		const written: string[] = [];
-		const pressed: Record<string, boolean> = {};
-		let onStdin: BashPtyOptions["onStdin"];
-		let armPty: BashPtyOptions["onPtyArming"];
-		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
-			onStdin = options?.pty?.onStdin;
-			armPty = options?.pty?.onPtyArming;
-			// The interceptor arms only when the executor commits to the PTY:
-			// nothing is registered (and passthrough is off) until then, so a
-			// hook-supplied result or an executor throw never takes the draft.
+				armPty?.(executorWrite);
+				expect(passthrough).toBe(true);
+				expect(interceptors).toHaveLength(1);
+				pressed.earlyAnswer = press({ type: "key", key: key("a", "a", "a") });
+				pressed.earlyPaste = press({ type: "paste", paste: { text: "early" } });
+				expect(written).toEqual([]);
+				expect(queued).toEqual(["a", "\x1b[200~early\x1b[201~"]);
+				// Native start: the queue flushes in order and later keys go direct.
+				started = true;
+				written.push(...queued.splice(0));
+				onStdin?.(executorWrite);
+				expect(written).toEqual(["a", "\x1b[200~early\x1b[201~"]);
+				executorWrite("z");
+				expect(written.at(-1)).toBe("z");
+				written.pop();
+				expect(passthrough).toBe(true);
+				// The command is blocked on `read` while the user types in the composer.
+				pressed.answer = press({ type: "key", key: key("y", "y", "y") });
+				pressed.nanoWrite = press({ type: "key", key: ctrlO });
+				pressed.paste = press({ type: "paste", paste: { text: "a\nβ\tc" } });
+				pressed.enter = press({ type: "key", key: key("enter", "\r") });
+				pressed.escape = press({ type: "key", key: key("escape", "\x1b") });
+				pressed.mouse = press({
+					type: "mouse",
+					mouse: { kind: "press", button: "left", x: 9, y: 4, mods: [] },
+				} as unknown as InputEvent);
+				focused = {}; // a dialog took focus
+				pressed.dialog = press({ type: "key", key: key("n", "n", "n") });
+				pressed.dialogPaste = press({ type: "paste", paste: { text: "dialog only" } });
+				focused = field;
+				return bashResult(undefined, { output: "ANSWER=y" });
+			});
+
+			await run("read -k 1 answer");
+			expect(passthrough).toBe(false);
+			expect(written).toEqual(["a", "\x1b[200~early\x1b[201~", "y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
+			expect(globalExpansions).toBe(0);
+			// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
+			expect(pressed).toEqual({
+				earlyAnswer: true,
+				earlyPaste: true,
+				answer: true,
+				nanoWrite: true,
+				paste: true,
+				enter: true,
+				escape: false,
+				mouse: false,
+				dialog: false,
+				dialogPaste: false,
+			});
+			// After exit the global Ctrl+O shortcut works again.
+			expect(press({ type: "key", key: ctrlO })).toBe(false);
+			expect(globalExpansions).toBe(1);
+			expect(interceptors).toHaveLength(0);
+			// A native start notification queued behind completion must not reclaim the composer.
+			onStdin?.(data => written.push(data));
 			expect(passthrough).toBe(false);
 			expect(interceptors).toHaveLength(0);
-			// The executor's writer queues keys typed before the native session
-			// spawns; the controller arms its interceptor from onPtyArming.
-			const queued: string[] = [];
-			// The mock stands in for the executor's queuing writer: keys it is
-			// handed before the native start land in `queued`; at start the
-			// executor flushes them through the starter writer (here `written`).
-			let started = false;
-			const executorWrite = (data: string): void => {
-				if (!started) queued.push(data);
-				else written.push(data);
-			};
-			armPty?.(executorWrite);
-			expect(passthrough).toBe(true);
-			expect(interceptors).toHaveLength(1);
-			pressed.earlyAnswer = press({ type: "key", key: key("a", "a", "a") });
-			pressed.earlyPaste = press({ type: "paste", paste: { text: "early" } });
-			expect(written).toEqual([]);
-			expect(queued).toEqual(["a", "\x1b[200~early\x1b[201~"]);
-			// Native start: the queue flushes in order and later keys go direct.
-			started = true;
-			written.push(...queued.splice(0));
-			onStdin?.(executorWrite);
-			expect(written).toEqual(["a", "\x1b[200~early\x1b[201~"]);
-			executorWrite("z");
-			expect(written.at(-1)).toBe("z");
-			written.pop();
-			expect(passthrough).toBe(true);
-			// The command is blocked on `read` while the user types in the composer.
-			pressed.answer = press({ type: "key", key: key("y", "y", "y") });
-			pressed.nanoWrite = press({ type: "key", key: ctrlO });
-			pressed.paste = press({ type: "paste", paste: { text: "a\nβ\tc" } });
-			pressed.enter = press({ type: "key", key: key("enter", "\r") });
-			pressed.escape = press({ type: "key", key: key("escape", "\x1b") });
-			pressed.mouse = press({
-				type: "mouse",
-				mouse: { kind: "press", button: "left", x: 9, y: 4, mods: [] },
-			} as unknown as InputEvent);
-			focused = {}; // a dialog took focus
-			pressed.dialog = press({ type: "key", key: key("n", "n", "n") });
-			pressed.dialogPaste = press({ type: "paste", paste: { text: "dialog only" } });
-			focused = field;
-			return bashResult(undefined, { output: "ANSWER=y" });
-		});
-
-		await run("read -k 1 answer");
-		expect(passthrough).toBe(false);
-		expect(written).toEqual(["a", "\x1b[200~early\x1b[201~", "y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
-		expect(globalExpansions).toBe(0);
-		// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
-		expect(pressed).toEqual({
-			earlyAnswer: true,
-			earlyPaste: true,
-			answer: true,
-			nanoWrite: true,
-			paste: true,
-			enter: true,
-			escape: false,
-			mouse: false,
-			dialog: false,
-			dialogPaste: false,
-		});
-		// After exit the global Ctrl+O shortcut works again.
-		expect(press({ type: "key", key: ctrlO })).toBe(false);
-		expect(globalExpansions).toBe(1);
-		expect(interceptors).toHaveLength(0);
-		// A native start notification queued behind completion must not reclaim the composer.
-		onStdin?.(data => written.push(data));
-		expect(passthrough).toBe(false);
-		expect(interceptors).toHaveLength(0);
-		// A late arming notification must not reclaim it either.
-		armPty?.(data => written.push(data));
-		expect(passthrough).toBe(false);
-		expect(interceptors).toHaveLength(0);
+			// A late arming notification must not reclaim it either.
+			armPty?.(data => written.push(data));
+			expect(passthrough).toBe(false);
+			expect(interceptors).toHaveLength(0);
 		}));
 
 	it("leaves keys to the composer for a non-PTY run", async () =>
 		withPtyEnv(async () => {
-		const { ctx, executeBash, run } = createCwdContext("/tmp", { shellPath: "/bin/bash" });
-		// A bash shell never takes the PTY path, so the executor never arms.
-		let interceptors: ((event: InputEvent) => boolean)[] = [];
-		const field = {};
-		let passthrough = false;
-		let passthroughCalls: boolean[] = [];
-		const press = (event: InputEvent): boolean => interceptors.some(handler => handler(event));
-		Object.assign(ctx, {
-			composer: {
-				field,
-				setKeyPassthrough: (on: boolean) => {
-					passthrough = on;
-					passthroughCalls.push(on);
+			const { ctx, executeBash, run } = createCwdContext("/tmp", { shellPath: "/bin/bash" });
+			// A bash shell never takes the PTY path, so the executor never arms.
+			let interceptors: ((event: InputEvent) => boolean)[] = [];
+			const field = {};
+			let passthrough = false;
+			const passthroughCalls: boolean[] = [];
+			const press = (event: InputEvent): boolean => interceptors.some(handler => handler(event));
+			Object.assign(ctx, {
+				composer: {
+					field,
+					setKeyPassthrough: (on: boolean) => {
+						passthrough = on;
+						passthroughCalls.push(on);
+					},
 				},
-			},
-			keybindings: { matches: () => false },
-			shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => field },
-			interceptInput: (handler: (event: InputEvent) => boolean) => {
-				interceptors = [handler, ...interceptors];
-				return () => {
-					interceptors = interceptors.filter(entry => entry !== handler);
-				};
-			},
-		});
-		const written: string[] = [];
-		const pressed: Record<string, boolean> = {};
-		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
-			// The executor hands PTY options but never arms (bash shell), so no
-			// interceptor is registered and passthrough never engages: keys fall
-			// through to the draft instead of being buffered for a PTY.
-			expect(options?.pty).toBeDefined();
-			expect(options?.pty?.onPtyArming).toBeDefined();
+				keybindings: { matches: () => false },
+				shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => field },
+				interceptInput: (handler: (event: InputEvent) => boolean) => {
+					interceptors = [handler, ...interceptors];
+					return () => {
+						interceptors = interceptors.filter(entry => entry !== handler);
+					};
+				},
+			});
+			const written: string[] = [];
+			const pressed: Record<string, boolean> = {};
+			executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
+				// The executor hands PTY options but never arms (bash shell), so no
+				// interceptor is registered and passthrough never engages: keys fall
+				// through to the draft instead of being buffered for a PTY.
+				expect(options?.pty).toBeDefined();
+				expect(options?.pty?.onPtyArming).toBeDefined();
+				expect(passthrough).toBe(false);
+				expect(passthroughCalls).toEqual([]);
+				expect(interceptors).toHaveLength(0);
+				pressed.answer = press({ type: "key", key: key("a", "a", "a") });
+				pressed.paste = press({ type: "paste", paste: { text: "early" } });
+				// Even if a writer somehow appeared, nothing was buffered to flush.
+				options?.pty?.onStdin?.(data => written.push(data));
+				expect(written).toEqual([]);
+				return bashResult(undefined, { output: "ok" });
+			});
+
+			await run("echo hi");
 			expect(passthrough).toBe(false);
 			expect(passthroughCalls).toEqual([]);
-			expect(interceptors).toHaveLength(0);
-			pressed.answer = press({ type: "key", key: key("a", "a", "a") });
-			pressed.paste = press({ type: "paste", paste: { text: "early" } });
-			// Even if a writer somehow appeared, nothing was buffered to flush.
-			options?.pty?.onStdin?.(data => written.push(data));
+			expect(pressed).toEqual({ answer: false, paste: false });
 			expect(written).toEqual([]);
-			return bashResult(undefined, { output: "ok" });
-		});
-
-		await run("echo hi");
-		expect(passthrough).toBe(false);
-		expect(passthroughCalls).toEqual([]);
-		expect(pressed).toEqual({ answer: false, paste: false });
-		expect(written).toEqual([]);
-		expect(interceptors).toHaveLength(0);
+			expect(interceptors).toHaveLength(0);
 		}));
 
 	it("finalizes successful output before reporting a standalone cd refresh failure", async () => {
