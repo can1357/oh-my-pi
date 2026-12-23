@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `/live` on a custom `live.endpoint` failing with `Live transport is not connected` when `session.started` arrives over the WebRTC data channel before the sideband finishes connecting or when session tool events fire during startup.
+- Fixed `/live` on a custom `live.endpoint` sometimes failing at startup with `Live transport is not connected` ([#24017](https://github.com/can1357/oh-my-pi/pull/24017) by [@jackjinke](https://github.com/jackjinke)).
 
 ## [19.8.11] - 2026-12-23
 

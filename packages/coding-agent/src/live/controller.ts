@@ -301,6 +301,8 @@ export class LiveSessionController {
 	#connecting = false;
 	/** A live-state push was requested while connecting and should flush once connected. */
 	#liveStatePending = false;
+	/** Client messages queued while the initial transport is connecting, drained once connected. */
+	readonly #pendingSends: LiveClientMessage[] = [];
 	#userTranscript = "";
 	#assistantTranscript = "";
 	#userTranscriptFinal = false;
@@ -644,6 +646,11 @@ export class LiveSessionController {
 			this.#liveStatePending = false;
 			this.#pushLiveState();
 		}
+		if (this.#pendingSends.length > 0) {
+			for (const message of this.#pendingSends.splice(0)) {
+				this.#queueSend(message);
+			}
+		}
 	}
 
 	/**
@@ -658,6 +665,7 @@ export class LiveSessionController {
 		this.#remoteCall = undefined;
 		this.#transport = undefined;
 		this.#liveStatePending = false;
+		this.#pendingSends.length = 0;
 		if (transport) {
 			try {
 				await transport.close(graceful);
@@ -1290,9 +1298,11 @@ export class LiveSessionController {
 		this.#emitTranscript({ role, turn, text: normalized, final });
 	}
 
-	/** Sends `message` on the current call; during a switch it waits for the new one. */
+	/** Sends `message` on the current call; during a switch or initial connect it waits for the transport. */
 	#queueSend(message: LiveClientMessage): void {
-		if (this.#stopped || (!this.#transport && !this.#reconnecting) || (this.#connecting && !this.#reconnecting)) {
+		if (this.#stopped || (!this.#transport && !this.#reconnecting)) return;
+		if (this.#connecting && !this.#reconnecting) {
+			this.#pendingSends.push(message);
 			return;
 		}
 		this.#sendChain = this.#sendChain
