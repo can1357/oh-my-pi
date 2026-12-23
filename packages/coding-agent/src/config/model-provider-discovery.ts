@@ -4,6 +4,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { ModelResolutionSource } from "@oh-my-pi/pi-catalog/model-manager";
 import { MODELS_DEV_CATALOG_PROVIDER_IDS, PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
+import type { ModelAccountAccess, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import type { AuthStorage, OAuthCredential } from "../session/auth-storage";
 
 /**
@@ -122,7 +123,8 @@ export type OAuthDiscoveryAccount = OAuthAccess & { apiKey: string };
  * accounts that resolved would cache a partial catalog and hide the failed
  * account's models for the cache TTL. Aborting keeps the previous/bundled
  * catalog instead. An idle account of a login that refreshes only on use is left
- * out, so the catalog holds only what the live accounts list.
+ * out, so the catalog holds only what the live accounts list;
+ * {@link tagIdleAccounts} keeps it selectable for those models.
  */
 export async function resolveOAuthDiscoveryAccounts(
 	authStorage: AuthStorage,
@@ -149,4 +151,38 @@ export async function resolveOAuthDiscoveryAccounts(
 		});
 	}
 	return accounts;
+}
+
+/**
+ * Tag the `idle` accounts that discovery left out on every account-tagged
+ * model. Credential selection prefers the tagged accounts, so without it a
+ * request would pass over an idle account, even a pinned one. An account that
+ * an earlier listing (`previous`) did ask keeps its answer for the models known
+ * then; for any other model it is `unasked`.
+ */
+export function tagIdleAccounts(
+	models: readonly ModelSpec<Api>[],
+	idle: Iterable<string>,
+	previous: ReadonlyMap<string, Pick<Model, "accountAccess">>,
+): ModelSpec<Api>[] {
+	const missing = new Set(idle);
+	// One listed before its token expired was asked.
+	for (const model of models) {
+		for (const key in model.accountAccess) missing.delete(key);
+	}
+	if (missing.size === 0) return [...models];
+	const asked = new Set<string>();
+	for (const { accountAccess } of previous.values()) {
+		for (const key in accountAccess) if (!accountAccess[key]!.unasked) asked.add(key);
+	}
+	return models.map(model => {
+		if (!model.accountAccess) return model;
+		const accountAccess: Record<string, ModelAccountAccess> = { ...model.accountAccess };
+		const known = previous.get(model.id);
+		for (const key of missing) {
+			const access = known && asked.has(key) ? known.accountAccess?.[key] : { unasked: true as const };
+			if (access) accountAccess[key] = access;
+		}
+		return { ...model, accountAccess };
+	});
 }

@@ -470,3 +470,72 @@ test("a session that builds its own registry leaves expired logins that refresh 
 	expect(posts).toEqual([]);
 	expect(exchanges).toEqual([]);
 });
+
+/** Codex discovery that lists `rosters[accountId]` for each account it is given, tagged with that account. */
+function openTaggedCodex(rosters: Record<string, string[]>): ModelRegistry {
+	const discoverModels: ProviderConfigInput["discoverModels"] = async ({ accounts }) => {
+		const access = new Map<string, Record<string, object>>();
+		for (const { accountId } of accounts) {
+			for (const id of rosters[accountId!] ?? []) access.set(id, { ...access.get(id), [accountId!]: {} });
+		}
+		return Array.from(access, ([id, accountAccess]) => ({
+			...row(id),
+			api: "openai-codex-responses" as const,
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			accountAccess,
+		}));
+	};
+	return openRegistry("openai-codex", { oauth, discoverModels }, notFound);
+}
+
+function pinCodex(accountId: string, sessionId: string): void {
+	const account = fx.auth.oauth.accounts("openai-codex").find(candidate => candidate.accountId === accountId);
+	expect(fx.auth.sessions.pin("openai-codex", sessionId, account!.credentialId)).toBe(true);
+}
+
+test("a session pinned to an idle account that discovery left out is served by it", async () => {
+	await fx.auth.credentials.set("openai-codex", [login("a", HOUR_MS), login("b", -HOUR_MS)]);
+	const registry = openTaggedCodex({ a: ["shared"], b: ["shared"] });
+	await registry.refreshProvider("openai-codex", "online");
+	expect(exchanges).toEqual([]);
+
+	pinCodex("b", "pinned");
+	const model = registry.find("openai-codex", "shared")!;
+	expect(await registry.getApiKey(model, "pinned")).toBe("fresh-b");
+	const active = fx.auth.oauth.accounts("openai-codex", "pinned").find(account => account.active);
+	expect(active?.accountId).toBe("b");
+	expect(exchanges).toEqual(["b"]);
+});
+
+test("an idle account is not used for a model its own list left out", async () => {
+	const rosters = { a: ["shared", "only-a"], b: ["shared"] };
+	await fx.auth.credentials.set("openai-codex", [login("a", HOUR_MS), login("b", HOUR_MS)]);
+	const registry = openTaggedCodex(rosters);
+	await registry.refreshProvider("openai-codex", "online");
+	await fx.auth.credentials.set("openai-codex", [login("a", HOUR_MS), login("b", -HOUR_MS)]);
+	await registry.refreshProvider("openai-codex", "online");
+
+	pinCodex("b", "pinned");
+	expect(await registry.getApiKey(registry.find("openai-codex", "only-a")!, "pinned")).toBe("token-a");
+	expect(exchanges).toEqual([]);
+	pinCodex("b", "pinned-shared");
+	expect(await registry.getApiKey(registry.find("openai-codex", "shared")!, "pinned-shared")).toBe("fresh-b");
+});
+
+test("an account that was idle is listed once a request has refreshed it", async () => {
+	await fx.auth.credentials.set("openai-codex", [login("a", HOUR_MS), login("b", -HOUR_MS)]);
+	const registry = openTaggedCodex({ a: ["shared"], b: ["shared", "only-b"] });
+	await registry.refreshProvider("openai-codex", "online");
+	expect(registry.find("openai-codex", "only-b")).toBeUndefined();
+
+	const listed = Promise.withResolvers<void>();
+	const stop = registry.onCatalogLanded(() => {
+		if (registry.find("openai-codex", "only-b")) listed.resolve();
+	});
+	pinCodex("b", "pinned");
+	await registry.getApiKey(registry.find("openai-codex", "shared")!, "pinned");
+	await listed.promise;
+	stop();
+	expect(registry.find("openai-codex", "shared")?.accountAccess).toEqual({ a: {}, b: {} });
+});

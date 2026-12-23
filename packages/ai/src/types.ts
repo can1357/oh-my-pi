@@ -372,6 +372,7 @@ export function serviceTierOffersByAccount(
 	const offers: Record<string, boolean> = {};
 	for (const accountKey in accountAccess) {
 		const access = accountAccess[accountKey]!;
+		if (access.unasked) continue;
 		reported ||= access.serviceTiers !== undefined;
 		offers[accountKey] = shouldSendServiceTier(serviceTier, {
 			provider: model.provider,

@@ -175,6 +175,7 @@ import {
 	resolveOAuthDiscoveryAccounts,
 	SPECIAL_MODEL_MANAGER_PROVIDER_IDS,
 	STARTUP_MODEL_CACHE_PROVIDER_IDS,
+	tagIdleAccounts,
 	withModelDiscoveryTimeout,
 } from "./model-provider-discovery";
 
@@ -3415,7 +3416,9 @@ export class ModelRegistry {
 	 * (Ultrafast) by their tags, so an untagged account only serves once every
 	 * tagged one is blocked. Each account is fetched once per process: one that
 	 * discovery still does not tag afterwards (denied, listing nothing) stays
-	 * untagged until the next regular refresh.
+	 * untagged until the next regular refresh. An idle account of a login that
+	 * refreshes only on use that no listing asked yet is tagged `unasked`, and
+	 * fetched once a request has refreshed it.
 	 */
 	#checkDiscoveryAccountCoverage(): void {
 		const accountsByProvider = new Map<string, Set<string>>();
@@ -3431,6 +3434,8 @@ export class ModelRegistry {
 			// Only a landed discovery tags this machine's accounts; bundled rows carry none of them.
 			const source = this.#providerDiscoveryStates.get(provider)?.source;
 			if (source !== "provider" && source !== "cache") continue;
+			// With every account idle there is no token to list with.
+			if (this.#idleAccounts(provider).size === accounts.size) continue;
 			const undiscoverable = this.#undiscoverableAccounts.get(provider);
 			const missing = this.#untaggedAccounts(provider, accounts).filter(key => !undiscoverable?.has(key));
 			if (missing.length === 0) continue;
@@ -3463,14 +3468,53 @@ export class ModelRegistry {
 	/**
 	 * The `accounts` no model of `provider` tags in `accountAccess`; none when no
 	 * model carries tags, as discovery for that provider is not account-scoped.
+	 * An `unasked` tag counts while the account is still idle.
 	 */
 	#untaggedAccounts(provider: string, accounts: Iterable<string>): string[] {
 		const tagged = new Set<string>();
+		const idle = this.#idleAccounts(provider);
 		for (const model of this.getProviderModels(provider)) {
-			for (const key in model.accountAccess) tagged.add(key);
+			for (const key in model.accountAccess) {
+				if (!model.accountAccess[key]!.unasked || idle.has(key)) tagged.add(key);
+			}
 		}
 		if (tagged.size === 0) return [];
 		return Array.from(accounts).filter(key => !tagged.has(key));
+	}
+
+	/** Keys of the accounts without an unexpired token, for a login that refreshes only on use; empty for others. */
+	#idleAccounts(provider: string): Set<string> {
+		const idle = new Set<string>();
+		if (!refreshesOnUseOnly(provider)) return idle;
+		const live = new Set<string>();
+		const now = Date.now();
+		for (const { credential } of this.authStorage.credentials.list(provider)) {
+			const key = credential.type === "oauth" ? oauthAccountKey(credential) : undefined;
+			if (credential.type === "oauth" && key !== undefined) (credential.expires > now ? live : idle).add(key);
+		}
+		for (const key of live) idle.delete(key);
+		return idle;
+	}
+
+	/** `options` whose listing also tags the accounts it leaves out as idle; see {@link tagIdleAccounts}. */
+	#withIdleAccounts(options: ModelManagerOptions<Api>): ModelManagerOptions<Api> {
+		const { providerId, fetchDynamicModels } = options;
+		if (!fetchDynamicModels || !refreshesOnUseOnly(providerId)) return options;
+		return {
+			...options,
+			fetchDynamicModels: async signal => {
+				// Before and after: a request may refresh an account, or its token expire, while the others list.
+				const idle = this.#idleAccounts(providerId);
+				const models = await fetchDynamicModels(signal);
+				if (!models) return null;
+				const previous = new Map<string, Model<Api>>();
+				for (const model of [...this.#cachedDiscoverableModels, ...this.#runtimeDiscoveredModels]) {
+					if (model.provider === providerId) previous.set(model.id, model);
+				}
+				for (const key of this.#idleAccounts(providerId)) idle.add(key);
+				return tagIdleAccounts(models, idle, previous);
+			},
+		};
 	}
 
 	async #runRuntimeDiscoveries(
@@ -4622,7 +4666,12 @@ export class ModelRegistry {
 			// No token to list with, and a keyless answer would replace the models the login's accounts listed.
 			if (strategy !== "offline" && (await this.#hasIdleLogin(options.providerId))) strategy = "offline";
 			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
-				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
+				resolveProviderModels(
+					{ ...this.#withIdleAccounts(options), cacheDbPath: this.#cacheDbPath },
+					strategy,
+					snapshots,
+					signal,
+				),
 			);
 			const models = result.models.map(model =>
 				model.provider === options.providerId ? model : { ...model, provider: options.providerId },
