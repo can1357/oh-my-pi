@@ -1,6 +1,6 @@
-import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type CloudBrowserProvider,
+	type CloudSessionRequest,
 	cloudRequest,
 	liveStoredId,
 	optionalString,
@@ -11,13 +11,25 @@ import {
 } from "./common";
 
 /**
- * A Steel profile loads only once `READY`: the first session's save returns its id while the upload still runs
- * (`UPLOADING`), and an upload can end `FAILED`.
+ * A Steel profile loads only once `READY`. A new one is `UPLOADING` for as long as the session creating it
+ * (`sourceSessionId`) runs and until its save is done. `FAILED`, `DELETING` and `DELETED` never become ready.
  */
-function profileState(body: unknown): StoredProfileState {
-	const status = isRecord(body) ? body.status : undefined;
+async function profileState(
+	request: CloudSessionRequest,
+	headers: Record<string, string>,
+	profile: unknown,
+): Promise<StoredProfileState> {
+	const status = optionalString(profile, "status");
 	if (status === undefined || status === "READY") return "ready";
-	return status === "FAILED" ? "unusable" : "pending";
+	if (status !== "UPLOADING") return "unusable";
+	const creator = optionalString(profile, "sourceSessionId");
+	if (!creator) return "pending";
+	// Only tells which wait this is: when the lookup fails, the profile is still just not ready.
+	const session = await cloudRequest(request, "Steel", "GET", `/v1/sessions/${encodeURIComponent(creator)}`, {
+		headers,
+		timeoutMs: 5_000,
+	}).catch(() => undefined);
+	return optionalString(session, "status") === "live" ? { creator } : "pending";
 }
 
 /**
@@ -37,7 +49,14 @@ export const steelProvider: CloudBrowserProvider = {
 		const headers = { "steel-api-key": request.apiKey };
 		const key = request.profile ? profileKey("steel", request.profile) : undefined;
 		const profileId = key
-			? await liveStoredId(request, "Steel", key, id => `/v1/profiles/${id}`, headers, profileState)
+			? await liveStoredId(
+					request,
+					"Steel",
+					key,
+					id => `/v1/profiles/${id}`,
+					headers,
+					body => profileState(request, headers, body),
+				)
 			: undefined;
 		const body: Record<string, unknown> = {};
 		if (key) {

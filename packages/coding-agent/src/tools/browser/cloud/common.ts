@@ -182,12 +182,15 @@ export function profileKey(provider: CloudBrowserProviderId, profile: string): s
 
 /**
  * What a stored profile id's vendor record says: `ready` to load, `pending` while the vendor still saves it (check
- * again shortly), or `unusable` (a failed save, another project's context): skipped like a missing one.
+ * again shortly), `unusable` (a failed save, a deleted profile, another project's context): skipped like a missing one,
+ * or the running vendor session `creator` that saves it for the first time only when it ends.
  */
-export type StoredProfileState = "ready" | "pending" | "unusable";
+export type StoredProfileState = "ready" | "pending" | "unusable" | { creator: string };
 
-/** How long a profile the vendor is still saving is waited for before the open fails. */
-const PROFILE_PENDING_LIMIT_MS = 30_000;
+/** How long a profile the vendor is still saving is waited for: the default open timeout (30 s) must not fire first. */
+const PROFILE_PENDING_LIMIT_MS = 15_000;
+/** How long a running session creating the profile is waited for: enough for one that is just being released. */
+const PROFILE_CREATOR_LIMIT_MS = 5_000;
 
 /**
  * The first id omp recorded for `key` that the current API key reaches and `state` reads as ready (default: any
@@ -202,11 +205,11 @@ export async function liveStoredId(
 	key: string,
 	route: (id: string) => string,
 	headers: Record<string, string>,
-	state: (body: unknown) => StoredProfileState = () => "ready",
+	state: (body: unknown) => StoredProfileState | Promise<StoredProfileState> = () => "ready",
 ): Promise<string | undefined> {
 	const ids = await request.profiles.get(key);
 	for (const [index, id] of ids.entries()) {
-		const deadline = Date.now() + PROFILE_PENDING_LIMIT_MS;
+		const started = Date.now();
 		let found: StoredProfileState | undefined;
 		for (;;) {
 			found = await cloudRequest(request, label, "GET", route(encodeURIComponent(id)), { headers }).then(
@@ -216,10 +219,14 @@ export async function liveStoredId(
 					throw err;
 				},
 			);
-			if (found !== "pending") break;
-			if (Date.now() >= deadline) {
+			const creator = typeof found === "object" ? found.creator : undefined;
+			if (found !== "pending" && !creator) break;
+			if (Date.now() - started >= (creator ? PROFILE_CREATOR_LIMIT_MS : PROFILE_PENDING_LIMIT_MS)) {
+				const profile = `browser.cloud.profile ${JSON.stringify(key.slice(key.indexOf(":") + 1))}`;
 				throw new ToolError(
-					`${label} is still saving the profile for browser.cloud.profile ${JSON.stringify(key.slice(key.indexOf(":") + 1))}; open again once it is saved.`,
+					creator
+						? `${label} session ${creator} is still creating the profile for ${profile}, which ${label} saves only when that session ends: close the browser using it (possibly in another omp process or subagent), then open again.`
+						: `${label} is still saving the profile for ${profile}; open again once it is saved.`,
 				);
 			}
 			await Bun.sleep(request.pollIntervalMs);

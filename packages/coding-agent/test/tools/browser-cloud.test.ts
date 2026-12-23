@@ -381,6 +381,74 @@ describe("cloud browser vendors", () => {
 		expect(profiles.ids.get("steel:work")).toEqual(["prof-new", "prof-failed"]);
 	});
 
+	it.each(["DELETING", "DELETED"])("Steel: replaces a recorded profile that is %s", async status => {
+		const vendor = fakeVendor({
+			// Read a second time, the profile is gone for good: a wait for it to become ready ends here.
+			"GET /v1/profiles/prof-deleted": () =>
+				vendor.calls.length > 1
+					? { status: 500, body: { message: "waited for a deleted profile" } }
+					: { body: { id: "prof-deleted", status } },
+			"POST /v1/sessions": {
+				body: { id: "st4", websocketUrl: "wss://connect.steel.dev?sessionId=st4", profileId: "prof-new" },
+			},
+			"POST /v1/sessions/st4/release": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		profiles.ids.set("steel:work", ["prof-deleted"]);
+		const session = await open("steel", vendor, { profile: "work", profiles });
+		await session.release();
+		expect(profiles.ids.get("steel:work")).toEqual(["prof-new", "prof-deleted"]);
+	});
+
+	/** Opens Steel profile `prof-new`, `UPLOADING` until `readyAfterMs`, while its creating session is `live` for `liveMs`. */
+	async function openUnsavedSteelProfile(liveMs: number, readyAfterMs: number) {
+		const start = Date.now();
+		const elapsed = () => Date.now() - start;
+		const vendor = fakeVendor({
+			"GET /v1/profiles/prof-new": () => {
+				// Each check takes a second of the clock the wait is measured by.
+				setSystemTime(new Date(Date.now() + 1_000));
+				const status = elapsed() >= readyAfterMs ? "READY" : "UPLOADING";
+				return { body: { id: "prof-new", status, sourceSessionId: "creator" } };
+			},
+			"GET /v1/sessions/creator": () => ({
+				body: { id: "creator", status: elapsed() < liveMs ? "live" : "released" },
+			}),
+			"POST /v1/sessions": { body: { id: "st5", websocketUrl: "wss://connect.steel.dev?sessionId=st5" } },
+			"POST /v1/sessions/st5/release": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		profiles.ids.set("steel:work", ["prof-new"]);
+		try {
+			const session = await open("steel", vendor, { profile: "work", profiles });
+			await session.release();
+			return { opened: true, elapsedMs: elapsed(), message: "" };
+		} catch (error) {
+			return { opened: false, elapsedMs: elapsed(), message: (error as Error).message };
+		} finally {
+			setSystemTime();
+		}
+	}
+
+	it("Steel: soon fails an open whose new profile another running session is still creating, naming the reason", async () => {
+		const result = await openUnsavedSteelProfile(Infinity, Infinity);
+		expect(result.opened).toBe(false);
+		// Well inside the default 30 s open timeout, whose generic message would hide this one.
+		expect(result.elapsedMs).toBeLessThan(10_000);
+		expect(result.message).toContain("creator");
+		expect(result.message).toContain('"work"');
+	});
+
+	it("Steel: reports a profile that is still uploading before the default open timeout", async () => {
+		const result = await openUnsavedSteelProfile(0, Infinity);
+		expect(result.opened).toBe(false);
+		expect(result.elapsedMs).toBeLessThan(20_000);
+	});
+
+	it("Steel: opens a new profile whose creating session is just being released", async () => {
+		expect((await openUnsavedSteelProfile(3_000, 8_000)).opened).toBe(true);
+	});
+
 	it("releases a session whose response lacks its CDP URL, and keeps the key out of vendor errors", async () => {
 		const vendor = fakeVendor({
 			"POST /v1/sessions": { body: { id: "s1" } },
