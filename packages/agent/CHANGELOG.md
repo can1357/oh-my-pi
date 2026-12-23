@@ -5,6 +5,15 @@
 ### Fixed
 
 - Local compaction summaries no longer interrupt the active conversation on stateful providers such as Antigravity ACP ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+### Changed
+
+- `ShakeConfig.thinkingSavings` can return `undefined` to keep a turn's thinking; returning `0` now drops it when shake rewrites that turn's text or tool calls ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
+
+### Fixed
+
+- Compaction and branch summaries no longer leave an Antigravity CLI process and its conversation files running after finishing ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed token counting for owned OpenAI Responses turns so plaintext thinking text is no longer double-counted on top of replayed reasoning tokens or signatures, while keeping synthesized thinking on cold reasoning-required rebuilds ([#23771](https://github.com/can1357/oh-my-pi/pull/23771) by [@SlimeSB](https://github.com/SlimeSB)).
+- Fixed OpenTelemetry span status messages exposing returned tool errors or pre-execution cancellation reasons when message capture is disabled or set to `summary` ([#23427](https://github.com/can1357/oh-my-pi/pull/23427) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.11] - 2026-12-23
 

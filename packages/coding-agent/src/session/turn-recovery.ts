@@ -117,6 +117,7 @@ import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
+import { UsageResetWait } from "./usage-reset-wait";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -3422,6 +3423,16 @@ export class TurnRecovery {
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
+		const limitedModel = this.#host.model();
+		// Created before the reset lookup below so a login that lands during it still ends the wait.
+		const usageResetWait =
+			AIError.is(id, AIError.Flag.UsageLimit) && !staleUsageLimit && limitedModel
+				? new UsageResetWait(this.#host.modelRegistry.authStorage, {
+						provider: limitedModel.provider,
+						modelId: limitedModel.id,
+						sessionId: this.#host.sessionId(),
+					})
+				: undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
@@ -4001,7 +4012,9 @@ export class TurnRecovery {
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
 		const retryAbortController = this.#armRetryWait();
 		try {
-			if (usageResetDeadline !== undefined) {
+			if (usageResetDeadline !== undefined && usageResetWait && !staleUsageLimit) {
+				await usageResetWait.until(usageResetDeadline, retryAbortController.signal);
+			} else if (usageResetDeadline !== undefined) {
 				await sleepUntil(usageResetDeadline, retryAbortController.signal);
 			} else {
 				await sleepLong(delayMs, retryAbortController.signal);

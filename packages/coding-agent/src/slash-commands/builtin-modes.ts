@@ -88,7 +88,7 @@ type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
 function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
-	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), session.modelRegistry.getAll());
+	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 
