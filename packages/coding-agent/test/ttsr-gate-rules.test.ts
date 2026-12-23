@@ -1216,9 +1216,13 @@ describe("TTSR gate rules", () => {
 				const { judge, requests } = fakeJudge({ [DELETES]: 0 });
 
 				const allowed = await setup([rule], judge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall(call);
-				const unjudged = await setup([rule], failingJudge, Settings.isolated(), [tool], cwd).coordinator.gateToolCall(
-					call,
-				);
+				const unjudged = await setup(
+					[rule],
+					failingJudge,
+					Settings.isolated(),
+					[tool],
+					cwd,
+				).coordinator.gateToolCall(call);
 
 				expect(allowed).toEqual({ covered: guarded });
 				expect(requests).toHaveLength(guarded ? 1 : 0);
