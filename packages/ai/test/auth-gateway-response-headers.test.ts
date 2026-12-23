@@ -54,17 +54,20 @@ describe("auth-gateway diagnostic response headers", () => {
 		expect(res.headers.get("retry-after")).toBe(expected);
 	});
 
-	it("a rate limit the provider stream throws carries the wait from the error's headers", async () => {
+	it.each([
+		[429, "120"],
+		[503, null],
+	])("a %i the provider stream throws with a wait answers Retry-After %p", async (status, expected) => {
 		await using gw = await startMockGateway({
 			provider: "openrouter",
 			id: "mock/header-model",
 			handler: () => {
-				throw new ProviderHttpError("slow down", 429, { headers: new Headers({ "retry-after": "120" }) });
+				throw new ProviderHttpError("slow down", status, { headers: new Headers({ "retry-after": "120" }) });
 			},
 		});
 		const res = await gw.post("/v1/chat/completions", chat({ stream: false }));
-		expect(res.status).toBe(429);
-		expect(res.headers.get("retry-after")).toBe("120");
+		expect(res.status).toBe(status);
+		expect(res.headers.get("retry-after")).toBe(expected);
 	});
 
 	it("marks client-declared tools for execution outside the gateway", async () => {
