@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { RichText, TspSpan } from "@oh-my-pi/pi-wire";
+import { flattenRichText, type RichText, type TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
@@ -127,6 +127,7 @@ import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selec
 import type { BranchVariantPath, RewindOpen } from "../view-model/overlays/rewind-selector";
 import type { SubmenuOption } from "../../config/settings-defs";
 import { renderUsageReports } from "./command-controller";
+import type { BtwSpanMessage } from "./btw-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
 import type { AdvisorConfigCallbacks, AdvisorConfigDeps } from "../../ui/overlays/advisor-config/model";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
@@ -1673,8 +1674,11 @@ export class SelectorController {
 		);
 	}
 
-	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
-	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
+	/**
+	 * The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…).
+	 * `asides`: what the pick that reopens it had returned to the composer.
+	 */
+	async showUserMessageSelector(options?: RewindOpen, asides?: readonly BtwSpanMessage[]): Promise<void> {
 		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
@@ -1715,8 +1719,9 @@ export class SelectorController {
 							onSelect: (entryId, part) =>
 								void this.#rewindTo(entryId, {
 									done,
-									reopen: () => void this.showUserMessageSelector({ startAt: entryId }),
+									reopen: returned => void this.showUserMessageSelector({ startAt: entryId }, returned),
 									part,
+									asides,
 								}),
 							onCancel: done,
 						}),
@@ -1765,7 +1770,9 @@ export class SelectorController {
 		target: string | SubmittedUserInput,
 		options: {
 			done?: () => void;
-			reopen?: () => void;
+			reopen?: (asides: readonly BtwSpanMessage[]) => void;
+			/** Asides a pick before this one returned to the composer. */
+			asides?: readonly BtwSpanMessage[];
 			summarize?: boolean;
 			turn?: "edit" | "retry";
 			part?: number;
@@ -1784,8 +1791,17 @@ export class SelectorController {
 		};
 		const composer = this.ctx.composer;
 		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot;
+		// The ones the user has since sent or deleted stay gone.
+		const kept = composer.text();
+		const earlier = kept.trim()
+			? (options.asides ?? []).filter(({ draft }) =>
+					flattenRichText(draft.richText ?? draft.text).every(
+						part => typeof part !== "string" || kept.includes(part.trim()),
+					),
+				)
+			: [];
 		// The stop below would return them too, but into a draft that is then replaced.
-		const asides = stops ? this.ctx.returnAsides() : [];
+		const asides = stops ? [...earlier, ...this.ctx.returnAsides()] : earlier;
 		/** Replaces the draft with the prompt, `asides` behind it; Retry sends the prompt alone. */
 		const restorePrompt = (rich: RichText, images: readonly ImageContent[] = [], links?: (string | undefined)[]) => {
 			composer.setRichText(rich, images, links);
@@ -1863,7 +1879,7 @@ export class SelectorController {
 						{ kind: "user" },
 					);
 					if (choice === undefined) {
-						reopen?.();
+						reopen?.(asides);
 						return;
 					}
 					summarize = choice !== "No summary";
@@ -1920,7 +1936,7 @@ export class SelectorController {
 			}
 			if (result.aborted) {
 				done();
-				reopen?.();
+				reopen?.(asides);
 				return;
 			}
 			if (result.cancelled) {
@@ -2100,7 +2116,8 @@ export class SelectorController {
 		});
 	}
 
-	async showTreeSelector(): Promise<void> {
+	/** `asides`: what the pick that reopens it had returned to the composer. */
+	async showTreeSelector(asides?: readonly BtwSpanMessage[]): Promise<void> {
 		const tree = this.ctx.sessionManager.getTree();
 		const realLeafId = this.ctx.sessionManager.getLeafId();
 
@@ -2110,11 +2127,15 @@ export class SelectorController {
 		}
 
 		return this.#openHistoryPicker(treeSize(tree) >= SLOW_TREE_PICKER_ENTRIES, () =>
-			this.#mountTreeSelector(tree, realLeafId),
+			this.#mountTreeSelector(tree, realLeafId, asides),
 		);
 	}
 
-	#mountTreeSelector(tree: readonly SessionTreeNode[], realLeafId: string | null): void {
+	#mountTreeSelector(
+		tree: readonly SessionTreeNode[],
+		realLeafId: string | null,
+		asides: readonly BtwSpanMessage[] | undefined,
+	): void {
 		this.#showInEditorArea(done =>
 			TreeSelector({
 				roots: tree,
@@ -2123,8 +2144,9 @@ export class SelectorController {
 				onSelect: (entryId, options) =>
 					this.#rewindTo(entryId, {
 						done,
-						reopen: () => void this.showTreeSelector(),
+						reopen: returned => void this.showTreeSelector(returned),
 						summarize: options.summarize,
+						asides,
 					}),
 				onCancel: done,
 				onLabelChange: (entryId, label) => this.ctx.sessionManager.appendLabelChange(entryId, label),

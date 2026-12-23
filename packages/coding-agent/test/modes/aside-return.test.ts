@@ -5,9 +5,11 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { cfgBranchSummaryEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
@@ -519,4 +521,46 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe(joined(turn === "edit" ? "Long task" : "", "first aside", "second aside"));
 		expect(sent.mock.calls.map(([text]) => text)).toEqual(turn === "edit" ? [] : ["Long task"]);
 	});
+
+	it.each(["/tree", "/rewind"])(
+		"behind the prompt when %s is picked again after its summary is cancelled",
+		async how => {
+			const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
+			const rewound = vi.spyOn(h.session, "navigateTree");
+			await working();
+			await ask("my draft");
+			await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+			if (how === "/tree") {
+				await h.mode.showTreeSelector();
+				await h.term.waitFor(shows("Session Tree"));
+				// Cancelled like a provider's request: an aborted delay ends as aborted.
+				sideReply = Promise.resolve({ content: ["Summary"], delayMs: 60_000 });
+				// press() sends Shift+Enter as a plain Enter here: the terminal has no Kitty keyboard mode on.
+				h.term.feed("\x1b[13;2u");
+				await h.term.waitFor(shows("Summarizing branch"));
+				await h.term.waitFor(() => sideReply === undefined);
+				h.session.abortBranchSummary();
+				await h.term.waitFor(shows("Session Tree"));
+				// It reopens on the reply the stop cut off, one below the prompt.
+				h.term.press("up");
+			} else {
+				cfgBranchSummaryEnabled.set(settings, true);
+				await h.mode.showUserMessageSelector();
+				await h.term.waitFor(shows("rewind"));
+				h.term.press("enter");
+				await h.term.waitFor(shows("Summarize branch?"));
+				h.term.press("escape");
+				await h.term.waitFor(shows("rewind"));
+				cfgBranchSummaryEnabled.set(settings, false);
+			}
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(joined("first aside", "second aside", "my draft"));
+			const before = rewound.mock.calls.length;
+			h.term.press("enter");
+			await h.term.waitFor(
+				() => rewound.mock.calls.length > before && h.mode.composer.text().startsWith("Long task"),
+			);
+			expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
+		},
+	);
 });
