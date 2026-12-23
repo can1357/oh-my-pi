@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- External settings edits and background tool changes no longer replace a warm prompt, including on Codex. Tools you switch on in the session still apply immediately.
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
@@ -178,8 +179,6 @@
 - `omp auth-broker` and `omp auth-gateway serve` support opt-in extension provider discovery via `auth.broker.extensions` / `auth.gateway.extensions` in `config.yml` (or explicit `-e` files), skip broken ones with a warning, and malformed `oauth.modifyModels` output no longer crashes discovery ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 - Pausing a goal no longer triggers hidden todo reminders that restart the agent while it waits on you ([#22752](https://github.com/can1357/oh-my-pi/issues/22752)).
 - Fixed marketplace plugins pinned by `sha` installing different code when the plugin's repository has a branch named after that SHA (same flaw as CVE-2026-86063); installs now fail unless the exact pinned commit is checked out, and `sha` must be a full commit SHA. Reported by 2cb2 ([@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
-- Editing settings outside a running session no longer changes its system prompt or declares new tools while its prompt cache is warm. Tools switched on in the session still apply immediately.
-- External settings edits and background tool changes no longer replace a warm prompt, including on Codex. Tools you switch on in the session still apply immediately.
 
 ## [19.8.11] - 2026-12-23
 

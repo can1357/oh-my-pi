@@ -343,19 +343,22 @@ describe("config file edits under a running session", () => {
 		expect(sent.at(-1)!.toolNames).toContain("find");
 	});
 
-	it("declares a selected tool on a second model restored from disk", async () => {
-		const { session, sent, resume } = await start(CODEX);
-		await session.setModel(CLAUDE);
-		await session.prompt("on Claude");
-		const resumed = await resume(BEFORE);
-		await resumed.setModel(CLAUDE);
-		cfgFindEnabled.override(resumed.settings, "on");
-		await settle(resumed);
-		await resumed.prompt("selected");
-		await resumed.setModel(CODEX);
-		await resumed.prompt("on Codex");
-		expect(sent.at(-1)!.toolNames).toContain("find");
-	});
+	it.each([CODEX, bundled("openai", "gpt-5.4")])(
+		"declares a selected tool on a second model restored from disk ($id)",
+		async model => {
+			const { session, sent, resume } = await start(model);
+			await session.setModel(CLAUDE);
+			await session.prompt("on Claude");
+			const resumed = await resume(BEFORE);
+			await resumed.setModel(CLAUDE);
+			cfgFindEnabled.override(resumed.settings, "on");
+			await settle(resumed);
+			await resumed.prompt("selected");
+			await resumed.setModel(model);
+			await resumed.prompt("back on the first model");
+			expect(sent.at(-1)!.toolNames).toContain("find");
+		},
+	);
 	it("applies an edited security setting at once", async () => {
 		const { session, sent, edit } = await start();
 		await edit({ ...BEFORE, security: { enabled: true } });

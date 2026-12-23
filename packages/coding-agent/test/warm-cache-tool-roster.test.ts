@@ -665,6 +665,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 		expect(notices(harness).at(-1)).toMatchObject({ details: { changed: ["bash"] } });
 	});
+
 	/** A session on a model with Anthropic tool controls, after its first turn with `tools`. */
 	async function anthropicFirstTurn(tools: string[]) {
 		const harness = fixture();

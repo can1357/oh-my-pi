@@ -1960,9 +1960,10 @@ export class SessionTools {
 		const carries = model !== undefined && this.#carries(model);
 		const carryIsFree = carries && this.#carryKeepsPrefix(model, validToolNames);
 		const immediate = cfgApplyToolChangesImmediately.get(this.#host.settings) === true;
+		const undeclared = this.#userToolUndeclared(validToolNames);
 		const fold =
 			((force || changed) && (this.#headFoldAllowed(force) || (immediate && !carries))) ||
-			(!carryIsFree && this.#userToolUndeclared(validToolNames));
+			(!carryIsFree && undeclared);
 		// A new model's first head reuses the rendered prompt when nothing it renders from changed.
 		const reusePrompt =
 			foldCause === "model" && !changed && candidate.modelPrompt === this.#promptSurface.modelPrompt;
@@ -2003,7 +2004,7 @@ export class SessionTools {
 			this.#headSignature = signature;
 			if (!this.#rebuildSystemPrompt) this.#promptSurface = candidate;
 			this.#commitHead(undefined, foldCause ?? "roster");
-		} else if (changed || replaced || rosterChanged) {
+		} else if (changed || replaced || rosterChanged || undeclared) {
 			if (changed) this.#headDrift = true;
 			// A replaced tool may differ only in its schema, which the signature leaves out.
 			if (carryIsFree || (immediate && carries)) {
