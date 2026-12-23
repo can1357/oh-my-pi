@@ -2053,6 +2053,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController = new InputController(this);
 		this.collabController = new CollabController(this);
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
+		// No run opened, so no `agent_end` returns the asides sent during the turn's setup.
+		this.session.setTurnDropped?.(() => this.returnAsides());
 		this.#observerRegistry = new SessionObserverRegistry();
 		this.session.attachSubagentObservers(this.#observerRegistry);
 		const observers = this.#observerRegistry;
@@ -3787,7 +3789,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.clearWorking("turn");
 		this.rebuildChatFromMessages();
 		const hasDraft = this.composer.text().trim().length > 0;
-		// The turn it was for never opened a run, so no `agent_end` returns the asides sent during its setup.
+		// Ahead of `setTurnDropped`: the prompt goes in front of the asides sent during its setup.
 		if (!this.session.isRunActive) this.returnAsides();
 		if (prompt.takeBack) return prompt.takeBack(prompt.reason);
 		// The rebuild drops transient notices, including the one that refused this prompt.

@@ -1585,6 +1585,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Host hook invoked when a typed user prompt is dropped before dispatch;
 	 *  see {@link setPromptDropped}. */
 	#promptDropped: ((prompt: DroppedPrompt) => void) | undefined;
+	/** See {@link setTurnDropped}. */
+	#turnDropped: (() => void) | undefined;
+	/** A turn began its setup with no run open, and none has opened since. */
+	#turnUnopened = false;
 	#titleGenerationAbortController = new AbortController();
 	#toolChoiceQueue = new ToolChoiceQueue();
 
@@ -2017,6 +2021,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#beginInFlight(): number {
+		if (!this.#runActive) this.#turnUnopened = true;
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
@@ -2076,6 +2081,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#inFlightSettledCallbacks.length === 0) {
 			this.#drainStrandedQueuedMessages();
 			this.#scheduleRunCheck();
+			this.#reportDroppedTurn();
 			return;
 		}
 		this.#settleCallbackFlushes++;
@@ -2083,6 +2089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#settleCallbackFlushes--;
 			this.#drainStrandedQueuedMessages();
 			this.#scheduleRunCheck();
+			this.#reportDroppedTurn();
 		});
 	}
 
@@ -4934,6 +4941,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return await this.#inLogContext(work);
 		} finally {
 			if (--this.#admittedSubmissionCount === 0) this.#scheduleRunCheck();
+			this.#reportDroppedTurn();
 			this.#projectMoveWake?.();
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
@@ -7508,6 +7516,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#openRun(): void {
 		if (this.#runActive || this.#isDisposed) return;
 		this.#runActive = true;
+		this.#turnUnopened = false;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
 	}
@@ -15216,6 +15225,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  it would vanish; interactive mode restores it to the editor for editing. */
 	setPromptDropped(handler: ((prompt: DroppedPrompt) => void) | undefined): void {
 		this.#promptDropped = handler;
+	}
+
+	/** Install the host hook called once a turn of any origin settled without a run open or another turn starting.
+	 *  Its prompt, when reported, came first ({@link setPromptDropped}); its sender sees the outcome after. */
+	setTurnDropped(handler: (() => void) | undefined): void {
+		this.#turnDropped = handler;
+	}
+
+	#reportDroppedTurn(): void {
+		if (!this.#turnUnopened || this.isStreaming || this.#admittedSubmissionCount > 0 || this.#isDisposed) return;
+		this.#turnUnopened = false;
+		this.#turnDropped?.();
 	}
 
 	/** Stop work owned by the abandoned conversation before a transcript edit or retry. */

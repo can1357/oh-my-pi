@@ -215,6 +215,22 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe(joined(draft ? "" : "Long task", returned));
 		});
 
+		it.each(["stopped", "refused"])("when the skill turn being prepared is %s", async how => {
+			await addSkill();
+			const setup = heldSetup();
+			const text = "/skill:foo now";
+			const prompted = h.mode.composer.onSubmit?.(text, [text]);
+			await setup.entered();
+			await ask(draft);
+			const stopped = how === "stopped" ? h.session.abort({ reason: USER_INTERRUPT_LABEL }) : undefined;
+			setup.answer(undefined);
+			await stopped;
+			await prompted;
+			await h.term.settle();
+			// Only a refused skill prompt returns.
+			expect(h.mode.composer.text()).toBe(joined(how === "refused" ? text : "", returned));
+		});
+
 		it("behind the prompt when Esc withdraws a turn without output", async () => {
 			await working();
 			await ask(draft);
