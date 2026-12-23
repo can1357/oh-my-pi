@@ -155,4 +155,42 @@ describe("C14 ACP session/delete (#19864)", () => {
 			else process.env.TMUX_PANE = previousPane;
 		}
 	});
+
+	it("session/delete of an unloaded stored session removes its transcript and artifacts dir", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const stored = await SessionManager.create(cwd);
+		await stored.ensureOnDisk();
+		await stored.appendMessage({ role: "user", content: "hello", timestamp: Date.now() } as never);
+		await stored.flush();
+		const transcript = stored.getSessionFile()!;
+		const artifactsDir = transcript.slice(0, -".jsonl".length);
+		await fs.promises.mkdir(artifactsDir, { recursive: true });
+		await fs.promises.writeFile(path.join(artifactsDir, "0.txt"), "artifact body");
+		const sessionId = (stored.getHeader() as { id: string }).id;
+		const peer = await connectRawPeer(async () => session);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const deleted = await peer.request("session/delete", { sessionId });
+			expect(deleted.error).toBeUndefined();
+			expect(fs.existsSync(transcript)).toBe(false);
+			expect(fs.existsSync(artifactsDir)).toBe(false);
+		} finally {
+			await peer.close();
+		}
+	});
+
+	it("session/delete of an unknown id returns resourceNotFound", async () => {
+		await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const peer = await connectRawPeer(async () => session);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const deleted = await peer.request("session/delete", { sessionId: "no-such-session" });
+			expect(deleted.result).toBeUndefined();
+			expect(deleted.error?.code).toBe(-32002);
+		} finally {
+			await peer.close();
+		}
+	});
 });
