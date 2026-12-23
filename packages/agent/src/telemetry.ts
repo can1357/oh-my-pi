@@ -2075,7 +2075,9 @@ export function finishExecuteToolSpan(
 		errorType = status === "error" && error ? errorName || "Error" : STATUS_ERROR_TYPE[status];
 		span.setAttribute(GenAIAttr.ErrorType, errorType);
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);
-		const msg = errorMessage ?? options.errorMessage ?? errorType;
+		// The fallback message can be the tool's entire first result block, not an exception.
+		const msg =
+			errorMessage ?? (telemetry?.contentCapture === "full" ? options.errorMessage : undefined) ?? errorType;
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: msg });
 	} else {
 		span.setAttribute(EXECUTE_TOOL_STATUS_ATTR, status);

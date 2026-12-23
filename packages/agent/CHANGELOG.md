@@ -32,6 +32,10 @@
 
 - Fixed an OpenAI prompt cache miss during remote compaction when conversation history quoted reasoning tags or edit headers.
 
+### Fixed
+
+- Fixed OpenTelemetry span status messages exposing returned tool errors or pre-execution cancellation reasons when message capture was disabled or set to `summary` ([#23427](https://github.com/can1357/oh-my-pi/pull/23427) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.8.5] - 2026-12-20
 
 ### Added
