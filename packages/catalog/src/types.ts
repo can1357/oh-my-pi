@@ -1987,8 +1987,8 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	omitMaxOutputTokens?: boolean;
 	/**
-	 * `side-turn-cache` as the gateway serving this row reports it, ahead of the
-	 * local rules. Read through `compat/side-turn-cache.ts`.
+	 * `side-turn-cache` of this model as its gateway, extension, or `models.yml`
+	 * states it, ahead of the rules. Read through `compat/side-turn-cache.ts`.
 	 */
 	sideTurnCache?: "always" | "turn-end" | "never";
 	/** `handoff-session` as the gateway serving this row reports it, ahead of the local rules. */

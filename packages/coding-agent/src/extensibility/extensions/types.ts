@@ -2633,6 +2633,12 @@ export interface ExtensionAPI {
 	 */
 	unregisterProvider(name: string): void;
 
+	/**
+	 * Whether this omp knows the rule directive `name`, for {@link ProviderConfig.rules}. Absent on
+	 * versions before it: call it as `pi.supportsCatalogRule?.(name)`.
+	 */
+	supportsCatalogRule(name: string): boolean;
+
 	/** Shared event bus for extension communication. */
 	events: EventBus;
 }
@@ -2645,7 +2651,7 @@ export interface ExtensionAPI {
  * Configuration for registering a provider via pi.registerProvider().
  *
  * `stream`, `generateImage`, `webSearch`, `discoverModels`, and the rule fields
- * (`rules`, `optionalRules`, `modelRules`) take over a built-in provider
+ * (`rules`, `optionalRules`) take over a built-in provider
  * without redefining its models: they replace its request adapter, image
  * generation, grounded web search request, and roster fetch, and set KDL rule
  * directives for its models. `credentials` lends its
@@ -2654,14 +2660,7 @@ export interface ExtensionAPI {
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	| "stream"
-	| "generateImage"
-	| "webSearch"
-	| "discoverModels"
-	| "rules"
-	| "optionalRules"
-	| "modelRules"
-	| "credentials"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "optionalRules" | "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;
@@ -2746,6 +2745,10 @@ export interface ProviderModelConfig {
 	maxContextWindow?: number;
 	/** Maximum output tokens. */
 	maxTokens: number;
+	/** Never send an output cap for this model; overrides an `omit-max-output-tokens` rule either way. */
+	omitMaxOutputTokens?: boolean;
+	/** When forked side turns share this model's prompt cache; overrides a `side-turn-cache` rule. */
+	sideTurnCache?: Model["sideTurnCache"];
 	/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 	preferWebsockets?: boolean;
 	/** Custom headers for this model. */

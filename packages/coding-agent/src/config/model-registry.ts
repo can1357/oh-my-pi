@@ -6100,14 +6100,8 @@ export class ModelRegistry {
 			"runtime-register",
 		);
 		const rules = ruleDirectives(providerName, config);
-		const modelRules = Object.entries(config.modelRules ?? {}).map(([models, set]) => ({
-			models,
-			directives: ruleDirectives(providerName, set) ?? {},
-		}));
-		const hasRules = rules !== undefined || config.modelRules !== undefined;
 		// Reject bad rules before anything changes: a failed takeover must leave the current owner intact.
 		if (rules) compileRuleDirectives(rules);
-		for (const rule of modelRules) compileRuleDirectives(rule.directives);
 
 		// A takeover drops everything the previous source registered, so it comes before this source's own state.
 		let sourceHandoff = false;
@@ -6153,8 +6147,8 @@ export class ModelRegistry {
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
 		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
 		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
-		if (hasRules) setRuntimeProviderRule(providerName, rules, modelRules);
-		if (sourceHandoff || hasRules) {
+		if (rules) setRuntimeProviderRule(providerName, rules);
+		if (sourceHandoff || rules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}
 
@@ -6694,34 +6688,21 @@ export interface ProviderDiscoveryContext {
 	fetch: FetchImpl;
 }
 
-/** Rule directives an extension sets, keyed by directive name (`{ "requires-native-tools": true }`). */
-export interface ProviderRuleSet {
-	/** Directives this omp must know: an unknown one fails the registration. */
-	rules?: Readonly<Record<string, unknown>>;
-	/**
-	 * Directives an older omp may not know: unknown ones are skipped, invalid values of known ones
-	 * still fail. `rules` wins where both name a directive.
-	 */
-	optionalRules?: Readonly<Record<string, unknown>>;
-}
-
-/** `set` as one directive record without the optional directives this build does not know. */
-function ruleDirectives(provider: string, set: ProviderRuleSet): Readonly<Record<string, unknown>> | undefined {
-	if (!set.optionalRules) return set.rules;
+/** The config's rules as one directive record, without the optional directives this build does not know. */
+function ruleDirectives(provider: string, config: ProviderConfigInput): Readonly<Record<string, unknown>> | undefined {
+	if (!config.optionalRules) return config.rules;
 	const directives: Record<string, unknown> = {};
-	for (const name in set.optionalRules) {
-		if (isRuleDirective(name)) directives[name] = set.optionalRules[name];
+	for (const name in config.optionalRules) {
+		if (isRuleDirective(name)) directives[name] = config.optionalRules[name];
 		else logger.debug("Skipping optional provider rule this omp does not know", { provider, directive: name });
 	}
-	return Object.assign(directives, set.rules);
+	return Object.assign(directives, config.rules);
 }
 
 /**
  * Input type for registerProvider API (from extensions).
- *
- * The inherited rule directives apply to every model of the provider, as a KDL `provider` block sets them.
  */
-export interface ProviderConfigInput extends ProviderRuleSet {
+export interface ProviderConfigInput {
 	baseUrl?: string;
 	apiKey?: string;
 	api?: Api;
@@ -6755,10 +6736,15 @@ export interface ProviderConfigInput extends ProviderRuleSet {
 	/** Runs grounded web searches for this provider's models in place of their grounding backend's request. */
 	webSearch?(params: SearchParams): Promise<SearchResponse>;
 	/**
-	 * Rule directives for some of this provider's models, keyed by exact model id or `*` glob. They
-	 * override the provider-wide ones; an exact id beats a glob, a later glob an earlier one.
+	 * Rule directives for every model of this provider, as a KDL `provider` block sets them
+	 * (`{ "requires-native-tools": true }`). An unknown directive fails the registration.
 	 */
-	modelRules?: Readonly<Record<string, ProviderRuleSet>>;
+	rules?: Readonly<Record<string, unknown>>;
+	/**
+	 * Like {@link rules}, for directives an older omp may not know: unknown ones are skipped, invalid
+	 * values of known ones still fail. `rules` wins where both name a directive.
+	 */
+	optionalRules?: Readonly<Record<string, unknown>>;
 	oauth?: {
 		name: string;
 		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
@@ -6794,6 +6780,10 @@ export interface ProviderConfigInput extends ProviderRuleSet {
 		/** Optional larger window selected by the extended-context policy. */
 		maxContextWindow?: number;
 		maxTokens: number;
+		/** Never send an output cap for this model; overrides an `omit-max-output-tokens` rule either way. */
+		omitMaxOutputTokens?: boolean;
+		/** When forked side turns share this model's prompt cache; overrides a `side-turn-cache` rule. */
+		sideTurnCache?: Model<Api>["sideTurnCache"];
 		promptCache?: Model<Api>["promptCache"];
 		/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 		preferWebsockets?: boolean;

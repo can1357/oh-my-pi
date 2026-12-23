@@ -6738,8 +6738,9 @@ export class SessionMaintenance {
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
 			!suppressContinuation && options.autoContinue !== false && compactionSettings.autoContinue !== false;
-		// An incomplete reply was dropped from the transcript, so the provider's live conversation is already past it.
-		const betweenTurns = options.phase !== "mid_turn" && reason !== "incomplete";
+		// Only a threshold pass at a turn end may hand off on the live session. Typing cancels an idle pass, which
+		// would leave the prompt a cold session, and an incomplete reply already left the transcript behind.
+		const betweenTurns = reason === "threshold" && options.phase !== "mid_turn";
 		const bridgeSpec = options.bridgeSpeculation;
 		const startIndex = options.methodIndex ?? 0;
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.

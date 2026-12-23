@@ -103,6 +103,7 @@ export function buildCustomModelOverlay(
 		maxContextWindow: modelDef.maxContextWindow,
 		maxTokens: modelDef.maxTokens,
 		omitMaxOutputTokens: modelDef.omitMaxOutputTokens,
+		sideTurnCache: modelDef.sideTurnCache,
 		preferWebsockets: modelDef.preferWebsockets,
 		resolveHeaders: mergeCustomModelHeaders(providerHeaders, modelDef.headers, authHeader, providerApiKey),
 		compat: mergeCompat(providerCompat, authoredPatchCompat(modelDef)),
@@ -175,6 +176,8 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		headers: resolvedModel.headers,
 		resolveHeaders: resolvedModel.resolveHeaders,
 		omitMaxOutputTokens: resolvedModel.omitMaxOutputTokens ?? reference?.omitMaxOutputTokens,
+		// The host decides fork caching, not the model id: never lent by a reference.
+		sideTurnCache: resolvedModel.sideTurnCache,
 		preferWebsockets: resolvedModel.preferWebsockets,
 		compat: mergeCompat(
 			referenceCompatForProvider(reference, resolvedModel.providerType ?? resolvedModel.provider),
