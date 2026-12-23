@@ -379,13 +379,189 @@ describe("bash critical patterns", () => {
 	});
 
 	it.each([
+		[
+			"shell, quoted and substituted deletes",
+			[
+				"rm -rf /usr",
+				"sudo rm -rf /",
+				"cd /tmp && rm -rf /",
+				"bash -c 'rm -rf /'",
+				'echo "rm -rf /" | sh',
+				"echo $(rm -rf /)",
+				"xargs sh -c 'rm -rf /'",
+				'ssh build.example "rm -rf /"',
+				"python3 -c \"import os; os.system('rm -rf /')\"",
+				'echo "rm -rf /" | python3',
+				"echo x | rm -rf /",
+				"echo ok; rm -rf /",
+				"echo ok\nrm -rf /",
+				'rm -rf "/"',
+				"rm -rf '/'",
+				'pwd && rm -rf "/"',
+				"printf -v 'functions[ls]' %s 'rm -rf /usr'; ls",
+				"echo hi # it's\nrm -rf /",
+				"GIT_EXTERNAL_DIFF='rm -rf /' git diff",
+				"GIT_EDITOR='rm -rf /' git commit -m fix",
+				"export GIT_EXTERNAL_DIFF='rm -rf /'; git diff",
+				"./test 'rm -rf /'",
+				"script/test 'rm -rf /'",
+			],
+		],
+	] satisfies [string, string[]][])("flags %s", (_label, commands) => {
+		for (const command of commands) expect(bashApproval(command)).toEqual(CRITICAL);
+	});
+
+	it("flags an rm target after a backslash-newline continuation", () => {
+		expect(bashApproval("rm -rf \\\n/")).toEqual(CRITICAL);
+		expect(bashApproval("rm -rf \\\n/usr")).toEqual(CRITICAL);
+	});
+
+	it("flags an rm operand written as an ANSI-C quoted string", () => {
+		expect(bashApproval("rm -rf $'/usr'")).toEqual(CRITICAL);
+		expect(bashApproval("rm -rf $'/'")).toEqual(CRITICAL);
+		expect(bashApproval("rm -rf $'\\057usr'")).toEqual(CRITICAL);
+	});
+
+	it("flags a protected operand that precedes a trailing rm option", () => {
+		expect(bashApproval("rm /usr -rf")).toEqual(CRITICAL);
+		expect(bashApproval("rm / -r -v")).toEqual(CRITICAL);
+	});
+
+	it.each([
 		["plain commands", ["rm file.txt", "echo hello", "npm run reboot-tests", "chmod -R 644 ./build"]],
 		["non-system targets", ["source ./local-script.sh", "tee /var/log/app.log", "rm -v /tmp/scratch"]],
-		["relative recursive removal", ["rm -rf -- ./build", "rm --recursive --force ./dist"]],
+		["relative recursive removal", ["rm -rf -- ./build", "rm --recursive --force ./dist", "rm -rf dir"]],
 		["dd to null sinks", ["dd if=a of=/dev/null bs=4m count=100", "dd if=/dev/sda of=/dev/null bs=1M count=10"]],
 		["dd to stdout", ["dd if=a of=/dev/stdout", "dd if=a of=/dev/fd/1 status=none", "dd if=a of=/dev/null 2>&1"]],
 	] satisfies [string, string[]][])("does not flag %s", (_label, commands) => {
 		for (const command of commands) expect(bashApproval(command)).toBe("exec");
+	});
+
+	it.each([
+		"grep -rn 'rm -rf' docs && echo ok",
+		"grep -rn 'rm -rf /' docs",
+		'git commit -m "drop the rm -rf / rule"',
+		'echo "sudo rm -rf /etc"',
+		"grep -rn 'sudo rm' docs",
+		"grep -rn 'rm --no-preserve-root' docs",
+		"echo x | grep 'rm -rf /' docs",
+		"git log --grep 'rm -rf /'",
+	])("does not judge quoted text of a read-only command as a delete: %s", command => {
+		expect(bashApproval(command)).toBe("exec");
+	});
+
+	it("does not judge quoted rm text of a read-only command followed by a redirect, but still judges a real rm", () => {
+		expect(bashApproval("grep -rn 'rm -rf /' docs > /dev/null")).toBe("exec");
+		expect(bashApproval("grep -rn 'rm -rf /' docs >/dev/null")).toBe("exec");
+		expect(bashApproval("rm -rf / > /dev/null")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+		expect(bashApproval("rm -rf />/dev/null")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+		expect(bashApproval("rm -rf 'backup of /etc'")).toBe("exec");
+		expect(bashApproval("rm foo 'sudo rm bar'")).toBe("exec");
+	});
+
+	it("allows a quoted operand that contains a redirect character, as the shell reads it as a path", () => {
+		expect(bashApproval("rm -rf '/>x'")).toBe("exec");
+	});
+
+	it.each(['pwd && nice rm -rf "/"', "pwd && nohup rm -rf '/'", "pwd && timeout 5 r\\m -rf /"])(
+		"keeps a quoted critical rm critical in a compound line: %s",
+		command => {
+			expect(bashApproval(command, { "bash.allowCompoundCommands": true })).toEqual({
+				tier: "exec",
+				override: true,
+				reason: "Critical pattern detected",
+			});
+		},
+	);
+
+	it("does not judge a git commit trailer as text: git runs a trailer's command as a shell line", () => {
+		expect(bashApproval("git commit --trailer 'k=rm -rf /' -m m")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+		expect(bashApproval("git commit -m 'drop the rm -rf / rule'")).toBe("exec");
+	});
+
+	it("refuses an absolute-path rm passed as a git commit trailer value, not as the -m message", () => {
+		expect(bashApproval("git commit --trailer 'k=rm -rf /abs/project/dist' -m m")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+		expect(bashApproval("git commit -m 'rm -rf /abs/project/dist' --trailer 'k=ok' -m m")).toBe("exec");
+	});
+
+	it("does not flatten the arguments of an unrelated command into an rm line", () => {
+		expect(bashApproval("rg 'rm -rf' /tmp/docs")).toBe("exec");
+		expect(bashApproval("tar --exclude='*.rm' -cf /tmp/out.tar .")).toBe("exec");
+		expect(bashApproval("find src -name '*.rm' -newer /ref -print")).toBe("exec");
+		expect(bashApproval("rg 'rm -rf /' docs")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+	});
+
+	it("does not join a quoted rm pattern with the operand of a read-only command", () => {
+		expect(bashApproval("rg 'rm -rf' /etc")).toBe("exec");
+		expect(bashApproval("rg 'rm -rf' /")).toBe("exec");
+	});
+
+	it("reads the word after -- as an operand, not as an option", () => {
+		expect(bashApproval("rm -- '--no-preserve-root'")).toBe("exec");
+		expect(bashApproval("rm -- -rf /")).toBe("exec");
+		expect(bashApproval("nice rm -- '--no-preserve-root'")).toBe("exec");
+		expect(bashApproval("rm -- --no-preserve-root ./build $(true)")).toBe("exec");
+		expect(bashApproval("rm -- -rf / ; echo $(true)")).toBe("exec");
+		expect(bashApproval("rm -rf -- / ; echo $(true)")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+		expect(bashApproval("rm -rf -- /")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+	});
+
+	it.each([
+		"rm -rf /",
+		"bash -c 'rm -rf /'",
+		'sh -c "rm -rf /"',
+		"echo x | rm -rf /",
+		"cd /tmp && rm -rf /",
+		"echo $(rm -rf /)",
+		'eval "rm -rf /"',
+		'"sudo" rm x',
+		"rm -rf -- -- /",
+		'"/bin/rm" -rf /',
+		'"/usr/bin/sudo" rm x',
+		"bash -c 'r''m -rf /'",
+		"sh -c 'rm -rf '/",
+		'eval "r"m" -rf /"',
+		"git commit --trailer 'k=r''m -rf /' -m m",
+		"$'rm' -rf /",
+		"rm -rf -- x /",
+		"eval 'rm -rf' /",
+		"ssh host 'rm -rf' /",
+		'eval "echo; rm" -rf /',
+		'eval "echo; sudo" rm x',
+	])("keeps refusing a real delete: %s", command => {
+		expect(bashApproval(command)).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
 	});
 
 	it.each([

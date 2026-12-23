@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Read-only bash commands that only quote rm text, or quote it and then redirect, such as `grep 'rm -rf /' docs` or `grep 'rm -rf /' docs > /dev/null`, are no longer refused as critical deletes, while a redirected `rm -rf /` stays refused; quoted root deletes such as `rm -rf "/"` are refused now; `--` ends option parsing in critical rm detection, so `nice rm -- '--no-preserve-root'` is not refused ([#20426](https://github.com/can1357/oh-my-pi/pull/20426) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
