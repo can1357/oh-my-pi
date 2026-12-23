@@ -269,7 +269,38 @@ describe("blob packs", () => {
 			const sidecar = `${blobPackPath(target.dir, pack)}.restored`;
 			fs.writeFileSync(sidecar, "");
 			target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
-			expect(fs.readFileSync(sidecar, "utf8")).toBe(`${offset} ${length}\n`);
+			expect(fs.readFileSync(sidecar, "utf8").trim()).toBe(`${offset} ${length}`);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("protects a restored record whose sidecar row a failed append left torn", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const first = source.putPackedSync(Buffer.from("first record"))!;
+			const second = source.putPackedSync(Buffer.from("second record"))!;
+			const { pack, offset, length } = parseBlobPackRef(first)!;
+			// The retry of the torn row, and the append of another record before that retry.
+			for (const [name, refs] of [
+				["retried", [first]],
+				["other", [second, first]],
+			] as const) {
+				const target = new BlobStore(path.join(dir, name));
+				target.restorePackFrameSync(first, source.getPackFrameSync(first)!);
+				const sidecar = `${blobPackPath(target.dir, pack)}.restored`;
+				const row = fs.readFileSync(sidecar, "utf8").lastIndexOf(`${offset} ${length}`);
+				fs.truncateSync(sidecar, row + `${offset}`.length);
+				for (const ref of refs) target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
+				// The same sidecar in a new directory is parsed from scratch, as after a restart.
+				const reopened = new BlobStore(path.join(dir, `${name}-reopened`));
+				fs.cpSync(target.dir, reopened.dir, { recursive: true });
+				const conflicting = (ref: string) => Buffer.alloc(parseBlobPackRef(ref)!.length, 7);
+				expect(refs.map(ref => reopened.canRestorePackFrameSync(ref, conflicting(ref)))).toEqual(
+					refs.map(() => false),
+				);
+			}
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}

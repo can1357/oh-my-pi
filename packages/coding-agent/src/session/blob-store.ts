@@ -291,7 +291,7 @@ const PACK_LOCK_OPTIONS = { retries: 20, retryDelayMs: 50 };
 
 /**
  * Sidecar of a pack recreated by restores: a `# <generation>` line written with the pack, then one
- * `<offset> <length>` line per restored record.
+ * `<offset> <length>` line per restored record, blank lines between them.
  */
 function restoredExtentsPath(pack: string): string {
 	return `${pack}.restored`;
@@ -317,6 +317,14 @@ function addRestoredExtents(into: RestoredExtents, text: string): void {
 		into.extents.push({ offset, length });
 		into.keys.add(`${offset} ${length}`);
 	}
+}
+
+/**
+ * List a restored record in its pack's sidecar. The row starts with a newline, so one that an append
+ * cut short (`8`) stays a line of its own instead of running into this row (`88 28`).
+ */
+function appendRestoredExtent(pack: string, { offset, length }: BlobPackRef): void {
+	fs.appendFileSync(restoredExtentsPath(pack), `\n${offset} ${length}\n`);
 }
 
 /** First line of `text`: the sidecar's generation, or the whole text when it has no newline yet. */
@@ -635,7 +643,7 @@ export class BlobStore {
 					// A restore that stopped between its frame and its sidecar line is completed here.
 					const restored = readRestoredExtents(file);
 					if (restored && !restored.keys.has(`${parsed.offset} ${parsed.length}`)) {
-						fs.appendFileSync(restoredExtentsPath(file), `${parsed.offset} ${parsed.length}\n`);
+						appendRestoredExtent(file, parsed);
 					}
 					const now = new Date();
 					fs.utimesSync(file, now, now);
@@ -664,7 +672,7 @@ export class BlobStore {
 					fs.closeSync(fd);
 				}
 				if (created || fs.existsSync(restoredExtentsPath(file))) {
-					fs.appendFileSync(restoredExtentsPath(file), `${parsed.offset} ${parsed.length}\n`);
+					appendRestoredExtent(file, parsed);
 				}
 			},
 			PACK_LOCK_OPTIONS,
