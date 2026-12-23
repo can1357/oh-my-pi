@@ -401,6 +401,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
+import { renderTranscriptMessages, type TranscriptViewOptions } from "./transcript-view";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -10407,6 +10408,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	buildTranscriptSessionContext(options?: TranscriptSessionContextOptions): SessionContext {
 		return this.#providerBoundary.buildTranscriptSessionContext(options);
+	}
+
+	async renderTranscript(options: TranscriptViewOptions): Promise<string> {
+		await this.settleInFlightMessagePersistence();
+		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+		return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
 	}
 
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {
