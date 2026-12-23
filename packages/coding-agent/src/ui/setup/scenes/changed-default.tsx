@@ -55,7 +55,7 @@ export function changedDefaultScene(options: {
 	const { setting, current, previous, copy } = options;
 	const kept = Bun.deepEquals(current, previous)
 		? copy.before
-		: (optionOf(setting, current)?.description ?? "Stays the way you set it.");
+		: (optionOf(setting, current)?.description ?? "Kept as your configured value.");
 	const name = setting.ui?.label ?? setting.id;
 	const title = `${name} has a new default`;
 	const cards: readonly (ChoiceCardTerm & { readonly answer: Answer })[] = [

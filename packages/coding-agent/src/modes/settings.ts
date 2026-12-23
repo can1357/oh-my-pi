@@ -32,7 +32,6 @@ const EMPTY_UNKNOWN_RECORD: Record<string, unknown> = {};
 // General settings (no UI)
 // ────────────────────────────────────────────────────────────────────────
 export const cfgSetupVersion = register({ id: "setupVersion", type: "number", default: 0 });
-export const cfgSeenDefaults = register({ id: "seenDefaults", type: "record", default: EMPTY_UNKNOWN_RECORD });
 
 export const cfgAutoResume = register({
 	id: "autoResume",

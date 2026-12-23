@@ -107,7 +107,7 @@ export function createSettingsHost(): SettingsHost {
 		set: (path, value) => {
 			const setting = resolve(path);
 			setting.set(settings, value);
-			acknowledgeDefaultIfTracked(settings, setting);
+			void acknowledgeDefaultIfTracked(settings, setting);
 		},
 		unset: path => resolve(path).unset(settings),
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,

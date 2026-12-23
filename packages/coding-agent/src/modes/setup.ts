@@ -186,16 +186,18 @@ export async function selectSetupScenes(
 }
 
 /**
- * One changed-default scene per setting whose global config explicitly holds a value different from
- * the new default and has not yet acknowledged that default in `seenDefaults`.
+ * One changed-default scene per setting whose active global value differs from the new default
+ * (respecting each change's `audience`) and has not yet acknowledged that default in
+ * `seen-defaults.json`.
  */
-export function selectDefaultChangeScenes(
+export async function selectDefaultChangeScenes(
 	settings: Settings,
 	options: SetupSceneSelectionOptions = {},
 	changes: readonly DefaultChange[] = DEFAULT_CHANGES,
-): SetupScene[] {
+): Promise<SetupScene[]> {
 	if (!defaultChangePromptsAllowed(options)) return [];
-	return pendingDefaultChanges(settings, changes).map(({ setting, current, previous, copy }) =>
+	const pending = await pendingDefaultChanges(settings, changes);
+	return pending.map(({ setting, current, previous, copy }) =>
 		changedDefaultScene({
 			setting,
 			current,
@@ -203,12 +205,10 @@ export function selectDefaultChangeScenes(
 			copy,
 			useDefault: async () => {
 				setting.unset(settings);
-				acknowledgeDefaultChange(settings, setting);
-				await settings.flush();
+				await Promise.all([acknowledgeDefaultChange(settings, setting), settings.flush()]);
 			},
 			keep: async () => {
-				acknowledgeDefaultChange(settings, setting);
-				await settings.flush();
+				await acknowledgeDefaultChange(settings, setting);
 			},
 		}),
 	);

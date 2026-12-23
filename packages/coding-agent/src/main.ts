@@ -774,7 +774,7 @@ async function runInteractiveMode(
 		const setupAllowed = setupWizardAllowed(setupOptions);
 		const defaultChangesAllowed = defaultChangePromptsAllowed(setupOptions);
 		const needsOnboarding = forceSetupWizard || (storedSetupVersion < CURRENT_SETUP_VERSION && setupAllowed);
-		const needsDefaultChanges = defaultChangesAllowed && hasPendingDefaultChanges(settings);
+		const needsDefaultChanges = defaultChangesAllowed && (await hasPendingDefaultChanges(settings));
 		const setupWizard: typeof SetupWizardModule | undefined =
 			needsOnboarding || needsDefaultChanges || showStartupSplash ? await import("./modes/setup") : undefined;
 		const onboardingScenes =
@@ -782,7 +782,7 @@ async function runInteractiveMode(
 				? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
 				: [];
 		const defaultChangeScenes =
-			setupWizard && needsDefaultChanges ? setupWizard.selectDefaultChangeScenes(settings, setupOptions) : [];
+			setupWizard && needsDefaultChanges ? await setupWizard.selectDefaultChangeScenes(settings, setupOptions) : [];
 		const setupScenes = [...onboardingScenes, ...defaultChangeScenes];
 		// Every newer onboarding scene declined to run here: record the version as seen, or every launch
 		// would load the wizard only to skip it again.
