@@ -4,7 +4,7 @@ import type { AssistantMessage, Model } from "../types";
 /**
  * Whether `model` sends Responses `additional_tools` items: the OpenAI Responses API on a host the
  * catalog verified passes them through (`supports-additional-tools`), reached at that host's own
- * endpoint. Codex never carries: its persistent prompt cache folds tool changes into the head.
+ * endpoint.
  * A proxy on a custom `baseUrl` could drop the item with a 200 and hide the tool, which no
  * rejection latch would notice.
  */

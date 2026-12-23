@@ -1961,10 +1961,8 @@ export class SessionTools {
 		const carryIsFree = carries && this.#carryKeepsPrefix(model, validToolNames);
 		const immediate = cfgApplyToolChangesImmediately.get(this.#host.settings) === true;
 		const fold =
-			(force || changed) &&
-			(this.#headFoldAllowed(force) ||
-				(immediate && !carries) ||
-				(!carryIsFree && this.#userToolUndeclared(validToolNames)));
+			((force || changed) && (this.#headFoldAllowed(force) || (immediate && !carries))) ||
+			(!carryIsFree && this.#userToolUndeclared(validToolNames));
 		// A new model's first head reuses the rendered prompt when nothing it renders from changed.
 		const reusePrompt =
 			foldCause === "model" && !changed && candidate.modelPrompt === this.#promptSurface.modelPrompt;

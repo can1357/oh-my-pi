@@ -93,7 +93,7 @@ class "openai" {
 	// ignored (2026-12-26, opencode-go and stencil, every model above).
 	// - openai: enabled per the OpenAI spec above; not live-tested here.
 	// - openrouter: live-verified too (gpt-5.4-mini, gpt-5.6-luna), but not enabled.
-	// - openai-codex: not enabled; its persistent prompt cache folds tool changes at once.
+	// - openai-codex: not enabled.
 	// Other hosts, proxies included, are unverified: one could strip the item silently, hiding the tool.
 	on "openai" "opencode-go" "stencil" {
 		revision ">=5.4" {
