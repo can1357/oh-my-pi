@@ -18,7 +18,12 @@ import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors"
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
 import { getIdleTimeoutMs } from "./config";
-import { applyWorkspaceEdit, type ExecutedWorkspaceChange, flattenWorkspaceTextEdits } from "./edits";
+import {
+	applyWorkspaceEdit,
+	type ExecutedWorkspaceChange,
+	flattenWorkspaceTextEdits,
+	type RecordFileChange,
+} from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
@@ -1159,8 +1164,39 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 	await sendResponse(client, message.id, result, "workspace/configuration");
 }
 
+/** A `workspace/executeCommand` request awaiting its response. */
+interface RunningCommand {
+	recordFileChange: RecordFileChange | undefined;
+}
+
+const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
+
 /**
- * Handle workspace/applyEdit requests from the server.
+ * Run a server command for an agent. The server makes the command's edits by sending
+ * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
+ */
+export async function executeCommand(
+	client: LspClient,
+	params: unknown,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+): Promise<unknown> {
+	let running = runningCommands.get(client);
+	if (!running) {
+		running = new Set();
+		runningCommands.set(client, running);
+	}
+	const command: RunningCommand = { recordFileChange: options.recordFileChange };
+	running.add(command);
+	try {
+		return await sendRequest(client, "workspace/executeCommand", params, options.signal);
+	} finally {
+		running.delete(command);
+	}
+}
+
+/**
+ * Handle workspace/applyEdit requests from the server. The request does not name the command it
+ * belongs to, so its edits are journaled only while a single command runs on the client.
  */
 async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { edit?: WorkspaceEdit };
@@ -1175,7 +1211,9 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
+		const [command, ...others] = runningCommands.get(client) ?? [];
+		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
+		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1259,16 +1297,21 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
+ * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	signal?: AbortSignal,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
 ): Promise<string[]> {
+	const { signal, recordFileChange } = options;
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
-		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
+		({ applied } = await applyWorkspaceEdit(edit, cwd, {
+			onExecuted: change => executed.push(change),
+			recordFileChange,
+		}));
 	} catch (err) {
 		// Best-effort: overlays for the mutated prefix must not stay stale, but
 		// reconciliation problems must not mask the original apply failure.

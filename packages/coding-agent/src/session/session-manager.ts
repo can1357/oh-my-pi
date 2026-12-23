@@ -119,6 +119,7 @@ import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
+	allProjectsRootFor,
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
@@ -235,7 +236,11 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
  * (a session that already moved and kept working) wins over the source's copy.
  * Failures are logged, never thrown.
  */
-export async function copySessionArtifacts(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
+export async function copySessionArtifacts(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	skip?: ReadonlySet<string>,
+): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
 	let realSource = sourceSessionFile;
@@ -248,6 +253,10 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
 	try {
 		if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
+			// The copy walks real paths, so compare skipped files by theirs.
+			const skipped = skip?.size
+				? new Set(await Promise.all(Array.from(skip, file => fs.promises.realpath(file).catch(() => file))))
+				: undefined;
 			// Create the destination first and merge into it: Bun's `cp` fails with
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
@@ -256,6 +265,7 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 				recursive: true,
 				force: false,
 				errorOnExist: false,
+				...(skipped && { filter: (source: string) => !skipped.has(source) }),
 			});
 		}
 	} catch (error) {
@@ -1318,6 +1328,8 @@ export class SessionManager {
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
 	#sessionDir: string;
+	/** See {@link getLaunchSessionDir}. */
+	#launchSessionDir: string;
 	// A picked session file may sit beside project source. Its inferred parent
 	// is not a storage directory; only directories designated for sessions are.
 	#sessionStorageDirs: readonly string[];
@@ -1515,6 +1527,7 @@ export class SessionManager {
 		// Absolute, so session files (and `PI_SESSION_FILE` in bash and eval) stay
 		// valid after a command changes directory: `--session-dir` may be relative.
 		this.#sessionDir = sessionDir ? path.resolve(sessionDir) : sessionDir;
+		this.#launchSessionDir = this.#sessionDir;
 		this.#sessionStorageDirs = sessionStorageDirs ?? (persist && this.#sessionDir ? [this.#sessionDir] : []);
 		this.#persist = persist;
 		this.#storage = storage;
@@ -3325,6 +3338,11 @@ export class SessionManager {
 		this.#stowColdEntries();
 	}
 
+	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
+	async waitForArtifactCopy(): Promise<void> {
+		await this.#pendingArtifactCopy?.done;
+	}
+
 	/**
 	 * Start a new session and persist its header before returning, except for a
 	 * `drop` (/delete) successor.
@@ -4323,6 +4341,15 @@ export class SessionManager {
 
 	getSessionDir(): string {
 		return this.#sessionDir;
+	}
+
+	/**
+	 * The session dir this manager was launched with (`--session-dir`, else the project's default one); `""` when
+	 * there is none: in memory, or a session file opened without one, whose folder says nothing about the store.
+	 * Unlike {@link getSessionDir}, resume and move never reassign it.
+	 */
+	getLaunchSessionDir(): string {
+		return this.#launchSessionDir;
 	}
 
 	/** Backend used to read and write this session's transcript and its child transcripts. */
@@ -5456,6 +5483,8 @@ export class SessionManager {
 			trigger?: SessionForkTrigger;
 			origin?: SessionBranchOrigin;
 			copyArtifacts?: boolean;
+			/** Spill files the copy leaves behind: ones running commands are still writing. */
+			skipArtifacts?: ReadonlySet<string>;
 			subagentTree?: SubagentTreeSpend;
 		},
 	): string | undefined {
@@ -5557,7 +5586,7 @@ export class SessionManager {
 		if (options?.copyArtifacts && sourceSessionFile) {
 			this.#pendingArtifactCopy = {
 				sessionFile: newSessionFile,
-				done: copySessionArtifacts(sourceSessionFile, newSessionFile),
+				done: copySessionArtifacts(sourceSessionFile, newSessionFile, options.skipArtifacts),
 			};
 		}
 		this.#expectedDiskSize = null;
@@ -5809,6 +5838,7 @@ export class SessionManager {
 	 * @param options.initialCwd Cwd to use when the file is empty or missing.
 	 * @param options.throwIfMissing Propagate ENOENT instead of creating a new session at a missing path.
 	 * @param options.parentSession Parent session file recorded when the file is empty or missing.
+	 * @param options.launchSessionDir {@link getLaunchSessionDir} for a caller that leaves `sessionDir` to the file.
 	 */
 	static async open(
 		filePath: string,
@@ -5821,6 +5851,7 @@ export class SessionManager {
 			forkTrigger?: SessionForkTrigger;
 			suppressBreadcrumb?: boolean;
 			throwIfMissing?: boolean;
+			launchSessionDir?: string;
 		},
 	): Promise<SessionManager> {
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
@@ -5840,6 +5871,9 @@ export class SessionManager {
 				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
 				: path.dirname(path.resolve(filePath)));
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
+		if (sessionDir === undefined) {
+			manager.#launchSessionDir = options?.launchSessionDir ? path.resolve(options.launchSessionDir) : "";
+		}
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
 		// yields, so re-read after it and adopt only the fresh snapshot. A
@@ -6044,7 +6078,7 @@ export class SessionManager {
 						continuation?.session.path ?? breadcrumb.sessionFile,
 						undefined,
 						storage,
-						{ initialCwd: breadcrumbCwd },
+						{ initialCwd: breadcrumbCwd, launchSessionDir: sessionDir },
 					);
 					try {
 						await manager.moveTo(cwd, sessionDir);
@@ -6163,9 +6197,15 @@ export class SessionManager {
 		return listSessionsForPicker(dir, storage, pinned, siblingDirs);
 	}
 
-	/** Picker-facing cross-project listing, same rules and passes as {@link listForPicker}. */
-	static async listAllForPicker(storage: SessionStorage = new FileSessionStorage()): Promise<PickerListing> {
-		return listAllSessionsForPicker(storage, await loadPinnedSessionIds());
+	/**
+	 * Picker-facing cross-project listing, same rules and passes as {@link listForPicker}.
+	 * @param sessionDir The launch's session dir; one outside the default store is listed in its place.
+	 */
+	static async listAllForPicker(
+		storage: SessionStorage = new FileSessionStorage(),
+		sessionDir?: string,
+	): Promise<PickerListing> {
+		return listAllSessionsForPicker(storage, await loadPinnedSessionIds(), allProjectsRootFor(sessionDir));
 	}
 }
 

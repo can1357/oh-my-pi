@@ -5,7 +5,7 @@ import { Check, ChevronDown, Ellipsis, FolderPlus, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { PanelCollabHost, PanelPastSession, RpcSessionInfo } from "../messages";
 import { pastTitle } from "./tab-context";
-import { IconButton, Menu, type MenuEntry, useEscape, useOutsidePress } from "./ui";
+import { IconButton, Menu, type MenuEntry, useEscape, useFocusReturn, useOutsidePress } from "./ui";
 
 /** Which session the panel is showing, in the switcher's terms. */
 export type Attached = { kind: "collab"; instanceId: string } | { kind: "rpc"; sessionKey: string };
@@ -54,8 +54,14 @@ function SessionSwitcher(props: {
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const inputRef = useRef<HTMLInputElement | null>(null);
 	const [cwd, setCwd] = useState(props.defaultCwd);
+	const focusReturn = useFocusReturn();
 	useEscape(true, props.onClose);
-	useOutsidePress(rootRef, true, props.onClose);
+	/** Close without handing focus back to the switcher button: a press outside or the chosen chat's composer takes it. */
+	const leave = (): void => {
+		focusReturn.suppress();
+		props.onClose();
+	};
+	useOutsidePress(rootRef, true, leave);
 
 	const rows = useMemo((): SwitcherRow[] => {
 		const hosts = [...props.hosts].sort((a, b) => b.startedAt - a.startedAt);
@@ -87,6 +93,7 @@ function SessionSwitcher(props: {
 	);
 
 	useEffect(() => {
+		focusReturn.capture();
 		rootRef.current?.focus();
 	}, []);
 
@@ -105,15 +112,15 @@ function SessionSwitcher(props: {
 				props.onResume(row.past);
 				break;
 			case "new":
-				if (document.activeElement === inputRef.current) props.onNewIn(cwd.trim() || props.defaultCwd);
-				else {
+				if (document.activeElement !== inputRef.current) {
 					inputRef.current?.focus();
 					inputRef.current?.select();
 					return;
 				}
+				props.onNewIn(cwd.trim() || props.defaultCwd);
 				break;
 		}
-		props.onClose();
+		leave();
 	};
 
 	const hosts = rows.filter(row => row.kind === "host");
@@ -202,7 +209,7 @@ function SessionSwitcher(props: {
 					className="sh-btn sh-btn-primary pn-btn pn-btn--small"
 					onClick={() => {
 						props.onNewIn(cwd.trim() || props.defaultCwd);
-						props.onClose();
+						leave();
 					}}
 				>
 					Start
