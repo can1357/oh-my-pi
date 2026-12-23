@@ -302,18 +302,15 @@ function preferXAI(
 	return [...xaiModelChain(modelRegistry, activeSettings).map(model => ({ model, explicit: false })), ...chain];
 }
 
-function isHackerNewsEngine(model: Model<Api>): boolean {
-	return model.provider === "web" && model.id === "hackernews";
-}
-
 /**
- * Move the chain's `web/hackernews` candidate to the front, or prepend the
- * pool's as an automatic candidate when the chain has none.
+ * Move the chain's `web/<id>` candidate to the front, or prepend the pool's
+ * as an automatic candidate when the chain has none.
  */
-function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): RoleChainCandidate[] {
-	const listed = chain.filter(candidate => isHackerNewsEngine(candidate.model));
-	if (listed.length > 0) return [...listed, ...chain.filter(candidate => !isHackerNewsEngine(candidate.model))];
-	const model = pool.find(isHackerNewsEngine);
+function preferWebEngine(chain: RoleChainCandidate[], pool: Model<Api>[], id: string): RoleChainCandidate[] {
+	const isEngine = (model: Model<Api>) => model.provider === "web" && model.id === id;
+	const listed = chain.filter(candidate => isEngine(candidate.model));
+	if (listed.length > 0) return [...listed, ...chain.filter(candidate => !isEngine(candidate.model))];
+	const model = pool.find(isEngine);
 	return model ? [{ model, explicit: false }, ...chain] : chain;
 }
 
@@ -361,6 +358,15 @@ async function executeSearch(
 		}
 	}
 	const parsedQuery = parseSearchQuery(params.query);
+	// efts.sec.gov serves only EDGAR's search API, never a result page: the filings it finds are in the archives.
+	// Archive URLs spell a filer's CIK without the leading zeros EDGAR pads it with elsewhere; the closing slash
+	// keeps the directory from matching longer CIKs.
+	const archiveSite = (site: string) =>
+		site.replace(/^((?:www\.)?sec\.gov\/archives\/edgar\/data\/)0*(\d+)(?=\/|$)\/?/, "$1$2/");
+	parsedQuery.sites = parsedQuery.sites.map(site =>
+		site.split("/", 1)[0] === "efts.sec.gov" ? "sec.gov/archives" : archiveSite(site),
+	);
+	parsedQuery.excludedSites = parsedQuery.excludedSites.map(archiveSite);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
 		candidate => candidate.model,
@@ -368,11 +374,19 @@ async function executeSearch(
 	);
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
 	if (!pinned && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
-	// General engines index HN threads sparsely and late; a query whose every
-	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
-	const hnOnly =
-		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
-	if (!pinned && hnOnly) expanded = preferHackerNews(expanded, pool);
+	// Vertical engines: general engines index HN threads sparsely and late and
+	// do not search filing text. A query whose every `site:` is Hacker News
+	// (with or without a path), or EDGAR filings (`sec.gov/Archives`),
+	// tries that engine's API first. Other sec.gov pages (rules, releases,
+	// bulletins) stay with the configured engines.
+	if (!pinned && parsedQuery.sites.length > 0) {
+		const sites = parsedQuery.sites.map(site => site.toLowerCase().split("/"));
+		if (sites.every(([host]) => host === "news.ycombinator.com")) {
+			expanded = preferWebEngine(expanded, pool, "hackernews");
+		} else if (sites.every(([host, path]) => (host === "sec.gov" || host === "www.sec.gov") && path === "archives")) {
+			expanded = preferWebEngine(expanded, pool, "sec");
+		}
+	}
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
 	try {

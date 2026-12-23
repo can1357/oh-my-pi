@@ -39,6 +39,7 @@ The search understands these operators:
 | `inurl:`, `intitle:`, `filetype:` | Match the URL, the title, or a file type |
 | `"exact phrase"`, `-term`, `OR` | Phrase match, exclusion, alternatives |
 | `site:news.ycombinator.com` | Search Hacker News stories and comments |
+| `site:sec.gov/Archives` | Search the text of SEC filings and exhibits since 2001. Combine it only with words, `"exact phrase"`, `-term`, one `OR` list, `after:`, and `before:`; SEC EDGAR rejects other operators such as `inurl:`, `intitle:`, and `filetype:`, and omp then tries the next engine. |
 | `site:x.com`, `from:<handle>` | Search X posts. Needs a connected xAI account. |
 
 Search results are evidence, not truth. Ask omp to prefer primary sources and to link every claim. Search cannot see pages behind your logins; use your own Chrome for those.
@@ -66,6 +67,7 @@ Leave the fallback chain unset to keep the built-in order. Set it to `[]` for no
 | `web/startpage`, `web/duckduckgo`, `web/ecosia`, `web/google`, `web/mojeek` | Nothing. omp reads the public results page. |
 | `web/public` | Nothing. It combines the public engines above. |
 | `web/hackernews` | Nothing. omp uses it automatically for `site:news.ycombinator.com`. |
+| `web/sec` | Nothing. omp uses it automatically for `site:sec.gov/Archives`. Set `SEC_EDGAR_USER_AGENT` (`Name contact@example.com`) to identify yourself to the SEC. |
 | `web/perplexity` | `PERPLEXITY_API_KEY`, or sign in with `/login perplexity` |
 | `web/brave` | `BRAVE_API_KEY` |
 | `web/tavily` | `TAVILY_API_KEY` |

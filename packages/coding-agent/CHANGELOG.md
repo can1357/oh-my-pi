@@ -9,6 +9,7 @@
 - Threshold handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23948](https://github.com/can1357/oh-my-pi/issues/23948)).
 - Extensions can use new rule directives without failing on omp versions that lack them, through `optionalRules` in `registerProvider` or a `pi.supportsCatalogRule(name)` check ([#23949](https://github.com/can1357/oh-my-pi/issues/23949)).
 - `sideTurnCache` can be set per model in `models.yml` and by extensions ([#23950](https://github.com/can1357/oh-my-pi/issues/23950)).
+- Added SEC EDGAR full-text search (`web/sec`): `web_search` queries scoped to `site:sec.gov/Archives` now search filing and exhibit text before the configured engines ([#22075](https://github.com/can1357/oh-my-pi/pull/22075) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
