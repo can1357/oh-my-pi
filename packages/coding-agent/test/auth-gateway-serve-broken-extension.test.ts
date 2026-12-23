@@ -24,25 +24,19 @@ async function listeningUrl(stream: ReadableStream<Uint8Array>): Promise<string>
 	}
 }
 
-test("auth-gateway serve starts without an extension that breaks once the broker holds a login for it", async () => {
-	using dir = TempDir.createSync("omp-gateway-broken-ext-");
+/**
+ * Runs `omp auth-gateway serve` with the extension `source` against a broker that holds one `acme` login. `run` gets a
+ * function that lists the `acme` models the gateway serves.
+ */
+async function withGateway(
+	dir: TempDir,
+	source: string,
+	run: (acmeModels: () => Promise<string[]>) => Promise<void>,
+): Promise<void> {
 	const home = dir.join("home");
 	fs.mkdirSync(home);
 	const extension = dir.join("acme.ts");
-	await Bun.write(
-		extension,
-		`export default pi => pi.registerProvider("acme", {
-	baseUrl: "http://127.0.0.1:9/v1",
-	api: "openai-completions",
-	models: [{ id: "chat" }],
-	oauth: {
-		name: "Acme",
-		login: async () => { throw new Error("no login in tests"); },
-		modifyModels: models => models.map(m => (m.provider === "acme" ? m : { ...m, baseUrl: 5 })),
-	},
-});
-`,
-	);
+	await Bun.write(extension, source);
 	const store = await SqliteAuthCredentialStore.open(dir.join("broker.db"));
 	const storage = new AuthStorage(store);
 	await storage.credentials.set("acme", {
@@ -84,10 +78,12 @@ test("auth-gateway serve starts without an extension that breaks once the broker
 	);
 	try {
 		const url = await listeningUrl(proc.stdout);
-		const response = await fetch(new URL("/v1/models", url));
-		expect(response.status).toBe(200);
-		const { data } = (await response.json()) as { data: { id: string }[] };
-		expect(data.filter(model => model.id.startsWith("acme/"))).toEqual([]);
+		await run(async () => {
+			const response = await fetch(new URL("/v1/models", url));
+			expect(response.status).toBe(200);
+			const { data } = (await response.json()) as { data: { id: string }[] };
+			return data.map(model => model.id).filter(id => id.startsWith("acme/"));
+		});
 	} finally {
 		proc.kill("SIGKILL");
 		await proc.exited;
@@ -95,4 +91,115 @@ test("auth-gateway serve starts without an extension that breaks once the broker
 		storage.close();
 		store.close();
 	}
+}
+
+/** Waits until the gateway serves `expected`. */
+async function serves(acmeModels: () => Promise<string[]>, expected: string[]): Promise<void> {
+	const deadline = Date.now() + 8_000;
+	let served = await acmeModels();
+	while (!Bun.deepEquals(served, expected) && Date.now() < deadline) {
+		// Real time: the gateway is another process, and it signals no catalog rebuild to wait for.
+		await Bun.sleep(50);
+		served = await acmeModels();
+	}
+	expect(served).toEqual(expected);
+}
+
+test("auth-gateway serve starts without an extension that breaks once the broker holds a login for it", async () => {
+	using dir = TempDir.createSync("omp-gateway-broken-ext-");
+	const source = `export default pi => pi.registerProvider("acme", {
+	baseUrl: "http://127.0.0.1:9/v1",
+	api: "openai-completions",
+	models: [{ id: "chat" }],
+	oauth: {
+		name: "Acme",
+		login: async () => { throw new Error("no login in tests"); },
+		modifyModels: models => models.map(m => (m.provider === "acme" ? m : { ...m, baseUrl: 5 })),
+	},
+});
+`;
+	await withGateway(dir, source, async acmeModels => {
+		expect(await acmeModels()).toEqual([]);
+	});
+}, 30_000);
+
+test("auth-gateway serve follows a second login lent to and withdrawn from a provider that has one", async () => {
+	using dir = TempDir.createSync("omp-gateway-second-login-");
+	const lent = dir.join("lent");
+	// The extension shortens the gateway's 10 s credential check, so the test need not wait for it.
+	const source = `import * as fs from "node:fs";
+const lent = () => fs.existsSync(${JSON.stringify(lent)});
+const every = globalThis.setInterval;
+globalThis.setInterval = (run, ms, ...args) => every(run, ms === 10_000 ? 100 : ms, ...args);
+export default pi => pi.registerProvider("acme", {
+	baseUrl: "http://127.0.0.1:9/v1",
+	api: "openai-completions",
+	credentials: {
+		pollMs: 50,
+		list: async () => lent()
+			? [{ key: "team", credential: { access: "team-access", expires: Date.now() + 3_600_000, accountId: "team" } }]
+			: [],
+		fetch: async () => null,
+	},
+	fetchDynamicModels: async () => (lent() ? [{ id: "chat" }, { id: "team-chat" }] : [{ id: "chat" }]),
+});
+`;
+	await withGateway(dir, source, async acmeModels => {
+		await serves(acmeModels, ["acme/chat"]);
+		fs.writeFileSync(lent, "");
+		await serves(acmeModels, ["acme/chat", "acme/team-chat"]);
+		fs.rmSync(lent);
+		await serves(acmeModels, ["acme/chat"]);
+	});
+}, 40_000);
+
+/** Lends one login under a fixed key. `login` holds its account and token; `discovered` logs each token discovery saw. */
+const lendingSource = (login: string, discovered: string) => `import * as fs from "node:fs";
+const read = () => fs.readFileSync(${JSON.stringify(login)}, "utf8").split(" ");
+const every = globalThis.setInterval;
+globalThis.setInterval = (run, ms, ...args) => every(run, ms === 10_000 ? 100 : ms, ...args);
+export default pi => pi.registerProvider("acme", {
+	baseUrl: "http://127.0.0.1:9/v1",
+	api: "openai-completions",
+	credentials: {
+		pollMs: 50,
+		list: async () => {
+			const [accountId, access] = read();
+			return [{ key: "current", credential: { access, expires: Date.now() + 3_600_000, accountId } }];
+		},
+		fetch: async () => null,
+	},
+	fetchDynamicModels: async () => {
+		const [accountId, access] = read();
+		fs.appendFileSync(${JSON.stringify(discovered)}, access + "\\n");
+		return [{ id: accountId + "-chat" }];
+	},
+});
+`;
+
+test("auth-gateway serve lists the models of an account that replaces another under the same lent key", async () => {
+	using dir = TempDir.createSync("omp-gateway-replaced-account-");
+	const login = dir.join("login");
+	fs.writeFileSync(login, "a token-a");
+	await withGateway(dir, lendingSource(login, dir.join("discovered")), async acmeModels => {
+		await serves(acmeModels, ["acme/a-chat"]);
+		// Past the rebuild for the first listing, so only the replaced account can cause the next one.
+		await Bun.sleep(1_000);
+		fs.writeFileSync(login, "b token-b");
+		await serves(acmeModels, ["acme/b-chat"]);
+	});
+}, 30_000);
+
+test("auth-gateway serve does not discover models again when a lent login only gets a new token", async () => {
+	using dir = TempDir.createSync("omp-gateway-new-token-");
+	const [login, discovered] = [dir.join("login"), dir.join("discovered")];
+	fs.writeFileSync(login, "a token-1");
+	await withGateway(dir, lendingSource(login, discovered), async acmeModels => {
+		await serves(acmeModels, ["acme/a-chat"]);
+		await Bun.sleep(1_000);
+		fs.writeFileSync(login, "a token-2");
+		// Ten credential checks and twenty listings.
+		await Bun.sleep(1_000);
+		expect(fs.readFileSync(discovered, "utf8")).not.toContain("token-2");
+	});
 }, 30_000);

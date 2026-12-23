@@ -71,9 +71,17 @@ function lentId(provider: string, key: string): number {
 	return LENT_ID_BASE + Number(BigInt(Bun.hash(`${provider}\0${key}`)) & LENT_ID_MASK);
 }
 
-/** The row a source's credential becomes, or `undefined` when it carries no usable token. */
+/** Optional text fields that identity matching and usage reports read as strings. */
+const LENT_TEXT_FIELDS = ["accountId", "email", "orgId", "orgName", "projectId", "enterpriseUrl"] as const;
+
+/** The row a source's credential becomes, or `undefined` when it carries no usable token or a text field of another type. */
 function lend(credential: SourcedOAuthCredential): OAuthCredential | undefined {
-	if (!credential.access || !Number.isFinite(credential.expires)) return undefined;
+	const { access, expires } = credential;
+	if (typeof access !== "string" || !access || !Number.isFinite(expires)) return undefined;
+	// Such a field throws in every pool reload, which would freeze the logins of all providers.
+	if (LENT_TEXT_FIELDS.some(field => credential[field] != null && typeof credential[field] !== "string")) {
+		return undefined;
+	}
 	return { ...credential, type: "oauth", refresh: REMOTE_REFRESH_SENTINEL };
 }
 
@@ -389,9 +397,12 @@ export class CredentialSources {
 		let changed = false;
 		for (const { key, credential } of entries) {
 			if (!credential || !key) {
-				logger.warn("Credential source lent a login without a key or token; skipping it", {
-					provider: lender.provider,
-				});
+				logger.warn(
+					"Credential source lent a login without a key or token, or with a malformed field; skipping it",
+					{
+						provider: lender.provider,
+					},
+				);
 				continue;
 			}
 			seen.add(key);
