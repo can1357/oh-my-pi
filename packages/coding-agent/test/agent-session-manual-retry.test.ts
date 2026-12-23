@@ -10,9 +10,11 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -592,10 +594,18 @@ describe("AgentSession manual retry", () => {
 			expect((await reopenedRequest(siblingLeaf)).slice(0, -1)).toEqual(siblingRequest);
 		});
 
+		/** Fail the next atomic replace of a session file; appends still reach disk. */
+		function failNextPublish() {
+			vi.spyOn(FileSessionStorage.prototype, "renameSync").mockImplementationOnce(() => {
+				throw new Error("disk full");
+			});
+		}
+
 		it("keeps the reply and sends nothing when recording the /retry fails", async () => {
-			const { session, sessionManager, escape, requests } = await startScripted(["text", "silent"]);
+			const { session, sessionManager, escape, requests, reopenedRequest } = await startScripted(["text", "silent"]);
 			await escape(0, session.prompt("explain"));
-			vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValue(new Error("disk full"));
+			await sessionManager.flush();
+			failNextPublish();
 
 			await expect(session.retry()).rejects.toThrow("disk full");
 			// Well past the 1ms delay of a scheduled continuation.
@@ -606,6 +616,58 @@ describe("AgentSession manual retry", () => {
 			const live = wire(session.agent.state.messages);
 			expect(JSON.stringify(live)).toContain("DISCARDED");
 			expect(wire(sessionManager.buildSessionContext().messages)).toEqual(live);
+			expect(await reopenedRequest()).toEqual(live);
+		});
+
+		it("shows an error for an F5 retry that cannot be recorded", async () => {
+			const { session, sessionManager, escape, requests } = await startScripted(["text", "silent"]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			failNextPublish();
+			const showError = vi.fn();
+			const controller = { ctx: { viewSession: session, showError, showStatus: vi.fn() } };
+
+			await InputController.prototype.handleRetry.call(controller as unknown as InputController);
+			await session.waitForIdle();
+
+			expect(showError).toHaveBeenCalledTimes(1);
+			expect(showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+			expect(requests()).toBe(1);
+		});
+
+		it("keeps a prompt that arrives while /retry is being recorded", async () => {
+			const { session, sessionManager, escape, requests, reopenedRequest } = await startScripted([
+				"text",
+				{ content: ["next answer"], stopReason: "stop" },
+			]);
+			await escape(0, session.prompt("explain"));
+			await sessionManager.flush();
+			const held = Promise.withResolvers<void>();
+			const writing = Promise.withResolvers<void>();
+			const publish = FileSessionStorage.prototype.writeLinesAtomic;
+			vi.spyOn(FileSessionStorage.prototype, "writeLinesAtomic").mockImplementationOnce(async function (
+				this: FileSessionStorage,
+				...args
+			) {
+				writing.resolve();
+				await held.promise;
+				return publish.apply(this, args);
+			});
+
+			const retried = session.retry();
+			await writing.promise;
+			await prompt(session, "next prompt");
+			held.resolve();
+			await expect(retried).resolves.toBe(true);
+			await Bun.sleep(50);
+			await session.waitForIdle();
+
+			const live = wire(session.agent.state.messages);
+			expect(JSON.stringify(live)).toContain("next prompt");
+			expect(JSON.stringify(live)).toContain("next answer");
+			expect(JSON.stringify(live)).not.toContain("DISCARDED");
+			expect(requests()).toBe(2);
+			expect(await reopenedRequest()).toEqual(live);
 		});
 
 		it("when Esc lands in the same tick as /retry", async () => {
