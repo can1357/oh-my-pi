@@ -445,7 +445,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * full-text index. Reopens it through the open-time recovery, made to run an
 	 * integrity check first: a damaged store is quarantined and its readable rows
 	 * are copied into the replacement. Returns the error when the store could not be
-	 * repaired; the instance then reopens the store as it is, so recall keeps working.
+	 * repaired; the instance then stays on the store as it is, so recall keeps working.
 	 */
 	#reopenRepaired(): unknown {
 		// Closing the last connection checkpoints the write-ahead log, damaged pages included, over
@@ -472,8 +472,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 			}));
 		} catch (error) {
 			logger.error("HistoryStorage could not reopen the damaged store", { error: String(error) });
-			this.#closeConnection();
-			this.#reopenUnrepaired();
+			// A repair that failed before copying the store leaves this connection open: closing it could
+			// checkpoint the damaged log over history.db, and the next write repairs from both files.
+			if (!this.#connected) this.#reopenUnrepaired();
 			return error;
 		} finally {
 			unregisterRelease();

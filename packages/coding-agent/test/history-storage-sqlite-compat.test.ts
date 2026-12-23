@@ -479,6 +479,37 @@ it("salvages prompts from the main file when only the write-ahead log is damaged
 	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
 });
 
+it("salvages prompts on a later write when the first repair of a damaged write-ahead log cannot copy the store", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-damage-uncopied-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	const peer = new Database(dbPath);
+	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	peer.close();
+	await storage.add("beta prompt in the log", "/project", "session-a");
+
+	damageHistoryRootInWal(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	vi.spyOn(fs, "copyFileSync").mockImplementation(() => {
+		throw Object.assign(new Error("ENOSPC: no space left on device, copyfile"), { code: "ENOSPC" });
+	});
+	try {
+		await storage.add("gamma prompt while the disk is full", "/project", "session-b");
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toHaveLength(1);
+
+	await storage.add("delta prompt after space is freed", "/project", "session-c");
+	expect(failures).toHaveLength(1);
+	expect(storage.search("delta", 10)).toHaveLength(1);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
+});
+
 it("repairs a stale chronological index on resubmission without replacing the history store", async () => {
 	tempDir = TempDir.createSync("omp-history-index-");
 	const dbPath = tempDir.join("history.db");
