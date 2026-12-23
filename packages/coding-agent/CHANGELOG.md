@@ -4,10 +4,15 @@
 
 ### Added
 
+- Extension models (`registerProvider` `models` and `fetchDynamicModels` rows) can declare `planRate`; the model picker shows the rate beside the price or pricing state, the next dated change in the detail line, updates an open list when a dated price change takes effect, and no longer calls a model `free` while a plan meters it ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
+
+## [19.8.11] - 2026-12-23
+
+### Added
+
 - Threshold handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23948](https://github.com/can1357/oh-my-pi/issues/23948)).
 - Extensions can use new rule directives without failing on omp versions that lack them, through `optionalRules` in `registerProvider` or a `pi.supportsCatalogRule(name)` check ([#23949](https://github.com/can1357/oh-my-pi/issues/23949)).
 - `sideTurnCache` can be set per model in `models.yml` and by extensions ([#23950](https://github.com/can1357/oh-my-pi/issues/23950)).
-- Extension models (`registerProvider` `models` and `fetchDynamicModels` rows) can declare `planRate`; the model picker shows the rate beside the price or pricing state, the next dated change in the detail line, updates an open list when a dated price change takes effect, and no longer calls a model `free` while a plan meters it ([#23411](https://github.com/can1357/oh-my-pi/pull/23411) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 
