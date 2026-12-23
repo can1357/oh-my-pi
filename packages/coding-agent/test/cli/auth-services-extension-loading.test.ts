@@ -14,6 +14,7 @@ import {
 } from "../../src/cli/auth-gateway-cli";
 import type { AuthServiceExtensionFlags } from "../../src/cli/auth-service-extensions";
 import { Settings } from "../../src/config/settings";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const PROVIDER = "acme-login";
 const CONFIGURED_PROVIDER = "acme-configured";
@@ -196,16 +197,23 @@ export default pi => pi.registerProvider("litellm", {
 	);
 	const storage = await AuthStorage.create(":memory:");
 	try {
-		await loadBrokerExtensionProviders(Settings.isolated(), { extensions: [extension], noExtensions: true }, storage);
-		await storage.usage.reports();
-		await storage.credentials.set("litellm", {
-			type: "oauth",
-			access: "stored-token",
-			refresh: "stored-refresh",
-			expires: Date.now() + 3_600_000,
+		await withEnv({ LITELLM_API_KEY: "env-key" }, async () => {
+			await loadBrokerExtensionProviders(
+				Settings.isolated(),
+				{ extensions: [extension], noExtensions: true },
+				storage,
+			);
+			await storage.usage.reports();
+			await storage.credentials.set("litellm", {
+				type: "oauth",
+				access: "stored-token",
+				refresh: "stored-refresh",
+				expires: Date.now() + 3_600_000,
+			});
+			await storage.usage.reports();
 		});
-		await storage.usage.reports();
-		expect(await fs.readFile(probed, "utf8")).toBe("stored-token\n");
+		// Without a stored account the hook gets the provider's environment key, as for an extension without a usage key.
+		expect(await fs.readFile(probed, "utf8")).toBe("env-key\nstored-token\n");
 		expect(await Bun.file(ran).exists()).toBe(false);
 	} finally {
 		storage.close();

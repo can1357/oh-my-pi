@@ -184,10 +184,13 @@ export async function loadBrokerExtensionProviders(
 		if (!config.usage || !storage) continue;
 		const isCommand = isCommandConfigValue(config.apiKey);
 		if (isCommand) {
-			logger.warn("auth-broker does not run a command for a usage key; reporting stored accounts only", {
-				provider: name,
-				path: sourceId,
-			});
+			logger.warn(
+				"auth-broker does not run a command for a usage key; using stored accounts or the environment key",
+				{
+					provider: name,
+					path: sourceId,
+				},
+			);
 		}
 		storage.usage.setProvider(name, config.usage, isCommand ? undefined : config.apiKey);
 	}
