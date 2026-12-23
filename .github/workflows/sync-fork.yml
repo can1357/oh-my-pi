@@ -1,0 +1,19 @@
+name: Sync fork with parent
+
+on:
+   schedule:
+      - cron: "17 */6 * * *"
+   workflow_dispatch:
+
+permissions:
+   contents: write
+
+jobs:
+   sync:
+      name: Sync main from upstream
+      runs-on: ubuntu-latest
+      steps:
+         - name: Sync main from upstream
+           env:
+              GH_TOKEN: ${{ github.token }}
+           run: gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main
