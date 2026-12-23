@@ -519,22 +519,42 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(ids("kept-provider")).toEqual([]);
 	});
 
-	test("source replacement keeps the cached models.yml discovery of a provider an extension stops extending", async () => {
-		const provider = "configured-provider";
-		const discovered = {
-			baseUrl: runtimeUrl,
-			apiKey: "K",
-			api: "openai-completions",
-			discovery: { type: "openai-models-list" },
-		};
-		const target = withConfig({ [provider]: discovered }, async () => Response.json({ data: [{ id: "listed" }] }));
-		register(provider, runtime({ fetchDynamicModels: async () => [baseModel] }), "ext://runtime", target);
-		await target.refresh("online");
-		expect(target.find(provider, "listed")).toBeDefined();
-		await target.replaceSourceRegistrations([], []);
-		expect(target.find(provider, "listed")).toBeDefined();
-		expect(target.getProviderDiscoveryState(provider)?.models).toEqual(["listed"]);
-	});
+	for (const provider of ["configured-provider", "github-copilot"]) {
+		for (const removal of ["the replacement itself", "its own removal before it"]) {
+			test(`source replacement keeps the cached models.yml discovery of ${provider} after ${removal} drops the extension's`, async () => {
+				const discovered = {
+					baseUrl: runtimeUrl,
+					apiKey: "K",
+					api: "openai-completions",
+					discovery: { type: "openai-models-list" },
+				};
+				const target = withConfig({ [provider]: discovered }, async () =>
+					Response.json({ data: [{ id: "listed" }] }),
+				);
+				register(provider, runtime({ fetchDynamicModels: async () => [baseModel] }), "ext://runtime", target);
+				await target.refresh("online");
+				expect(target.find(provider, "listed")).toBeDefined();
+				if (removal !== "the replacement itself") target.unregisterProvider(provider);
+				await target.replaceSourceRegistrations([], []);
+				expect(target.find(provider, "listed")).toBeDefined();
+				expect(target.find(provider, baseModel.id)).toBeUndefined();
+				expect(target.getProviderDiscoveryState(provider)).toMatchObject({ status: "cached", models: ["listed"] });
+			});
+		}
+	}
+
+	for (const registered of ["no provider", "a provider without a source"]) {
+		test(`source replacement that changes nothing keeps the composed catalog with ${registered}`, async () => {
+			if (registered !== "no provider") {
+				registry.registerProvider("sourceless-provider", runtime({ fetchDynamicModels: async () => [baseModel] }));
+				await registry.refreshRuntimeProviders("online");
+				expect(ids("sourceless-provider")).toEqual([baseModel.id]);
+			}
+			const catalog = registry.getAll();
+			await registry.replaceSourceRegistrations([], []);
+			expect(registry.getAll()).toBe(catalog);
+		});
+	}
 
 	const movedUrl = "https://moved.example.com/v1";
 	for (const provider of ["moved-provider", "github-copilot"]) {

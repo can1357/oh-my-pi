@@ -6117,6 +6117,8 @@ export class ModelRegistry {
 		commandConfigs: ReadonlyMap<string, Set<string>>,
 	): Set<string> {
 		const kept = new Set<string>();
+		// No extension's rows landed: there is nothing to put back or remove.
+		if (this.#landedRowSettings.size === 0) return kept;
 		for (const { provider } of rows) {
 			if (
 				this.#runtimeModelManagers.has(provider) &&
@@ -6126,16 +6128,22 @@ export class ModelRegistry {
 			}
 		}
 		// Clearing leaves the rows of credential-scoped providers in place, also an extension's own.
-		const remaining = new Set(this.#runtimeDiscoveredModels);
-		this.#runtimeDiscoveredModels = rows.filter(
+		const current = this.#runtimeDiscoveredModels;
+		const remaining = new Set(current);
+		const currentAuthoritative = new Set(this.#runtimeAuthoritativeProviders);
+		const next = rows.filter(
 			row => kept.has(row.provider) || (remaining.has(row) && !this.#landedRowSettings.has(row.provider)),
 		);
+		const rowsChanged = next.length !== current.length || next.some((row, index) => row !== current[index]);
+		if (rowsChanged) this.#runtimeDiscoveredModels = next;
+		let reloadConfigured = false;
 		for (const provider of this.#landedRowSettings.keys()) {
 			if (!kept.has(provider)) {
 				this.#landedRowSettings.delete(provider);
 				if (isCredentialScopedModelCacheProvider(provider)) {
 					this.#runtimeAuthoritativeProviders.delete(provider);
 					this.#providerDiscoveryStates.delete(provider);
+					reloadConfigured ||= this.#discoverableProviders.some(config => config.provider === provider);
 				}
 				continue;
 			}
@@ -6146,7 +6154,11 @@ export class ModelRegistry {
 			const commands = commandConfigs.get(provider);
 			if (commands) this.#runtimeCommandConfigsByProvider.set(provider, commands);
 		}
-		this.#dropComposedCatalog();
+		// The deleted state may be the extension's: a provider models.yml discovers gets its own from the cache.
+		if (reloadConfigured) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+		else if (rowsChanged || !sameMembers(currentAuthoritative, this.#runtimeAuthoritativeProviders)) {
+			this.#dropComposedCatalog();
+		}
 		return kept;
 	}
 
