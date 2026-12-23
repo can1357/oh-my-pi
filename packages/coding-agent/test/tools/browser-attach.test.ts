@@ -1042,7 +1042,9 @@ try {
 		const error = await rejectionOf(prelude.invoke({ action: "open", name: uniqueName("refused"), app }));
 		expect(error).toBeInstanceOf(Error);
 		expect(error).toMatchObject({
-			message: expect.stringContaining(`WebSocket connection to 'ws://127.0.0.1:${cdp.port}/devtools/browser/gone'`),
+			message: expect.stringContaining(
+				`WebSocket connection to 'ws://127.0.0.1:${cdp.port}/devtools/browser/[redacted]'`,
+			),
 		});
 	});
 });

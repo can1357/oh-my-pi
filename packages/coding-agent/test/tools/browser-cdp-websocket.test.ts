@@ -16,9 +16,11 @@ const CHROMIUM_AVAILABLE = await chromiumAvailable();
 /**
  * Chrome's and Edge's built-in remote debugging (chrome://inspect/#remote-debugging, issue #21938): the server answers
  * the browser websocket and nothing else, so `/json/version` and `/json` are 404. Emulated by a proxy in front of a
- * real headless Chromium. `refuse` answers the websocket upgrade with 404 as well. `/page` serves a page to list.
+ * real headless Chromium. Upgrades past the first `accept` are answered with 404 as well (default: none are).
+ * `/page` serves a page to list.
  */
-function startWebSocketOnlyServer(upstream: string, opts: { refuse?: boolean } = {}) {
+function startWebSocketOnlyServer(upstream: string, opts: { accept?: number } = {}) {
+	let upgrades = 0;
 	type Link = { upstream?: WebSocket; pending: Array<string | Buffer> };
 	return Bun.serve<Link>({
 		port: 0,
@@ -29,8 +31,8 @@ function startWebSocketOnlyServer(upstream: string, opts: { refuse?: boolean } =
 				return new Response("<title>WebSocket-only page</title>", { headers: { "content-type": "text/html" } });
 			}
 			if (
-				!opts.refuse &&
 				url.pathname.startsWith("/devtools/browser/") &&
+				++upgrades <= (opts.accept ?? Infinity) &&
 				server.upgrade(req, { data: { pending: [] } })
 			)
 				return undefined;
@@ -122,19 +124,112 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("connected mode with a browser websocket", 
 		}
 	}, 30_000);
 
-	it("names the endpoint, without its API key, when the websocket upgrade is refused", async () => {
-		using server = startWebSocketOnlyServer(headless().wsEndpoint, { refuse: true });
-		const app = `ws://127.0.0.1:${server.port}/devtools/browser/x?apiKey=sk-secret-value`;
-		const failure = await acquireBrowser({ kind: "connected", cdpUrl: app }, { cwd: process.cwd() }).catch(
-			(error: unknown) => error,
-		);
+	it("names the endpoint of an open tab without its token", async () => {
+		using server = startWebSocketOnlyServer(headless().wsEndpoint);
+		const app = `ws://127.0.0.1:${server.port}/devtools/browser/path-s3cret?jwt=query-s3cret`;
+		const tool = session();
+		const prelude = createBrowserPrelude(tool);
+		try {
+			const opened = await prelude.invoke(
+				{ action: "open", name: "ws-token", timeout: 20, app },
+				{ session: tool, toolCallId: "ws-token" },
+			);
+			const shown = JSON.stringify(opened);
+			expect(shown).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+			expect(shown).not.toContain("s3cret");
+		} finally {
+			await prelude.invoke({ action: "close", name: "ws-token" }, { session: tool, toolCallId: "ws-token-close" });
+		}
+	}, 30_000);
+
+	it("names the endpoint, without its API key, when only the tab worker's connection is refused", async () => {
+		// A host at its connection limit: omp's own connection is accepted, the tab worker's is not.
+		using server = startWebSocketOnlyServer(headless().wsEndpoint, { accept: 1 });
+		const app = `ws://127.0.0.1:${server.port}/devtools/browser/path-s3cret?jwt=query-s3cret`;
+		const tool = session();
+		const failure = await createBrowserPrelude(tool)
+			.invoke({ action: "open", name: "ws-tab-refused", timeout: 20, app }, { session: tool, toolCallId: "tab" })
+			.catch((error: unknown) => error);
 		expect(failure).toBeInstanceOf(Error);
 		const message = (failure as Error).message;
-		expect(message).toContain(
-			`Cannot attach to the CDP browser websocket ws://127.0.0.1:${server.port}/devtools/browser/x`,
-		);
-		expect(message).not.toContain("sk-secret-value");
+		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).not.toContain("s3cret");
 	}, 30_000);
+});
+
+async function attachFailure(cdpUrl: string): Promise<string> {
+	const failure = await acquireBrowser({ kind: "connected", cdpUrl }, { cwd: process.cwd() }).catch(
+		(error: unknown) => error,
+	);
+	if (!(failure instanceof Error)) throw new Error("Expected the attach to fail");
+	return failure.message;
+}
+
+describe("a failed attach names the endpoint without its credentials", () => {
+	// The vendors' documented URL forms, on a local server that refuses the websocket.
+	it.each([
+		["Steel", "/?sessionId=s1&token=s3cret"],
+		["Browserbase", "/?sessionId=s1&apiKey=s3cret"],
+		["Browserbase signing key", "/?signingKey=s3cret"],
+		["Kernel", "/browser/cdp?jwt=s3cret"],
+		["Browser Use", "/?apiKey=s3cret&proxyCountryCode=us"],
+		["a token in the path", "/s3cret/devtools/browser/s3cret"],
+		["a token in the fragment", "/devtools/browser#s3cret"],
+		["a token that URL parsing re-encodes", `/browser/cdp?jwt=s3cret|"s3cret`],
+	])("%s", async (_form, suffix) => {
+		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		const message = await attachFailure(`ws://127.0.0.1:${server.port}${suffix}`);
+		expect(message).toContain(`ws://127.0.0.1:${server.port}`);
+		expect(message).not.toContain("s3cret");
+	});
+
+	it("userinfo", async () => {
+		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		const message = await attachFailure(`ws://user:s3cret@127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).not.toContain("s3cret");
+	});
+
+	it("the websocket URL that HTTP discovery answered with", async () => {
+		using server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(req) {
+				const { host, pathname } = new URL(req.url);
+				if (pathname !== "/json/version") return new Response("no", { status: 403 });
+				return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/s3cret?jwt=s3cret` });
+			},
+		});
+		const message = await attachFailure(`http://127.0.0.1:${server.port}`);
+		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).not.toContain("s3cret");
+	});
+
+	it("an HTTP discovery endpoint that never answers, or answers with something other than JSON", async () => {
+		using refusing = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		using garbled = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("not json") });
+		const messages = await Promise.all([
+			attachFailure(`http://127.0.0.1:${refusing.port}/?jwt=s3cret`),
+			attachFailure(`http://127.0.0.1:${garbled.port}/s3cret?jwt=s3cret`),
+		]);
+		expect(messages[0]).toContain(`http://127.0.0.1:${refusing.port}`);
+		expect(messages[1]).toContain(`http://127.0.0.1:${garbled.port}`);
+		expect(messages.join("\n")).not.toContain("s3cret");
+	}, 15_000);
+
+	it("an HTTP discovery endpoint whose pages cannot be listed", async () => {
+		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		const tool = session();
+		const failure = await createBrowserPrelude(tool)
+			.invoke(
+				{ action: "targets", timeout: 5, app: `http://127.0.0.1:${server.port}/?jwt=s3cret` },
+				{ session: tool, toolCallId: "targets-refused" },
+			)
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain(`http://127.0.0.1:${server.port}`);
+		expect((failure as Error).message).not.toContain("s3cret");
+	});
 });
 
 describe("connected mode waiting on a browser websocket", () => {

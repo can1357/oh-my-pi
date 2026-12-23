@@ -3,7 +3,6 @@ import { errorMessage, isCompiledBinary, logger, postmortem, untilAborted, worke
 import type { Subprocess } from "bun";
 import type { Browser, ConnectOptions } from "puppeteer-core";
 import { ToolAbortError, ToolError } from "../tool-errors";
-import { redactUrlForLog } from "../../utils/redact-url";
 import { shortenPath } from "../../utils/render-utils";
 import {
 	buildSpawnArgs,
@@ -15,6 +14,7 @@ import {
 	ownedChromiumProfile,
 	waitForCdp,
 } from "./attach";
+import { displayCdpUrl, endpointRedactor } from "./cdp-url";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
@@ -315,14 +315,6 @@ export function normalizeConnectedCdpUrl(rawCdpUrl: string): string {
 }
 
 /**
- * A connected endpoint as tool output shows it: normalized, without userinfo, and with credential-like query
- * parameters (a hosted browser's API key) redacted.
- */
-export function displayCdpUrl(cdpUrl: string): string {
-	return normalizeConnectedCdpUrl(redactUrlForLog(cdpUrl));
-}
-
-/**
  * Attach to a browser websocket directly: it may serve no HTTP discovery (`/json/version`) to poll or resolve it through,
  * as with Chrome's and Edge's built-in remote debugging, whose handshake waits until the user allows the connection.
  * An abort stops waiting and drops a connection that completes later. A refused or failed handshake names the
@@ -341,7 +333,7 @@ async function connectCdpWebSocket(cdpUrl: string, signal?: AbortSignal): Promis
 			throw new ToolAbortError("Browser open aborted");
 		}
 		const shown = displayCdpUrl(cdpUrl);
-		const reason = errorMessage(err).replaceAll(cdpUrl, shown);
+		const reason = endpointRedactor([cdpUrl])(errorMessage(err));
 		throw new ToolError(`Cannot attach to the CDP browser websocket ${shown}: ${reason}`);
 	}
 }
@@ -516,11 +508,20 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		}
 		case "connected": {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
-			if (isCdpWebSocketUrl(cdpUrl)) {
-				return puppeteerHandle(kind, await connectCdpWebSocket(cdpUrl, opts.signal), { cdpUrl });
+			try {
+				if (isCdpWebSocketUrl(cdpUrl)) {
+					return puppeteerHandle(kind, await connectCdpWebSocket(cdpUrl, opts.signal), { cdpUrl });
+				}
+				await waitForCdp(cdpUrl, 5_000, opts.signal);
+				return puppeteerHandle(kind, await connectCdp({ browserURL: cdpUrl }), { cdpUrl });
+			} catch (err) {
+				// Everything omp throws itself already shows the endpoint without its credentials; puppeteer's errors quote it,
+				// and the websocket URL an HTTP endpoint advertises, in full.
+				if (err instanceof ToolError || err instanceof ToolAbortError) throw err;
+				throw new ToolError(
+					`Cannot attach to the CDP endpoint ${displayCdpUrl(cdpUrl)}: ${endpointRedactor([cdpUrl])(errorMessage(err))}`,
+				);
 			}
-			await waitForCdp(cdpUrl, 5_000, opts.signal);
-			return puppeteerHandle(kind, await connectCdp({ browserURL: cdpUrl }), { cdpUrl });
 		}
 		case "relay":
 			return await openRelayHandle(kind, opts);

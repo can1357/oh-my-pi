@@ -18,12 +18,12 @@ import {
 	listCdpTargetEntries,
 	listCdpTargets,
 } from "./attach";
+import { displayCdpUrl } from "./cdp-url";
 import {
 	acquireBrowser,
 	browserKey,
 	type BrowserKind,
 	type BrowserKindTag,
-	displayCdpUrl,
 	holdBrowser,
 	normalizeConnectedCdpUrl,
 	releaseBrowser,

@@ -8,6 +8,7 @@ import type { Socket } from "bun";
 import type { Browser, Page, Target } from "puppeteer-core";
 import { throwIfAborted } from "../tool-errors";
 import { ToolError } from "../tool-errors";
+import { displayCdpUrl } from "./cdp-url";
 import { isPuppeteerTimeout, privateTargetId } from "./launch";
 
 const ATTACH_TARGET_SKIP_PATTERN =
@@ -176,7 +177,7 @@ export async function waitForCdp(cdpUrl: string, timeoutMs: number, signal?: Abo
 	}
 	throwIfAborted(signal);
 	throw new ToolError(
-		`Timed out waiting for CDP endpoint ${cdpUrl}${lastStatus !== null ? `: HTTP ${lastStatus}` : ""}`,
+		`Timed out waiting for CDP endpoint ${displayCdpUrl(cdpUrl)}${lastStatus !== null ? `: HTTP ${lastStatus}` : ""}`,
 	);
 }
 
@@ -685,7 +686,8 @@ export async function listCdpTargetEntries(
 	signal?: AbortSignal,
 ): Promise<Array<{ id: string; target: CdpTarget }>> {
 	const entries = await fetchRelayEntries(cdpUrl, signal);
-	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
+	if (!entries)
+		throw new ToolError(`The browser at ${displayCdpUrl(cdpUrl)} did not list its pages (GET /json failed).`);
 	return cdpTargetEntries(entries);
 }
 
