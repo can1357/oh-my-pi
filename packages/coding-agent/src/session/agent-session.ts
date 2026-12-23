@@ -2534,10 +2534,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			})
 			.catch(error => {
-				// The loop commits its prompt messages as it starts: deliveries of a turn that never
-				// started return to their senders.
-				delivery?.discard(toError(error));
+				const failure = toError(error);
 				if (error instanceof AgentBusyError) {
+					// A record now would land inside the running turn. Discarding returns receipted deliveries
+					// to their senders and drops the others.
+					delivery?.discard(failure);
 					// Lost the prompt race after passing the checks above: an
 					// ordinary running turn takes these as asides, but a pooled
 					// turn must not flush them, so park them instead.
@@ -2552,6 +2553,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				turnError = error;
 				logger.warn("IRC wake turn failed", { error: String(error) });
+				// Requeued, these would only start the same failing turn again: the next turn reads them from
+				// context instead. Receipted deliveries return to their senders, which resend them.
+				const unsent = delivery?.takeReceiptless(failure) ?? [];
+				// A run that failed after its turn opened has already put its records in context.
+				const inContext = this.agent.state.messages;
+				const unrecorded = records.filter(record => !inContext.includes(record));
+				if (!this.#isDisposed) this.#recordWithoutTurn([...unrecorded, ...unsent]);
 			})
 			.finally(async () => {
 				try {
@@ -3334,6 +3342,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// owned deliveries here would wait on this very flush.
 					void this.#finishTurnObservation(observation, turnError);
 				}
+			},
+			// Dispose drops what is still queued; a start that fails after it must not write to the closing session.
+			recordWithoutTurn: messages => {
+				if (!this.#isDisposed) this.#recordWithoutTurn(messages);
 			},
 			scheduleIdleFlush: run => {
 				this.#idleYieldFlush = run;

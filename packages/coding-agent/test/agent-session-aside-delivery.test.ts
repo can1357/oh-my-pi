@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, mock as bunMock, spyOn } f
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -1052,5 +1052,252 @@ describe("AgentSession aside delivery", () => {
 		await run;
 		await session.waitForIdle();
 		expectAnnouncedMention(mock.calls, "delegate to");
+	});
+
+	describe("an idle turn that cannot start for want of a model", () => {
+		const NOTICE = "HOST_NOTICE_BODY";
+		const PING = "PEER_PING_BODY";
+		const EXIT = "RECEIPTED_EXIT_UNIT";
+
+		/** A receiptless delivery with no stale check of its own, registered and queued as a host queues MCP notifications. */
+		function queueHostNotice(session: AgentSession): void {
+			session.yieldQueue.register<string>("host-notice", {
+				build: lines => ({
+					role: "custom",
+					customType: "host-notice",
+					content: lines.join("\n"),
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			session.yieldQueue.enqueue("host-notice", NOTICE);
+		}
+
+		/** A receipted delivery: the launch daemon client asks for a service exit again when its receipt rejects. */
+		function queueServiceExit(session: AgentSession): Promise<void> {
+			const owner = session.sessionManager.getSessionId();
+			return session.queueLaunchCompletion({
+				ev: "completed",
+				completionId: "exit-1",
+				owner,
+				unit: {
+					id: "daemon-id",
+					kind: "proc",
+					scope: { kind: "session", id: owner },
+					key: EXIT,
+					label: EXIT,
+					generation: "1",
+					state: "exited",
+					pids: [],
+					createdAt: 1,
+					startedAt: 1,
+					exitedAt: 2,
+					exitCode: 0,
+					restartCount: 0,
+					outputBytes: 0,
+					owner,
+					leases: 0,
+					policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" },
+					supervised: true,
+				},
+			});
+		}
+
+		const idleStarts: Record<string, (session: AgentSession) => Promise<unknown>> = {
+			// The queued delivery opens the idle delivery window by itself.
+			"the idle flush": async () => {},
+			// The window's close wakes a turn for the message, which takes the queued delivery along.
+			"a peer's IRC wake": session => session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", PING)),
+		};
+		const carriedBy = (start: string): string[] => (start === "the idle flush" ? [NOTICE] : [NOTICE, PING]);
+
+		/** Resolves with the error of the first `agent.prompt`, which still runs for real. */
+		function firstStartFailure(agent: Agent): Promise<unknown> {
+			const failed = Promise.withResolvers<unknown>();
+			const prompt = agent.prompt.bind(agent);
+			spyOn(agent, "prompt").mockImplementationOnce(async input => {
+				try {
+					// An agent-initiated start prompts with messages, never text.
+					return await prompt(input as AgentMessage | AgentMessage[]);
+				} catch (error) {
+					failed.resolve(error);
+					throw error;
+				}
+			});
+			return failed.promise;
+		}
+
+		/** Indexes of the messages of model call `call` that carry `text`. */
+		function carriedAt(mock: MockModel, call: number, text: string): number[] {
+			return (mock.calls[call]?.context.messages ?? []).flatMap((message, index) =>
+				llmText(message).includes(text) ? [index] : [],
+			);
+		}
+
+		function savedCount(session: AgentSession, text: string): number {
+			return session.sessionManager.getEntries().filter(entry => JSON.stringify(entry).includes(text)).length;
+		}
+
+		it.each(Object.keys(idleStarts))(
+			"keeps what %s took for a turn it could not start, and the next request carries it once, before the prompt",
+			async start => {
+				const { session, mock, agent } = createSession({ config: { agentId: "Main" } });
+				agent.setModel(undefined);
+				const failed = firstStartFailure(agent);
+				await idleStarts[start]!(session);
+				queueHostNotice(session);
+				// The start reached the agent, which refused it for want of a model before any loop ran.
+				expect(String(await failed)).toContain("No model configured");
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(0);
+				const texts = carriedBy(start);
+				// Recorded at the failure, not put back in a queue for the next prompt to take along.
+				expect(
+					Object.fromEntries(
+						texts.map(text => [text, [transcriptCount(session, text), savedCount(session, text)]]),
+					),
+				).toEqual(Object.fromEntries(texts.map(text => [text, [1, 1]])));
+
+				agent.setModel(mock);
+				await session.prompt("NEXT");
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(1);
+				const prompted = carriedAt(mock, 0, "NEXT");
+				expect(prompted).toHaveLength(1);
+				expect(Object.fromEntries(texts.map(text => [text, carriedAt(mock, 0, text).length]))).toEqual(
+					Object.fromEntries(texts.map(text => [text, 1])),
+				);
+				for (const text of texts) {
+					expect(carriedAt(mock, 0, text)[0]).toBeLessThan(prompted[0]!);
+					expect(savedCount(session, text)).toBe(1);
+				}
+			},
+		);
+
+		it.each(Object.keys(idleStarts))(
+			"returns a receipted delivery %s took to its sender and never records it",
+			async start => {
+				const { session, mock, agent } = createSession({ config: { agentId: "Main" } });
+				agent.setModel(undefined);
+				await idleStarts[start]!(session);
+				const receipt = queueServiceExit(session).then(
+					() => "delivered",
+					(error: unknown) => String(error),
+				);
+				expect(await receipt).toContain("No model configured");
+				await session.waitForIdle();
+
+				agent.setModel(mock);
+				await session.prompt("NEXT");
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(1);
+				expect(carriedAt(mock, 0, EXIT)).toEqual([]);
+				expect(transcriptCount(session, EXIT)).toBe(0);
+				expect(savedCount(session, EXIT)).toBe(0);
+			},
+		);
+
+		it.each(Object.keys(idleStarts))(
+			"with a model, %s sends the same deliveries once, in a turn of their own",
+			async start => {
+				const answered = Promise.withResolvers<void>();
+				const { session, mock } = createSession({
+					responses: [
+						() => {
+							answered.resolve();
+							return { content: ["ok"] };
+						},
+					],
+					config: { agentId: "Main" },
+				});
+				await idleStarts[start]!(session);
+				queueHostNotice(session);
+				await answered.promise;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(1);
+				for (const text of carriedBy(start)) {
+					expect(carriedAt(mock, 0, text)).toHaveLength(1);
+					expect(transcriptCount(session, text)).toBe(1);
+					expect(savedCount(session, text)).toBe(1);
+				}
+			},
+		);
+
+		it("a peer's IRC wake that loses the prompt race keeps its message for a turn of its own", async () => {
+			const answered = Promise.withResolvers<void>();
+			const { session, mock, agent } = createSession({
+				responses: [
+					() => {
+						answered.resolve();
+						return { content: ["ok"] };
+					},
+				],
+				config: { agentId: "Main" },
+			});
+			const refused = Promise.withResolvers<void>();
+			spyOn(agent, "prompt").mockImplementationOnce(async () => {
+				refused.resolve();
+				throw new AgentBusyError();
+			});
+			await session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", PING));
+			await refused.promise;
+			await setImmediate();
+			expect(transcriptCount(session, PING)).toBe(0);
+			expect(session.hasQueuedIrcFrom("Peer")).toBe(true);
+
+			await answered.promise;
+			await session.waitForIdle();
+			expect(carriedAt(mock, 0, PING)).toHaveLength(1);
+			expect(transcriptCount(session, PING)).toBe(1);
+		});
+
+		it("a peer's IRC wake whose prompt rejects after its turn ran records its message once", async () => {
+			const { session, agent } = createSession({ config: { agentId: "Main" } });
+			const failed = Promise.withResolvers<void>();
+			const prompt = agent.prompt.bind(agent);
+			// As when a host hook in the run's error handling throws after the turn put its prompt in context.
+			spyOn(agent, "prompt").mockImplementationOnce(async input => {
+				await prompt(input as AgentMessage | AgentMessage[]);
+				failed.resolve();
+				throw new Error("host hook failed after the turn");
+			});
+			await idleStarts["a peer's IRC wake"]!(session);
+			queueHostNotice(session);
+			await failed.promise;
+			await session.waitForIdle();
+			const texts = carriedBy("a peer's IRC wake");
+			expect(
+				Object.fromEntries(texts.map(text => [text, [transcriptCount(session, text), savedCount(session, text)]])),
+			).toEqual(Object.fromEntries(texts.map(text => [text, [1, 1]])));
+		});
+
+		it.each(Object.keys(idleStarts))(
+			"records nothing %s took when the session is disposed before its start fails",
+			async start => {
+				const { session, agent } = createSession({ config: { agentId: "Main" } });
+				agent.setModel(undefined);
+				// Dispose releases the transcript it held, so watch the message events that subscribers and persistence act on.
+				const recorded: string[] = [];
+				session.subscribe(event => {
+					if (event.type === "message_end") recorded.push(JSON.stringify(event.message));
+				});
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const prompt = agent.prompt.bind(agent);
+				spyOn(agent, "prompt").mockImplementationOnce(async input => {
+					entered.resolve();
+					await release.promise;
+					return prompt(input as AgentMessage | AgentMessage[]);
+				});
+				await idleStarts[start]!(session);
+				queueHostNotice(session);
+				await entered.promise;
+				const disposed = session.dispose();
+				release.resolve();
+				await disposed;
+				expect(carriedBy(start).filter(text => recorded.some(message => message.includes(text)))).toEqual([]);
+			},
+		);
 	});
 });

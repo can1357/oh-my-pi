@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Background notices and messages from other agents that arrive while no model is selected are now kept for your next prompt instead of being silently dropped.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
