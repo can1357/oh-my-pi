@@ -150,6 +150,7 @@ export interface ModelControlsHost {
 	model(): Model | undefined;
 	sessionId(): string;
 	promptGeneration(): number;
+	sentFormEpochFor(model: Model): number;
 	/** Makes the new model's request head current after a switch (see `SessionTools.reconcileHead`). */
 	reconcileHead(): Promise<void>;
 	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
@@ -169,7 +170,7 @@ export class ModelControls {
 	/** Hard per-session effort ceiling (e.g. a task spawn's `task.maxEffort` cap); recovery paths re-clamp to it. */
 	readonly #thinkingLevelCeiling: ThinkingLevelCeiling | undefined;
 	#autoThinking = false;
-	#autoResolvedLevel: Effort | undefined;
+	#autoResolution: { effort: Effort; templateModel?: Model; epoch?: number } | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
@@ -216,7 +217,7 @@ export class ModelControls {
 
 	/** Last concrete effort selected by automatic classification. */
 	get autoResolvedThinkingLevel(): Effort | undefined {
-		return this.#autoResolvedLevel;
+		return this.#autoResolution?.effort;
 	}
 
 	/** Models explicitly scoped to the session's cycle command, minus currently disabled providers. */
@@ -244,7 +245,7 @@ export class ModelControls {
 	/** Restores thinking state from a transcript without persisting a new entry. */
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		this.#autoThinking = level === AUTO_THINKING;
-		this.#autoResolvedLevel = undefined;
+		this.#autoResolution = undefined;
 		this.#thinkingLevel =
 			level === AUTO_THINKING
 				? clampThinkingLevelToCeiling(
@@ -263,7 +264,7 @@ export class ModelControls {
 	restoreThinkingSnapshot(level: ThinkingLevel | undefined, auto: boolean, resolved: Effort | undefined): void {
 		this.#thinkingLevel = level;
 		this.#autoThinking = auto;
-		this.#autoResolvedLevel = resolved;
+		this.#autoResolution = resolved === undefined ? undefined : { effort: resolved };
 		this.#applyThinkingLevelToAgent(level);
 	}
 
@@ -654,7 +655,7 @@ export class ModelControls {
 			const previousLevel = this.#thinkingLevel;
 			if (!wasAuto) this.#host.notePromptShapeChanging();
 			this.#autoThinking = true;
-			this.#autoResolvedLevel = undefined;
+			this.#autoResolution = undefined;
 			this.#thinkingLevel = provisional;
 			this.#applyThinkingLevelToAgent(provisional);
 			if (persist) {
@@ -671,7 +672,7 @@ export class ModelControls {
 		const wasAuto = this.#autoThinking;
 		if (wasAuto) this.#host.notePromptShapeChanging();
 		this.#autoThinking = false;
-		this.#autoResolvedLevel = undefined;
+		this.#autoResolution = undefined;
 		const model = this.#model;
 		const ceiling = this.thinkingLevelCeilingFor(model);
 		const resolved = resolveThinkingLevelForModel(model, clampThinkingLevelToCeiling(model, level, ceiling));
@@ -739,6 +740,14 @@ export class ModelControls {
 		return nextLevel;
 	}
 
+	/** The first request can fold a new head after classification. Pin only the prefix actually sent. */
+	noteAutoThinkingDispatched(): void {
+		const resolution = this.#autoResolution;
+		if (resolution?.templateModel && resolution.epoch === undefined) {
+			resolution.epoch = this.#host.sentFormEpochFor(resolution.templateModel);
+		}
+	}
+
 	/** Timeout (ms) for per-turn auto-thinking classification before falling back. */
 	static readonly #AUTO_THINKING_TIMEOUT_MS = 4000;
 
@@ -759,12 +768,26 @@ export class ModelControls {
 		if (minimumSupportedEffort(model) === undefined) return;
 
 		let resolved: Effort | undefined;
+		let templateModel: Model | undefined;
 		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
 			// The user explicitly asked for maximum thinking; bypass the classifier
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.
 			resolved = clampAutoThinkingEffort(model, Effort.Max);
 		} else {
+			// Template effort renders in the opening system message, even on servers that report no cache usage
+			const { compat } = model;
+			if (compat && "qwenTemplateReasoningEffort" in compat && compat.qwenTemplateReasoningEffort) {
+				templateModel = model;
+				const prior = this.#autoResolution;
+				if (
+					prior?.templateModel &&
+					routedModelsAreEqual(prior.templateModel, model) &&
+					prior.epoch === this.#host.sentFormEpochFor(model)
+				) {
+					return;
+				}
+			}
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
 			const usageOwner = {
@@ -805,11 +828,11 @@ export class ModelControls {
 
 		const effort = clampThinkingLevelToCeiling(
 			model,
-			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
+			resolved ?? this.autoResolvedThinkingLevel ?? resolveProvisionalAutoLevel(model),
 			this.thinkingLevelCeilingFor(model),
 		);
 		if (effort === undefined) return;
-		this.#resolveAutoThinkingLevel(effort);
+		this.#resolveAutoThinkingLevel(effort, resolved === undefined ? undefined : templateModel);
 	}
 
 	/**
@@ -845,15 +868,15 @@ export class ModelControls {
 	 * level. The next user turn still reclassifies.
 	 */
 	settleAutoThinkingLevel(): void {
-		if (!this.#autoThinking || this.#autoResolvedLevel !== undefined) return;
+		if (!this.#autoThinking || this.#autoResolution !== undefined) return;
 		const effort = toReasoningEffort(this.#thinkingLevel);
 		if (effort !== undefined) this.#resolveAutoThinkingLevel(effort);
 	}
 
 	/** Publish `effort` as the turn's auto resolution; the transcript records only a changed level. */
-	#resolveAutoThinkingLevel(effort: Effort): void {
+	#resolveAutoThinkingLevel(effort: Effort, templateModel?: Model): void {
 		const shouldPersistResolution = this.#thinkingLevel !== effort;
-		this.#autoResolvedLevel = effort;
+		this.#autoResolution = { effort, templateModel };
 		this.#thinkingLevel = effort;
 		this.#applyThinkingLevelToAgent(effort);
 		if (shouldPersistResolution) {

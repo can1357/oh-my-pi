@@ -3055,6 +3055,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
+			sentFormEpochFor: model => this.sentFormEpochFor(model),
 			reconcileHead: () => this.#tools.reconcileHead(),
 			setModelWithProviderSessionReset: async (model, selection = "explicit") => {
 				// An explicit selection, including same-model reselection, takes ownership when it publishes. The reset
@@ -3563,6 +3564,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnModelCallDispatch(() => {
 			this.#persistFoldedHead();
 			this.#tools.markHeadSent();
+			this.#models.noteAutoThinkingDispatched();
 		});
 		this.#secrets =
 			config.secrets ??

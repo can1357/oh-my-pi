@@ -3,6 +3,10 @@ import * as path from "node:path";
 import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	applyChatCompletionsReasoningParams,
+	type OpenAICompletionsParams,
+} from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -339,6 +343,69 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(classifierSpy).toHaveBeenCalledTimes(1);
 		expect(promptSpy).toHaveBeenCalledTimes(1);
 		expectAuto(Effort.Medium, Effort.Medium);
+	});
+
+	it("keeps Auto effort in the opening chat template stable until the prefix changes", async () => {
+		const model = buildModel({
+			id: "qwen4-27b",
+			name: "Qwen4",
+			api: "openai-completions",
+			provider: "llama.cpp",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 262_144,
+			maxTokens: 32_768,
+		});
+		const mock = createMockModel({
+			id: model.id,
+			provider: model.provider,
+			handler: async () => ({ content: ["ok"] }),
+		});
+		const requests: OpenAICompletionsParams[] = [];
+		createSession({
+			model,
+			auto: true,
+			streamFn: (target, context, options) => {
+				const params: OpenAICompletionsParams = { model: model.id, messages: [], stream: true };
+				applyChatCompletionsReasoningParams(params, model, model.compat, options);
+				requests.push(params);
+				return mock.stream(target, context, options);
+			},
+		});
+		const classify = classifier().mockResolvedValueOnce(Effort.High).mockResolvedValue(Effort.Low);
+
+		await session.prompt("Implement a parser");
+		await session.prompt("Rename the parser");
+		expectAuto(Effort.High, Effort.High);
+		expect(classify).toHaveBeenCalledTimes(1);
+
+		session.notePrefixRewrite(model);
+		await session.prompt("Rename the entry point");
+		await session.prompt("ultrathink about the grammar");
+		await session.prompt("Fix a typo");
+		session.setThinkingLevel(Effort.High);
+		await session.prompt("Update the examples");
+		session.setThinkingLevel(AUTO_THINKING);
+		classify.mockResolvedValueOnce(Effort.XHigh);
+		await session.prompt("Redesign the parser");
+
+		const expected = [Effort.High, Effort.High, Effort.Low, Effort.XHigh, Effort.Low, Effort.High, Effort.XHigh];
+		expect(requests.map(request => request.reasoning_effort)).toEqual(expected);
+		expect(requests.map(request => request.chat_template_kwargs?.reasoning_effort)).toEqual(expected);
+	});
+
+	it("still reclassifies consecutive prompts without template effort", async () => {
+		const model = anthropic("claude-opus-4-7");
+		const mock = createMockModel({ provider: model.provider, handler: async () => ({ content: ["ok"] }) });
+		createSession({ model, auto: true, streamFn: mock.stream });
+		classifier().mockResolvedValueOnce(Effort.High).mockResolvedValueOnce(Effort.Low);
+
+		await session.prompt("Implement a parser");
+		await session.prompt("Rename the parser");
+
+		expectAuto(Effort.Low, Effort.Low);
 	});
 
 	it("does not record late classifier usage in a replacement session after abort", async () => {
