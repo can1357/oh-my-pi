@@ -66,6 +66,43 @@ describe("extension tool render hooks", () => {
 		expect(screen.map(row => row.trim())).toEqual(["call needle", "result rows"]);
 	});
 
+	it("routes clicks to a mounted tool's button inside the bash card that ran it", () => {
+		const actions: string[] = [];
+		const legacy: LegacyToolRenderer = {
+			renderCall: () => ({ render: () => ["Header"] }),
+			renderResult: () => (
+				<button text="Open" actions={{ click: "open" }} onAction={act => void actions.push(act)} />
+			),
+		};
+		const call = new ToolCall({
+			id: "call1",
+			name: "bash",
+			args: { command: "ext_tool && ext_tool" },
+			resolveToolCommand: () => ({ legacy }),
+		});
+		call.setArgsComplete();
+		call.setExecutionStarted();
+		const dispatch = { tool: "ext_tool", mode: "execute", exitCode: 0, args: {} };
+		call.updateResult({ ...RESULT, details: { toolCommands: [dispatch, dispatch] } }, false);
+		const term = createTestTerminal(() => ({ main: <ToolBlock call={call} /> }), { columns: 40, rows: 20 });
+		try {
+			const screen = term.screen();
+			const row = screen.findLastIndex(line => line.includes("Open"));
+			const col = screen[row]!.indexOf("[");
+			const click = (y: number, x: number) => {
+				term.mouse({ row: y, col: x, button: "left", action: "press", mods: [] });
+				term.mouse({ row: y, col: x, button: "left", action: "release", mods: [] });
+			};
+			click(row - 1, col);
+			click(row, col - 1);
+			expect(actions).toEqual([]);
+			click(row, col);
+			expect(actions).toEqual(["open"]);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("routes clicks to the result button after call rows, but not to the box padding", () => {
 		const actions: string[] = [];
 		const term = blockTerminal({
