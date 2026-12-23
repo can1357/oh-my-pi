@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveExactModelIdentity } from "../src/config/model-resolver";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
@@ -37,6 +38,7 @@ interface HarnessOptions {
 	extraTools?: readonly AgentTool[];
 	/** Mount discoverable tools as commands through a `bash` transport. */
 	toolCommands?: boolean;
+	config?: Pick<AgentSessionConfig, "seedRoleFast" | "explicitServiceTierFamilies">;
 }
 
 /** Gate on the session's system-prompt rebuild, reset per harness. */
@@ -96,6 +98,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 					return { systemPrompt: ["Test"] };
 				},
 				toolCommands: options.toolCommands ? toolCommands : undefined,
+				...options.config,
 			}),
 		});
 		({ mode, session } = harness);
@@ -324,6 +327,40 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			}
 		},
 	);
+
+	it.each([
+		["a fast role fast", "claude-sonnet-4-5", true, [], { anthropic: "priority" }],
+		["a fast role fast after a separate plan model", "claude-opus-4-5", true, [], { anthropic: "priority" }],
+		["a standard role standard", "claude-sonnet-4-5", false, [], {}],
+		[
+			"a family an explicit launch tier pins as it was",
+			"claude-sonnet-4-5",
+			false,
+			["anthropic"],
+			{ anthropic: "priority" },
+		],
+	] as const)("/new while planning starts %s, whatever /fast was set to", async (_name, plan, fast, pinned, tiers) => {
+		await createHarness({
+			settings: {
+				"compaction.enabled": false,
+				modelRoles: { default: "anthropic/claude-sonnet-4-5", plan: `anthropic/${plan}` },
+				modelRoleFast: { default: fast },
+			},
+			config: { seedRoleFast: true, explicitServiceTierFamilies: pinned },
+		});
+		await init();
+		session.setFastMode(!fast);
+		await mode.handlePlanModeCommand();
+		expect(session.model?.id).toBe(plan);
+
+		expect(await session.newSession()).toBe(true);
+		expect(mode.planModeEnabled).toBe(false);
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.serviceTierByFamily).toEqual(tiers);
+		// A resume of the new transcript restores the same tier and role.
+		expect(session.sessionManager.buildSessionContext().serviceTier ?? {}).toEqual(tiers);
+		expect(session.sessionManager.getLastModelChangeRole()).toBe("default");
+	});
 
 	it("restores the pre-plan model and thinking level when /new leaves plan mode on a plan-role model", async () => {
 		await createHarness({ settings: { "compaction.enabled": false } });

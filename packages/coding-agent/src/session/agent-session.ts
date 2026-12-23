@@ -15547,6 +15547,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Start a fresh main-session transcript on `role`'s fast preference, as launch does, unless an explicit tier
+	 * option pins the family of `model`, the model it records. Returns whether the tier changed (and was recorded).
+	 */
+	#seedTranscriptRoleFast(role: string, model: Model | undefined): boolean {
+		const family = model ? serviceTierFamily(model) : undefined;
+		if (!this.#seedRoleFast || family === undefined || this.#explicitServiceTierFamilies.includes(family))
+			return false;
+		return this.#models.applyRoleFastMode(role, model);
+	}
+
+	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
@@ -15691,8 +15702,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const fallbackPrimary = this.#recovery.retryFallbackPrimary();
 			const carriedRole = fresh ? "default" : newSessionRole;
 			// Plan mode's model is transient: a transcript recording no model makes the mode reconciliation below
-			// restore the pre-plan selection, so it is neither recorded nor seeded.
-			const carriedModel = this.#planModeState?.enabled ? undefined : (fallbackPrimary ?? this.model);
+			// restore the pre-plan selection, which is recorded and seeded after it.
+			const planning = this.#planModeState?.enabled === true;
+			const carriedModel = planning ? undefined : (fallbackPrimary ?? this.model);
 			if (carriedModel)
 				this.sessionManager.appendModelChange(formatModelStringWithRouting(carriedModel), carriedRole);
 			if (fallbackPrimary && fallbackThinking)
@@ -15701,13 +15713,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					fallbackThinking.configuredThinkingLevel,
 				);
 			else this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
-			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
-			// explicit tier option pins the carried model's family. The preference goes to the carried model's
-			// family: a fallback still serving may run another family, which resume does not go back to.
-			const family = carriedModel ? serviceTierFamily(carriedModel) : undefined;
-			const seedRoleFast =
-				this.#seedRoleFast && family !== undefined && !this.#explicitServiceTierFamilies.includes(family);
-			if (!seedRoleFast || !this.#models.applyRoleFastMode(carriedRole, carriedModel)) {
+			// The preference goes to the carried model's family: a fallback still serving may run another family,
+			// which resume does not go back to.
+			if (!this.#seedTranscriptRoleFast(carriedRole, carriedModel)) {
 				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
 			}
 			this.#recordModelPreset();
@@ -15721,6 +15729,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			this.#reconnectToAgent(disconnectGeneration);
 			await this.#reconcileModeAfterTransition();
+			if (planning && !this.#planModeState?.enabled) {
+				// Leaving plan mode returned the pre-plan tiers, and recorded the pre-plan model only when it switched
+				// back to it: a session that planned on its own model still runs the role it carried in.
+				const restoredModel = this.#recovery.retryFallbackPrimary() ?? this.model;
+				let restoredRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true });
+				if (restoredModel && restoredRole === undefined) {
+					restoredRole = carriedRole;
+					this.sessionManager.appendModelChange(formatModelStringWithRouting(restoredModel), restoredRole);
+				}
+				if (restoredRole !== undefined) this.#seedTranscriptRoleFast(restoredRole, restoredModel);
+			}
 			// Drop the process-lifetime context-file cache so the rebuild re-reads
 			// AGENTS.md and friends from disk: the user may have edited them since
 			// the previous session started, and proposeHeadRefresh() re-runs
