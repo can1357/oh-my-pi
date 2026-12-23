@@ -1,6 +1,9 @@
 import type { Api, AssistantMessage, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { COPILOT_API_HEADERS } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { jsonResponse } from "./uai5";
+
+export { jsonResponse };
 
 /** One request seen by {@link captureFetch}. */
 export interface WireRequest {
@@ -8,10 +11,6 @@ export interface WireRequest {
 	headers: Headers;
 	init: RequestInit | undefined;
 	body: Record<string, unknown> | undefined;
-}
-
-export function jsonResponse(status: number, body: unknown): Response {
-	return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
 export const unauthorized = (): Response => jsonResponse(401, { error: { message: "Unauthorized" } });

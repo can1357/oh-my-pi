@@ -6,12 +6,12 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { useModeHarness } from "./helpers/ucodingagen28";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 const LOADER = "Loading the session history";
 const PICKER = "pick the point to continue from";
 
-const h = useModeHarness("pi-history-loader-", 32);
+const h = useModeHarness({ terminal: { columns: 120, rows: 32 }, settingsOverrides: { "git.enabled": false } });
 afterEach(() => vi.restoreAllMocks());
 
 /** Append `count` prompt/answer exchanges to the session's branch. */
