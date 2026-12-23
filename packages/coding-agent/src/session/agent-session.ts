@@ -5609,7 +5609,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	};
 
 	/**
-	 * Await only message persistence already in flight at call time.
+	 * Await every message save queued at call time. Custom and hook records have
+	 * no persistence key, so only the queue's tail covers them, not the keyed map.
 	 *
 	 * Focus attach uses this after subscribing to the target so a tool result
 	 * emitted during the focus blackout is present in the transcript rebuild.
@@ -5617,7 +5618,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * provider-backed compaction and must not block switching sessions.
 	 */
 	async settleInFlightMessagePersistence(): Promise<void> {
-		await Promise.allSettled(this.#pendingMessageEndPersistence.values());
+		await this.#messageEndPersistenceTail;
 	}
 
 	/**
