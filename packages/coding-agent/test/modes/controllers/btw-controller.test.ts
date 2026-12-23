@@ -1062,6 +1062,20 @@ describe("BtwController while working", () => {
 	/** A plain message as typed while main works. */
 	const said = (text: string): BtwSpanMessage => ({ question: text, draft: { text } });
 
+	/** A terminal whose scrollback holds the rows of the blocks added to `inHistory`; counts history replays. */
+	function terminalHistory(ctx: InteractiveModeContext) {
+		const inHistory = new Set<UiNode>();
+		const replayHistory = vi.fn();
+		ctx.shell.transcript.attach({
+			retired: node => inHistory.has(node),
+			contentInHistory: node => inHistory.has(node),
+			replayHistory,
+			redescribe: () => {},
+			renew: () => {},
+		});
+		return { inHistory, replayHistory };
+	}
+
 	/** A composer that records what is handed back to it, first in line first. */
 	function fakeComposer() {
 		let rich: RichText = [];
@@ -1596,6 +1610,68 @@ describe("BtwController while working", () => {
 		const fourth = transcriptCards(ctx, "fourth question")[0]!;
 		expect(fourth.split("\n")).toHaveLength(1);
 		expect(fourth).toContain("expand");
+	});
+
+	it("opens a settled card with the fold key in place while it is on screen, and by replaying history once its rows left for scrollback", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Still on the tests.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const { inHistory, replayHistory } = terminalHistory(ctx);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("how far along?"))).toBe(true);
+		await controller.flush();
+		await drain();
+		controller.endWorkingSpan("finished");
+		const placed = ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("how far along?"))!;
+		expect(isSettled(placed.node)).toBe(true);
+		expect(nodeText(placed.node)).not.toContain("Still on the tests.");
+
+		// Settled but still on screen: the terminal repaints it, nothing is replayed.
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(nodeText(placed.node)).toContain("Still on the tests.");
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(nodeText(placed.node)).not.toContain("Still on the tests.");
+		expect(replayHistory).not.toHaveBeenCalled();
+
+		// Its rows are in scrollback, where they cannot repaint: opening it replays history, once.
+		inHistory.add(placed.node);
+		expect(controller.handleFoldKey()).toBe(true);
+		expect(nodeText(placed.node)).toContain("Still on the tests.");
+		expect(replayHistory).toHaveBeenCalledTimes(1);
+	});
+
+	it("leaves a card that settled open in scrollback as it reads there when the run's end minimizes the others", async () => {
+		const first = Promise.withResolvers<TurnResult>();
+		let turns = 0;
+		const turn = vi.fn((_args: SpanTurnArgs) =>
+			turns++ === 0 ? first.promise : Promise.resolve(reply("Second answer.")),
+		);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const { inHistory, replayHistory } = terminalHistory(ctx);
+		const controller = track(new BtwController(ctx));
+
+		// A newer message places the first card while its answer still streams: it stays open to be read.
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		first.resolve(reply("First answer."));
+		await until(() => turn.mock.calls.length === 2);
+		await controller.flush();
+		await drain();
+		const firstCard = ctx.shell.transcript.blocks().find(block => nodeText(block.node).includes("first question"))!;
+		expect(isSettled(firstCard.node)).toBe(true);
+		expect(nodeText(firstCard.node)).toContain("First answer.");
+
+		// Main's output pushed it into scrollback; the run's end folds what it still can, without a replay.
+		inHistory.add(firstCard.node);
+		controller.endWorkingSpan("finished");
+		expect(replayHistory).not.toHaveBeenCalled();
+		expect(nodeText(firstCard.node)).toContain("First answer.");
+		const [second] = transcriptCards(ctx, "second question");
+		expect(second).not.toContain("Second answer.");
+		expect(second!.split("\n")).toHaveLength(1);
 	});
 
 	it("retires a settled held aside on handoff or dual-signal long-run staleness, and auto-folds unfocused /btw notes when main answers", async () => {

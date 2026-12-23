@@ -682,9 +682,18 @@ export class BtwController {
 		});
 	}
 
-	/** Applies a fold/expand change to either a mid-turn aside or a `/btw` note. */
+	/**
+	 * Applies a fold/expand change to either a mid-turn aside or a `/btw` note. A settled card whose rows already
+	 * reached terminal scrollback cannot repaint there: the transcript replays history for it.
+	 */
 	#setEntryFolded(entry: BtwAsideView | BtwNoteView, fold: boolean, userDriven: boolean): void {
-		entry.folded.set(fold);
+		const apply = (): boolean => {
+			const changed = entry.folded.peek() !== fold;
+			entry.folded.set(fold);
+			return changed;
+		};
+		if (entry.block) this.ctx.shell.transcript.redraw([entry.block], apply);
+		else apply();
 		if (userDriven) entry.userExpanded = !fold;
 		if ("record" in entry) {
 			// A folded note no longer takes the composer's drafts.
@@ -694,9 +703,14 @@ export class BtwController {
 		}
 	}
 
-	/** Minimizes a side entry unless the user explicitly reopened it. */
+	/**
+	 * Minimizes a side entry unless the user explicitly reopened it. A card whose rows already reached terminal
+	 * scrollback stays as it reads there: only the user's own fold key or click replays history.
+	 */
 	#autoFoldAside(entry: BtwAsideView | BtwNoteView): void {
-		if (!entry.userExpanded) this.#setEntryFolded(entry, true, false);
+		if (entry.userExpanded) return;
+		if (entry.block && this.ctx.shell.transcript.retired(entry.block)) return;
+		this.#setEntryFolded(entry, true, false);
 	}
 
 	/** Minimizes settled, unfocused `/btw` notes unless the user explicitly reopened them. */
