@@ -8,6 +8,7 @@ import type { Judge, JudgmentRequest, NoulAnswer } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createToolCommandHandler } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
@@ -1153,6 +1154,93 @@ describe("TTSR gate rules", () => {
 		const notices = events.filter(event => event.type === "notice");
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toMatchObject({ level: "warning", source: "ttsr" });
+	});
+
+	describe.skipIf(process.platform === "win32")("on the file a native Cursor frame changes", () => {
+		let cwd: string;
+		const guarded = () => Bun.file(path.join(cwd, "src/guarded.ts"));
+
+		beforeEach(async () => {
+			cwd = await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-cursor-"));
+			await Bun.write(path.join(cwd, "src/guarded.ts"), "keep");
+			await Bun.write(path.join(cwd, "other/guarded.ts"), "other");
+			await fs.symlink("src", path.join(cwd, "alias"));
+			await fs.symlink("src/guarded.ts", path.join(cwd, "link.ts"));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		/** Sends the frame that changes `file` past a gate on src/guarded.ts; the error it ends in, if any. */
+		const send = async (
+			frame: "delete" | "download",
+			file: string,
+			judge: Judge,
+			meanwhile?: () => Promise<void>,
+		) => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const rule = gateRule("no-write", { scope: ["tool:delete", "tool:write"], globs: ["src/guarded.ts"] });
+			const { coordinator } = setup([rule], judge, settings, [], cwd);
+			const handlers = new CursorExecHandlers({
+				cwd,
+				tools: new Map(),
+				getToolContext: () => ({ settings }) as AgentToolContext,
+				runToolGuard: async (tool, args) => {
+					const { refusal } = await coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+					await meanwhile?.();
+					return refusal;
+				},
+				mcpResources: {
+					serverNames: () => ["files"],
+					getServerResources: async () => undefined,
+					readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
+				},
+			});
+			if (frame === "delete") {
+				const result = await handlers.delete({ path: file, toolCallId: "call-1" });
+				return result.isError ? JSON.stringify(result.content) : undefined;
+			}
+			return handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath: file }).then(
+				() => undefined,
+				(error: Error) => error.message,
+			);
+		};
+
+		it.each(["delete", "download"] as const)(
+			"[gate-69] judges a %s through a linked directory on the file it changes",
+			async frame => {
+				expect(await send(frame, "alias/guarded.ts", fakeJudge({ [DELETES]: 1 }).judge)).toContain(
+					"no-write guidance",
+				);
+				expect(await guarded().text()).toBe("keep");
+				expect(await send(frame, "alias/guarded.ts", fakeJudge({ [DELETES]: 0 }).judge)).toBeUndefined();
+				expect(await guarded().exists()).toBe(frame === "download");
+			},
+		);
+
+		it.each(["delete", "download"] as const)(
+			"[gate-70] refuses a %s whose directory leads elsewhere since it was judged",
+			async frame => {
+				await fs.rm(path.join(cwd, "alias"));
+				await fs.symlink("other", path.join(cwd, "alias"));
+
+				const error = await send(frame, "alias/guarded.ts", fakeJudge({ [DELETES]: 1 }).judge, async () => {
+					await fs.rm(path.join(cwd, "alias"));
+					await fs.symlink("src", path.join(cwd, "alias"));
+				});
+
+				expect(error).toContain("which was not checked");
+				expect(await guarded().text()).toBe("keep");
+			},
+		);
+
+		it("[gate-71] does not ask about the file a deleted link leads to", async () => {
+			const { judge, requests } = fakeJudge({ [DELETES]: 1 });
+
+			expect(await send("delete", "link.ts", judge)).toBeUndefined();
+			expect(requests).toHaveLength(0);
+			expect(await guarded().text()).toBe("keep");
+			expect(await fs.readdir(cwd)).not.toContain("link.ts");
+		});
 	});
 
 	describe("on a file a write names", () => {

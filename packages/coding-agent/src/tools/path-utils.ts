@@ -476,6 +476,16 @@ export async function writeDestination(filePath: string): Promise<string | undef
 	return resolveEquivalentPath(reached, { throughMissing: true });
 }
 
+/**
+ * The entry a removal of the absolute `filePath` removes: the links of its directory followed, a link it names itself
+ * not. `undefined` when it cannot be told, as for {@link writeDestination}.
+ */
+export async function removalDestination(filePath: string): Promise<string | undefined> {
+	if (!(await isSymlink(filePath))) return writeDestination(filePath);
+	const directory = await writeDestination(path.dirname(filePath));
+	return directory === undefined ? undefined : path.join(directory, path.basename(filePath));
+}
+
 /** Whether the path itself is a symlink, without following it. */
 async function isSymlink(target: string): Promise<boolean> {
 	try {

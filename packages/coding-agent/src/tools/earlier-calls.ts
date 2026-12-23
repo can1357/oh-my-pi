@@ -62,16 +62,17 @@ export function findsTargets(tool: unknown): tool is TargetFindingTool {
 }
 
 /**
- * Refuses a write of `absolutePath` unless a guard judged the call on the file that path leads to now. Without
- * `judged` no guard did, and the call may write any file.
+ * Refuses a write of `absolutePath` unless a guard judged the call on the file that path leads to now, as
+ * `destination` finds it. Without `judged` no guard did, and the call may write any file.
  */
 export async function assertJudgedTarget(
 	judged: readonly EditTarget[] | undefined,
 	absolutePath: string,
 	displayPath: string,
+	destination: (filePath: string) => Promise<string | undefined> = writeDestination,
 ): Promise<void> {
 	if (!judged) return;
-	const canonical = await writeDestination(absolutePath);
+	const canonical = await destination(absolutePath);
 	if (
 		canonical !== undefined &&
 		judged.some(target => target.location === absolutePath && target.canonical === canonical)
