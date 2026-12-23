@@ -255,11 +255,12 @@ fn rgba_from_buffer(
 
 /// What the stream callbacks share with the loop waiting for a frame.
 struct Listener {
-	pw:     &'static PipeWire,
-	stream: *mut pipewire::Stream,
-	pixels: bool,
-	format: Option<VideoFormat>,
-	frame:  Option<CoreResult<CapturedFrame>>,
+	pw:       &'static PipeWire,
+	stream:   *mut pipewire::Stream,
+	pixels:   bool,
+	format:   Option<VideoFormat>,
+	frame:    Option<CoreResult<CapturedFrame>>,
+	deadline: Instant,
 }
 
 static STREAM_EVENTS: StreamEvents = StreamEvents::new(on_param_changed, on_process);
@@ -291,13 +292,18 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 	// SAFETY: `buffer` stays dequeued until it is queued back below.
 	if let Some(plane) = unsafe { pipewire::first_plane(buffer) } {
 		let format = listener.format.unwrap_or_default();
+		let deadline = listener.deadline;
 		listener.frame = Some(if format.width == 0 || format.height == 0 {
 			Err(DesktopError::capture_failed("PipeWire negotiated an empty frame"))
 		} else if listener.pixels {
 			plane
-				.with_memory(format, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
+				.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
 				.unwrap_or_else(|| {
-					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
+					Err(if Instant::now() >= deadline {
+						"PipeWire frame timed out".to_string()
+					} else {
+						"PipeWire frame buffer is not memory-mapped readable".to_string()
+					})
 				})
 				.map(|image| CapturedFrame {
 					received: Some(received),
@@ -471,15 +477,15 @@ fn grab_pipewire_frame(
 	pixels: bool,
 ) -> CoreResult<CapturedFrame> {
 	control::check()?;
+	let deadline = Instant::now() + FRAME_TIMEOUT;
 	let connection = Connection::open(
 		pw,
 		node,
 		fd,
 		pipewire::PW_STREAM_FLAG_AUTOCONNECT | pipewire::PW_STREAM_FLAG_MAP_BUFFERS,
-		|stream| Listener { pw, stream, pixels, format: None, frame: None },
+		|stream| Listener { pw, stream, pixels, format: None, frame: None, deadline },
 	)?;
 	let pw_loop = connection.pw_loop;
-	let deadline = Instant::now() + FRAME_TIMEOUT;
 	loop {
 		control::check()?;
 		// SAFETY: the callbacks run only inside `pipewire::iterate`, so nothing

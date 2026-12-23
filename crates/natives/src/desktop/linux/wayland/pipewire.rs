@@ -9,7 +9,7 @@ use std::{
 	mem::MaybeUninit,
 	ptr,
 	sync::LazyLock,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 /// Soname of the 0.3 client ABI, shared by every 0.3.x and 1.x release.
@@ -319,10 +319,42 @@ pub(super) struct Plane<'a> {
 // Linux uapi/linux/dma-buf.h. The fd stays owned by the dequeued buffer.
 const DMA_BUF_SYNC_READ: u64 = 1;
 const DMA_BUF_SYNC_END: u64 = 1 << 2;
+/// How many times a transient `DMA_BUF_IOCTL_SYNC` failure is retried.
+const DMA_BUF_SYNC_ATTEMPTS: usize = 8;
+
+/// Waits until the buffer's implicit producer fences have signaled for CPU
+/// reads, no later than `deadline`. `DMA_BUF_IOCTL_SYNC` itself would
+/// otherwise wait on them without a timeout inside the capture loop.
+fn dma_buf_ready(fd: c_int, deadline: Instant) -> Option<()> {
+	loop {
+		let remaining = deadline.saturating_duration_since(Instant::now());
+		if remaining.is_zero() {
+			return None;
+		}
+		let timeout = i32::try_from(remaining.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX);
+		let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+		// SAFETY: poll reads the single valid pollfd for the duration of the
+		// call.
+		let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+		if ready == 0 {
+			continue;
+		}
+		if ready < 0 {
+			if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+				continue;
+			}
+			return None;
+		}
+		if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+			return None;
+		}
+		return (poll.revents & libc::POLLIN != 0).then_some(());
+	}
+}
 
 fn dma_buf_sync(fd: c_int, flags: u64) -> Option<()> {
 	let request = libc::_IOW::<u64>(b'b' as u32, 0);
-	loop {
+	for _ in 0..DMA_BUF_SYNC_ATTEMPTS {
 		// SAFETY: DMA_BUF_IOCTL_SYNC takes a pointer to a single u64 of flags.
 		if unsafe { libc::ioctl(fd, request, &flags) } == 0 {
 			return Some(());
@@ -332,6 +364,7 @@ fn dma_buf_sync(fd: c_int, flags: u64) -> Option<()> {
 			return None;
 		}
 	}
+	None
 }
 
 impl Plane<'_> {
@@ -340,6 +373,7 @@ impl Plane<'_> {
 	pub(super) fn with_memory<T>(
 		&self,
 		format: VideoFormat,
+		deadline: Instant,
 		read: impl FnOnce(SpaChunk, &[u8]) -> T,
 	) -> Option<T> {
 		let data = self.data;
@@ -384,6 +418,9 @@ impl Plane<'_> {
 		let offset = u64::from(data.mapoffset);
 		if offset + len as u64 > u64::try_from(stat.st_size).ok()? {
 			return None; // mmap can succeed past EOF, then fault on access.
+		}
+		if dma_buf {
+			dma_buf_ready(fd, deadline)?;
 		}
 		// SAFETY: the dequeued buffer stays live until requeued. The mapping
 		// covers only its in-file extent and is read inside the CPU access span.
@@ -612,6 +649,7 @@ mod tests {
 	fn plane_reads_only_a_proven_mapping() {
 		use std::{io::Write, os::fd::AsRawFd};
 
+		let deadline = Instant::now() + Duration::from_secs(1);
 		let mut file = tempfile::tempfile().unwrap();
 		file.write_all(b"prefixframe").unwrap();
 		let chunk = SpaChunk { offset: 0, size: 5, stride: 5, flags: 0 };
@@ -627,7 +665,8 @@ mod tests {
 			chunk:     &chunk,
 		};
 		let pixels = |data: &SpaData| {
-			Plane { data, chunk }.with_memory(VideoFormat::default(), |_, bytes| bytes.to_vec())
+			Plane { data, chunk }
+				.with_memory(VideoFormat::default(), deadline, |_, bytes| bytes.to_vec())
 		};
 		assert_eq!(pixels(&data).as_deref(), Some(&b"frame"[..]));
 		data.flags = SPA_DATA_FLAG_READABLE;
@@ -648,11 +687,12 @@ mod tests {
 	}
 
 	#[test]
-	fn enum_format_matches_the_pipewire_builder() {
+	fn enum_format_offers_match_the_pipewire_builder() {
 		// pipewire-rs 0.9.2's PodSerializer and libspa's
 		// spa_pod_builder_add_object both produce these bytes for the same
-		// object.
-		let expected = hex(concat!(
+		// objects. The DMA-BUF offer repeats the shared-memory object with the
+		// mandatory linear modifier Niri requires.
+		let shm = hex(concat!(
 			"b00000000f000000030004000300000001000000000000000400000003000000",
 			"0200000000000000020000000000000004000000030000000100000000000000",
 			"01000200000000002c0000001300000003000000000000000400000003000000",
@@ -660,9 +700,41 @@ mod tests {
 			"030002000000000028000000130000000100000000000000080000000a000000",
 			"800700003804000001000000010000000040000000400000",
 		));
-		let [shm, _] = enum_formats();
-		let encoded: Vec<u8> = shm.iter().flat_map(|word| word.to_ne_bytes()).collect();
-		assert_eq!(encoded, expected);
+		let linear = hex(concat!(
+			"c80000000f0000000300040003000000010000000000000004000000030000000200",
+			"00000000000002000000000000000400000003000000010000000000000001000200",
+			"000000002c0000001300000003000000000000000400000003000000080000000800",
+			"00000c000000070000000b0000000f00000010000000000000000300020000000000",
+			"28000000130000000100000000000000080000000a00000080070000380400000100",
+			"00000100000000400000004000000200020008000000080000000500000000000000",
+			"00000000",
+		));
+		let offers = enum_formats();
+		let encode =
+			|pod: &[u32]| -> Vec<u8> { pod.iter().flat_map(|word| word.to_ne_bytes()).collect() };
+		assert_eq!(encode(&offers[0]), shm);
+		assert_eq!(encode(&offers[1]), linear);
+	}
+
+	#[test]
+	fn dma_buf_waits_for_readiness_until_the_deadline() {
+		use std::{
+			io::Write,
+			os::{fd::AsRawFd, unix::net::UnixStream},
+		};
+
+		let (reader, mut writer) = UnixStream::pair().unwrap();
+		let fd = reader.as_raw_fd();
+		let expired = Instant::now() - Duration::from_millis(1);
+		assert_eq!(dma_buf_ready(fd, expired), None);
+
+		let deadline = Instant::now() + Duration::from_millis(20);
+		assert_eq!(dma_buf_ready(fd, deadline), None);
+		assert!(Instant::now() >= deadline);
+
+		writer.write_all(b"x").unwrap();
+		assert_eq!(dma_buf_ready(fd, Instant::now() + Duration::from_secs(1)), Some(()));
+		assert_eq!(dma_buf_ready(-1, Instant::now() + Duration::from_secs(1)), None);
 	}
 
 	#[test]
@@ -683,6 +755,7 @@ mod tests {
 	fn dma_buf_does_not_fall_back_to_an_unverified_pointer() {
 		use std::os::fd::AsRawFd;
 
+		let deadline = Instant::now() + Duration::from_secs(1);
 		let file = tempfile::tempfile().unwrap();
 		file.set_len(4096).unwrap();
 		let chunk = SpaChunk { offset: 0, size: 1, stride: 4, flags: 0 };
@@ -701,12 +774,18 @@ mod tests {
 				VideoFormat { format: PixelFormat::Bgrx as u32, width: 1, height: 1, linear_dma_buf };
 			// A regular file cannot satisfy DMA_BUF_IOCTL_SYNC, even if mmap
 			// works.
-			assert_eq!(plane.with_memory(format, |_, bytes| bytes[0]), None);
+			assert_eq!(plane.with_memory(format, deadline, |_, bytes| bytes[0]), None);
 		}
 	}
 
 	#[test]
 	fn only_fixed_linear_modifiers_are_cpu_readable() {
+		let [_, linear_offer] = enum_formats();
+		assert_eq!(
+			&linear_offer[linear_offer.len() - 6..],
+			[SPA_FORMAT_VIDEO_MODIFIER, SPA_POD_PROP_FLAG_MANDATORY, 8, SPA_TYPE_LONG, 0, 0,]
+				.as_slice()
+		);
 		let mut pod = vec![0, SPA_TYPE_OBJECT, SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT];
 		push_property(&mut pod, SPA_FORMAT_VIDEO_FORMAT, &[4, SPA_TYPE_ID, PixelFormat::Bgrx as u32]);
 		push_property(&mut pod, SPA_FORMAT_VIDEO_SIZE, &[8, SPA_TYPE_RECTANGLE, 3392, 2400]);
@@ -717,7 +796,9 @@ mod tests {
 			let bytes: Vec<_> = params.iter().flat_map(|n| n.to_ne_bytes()).collect();
 			parse_video_format(&bytes)
 		};
-		let linear = parse(&[8, SPA_TYPE_LONG, 0, 0]).unwrap();
+		let offered = &linear_offer[linear_offer.len() - 4..];
+		assert_eq!(offered, [8, SPA_TYPE_LONG, 0, 0].as_slice());
+		let linear = parse(offered).unwrap();
 		assert!(linear.linear_dma_buf);
 		assert_eq!(parse(&choice(SPA_CHOICE_NONE, SPA_TYPE_LONG, 8, &[0, 0])), Some(linear));
 		assert_eq!(parse(&[8, SPA_TYPE_LONG, 1, 0]), None);
