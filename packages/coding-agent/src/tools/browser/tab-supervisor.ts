@@ -25,6 +25,7 @@ import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "../tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
+import { endpointRedactor } from "./cdp-url";
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
 import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
@@ -40,7 +41,6 @@ import {
 import { stopSharedBrowserIfUnreachable } from "./shared-daemon";
 import {
 	acquireBrowser,
-	endpointRedactor,
 	type BrowserHandle,
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
@@ -3578,7 +3578,10 @@ async function initializeTabWorker(
 ): Promise<ReadyInfo> {
 	const redact =
 		browser && "browser" in browser && (browser.cloud || browser.kind.kind === "connected")
-			? endpointRedactor([browser.cdpUrl, browser.wsEndpoint, payload.browserWSEndpoint], browser.cloud)
+			? endpointRedactor([browser.cdpUrl, browser.wsEndpoint, payload.browserWSEndpoint], {
+					cloud: browser.cloud,
+					endpointsOnly: true,
+				})
 			: undefined;
 	// Derive both phase budgets from the remaining caller budget so a
 	// retried attempt (inline fallback) cannot outlive the caller's timeout.

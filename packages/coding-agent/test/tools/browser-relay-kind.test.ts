@@ -143,7 +143,7 @@ describe("browser prelude relay guidance", () => {
 				settings: { "browser.cdpUrl": "http://user:pw@127.0.0.1:9333/?token=s3cret" },
 				env: {},
 				kind: "connected",
-				says: "open in the browser at `browser.cdpUrl` (http://127.0.0.1:9333/?token=%5Bredacted%5D) instead",
+				says: "open in the browser at `browser.cdpUrl` (http://127.0.0.1:9333) instead",
 			},
 			{
 				settings: {},

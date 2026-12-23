@@ -280,17 +280,6 @@ export async function loadPuppeteerInWorker(safeDir: string): Promise<typeof Pup
 	return loaded;
 }
 
-/** A refused CDP websocket upgrade. `endpoint` is the URL the message names, which discovery may have supplied. */
-export class CdpUpgradeError extends Error {
-	constructor(
-		readonly endpoint: string,
-		failure: Error,
-	) {
-		super(`WebSocket connection to '${endpoint}' failed: ${failure.message}`, { cause: failure });
-		this.name = "CdpUpgradeError";
-	}
-}
-
 /** Normalize transport event rejections before they cross browser or worker boundaries. */
 export async function connectPuppeteer(puppeteer: typeof Puppeteer, options: ConnectOptions): Promise<Browser> {
 	try {
@@ -309,7 +298,8 @@ export async function connectPuppeteer(puppeteer: typeof Puppeteer, options: Con
 				options.browserWSEndpoint ??
 				(options.browserURL && (await debuggerEndpointOf(options.browserURL))) ??
 				options.browserURL;
-			if (endpoint) throw new CdpUpgradeError(endpoint, failure);
+			if (endpoint)
+				throw new Error(`WebSocket connection to '${endpoint}' failed: ${failure.message}`, { cause: failure });
 		}
 		throw failure;
 	}

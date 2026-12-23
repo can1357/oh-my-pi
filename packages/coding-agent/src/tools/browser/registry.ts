@@ -4,7 +4,6 @@ import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { Subprocess } from "bun";
 import type { Browser, ConnectOptions } from "puppeteer-core";
 import { ToolAbortError, ToolError } from "../tool-errors";
-import { redactUrlForLog } from "../../utils/redact-url";
 import { shortenPath } from "../../utils/render-utils";
 import {
 	buildSpawnArgs,
@@ -16,6 +15,7 @@ import {
 	ownedChromiumProfile,
 	waitForCdp,
 } from "./attach";
+import { displayCdpUrl, endpointRedactor } from "./cdp-url";
 import {
 	type CloudBrowserProviderId,
 	type CloudBrowserSession,
@@ -27,7 +27,6 @@ import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
 	BROWSER_PROTOCOL_TIMEOUT_MS,
-	CdpUpgradeError,
 	closeLaunchedBrowser,
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
@@ -344,14 +343,6 @@ export function normalizeConnectedCdpUrl(rawCdpUrl: string): string {
 }
 
 /**
- * A connected endpoint as tool output shows it: normalized, without userinfo, and with credential-like query
- * parameters (a hosted browser's API key) redacted.
- */
-export function displayCdpUrl(cdpUrl: string): string {
-	return normalizeConnectedCdpUrl(redactUrlForLog(cdpUrl));
-}
-
-/**
  * Attach to a browser websocket directly: it may serve no HTTP discovery (`/json/version`) to poll or resolve it through,
  * as with Chrome's and Edge's built-in remote debugging, whose handshake waits until the user allows the connection.
  * An abort stops waiting and drops a connection that completes later. A refused or failed handshake names the
@@ -370,7 +361,7 @@ async function connectCdpWebSocket(cdpUrl: string, signal?: AbortSignal): Promis
 			throw new ToolAbortError("Browser open aborted");
 		}
 		const shown = displayCdpUrl(cdpUrl);
-		const reason = errorMessage(err).replaceAll(cdpUrl, shown);
+		const reason = endpointRedactor([cdpUrl])(errorMessage(err));
 		throw new ToolError(`Cannot attach to the CDP browser websocket ${shown}: ${reason}`);
 	}
 }
@@ -406,31 +397,9 @@ async function openCloudHandle(
 	} catch (err) {
 		await cloud.release();
 		if (err instanceof ToolAbortError) throw err;
-		// An HTTP discovery endpoint answers with a websocket URL of its own, which can carry a token too.
-		const redact = endpointRedactor([cloud.cdpUrl, err instanceof CdpUpgradeError ? err.endpoint : undefined], cloud);
+		const redact = endpointRedactor([cloud.cdpUrl], { cloud });
 		throw new ToolError(`Cannot attach to the ${cloud.label} cloud browser: ${redact(errorMessage(err))}`);
 	}
-}
-
-/**
- * Replaces the CDP URLs `endpoints`, which can carry a credential, in text to show: each with its {@link displayCdpUrl},
- * or, for a `cloud` session (whose URL carries its token anywhere), both forms with the session's name.
- */
-export function endpointRedactor(
-	endpoints: readonly (string | undefined)[],
-	cloud?: CloudBrowserSession,
-): (text: string) => string {
-	const session = cloud && `${cloud.label} session ${cloud.id}`;
-	const shown = new Map<string, string>();
-	for (const url of endpoints) {
-		if (!url) continue;
-		const display = displayCdpUrl(url);
-		shown.set(url, session ?? display);
-		if (session) shown.set(display, session);
-	}
-	// The longest first, so a URL is never left half replaced by a shorter one it contains.
-	const replacements = [...shown].sort(([a], [b]) => b.length - a.length);
-	return text => replacements.reduce((redacted, [url, name]) => redacted.replaceAll(url, name), text);
 }
 
 /** Connect puppeteer to a CDP endpoint with omp's protocol timeout and no viewport override. */
@@ -610,10 +579,11 @@ async function openBrowserHandle(
 			try {
 				return puppeteerHandle(kind, await connectCdpEndpoint(cdpUrl, opts.signal), { cdpUrl });
 			} catch (err) {
-				if (!(err instanceof CdpUpgradeError)) throw err;
-				// The websocket URL an HTTP endpoint advertises can carry an API key, as a given one can.
+				// Everything omp throws itself already shows the endpoint without its credentials; puppeteer's errors quote it,
+				// and the websocket URL an HTTP endpoint advertises, in full.
+				if (err instanceof ToolError || err instanceof ToolAbortError) throw err;
 				throw new ToolError(
-					`Cannot attach to the CDP endpoint ${displayCdpUrl(cdpUrl)}: ${endpointRedactor([err.endpoint])(err.message)}`,
+					`Cannot attach to the CDP endpoint ${displayCdpUrl(cdpUrl)}: ${endpointRedactor([cdpUrl])(errorMessage(err))}`,
 				);
 			}
 		}

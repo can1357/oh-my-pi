@@ -124,54 +124,113 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("connected mode with a browser websocket", 
 		}
 	}, 30_000);
 
-	it("names the endpoint, without its API key, when the websocket upgrade is refused", async () => {
-		using server = startWebSocketOnlyServer(headless().wsEndpoint, { accept: 0 });
-		const app = `ws://127.0.0.1:${server.port}/devtools/browser/x?apiKey=sk-secret-value`;
-		const failure = await acquireBrowser({ kind: "connected", cdpUrl: app }, { cwd: process.cwd() }).catch(
-			(error: unknown) => error,
-		);
-		expect(failure).toBeInstanceOf(Error);
-		const message = (failure as Error).message;
-		expect(message).toContain(
-			`Cannot attach to the CDP browser websocket ws://127.0.0.1:${server.port}/devtools/browser/x`,
-		);
-		expect(message).not.toContain("sk-secret-value");
+	it("names the endpoint of an open tab without its token", async () => {
+		using server = startWebSocketOnlyServer(headless().wsEndpoint);
+		const app = `ws://127.0.0.1:${server.port}/devtools/browser/path-s3cret?jwt=query-s3cret`;
+		const tool = session();
+		const prelude = createBrowserPrelude(tool);
+		try {
+			const opened = await prelude.invoke(
+				{ action: "open", name: "ws-token", timeout: 20, app },
+				{ session: tool, toolCallId: "ws-token" },
+			);
+			const shown = JSON.stringify(opened);
+			expect(shown).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+			expect(shown).not.toContain("s3cret");
+		} finally {
+			await prelude.invoke({ action: "close", name: "ws-token" }, { session: tool, toolCallId: "ws-token-close" });
+		}
 	}, 30_000);
 
 	it("names the endpoint, without its API key, when only the tab worker's connection is refused", async () => {
 		// A host at its connection limit: omp's own connection is accepted, the tab worker's is not.
 		using server = startWebSocketOnlyServer(headless().wsEndpoint, { accept: 1 });
-		const app = `ws://127.0.0.1:${server.port}/devtools/browser/x?apiKey=sk-secret-value`;
+		const app = `ws://127.0.0.1:${server.port}/devtools/browser/path-s3cret?jwt=query-s3cret`;
 		const tool = session();
 		const failure = await createBrowserPrelude(tool)
 			.invoke({ action: "open", name: "ws-tab-refused", timeout: 20, app }, { session: tool, toolCallId: "tab" })
 			.catch((error: unknown) => error);
 		expect(failure).toBeInstanceOf(Error);
 		const message = (failure as Error).message;
-		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser/x`);
-		expect(message).not.toContain("sk-secret-value");
+		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).not.toContain("s3cret");
 	}, 30_000);
 });
 
-it("keeps the API key of a discovered websocket out of a refused attach", async () => {
-	using server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		fetch(req) {
-			const { host, pathname } = new URL(req.url);
-			if (pathname !== "/json/version") return new Response("no", { status: 403 });
-			return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/x?apiKey=sk-secret-value` });
-		},
-	});
-	const cdpUrl = `http://127.0.0.1:${server.port}`;
+async function attachFailure(cdpUrl: string): Promise<string> {
 	const failure = await acquireBrowser({ kind: "connected", cdpUrl }, { cwd: process.cwd() }).catch(
 		(error: unknown) => error,
 	);
-	expect(failure).toBeInstanceOf(Error);
-	const message = (failure as Error).message;
-	expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser/x`);
-	expect(message).not.toContain("sk-secret-value");
-}, 30_000);
+	if (!(failure instanceof Error)) throw new Error("Expected the attach to fail");
+	return failure.message;
+}
+
+describe("a failed attach names the endpoint without its credentials", () => {
+	// The vendors' documented URL forms, on a local server that refuses the websocket.
+	it.each([
+		["Steel", "/?sessionId=s1&token=s3cret"],
+		["Browserbase", "/?sessionId=s1&apiKey=s3cret"],
+		["Browserbase signing key", "/?signingKey=s3cret"],
+		["Kernel", "/browser/cdp?jwt=s3cret"],
+		["Browser Use", "/?apiKey=s3cret&proxyCountryCode=us"],
+		["a token in the path", "/s3cret/devtools/browser/s3cret"],
+		["a token in the fragment", "/devtools/browser#s3cret"],
+		["a token that URL parsing re-encodes", `/browser/cdp?jwt=s3cret|"s3cret`],
+	])("%s", async (_form, suffix) => {
+		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		const message = await attachFailure(`ws://127.0.0.1:${server.port}${suffix}`);
+		expect(message).toContain(`ws://127.0.0.1:${server.port}`);
+		expect(message).not.toContain("s3cret");
+	});
+
+	it("userinfo", async () => {
+		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		const message = await attachFailure(`ws://user:s3cret@127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).not.toContain("s3cret");
+	});
+
+	it("the websocket URL that HTTP discovery answered with", async () => {
+		using server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(req) {
+				const { host, pathname } = new URL(req.url);
+				if (pathname !== "/json/version") return new Response("no", { status: 403 });
+				return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/s3cret?jwt=s3cret` });
+			},
+		});
+		const message = await attachFailure(`http://127.0.0.1:${server.port}`);
+		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser`);
+		expect(message).not.toContain("s3cret");
+	});
+
+	it("an HTTP discovery endpoint that never answers, or answers with something other than JSON", async () => {
+		using refusing = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		using garbled = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("not json") });
+		const messages = await Promise.all([
+			attachFailure(`http://127.0.0.1:${refusing.port}/?jwt=s3cret`),
+			attachFailure(`http://127.0.0.1:${garbled.port}/s3cret?jwt=s3cret`),
+		]);
+		expect(messages[0]).toContain(`http://127.0.0.1:${refusing.port}`);
+		expect(messages[1]).toContain(`http://127.0.0.1:${garbled.port}`);
+		expect(messages.join("\n")).not.toContain("s3cret");
+	}, 15_000);
+
+	it("an HTTP discovery endpoint whose pages cannot be listed", async () => {
+		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		const tool = session();
+		const failure = await createBrowserPrelude(tool)
+			.invoke(
+				{ action: "targets", timeout: 5, app: `http://127.0.0.1:${server.port}/?jwt=s3cret` },
+				{ session: tool, toolCallId: "targets-refused" },
+			)
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain(`http://127.0.0.1:${server.port}`);
+		expect((failure as Error).message).not.toContain("s3cret");
+	});
+});
 
 describe("connected mode waiting on a browser websocket", () => {
 	it("stops waiting when the open is aborted, as while the user has not allowed the connection yet", async () => {

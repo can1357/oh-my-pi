@@ -7,11 +7,11 @@ import x11Guidance from "../../prompts/system/browser-x11.md" with { type: "text
 import browserCoreDescription from "../../prompts/tools/browser-core.md" with { type: "text" };
 import browserDescription from "../../prompts/tools/browser.md" with { type: "text" };
 import type { ToolSession } from "../../sdk";
-import { redactUrlForLog } from "../../utils/redact-url";
 import { isActEnabled } from "../act/decide";
 import { withPreludeArguments } from "../prelude-arguments";
 import browserJavascript from "./prelude.js" with { type: "text" };
 import browserPython from "./prelude.py" with { type: "text" };
+import { displayCdpUrl } from "./cdp-url";
 import { cloudProviderLabel } from "./cloud";
 import type { BrowserKind } from "./registry";
 import { isLoopbackRelayUrl } from "./relay/kind";
@@ -79,8 +79,8 @@ export function createBrowserPreludeDefinition(
 				guidance.block("relay").append(
 					prompt.fragment(relayGuidance, {
 						only: mode.mode === "only",
-						// The block reaches the model provider: never echo userinfo or token params.
-						cdpUrl: fallback?.kind === "connected" ? redactUrlForLog(fallback.cdpUrl) : undefined,
+						// The block reaches the model provider: never echo the endpoint's credentials.
+						cdpUrl: fallback?.kind === "connected" ? displayCdpUrl(fallback.cdpUrl) : undefined,
 						cloud: fallback?.kind === "cloud" ? cloudProviderLabel(fallback.provider) : undefined,
 						cloudProfile: fallback?.kind === "cloud" && fallback.profile !== undefined,
 						tern: fallback?.kind === "tern",
