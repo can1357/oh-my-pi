@@ -316,25 +316,30 @@ describe("ModelHub", () => {
 		expect(shown().actions!.some(action => action.label === "Add to cycle")).toBe(true);
 	});
 
-	describe("frontier chart in the native preview", () => {
+	describe("native preview", () => {
 		const scored = (provider: string, id: string, int: number, price: number): Model => ({
 			...makeModel(provider, id),
 			int,
 			cost: { input: price, output: price, cacheRead: 0, cacheWrite: 0 },
 		});
 		/** The hub over `models` in a native shell `cols` wide, `prov/smart-one` holding the default role. */
-		const open = async (models: Model[], cols: number) => {
+		const open = async (
+			models: Model[],
+			cols: number,
+			registry: RegistryOverrides = {},
+			settings: Record<string, unknown> = { modelRoles: { default: "prov/smart-one" } },
+		) => {
 			const ui = await nativeShell(undefined, { cols });
 			const ctx = {
 				shell: ui.shell,
 				session: {
 					model: models[0],
-					modelRegistry: makeRegistry(() => models),
+					modelRegistry: makeRegistry(() => models, registry),
 					scopedModels: [],
 					effectiveServiceTier: () => undefined,
 					refreshScopedModels: async () => {},
 				},
-				settings: Settings.isolated({ modelRoles: { default: "prov/smart-one" } }),
+				settings: Settings.isolated(settings),
 				showStatus: () => {},
 				showError: (message: string) => {
 					throw new Error(message);
@@ -376,6 +381,53 @@ describe("ModelHub", () => {
 			expect(point.id).toBe("prov/smart-one");
 			ui.send({ ev: "select", sf: ui.sf, id: chart.id, item: point.id });
 			expect(ui.node("picker").p.selected).toBe("prov-b/smart-one");
+		});
+
+		const landedRole = { modelRoles: { default: "test/landed" } };
+		const landedFallback = {
+			modelRoles: { default: "test/chat-model" },
+			"retry.fallbackChains": { default: ["test/landed"] },
+		};
+		test.each([
+			{ shown: "role model", signedIn: true, settings: landedRole, item: "role:default" },
+			{ shown: "signed-out role model", signedIn: false, settings: landedRole, item: "role:default" },
+			{ shown: "signed-out fallback", signedIn: false, settings: landedFallback, item: "fallback:default:0" },
+		])("a $shown discovered while on Roles shows its dated plan-rate change when it takes effect", async row => {
+			const now = Date.UTC(2027, 0, 1);
+			const change = Date.UTC(2027, 0, 15);
+			const landed: Model = {
+				...makeModel("test", "landed"),
+				planRate: { rate: 2, changes: [{ effectiveFrom: change, rate: 1 }] },
+			};
+			let catalog = [CHAT];
+			const refresh = Promise.withResolvers<boolean>();
+			await using ui = await open(
+				[CHAT],
+				160,
+				{
+					refreshIfStale: () => refresh.promise,
+					getAll: () => catalog,
+					getAvailable: () => (row.signedIn ? catalog : [CHAT]),
+				},
+				row.settings,
+			);
+			const preview = () => JSON.stringify(ui.tree(ui.node("picker").id));
+			ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: "scope", value: "roles" });
+			ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: row.item });
+			// The shell starts and stops on real timers.
+			vi.useFakeTimers({ now });
+			try {
+				catalog = [CHAT, landed];
+				refresh.resolve(true);
+				for (let i = 0; i < 10; i++) await Promise.resolve();
+				expect(preview()).toContain("2× (1× from 2027-01-15)");
+
+				vi.advanceTimersByTime(change - now);
+				expect(preview()).toContain("1×");
+				expect(preview()).not.toContain("2×");
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 	});
 

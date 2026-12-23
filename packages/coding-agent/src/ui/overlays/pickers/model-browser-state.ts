@@ -267,10 +267,11 @@ export interface ModelBrowserOptions {
 	/** Host empty-state text (provider discovery status), with its indent. */
 	readonly emptyText?: () => string | undefined;
 	/**
-	 * Rows besides the listed ones whose dated price changes wake the browser: a host counting the query's
-	 * matches over them (the hub's catalog-wide scope counts) recounts in {@link ModelBrowserState.onPriceChange}.
+	 * Models besides the listed ones whose dated price changes wake the browser: a host showing their price or
+	 * counting the query's matches over them (the hub's role previews and catalog-wide scope counts) updates in
+	 * {@link ModelBrowserState.onPriceChange}. Read when the rows are set and on {@link ModelBrowserState.watchPrices}.
 	 */
-	readonly watchedItems?: () => readonly ModelBrowserItem[];
+	readonly watchedModels?: () => Iterable<Model>;
 	/** Search text when the field also contains picker-specific syntax. */
 	readonly searchQuery?: (query: string) => string;
 }
@@ -306,10 +307,10 @@ export class ModelBrowserState {
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
-	readonly #watchedItems: (() => readonly ModelBrowserItem[]) | undefined;
+	readonly #watchedModels: (() => Iterable<Model>) | undefined;
 	/** Bumped when a dated price change takes effect: every price fact a view shows is read again. */
 	readonly #priceEpoch = signal(0);
-	/** The timer waking at the earliest pending dated price change of a listed or watched row. */
+	/** The timer waking at the earliest pending dated price change of a listed or watched model. */
 	#priceTimer: { at: number; timer: Timer } | undefined;
 	/** The host closed the list: rows a late catalog load sets arm no timer. */
 	#disposed = false;
@@ -338,7 +339,7 @@ export class ModelBrowserState {
 		const tokens = options.currentContextTokens ?? 0;
 		this.#contextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#emptyText = options.emptyText;
-		this.#watchedItems = options.watchedItems;
+		this.#watchedModels = options.watchedModels;
 		this.#searchQuery = options.searchQuery;
 		this.#syncAffinity();
 	}
@@ -357,12 +358,32 @@ export class ModelBrowserState {
 		batch(() => {
 			const key = this.selected()?.selector;
 			this.#items.set(this.#withSeparator(items));
-			this.#armPriceClock();
+			this.watchPrices();
 			this.#refilter(key);
 			this.onSelectionChange?.(this.selected());
 			if (key) this.selectSelector(key);
 			this.#clampWindow();
 		});
+	}
+
+	/**
+	 * Wake at the earliest pending dated price change among the listed and watched models (none: no timer).
+	 * Hosts call it when the watched models changed without {@link setItems}.
+	 */
+	watchPrices(): void {
+		if (this.#disposed) return;
+		let next = Number.POSITIVE_INFINITY;
+		for (const row of this.#items.peek()) if (!isSeparator(row)) next = Math.min(next, nextPriceChange(row.model));
+		for (const model of this.#watchedModels?.() ?? []) next = Math.min(next, nextPriceChange(model));
+		const armed = this.#priceTimer;
+		if (armed?.at === next) return;
+		clearTimeout(armed?.timer);
+		this.#priceTimer = undefined;
+		if (next === Number.POSITIVE_INFINITY) return;
+		// A change further out than a timer reaches wakes early and arms again.
+		const timer = setTimeout(() => this.#onPriceDeadline(next), Math.min(next - Date.now(), MAX_TIMER_MS));
+		timer.unref();
+		this.#priceTimer = { at: next, timer };
 	}
 
 	setRoles(roles: RoleAssignments): void {
@@ -1043,23 +1064,6 @@ export class ModelBrowserState {
 		return ranges.length > 0 ? ranges : undefined;
 	}
 
-	/** Wake at the earliest pending dated price change among the listed and watched rows (none: no timer). */
-	#armPriceClock(): void {
-		if (this.#disposed) return;
-		let next = Number.POSITIVE_INFINITY;
-		for (const row of this.#items.peek()) if (!isSeparator(row)) next = Math.min(next, nextPriceChange(row.model));
-		for (const item of this.#watchedItems?.() ?? []) next = Math.min(next, nextPriceChange(item.model));
-		const armed = this.#priceTimer;
-		if (armed?.at === next) return;
-		clearTimeout(armed?.timer);
-		this.#priceTimer = undefined;
-		if (next === Number.POSITIVE_INFINITY) return;
-		// A change further out than a timer reaches wakes early and arms again.
-		const timer = setTimeout(() => this.#onPriceDeadline(next), Math.min(next - Date.now(), MAX_TIMER_MS));
-		timer.unref();
-		this.#priceTimer = { at: next, timer };
-	}
-
 	/**
 	 * A dated price change took effect: re-rank a live query, so the `free` search word follows the price in
 	 * force (the selection stays on its model when still listed), re-read every price fact, and tell the host.
@@ -1086,7 +1090,7 @@ export class ModelBrowserState {
 			});
 			this.onPriceChange?.();
 		}
-		this.#armPriceClock();
+		this.watchPrices();
 	}
 
 	#syncAffinity(): void {
