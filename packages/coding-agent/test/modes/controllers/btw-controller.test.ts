@@ -89,7 +89,7 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): Session {
 			/** A `btw → main` message reaches the same `prompt` mock, its type in the options. */
 			promptCustomMessage(
 				this: { prompt?: (text: unknown, options?: object) => Promise<boolean>; isStreaming?: boolean },
-				message: { customType: string; content: unknown; display: boolean },
+				message: { customType: string; content: unknown; display: boolean; details?: unknown },
 				options?: { onPromptQueued?: (queued: readonly object[]) => void; onPromptAdmitted?: () => void },
 			) {
 				// As the session does: while main runs, the message object lands on its queue right before admission.
@@ -104,6 +104,7 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): Session {
 						onPromptAdmitted,
 						customType: message.customType,
 						display: message.display,
+						details: message.details,
 					}) ?? Promise.resolve(true)
 				);
 			},
@@ -987,6 +988,10 @@ describe("BtwController while working", () => {
 		await until(() => prompt.mock.calls.length === 1);
 		// Steered before the answer finished streaming.
 		expect(prompt.mock.calls[0]![0]).toBe("Also add the new arrivals to the homepage.");
+		// The side model wrote the block and nobody confirmed it: only the typed words are the user's request.
+		expect(prompt.mock.calls[0]![1]).toMatchObject({
+			details: { request: "also add new arrivals to the homepage" },
+		});
 		args.onTextDelta?.(" Passed on.");
 		first.resolve(reply(`${block} Passed on.`));
 		await until(() => turn.mock.calls.length === 2);
@@ -1572,8 +1577,12 @@ describe("BtwController inject", () => {
 		// A leading slash stays text: no slash-command or template expansion.
 		expect(session.prompt).toHaveBeenCalledWith(
 			steeringPrompt,
-			// No side-answer block shows it: main's transcript does, as `btw → main`.
-			expect.objectContaining({ customType: BTW_INJECT_MESSAGE_TYPE, display: true }),
+			// No side-answer block shows it: main's transcript does, as `btw → main`. The user sent it: all of it is asked.
+			expect.objectContaining({
+				customType: BTW_INJECT_MESSAGE_TYPE,
+				display: true,
+				details: { request: steeringPrompt },
+			}),
 		);
 		expect(shown(ctx)).toContain(BTW_INJECTED_LABEL);
 		expect(controller.canInject()).toBe(false);

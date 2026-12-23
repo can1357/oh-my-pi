@@ -25,6 +25,7 @@ import {
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
+import type { BtwInjectDetails } from "../../session/transcript/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { BtwAside, type BtwAsideDelivery, type BtwAsideHandBack, showInAsideCard } from "../../ui/transcript/btw-aside";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -853,6 +854,8 @@ export class BtwController {
 		record: BtwHistoryRecord,
 		key: string,
 		text: string,
+		/** See {@link BtwInjectDetails.request}. */
+		request: string,
 		options?: { readonly images?: ImageContent[]; readonly aside?: BtwAsideView; readonly waitKey?: string },
 	): Promise<void> {
 		const aside = options?.aside;
@@ -883,13 +886,14 @@ export class BtwController {
 				aside?.delivery.set("failed");
 			},
 			undefined,
-			aside ? { images: options?.images, aside } : undefined,
+			{ request, ...(aside ? { images: options?.images, aside } : {}) },
 		);
 	}
 
 	/** Steers main with the block a span turn holds, as soon as it closes; a failed send stays ready for the inject key. */
 	#steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
-		return this.#deliverInject(request.record, key, text, {
+		// The user sent the question, not the block the side model wrote for it.
+		return this.#deliverInject(request.record, key, text, request.question, {
 			images: request.images,
 			aside: request.spanMessage?.aside,
 			waitKey: `held:${key}`,
@@ -912,7 +916,7 @@ export class BtwController {
 	async #inject(record: BtwHistoryRecord): Promise<void> {
 		const text = getBtwRecordInject(record);
 		if (!text) return;
-		await this.#deliverInject(record, getBtwTurnKey(record), text);
+		await this.#deliverInject(record, getBtwTurnKey(record), text, text);
 	}
 
 	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
@@ -945,8 +949,9 @@ export class BtwController {
 		};
 		this.#steers.set(key, "sending");
 		refresh();
+		const text = renderBtwSteerPrompt(conversation);
 		await this.#sendToMain(
-			renderBtwSteerPrompt(conversation),
+			text,
 			`steer:${key}`,
 			(sent, reason) => {
 				if (sent) this.#steers.set(key, "sent");
@@ -957,6 +962,8 @@ export class BtwController {
 				else this.#hint("/btw conversation not sent");
 			},
 			() => this.#steers.delete(key),
+			undefined,
+			{ request: text },
 		);
 	}
 
@@ -978,8 +985,9 @@ export class BtwController {
 		/**
 		 * A `btw → main` request's images (its question's), and the aside card already showing it: while that card
 		 * is on screen, main's transcript draws no `btw → main` block for it (one after a rebuild drops the card).
+		 * `request` is what the user asked for in it ({@link BtwInjectDetails.request}).
 		 */
-		inject?: { images?: ImageContent[]; aside?: BtwAsideView },
+		inject?: { request: string; images?: ImageContent[]; aside?: BtwAsideView },
 	): Promise<void> {
 		const session = this.ctx.session;
 		if (session.hasPendingDeferredExtensions) {
@@ -1046,11 +1054,12 @@ export class BtwController {
 				});
 			} else {
 				const images = inject?.images;
-				await session.promptCustomMessage(
+				await session.promptCustomMessage<BtwInjectDetails>(
 					{
 						customType: BTW_INJECT_MESSAGE_TYPE,
 						content: images?.length ? [{ type: "text", text }, ...images] : text,
 						display: true,
+						details: inject && { request: inject.request },
 						attribution: "user",
 					},
 					{ ...delivery, queueChipText: text },
