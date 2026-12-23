@@ -2,7 +2,7 @@ import type { Api, Model, ModelSpec, RemoteCompactionConfig, ThinkingConfig } fr
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isVertexExpressOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { isRosterManagedModel, providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -148,14 +148,14 @@ export function providersWithAuthoritativeProjectCatalog(models: readonly Model<
 	return providers;
 }
 
-/** Removes a registry layer's provider models, optionally limited to one catalog kind. */
+/** Remove a provider layer entirely or just the rows its authoritative roster replaces. */
 export function dropProviderModels(
 	models: readonly Model<Api>[],
 	providers: ReadonlySet<string>,
-	options?: { kind?: ModelKind },
+	scope: "all" | "roster" = "all",
 ): Model<Api>[] {
 	return models.filter(
-		model => !providers.has(model.provider) || (options?.kind !== undefined && modelKind(model) !== options.kind),
+		model => !providers.has(model.provider) || (scope === "roster" && !isRosterManagedModel(model)),
 	);
 }
 
@@ -262,6 +262,7 @@ export interface ModelPatch {
 	maxContextWindow?: number;
 	maxTokens?: number;
 	omitMaxOutputTokens?: boolean;
+	sideTurnCache?: Model<Api>["sideTurnCache"];
 	/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 	preferWebsockets?: boolean;
 	headers?: Record<string, string>;
@@ -310,6 +311,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
+	if (patch.sideTurnCache !== undefined) result.sideTurnCache = patch.sideTurnCache;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
 	if (patch.contextPromotionTarget !== undefined) result.contextPromotionTarget = patch.contextPromotionTarget;
 	if (patch.compactionModel !== undefined) result.compactionModel = patch.compactionModel;

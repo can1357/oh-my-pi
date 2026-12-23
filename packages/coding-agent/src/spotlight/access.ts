@@ -9,11 +9,12 @@ import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { peekStencilAuth, type StencilCredential } from "../stencil/credential";
 import { SpotlightClient, spotlightAccess } from "./client";
-import { cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
+import { cfgSpotlightExperimentEnabled, cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
 /**
- * Whether policy permits Spotlight requests to `url`: `models.noSpotlight` / `models.offline` forbid them, except to
- * the default endpoint for a session whose model Stencil itself serves (`sessionProvider` is `stencil`).
+ * Whether settings permit Spotlight requests to `url`. Nothing calls Spotlight unless `spotlight.experiment.enabled`;
+ * `models.noSpotlight` / `models.offline` forbid it too, except to the default endpoint for a session whose model
+ * Stencil itself serves (`sessionProvider` is `stencil`).
  */
 export function spotlightAllowed(
 	settings: Settings,
@@ -21,8 +22,9 @@ export function spotlightAllowed(
 	url = cfgSpotlightUrl.get(settings),
 ): boolean {
 	return (
-		(!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-		(url === stencilCloudUrl("/v1/spotlight") && sessionProvider === "stencil")
+		cfgSpotlightExperimentEnabled.get(settings) &&
+		((!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
+			(url === stencilCloudUrl("/v1/spotlight") && sessionProvider === "stencil"))
 	);
 }
 

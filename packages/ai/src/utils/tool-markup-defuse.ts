@@ -57,9 +57,15 @@ interface Defuser {
 	readonly restore: TextMap;
 }
 
+/** Leaves text as it is: a layer with no markup to defuse. */
+const UNCHANGED: Defuser = { defuse: text => text, restore: text => text };
+
 /** Zero-width spaces already after an opener are kept and one more is added, so taking one out is lossless. */
 /** `moved` are spellings a model gives a defused opener when it copies one: restored, never written. */
 function compile(openers: readonly MarkupOpener[], moved: readonly MarkupOpener[] = []): Defuser {
+	// With no opener, the alternation would be empty and match at every position: a zero-width
+	// space after every character of the system prompt and of every replayed edit call.
+	if (openers.length === 0) return UNCHANGED;
 	const live = new RegExp(openers.map(({ head, tail }) => `${head}(?=${ZWSP}*${tail})`).join("|"), "gmu");
 	const defused = new RegExp(
 		[...openers, ...moved].map(({ head, tail }) => `${head}${ZWSP}(?=${ZWSP}*${tail})`).join("|"),
@@ -143,8 +149,38 @@ function defusersFor(
 	return defusers;
 }
 
+/**
+ * Whether `call` was refused for arguments that never parsed: its `__parseError`/`__rawJson`
+ * diagnostic (see `invalidToolCallArguments`) quotes the model's own reply, never a file's.
+ */
+function isRefused(call: ToolCall): boolean {
+	return Object.hasOwn(call.arguments, "__parseError");
+}
+
+/**
+ * Ids of the refused calls ({@link isRefused}) in `messages`. Such a call and its error result are
+ * shown as written: defused, the model would copy the inert spelling of its own markup into its
+ * next attempt, and that call would stay text.
+ */
+function refusedCalls(messages: readonly Message[]): ReadonlySet<string> {
+	const ids = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type === "toolCall" && isRefused(block)) ids.add(block.id);
+		}
+	}
+	return ids;
+}
+
 /** `message` with its text and call arguments defused; itself when nothing changed. */
-function defuseMessage(message: Message, defusers: RequestDefusers, editTools: ReadonlySet<string>): Message {
+function defuseMessage(
+	message: Message,
+	defusers: RequestDefusers,
+	editTools: ReadonlySet<string>,
+	refused: ReadonlySet<string>,
+): Message {
+	if (message.role === "toolResult" && refused.has(message.toolCallId)) return message;
 	const map =
 		message.role === "toolResult" && editTools.has(message.toolName)
 			? defusers.editResults.defuse
@@ -163,6 +199,7 @@ function defuseMessage(message: Message, defusers: RequestDefusers, editTools: R
 				return { ...block, text };
 			}
 			if (block.type === "toolCall") {
+				if (isRefused(block)) return block;
 				const callMap = editTools.has(block.name) ? defusers.editCalls.defuse : map;
 				const args = transformValue(block.arguments, callMap) as typeof block.arguments;
 				if (args === block.arguments) return block;
@@ -206,7 +243,8 @@ export function defuseInbandMessages(
 ): readonly Message[] {
 	const editTools = editPayloadTools(tools);
 	const defusers = defusersFor(model, dialect, editTools.size > 0)!;
-	return mapChanged(messages, message => defuseMessage(message, defusers, editTools));
+	const refused = refusedCalls(messages);
+	return mapChanged(messages, message => defuseMessage(message, defusers, editTools, refused));
 }
 
 /** The system prompt of an in-band request: `base` defused, then the dialect's own `instructions`, live. */
@@ -291,6 +329,45 @@ export function breakRenderedEncoderTokens(messages: Message[], model: Model<Api
 	});
 }
 
+/** A request as it is sent, and the defusers its reply is restored with when anything was defused. */
+interface DefusedRequest {
+	readonly wire: Context;
+	readonly defusers?: RequestDefusers;
+	readonly editTools: ReadonlySet<string>;
+}
+
+function defuseRequest(model: Model<Api>, context: Context): DefusedRequest {
+	const editTools = editPayloadTools(context.tools);
+	const defusers = context.markupDefused ? undefined : defusersFor(model, undefined, editTools.size > 0);
+	if (!defusers) return { wire: context, editTools };
+	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, defusers.instructions.defuse);
+	const refused = refusedCalls(context.messages);
+	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools, refused));
+	// Shown nothing defused, the model can copy nothing that needs restoring.
+	if (systemPrompt === context.systemPrompt && messages === context.messages) {
+		return { wire: { ...context, markupDefused: true }, editTools };
+	}
+	return {
+		wire: {
+			...context,
+			systemPrompt: systemPrompt && [...systemPrompt],
+			messages: [...messages],
+			markupDefused: true,
+		},
+		defusers,
+		editTools,
+	};
+}
+
+/**
+ * `context` as {@link withDefusedToolMarkup} sends it to `model`. A request body
+ * serialized outside the stream (remote compaction) defuses through this, so it
+ * replays the prefix the turns before it sent.
+ */
+export function defuseToolMarkup(model: Model<Api>, context: Context): Context {
+	return defuseRequest(model, context).wire;
+}
+
 /**
  * Run `dispatch` on `context` with its markup defused, restoring it in the
  * arguments of the calls the reply makes. A request already defused, or one
@@ -301,22 +378,10 @@ export function withDefusedToolMarkup(
 	context: Context,
 	dispatch: (context: Context) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	const editTools = editPayloadTools(context.tools);
-	const defusers = context.markupDefused ? undefined : defusersFor(model, undefined, editTools.size > 0);
-	if (!defusers) return dispatch(context);
-	const { content, instructions, editCalls } = defusers;
-	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, instructions.defuse);
-	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools));
-	// Shown nothing defused, the model can copy nothing that needs restoring.
-	if (systemPrompt === context.systemPrompt && messages === context.messages) {
-		return dispatch({ ...context, markupDefused: true });
-	}
-	const inner = dispatch({
-		...context,
-		systemPrompt: systemPrompt && [...systemPrompt],
-		messages: [...messages],
-		markupDefused: true,
-	});
+	const { wire, defusers, editTools } = defuseRequest(model, context);
+	if (!defusers) return dispatch(wire);
+	const { content, editCalls } = defusers;
+	const inner = dispatch(wire);
 	// A block is shared by its end event and the final message, and only one space per opener may come out.
 	const restored = new WeakSet<ToolCall>();
 	const restoreCall = (block: ToolCall): void => {

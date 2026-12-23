@@ -62,7 +62,7 @@ export interface HostLinkOptions {
 	/** Configured server name, for the host's board label and log lines. */
 	name: string;
 	spec: McpServerSpec;
-	/** Id of the owning MCP manager: the owner of a handshake-era unit. */
+	/** Id of the owning MCP manager: the owner of a handshake-era remote unit. */
 	instance: string;
 	/** Roots sent to the host on every attach and on {@link HostLink.setRoots}. */
 	roots: () => MCPRoot[];

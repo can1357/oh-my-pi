@@ -117,6 +117,7 @@ import {
 	cfgSkillful,
 	systemPromptTemplatePatterns,
 } from "./settings";
+import type { ModelInstruction } from "./model-instructions";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
@@ -257,6 +258,8 @@ interface SessionToolsOptions {
 	 */
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
+	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
 	 * Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`)
@@ -764,6 +767,7 @@ export class SessionTools {
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
+	readonly #modelInstructions: SessionToolsOptions["modelInstructions"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
 	 * Session-lifetime factory shared by every custom-tool wrapper. Defining it
@@ -836,6 +840,7 @@ export class SessionTools {
 		this.#ensureGoalRegistered = options.ensureGoalRegistered;
 		this.#reconcileSettingsGatedTools = options.reconcileSettingsGatedTools;
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
+		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
@@ -925,9 +930,14 @@ export class SessionTools {
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
 	 */
-	restoreBaseSystemPrompt(prompt: string[], sources: SystemPromptSources | undefined): void {
+	restoreBaseSystemPrompt(
+		prompt: string[],
+		sources: SystemPromptSources | undefined,
+		options?: { apply?: boolean },
+	): void {
 		this.#baseSystemPrompt = prompt;
 		this.#systemPromptSources = sources;
+		if (options?.apply) this.#applyAgentSystemPrompt(prompt);
 	}
 
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
@@ -964,9 +974,14 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
-	clearTurnSystemPromptOverride(): void {
+	/**
+	 * Drops the active per-turn override. Turn-end `finally` leaves the override on the
+	 * agent so idle-time `/compact`, handoff, and `/btw` share that turn's cached prefix;
+	 * pass `{ applyBase: true }` on the next turn's commit when no override is returned.
+	 */
+	clearTurnSystemPromptOverride(options?: { applyBase?: boolean }): void {
 		this.#turnSystemPromptOverride = undefined;
+		if (options?.applyBase) this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -1193,7 +1208,9 @@ export class SessionTools {
 		const template = matchModelPattern(systemPromptTemplatePatterns.get(settings), id) ?? "";
 		const shown = cfgIncludeModelInPrompt.get(settings) ? id : "";
 		const inline = shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), model.id);
-		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}`;
+		// JSON keeps instruction text from colliding with the separator.
+		const instructions = JSON.stringify(this.#modelInstructions?.(model) ?? []);
+		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}|${instructions}`;
 	}
 
 	/** The bounded mounted-MCP projection the route guidance renders: labels, command names, omission flag. */
@@ -3546,6 +3563,11 @@ export class SessionTools {
 		}
 
 		for (const name of uniqueToolNames) {
+			// MCP refreshes replace every `mcp__` registry entry wholesale, so a host
+			// tool in that namespace would be dropped by the next catalog refresh.
+			if (isMCPToolName(name)) {
+				throw new Error(`RPC host tool "${name}" uses the "mcp__" prefix, which is reserved for MCP tools`);
+			}
 			if (this.#toolRegistry.has(name) && !this.#rpcHostToolNames.has(name)) {
 				throw new Error(`RPC host tool "${name}" conflicts with an existing tool`);
 			}

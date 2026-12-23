@@ -21,6 +21,7 @@ use super::{
 		load_index_at, load_index_or_empty, load_index_or_head, lock_index, status_with_fresh_index,
 		status_with_index, write_index_to_lock,
 	},
+	patch::{worktree_leaf, write_worktree_blob},
 	read::literal_pathspec,
 };
 use crate::{
@@ -2217,11 +2218,11 @@ fn checkout_tree(
 		.collect();
 	for entry in current.entries() {
 		let path = entry.path(&current).to_str_lossy();
-		if !target_paths.contains(path.as_ref()) {
-			let full = owner.root().join(path.as_ref());
-			if full.is_file() || fs::symlink_metadata(&full).is_ok() {
-				fs::remove_file(full)?;
-			}
+		if !target_paths.contains(path.as_ref())
+			&& let Some(full) = worktree_leaf(owner.root(), &path)?
+			&& fs::symlink_metadata(&full).is_ok()
+		{
+			fs::remove_file(full)?;
 		}
 	}
 	let mut opts = repo
@@ -2342,11 +2343,7 @@ fn restore_index_paths(
 			let mut blob = object
 				.try_into_blob()
 				.map_err(|e| Error::backend("git restore", e))?;
-			let full = root.join(path.as_ref());
-			if let Some(parent) = full.parent() {
-				fs::create_dir_all(parent)?;
-			}
-			fs::write(full, filter.git_to_worktree(&path, blob.take_data())?)?;
+			write_worktree_blob(root, &mut filter, &path, entry.mode, blob.take_data())?;
 		}
 	}
 	Ok(())

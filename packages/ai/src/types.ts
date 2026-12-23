@@ -48,7 +48,6 @@ import type { AzureOpenAIResponsesOptions } from "./providers/azure-openai-respo
 import type { CursorOptions } from "./providers/cursor";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
 import type { DevinOptions } from "./providers/devin";
-import type { FactoryDroidOptions } from "./providers/factory-droid";
 import type { GitLabDuoWorkflowOptions } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
@@ -90,7 +89,6 @@ export interface ApiOptionsMap {
 	"kiro-api": KiroOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
-	"factory-droid-agent": FactoryDroidOptions;
 	"gitlab-duo-agent": GitLabDuoWorkflowOptions;
 	"devin-agent": DevinOptions;
 	"antigravity-acp": AntigravityCliOptions;
@@ -220,7 +218,7 @@ function isOpenAIServiceTierApi(api: Api | undefined): boolean {
 function excludesInferredOpenAIServiceTier(provider: Provider | undefined): boolean {
 	// Fireworks has its own priority-only control. GitHub Copilot proxies OpenAI
 	// models but rejects OpenAI's `service_tier` request field.
-	return provider === "fireworks" || provider === "github-copilot";
+	return provider === "fireworks" || provider === "fireworks-nexus" || provider === "github-copilot";
 }
 
 function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
@@ -345,6 +343,12 @@ export function shouldSendServiceTier(
 	// Vertex realizes only priority (via header); flex has no documented control.
 	if (provider === "google-vertex" || provider === "fireworks") {
 		return serviceTier === "priority";
+	}
+	// Nexus discovery lists the models that have a Priority lane.
+	if (provider === "fireworks-nexus") {
+		return (
+			serviceTier === "priority" && typeof target === "object" && target.serviceTiers?.includes("priority") === true
+		);
 	}
 	return false;
 }
@@ -568,6 +572,8 @@ export interface ProviderResponseMetadata {
 	headers: Record<string, string>;
 	requestId?: string | null;
 	metadata?: Record<string, unknown>;
+	/** Stored credential row that signed the request behind this response, when known. */
+	credentialId?: number;
 }
 
 export interface RawSseEvent {
@@ -620,16 +626,17 @@ export interface OpenAIPromptCacheOptions {
 	/** `explicit` disables OpenAI's automatic latest-message breakpoint. */
 	mode: "implicit" | "explicit";
 	/**
-	 * Minimum cache lifetime. `30m` is OpenAI's default; `12h` (Responses API only)
-	 * bills writes at 2.5× input instead of 1.25×. Defaults to `12h` when
-	 * `cacheRetention` resolves to `long`, otherwise `30m`.
+	 * Request-wide minimum cache lifetime, default `30m`; `12h` (Responses API only)
+	 * bills every write at 2.5× input instead of 1.25×. Without it, `cacheRetention:
+	 * "long"` gives only the system prompt and tools head a `12h` lifetime.
 	 */
 	ttl?: "30m" | "12h";
 	/**
-	 * Explicit-mode marker placement. `message-boundaries` (default) marks the end
-	 * of the leading instructions, each user message, and each run of tool
-	 * outputs, so every request reads the prefix the previous one wrote; `none`
-	 * places no markers, leaving caching to markers the payload already carries.
+	 * Marker placement. `message-boundaries` (default) marks the system prompt and
+	 * tools head and, in explicit mode, the end of the leading instructions, each
+	 * user message, and each run of tool outputs, so every request reads the
+	 * prefix the previous one wrote; `none` places no markers, leaving caching to
+	 * markers the payload already carries.
 	 */
 	breakpoint?: "message-boundaries" | "none";
 }
@@ -674,10 +681,12 @@ export interface StreamOptions {
 	 */
 	frequencyPenalty?: number;
 	maxTokens?: number;
+	/** @internal Estimated occupancy of the input used to fit this request's output cap. */
+	estimatedPromptTokens?: number;
 	signal?: AbortSignal;
 	/**
-	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
-	 * errors are not replayed above the transport, so retries share this limit.
+	 * HTTP attempt budget for Chat Completions, Responses SSE and Anthropic Messages.
+	 * Set to one when the caller owns transient retries and model fallback.
 	 */
 	maxHttpAttempts?: number;
 	apiKey?: string;
@@ -833,6 +842,12 @@ export interface StreamOptions {
 	 * parent's cache affinity (session headers).
 	 */
 	parentSessionId?: string;
+	/**
+	 * Explicit cursor role in the session radix tree. Only `"main"` turns record
+	 * the session's frozen live wire root for downstream forks (e.g. V2 compaction);
+	 * local summarizers and side requests without `"main"` never overwrite it.
+	 */
+	cursorRole?: "main" | "fork";
 	/**
 	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
 	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
@@ -1093,10 +1108,19 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * {@link hideThinkingSummary} wins.
 	 */
 	thinkingProgressUpdates?: boolean;
+	/**
+	 * Show short live titles of what the model is working on instead of
+	 * reasoning summaries, where the endpoint writes them (Anthropic
+	 * `thinking.display: "titles"`). Elsewhere summaries are unchanged. Wins over
+	 * {@link thinkingProgressUpdates}; {@link hideThinkingSummary} wins over both.
+	 */
+	thinkingTitles?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
+	/** Use the wire API's minimum output cap for a cache replay, including adaptive thinking. */
+	cacheReplay?: boolean;
 	/** Cursor exec handlers for local tool execution */
 	cursorExecHandlers?: CursorExecHandlers;
 	/**
@@ -1138,7 +1162,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/**
 	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
 	 * since the session's previous request. Applies to providers whose catalog rule sets
-	 * `supports-delta-tunnel`; default off.
+	 * `supports-delta-tunnel` and to `transport: "pi-native"` providers (their gateway's
+	 * `/v1/tunnel`); default off.
 	 */
 	deltaTunnel?: boolean;
 	/**
@@ -1164,8 +1189,6 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * provider. Non-Anthropic providers ignore the field.
 	 */
 	fallbacks?: FallbackParam[];
-	/** Factory Droid only: omit refusal fallbacks and reject responses served by another model. */
-	disableServerSideFallback?: boolean;
 }
 
 // Generic StreamFunction with typed options
@@ -1216,6 +1239,12 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * `true`: `thinking` holds short status titles, one per line, that the provider
+	 * wrote in place of a summary (Anthropic `thinking.display: "titles"`). They
+	 * describe the reasoning without carrying it, so only the signed block replays.
+	 */
+	titles?: boolean;
 	/**
 	 * How long the model spent on this block (ms), from its `thinking_start` to its
 	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
@@ -1459,6 +1488,8 @@ export interface VideoReadToolResultMetadata {
 	type: "video_read";
 	execution: "client" | "server";
 	output: VideoReadMediaWireOutput | string;
+	/** Text sent to the model after the result, whose output has no field for it. */
+	note?: string;
 }
 
 export type ToolResultProviderMetadata =
@@ -1618,19 +1649,6 @@ export interface CursorHistoryPayload {
 	records: string[];
 }
 
-/**
- * The `candidates[0].content` a Gemini model streamed for one turn, every part
- * (thought text, signatures, call ids) merged in arrival order. Written and read
- * by the Factory Droid Gemini transport, which replays it unchanged to the same
- * model while the turn's content still matches `digest`.
- */
-export interface GeminiNativeContentPayload {
-	type: "geminiNativeContent";
-	/** Digest of the turn's text, thinking and tool calls when recorded; a rewritten turn rebuilds instead. */
-	digest: string;
-	content: { role?: string; parts: Record<string, unknown>[]; [key: string]: unknown };
-}
-
 /** Row counts of an agy conversation store at a turn end; truncating to them rewinds the conversation there. */
 export interface AntigravityCliCheckpoint {
 	steps: number;
@@ -1659,7 +1677,6 @@ export type ProviderPayload =
 	| AnthropicMessagePayload
 	| AnthropicCompactionPayload
 	| CursorHistoryPayload
-	| GeminiNativeContentPayload
 	| AntigravityCliPayload;
 
 /** Provider-reported rewrite applied to request content before inference. */
@@ -1947,6 +1964,11 @@ export interface ToolResultMessage<TDetails = unknown> {
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/**
+	 * Timestamp when output was structurally compacted (ms since epoch). Kept
+	 * separate from `prunedAt` so a tighter pass can still escalate it to full elision.
+	 */
+	compactedAt?: number;
 	/**
 	 * Timestamp when this tool result and its paired toolCall block were collapsed
 	 * out of LLM context together (ms since epoch). Persisted for transcript display,

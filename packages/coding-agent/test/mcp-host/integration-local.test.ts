@@ -1,8 +1,8 @@
 /**
  * End to end through the in-process MCP host: `MCPManager` → `HostLink` →
  * `LocalMcpHost` → real fixture server processes. What sessions of one process
- * share (a modern server, a cached catalog) and what each keeps to itself (a
- * handshake-era server), plus the idle stop and MRTR across the whole stack.
+ * share (modern and handshake-era stdio servers, a cached catalog), plus the
+ * idle stop and MRTR across the whole stack.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -166,7 +166,7 @@ describe("MCP through the in-process host", () => {
 	);
 
 	it(
-		"a handshake-era server runs once per calling manager and not at all for one that only lists the cached catalog",
+		"concurrent managers share one handshake-era stdio server process",
 		async () => {
 			const first = await connected({ [LEGACY]: legacyConfig() });
 			expect(await call(first, LEGACY, LEGACY_TOOL)).toBe(LEGACY_RESULT);
@@ -176,18 +176,19 @@ describe("MCP through the in-process host", () => {
 			const lister = await connected({ [LEGACY]: legacyConfig() });
 			for (const manager of [second, lister]) {
 				expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual([LEGACY_TOOL]);
-				expect(manager.getServerRuntime(LEGACY)?.state).toBe("idle");
-				expect(manager.getServerRuntime(LEGACY)?.pid).toBeUndefined();
 			}
-
 			expect(await call(second, LEGACY, LEGACY_TOOL)).toBe(LEGACY_RESULT);
 			const secondPid = await runningPid(second, LEGACY);
 
-			expect(secondPid).not.toBe(firstPid);
+			expect(secondPid).toBe(firstPid);
 			expect(isAlive(firstPid)).toBe(true);
-			expect(isAlive(secondPid)).toBe(true);
-			expect(first.getServerRuntime(LEGACY)).toMatchObject({ state: "running", pid: firstPid });
-			expect(lister.getServerRuntime(LEGACY)?.state).toBe("idle");
+			await waitFor(
+				() => first.getServerRuntime(LEGACY)?.links === 3 && lister.getServerRuntime(LEGACY)?.links === 3,
+				"three links on the handshake-era unit",
+			);
+			for (const manager of [first, second, lister]) {
+				expect(manager.getServerRuntime(LEGACY)).toMatchObject({ state: "running", pid: firstPid, links: 3 });
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -254,7 +255,7 @@ describe("MCP through the in-process host", () => {
 				await call(manager, LEGACY, LEGACY_TOOL);
 				started.push(await runningPid(manager, LEGACY));
 			}
-			expect(new Set(started).size).toBe(3);
+			expect(new Set(started).size).toBe(2);
 			// The era probe ran in a process of its own: it must be gone too.
 			for (const line of await requestLog()) started.push(line.pid);
 			expect(started.slice(0, 3).every(isAlive)).toBe(true);

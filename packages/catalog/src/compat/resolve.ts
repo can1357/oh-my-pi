@@ -58,7 +58,7 @@ import {
 import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
-import type { ModelIdentity, RequestPolicy, ResolvedAxes, ResolveTarget } from "./types";
+import type { ModelIdentity, ResolvedAxes, ResolveTarget } from "./types";
 
 /** Result of resolving one model spec through the compat engine. */
 export interface ResolvedModelPolicy<TApi extends Api = Api> {
@@ -67,25 +67,6 @@ export interface ResolvedModelPolicy<TApi extends Api = Api> {
 	thinking: ThinkingConfig | undefined;
 	/** Catalog-data axis assignments (longContext, priority, …) for generation. */
 	catalog: Record<string, unknown>;
-	/** Request-shaping directives for the selected upstream. */
-	request: RequestPolicy;
-}
-
-/** Request routing context is separate from model identity and deployment. */
-export interface ResolveRoute {
-	upstream?: string;
-}
-
-const REQUEST_AXIS_KEYS = Object.values(AXES)
-	.filter(axis => axis.records?.includes("request"))
-	.map(axis => axis.key);
-
-function resolveRequestPolicy(axes: ResolvedAxes): RequestPolicy {
-	const policy: Record<string, unknown> = {};
-	for (const key of REQUEST_AXIS_KEYS) {
-		if (key in axes.wire) policy[key] = axes.wire[key];
-	}
-	return policy as RequestPolicy;
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +530,7 @@ function detectOpenAICompat(
 		trustExplicitThinkingOnly: undefined,
 		supportsReasoningParams: true,
 		reasoningOpaqueReplay: false,
+		encryptedReasoningTrace: false,
 		supportsSamplingParams: true,
 		samplingParameters: STANDARD_SAMPLING_PARAMETERS,
 		supportsPenaltyAndStopParams: !(isGrok && reasoningCapable),
@@ -586,7 +568,7 @@ function detectOpenAICompat(
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
-		// Keep the typed sparse override key present for DeepSeek proxy replay.
+		// Present as a key so models.yml `compat` can set it; unset unless configured.
 		syntheticReasoningContentFallback: undefined,
 		replayReasoningContent: d.isLocalOpenAICompatBackend,
 		qwenPreserveThinking:
@@ -617,7 +599,9 @@ function detectOpenAICompat(
 				: d.isLocalOpenAICompatBackend
 					? "grammar"
 					: undefined,
-		streamFirstEventTimeoutMs: d.isLocalServingBackend ? 0 : undefined,
+		// Present as a key so rules and models.yml `compat` can set it; the local
+		// engine providers declare 0 in their KDL. A loopback URL alone keeps the default.
+		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs,
 		neutralizeDeepseekSpecialTokens: false,
 		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
@@ -639,6 +623,8 @@ function detectOpenAICompat(
 			facts.is("glm") && facts.revGte("4.7") && (endpoint.hosts.url.zai || endpoint.hosts.url.zhipu),
 		clampOutputToModelMax: d.isLocalOpenAICompatBackend,
 		stripImageInput: false,
+		// Present as a key so KDL `model-router #true` and models.yml `compat` can set it; unset unless assigned.
+		modelRouter: undefined,
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
@@ -845,7 +831,7 @@ function resolveOpenAIResponsesPolicy(
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
-		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
+		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
 			: spec.compat?.streamIdleTimeoutMs,
@@ -950,6 +936,9 @@ function resolveAnthropicPolicy(
 		supportsMidConversationToolChanges: false,
 		supportsPerMessageEffort: false,
 		supportsThinkingDisplayUpdates: false,
+		supportsThinkingDisplayTitles: false,
+		sendsThinkingHeartbeat: false,
+		uncappedStrictSchemas: false,
 		supportsThinkingBindingControls: false,
 		supportsBetweenToolsThinking: false,
 		supportsForcedToolChoice: !requiresThinkingEnabled && !facts.family("fable", "mythos"),
@@ -1171,6 +1160,7 @@ interface RuleThinking {
 	efforts?: readonly Effort[];
 	defaultLevel?: Effort;
 	effortMap?: Partial<Record<Effort, string>>;
+	effortAliases?: Partial<Record<Effort, string>>;
 	effortBudgets?: Partial<Record<Effort, number>>;
 	requiresEffort?: boolean;
 	suppressWhenOff?: boolean;
@@ -1191,6 +1181,8 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
 	if (defaultLevel !== undefined) out.defaultLevel = defaultLevel;
 	const effortMap = effortRecord(raw.effortMap);
 	if (effortMap !== undefined) out.effortMap = effortMap;
+	const effortAliases = effortRecord(raw.effortAliases);
+	if (effortAliases !== undefined) out.effortAliases = effortAliases;
 	const effortBudgets = effortNumberRecord(raw.effortBudgets);
 	if (effortBudgets !== undefined) out.effortBudgets = effortBudgets;
 	if (typeof raw.requiresEffort === "boolean") out.requiresEffort = raw.requiresEffort;
@@ -1283,7 +1275,7 @@ function resolveThinkingPolicy<TApi extends Api>(
 	if (config.efforts.length === 0) {
 		throw new Error(`Model ${spec.provider}/${spec.id} resolved to an empty thinking range`);
 	}
-	const effortMap = mergeEffortMap(spec, rule.effortMap, compat, config.efforts);
+	const effortMap = mergeEffortMap(spec, rule, compat, config.efforts);
 	if (effortMap !== undefined) config.effortMap = effortMap;
 	if (rule.defaultLevel !== undefined) config.defaultLevel = rule.defaultLevel;
 	if (rule.effortBudgets !== undefined) config.effortBudgets = rule.effortBudgets;
@@ -1366,26 +1358,33 @@ function defaultSupportsDisplay<TApi extends Api>(spec: ModelSpec<TApi>, facts: 
 
 function mergeEffortMap(
 	spec: ModelSpec<Api>,
-	ruleMap: Partial<Record<Effort, string>> | undefined,
+	rule: RuleThinking,
 	compat: CompatOf<Api>,
 	efforts: readonly Effort[],
 ): Partial<Record<Effort, string>> | undefined {
+	const { effortMap: ruleMap, effortAliases: ruleAliases } = rule;
 	const detected =
 		(spec.api === "openai-completions" || spec.api === "openrouter") &&
 		modelMatchesHost({ provider: spec.provider, baseUrl: spec.baseUrl ?? "" }, "fireworks")
 			? FIREWORKS_THINKING_EFFORT_MAP
 			: undefined;
 	const configured = readCompatEffortMap(compat);
-	if (detected === undefined && ruleMap === undefined && configured === undefined) return undefined;
+	if (detected === undefined && ruleMap === undefined && ruleAliases === undefined && configured === undefined) {
+		return undefined;
+	}
 	const served = filterEffortMap({ ...detected, ...ruleMap, ...configured }, efforts);
-	const aliases = ruleMap === undefined ? undefined : effortAliases(ruleMap, efforts);
+	const aliases =
+		ruleMap === undefined && ruleAliases === undefined
+			? undefined
+			: effortAliases({ ...ruleAliases, ...ruleMap }, efforts);
 	return aliases === undefined ? served : { ...served, ...aliases };
 }
 
 /**
- * `thinking-effort-map` entries that send an unserved effort to a served tier
- * (`medium "high"` on a low/high/max ladder); `clampThinkingLevelForModel`
- * follows them instead of stepping down. Wire-value maps never alias.
+ * Rule entries (`thinking-effort-aliases`, or `thinking-effort-map`) that send an
+ * unserved effort to a served tier (`medium "high"` on a low/high/max ladder);
+ * `clampThinkingLevelForModel` follows them instead of stepping down. Entries for
+ * served efforts never alias, and wire-value maps never alias.
  */
 function effortAliases(
 	map: Partial<Record<Effort, string>>,
@@ -1415,7 +1414,7 @@ function fillExplicitThinking<TApi extends Api>(
 	rule: RuleThinking,
 ): ThinkingConfig {
 	const effortMap =
-		thinking.effortMap === undefined ? mergeEffortMap(spec, rule.effortMap, compat, thinking.efforts) : undefined;
+		thinking.effortMap === undefined ? mergeEffortMap(spec, rule, compat, thinking.efforts) : undefined;
 	const needsDisplay =
 		thinking.supportsDisplay === undefined && (rule.supportsDisplay ?? defaultSupportsDisplay(spec, facts));
 	const needsRequiresEffort =
@@ -1511,9 +1510,8 @@ export function resolveDiscoveryApi(spec: ModelSpec<Api>, providerType: string):
  * {@link resolveModelPolicy} without resolving the compat and thinking
  * policies, which dominate its cost on catalog-wide scans.
  */
-export function resolveCatalogAxes(spec: CatalogPolicyInputs, route?: ResolveRoute): Record<string, unknown> {
+export function resolveCatalogAxes(spec: CatalogPolicyInputs): Record<string, unknown> {
 	const target = buildResolveTarget(spec, resolveIdentity(spec));
-	target.upstream = route?.upstream;
 	return resolveCascadeCatalog(target);
 }
 
@@ -1532,16 +1530,12 @@ export function resolveCatalogAxis(model: CatalogPolicyInputs, axis: string): un
  * Resolves the full policy surface for one model spec: structured identity,
  * complete compat record, thinking metadata, and catalog-data corrections.
  */
-export function resolveModelPolicy<TApi extends Api>(
-	spec: ModelSpec<TApi>,
-	route?: ResolveRoute,
-): ResolvedModelPolicy<TApi>;
-export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute): ResolvedModelPolicy<Api> {
+export function resolveModelPolicy<TApi extends Api>(spec: ModelSpec<TApi>): ResolvedModelPolicy<TApi>;
+export function resolveModelPolicy(input: ModelSpec<Api>): ResolvedModelPolicy<Api> {
 	const spec = input.thinking?.unverified ? { ...input, reasoning: undefined, thinking: undefined } : input;
 	const identity = resolveIdentity(spec);
 	const facts = new IdentityFacts(identity);
 	const target = buildResolveTarget(spec, identity);
-	target.upstream = route?.upstream;
 	const axes = resolveCascade(target);
 	let compat: CompatOf<Api>;
 	if (specUsesApi(spec, "openrouter")) {
@@ -1586,7 +1580,6 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat,
 		thinking: resolveThinkingPolicy(spec, facts, axes, compat),
 		catalog: axes.catalog,
-		request: resolveRequestPolicy(axes),
 	};
 }
 

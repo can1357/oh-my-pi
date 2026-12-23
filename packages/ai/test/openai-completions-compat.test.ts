@@ -73,6 +73,35 @@ describe("openai-completions compatibility", () => {
 		expect((await capturePayload(model, undefined, { temperature: 0 })).temperature).toBeUndefined();
 	});
 
+	it.each(["mistral-5-0-nano", "mistral-5-0-flash"])(
+		"omits temperature without dropping reasoning effort for Mistral side requests to %s",
+		async id => {
+			const model = completionsModel({
+				id,
+				provider: "mistral",
+				baseUrl: "https://api.mistral.ai/v1",
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High], requiresEffort: true },
+			});
+			const fetch = recordingFetch(deltaStream([{ content: "ok" }]));
+			await streamSimple(model, userContext(), {
+				apiKey: "test-key",
+				disableReasoning: true,
+				temperature: 0,
+				topP: 0.8,
+				fetch,
+			}).result();
+
+			expect(fetch.bodies[0]).toMatchObject({ reasoning_effort: "low", top_p: 0.8 });
+			expect(fetch.bodies[0]).not.toHaveProperty("temperature");
+		},
+	);
+
+	it("still sends temperature to Mistral Small", async () => {
+		const model = buildModel({ ...mistralSmallLatest, compat: mistralSmallLatest.compatConfig });
+		expect(await capturePayload(model, undefined, { temperature: 0 })).toHaveProperty("temperature", 0);
+	});
+
 	// Adjacent text blocks keep their byte sequence; the demoted-thinking separator is
 	// only inserted for blocks carrying the kDemotedThinking marker.
 	it.each<[string, AssistantMessage["content"], Partial<ResolvedOpenAICompat>, string]>([
@@ -540,6 +569,22 @@ describe("openai-completions compatibility", () => {
 		const assistant = messages.find(message => message.role === "assistant");
 		expect(assistant).toHaveProperty("reasoning_text", "inspect");
 		expect(assistant).not.toHaveProperty("reasoning_content");
+	});
+
+	it("sends Stencil Glimmer's public ID and only efforts accepted by the Muse template", async () => {
+		const model = completionsModel({
+			id: "meta/muse-glimmer-1.5",
+			provider: "stencil",
+			baseUrl: "https://cloud.example.test/v1",
+			reasoning: true,
+		});
+		expectFields(await capturePayload(model, undefined, { reasoning: "xhigh", maxTokens: 4096 }), {
+			model: "meta/muse-glimmer-1.5",
+			reasoning_effort: "xhigh",
+			max_tokens: 4096,
+		});
+		expect((await capturePayload(model, undefined, { reasoning: "max" })).reasoning_effort).toBe("xhigh");
+		expect((await capturePayload(model, undefined, { disableReasoning: true })).reasoning_effort).toBe("low");
 	});
 
 	it("maps MiMo unsupported reasoning efforts to opencode-go accepted wire values", async () => {

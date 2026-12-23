@@ -42,6 +42,10 @@ provider "mistral" {
 	models "mistral-large-4" "mistral-large-4-*" {
 		thinking-efforts "low" "medium" "high"
 	}
+	// Mistral 5 controls temperature via reasoning_effort and rejects explicit non-default values (#23711).
+	models "mistral-5-0-nano" "mistral-5-0-flash" {
+		sampling-parameters "top_p"
+	}
 	class "unknown" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
