@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { readSnapshot } from "../commit/selective/journal";
+import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
@@ -186,24 +186,33 @@ export interface RenameReferenceEdit {
  * before the error propagates. A failed move therefore leaves the source,
  * destination, and every reference file exactly as they were.
  *
+ * `recordFileChange` receives the edits and the move once both are on disk; a rolled-back rename reports nothing.
+ *
  * @throws the original `mkdir`/`rename` error, after rolling back the edits.
  */
 export async function applyEditsThenRename(
 	references: RenameReferenceEdit[],
 	source: string,
 	dest: string,
+	recordFileChange?: RecordFileChange,
 ): Promise<void> {
 	const backups: Array<{ filePath: string; original: string }> = [];
+	const edited: FileChangeReport[] = [];
 	for (const { filePath, edits } of references) {
 		backups.push({ filePath, original: await readTextFromDisk(filePath) });
-		await applyTextEdits(filePath, edits);
+		await applyJournaledTextEdits(filePath, edits, recordFileChange && (change => edited.push(change)));
 	}
+	const moved = recordFileChange ? await snapshotFiles(source) : [];
 	try {
 		await fs.mkdir(path.dirname(dest), { recursive: true });
 		await fs.rename(source, dest);
 	} catch (err) {
 		await Promise.all(backups.map(({ filePath, original }) => Bun.write(filePath, original)));
 		throw err;
+	}
+	if (recordFileChange) {
+		for (const change of edited) recordFileChange(change);
+		journalMove(moved, source, dest, [], recordFileChange);
 	}
 }
 
@@ -305,25 +314,72 @@ export interface WorkspaceEditHooks {
 	/** Fires after each filesystem mutation, including those of an edit that later throws. */
 	onExecuted?: (change: ExecutedWorkspaceChange) => void;
 	/**
-	 * Journals each text edit's file contents before and after the write (`tool: "lsp"`), so
-	 * `commit.draft()` attributes the change to the calling agent. Resource operations are not reported.
+	 * Journals the contents of each file an operation changed, before and after it (`tool: "lsp"`), so
+	 * `commit.draft()` attributes the change to the calling agent. A move is a deletion and a creation.
 	 */
-	recordFileChange?: (change: FileChangeReport) => void;
+	recordFileChange?: RecordFileChange;
 }
+
+/** The session's journal hook, `ToolSession.recordFileChange`. */
+export type RecordFileChange = (change: FileChangeReport) => void;
 
 /** Apply `edits` to `filePath`, reporting the write through `recordFileChange` when given. */
 async function applyJournaledTextEdits(
 	filePath: string,
 	edits: TextEdit[],
-	recordFileChange: WorkspaceEditHooks["recordFileChange"],
+	recordFileChange: RecordFileChange | undefined,
 ): Promise<void> {
-	if (!recordFileChange) {
-		await applyTextEdits(filePath, edits);
-		return;
-	}
-	const before = await readSnapshot(filePath);
+	const before = recordFileChange && (await readSnapshot(filePath));
 	const after = await applyTextEdits(filePath, edits);
-	if (before) recordFileChange({ path: filePath, tool: "lsp", before: before.text, after });
+	if (before) recordFileChange?.({ path: filePath, tool: "lsp", before: before.text, after });
+}
+
+interface FileContents extends FileSnapshot {
+	path: string;
+}
+
+/** Contents of the regular files at or below `root`. Symlinks and what cannot be read go unjournaled. */
+async function snapshotFiles(root: string): Promise<FileContents[]> {
+	let files: string[];
+	try {
+		const stat = await fs.lstat(root);
+		if (stat.isDirectory()) {
+			const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
+			files = entries.filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
+		} else {
+			files = stat.isFile() ? [root] : [];
+		}
+	} catch {
+		return [];
+	}
+	const contents: FileContents[] = [];
+	for (const file of files) {
+		const snapshot = await readSnapshot(file);
+		if (snapshot) contents.push({ path: file, text: snapshot.text });
+	}
+	return contents;
+}
+
+function journalDelete(files: readonly FileContents[], recordFileChange: RecordFileChange): void {
+	for (const file of files) recordFileChange({ path: file.path, tool: "lsp", before: file.text, after: null });
+}
+
+/** Report the move of `source`, holding `moved`, to `dest`, where it replaced `overwritten`. */
+function journalMove(
+	moved: readonly FileContents[],
+	source: string,
+	dest: string,
+	overwritten: readonly FileContents[],
+	recordFileChange: RecordFileChange,
+): void {
+	journalDelete(moved, recordFileChange);
+	const replaced = new Map(overwritten.map(file => [file.path, file]));
+	for (const file of moved) {
+		const target = path.join(dest, path.relative(source, file.path));
+		recordFileChange({ path: target, tool: "lsp", before: replaced.get(target)?.text ?? null, after: file.text });
+		replaced.delete(target);
+	}
+	journalDelete([...replaced.values()], recordFileChange);
 }
 
 /** What {@link applyWorkspaceEdit} did: human-readable summaries plus the ops that really ran. */
@@ -342,13 +398,14 @@ export interface WorkspaceEditResult {
  * the callback has already reported the executed prefix — callers that must
  * reconcile external state (e.g. LSP overlays) rely on this because the
  * returned {@link WorkspaceEditResult} is lost on failure. `hooks.recordFileChange`
- * likewise journals each text edit as it is written.
+ * likewise journals each operation as it lands.
  */
 export async function applyWorkspaceEdit(
 	edit: WorkspaceEdit,
 	cwd: string,
 	hooks: WorkspaceEditHooks = {},
 ): Promise<WorkspaceEditResult> {
+	const { recordFileChange } = hooks;
 	const applied: string[] = [];
 	const executed: ExecutedWorkspaceChange[] = [];
 	const record = (change: ExecutedWorkspaceChange) => {
@@ -364,12 +421,14 @@ export async function applyWorkspaceEdit(
 		for (const op of ops) {
 			if (op.kind === "text") {
 				const filePath = uriToFile(op.uri);
-				await applyJournaledTextEdits(filePath, op.edits, hooks.recordFileChange);
+				await applyJournaledTextEdits(filePath, op.edits, recordFileChange);
 				applied.push(`Applied ${op.edits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
 				record({ kind: "edit", uri: op.uri });
 			} else if (op.kind === "create") {
 				const filePath = uriToFile(op.uri);
 				await fs.mkdir(path.dirname(filePath), { recursive: true });
+				// Without `overwrite` the create lands only where nothing existed.
+				const before = op.options?.overwrite ? recordFileChange && (await readSnapshot(filePath)) : { text: null };
 				try {
 					if (op.options?.overwrite) {
 						await Bun.write(filePath, "");
@@ -383,6 +442,7 @@ export async function applyWorkspaceEdit(
 					}
 					continue;
 				}
+				if (before) recordFileChange?.({ path: filePath, tool: "lsp", before: before.text, after: "" });
 				applied.push(`Created ${formatPathRelativeToCwd(filePath, cwd)}`);
 				record({ kind: "create", uri: op.uri });
 			} else if (op.kind === "rename") {
@@ -395,6 +455,7 @@ export async function applyWorkspaceEdit(
 					// deleting it, so a failed rename (EXDEV, permissions) can restore
 					// it and leave the workspace exactly as it was.
 					let displaced: { dir: string; file: string } | undefined;
+					let overwritten: FileContents[] = [];
 					try {
 						const targetStat = await fs.lstat(newPath);
 						if (!op.options?.overwrite) {
@@ -407,6 +468,7 @@ export async function applyWorkspaceEdit(
 						// source, so let fs.rename change the case in place instead.
 						const sourceStat = await fs.lstat(oldPath);
 						if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
+							if (recordFileChange) overwritten = await snapshotFiles(newPath);
 							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
 							const holdFile = path.join(holdDir, path.basename(newPath));
 							try {
@@ -420,6 +482,7 @@ export async function applyWorkspaceEdit(
 					} catch (error) {
 						if (!isEnoent(error)) throw error;
 					}
+					const moved = recordFileChange ? await snapshotFiles(oldPath) : [];
 					try {
 						await fs.rename(oldPath, newPath);
 					} catch (error) {
@@ -429,12 +492,14 @@ export async function applyWorkspaceEdit(
 							} catch {
 								// Restoration failed: the destination really is gone, so
 								// report it to reconciliation as an executed delete.
+								if (recordFileChange) journalDelete(overwritten, recordFileChange);
 								record({ kind: "delete", uri: op.newUri });
 							}
 							await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
 						}
 						throw error;
 					}
+					if (recordFileChange) journalMove(moved, oldPath, newPath, overwritten, recordFileChange);
 					if (displaced) {
 						await fs.rm(displaced.dir, { recursive: true, force: true }).catch((error: unknown) => {
 							logger.debug("LSP rename: failed to remove displaced overwrite target", {
@@ -448,6 +513,7 @@ export async function applyWorkspaceEdit(
 				record({ kind: "rename", oldUri: op.oldUri, newUri: op.newUri });
 			} else {
 				const filePath = uriToFile(op.uri);
+				const deleted = recordFileChange ? await snapshotFiles(filePath) : [];
 				try {
 					const stat = await fs.lstat(filePath);
 					if (stat.isDirectory() && !stat.isSymbolicLink() && !op.options?.recursive) {
@@ -459,6 +525,7 @@ export async function applyWorkspaceEdit(
 					if (!(op.options?.ignoreIfNotExists && isEnoent(error))) throw error;
 					continue;
 				}
+				if (recordFileChange) journalDelete(deleted, recordFileChange);
 				applied.push(`Deleted ${formatPathRelativeToCwd(filePath, cwd)}`);
 				record({ kind: "delete", uri: op.uri });
 			}
@@ -473,7 +540,7 @@ export async function applyWorkspaceEdit(
 			const textEdits = changes[uri];
 			if (textEdits.length === 0) continue;
 			const filePath = uriToFile(uri);
-			await applyJournaledTextEdits(filePath, textEdits, hooks.recordFileChange);
+			await applyJournaledTextEdits(filePath, textEdits, recordFileChange);
 			applied.push(`Applied ${textEdits.length} edit(s) to ${formatPathRelativeToCwd(filePath, cwd)}`);
 			record({ kind: "edit", uri });
 		}

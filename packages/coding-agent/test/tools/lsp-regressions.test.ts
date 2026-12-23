@@ -2165,6 +2165,42 @@ describe("lsp regressions", () => {
 		expect(output).toContain("Renamed");
 	});
 
+	it("rename_file journals the import edits and the move of every file as the calling session's changes", async () => {
+		const consumer = path.join(cwd, "consumer.ts");
+		const original = "import { value } from './old/nested/value';\n";
+		const rewritten = "import { value } from './new/nested/value';\n";
+		await Bun.write(path.join(cwd, "old", "nested", "value.ts"), "export const value = 42;\n");
+		await Bun.write(consumer, original);
+		renameServer({
+			result: {
+				changes: {
+					[fileToUri(consumer)]: [
+						{
+							range: { start: { line: 0, character: 25 }, end: { line: 0, character: 28 } },
+							newText: "new",
+						},
+					],
+				},
+			},
+		});
+		const changes: FileChangeReport[] = [];
+		const session = { ...makeLspSession(cwd), recordFileChange: (change: FileChangeReport) => changes.push(change) };
+
+		await new LspTool(session).execute("lsp", {
+			action: "rename_file",
+			file: path.join(cwd, "old"),
+			new_name: path.join(cwd, "new"),
+		});
+
+		const value = "export const value = 42;\n";
+		const byName = changes.map(change => ({ ...change, path: path.relative(cwd, change.path) }));
+		expect(byName).toEqual([
+			{ path: "consumer.ts", tool: "lsp", before: original, after: rewritten },
+			{ path: path.join("old", "nested", "value.ts"), tool: "lsp", before: value, after: null },
+			{ path: path.join("new", "nested", "value.ts"), tool: "lsp", before: null, after: value },
+		]);
+	});
+
 	it("rename_file rejects a snippet edit before writing any file", async () => {
 		const source = path.join(cwd, "src", "old.ts");
 		const dest = path.join(cwd, "src", "new.ts");
@@ -2459,6 +2495,73 @@ describe("lsp regressions", () => {
 				before: "from api import record_task\nrecord_task()\n",
 				after: "from api import save_task\nsave_task()\n",
 			},
+		]);
+	});
+
+	it("journals the edits a server applies while running the agent's command, resource operations included", async () => {
+		const source = path.join(cwd, "Old.ts");
+		const stale = path.join(cwd, "stale.ts");
+		await Bun.write(source, "class Old {}\n");
+		await Bun.write(stale, "stale\n");
+		const uri = (name: string) => fileToUri(path.join(cwd, name));
+		const applyEdit = {
+			id: "push-1",
+			method: "workspace/applyEdit",
+			params: {
+				edit: {
+					documentChanges: [
+						{
+							textDocument: { uri: uri("Old.ts"), version: null },
+							edits: [
+								{
+									range: { start: { line: 0, character: 6 }, end: { line: 0, character: 9 } },
+									newText: "New",
+								},
+							],
+						},
+						{ kind: "rename", oldUri: uri("Old.ts"), newUri: uri("New.ts") },
+						{ kind: "create", uri: uri("created.ts") },
+						{ kind: "delete", uri: uri("stale.ts") },
+					],
+				},
+			},
+		};
+		let pushed: RpcMessage | undefined;
+		useServers({ "fake-lsp": FAKE_TS });
+		fakeServer({ codeActionProvider: true }, (message, server) => {
+			if (message.method === "textDocument/didOpen") {
+				server.send({
+					method: "textDocument/publishDiagnostics",
+					params: { uri: documentUri(message.params), version: 1, diagnostics: [] },
+				});
+			} else if (message.method === "textDocument/codeAction") {
+				server.reply(message, [{ title: "Move class", command: "move" }]);
+			} else if (message.method === "workspace/executeCommand") {
+				pushed = message;
+				server.send(applyEdit);
+			} else if (message.id === applyEdit.id && pushed) {
+				server.reply(pushed, null);
+			} else return false;
+			return true;
+		});
+		const changes: FileChangeReport[] = [];
+		const session = { ...makeLspSession(cwd), recordFileChange: (change: FileChangeReport) => changes.push(change) };
+
+		const result = await new LspTool(session).execute("lsp", {
+			action: "code_actions",
+			file: source,
+			line: 1,
+			apply: true,
+			query: "Move class",
+		});
+
+		expect(textResult(result)).toContain('Applied "Move class"');
+		expect(changes.map(change => ({ ...change, path: path.relative(cwd, change.path) }))).toEqual([
+			{ path: "Old.ts", tool: "lsp", before: "class Old {}\n", after: "class New {}\n" },
+			{ path: "Old.ts", tool: "lsp", before: "class New {}\n", after: null },
+			{ path: "New.ts", tool: "lsp", before: null, after: "class New {}\n" },
+			{ path: "created.ts", tool: "lsp", before: null, after: "" },
+			{ path: "stale.ts", tool: "lsp", before: "stale\n", after: null },
 		]);
 	});
 

@@ -25,6 +25,7 @@ import {
 	clearInitializationFailure,
 	describeActiveProgress,
 	ensureWorkspaceFolders,
+	executeCommand,
 	getActiveClients,
 	getClientForFile,
 	getOrCreateClient,
@@ -1135,7 +1136,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Apply the reference edits and move as one unit: a failed move rolls
 			// the reference edits back so the source, destination, and every
 			// reference file are left unchanged.
-			await applyEditsThenRename(referenceEdits, renameSource, renameDest);
+			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 
 			for (const [serverName, serverConfig] of servers) {
@@ -1294,7 +1295,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				if (documentPath) {
 					await reconcileFileFromDisk(client, documentPath, signal);
 				}
-				const result = await sendRequest(client, method, requestParams, signal);
+				const result =
+					method === "workspace/executeCommand"
+						? await executeCommand(client, requestParams, {
+								signal,
+								recordFileChange: this.session.recordFileChange,
+							})
+						: await sendRequest(client, method, requestParams, signal);
 				const formatted =
 					result === null || result === undefined
 						? "null"
@@ -1886,14 +1893,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								});
 							},
 							executeCommand: async commandItem => {
-								await sendRequest(
+								await executeCommand(
 									client,
-									"workspace/executeCommand",
 									{
 										command: commandItem.command,
 										arguments: commandItem.arguments ?? [],
 									},
-									signal,
+									{ signal, recordFileChange: this.session.recordFileChange },
 								);
 							},
 						});
