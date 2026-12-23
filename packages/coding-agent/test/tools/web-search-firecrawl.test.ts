@@ -264,7 +264,7 @@ describe("Firecrawl Developer Index provider", () => {
 
 	it.each<{ name: string; query: string; scope: Record<string, string>; reply: object; kept: string[] }>([
 		{
-			name: "keeps results of a renamed repository inside the requested slug",
+			name: "keeps the canonical URLs of a renamed repository and drops other repositories",
 			query: "effect cleanup site:github.com/facebook/react",
 			scope: { repos: "facebook/react", types: "issue,pull_request,readme" },
 			reply: {
@@ -273,13 +273,42 @@ describe("Firecrawl Developer Index provider", () => {
 					{ id: "issue:react/react#24553", url: "https://github.com/react/react/issues/24553" },
 					{ id: "pull_request:react/react#14069", url: "https://github.com/react/react/issues/14069" },
 					{ id: "readme:react/react", url: "https://github.com/react/react" },
+					{ id: "issue:react/react-native#1", url: "https://github.com/react/react-native/issues/1" },
+					{ id: "issue:preactjs/preact#2", url: "https://github.com/preactjs/preact/issues/2" },
 				],
 			},
 			kept: [
-				"https://github.com/facebook/react/issues/24553",
-				"https://github.com/facebook/react/pull/14069",
-				"https://github.com/facebook/react",
+				"https://github.com/react/react/issues/24553",
+				"https://github.com/react/react/pull/14069",
+				"https://github.com/react/react",
 			],
+		},
+		{
+			name: "applies an exclusion under the old slug to a renamed repository",
+			query: "effect cleanup site:github.com/facebook/react -site:github.com/facebook/react/issues",
+			scope: { repos: "facebook/react", types: "issue,pull_request,readme" },
+			reply: {
+				repos: [{ repo: "facebook/react", canonicalRepo: "react/react" }],
+				results: [
+					{ id: "issue:react/react#24553", url: "https://github.com/react/react/issues/24553" },
+					{ id: "pull_request:react/react#14069", url: "https://github.com/react/react/issues/14069" },
+				],
+			},
+			kept: ["https://github.com/react/react/pull/14069"],
+		},
+		{
+			name: "keeps a renamed repository's results next to another site",
+			query: "effect cleanup (site:github.com/facebook/react/issues OR site:react.dev)",
+			scope: { repos: "facebook/react", types: "issue,doc" },
+			reply: {
+				repos: [{ repo: "facebook/react", canonicalRepo: "react/react" }],
+				results: [
+					{ id: "issue:react/react#24553", url: "https://github.com/react/react/issues/24553" },
+					{ id: "doc:https://react.dev/reference", url: "https://react.dev/reference" },
+					{ id: "doc:https://vuejs.org/guide", url: "https://vuejs.org/guide" },
+				],
+			},
+			kept: ["https://github.com/react/react/issues/24553", "https://react.dev/reference"],
 		},
 		{
 			name: "leaves canonical URLs alone when the query names both the old and the new slug",
@@ -309,9 +338,9 @@ describe("Firecrawl Developer Index provider", () => {
 			kept: ["https://github.com/oven-sh/bun/issues/1234"],
 		},
 		{
-			name: "searches unscoped when a repository is only one of several sites",
+			name: "adds documentation to the repository types when another site is named",
 			query: "update test snapshots (site:github.com/oven-sh/bun OR site:bun.com)",
-			scope: {},
+			scope: { repos: "oven-sh/bun", types: "issue,pull_request,readme,doc" },
 			reply: {
 				results: [
 					{ id: "doc:https://bun.com/docs/test/snapshots", url: "https://bun.com/docs/test/snapshots" },
@@ -333,7 +362,7 @@ describe("Firecrawl Developer Index provider", () => {
 			query: "fix snapshot update site:www.github.com/oven-sh/bun",
 			scope: { repos: "oven-sh/bun", types: "issue,pull_request,readme" },
 			reply: { results: [{ id: "issue:oven-sh/bun#1234", url: "https://github.com/oven-sh/bun/issues/1234" }] },
-			kept: ["https://www.github.com/oven-sh/bun/issues/1234"],
+			kept: ["https://github.com/oven-sh/bun/issues/1234"],
 		},
 	])("$name", async ({ query, scope, reply, kept }) => {
 		const { fetch, requests } = recordingFetch(() => reply);
@@ -367,18 +396,28 @@ describe("Firecrawl Developer Index provider", () => {
 		expect(`${requests[0].url.origin}${requests[0].url.pathname}`).toBe(DEV_URL);
 	});
 
-	it("never sends a self-hosted server's credential to the hosted index", async () => {
+	it.each([
+		"http://localhost:3002",
+		"http://api.firecrawl.dev",
+		"https://api.firecrawl.dev:8443",
+		"https://api.firecrawl.dev.example.com",
+		"https://eu.api.firecrawl.dev",
+		"https://api.firecrawl.dev@example.com",
+		"api.firecrawl.dev",
+	])("never sends the credential of another server to the hosted index: %s", async baseUrl => {
 		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
-		const response = await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002" }, () =>
-			searchFirecrawlDeveloper({ ...devParams("self hosted with credential", providerAuthStorage), fetch }),
-		);
-		expect(requests[0].headers.get("Authorization")).toBeNull();
-		expect(response.authMode).toBe("keyless");
+		await withEnv({ FIRECRAWL_BASE_URL: baseUrl }, async () => {
+			const response = await searchFirecrawlDeveloper({ ...devParams("other server"), fetch });
+			expect(response.authMode).toBe("keyless");
+			expect(new FirecrawlDeveloperProvider().isKeyless(providerAuthStorage)).toBe(true);
+		});
+		expect(requests.map(request => request.headers.get("Authorization"))).toEqual([null]);
 	});
 
 	it.each([
 		{ FIRECRAWL_BASE_URL: undefined, FIRECRAWL_API_URL: "https://api.firecrawl.dev" },
 		{ FIRECRAWL_BASE_URL: "https://API.firecrawl.dev/v1/", FIRECRAWL_API_URL: undefined },
+		{ FIRECRAWL_BASE_URL: "https://api.firecrawl.dev:443", FIRECRAWL_API_URL: undefined },
 	])("uses the configured credential when the base URL names the hosted API: %p", async env => {
 		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
 		await withEnv(env, async () => {

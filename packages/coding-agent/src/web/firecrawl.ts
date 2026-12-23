@@ -18,12 +18,13 @@ export function configuredFirecrawlBaseUrl(): string | undefined {
 
 /**
  * Whether the configured base URL names a server other than the hosted API, so
- * the configured credential belongs to that server. An unparsable base counts
- * as self-hosted: its credential must not reach the hosted API by accident.
+ * the configured credential belongs to that server. Only the exact hosted origin
+ * counts as hosted: another scheme, port or host name, or an unparsable base,
+ * must not hand its credential to the hosted API.
  */
 export function isFirecrawlSelfHosted(): boolean {
 	const configured = configuredFirecrawlBaseUrl();
-	return configured !== undefined && URL.parse(configured)?.host !== new URL(FIRECRAWL_DEFAULT_BASE_URL).host;
+	return configured !== undefined && URL.parse(configured)?.origin !== new URL(FIRECRAWL_DEFAULT_BASE_URL).origin;
 }
 
 /**

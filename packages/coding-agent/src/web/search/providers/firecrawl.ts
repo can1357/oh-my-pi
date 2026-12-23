@@ -252,10 +252,7 @@ export class FirecrawlProvider extends SearchProvider {
 
 const DEVELOPER_PASSAGES = 2;
 const DEVELOPER_SNIPPET_CHARS = 2_000;
-/**
- * Result types that can match a repository `site:`, by the path segment after
- * the repository. `repos` cannot scope documentation, so a repo-scoped search drops it.
- */
+/** Result types that can match a repository `site:`, by the path segment after the repository. */
 const DEVELOPER_REPO_TYPES = new Map<string | undefined, readonly string[]>([
 	[undefined, ["issue", "pull_request", "readme"]],
 	["issues", ["issue"]],
@@ -289,44 +286,43 @@ interface DeveloperRepoScope {
 }
 
 /**
- * Map `site:` values to repository scopes. Sites are any-of, so one value the
- * `repos` filter cannot express leaves the whole search unscoped (empty result)
- * and the central `site:` filter enforces them.
+ * Map `site:` values to repository scopes. Other hosts are skipped: only
+ * documentation can match them, and `repos` does not restrict documentation.
+ * A GitHub value the `repos` filter cannot express leaves the whole search
+ * unscoped (empty result), and the central `site:` filter enforces the sites.
  */
 function developerRepoScopes(sites: readonly string[]): DeveloperRepoScope[] {
 	const scopes: DeveloperRepoScope[] = [];
 	for (const site of sites) {
 		const [host, owner, repo, section] = site.split("/");
+		if (host !== "github.com" && host !== "www.github.com") continue;
 		const types = DEVELOPER_REPO_TYPES.get(section);
-		if ((host !== "github.com" && host !== "www.github.com") || !owner || !repo || !types) return [];
+		if (!owner || !repo || !types) return [];
 		scopes.push({ site, host, repo: `${owner}/${repo}`, types });
 	}
 	return scopes;
 }
 
 /**
- * Result URL as the requested scope spells it. The index lists pull requests
- * under `/issues/<n>` and answers a renamed repository under its canonical slug;
- * GitHub redirects the requested slug, and the `site:` filter only accepts that one.
+ * Address of a result under the `site:` value that asked for it, when its own
+ * URL does not match one: the index answers a renamed repository under its
+ * canonical slug, and always on `github.com`.
  */
-function developerResultUrl(
+function developerAliasUrl(
 	url: string,
-	id: string | null | undefined,
 	scopes: readonly DeveloperRepoScope[],
 	canonicalRepos: ReadonlyMap<string, string>,
-): string {
+): string | undefined {
+	if (scopes.some(scope => matchesSite(url, scope.site))) return undefined;
 	const match = /^https:\/\/github\.com\/([^/?#]+\/[^/?#]+)(.*)$/.exec(url);
-	if (!match) return url;
+	if (!match) return undefined;
 	const repo = match[1].toLowerCase();
-	const path = id?.startsWith("pull_request:") ? match[2].replace(/^\/issues\//, "/pull/") : match[2];
-	const canonicalUrl = `https://github.com/${match[1]}${path}`;
-	if (scopes.some(scope => matchesSite(canonicalUrl, scope.site))) return canonicalUrl;
 	for (const scope of scopes) {
 		if ((canonicalRepos.get(scope.repo) ?? scope.repo) !== repo) continue;
-		const requestedUrl = `https://${scope.host}/${scope.repo}${path}`;
-		if (matchesSite(requestedUrl, scope.site)) return requestedUrl;
+		const aliasUrl = `https://${scope.host}/${scope.repo}${match[2]}`;
+		if (matchesSite(aliasUrl, scope.site)) return aliasUrl;
 	}
-	return canonicalUrl;
+	return undefined;
 }
 
 async function callFirecrawlDeveloper(
@@ -360,8 +356,8 @@ async function callFirecrawlDeveloper(
  * Search Firecrawl's Developer Index (`GET /v2/search/developer`): ranked
  * GitHub issues, merged pull requests, READMEs and curated documentation with
  * their matched passages in Markdown. Works keyless; a Firecrawl credential
- * raises the rate limit. `site:github.com/<owner>/<repo>` scopes the search to
- * that repository when every `site:` names one. The index has no date filter, so `recency` is ignored.
+ * raises the rate limit. `site:github.com/<owner>/<repo>` scopes the repository
+ * results to that repository. The index has no date filter, so `recency` is ignored.
  */
 export async function searchFirecrawlDeveloper(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -373,8 +369,10 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 	});
 	const scopes = developerRepoScopes(parsed.sites);
 	if (scopes.length > 0) {
+		const types = new Set(scopes.flatMap(scope => scope.types));
+		if (scopes.length < parsed.sites.length) types.add("doc");
 		query.set("repos", [...new Set(scopes.map(scope => scope.repo))].join(","));
-		query.set("types", [...new Set(scopes.flatMap(scope => scope.types))].join(","));
+		query.set("types", [...types].join(","));
 	}
 
 	const { data, apiKey: resolvedKey } = await withFirecrawlKey(
@@ -391,7 +389,11 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 	const sources: SearchSource[] = [];
 	for (const result of data.results ?? []) {
 		if (!result.url) continue;
-		const url = developerResultUrl(result.url, result.id, scopes, canonicalRepos);
+		// The index lists pull requests under `/issues/<n>`.
+		const url = result.id?.startsWith("pull_request:")
+			? result.url.replace(/^(https:\/\/github\.com\/[^/]+\/[^/]+)\/issues\//, "$1/pull/")
+			: result.url;
+		const aliasUrl = developerAliasUrl(url, scopes, canonicalRepos);
 		const passages = (result.passages ?? [])
 			.map(passage => passage.text?.trim())
 			.filter(Boolean)
@@ -399,6 +401,7 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 		sources.push({
 			title: result.title?.trim() || url,
 			url,
+			...(aliasUrl === undefined ? {} : { aliasUrl }),
 			snippet: passages.slice(0, DEVELOPER_SNIPPET_CHARS) || undefined,
 		});
 	}
