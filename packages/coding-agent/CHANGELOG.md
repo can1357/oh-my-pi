@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
 ### Breaking Changes
 
 - Tool calls and edits a model writes as plain text no longer run by default, since a file, web page or image can get a model to write one. The first time a model does it, omp shows what it tried to do and asks whether to dangerously enable them for that model for good (`tools.textToolCallModels`); `/text-tools` changes that later. A model that has made a regular tool call is refused without asking, and hosts known to support regular tool calls (OpenAI, Anthropic, Google, DeepSeek, Moonshot, Kimi Code and xAI on their own APIs) never run or offer them and ignore in-band `tools.format` values. With intent tracing on, a text call missing the intent its tool asks for is refused even when enabled. Models without native tool support have no tools until you allow it. Set `tools.textToolCalls: true` to allow them for every model on other hosts, or `false` to refuse them silently. Project settings cannot turn them on.

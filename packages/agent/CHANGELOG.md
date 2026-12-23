@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.12] - 2026-12-23
+
 ### Breaking Changes
 
 - Agents now ignore `dialect` and `dialectResolver`, and refuse tool calls the model writes as text, unless `textToolCalls` is `true`. It can also be a function that decides per model.
