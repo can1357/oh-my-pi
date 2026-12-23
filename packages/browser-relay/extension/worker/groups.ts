@@ -55,7 +55,7 @@ function isGroupColor(color: string): color is GroupColor {
 	return GROUP_COLORS.some(known => known === color);
 }
 
-/** Move tabs into the per-window relay group, creating or reusing it by title (relay `group` RPC). */
+/** Move tabs in normal windows into the per-window relay group, creating or reusing it by title (relay `group` RPC). */
 export async function groupRelayTabs(
 	tabIds: number[],
 	title: string,
@@ -66,6 +66,9 @@ export async function groupRelayTabs(
 	void chrome.storage.session.set({ ompGroupTitle: title });
 	const grouped: Record<string, number> = {};
 	for (const [windowId, ids] of await groupableByWindow(tabIds)) {
+		// Popups (sign-in, checkout) usually close themselves while still grouped, which leaves the group saved.
+		const win = await chrome.windows.get(windowId).catch(() => null);
+		if (win?.type !== "normal") continue;
 		const existing = await chrome.tabGroups.query({ title, windowId });
 		let groupId: number;
 		if (existing[0]) {
