@@ -247,7 +247,8 @@ function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]):
 	const listings: Map<number, number | undefined>[] = [];
 	for (const listing of [
 		"id FROM history INDEXED BY sqlite_autoindex_history_1",
-		"id, created_at FROM history INDEXED BY idx_history_created_at",
+		// An outdated page can still list a row's old time next to its new one.
+		"id, max(created_at) AS created_at FROM history INDEXED BY idx_history_created_at GROUP BY id",
 		"id FROM history_fts_docsize",
 	]) {
 		try {

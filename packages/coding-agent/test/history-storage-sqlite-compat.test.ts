@@ -684,6 +684,38 @@ it("restores a prompt submitted again only in the log with its new time and with
 	expect(storage.search("alpha", 100).map(entry => entry.prompt)).toEqual(["alpha prompt 3"]);
 });
 
+it("restores a prompt with its newest time when an outdated page of the chronological index still lists the old one", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-resubmitted-outdated-");
+	const dbPath = tempDir.join("history.db");
+	let oldTimes = 0;
+	let pageSize = 0;
+	let outdated: Uint8Array | undefined;
+	let resubmittedAt = 0;
+	const storage = await openWithDamageBeforeLatePrompts(dbPath, (store, db) => {
+		// Enough newer prompts that the old and the new time of the prompt are on different leaves.
+		const insert = db.query("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, 2, '/p', 'b')");
+		db.transaction(() => {
+			for (let i = 0; i < 1000; i++) insert.run(`newer ${i}`);
+		})();
+		oldTimes = edgeLeaf(db, "idx_history_created_at", "last");
+		pageSize = rootPage(db, "history").page_size;
+		outdated = Buffer.from(db.serialize().subarray((oldTimes - 1) * pageSize, oldTimes * pageSize));
+		void store.add(ALPHAS[395]!, "/new", "c");
+		void store.flush();
+		resubmittedAt = db
+			.query<{ created_at: number }, [string]>("SELECT created_at FROM history WHERE prompt = ?")
+			.get(ALPHAS[395]!)!.created_at;
+	});
+	expect(resubmittedAt).toBeGreaterThan(2);
+	damagePageInWal(dbPath, oldTimes, pageSize, outdated);
+	await storage.add(ALPHAS[399]!, "/p", "c");
+
+	const [restored] = storage.search(ALPHAS[395]!, 1);
+	expect(restored).toMatchObject({ prompt: ALPHAS[395]!, created_at: resubmittedAt });
+	expect(restored?.cwd).toBeUndefined();
+	expect(restored?.sessionId).toBeUndefined();
+});
+
 it("does not bring back a deleted prompt that an outdated page of the unique index still lists", async () => {
 	tempDir = TempDir.createSync("omp-history-wal-damage-outdated-");
 	const dbPath = tempDir.join("history.db");
