@@ -5,6 +5,7 @@
 ### Changed
 
 - Automatic forked side turns (`title-fork`, subagent completion probes, speculative/bridge/idle `handoff`, composer and precise predictions, and idle recaps) now respect each model's `side-turn-cache` capability, avoiding cold full-transcript replays on stateful transports such as `antigravity-acp` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932), [#21841](https://github.com/can1357/oh-my-pi/issues/21841)).
+- The empty-stop error after the retry cap names the stop reason and the text, tool-call and reasoning blocks that arrived ([#18286](https://github.com/can1357/oh-my-pi/issues/18286), [#19978](https://github.com/can1357/oh-my-pi/pull/19978) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ### Fixed
 
