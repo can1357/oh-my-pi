@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
+import { clearPluginRootsAndCaches } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { discoverAndLoadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { getAllPluginToolPaths } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { __closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { getAgentDir, getPluginsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -79,6 +81,84 @@ describe("plugin extension discovery", () => {
 		expect(extension?.commands.has(name)).toBe(true);
 		return extensions;
 	}
+
+	it("refreshes module and tool admission when an installed AP manifest changes at the same path", async () => {
+		const entry = "dist/extension.ts";
+		const dir = await install("@demo/plugin", "omp", `./${entry}`, {
+			[entry]: named("plugin-ext"),
+			"dist/tool.ts": "export default () => [];\n",
+		});
+		const toolPath = path.join(dir, "dist", "tool.ts");
+		await Bun.write(
+			path.join(dir, "package.json"),
+			JSON.stringify({
+				name: "@demo/plugin",
+				version: "1.0.0",
+				omp: { extensions: ["./dist/extension.ts"], tools: "./dist/tool.ts" },
+			}),
+		);
+		const manifestPath = path.join(dir, "plugin.json");
+		const validManifest = JSON.stringify({
+			$schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+			name: "demo-plugin",
+		});
+		await Bun.write(manifestPath, validManifest);
+		const initial = await discoverAndLoadExtensions([], project.path());
+		expect(initial.extensions.some(ext => ext.commands.has("plugin-ext"))).toBe(true);
+		expect(await getAllPluginToolPaths(project.path())).toContain(toolPath);
+
+		await Bun.write(
+			path.join(dir, "plugin.json"),
+			JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", name: "Bad--Name" }),
+		);
+		clearPluginRootsAndCaches();
+
+		const result = await discoverAndLoadExtensions([], project.path());
+
+		expect(result.extensions.find(ext => ext.path.endsWith(path.join("dist", "extension.ts")))).toBeUndefined();
+		expect(await getAllPluginToolPaths(project.path())).not.toContain(toolPath);
+
+		await Bun.write(manifestPath, validManifest);
+		clearPluginRootsAndCaches();
+		const repaired = await discoverAndLoadExtensions([], project.path());
+		expect(repaired.extensions.some(ext => ext.commands.has("plugin-ext"))).toBe(true);
+		expect(await getAllPluginToolPaths(project.path())).toContain(toolPath);
+	});
+
+	// `-e`/settings paths are filtered by the loader; legacy `.omp/settings.json#extensions`
+	// is expanded separately by the native provider, so each source must reject on its own.
+	it.each(["configured", "settings.json"] as const)(
+		"loads a %s extension directory only when its Agent Plugins manifest is valid (§5.2)",
+		async source => {
+			const writePackage = async (dirName: string, pluginName: string, cmdName: string): Promise<string> => {
+				const dir = path.join(project.path(), dirName);
+				await Bun.write(
+					path.join(dir, "plugin.json"),
+					JSON.stringify({
+						$schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+						name: pluginName,
+					}),
+				);
+				await Bun.write(path.join(dir, "index.ts"), named(cmdName));
+				return dir;
+			};
+			const valid = await writePackage("valid-pkg", "valid-pkg", "valid-ext");
+			const invalid = await writePackage("invalid-pkg", "Bad--Name", "invalid-ext");
+			let configuredPaths = [valid, invalid];
+			if (source === "settings.json") {
+				await Bun.write(
+					path.join(project.path(), ".omp", "settings.json"),
+					JSON.stringify({ extensions: configuredPaths }),
+				);
+				configuredPaths = [];
+			}
+
+			const result = await discoverAndLoadExtensions(configuredPaths, project.path());
+
+			expect(result.extensions.some(ext => ext.commands.has("valid-ext"))).toBe(true);
+			expect(result.extensions.some(ext => ext.commands.has("invalid-ext"))).toBe(false);
+		},
+	);
 
 	it("loads an installed omp extension whose detached API methods retain their receiver", async () => {
 		const entry = "dist/extension.ts";
