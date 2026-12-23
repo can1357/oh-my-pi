@@ -437,6 +437,44 @@ describe("monitor events", () => {
 		]);
 		expect(details.nextCursor).toBeUndefined();
 	});
+
+	it("reports only changed and failed pages of an Exa URL monitor run", async () => {
+		process.env.EXA_API_KEY = "exa-key";
+		const harness = setup(() =>
+			Response.json({
+				data: [
+					{
+						id: "monitor_run_1",
+						type: "url",
+						status: "completed",
+						completedAt: "2026-12-06T00:00:00Z",
+						output: {
+							results: [
+								{
+									url: "https://example.com/ipad",
+									hasChange: true,
+									content: { price: 379 },
+									diff: "-$399\n+$379",
+								},
+								{ url: "https://example.com/quiet", hasChange: false },
+								{ url: "https://example.com/pencil", hasChange: false, error: { tag: "CRAWL_TIMEOUT" } },
+							],
+							hasMore: true,
+							nextCursor: "r2",
+						},
+					},
+				],
+				hasMore: false,
+				nextCursor: null,
+			}),
+		);
+		const { details } = await harness.run({ op: "events", id: "monitor_201m6j8kq3001bgntz49ekrx27cha" });
+		const event = details.events?.[0];
+		expect(event?.links.map(link => link.url)).toEqual(["https://example.com/ipad", "https://example.com/pencil"]);
+		expect(event?.links[1]?.note).toContain("CRAWL_TIMEOUT");
+		expect(event?.text).toContain('{"price":379}');
+		expect(event?.text).toMatch(/\bfirst 3 pages\b/);
+	});
 });
 
 describe("monitor delete and list", () => {
@@ -448,6 +486,11 @@ describe("monitor delete and list", () => {
 			"https://api.firecrawl.dev/v2/monitor/01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f",
 		],
 		["01m96w5mmvbcvehv4s61evtzsj", "DELETE", "https://api.exa.ai/monitors/01m96w5mmvbcvehv4s61evtzsj"],
+		[
+			"monitor_201m6j8kq3001bgntz49ekrx27cha",
+			"DELETE",
+			"https://api.exa.ai/monitors/monitor_201m6j8kq3001bgntz49ekrx27cha",
+		],
 	])("routes delete of %s to its provider", async (id, method, url) => {
 		process.env.PARALLEL_API_KEY = "par-key";
 		process.env.FIRECRAWL_API_KEY = "fc-key";
@@ -463,6 +506,29 @@ describe("monitor delete and list", () => {
 		await expect(harness.run({ op: "delete", id: "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f" })).rejects.toThrow(
 			"firecrawl monitor API error (404): Monitor not found",
 		);
+	});
+
+	it("lists Exa URL monitors, which Exa leaves out unless asked for every type", async () => {
+		process.env.EXA_API_KEY = "exa-key";
+		const urlMonitor = {
+			id: "monitor_201m6j8kq3001bgntz49ekrx27cha",
+			type: "url",
+			status: "active",
+			urls: ["https://example.com/a", "https://example.com/b"],
+			trigger: null,
+		};
+		// Mirrors GET /monitors: `type` defaults to `search`.
+		const harness = setup(url =>
+			Response.json({
+				data: ["url", "all"].includes(url.searchParams.get("type") ?? "search") ? [urlMonitor] : [],
+				hasMore: false,
+				nextCursor: null,
+			}),
+		);
+		const { details } = await harness.run({ op: "list", provider: "exa" });
+		expect(details.monitors).toHaveLength(1);
+		expect(details.monitors?.[0]).toMatchObject({ id: urlMonitor.id, status: "active" });
+		for (const url of urlMonitor.urls) expect(details.monitors?.[0]?.target).toContain(url);
 	});
 
 	it("lists every configured provider and reports a failing one alongside the rest", async () => {

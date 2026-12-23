@@ -30,9 +30,12 @@ export function parseMonitorFrequency(value: string | undefined): MonitorFrequen
 	return { text, hours };
 }
 
-/** Which provider minted a monitor id: Parallel `monitor_…`, Firecrawl UUIDs, Exa 26-char ids. */
+/**
+ * Which provider minted a monitor id: Parallel `monitor_<hex>`, Firecrawl UUIDs, Exa 26-char ids for
+ * search monitors and `monitor_<base36>` for URL monitors.
+ */
 export function inferMonitorProvider(id: string): MonitorProvider | undefined {
-	if (id.startsWith("monitor_")) return "parallel";
+	if (id.startsWith("monitor_")) return /^monitor_[0-9a-f]+$/i.test(id) ? "parallel" : "exa";
 	if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return "firecrawl";
 	if (/^[0-9a-z]{26}$/.test(id)) return "exa";
 	return undefined;
