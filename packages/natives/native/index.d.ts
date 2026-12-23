@@ -225,6 +225,11 @@ export declare class DesktopSession {
    * lock gives up shortly before it.
    */
   setRunDeadline(remainingMs: number): void
+  /**
+   * Draw the agent cursor in the dark or light face and palette `palette`
+   * (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+   */
+  setAgentCursorAppearance(dark: boolean, palette: number): void
   capture(target: string, caps?: CaptureCaps | undefined | null): Promise<DesktopCapture>
   /**
    * Capture a fresh native-detail region without replacing the full input
@@ -631,6 +636,55 @@ export declare class LineMatcher {
 }
 
 /**
+ * Microphone and speaker of a live call whose Opus packets travel over the
+ * host's own socket.
+ *
+ * The microphone is processed as in `LiveWebRtcPeer` (echo cancellation,
+ * noise suppression, auto gain); received packets may arrive faster than
+ * real time and queue ahead of the speaker.
+ */
+export declare class LiveSocketAudio {
+  /**
+   * Create idle call audio and register its callbacks, plus devices and
+   * microphone processing. `onPacket` receives one 20 ms Opus packet
+   * (48 kHz mono) of the processed microphone at a time, silence while
+   * muted; `onLevels` reports as in `LiveWebRtcPeer`; `onFailure` fires at
+   * most once, when the audio broke and only `close` is left to do.
+   */
+  constructor(onPacket: (error: Error | null, packet: Buffer) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveSocketAudioOptions | undefined | null)
+  /**
+   * Open the microphone, then the speaker. Waits while the OS asks for
+   * microphone permission; `close` cancels that wait. Rejects when a
+   * device cannot be opened, when already open, and after `close`.
+   */
+  open(): Promise<void>
+  /**
+   * Decode one mono Opus packet of any duration and queue it for the
+   * speaker. A malformed packet is skipped; packets before `open` resolves
+   * and after `close` are ignored.
+   */
+  play(packet: Uint8Array): void
+  /**
+   * Drop everything queued and not yet played, so the speaker goes quiet,
+   * and return how many ms were dropped. The next packet starts a new
+   * stream with a fresh decoder.
+   */
+  clear(): number
+  /** Audio queued and not yet played, in ms. */
+  get queuedMs(): number
+  /**
+   * Send silence instead of the microphone while `muted`; capture and
+   * echo cancellation keep running.
+   */
+  setMuted(muted: boolean): void
+  /**
+   * Stop and release the microphone and the speaker. Idempotent, and safe
+   * before and during `open`, which then rejects.
+   */
+  close(): Promise<void>
+}
+
+/**
  * WebRTC peer that captures and processes the microphone itself (echo
  * cancellation, noise suppression, auto gain) and renders remote Opus audio.
  */
@@ -985,6 +1039,16 @@ export declare class RunTrace {
    */
   snapshot(): string
   /**
+   * Incremental JSON relative to a snapshot of this run (`since` is its
+   * `seq`, or zero for the first poll). `historyStart` is the absolute
+   * index of the first retained record. Keep `historyKeep` records from
+   * there, then append `snapshot.history`, replacing any coalesced tail.
+   * A null `unitIndices` replaces all units and the script; otherwise
+   * retain the script and replace/append just the indexed `snapshot.units`.
+   * All remaining `snapshot` fields replace their previous values.
+   */
+  snapshotSince(since: number): string
+  /**
    * Render directly over the borrowed native state; no snapshot or syntax
    * roundtrip.
    */
@@ -1122,7 +1186,13 @@ export declare class ShellVisualization {
   presentAsync(options: ShellVizOptions): Promise<string>
 }
 
-/** One word-completion engine running on its own thread. */
+/**
+ * One word-completion engine running on its own thread.
+ *
+ * The engine (model weights included) lives until [`TextPredictor::close`]
+ * or garbage collection drops the job sender; JS GC does not see native
+ * memory, so owners MUST close engines they retire.
+ */
 export declare class TextPredictor {
   /**
    * Spawn the engine thread and start opening the engine; load errors
@@ -1132,6 +1202,11 @@ export declare class TextPredictor {
    * Returns an error when the engine thread cannot be spawned.
    */
   constructor(options: TextPredictorOptions)
+  /**
+   * Stop the engine and free it once already-queued calls finish; later
+   * calls reject. Resolves after the engine is dropped. Idempotent.
+   */
+  close(): Promise<void>
   /**
    * Resolve once the engine has loaded.
    *
@@ -1500,6 +1575,31 @@ export declare function __ompSetGrammarDir(dir: string): void
  * with an actionable error instead of a later `<sym> is not a function` crash.
  */
 export declare function __piNativesBuildVersion(): string | null
+
+/**
+ * The agent cursor's art for the generated files. Written by
+ * `bun run gen:cursor-art`.
+ */
+export declare function agentCursorArt(): AgentCursorArt
+
+/** The agent cursor's art, one JSON document per generated file. */
+export interface AgentCursorArt {
+  /**
+   * The page overlay's sheets, ramps and constants:
+   * `packages/browser-relay/extension/overlay/cursor-art.generated.json`.
+   */
+  relay: string
+  /**
+   * Scripted drags and the comet each shows, for the relay's trail port:
+   * `packages/browser-relay/test/fixtures/cursor-trail.generated.json`.
+   */
+  trail: string
+  /**
+   * Each palette's three stops, for matching subagents to theme colors:
+   * `packages/coding-agent/src/tools/cursor-palettes.generated.json`.
+   */
+  palettes: string
+}
 
 /** Parses and classifies a bash or zsh command for `bash` tool approval. */
 export declare function analyzeBashApproval(command: string, dialect?: 'bash' | 'zsh'): BashApprovalAnalysis
@@ -4115,6 +4215,29 @@ export interface LiveOpusModeHistogram {
   celt: number
 }
 
+/** Optional `LiveSocketAudio` behavior. */
+export interface LiveSocketAudioOptions {
+  /**
+   * Speaker id from `listAudioDevices().outputs`; unset plays to the
+   * system default. An unknown id fails `open` with an error naming it.
+   */
+  outputDeviceId?: string
+  /**
+   * Microphone id from `listAudioDevices().inputs`; unset captures from
+   * the system default. An unknown id fails `open` with an error naming it.
+   */
+  inputDeviceId?: string
+  /** Cancel the speaker's echo in the microphone (AEC3). Default true. */
+  echoCancellation?: boolean
+  /** Suppress stationary background noise. Default true. */
+  noiseSuppression?: boolean
+  /**
+   * Adapt the microphone's digital gain toward a speech target (AGC2).
+   * Default true.
+   */
+  autoGain?: boolean
+}
+
 /** Optional `LiveWebRtcPeer` behavior. */
 export interface LiveWebRtcPeerOptions {
   /**
@@ -4519,6 +4642,18 @@ export interface PdfMarkdownResult {
   pagesNeedingOcr: Array<number>
   /** Whether the document contains text encoding problems. */
   hasEncodingIssues: boolean
+}
+
+/** One rendered PDF page. */
+export interface PdfPageImage {
+  /** PNG-encoded page image on an opaque white background. */
+  png: Uint8Array
+  /** Image width in pixels. */
+  width: number
+  /** Image height in pixels. */
+  height: number
+  /** Number of pages in the document. */
+  pageCount: number
 }
 
 /**
@@ -5058,6 +5193,17 @@ export interface RenderHtmlOptions {
 export declare function renderMermaidAscii(text: string, options?: MermaidRenderOptions | undefined | null): string
 
 /**
+ * Render one page of the PDF at `path` to a PNG whose longer side is
+ * `long_side_px` pixels, keeping the page's aspect ratio and rotation.
+ *
+ * `page` is one-indexed. Rejections carry a `code`: `ERR_PDF_PAGE_RANGE`
+ * when the page is past the end of the document (the message names the page
+ * count), `ERR_PDF_LOAD` when the file cannot be read, parsed or decrypted,
+ * and `ERR_PDF_RENDER` when the page cannot be rendered or encoded.
+ */
+export declare function renderPdfPage(path: string, page: number, longSidePx: number): Promise<PdfPageImage>
+
+/**
  * Render pre-normalized text on a worker and return its indexed PNG as base64.
  * Height hugs used rows with a 64px floor. Overlong input clips to the grid.
  */
@@ -5094,7 +5240,8 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character.
+ * Select one face covering every supplied printable character: an installed
+ * face when one does, else the bundled `DejaVu Sans Mono` subset.
  *
  * Runs on a worker: the first call reads every installed face's `cmap` and
  * parses covering faces' outlines. The caller supplies distinct scalars,

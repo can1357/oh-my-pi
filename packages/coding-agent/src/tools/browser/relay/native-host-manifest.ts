@@ -5,6 +5,7 @@ import { $ } from "bun";
 import { resolveRestartCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
 import { quotePosixArgument, quotePosixArgv } from "../../../utils/shell-quote";
+import { tokenizeShellSegments } from "../../shell-tokenize";
 import { chromiumUserDataDirs } from "./chromium-profiles";
 import { NATIVE_HOST } from "./protocol";
 
@@ -96,6 +97,39 @@ function launcherText(platform: NodeJS.Platform, command: readonly string[], env
 	const sets = vars.map(([name, value]) => `set "${name}=${value.replace(/%/g, "%%")}"\r\n`).join("");
 	const line = argv.map(arg => `"${arg.replace(/%/g, "%%")}"`).join(" ");
 	return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${sets}${line}\r\nexit /b %errorlevel%\r\n`;
+}
+
+/** The omp command a launcher written by {@link launcherText} starts. */
+function parseLauncherCommand(script: string, platform: NodeJS.Platform): string[] {
+	const line = script.split(/\r?\n/).find(text => text.includes("native-host")) ?? "";
+	const argv =
+		platform === "win32"
+			? Array.from(line.matchAll(/"([^"]*)"/g), match => match[1]!.replace(/%%/g, "%"))
+			: (tokenizeShellSegments(line)[0]?.slice(1) ?? []);
+	return argv.slice(0, argv.lastIndexOf("browser-relay"));
+}
+
+/**
+ * Whether the launcher in `dir` starts another omp than `command` and that omp still exists. False without
+ * a launcher, and for one whose program is gone, which any omp may repair.
+ */
+export async function relayLauncherHeldByAnother(
+	dir: string,
+	command: readonly string[] = resolveRestartCmd(),
+	platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+	const script = await Bun.file(launcherPath(dir, platform))
+		.text()
+		.catch((error: unknown) => {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		});
+	if (script === undefined) return false;
+	const held = parseLauncherCommand(script, platform);
+	const same = held.length === command.length && held.every((arg, i) => path.relative(arg, command[i]!) === "");
+	if (same || held.length === 0) return false;
+	const present = await Promise.all(held.filter(arg => path.isAbsolute(arg)).map(arg => Bun.file(arg).exists()));
+	return present.every(Boolean);
 }
 
 /**

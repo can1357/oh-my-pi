@@ -1,9 +1,9 @@
 name: "bun install (shared cache)"
 description: >
    Ensure bun is on PATH, then run `bun install --frozen-lockfile` with a warm
-   package store. bun setup is skipped when the runner already ships a bun
-   that satisfies the repo pin (the vmon `omp-ci` template), and only fetched
-   on runners that lack it (e.g. GitHub-hosted). vmon runners use the store
+   package store. bun setup is skipped when the runner already ships the exact
+   bun in `.bun-version` (the vmon `omp-ci` template), and fetched on runners
+   with any other bun or none (e.g. GitHub-hosted). vmon runners use the store
    baked into the template; GitHub-hosted runners use the stock actions/cache
    backend.
 
@@ -14,42 +14,28 @@ runs:
         id: env
         shell: bash
         run: |
-           # bun is baked into the vmon omp-ci template — reuse it only when it
-           # satisfies the repo pin (package.json "packageManager"). The pin is
-           # either exact ("bun@1.4.2") or a floor ("bun@>=1.4"): an exact pin
-           # installs that build on mismatch, a floor installs latest when the
-           # preloaded bun is older than the floor. A lagging preloaded bun skews
-           # version-sensitive codegen (gen:export-viewer) and test-runner behavior.
-           want="$(sed -n 's/.*"packageManager": *"bun@\([^"]*\)".*/\1/p' package.json)"
+           # Every CI job runs the exact bun in `.bun-version`, the same pin the
+           # setup-bun steps read. package.json "packageManager" is only the
+           # floor users need; CI never runs "whatever satisfies the floor",
+           # because the type checker, codegen and test runner change between
+           # releases. The vmon omp-ci template's baked bun is reused only when
+           # it is that exact build.
+           want="$(tr -d '[:space:]' < .bun-version)"
            if [ -z "$want" ]; then
-             echo "::error::could not read pinned bun version from package.json packageManager"
+             echo "::error::could not read the CI bun version from .bun-version"
              exit 1
            fi
-           case "$want" in
-             '>='*) floor="${want#>=}"; install="latest" ;;
-             *)     floor="$want";      install="bun-v$want" ;;
-           esac
-           # bun.sh/install takes a release tag argument; "latest" is spelled as no argument.
-           echo "bun_install=$([ "$install" = latest ] || echo "$install")" >> "$GITHUB_OUTPUT"
+           echo "bun_install=bun-v$want" >> "$GITHUB_OUTPUT"
            have=""
            if command -v bun >/dev/null 2>&1; then
              have="$(bun --version)"
            fi
-           ok=false
-           if [ -n "$have" ]; then
-             if [ "$install" = latest ]; then
-               # floor satisfied when the floor sorts first (or equal) under sort -V
-               [ "$(printf '%s\n%s\n' "$floor" "$have" | sort -V | head -n1)" = "$floor" ] && ok=true
-             elif [ "$have" = "$want" ]; then
-               ok=true
-             fi
-           fi
-           if [ "$ok" = true ]; then
+           if [ "$have" = "$want" ]; then
              echo "setup_bun=false" >> "$GITHUB_OUTPUT"
-             echo "bun present: $have (satisfies $want)"
+             echo "bun present: $have"
            else
              echo "setup_bun=true" >> "$GITHUB_OUTPUT"
-             echo "bun on runner: ${have:-none}; does not satisfy $want, installing $install"
+             echo "bun on runner: ${have:-none}; installing $want"
            fi
            # vmon runners export VMON_CI=1 (the `ci` template's runner .env).
            # Their omp-ci template bakes the bun store, warmed from a pinned
@@ -68,9 +54,7 @@ runs:
         shell: bash
         run: |
            export BUN_INSTALL="${HOME}/.bun"
-           # Unquoted on purpose: an empty tag (floor pin) must pass no argument, which the
-           # script reads as "latest".
-           curl -fsSL https://bun.sh/install | bash -s -- ${{ steps.env.outputs.bun_install }}
+           curl -fsSL https://bun.sh/install | bash -s -- "${{ steps.env.outputs.bun_install }}"
            echo "${BUN_INSTALL}/bin" >> "$GITHUB_PATH"
 
       # Off-infra (GitHub-hosted): actions/cache for the bun store, split into
