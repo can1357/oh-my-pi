@@ -9,7 +9,10 @@ use std::{
 	cell::Cell,
 	ffi::c_void,
 	ptr, slice,
-	sync::atomic::{AtomicBool, Ordering},
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 
 use objc2_core_audio_types::{
@@ -117,7 +120,7 @@ enum Callback {
 struct Context {
 	unit:     AudioUnit,
 	callback: Callback,
-	stopped:  AtomicBool,
+	stopped:  Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -209,7 +212,7 @@ impl Stream {
 	) -> Result<Self, (String, Option<Box<Context>>)> {
 		let capture = matches!(callback, Callback::Capture(_));
 		let mut context =
-			Box::new(Context { unit: ptr::null_mut(), callback, stopped: AtomicBool::new(false) });
+			Box::new(Context { unit: ptr::null_mut(), callback, stopped: Arc::default() });
 		let desc = ComponentDescription {
 			kind:       u32::from_be_bytes(*b"auou"),
 			subtype:    u32::from_be_bytes(*b"rioc"),
@@ -292,10 +295,10 @@ impl Stream {
 		}
 	}
 
-	fn silence(&self) {
+	const fn stopped(&self) -> &Arc<AtomicBool> {
 		// SAFETY: This stream owns the context until disposal. Only the
 		// atomic field is shared with the render callback.
-		unsafe { (*self.context).stopped.store(true, Ordering::Release) };
+		unsafe { &(*self.context).stopped }
 	}
 
 	fn stop(self) -> (VoiceResult<()>, Option<Box<Context>>) {
@@ -315,7 +318,7 @@ impl Stream {
 		let code = unsafe { AudioComponentInstanceDispose(self.unit) };
 		if code != 0 {
 			// A unit that failed to dispose may retain its callback pointer.
-			self.silence();
+			self.stopped().store(true, Ordering::Release);
 			return (code, None);
 		}
 		// SAFETY: The unit can no longer call us. Reclaim the sole box
@@ -324,7 +327,9 @@ impl Stream {
 	}
 }
 
-pub struct Device(Option<Stream>);
+/// The stop flag of a stream the session owns. It also identifies the stream:
+/// the session can dispose it first, and a unit handle could then be reused.
+pub struct Device(Option<Arc<AtomicBool>>);
 
 impl Device {
 	pub fn start_playback(
@@ -332,7 +337,7 @@ impl Device {
 		_device: Option<&str>,
 		fill: PlaybackFill,
 	) -> VoiceResult<Self> {
-		session::start(config, Callback::Playback(fill)).map(|stream| Self(Some(stream)))
+		session::start(config, Callback::Playback(fill)).map(|stopped| Self(Some(stopped)))
 	}
 
 	pub fn start_capture(
@@ -340,19 +345,19 @@ impl Device {
 		_device: Option<&str>,
 		sink: CaptureSink,
 	) -> VoiceResult<Self> {
-		session::start(config, Callback::Capture(sink)).map(|stream| Self(Some(stream)))
+		session::start(config, Callback::Capture(sink)).map(|stopped| Self(Some(stopped)))
 	}
 
 	pub fn stop(&mut self) -> VoiceResult<()> {
-		let Some(stream) = self.0.take() else {
+		let Some(stopped) = self.0.take() else {
 			return Ok(());
 		};
-		stream.silence();
+		stopped.store(true, Ordering::Release);
 		if IN_CALLBACK.get() {
-			drop(std::thread::spawn(move || session::stop(stream)));
+			drop(std::thread::spawn(move || session::stop(&stopped)));
 			Ok(())
 		} else {
-			session::stop(stream)
+			session::stop(&stopped)
 		}
 	}
 }
@@ -365,17 +370,20 @@ impl Drop for Device {
 
 #[cfg(test)]
 mod tests {
-	use std::{
-		sync::{Arc, mpsc},
-		time::Duration,
-	};
+	use std::{sync::mpsc, time::Duration};
+
+	use parking_lot::Mutex;
 
 	use super::*;
+
+	/// Held by tests that open devices: they share the process's session.
+	pub(super) static EXCLUSIVE: Mutex<()> = Mutex::new(());
 
 	/// Stopping the owned speaker takes the session lock, so a failed open
 	/// must not still hold it when it drops the callback.
 	#[test]
 	fn failed_open_stops_the_device_its_callback_owns() {
+		let _exclusive = EXCLUSIVE.lock();
 		let (tx, rx) = mpsc::channel();
 		std::thread::spawn(move || {
 			let speaker = Arc::new(());
@@ -389,7 +397,7 @@ mod tests {
 				}),
 			)
 			.expect("the speaker opens");
-			// RemoteIO rejects this rate when its stream format is set.
+			// An absurd rate, so that RemoteIO refuses to open the unit.
 			let opened = Device::start_playback(
 				DeviceConfig { sample_rate: u32::MAX, period_ms: 0 },
 				None,
@@ -415,7 +423,7 @@ mod tests {
 		let mut context = Context {
 			unit:     ptr::null_mut(),
 			callback: Callback::Playback(Box::new(|samples| samples.fill(0.25))),
-			stopped:  AtomicBool::new(false),
+			stopped:  Arc::default(),
 		};
 		let mut samples = [1.0f32; 4];
 		let mut data = AudioBufferList {
