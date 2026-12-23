@@ -1,8 +1,8 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import {
 	applyChatCompletionsReasoningParams,
 	type OpenAICompletionsParams,
@@ -17,7 +17,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgDefaultThinkingLevel, cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	AUTO_THINKING,
 	newSessionThinkingLevel,
@@ -38,6 +38,7 @@ describe("AgentSession role model thinking behavior", () => {
 		fixtureDir = TempDir.createSync("pi-role-thinking-fixture-");
 		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("commandcode", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
 		authStorage.keys.setRuntime("openai-codex", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
@@ -46,6 +47,7 @@ describe("AgentSession role model thinking behavior", () => {
 		tempDir = TempDir.createSync("pi-role-thinking-");
 	});
 	afterEach(async () => {
+		setSystemTime();
 		vi.restoreAllMocks();
 		await session?.dispose();
 		tempDir.removeSync();
@@ -77,6 +79,7 @@ describe("AgentSession role model thinking behavior", () => {
 			auto?: boolean;
 			persistent?: boolean;
 			streamFn?: StreamFn;
+			tools?: AgentTool[];
 		} = {},
 	): AgentSession {
 		const agent = new Agent({
@@ -84,7 +87,7 @@ describe("AgentSession role model thinking behavior", () => {
 			initialState: {
 				model: options.model ?? sonnet45(),
 				systemPrompt: ["Test"],
-				tools: [],
+				tools: options.tools ?? [],
 				messages: [],
 				thinkingLevel: options.thinking,
 			},
@@ -345,13 +348,14 @@ describe("AgentSession role model thinking behavior", () => {
 		expectAuto(Effort.Medium, Effort.Medium);
 	});
 
-	it("keeps Auto effort in the opening chat template stable until the prefix changes", async () => {
+	function templateSession(options: { hosted?: boolean; tools?: AgentTool[]; responses?: MockResponse[] } = {}) {
 		const model = buildModel({
-			id: "qwen4-27b",
+			id: options.hosted ? "Qwen/Qwen4-Max" : "qwen4-27b",
 			name: "Qwen4",
 			api: "openai-completions",
-			provider: "llama.cpp",
-			baseUrl: "http://127.0.0.1:8080/v1",
+			provider: options.hosted ? "commandcode" : "llama.cpp",
+			baseUrl: options.hosted ? "https://example.com/v1" : "http://127.0.0.1:8080/v1",
+			promptCache: { short: 60 },
 			reasoning: true,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -361,19 +365,26 @@ describe("AgentSession role model thinking behavior", () => {
 		const mock = createMockModel({
 			id: model.id,
 			provider: model.provider,
+			responses: options.responses,
 			handler: async () => ({ content: ["ok"] }),
 		});
 		const requests: OpenAICompletionsParams[] = [];
 		createSession({
 			model,
 			auto: true,
-			streamFn: (target, context, options) => {
+			tools: options.tools,
+			streamFn: (target, context, streamOptions) => {
 				const params: OpenAICompletionsParams = { model: model.id, messages: [], stream: true };
-				applyChatCompletionsReasoningParams(params, model, model.compat, options);
+				applyChatCompletionsReasoningParams(params, model, model.compat, streamOptions);
 				requests.push(params);
-				return mock.stream(target, context, options);
+				return mock.stream(target, context, streamOptions);
 			},
 		});
+		return { model, requests };
+	}
+
+	it("keeps Auto effort in the opening chat template stable until the prefix changes", async () => {
+		const { model, requests } = templateSession();
 		const classify = classifier().mockResolvedValueOnce(Effort.High).mockResolvedValue(Effort.Low);
 
 		await session.prompt("Implement a parser");
@@ -394,6 +405,79 @@ describe("AgentSession role model thinking behavior", () => {
 		const expected = [Effort.High, Effort.High, Effort.Low, Effort.XHigh, Effort.Low, Effort.High, Effort.XHigh];
 		expect(requests.map(request => request.reasoning_effort)).toEqual(expected);
 		expect(requests.map(request => request.chat_template_kwargs?.reasoning_effort)).toEqual(expected);
+	});
+
+	it.each(["rejected", "undefined", "agent-started"])("pins the dispatched %s Auto fallback", async start => {
+		const { requests } = templateSession();
+		const classify = classifier().mockResolvedValue(Effort.Low);
+		if (start === "agent-started") {
+			await session.sendCustomMessage(
+				{ customType: "irc:incoming", content: "ping", display: false },
+				{ triggerTurn: true },
+			);
+			await session.waitForIdle();
+		} else {
+			if (start === "rejected") classify.mockRejectedValueOnce(new Error("classifier unavailable"));
+			else classify.mockResolvedValueOnce(undefined);
+			await session.prompt("Implement a parser");
+		}
+
+		await session.prompt("Rename the parser");
+
+		const efforts = requests.map(request => request.chat_template_kwargs?.reasoning_effort);
+		expect(efforts).toEqual([Effort.High, Effort.High]);
+		expect(classify).toHaveBeenCalledTimes(start === "agent-started" ? 0 : 1);
+	});
+
+	it("does not pin a one-turn ultrathink override when the next classification fails", async () => {
+		const { requests } = templateSession();
+		classifier().mockRejectedValueOnce(new Error("classifier unavailable")).mockResolvedValue(Effort.Low);
+		await session.prompt("ultrathink about the grammar");
+		await session.prompt("Implement a parser");
+		await session.prompt("Rename the parser");
+
+		expect(requests.map(request => request.reasoning_effort)).toEqual([Effort.XHigh, Effort.High, Effort.High]);
+	});
+
+	it("reuses the prefix last dispatched after a tool rewrites it mid-turn", async () => {
+		const tool: AgentTool = {
+			name: "rewrite",
+			label: "Rewrite",
+			description: "Rewrite the prefix",
+			parameters: { type: "object", properties: {} },
+			async execute() {
+				session.notePrefixRewrite(session.model);
+				return { content: [{ type: "text", text: "done" }], details: {} };
+			},
+		};
+		const { requests } = templateSession({
+			tools: [tool],
+			responses: [{ content: [{ type: "toolCall", name: tool.name, arguments: {} }] }],
+		});
+		classifier().mockResolvedValueOnce(Effort.High).mockResolvedValue(Effort.Low);
+
+		await session.prompt("Rewrite the prefix");
+		await session.prompt("Continue");
+
+		expect(requests.map(request => request.reasoning_effort)).toEqual([Effort.High, Effort.High, Effort.High]);
+	});
+
+	it.each([true, false])("refreshes the pin on dispatch and expires only hosted pins (hosted: %s)", async hosted => {
+		const { requests } = templateSession({ hosted });
+		cfgProvidersCacheRetention.set(sessionSettings, "short");
+		classifier().mockResolvedValueOnce(Effort.High).mockResolvedValue(Effort.Low);
+		const start = Date.now();
+		for (const seconds of [0, 45, 90, 151]) {
+			setSystemTime(new Date(start + seconds * 1000));
+			await session.prompt(`Continue at ${seconds}`);
+		}
+
+		expect(requests.map(request => request.reasoning_effort)).toEqual([
+			Effort.High,
+			Effort.High,
+			Effort.High,
+			hosted ? Effort.Low : Effort.High,
+		]);
 	});
 
 	it("still reclassifies consecutive prompts without template effort", async () => {

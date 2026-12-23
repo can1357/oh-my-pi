@@ -687,6 +687,8 @@ import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/over
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
 import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
+import { endpointTypes } from "@oh-my-pi/pi-catalog/compat/providers";
+import { hasLocalLoopbackBaseUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	samePromptBlocks,
 	type HeadFold,
@@ -3056,6 +3058,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
 			sentFormEpochFor: model => this.sentFormEpochFor(model),
+			autoEffortCacheWarm: (model, sentAt) => this.#autoEffortCacheWarm(model, sentAt),
 			reconcileHead: () => this.#tools.reconcileHead(),
 			setModelWithProviderSessionReset: async (model, selection = "explicit") => {
 				// An explicit selection, including same-model reselection, takes ownership when it publishes. The reset
@@ -7957,6 +7960,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (sent.promptHash !== live.promptHash) return { kind: "system-prompt" };
 		if (sent.toolsHash !== live.toolsHash) return { kind: "tools" };
 		return undefined;
+	}
+
+	#autoEffortCacheWarm(model: Model, sentAt: number): boolean {
+		// Local engines can retain a slot indefinitely without reporting cache usage
+		if (
+			endpointTypes()[model.providerType ?? model.provider] === "engine" ||
+			hasLocalLoopbackBaseUrl(model.baseUrl)
+		) {
+			return true;
+		}
+		const tier = resolvePromptCacheTier(model, { cacheRetention: configuredCacheRetention(this.settings) });
+		if (!tier) return false;
+		const now = Date.now();
+		return (
+			isPromptCachePersistent(model) ||
+			now < sentAt + promptCacheTtlMs(model, tier) ||
+			this.#promptCacheWarmFor(wireModelKey(model), now)
+		);
 	}
 
 	/**
