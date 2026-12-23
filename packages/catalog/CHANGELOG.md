@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Mistral 5 Nano and Flash catalog IDs (`mistral-5-nano` and `mistral-5-flash`) sending `temperature` alongside `reasoning_effort` and failing side requests with HTTP 400 ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Added

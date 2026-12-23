@@ -97,6 +97,29 @@ describe("openai-completions compatibility", () => {
 		},
 	);
 
+	it.each(["mistral-5-nano", "mistral-5-flash"])(
+		"omits temperature without dropping reasoning effort for bundled Mistral side requests to %s",
+		async id => {
+			const bundled = getBundledModel<"openai-completions">("mistral", id);
+			const model = buildModel({
+				...bundled,
+				compat: bundled.compatConfig,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High], requiresEffort: true },
+			});
+			const fetch = recordingFetch(deltaStream([{ content: "ok" }]));
+			await streamSimple(model, userContext(), {
+				apiKey: "test-key",
+				disableReasoning: true,
+				temperature: 0,
+				topP: 0.8,
+				fetch,
+			}).result();
+
+			expect(fetch.bodies[0]).toMatchObject({ reasoning_effort: "low", top_p: 0.8 });
+			expect(fetch.bodies[0]).not.toHaveProperty("temperature");
+		},
+	);
+
 	it("still sends temperature to Mistral Small", async () => {
 		const model = buildModel({ ...mistralSmallLatest, compat: mistralSmallLatest.compatConfig });
 		expect(await capturePayload(model, undefined, { temperature: 0 })).toHaveProperty("temperature", 0);
