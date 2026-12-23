@@ -23,7 +23,7 @@ const arkSessionNotification = type({
 	sessionId: "string",
 	update: {
 		sessionUpdate:
-			"'agent_thought_chunk' | 'agent_message_chunk' | 'tool_call' | 'tool_call_update' | 'plan' | 'plan_update' | 'available_commands_update' | 'current_mode_update' | 'config_option_update' | 'session_info_update' | 'usage_update'",
+			"'agent_thought_chunk' | 'agent_message_chunk' | 'user_message_chunk' | 'tool_call' | 'tool_call_update' | 'plan' | 'plan_update' | 'available_commands_update' | 'current_mode_update' | 'config_option_update' | 'session_info_update' | 'usage_update'",
 	},
 });
 
@@ -102,7 +102,6 @@ const end = (toolName: string, result: unknown, isError = false) => ({
 	result,
 });
 const text = (value: string) => ({ type: "content", content: { type: "text", text: value } });
-const TERMINAL = { type: "terminal", terminalId: "term-1" };
 
 const TEST_MODEL: Model = buildModel({
 	id: "claude-sonnet-4-20250514",
@@ -155,6 +154,30 @@ describe("ACP event mapper", () => {
 		}
 	});
 
+	it("reports a list committed outside the todo tool as a plan update", () => {
+		const phases = [
+			{
+				name: "Work",
+				tasks: [
+					{ content: "a", status: "completed" as const },
+					{ content: "b", status: "in_progress" as const },
+				],
+			},
+		];
+		expect(map({ type: "todo_updated", phases })).toEqual([
+			{
+				sessionId: "session-1",
+				update: {
+					sessionUpdate: "plan",
+					entries: [
+						{ content: "a", priority: "medium", status: "completed" },
+						{ content: "b", priority: "medium", status: "in_progress" },
+					],
+				},
+			},
+		]);
+	});
+
 	it("emits final assistant text only when no text delta streamed", () => {
 		const message = makeAssistantMessage("final response");
 		const progressFor = () => {
@@ -179,6 +202,70 @@ describe("ACP event mapper", () => {
 		const delta = { type: "text_delta", delta: "final response" };
 		expect(map({ type: "message_update", message, assistantMessageEvent: delta }, streamed.options)).toHaveLength(1);
 		expect(map({ type: "message_end", message }, streamed.options)).toEqual([]);
+	});
+
+	it("shows a finished background job as one line, not the notice written for the model", () => {
+		const note = (customType: string, content: string, details?: unknown) =>
+			map({
+				type: "message_end",
+				message: { role: "custom", customType, content, details, display: true, timestamp: 0 },
+			}).map(update => ("content" in update.update ? update.update.content : undefined));
+		const jobs = [
+			{ jobId: "sh-1", type: "bash", status: "completed", label: "make all", durationMs: 81_000 },
+			{ jobId: "sh-2", type: "bash", status: "failed", label: "make test", exitCode: 2 },
+		];
+		const [shown] = note("async-result", "<system-notice>\nResume your work\nraw output\n</system-notice>", { jobs });
+		const lines = (shown as { text: string }).text.split("\n");
+		expect(lines).toHaveLength(2);
+		expect(lines[0]).toMatch(/sh-1 finished after .*make all$/);
+		expect(lines[1]).toMatch(/sh-2 failed \(exit code 2\).*make test$/);
+
+		expect(note("other", "<system-notice>\nA < b\n</system-notice>")).toEqual([{ type: "text", text: "A < b" }]);
+	});
+
+	it("forwards displayed custom messages live as they replay, and only once", () => {
+		const advisor = {
+			role: "custom",
+			customType: "advisor",
+			content: '<advisory severity="concern">Check the migration first.</advisory>',
+			display: true,
+			timestamp: Date.now(),
+		};
+		expect(map({ type: "message_start", message: advisor })).toEqual([]);
+		const updates = map({ type: "message_end", message: advisor });
+		expect(updates.map(update => update.update)).toEqual([
+			{
+				sessionUpdate: "user_message_chunk",
+				content: { type: "text", text: advisor.content },
+				messageId: expect.any(String),
+			},
+		]);
+
+		const hook = {
+			role: "hookMessage",
+			customType: "ext",
+			content: [
+				{ type: "text", text: "note" },
+				{ type: "image", data: "blob:1", mimeType: "image/png" },
+			],
+			display: true,
+		};
+		const hookUpdates = map({ type: "message_end", message: hook }, { resolveImageData: () => "aW1n" });
+		const [first] = hookUpdates;
+		const messageId = first?.update.sessionUpdate === "user_message_chunk" ? first.update.messageId : undefined;
+		expect(messageId).toEqual(expect.any(String));
+		expect(hookUpdates.map(update => update.update)).toEqual([
+			{ sessionUpdate: "user_message_chunk", content: { type: "text", text: "note" }, messageId },
+			{
+				sessionUpdate: "user_message_chunk",
+				content: { type: "image", data: "aW1n", mimeType: "image/png" },
+				messageId,
+			},
+		]);
+
+		// Hidden model-only reminders and the client's own prompt never echo.
+		expect(map({ type: "message_end", message: { ...advisor, display: false } })).toEqual([]);
+		expect(map({ type: "message_end", message: { role: "user", content: "hi", timestamp: 0 } })).toEqual([]);
 	});
 
 	it("keeps write agent:// messages off the ACP session stream", () => {
@@ -366,59 +453,39 @@ describe("ACP event mapper", () => {
 
 	it.each([
 		{
-			name: "command text replaces a details-only update",
-			event: progress("bash", { command: "npm run check" }, { details: { terminalId: "term-1" } }),
-			contains: [text("$ npm run check"), TERMINAL],
-			excludes: [text('{"details":{"terminalId":"term-1"}}')],
-		},
-		{
 			name: "command text beside empty content",
-			event: progress("bash", { command: "echo hi" }, { content: [], details: { terminalId: "term-1" } }),
-			contains: [text("$ echo hi"), TERMINAL],
-			excludes: [text('{"content":[],"details":{"terminalId":"term-1"}}')],
-		},
-		{
-			name: "readable update text",
-			event: progress(
-				"bash",
-				{ command: "echo hi" },
-				{ content: [{ type: "text", text: "running" }], details: { terminalId: "term-1" } },
-			),
-			contains: [text("running"), TERMINAL],
-			excludes: [],
+			event: progress("bash", { command: "echo hi" }, { content: [], details: {} }),
+			contains: [text("$ echo hi")],
+			excludes: [text('{"content":[],"details":{}}')],
 		},
 		{
 			name: "final command text from stored args",
-			event: end("bash", { content: [{ type: "text", text: "done" }], details: { terminalId: "term-1" } }),
+			event: end("bash", { content: [{ type: "text", text: "done" }] }),
 			options: { getToolArgs: () => ({ command: "npm run check" }) },
-			contains: [text("$ npm run check"), text("done"), TERMINAL],
+			contains: [text("$ npm run check"), text("done")],
 			excludes: [],
 		},
 		{
 			name: "error fields",
-			event: end("bash", { errorMessage: "command failed", details: { terminalId: "term-1" } }, true),
-			contains: [text("command failed"), TERMINAL],
+			event: end("bash", { errorMessage: "command failed" }, true),
+			contains: [text("command failed")],
 			excludes: [],
 		},
 		{
 			name: "message fields",
-			event: end("bash", { message: "command completed", details: { terminalId: "term-1" } }),
-			contains: [text("command completed"), TERMINAL],
+			event: end("bash", { message: "command completed" }),
+			contains: [text("command completed")],
 			excludes: [],
 		},
-	] as const)("keeps terminal content with $name", ({ event, contains, excludes, ...rest }) => {
+	] as const)("renders $name", ({ event, contains, excludes, ...rest }) => {
 		const update = one(event, "options" in rest ? rest.options : undefined);
 		expect(update.sessionUpdate).toBe("tool_call_update");
 		for (const item of contains) expect(update.content).toContainEqual(item);
 		for (const item of excludes) expect(update.content).not.toContainEqual(item);
 	});
 
-	it.each([
-		["plain output", "hello from stdout", [text("hello from stdout")]],
-		["a direct terminalId", { terminalId: "term-1" }, [TERMINAL]],
-		["existing terminal content", { content: [TERMINAL], details: { terminalId: "term-1" } }, [TERMINAL]],
-	])("renders %s exactly", (_name, result, content) => {
-		expect(one(end("bash", result)).content).toEqual(content);
+	it("renders plain string output exactly", () => {
+		expect(one(end("bash", "hello from stdout")).content).toEqual([text("hello from stdout")]);
 	});
 
 	it("does not serialize a wait progress envelope into content text", () => {
@@ -467,7 +534,7 @@ describe("ACP event mapper", () => {
 				toolCallId: "toolu_replay_input",
 				toolName: "bash",
 				content: [{ type: "text", text: "done" }],
-				details: { terminalId: "term-replay" },
+				details: {},
 				isError: false,
 				timestamp: Date.now(),
 			});
@@ -479,7 +546,7 @@ describe("ACP event mapper", () => {
 			const find = (kind: string) => updates.find(update => update.update.sessionUpdate === kind)?.update as Update;
 			expect(find("tool_call")).toMatchObject({ rawInput: { command: "echo hi" }, content: [text("$ echo hi")] });
 			const final = find("tool_call_update").content;
-			for (const item of [text("$ echo hi"), text("done"), { type: "terminal", terminalId: "term-replay" }]) {
+			for (const item of [text("$ echo hi"), text("done")]) {
 				expect(final).toContainEqual(item);
 			}
 		} finally {
