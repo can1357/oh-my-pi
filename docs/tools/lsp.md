@@ -226,7 +226,7 @@ Uses the same location normalization and output shape as `definition`, but sends
 
 **Execution**
 
-- Uses cached diagnostics for the open URI; when disk reconciliation sent a `didChange` or reopened a document closed for idleness, it first waits for fresh diagnostics at that version (falling back to the cache on non-abort failure). Sends `textDocument/codeAction` for a zero-width range at the resolved position.
+- Uses cached diagnostics for the open URI; when disk reconciliation sent a `didChange` or reopened a document closed for idleness, when cached diagnostics are older than the open document version, or when diagnostics are absent on a pull-diagnostic server or a URI that previously published diagnostics, it first waits for fresh diagnostics at the open document version (falling back to the cache on non-abort failure unless the cached version is older). Sends `textDocument/codeAction` for a zero-width range at the resolved position.
 - When `apply !== true`, `query` is passed as `context.only: [query]`; this is a server-side kind filter.
 - When `apply === true` and `query` is non-empty, it is a client-side selector: either a zero-based numeric index or a case-insensitive substring of the action title.
 - When `apply === true` but `query` is omitted, the current implementation falls through to list mode and does not apply an action.
