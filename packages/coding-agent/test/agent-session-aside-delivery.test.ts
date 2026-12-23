@@ -343,6 +343,41 @@ describe("AgentSession aside delivery", () => {
 		expect(transcriptCount(session, "PARKED_PROMPT")).toBe(0);
 	});
 
+	it.each(["steer", "followUp", "aside"] as const)(
+		"drops a custom %s when the run is aborted while its image is prepared",
+		async streamingBehavior => {
+			const running = Promise.withResolvers<void>();
+			const { session, mock } = createSession({ responses: [stall(running), { content: ["unexpected"] }] });
+			const run = session.prompt("start");
+			await running.promise;
+			const { started, release } = holdNormalize();
+			const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+			const queued = session
+				.promptCustomMessage(
+					{
+						customType: "ext-aside",
+						content: [{ type: "text", text: "LATE_PROMPT" }, image],
+						display: true,
+						attribution: "agent",
+					},
+					{ streamingBehavior, throwOnDrop: true },
+				)
+				.then(
+					() => "queued",
+					(error: unknown) => error,
+				);
+			await started.promise;
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			release.resolve();
+			expect(await queued).toBeInstanceOf(PromptDroppedError);
+			await run.catch(() => {});
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
+			expect(session.queuedMessageCount).toBe(0);
+			expect(transcriptCount(session, "LATE_PROMPT")).toBe(0);
+		},
+	);
+
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started), { content: ["peer reply"] }] });

@@ -11930,8 +11930,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				promptGeneration: options?.throwOnDrop ? this.#promptGeneration : undefined,
 			});
-			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
+			// Still held only if the message was not queued (dropped while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
@@ -11983,8 +11984,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				promptGeneration: options?.throwOnDrop ? this.#promptGeneration : undefined,
 			});
-			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
+			// Still held only if the message was not queued (dropped while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
@@ -13759,7 +13761,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return [message, ...preparedMessages];
 	}
 
-	/** Queue a custom message without starting a turn; returns false if a session change drops an aside. */
+	/**
+	 * Queue a custom message without starting a turn; returns false when it is dropped: a session
+	 * change under an aside, or an abort during image preparation (see `promptGeneration`).
+	 */
 	async #queueCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		deliverAs: "steer" | "followUp" | "aside",
@@ -13773,6 +13778,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptAdmitted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+			/**
+			 * `#promptGeneration` captured when the prompt was dispatched, as in `#queueUserMessage`: an
+			 * abort() while images are being prepared then drops the message instead of queuing it. Set
+			 * only for a caller that hears of the drop (`throwOnDrop`); others keep their message queued.
+			 */
+			promptGeneration?: number;
 		},
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -13804,6 +13815,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
+		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) return false;
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			// Non-interrupting: rides the same step-boundary aside poll as
