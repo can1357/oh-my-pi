@@ -106,6 +106,7 @@ describe("auth-gateway POST /v1/systemone", () => {
 			model: string;
 			costUsd?: number;
 			usage: object;
+			credentialId?: number;
 			client?: { app?: string };
 		}> = [];
 		vi.spyOn(harness.storage.usage, "observe").mockImplementation(entry => {
@@ -418,6 +419,20 @@ describe("auth-gateway POST /v1/systemone", () => {
 		expect(response.status).toBe(400);
 		// Chunks of 16, 16 and 8: the two without q32 were billed upstream.
 		expect(recorded).toMatchObject([{ usage: { input: 20, output: 2 } }]);
+	});
+
+	it("credits the usage to the credential that answered after a rotation", async () => {
+		const harness = await boot(call =>
+			call.auth === "Bearer key-a" ? new Response("forbidden", { status: 403 }) : Response.json(UPSTREAM_ANSWER),
+		);
+		const recorded = recordUsage(harness);
+		vi.spyOn(harness.storage.limits, "rotate").mockResolvedValue({ switched: true });
+		vi.spyOn(harness.storage.keys, "getWithCredential")
+			.mockResolvedValueOnce({ apiKey: "key-a", credentialId: 1 })
+			.mockResolvedValue({ apiKey: "key-b", credentialId: 2 });
+		const response = await harness.post("/v1/systemone", { model: "typesafe/jev-latest", ...REQUEST });
+		expect(response.status).toBe(200);
+		expect(recorded).toMatchObject([{ credentialId: 2 }]);
 	});
 
 	it("rotates away from the bearer each chunk sent, not the one a sibling rotated to", async () => {

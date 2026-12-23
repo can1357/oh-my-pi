@@ -43,10 +43,11 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 		return codedErrorResponse(400, "invalid_request_error", message);
 	}
 
-	const client = resolveClientIdentity(req.headers);
+	const client = resolveClientIdentity(req.headers, bootOpts.client);
 	const credential = await resolveRouteCredential(bootOpts, model, "speech", controller.signal, peer);
 	if (credential instanceof Response) return credential;
 	const { sessionId, apiKey } = credential;
+	let servedBy = apiKey.credentialId;
 	logGatewayRequest(bootOpts, {
 		requestId,
 		format: "speech",
@@ -59,11 +60,22 @@ export async function handleSpeech(bootOpts: AuthGatewayRouteOptions, req: Reque
 
 	try {
 		const result = await synthesizeSpeech(model, parsed.request, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "speech", peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				"speech",
+				peer,
+				resolved => {
+					servedBy = resolved.credentialId;
+				},
+			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts.storage, model, client, result.usage, servedBy);
 		const response = speechWire.encodeResponse(result, parsed.modelId);
 		const responseHeaders = gatewayResponseHeaders(model, {
 			requestId,

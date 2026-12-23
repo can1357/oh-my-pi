@@ -55,10 +55,11 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 	const unsupported = route.unsupported(model, parsed.modelId);
 	if (unsupported !== undefined) return codedErrorResponse(400, "invalid_request_error", unsupported);
 
-	const client = resolveClientIdentity(req.headers);
+	const client = resolveClientIdentity(req.headers, bootOpts.client);
 	const credential = await resolveRouteCredential(bootOpts, model, route.format, controller.signal, peer);
 	if (credential instanceof Response) return credential;
 	const { sessionId, apiKey } = credential;
+	let servedBy = apiKey.credentialId;
 	logGatewayRequest(bootOpts, {
 		requestId,
 		format: route.format,
@@ -71,11 +72,22 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 
 	try {
 		const result = await route.call(model, parsed, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.format, peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				route.format,
+				peer,
+				resolved => {
+					servedBy = resolved.credentialId;
+				},
+			),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts.storage, model, client, result.usage, servedBy);
 		return json(
 			200,
 			route.encode(result, parsed),

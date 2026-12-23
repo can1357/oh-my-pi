@@ -795,6 +795,8 @@ export type ObservedUsageInput = {
 	};
 	costUsd?: number;
 	at?: number;
+	/** Stored credential row that served the request; its identity key is reported as the entry's `account`. */
+	credentialId?: number;
 	/** Attribution override; defaults to this process's install identity. */
 	client?: ClientUsageIdentity;
 };

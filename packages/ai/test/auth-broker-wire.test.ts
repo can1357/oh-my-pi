@@ -7,6 +7,7 @@ import { type AuthStorage, REMOTE_REFRESH_SENTINEL, SqliteAuthCredentialStore } 
 import {
 	AUTH_BROKER_CAPABILITIES_HEADER,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
+	AUTH_BROKER_VERSION_HEADER,
 	AuthBrokerClient,
 	type SnapshotResponse,
 	type SnapshotStreamEvent,
@@ -655,6 +656,29 @@ describe("auth-broker wire surface", () => {
 		} finally {
 			server.stop(true);
 		}
+	});
+
+	test("sends a gateway client's name only to a broker new enough to stamp its version", async () => {
+		// Releases before 19.0 stamp no version and answer 400 to a report key they do not know.
+		let upgraded = false;
+		const accepted: unknown[] = [];
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const report = (await request.json()) as { client?: string };
+				if (!upgraded && "client" in report) return new Response("client must be removed", { status: 400 });
+				accepted.push(report.client);
+				return Response.json({ ok: true }, { headers: upgraded ? { [AUTH_BROKER_VERSION_HEADER]: VERSION } : {} });
+			},
+		});
+		const client = new AuthBrokerClient({ url: `http://127.0.0.1:${server.port}`, token: BROKER_TOKEN });
+		const report = { installId: "laptop", client: "ci", entries: [] };
+		await client.reportClientUsage(report);
+		upgraded = true;
+		await client.reportClientUsage(report); // the upgraded broker's first answer names its version
+		await client.reportClientUsage(report);
+		expect(accepted).toEqual([undefined, undefined, "ci"]);
 	});
 
 	// #19236: a pooled connection that got a proxy's 403 after a DNS blip kept being reused, so every

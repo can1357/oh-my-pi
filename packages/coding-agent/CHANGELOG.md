@@ -231,6 +231,10 @@
 - Pausing a goal no longer triggers hidden todo reminders that restart the agent while it waits on you ([#22752](https://github.com/can1357/oh-my-pi/issues/22752)).
 - Fixed marketplace plugins pinned by `sha` installing different code when the plugin's repository has a branch named after that SHA (same flaw as CVE-2026-86063); installs now fail unless the exact pinned commit is checked out, and `sha` must be a full commit SHA. Reported by 2cb2 ([@anagnorisis2peripeteia](https://github.com/anagnorisis2peripeteia)).
 
+### Added
+
+- `omp usage clients` shows which account and which scoped auth-gateway client spent the tokens, and `--redact` masks the accounts
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

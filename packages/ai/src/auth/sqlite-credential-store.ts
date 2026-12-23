@@ -42,7 +42,9 @@ import type { Provider } from "../types";
 import type {
 	ClientProviderUsage,
 	ClientUsageReport,
+	ClientUsageSource,
 	ClientUsageSummary,
+	ClientUsageTotals,
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 } from "../usage";
@@ -1236,8 +1238,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				recorded_at INTEGER NOT NULL,
 				install_id TEXT NOT NULL,
 				app TEXT NOT NULL DEFAULT '',
+				client TEXT NOT NULL DEFAULT '',
 				provider TEXT NOT NULL,
 				model TEXT NOT NULL,
+				account TEXT NOT NULL DEFAULT '',
 				requests INTEGER NOT NULL,
 				input_tokens INTEGER NOT NULL,
 				output_tokens INTEGER NOT NULL,
@@ -1249,6 +1253,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			CREATE INDEX IF NOT EXISTS idx_client_usage_recorded ON client_usage(recorded_at);
 		`);
 		this.#ensureColumn("client_usage", "app", "TEXT NOT NULL DEFAULT ''");
+		this.#ensureColumn("client_usage", "client", "TEXT NOT NULL DEFAULT ''");
+		this.#ensureColumn("client_usage", "account", "TEXT NOT NULL DEFAULT ''");
 		this.#ensureColumn("clients", "version", "TEXT");
 
 		if (!this.#authCredentialsTableExists()) {
@@ -2513,9 +2519,11 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			)
 			.run(report.installId, report.hostname ?? null, report.version ?? null, now, now);
 		const app = report.app?.trim() ?? "";
+		const client = report.client ?? "";
 		const findBucket = this.#db.query(
 			`SELECT id FROM client_usage
-			 WHERE install_id = ? AND app = ? AND provider = ? AND model = ? AND recorded_at >= ? AND recorded_at < ?
+			 WHERE install_id = ? AND app = ? AND client = ? AND provider = ? AND model = ? AND account = ?
+				AND recorded_at >= ? AND recorded_at < ?
 			 ORDER BY recorded_at DESC LIMIT 1`,
 		);
 		const merge = this.#db.query(
@@ -2524,18 +2532,21 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				cache_write_tokens = cache_write_tokens + ?, cost_usd = cost_usd + ? WHERE id = ?`,
 		);
 		const insert = this.#db.query(
-			`INSERT INTO client_usage (recorded_at, install_id, app, provider, model, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO client_usage (recorded_at, install_id, app, client, provider, model, account, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		);
 		for (const entry of report.entries) {
+			const account = entry.account ?? "";
 			// Merge only within the entry's own fixed bucket: a window sliding with
 			// `recorded_at` would keep a continuously active client in one row forever.
 			const bucketStart = Math.floor(entry.at / CLIENT_USAGE_BUCKET_MS) * CLIENT_USAGE_BUCKET_MS;
 			const existing = findBucket.get(
 				report.installId,
 				app,
+				client,
 				entry.provider,
 				entry.model,
+				account,
 				bucketStart,
 				bucketStart + CLIENT_USAGE_BUCKET_MS,
 			) as { id: number } | null;
@@ -2556,8 +2567,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				entry.at,
 				report.installId,
 				app,
+				client,
 				entry.provider,
 				entry.model,
+				account,
 				entry.requests,
 				entry.inputTokens,
 				entry.outputTokens,
@@ -2591,6 +2604,25 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			cache_write_tokens: number;
 			cost_usd: number;
 		}>;
+		const split = this.#db
+			.query(
+				`SELECT install_id, app, provider, client, account, SUM(requests) requests, SUM(input_tokens) inputTokens,
+					SUM(output_tokens) outputTokens, SUM(cache_read_tokens) cacheReadTokens,
+					SUM(cache_write_tokens) cacheWriteTokens, SUM(cost_usd) costUsd
+				 FROM client_usage WHERE recorded_at >= ? GROUP BY install_id, app, provider, client, account
+				 ORDER BY SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) DESC`,
+			)
+			.all(sinceMs) as Array<
+			ClientUsageTotals & { install_id: string; app: string; provider: string; client: string; account: string }
+		>;
+		const sourcesByAggregate = new Map<string, ClientUsageSource[]>();
+		for (const { install_id, app, provider, client, account, ...totals } of split) {
+			const key = `${install_id}\u0000${app}\u0000${provider}`;
+			const source = { client: client || undefined, account: account || undefined, ...totals };
+			const sources = sourcesByAggregate.get(key);
+			if (sources) sources.push(source);
+			else sourcesByAggregate.set(key, [source]);
+		}
 		const providersByInstall = new Map<string, ClientProviderUsage[]>();
 		for (const row of aggregates) {
 			let list = providersByInstall.get(row.install_id);
@@ -2598,6 +2630,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				list = [];
 				providersByInstall.set(row.install_id, list);
 			}
+			const sources = sourcesByAggregate.get(`${row.install_id}\u0000${row.app}\u0000${row.provider}`);
 			list.push({
 				app: row.app === "" ? undefined : row.app,
 				provider: row.provider,
@@ -2607,6 +2640,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				cacheReadTokens: row.cache_read_tokens,
 				cacheWriteTokens: row.cache_write_tokens,
 				costUsd: row.cost_usd,
+				sources: sources?.some(source => source.client || source.account) ? sources : undefined,
 			});
 		}
 		return {

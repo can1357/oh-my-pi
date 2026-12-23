@@ -332,7 +332,9 @@ export class AuthBrokerClient {
 	 * Report batched observed request usage for per-install burn tracking. A
 	 * `relayed` report (the auth-gateway's, for its callers) carries no
 	 * `x-omp-version`: that header names this process, and the broker records it
-	 * on the report's `clients` row.
+	 * on the report's `clients` row. `client` goes only to a broker that stamps
+	 * its version: one from before the header drops the field at best, and its
+	 * strict report schema answers 400 to it at worst.
 	 */
 	reportClientUsage(
 		report: ClientUsageReportRequest,
@@ -340,7 +342,10 @@ export class AuthBrokerClient {
 		opts: { relayed?: boolean } = {},
 	): Promise<ClientUsageReportResponse> {
 		return this.#request<ClientUsageReportResponse>("POST", "/v1/usage/observed", {
-			body: report,
+			body:
+				report.client !== undefined && this.#brokerVersion === undefined
+					? { ...report, client: undefined }
+					: report,
 			schema: "clientUsageReportResponseSchema",
 			signal,
 			relayed: opts.relayed,

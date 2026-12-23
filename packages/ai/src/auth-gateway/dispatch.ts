@@ -335,13 +335,15 @@ function gatewayCredentialSessionId(opts: AuthGatewayCredentialOptions, provider
  * broker's observed-usage channel (`AuthStorage.usage.observe`, batched
  * by the remote store). Error/aborted turns still record — the provider
  * billed whatever tokens the partial turn consumed; zero-usage results
- * (pre-flight failures) are skipped. `at` defaults to now.
+ * (pre-flight failures) are skipped. `credentialId` names the stored credential
+ * that finished the request, after any rotation. `at` defaults to now.
  */
 export function recordGatewayUsage(
 	storage: AuthStorage,
 	model: Model<Api>,
 	client: ClientUsageIdentity,
 	usage: Usage,
+	credentialId: number | undefined,
 	at?: number,
 ): void {
 	if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0) return;
@@ -351,6 +353,7 @@ export function recordGatewayUsage(
 		at,
 		usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite },
 		costUsd: usage.cost.total,
+		credentialId,
 		client,
 	});
 }

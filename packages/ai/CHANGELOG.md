@@ -28,6 +28,10 @@
 - Preserved prompt caching when a tool’s schema or description changes mid-conversation on the Anthropic API, or when a tool is added mid-conversation on GPT-5.4 and later.
 - Added native audio and video input for Gemini via Generative AI, Vertex, and Interactions, and native video input for Chat Completions models that support it ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
 
+### Added
+
+- Usage reported to an auth broker now records the OAuth account that served each request and, behind an auth-gateway, the scoped client whose token sent it; `GET /v1/usage/clients` splits each total by them in `sources`
+
 ### Fixed
 
 - Fireworks Nexus Auto now reports the public name of the model that served each turn and preserves that turn’s reasoning when you switch to the same pinned model ([#24574](https://github.com/can1357/oh-my-pi/pull/24574) by [@eggpeat](https://github.com/eggpeat)).

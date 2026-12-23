@@ -40,11 +40,13 @@ describe("SqliteAuthCredentialStore client usage", () => {
 		store.close();
 	});
 
-	function recordRequestAt(minute: number): void {
+	function recordRequestAt(minute: number, { client, account }: { client?: string; account?: string } = {}): void {
 		store.recordClientUsage({
 			installId: "install-1",
+			client,
 			entries: [
 				{
+					account,
 					at: T0 + minute * 60_000,
 					provider: "anthropic",
 					model: "claude-opus-4-5",
@@ -67,6 +69,20 @@ describe("SqliteAuthCredentialStore client usage", () => {
 		expect(store.getClientUsageSummary(T0 + 30 * 60_000).clients[0]?.providers[0]?.requests).toBe(11);
 		// Requests sharing a 5-minute bucket still merge: 21 requests, 13 buckets.
 		expect(db.query("SELECT COUNT(*) AS n FROM client_usage").get()).toEqual({ n: 13 });
+	});
+
+	it("keeps accounts and gateway clients apart within a bucket, and leaves the provider total whole", () => {
+		const sources = [{}, { account: "account:a" }, { account: "account:b" }, { account: "account:a", client: "ci" }];
+		for (const minute of [0, 1]) for (const source of sources) recordRequestAt(minute, source);
+
+		const [total, ...others] = store.getClientUsageSummary(0).clients[0]?.providers ?? [];
+		expect(others).toEqual([]);
+		expect(total?.requests).toBe(8);
+		expect(total?.sources).toHaveLength(sources.length);
+		expect(total?.sources?.map(({ client, account, requests }) => ({ client, account, requests }))).toEqual(
+			expect.arrayContaining(sources.map(source => ({ ...source, requests: 2 }))),
+		);
+		expect(db.query("SELECT COUNT(*) AS n FROM client_usage").get()).toEqual({ n: sources.length });
 	});
 
 	it("adds a late report to its own bucket without moving that bucket's time back", () => {

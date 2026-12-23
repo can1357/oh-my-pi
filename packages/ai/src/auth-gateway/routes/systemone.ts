@@ -69,7 +69,7 @@ export async function handleSystemOne(
 	} catch (error) {
 		return noStoreErrorResponse(422, "invalid_request_error", error instanceof Error ? error.message : String(error));
 	}
-	const client = resolveClientIdentity(req.headers);
+	const client = resolveClientIdentity(req.headers, bootOpts.client);
 	// Judgments carry no conversation to derive a session from. One sticky
 	// session per model keeps credential selection stable across calls and
 	// still lets `markUsageLimitReached` hand off to a sibling account.
@@ -90,12 +90,25 @@ export async function handleSystemOne(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	// A judgment split into chunks reports one total, credited to the last credential it moved to.
+	let servedBy = apiKey.credentialId;
 	try {
 		// Registered models carry their configured headers (Copilot API identity, models.yml
 		// overrides) only behind `resolveHeaders`; chat routes resolve them in `stream`.
 		const { headers } = await withResolvedHeaders(model, controller.signal);
 		const judge = createNativeJudge(model, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "systemone", peer),
+			apiKey: buildGatewayApiKeyResolver(
+				bootOpts,
+				model,
+				sessionId,
+				apiKey,
+				controller.signal,
+				"systemone",
+				peer,
+				resolved => {
+					servedBy = resolved.credentialId;
+				},
+			),
 			headers,
 			fetch: bootOpts.fetch,
 		});
@@ -105,7 +118,7 @@ export async function handleSystemOne(
 			// A rejected judgment still billed its rejected response and any chunks that answered.
 			onPartialUsage: usage => {
 				if (usage.cost.total === 0) calculateCost(model, usage);
-				recordGatewayUsage(bootOpts.storage, model, client, usage);
+				recordGatewayUsage(bootOpts.storage, model, client, usage, servedBy);
 			},
 		});
 		// Encode before pricing: the body's `cost` means "upstream billed this"
@@ -113,7 +126,7 @@ export async function handleSystemOne(
 		// when the upstream reported tokens only (TypeSafe).
 		const body = systemOne.encodeResponse(result);
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts.storage, model, client, result.usage, servedBy);
 		return json(200, body, gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }));
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();

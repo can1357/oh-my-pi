@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore, type UsageHistoryEntry } from "@oh-my-pi/pi-ai";
 import { startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import type { ClientUsageSummary } from "@oh-my-pi/pi-ai/usage";
 import { memoryAuthStorage, runUsageJson, useUsageEnv } from "./helpers/tcodingagen35-usage";
 
 const BROKER_ENV = ["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"] as const;
@@ -15,7 +16,8 @@ afterEach(() => {
 	});
 });
 
-test("omp usage --history reads the broker host's record, not the client's own store", async () => {
+/** Points `omp usage` at a broker over an empty store. */
+function serveBroker() {
 	const brokerStore = new SqliteAuthCredentialStore(new Database(":memory:"));
 	const handle = startAuthBroker({
 		storage: new AuthStorage(brokerStore),
@@ -26,6 +28,44 @@ test("omp usage --history reads the broker host's record, not the client's own s
 	process.env.OMP_AUTH_BROKER_URL = handle.url;
 	process.env.OMP_AUTH_BROKER_TOKEN = "history-bearer";
 	useUsageEnv(memoryAuthStorage());
+	return { brokerStore, handle };
+}
+
+test("omp usage clients --redact masks the accounts it names and keeps the gateway client", async () => {
+	const { brokerStore, handle } = serveBroker();
+	brokerStore.recordClientUsage({
+		installId: "laptop",
+		client: "ci",
+		entries: [
+			{
+				at: Date.now(),
+				provider: "anthropic",
+				model: "claude-x",
+				account: "email:dev@example.com|org:team",
+				requests: 1,
+				inputTokens: 10,
+				outputTokens: 1,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				costUsd: 0,
+			},
+		],
+	});
+	try {
+		const read = async (redact: boolean) =>
+			(await runUsageJson<ClientUsageSummary>({ action: "clients", redact })).clients[0]?.providers[0]?.sources?.[0];
+		expect(await read(false)).toMatchObject({ client: "ci", account: "email:dev@example.com|org:team" });
+		const redacted = await read(true);
+		expect(redacted?.client).toBe("ci");
+		expect(redacted?.account).not.toMatch(/dev|example|team/);
+	} finally {
+		await handle.close();
+		brokerStore.close();
+	}
+});
+
+test("omp usage --history reads the broker host's record, not the client's own store", async () => {
+	const { brokerStore, handle } = serveBroker();
 	const now = Date.now();
 	const snapshot = (provider: string, agoMs: number, usedFraction: number): UsageHistoryEntry => ({
 		recordedAt: now - agoMs,

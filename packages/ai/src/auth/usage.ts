@@ -45,7 +45,7 @@ import type { CredentialPool } from "./pool";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
 import type { OAuthRefresher } from "./refresh";
-import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
+import { resolveCredentialIdentityKey, USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi, UsageHeaderIngestOptions } from "./types";
 import {
@@ -726,6 +726,11 @@ export class UsageService implements UsageApi {
 		const record = this.#deps.store.recordObservedUsage;
 		if (!record) return;
 		try {
+			const credential =
+				entry.credentialId === undefined
+					? undefined
+					: this.#deps.pool.entries(entry.provider).find(candidate => candidate.id === entry.credentialId)
+							?.credential;
 			record.call(
 				this.#deps.store,
 				[
@@ -733,6 +738,7 @@ export class UsageService implements UsageApi {
 						at: entry.at ?? Date.now(),
 						provider: entry.provider,
 						model: entry.model,
+						account: (credential && resolveCredentialIdentityKey(entry.provider, credential)) ?? undefined,
 						requests: 1,
 						inputTokens: entry.usage.input,
 						outputTokens: entry.usage.output,
