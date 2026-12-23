@@ -4187,7 +4187,9 @@ interface EndLabel {
  * when there are several and their names are short, instead of a legend.
  */
 function drawLine(spec: ChartSpec): Layer {
-	const { categories, series, x } = spec;
+	const { categories, series } = spec;
+	// `a–b` steps have no one position on a numeric axis: they stand evenly, under their written names.
+	const x = spec.x?.intervals ? undefined : spec.x;
 	const panels = magnitudePanels(series);
 	const values = panels.map(panel =>
 		panel.flatMap(index => series[index]!.points.flatMap(point => (point ? [point.value] : []))),

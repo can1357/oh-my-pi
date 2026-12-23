@@ -302,7 +302,7 @@ export interface ChartSpec {
 		readonly polarity?: Polarity;
 		/** A scatter's notes where its x measure was not reported. */
 		readonly notes?: ChartSeries["notes"];
-		/** Whether any of a scatter's x figures is an `a–b` interval, whose lower end alone is in `values`. */
+		/** Whether any of a line's or scatter's x figures is an `a–b` interval, whose lower end alone is in `values`. */
 		readonly intervals?: boolean;
 	};
 	/** Total/summary rows, printed under the chart instead of skewing its scale. */
@@ -1926,6 +1926,11 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 				unit: label.unit,
 				values,
 				texts: rows.map(row => label.cells[row]?.text ?? ""),
+				intervals:
+					rows.some(row => {
+						const cell = label.cells[row];
+						return isNumber(cell) && cell.upper !== undefined;
+					}) || undefined,
 			};
 		}
 	}

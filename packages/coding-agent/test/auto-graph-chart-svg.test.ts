@@ -192,6 +192,27 @@ describe("calendar chart", () => {
 	});
 });
 
+describe("line steps", () => {
+	it("spaces interval steps evenly and single figures by their value", () => {
+		const gaps = (steps: string[]) => {
+			const table = analyzeTable(
+				["Threads", "Latency"],
+				steps.map((step, at) => [step, ["12.5 ms", "18.2 ms", "35.1 ms", "90.4 ms"][at]!]),
+			);
+			const spec = buildChart(table, planChart(table)!)!;
+			expect(spec.kind).toBe("line");
+			const xs = [...renderChartSvg(spec).matchAll(/<circle[^>]*cx="([\d.]+)"/g)].map(match => Number(match[1]));
+			return [...new Set(xs)].sort((a, b) => a - b).flatMap((x, at, all) => (at ? [x - all[at - 1]!] : []));
+		};
+		const even = gaps(["1–9", "10–49", "50–99", "100–500"]);
+		expect(even).toHaveLength(3);
+		expect(Math.max(...even) - Math.min(...even)).toBeLessThan(1);
+		const spaced = gaps(["1", "10", "50", "100"]);
+		// On a log axis 1 to 10 is a whole decade, 50 to 100 under a third of one.
+		expect(spaced[2]! / spaced[0]!).toBeCloseTo(Math.log10(2), 1);
+	});
+});
+
 describe("chart header key", () => {
 	it("wraps an untitled chart's over-wide legend inside the viewport, telling clashing names apart", () => {
 		const table = analyzeTable(
