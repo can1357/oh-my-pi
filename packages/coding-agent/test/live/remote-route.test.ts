@@ -782,7 +782,7 @@ describe("context held while the user speaks across a route switch", () => {
 		await call.controller.stop();
 	});
 
-	test("an answer held across a switch reaches the new call as an update, and a streaming peer reply keeps its label", async () => {
+	test("an answer held across a switch reaches the new call as an update, and a streaming peer reply behind it keeps its label", async () => {
 		const call = await startRoutedCall(HOST);
 		const [first] = call.transports;
 		first?.event({
@@ -810,12 +810,14 @@ describe("context held while the user speaks across a route switch", () => {
 		call.emit({ type: "message_end", message: reply });
 		call.emit({ type: "agent_end", messages: [draft, reply] });
 		await settle();
+		// The held answer goes first and carries no label; the reply that streamed across the switch follows it.
 		const sent = contexts(call.transports[1]?.sent);
 		expect(sent).toEqual([
-			["session.context.append", undefined, expect.stringContaining("after a message from Agent B")],
 			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+			["session.context.append", undefined, expect.stringContaining("after a message from Agent B")],
 		]);
-		expect(sent[0]?.[2]).toContain("Reply to B.");
+		expect(sent[0]?.[2]).not.toContain("after a message from");
+		expect(sent[1]?.[2]).toContain("Reply to B.");
 		await call.controller.stop();
 	});
 
