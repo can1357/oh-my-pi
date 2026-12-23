@@ -460,6 +460,12 @@ export interface CacheRefreshOutcome {
 	hit: boolean;
 }
 
+/** The transcript and branch a refresh's usage is recorded on. */
+export interface CacheRefreshOwner {
+	sessionId: string;
+	parentId: string | null;
+}
+
 interface TrackedCacheEntry {
 	model: Model<Api>;
 	tier: PromptCacheTier;
@@ -531,12 +537,20 @@ export class CacheWarmer {
 	readonly #prewarmRefused = new Set<string>();
 	/** Billed output of this session's replays, per model: the running mean prices the next replay. */
 	readonly #replayOutput = new Map<string, { replays: number; tokens: number }>();
+	/** Reads the transcript and branch a refresh's usage belongs to, as it is sent: by its reply the host may have left either. */
+	usageOwner?: () => CacheRefreshOwner;
 	/**
 	 * Called with every paid warm response, including one that missed the cache or was aborted after acceptance.
 	 * `refresh` is set when the response answered for the conversation as it still stands (not an error, not
 	 * replaced or outdated): when it was sent, the moment a hit restarts the entry's lifetime, and whether it hit.
+	 * `owner` is what {@link usageOwner} read when the refresh was sent.
 	 */
-	onWarmed?: (message: AssistantMessage, extensionOverride: boolean, refresh: CacheRefreshOutcome | undefined) => void;
+	onWarmed?: (
+		message: AssistantMessage,
+		extensionOverride: boolean,
+		refresh: CacheRefreshOutcome | undefined,
+		owner: CacheRefreshOwner | undefined,
+	) => void;
 	/** Called when a refresh is handed to the stream; stop decisions, compactions and extension vetoes send nothing and skip it. */
 	onRefreshStart?: (refresh: CacheWarmingRefreshStart) => void;
 	/** Called exactly once after each onRefreshStart, unless the host cleared it (dispose) while the refresh was in flight. */
@@ -984,6 +998,7 @@ export class CacheWarmer {
 	async #send(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<void> {
 		run.extensionOverride = extensionOverride;
 		run.refreshSentAt = undefined;
+		const owner = this.usageOwner?.();
 		const refresh: CacheWarmingRefreshStart = {
 			phase: run.phase,
 			method,
@@ -1014,6 +1029,7 @@ export class CacheWarmer {
 						message,
 						extensionOverride,
 						answered ? { sentAt, hit: message.usage.cacheRead > 0 && message.usage.cacheWrite === 0 } : undefined,
+						owner,
 					);
 					usage = message.usage;
 				}

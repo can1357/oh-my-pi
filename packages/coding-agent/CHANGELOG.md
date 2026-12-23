@@ -6,6 +6,10 @@
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
+### Fixed
+
+- Session costs and `omp stats` now count prompt-cache refreshes sent after `/fresh` or `/clear`, in `/tan` sessions, and with `--provider-session-id`, and a refresh still running when you start a new session no longer counts toward the new one ([#24113](https://github.com/can1357/oh-my-pi/pull/24113) by [@jefgen](https://github.com/jefgen)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

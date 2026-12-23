@@ -38,6 +38,7 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 	let configPath: string;
 	let warmer: CacheWarmer;
 	let refreshCount: number;
+	let reply: Promise<void>;
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("pi-auto-scope-");
@@ -46,15 +47,20 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 		authStorage = createInMemoryAuthStorage();
 		settings = await Settings.loadIsolated({ agentDir, cwd: agentDir });
 		refreshCount = 0;
+		reply = Promise.resolve();
 		warmer = new CacheWarmer({
 			getMode: () => cfgProvidersCacheWarming.get(settings),
 			getPromptTokens: () => 100_000,
 			stream: () => {
 				refreshCount++;
 				const base = createAssistantMessage("");
-				const message = { ...base, usage: { ...base.usage, input: 1, cacheRead: 100_000, totalTokens: 100_001 } };
+				const message = {
+					...base,
+					usage: { ...base.usage, input: 1, cacheRead: 100_000, totalTokens: 100_001, aiu: { nano: 400_000_000 } },
+				};
 				return {
 					async *[Symbol.asyncIterator]() {
+						await reply;
 						yield { type: "done" as const, reason: "stop" as const, message };
 					},
 					result: () => Promise.resolve(message),
@@ -155,5 +161,31 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 			{ type: "cache_warming_start", ...base },
 			{ type: "cache_warming_end", ...base, outcome: "hit", usage: entries[0]?.usage },
 		]);
+	});
+
+	it("counts a refresh in the session's totals after /fresh gives the provider a new session id", async () => {
+		vi.useFakeTimers();
+		session.freshSession();
+		expect(session.sessionId).not.toBe(session.sessionManager.getSessionId());
+		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
+		vi.advanceTimersByTime(1_000);
+		await flushMicrotasks();
+		expect(session.sessionManager.getEntries().filter(entry => entry.type === "model_usage")).toHaveLength(1);
+		expect(session.sessionManager.getUsageStatistics()).toMatchObject({ cacheRead: 100_000, aiuNano: 400_000_000 });
+	});
+
+	it("keeps a refresh still in flight across /new out of the new session's totals", async () => {
+		vi.useFakeTimers();
+		const held = Promise.withResolvers<void>();
+		reply = held.promise;
+		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
+		vi.advanceTimersByTime(1_000);
+		await flushMicrotasks();
+		expect(refreshCount).toBe(1);
+		vi.useRealTimers();
+		await session.newSession();
+		held.resolve();
+		await flushMicrotasks();
+		expect(session.sessionManager.getUsageStatistics()).toMatchObject({ cacheRead: 0, aiuNano: 0 });
 	});
 });
