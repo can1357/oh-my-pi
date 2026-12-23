@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.10] - 2026-12-22
+
 ### Fixed
 
 - Fixed concurrent `commitCreate` calls overwriting the shared `.git/COMMIT_EDITMSG` that a `commit-msg` hook reads, so a legacy hook could validate another call's message ([#20626](https://github.com/can1357/oh-my-pi/pull/20626) by [@eggpeat](https://github.com/eggpeat))
@@ -2390,17 +2392,4 @@
 
 - Changed the native package loader from CommonJS analyzer-visible assignments to a template-rendered ESM entry point with explicit named exports
 
-## [14.5.13] - 2026-05-01
-
-### Changed
-
-- Stopped overriding `CARGO_TARGET_DIR` with an internal `target/napi-build/...` directory during native builds, so Cargo now uses the default or caller-provided target directory
-- Simplified native build profile suffix formatting without changing `local` and `ci` values
-- Changed the native build output behavior to avoid setting an isolated Cargo target directory automatically
-
-### Removed
-
-- Removed the host Zig CPU contract wrapper (`zig-safe-wrapper.ts`) and its `ZIG`/`PI_NATIVE_REAL_ZIG`/`PI_NATIVE_ZIG_TARGET`/`PI_NATIVE_ZIG_CPU` env handling, since the `zlob` Rust dependency that required Zig is gone
-- Removed the `ci-release-verify-natives` script and its AVX-512 marker scan from the release pipeline
-
-Older entries are archived in [packages/natives/CHANGELOG.md@966d6bc3ec8f](https://github.com/can1357/oh-my-pi/blob/966d6bc3ec8fde8e9f056b6f27f20c6fa1f0c691/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@1d46703e634e](https://github.com/can1357/oh-my-pi/blob/1d46703e634e634afedf5b23247d302022f27837/packages/natives/CHANGELOG.md).
