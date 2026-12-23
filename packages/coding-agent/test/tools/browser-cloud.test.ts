@@ -1,6 +1,8 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
@@ -810,7 +812,7 @@ describe("browser tool on a cloud browser", () => {
 		});
 	}
 
-	function session(eventBus?: EventBus): ToolSession {
+	function session(eventBus?: EventBus, overrides: Partial<ToolSession> = {}): ToolSession {
 		return {
 			cwd: "/tmp",
 			hasUI: false,
@@ -824,6 +826,7 @@ describe("browser tool on a cloud browser", () => {
 				"browser.provider": "steel",
 				"tools.maxTimeout": 0,
 			}),
+			...overrides,
 		};
 	}
 
@@ -903,6 +906,32 @@ describe("browser tool on a cloud browser", () => {
 		},
 		30_000,
 	);
+
+	it("keeps one omp session on one of several stored keys", async () => {
+		// The attach is refused, so every open creates a session: with the key it resolved.
+		using refusing = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });
+		const steel = startSteel(`ws://127.0.0.1:${refusing.port}/session`, [API_KEY, OTHER_KEY]);
+		delete process.env.STEEL_API_KEY;
+		const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		try {
+			await authStorage.credentials.set("steel", [
+				{ type: "api_key", key: API_KEY },
+				{ type: "api_key", key: OTHER_KEY },
+			]);
+			const tool = session(undefined, { authStorage, getSessionId: () => "omp-session" });
+			const prelude = createBrowserPrelude(tool);
+			for (let n = 0; n < 3; n++) {
+				await prelude
+					.invoke({ action: "open", name: "keys", timeout: 20 }, { session: tool, toolCallId: `keys-${n}` })
+					.catch(() => {});
+			}
+			expect(steel.createdBy).toHaveLength(3);
+			expect(new Set(steel.createdBy).size).toBe(1);
+		} finally {
+			authStorage.close();
+			steel.server.stop(true);
+		}
+	}, 30_000);
 
 	it("releases the session when attaching to it fails, naming the session rather than its URL", async () => {
 		using refusing = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 403 }) });

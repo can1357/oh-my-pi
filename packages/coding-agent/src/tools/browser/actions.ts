@@ -752,6 +752,7 @@ async function openOnKind(
 				viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
 				signal: openSignal,
 				authStorage: session.authStorage,
+				sessionId: session.getSessionId?.() ?? undefined,
 			}),
 		);
 

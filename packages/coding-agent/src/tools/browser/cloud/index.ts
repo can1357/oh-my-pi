@@ -59,6 +59,8 @@ export interface CloudBrowserSession {
 
 export interface OpenCloudSessionOptions {
 	authStorage?: AuthStorage;
+	/** The omp session the browser is for: with several stored keys, it keeps using one of them. */
+	sessionId?: string;
 	signal?: AbortSignal;
 	env?: Record<string, string | undefined>;
 	fetch?: CloudFetch;
@@ -93,12 +95,12 @@ const EXIT_RELEASE_DEADLINE_MS = 65_000;
  */
 export async function resolveCloudCredential(
 	provider: CloudBrowserProviderId,
-	opts: Pick<OpenCloudSessionOptions, "authStorage" | "signal" | "env"> = {},
+	opts: Pick<OpenCloudSessionOptions, "authStorage" | "sessionId" | "signal" | "env"> = {},
 ): Promise<CloudCredential> {
 	const vendor = PROVIDERS[provider];
 	const env = opts.env ?? $env;
 	const stored = opts.authStorage
-		? await resolveApiKeyOnce(opts.authStorage.keys.resolver(vendor.id), opts.signal)
+		? await resolveApiKeyOnce(opts.authStorage.keys.resolver(vendor.id, { sessionId: opts.sessionId }), opts.signal)
 		: undefined;
 	const apiKey = stored || env[vendor.apiKeyEnv]?.trim();
 	if (!apiKey) {

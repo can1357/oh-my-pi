@@ -261,6 +261,8 @@ export interface AcquireBrowserOptions {
 	restartRelay?: boolean;
 	/** Credential store for a cloud vendor's API key; without one, only its environment variable counts. */
 	authStorage?: AuthStorage;
+	/** The omp session opening the browser: with several stored keys for a cloud vendor, it keeps using one of them. */
+	sessionId?: string;
 }
 
 function isConnected(handle: BrowserHandle): boolean {
@@ -276,7 +278,11 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 	// that account, so a caller with another key (or none: resolving throws) never receives it.
 	const cloud =
 		kind.kind === "cloud"
-			? await resolveCloudCredential(kind.provider, { authStorage: opts.authStorage, signal: opts.signal })
+			? await resolveCloudCredential(kind.provider, {
+					authStorage: opts.authStorage,
+					sessionId: opts.sessionId,
+					signal: opts.signal,
+				})
 			: undefined;
 	const key = cloud ? `${browserKey(kind)}:${cloud.scope}` : browserKey(kind);
 	for (;;) {
