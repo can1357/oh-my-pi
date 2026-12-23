@@ -18,6 +18,7 @@ import { addFileWriteFallback } from "@oh-my-pi/pi-coding-agent/tools/file-write
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir as repoDir } from "../helpers/tcodingagen38";
+import { resultText } from "../helpers/Ucodingagen27";
 
 function createFormatter(format: (filePath: string, content: string) => Promise<string>): ServerConfig {
 	return {
@@ -178,17 +179,120 @@ describe("write tool batch flush under lsp.formatOnWrite", () => {
 			{ id: "b", name: "write" },
 		];
 		const tool = new WriteTool(session);
+		const results: string[] = [];
 		for (const [index, { id }] of calls.entries()) {
 			const toolCall: ToolCallContext = { batchId, index, total: calls.length, toolCalls: calls };
 			const params = { path: path.join(root, `${id}.ts`), content: `const ${id}=1\n` };
-			await tool.execute(id, params, undefined, undefined, { ...context, toolCall });
+			results.push(resultText(await tool.execute(id, params, undefined, undefined, { ...context, toolCall })));
 		}
 		await journal.flush();
+
+		// Only the flushing entry has the formatting it reports on; the earlier
+		// entry's bytes are formatted by the flush, after it returned.
+		expect(results[0]).not.toMatch(/reformatted on write/);
+		expect(results[1]).toMatch(/reformatted on write/);
 
 		expect(await Bun.file(path.join(root, "a.ts")).text()).toBe("const a = 1;\n");
 		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
 		expect(draft.selection().map(change => change.path)).toEqual(["a.ts", "b.ts"]);
 		expect(draft.summary()).not.toContain("unrecorded change");
+	});
+
+	it("reports reformatting when formatOnWrite changes a single write's bytes", async () => {
+		const root = await repoDir("omp-write-reformat-");
+		const session: ToolSession = {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.formatOnWrite": true, "lsp.diagnosticsOnWrite": false }),
+			enableLsp: true,
+		};
+		const context: AgentToolContext = {
+			sessionManager,
+			modelRegistry: new ModelRegistry(authStorage, path.join(root, ".models.yml")),
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+		const tool = new WriteTool(session);
+		const drifted = await tool.execute(
+			"drifted",
+			{ path: path.join(root, "drifted.ts"), content: "const a=1\n" },
+			undefined,
+			undefined,
+			context,
+		);
+		const formatted = await tool.execute(
+			"formatted",
+			{ path: path.join(root, "formatted.ts"), content: "const b = 1;\n" },
+			undefined,
+			undefined,
+			context,
+		);
+
+		expect(await Bun.file(path.join(root, "drifted.ts")).text()).toBe("const a = 1;\n");
+		expect(resultText(drifted)).toMatch(/reformatted on write/);
+		expect(resultText(formatted)).not.toMatch(/reformatted on write/);
+	});
+
+	it("reports cause-neutral disk drift when the flushing file changes externally with formatOnWrite disabled", async () => {
+		const root = await repoDir("omp-write-external-drift-");
+		const targetA = path.join(root, "a.ts");
+		const targetB = path.join(root, "b.ts");
+		const externalContent = "const b = 1; // saved by editor\n";
+		const server: ServerConfig = {
+			command: "test-linter",
+			fileTypes: ["ts"],
+			rootMarkers: [],
+			createClient: () =>
+				({
+					format: async (_filePath, content) => {
+						throw new Error(`format should not run when lsp.formatOnWrite is disabled: ${content}`);
+					},
+					lint: async filePath => {
+						if (filePath === targetA) {
+							await Bun.write(targetB, externalContent);
+						}
+						return [];
+					},
+				}) satisfies LinterClient,
+		};
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["linter", server]]);
+		const session: ToolSession = {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": true }),
+			enableLsp: true,
+		};
+		const context: AgentToolContext = {
+			sessionManager,
+			modelRegistry: new ModelRegistry(authStorage, path.join(root, ".models.yml")),
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+		const batchId = `external-drift-batch-${crypto.randomUUID()}`;
+		const calls = [
+			{ id: "a", name: "write" },
+			{ id: "b", name: "write" },
+		];
+		const tool = new WriteTool(session);
+		const results: string[] = [];
+		for (const [index, { id }] of calls.entries()) {
+			const toolCall: ToolCallContext = { batchId, index, total: calls.length, toolCalls: calls };
+			const params = { path: path.join(root, `${id}.ts`), content: `const ${id} = 1;\n` };
+			results.push(resultText(await tool.execute(id, params, undefined, undefined, { ...context, toolCall })));
+		}
+
+		expect(await Bun.file(targetB).text()).toBe(externalContent);
+		expect(results[1]).toContain(`Successfully wrote ${Buffer.byteLength(externalContent, "utf8")} bytes`);
+		expect(results[1]).toContain("changed after write and differs from what was sent");
+		expect(results[1]).not.toMatch(/reformatted on write|LSP format-on-write/i);
 	});
 });
 

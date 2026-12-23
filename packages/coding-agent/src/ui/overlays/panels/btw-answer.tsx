@@ -22,6 +22,8 @@ export function BtwInjectAnswer(props: {
 	readonly parts: BtwInjectParts;
 	readonly state: BtwInjectState;
 	readonly stream: boolean;
+	/** The role of the prose around the card. */
+	readonly role?: string;
 }): JSXNode {
 	const before = answerMarkdown(props.parts.before);
 	const after = answerMarkdown(props.parts.after);
@@ -31,7 +33,7 @@ export function BtwInjectAnswer(props: {
 		: { s: "customMessageLabel", t: BTW_INJECT_LABEL };
 	return (
 		<col gap="sm">
-			{before && <md text={before} stream={props.stream} />}
+			{before && <md role={props.role} text={before} stream={props.stream} />}
 			<card role="omp.btw.inject" tone={sent ? "success" : "user"}>
 				{formatBtwInjectText(props.parts.inject)
 					.split("\n")
@@ -40,7 +42,7 @@ export function BtwInjectAnswer(props: {
 					))}
 				<text spans={[label]} />
 			</card>
-			{after && <md text={after} stream={props.stream} />}
+			{after && <md role={props.role} text={after} stream={props.stream} />}
 		</col>
 	);
 }
@@ -50,12 +52,13 @@ export function BtwAnswerBody(props: {
 	readonly answer: string;
 	readonly inject: BtwInjectState | undefined;
 	readonly stream: boolean;
+	readonly role?: string;
 }): JSXNode {
 	const parts = props.inject ? splitBtwInject(props.answer) : undefined;
 	if (parts && props.inject && (parts.closed || props.stream)) {
-		return <BtwInjectAnswer parts={parts} state={props.inject} stream={props.stream} />;
+		return <BtwInjectAnswer role={props.role} parts={parts} state={props.inject} stream={props.stream} />;
 	}
-	return <md text={answerMarkdown(props.answer)} stream={props.stream} />;
+	return <md role={props.role} text={answerMarkdown(props.answer)} stream={props.stream} />;
 }
 
 /** Inline markdown of a one-line topic as spans: code spans become `mono`. */

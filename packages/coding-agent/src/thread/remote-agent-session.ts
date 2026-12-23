@@ -773,6 +773,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
 		this.setTodoPhases(phases);
+		// The home worker only applies the list; the event belongs to the session that committed it.
+		this.#dispatch({ type: "todo_updated", phases });
 	}
 
 	/**
@@ -1076,6 +1078,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		const event = this.#rebuildEvent(forwarded);
 		this.#trackEvent(event, tokenRate);
+		this.#dispatch(event);
+	}
+
+	#dispatch(event: AgentSessionEvent): void {
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {

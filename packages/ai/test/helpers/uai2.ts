@@ -6,6 +6,7 @@ import type { OAuthAuthInfo, OAuthController, OAuthCredentials } from "@oh-my-pi
 import type { Api, AssistantMessage, Model, ModelSpec, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type MockReply, toRequest } from "./tai10-anthropic";
+import { emptyUsage } from "./uai5";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
@@ -42,7 +43,7 @@ export function assistantMessage(
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-sonnet-4-5",
-		usage: { ...ZERO_COST, totalTokens: 0, cost: { ...ZERO_COST, total: 0 } },
+		usage: emptyUsage(),
 		stopReason: "toolUse",
 		timestamp: 0,
 		...overrides,
