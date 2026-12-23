@@ -78,6 +78,7 @@ import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
+import { usableProviderRegistrations } from "./config/provider-trial";
 import {
 	disabledProviderIds,
 	formatModelString,
@@ -204,7 +205,7 @@ import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { namespacedMCPToolNames } from "./mcp/namespaces";
-import { mapPromptArguments } from "./mcp/prompt-args";
+import { mapPromptArguments, missingRequiredPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
@@ -1398,7 +1399,9 @@ type CliExtensionProviderOptions = ExtensionDiscoveryOptions & {
  * session / `omp models` path: drain the queued provider registrations, then
  * `refreshRuntimeProviders` so dynamically-discovered models exist before
  * selectors are resolved, unless `discoverModels: false` (e.g. `omp usage`,
- * which needs only registered usage providers).
+ * which needs only registered usage providers). A provider the registry rejects
+ * fails the load, unless `skipInvalid` is set: then a provider that is invalid or whose models cannot be built is
+ * skipped with a warning before any of it registers.
  */
 export async function loadCliExtensionProviders(
 	modelRegistry: ModelRegistry,
@@ -1411,7 +1414,9 @@ export async function loadCliExtensionProviders(
 	const activeSources = extensionsResult.extensions.map(extension => extension.path);
 	modelRegistry.syncExtensionSources(activeSources);
 	modelRegistry.clearSourceRegistrations(new Set(activeSources));
-	for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
+	const pending = extensionsResult.runtime.pendingProviderRegistrations;
+	const registrations = options.skipInvalid ? await usableProviderRegistrations(pending, settings) : pending;
+	for (const { name, config, sourceId } of registrations) {
 		modelRegistry.registerProvider(name, config, sourceId);
 	}
 	extensionsResult.runtime.pendingProviderRegistrations = [];
@@ -1774,6 +1779,16 @@ function buildMCPPromptCommands(manager: MCPManager): LoadedCustomCommand[] {
 					description: prompt.description ?? `MCP prompt from ${serverName}`,
 					async execute(args, ctx) {
 						const promptArgs = mapPromptArguments(prompt.arguments, args);
+						const missing = missingRequiredPromptArguments(prompt.arguments, promptArgs);
+						if (missing.length > 0) {
+							const usage = (prompt.arguments ?? [])
+								.map(argument => (argument.required ? `<${argument.name}>` : `[${argument.name}=value]`))
+								.join(" ");
+							throw new Error(
+								`Missing required argument(s) for /${commandName}: ${missing.join(", ")}` +
+									` — usage: /${commandName} ${usage} (positional values or name=value; quote values containing spaces)`,
+							);
+						}
 						// The server may ask the user while it builds the prompt.
 						const result = await manager.executePrompt(serverName, prompt.name, promptArgs, {
 							signal: ctx.signal,

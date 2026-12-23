@@ -2,6 +2,52 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp auth-broker` and `omp auth-gateway` accept `-e` and `--no-extensions`, as `omp usage` does ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
+
+### Changed
+
+- Changed the default `steeringTarget` setting to `aside`, so messages sent while the agent works are answered right away in a side conversation and only actionable requests steer the active run.
+- Long responses with many encrypted reasoning blocks use less CPU when secret redaction is active ([#23813](https://github.com/can1357/oh-my-pi/pull/23813) by [@DragonFSKY](https://github.com/DragonFSKY)).
+
+### Fixed
+
+- Sessions and auto-compactions waiting for a usage limit to reset now continue within seconds when you sign in with another usable account, including from a different omp process ([#24007](https://github.com/can1357/oh-my-pi/issues/24007)).
+- Prompts already saved in `history.db` are kept when saving a prompt finds only its write-ahead log (`history.db-wal`) damaged while omp is running ([#24012](https://github.com/can1357/oh-my-pi/pull/24012) by [@Xytronix](https://github.com/Xytronix)).
+- `omp plugin doctor` can check whether enabled npm, git, or linked plugin extensions fail to load (such as one importing `@earendil-works/pi-tui`) when opted in via `plugins.doctor.loadExtensions: true` in `config.yml` or `--load-extensions` ([#23995](https://github.com/can1357/oh-my-pi/issues/23995)).
+- Fixed `omp update` upgrading Node instead of omp when omp was installed with `npm install -g` under a Node that mise manages ([#23993](https://github.com/can1357/oh-my-pi/issues/23993)).
+- `--model provider/id:level` now works for models an extension registers, instead of failing with `Model "…" not found` ([#23987](https://github.com/can1357/oh-my-pi/issues/23987)).
+- Gemini models behind an Anthropic-compatible proxy no longer get stuck on HTTP 400 `missing a thought_signature` after their reasoning mentions a hidden secret ([#23977](https://github.com/can1357/oh-my-pi/issues/23977)).
+- Fixed sessions getting stuck on repeated HTTP 500s after a shake with proxies that check signed history: shortening a reply now also drops its signed empty thinking ([#23979](https://github.com/can1357/oh-my-pi/issues/23979)).
+- Secrets in `/btw` questions and answers now show as their label, as in the main transcript, instead of as math ([#23972](https://github.com/can1357/oh-my-pi/pull/23972) by [@Xytronix](https://github.com/Xytronix)).
+- A run whose reasoning-only `length` stops are separated by completed tool calls now keeps recovering instead of giving up ([#23962](https://github.com/can1357/oh-my-pi/pull/23962) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Held system prompt and tool changes now also apply when an extension's `context` hook removes an already-sent message or puts it back, not only when it edits one ([#23936](https://github.com/can1357/oh-my-pi/issues/23936)).
+- Messages after several parallel `wait` calls interrupted together now reach terminal scrollback, live and after resuming the session ([#23920](https://github.com/can1357/oh-my-pi/issues/23920)).
+- Switching sessions no longer keeps a running subagent's yield payloads and nested results in memory while something still holds the subagent rows the switch dropped ([#23917](https://github.com/can1357/oh-my-pi/pull/23917) by [@sjawhar](https://github.com/sjawhar)).
+- In Tern, clicking into a `/git` text field, such as the commit summary, no longer stops typing after one letter ([#23900](https://github.com/can1357/oh-my-pi/pull/23900) by [@f81](https://github.com/f81)).
+- In Tern, `/pause` now updates its settlement status to "Paused — ready to suspend" and clears the unsettled turn and job counts once in-flight work finishes ([#23897](https://github.com/can1357/oh-my-pi/pull/23897) by [@jackjinke](https://github.com/jackjinke)).
+- In Tern, compaction no longer shows messages of a long chat twice for a moment when rows above them go away ([#23866](https://github.com/can1357/oh-my-pi/pull/23866) by [@Xytronix](https://github.com/Xytronix)).
+- The daemon now honors `OMP_DAEMON_IDLE_GRACE_MS` for how long it lingers after its last client disconnects, including `-1` for no idle exit (while `0` keeps the 3 s default), and a grace past the timer limit no longer shuts it down at once ([#23847](https://github.com/can1357/oh-my-pi/pull/23847) by [@eggpeat](https://github.com/eggpeat)).
+- Timed-out eval `wait()` calls now cache already-finished handles before raising `TimeoutError`, and `wait()` with `raise_errors=False` / `raiseErrors: false` places unresolvable handles in their result slot while still waiting on running siblings ([#23829](https://github.com/can1357/oh-my-pi/pull/23829) by [@eggpeat](https://github.com/eggpeat)).
+- OpenAI-compatible model discovery now keeps the advertised `minimal` reasoning level instead of silently switching to `low` ([#23821](https://github.com/can1357/oh-my-pi/pull/23821) by [@vladon](https://github.com/vladon)).
+- `lsp` `code_actions` now waits for fresh diagnostics when cached diagnostics are missing or from an older document version, such as immediately after applying a quick fix ([#23790](https://github.com/can1357/oh-my-pi/pull/23790) by [@eggpeat](https://github.com/eggpeat)).
+- On Windows, cancelling or timing out a queued Python eval cell while another cell is running now cancels only the queued cell instead of interrupting the active cell or killing the shared Python kernel ([#23787](https://github.com/can1357/oh-my-pi/pull/23787) by [@eggpeat](https://github.com/eggpeat)).
+- One-shot requests such as annotate summaries, session titles, commit messages, image questions, and memory extraction no longer leave an Antigravity CLI process and its conversation files running after finishing ([#23786](https://github.com/can1357/oh-my-pi/pull/23786) by [@eggpeat](https://github.com/eggpeat)).
+- Surfaced `@smol` model call failures during smolscan compaction so plain `/compact` falls back to the next configured method and `/compact smolscan` reports the error instead of committing deterministic fallback marks ([#23773](https://github.com/can1357/oh-my-pi/pull/23773) by [@SlimeSB](https://github.com/SlimeSB)).
+- `history://<id>` for a running subagent homed on another thread now shows every turn, including those compacted away, instead of only the post-compaction context ([#23772](https://github.com/can1357/oh-my-pi/pull/23772) by [@eggpeat](https://github.com/eggpeat)).
+- MCP prompt commands now treat positional paths or URLs containing `=` as positional values and validate required prompt arguments locally before calling the server ([#23742](https://github.com/can1357/oh-my-pi/pull/23742) by [@comicchang](https://github.com/comicchang)).
+- `/live` now accepts additional Codex voices such as Haetsal and Hanul even when the ChatGPT voice picker omits them ([#23722](https://github.com/can1357/oh-my-pi/pull/23722) by [@devgony](https://github.com/devgony)).
+- Fixed background groups such as `(a & b & wait) &` losing output from the commands they wait for ([#23560](https://github.com/can1357/oh-my-pi/issues/23560), [#23679](https://github.com/can1357/oh-my-pi/pull/23679) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
+- Running omp in macOS terminals without Mode 2031 notifications (such as Terminal.app) now follows system dark/light switches automatically ([#23645](https://github.com/can1357/oh-my-pi/pull/23645) by [@yukeyao20-star](https://github.com/yukeyao20-star)).
+- On Windows, `read`, `write`, `edit`, `grep`, and other file tools resolve `/tmp/...` to the system temp directory, matching `bash`, and `bash` no longer treats `/\host\share` UNC paths as `/tmp` ([#23611](https://github.com/can1357/oh-my-pi/pull/23611) by [@c-w-z](https://github.com/c-w-z)).
+- `edit` patch mode now reports the missing `diff` clearly on rename-only `update` entries before rename validation, and `edit` error displays shorten home paths to `~` ([#23586](https://github.com/can1357/oh-my-pi/pull/23586) by [@phuongvonesto](https://github.com/phuongvonesto)).
+- Subagents waiting on background work now hand off running bash jobs (or surface the pending-job notice) immediately when a wake turn yields or hits its soft request budget ([#23499](https://github.com/can1357/oh-my-pi/pull/23499) by [@RiriAgent](https://github.com/RiriAgent)).
+- `worktree add` now checks Windows volume block-clone support up front and stays silent on expected unsupported-filesystem fallbacks in `auto` mode and under `--quiet` ([#22373](https://github.com/can1357/oh-my-pi/issues/22373), [#23492](https://github.com/can1357/oh-my-pi/pull/23492) by [@baisiqi6](https://github.com/baisiqi6)).
+- Fixed extension web search hooks being skipped for custom-API models when the built-in grounding backend does not support their API ([#23414](https://github.com/can1357/oh-my-pi/pull/23414) by [@Xytronix](https://github.com/Xytronix)).
+- `omp auth-broker` and `omp auth-gateway serve` support opt-in extension provider discovery via `auth.broker.extensions` / `auth.gateway.extensions` in `config.yml` (or explicit `-e` files), skip broken ones with a warning, and malformed `oauth.modifyModels` output no longer crashes discovery ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
+- Pausing a goal no longer triggers hidden todo reminders that restart the agent while it waits on you ([#22752](https://github.com/can1357/oh-my-pi/issues/22752)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
