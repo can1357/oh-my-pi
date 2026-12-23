@@ -4,7 +4,7 @@
 // https://api.commandcode.ai/provider/v1/models?view=client
 // Reviewed catalogVersion 846b2b170b58378cdf0e7f82e310cd512aa7cbad1b8791b2e704665411109678.
 provider "commandcode" {
-	default-model "claude-sonnet-5"
+	default-model "claude-sonnet-5-6"
 	env "COMMAND_CODE_API_KEY" "COMMANDCODE_API_KEY"
 	allow-unauthenticated #true
 	dynamic-models-authoritative #true
@@ -73,7 +73,8 @@ provider "commandcode" {
 		kind "judge"
 	}
 	models "claude-fable-5" "claude-fable-5-1" "claude-opus-4-7" "claude-opus-4-8" \
-		"claude-opus-5" "claude-opus-5-5" "claude-sonnet-4-6" "claude-sonnet-5" "claude-sonnet-5-5" \
+		"claude-opus-5" "claude-opus-5-5" "claude-opus-5-6" "claude-sonnet-4-6" "claude-sonnet-5" \
+		"claude-sonnet-5-5" "claude-sonnet-5-6" \
 		"gpt-5.6-luna" "gpt-5.6-sol" "gpt-5.6-terra" "gpt-6-astra" "gpt-6-luna" "gpt-6-sol" \
 		"meta/muse-spark-1.3" {
 		supports-reasoning-effort #true
@@ -120,8 +121,8 @@ provider "commandcode" {
 	// MiniMax, and Xiaomi each have ids on both sides), so no class selector
 	// expresses this list.
 	models "claude-fable-5" "claude-fable-5-1" "claude-haiku-4-5-20251001" "claude-opus-4-7" \
-		"claude-opus-4-8" "claude-opus-5" "claude-opus-5-5" "claude-sonnet-4-6" "claude-sonnet-5" \
-		"claude-sonnet-5-5" \
+		"claude-opus-4-8" "claude-opus-5" "claude-opus-5-5" "claude-opus-5-6" "claude-sonnet-4-6" \
+		"claude-sonnet-5" "claude-sonnet-5-5" "claude-sonnet-5-6" \
 		"deepseek/deepseek-v4-flash-vision-exp" "deepseek/deepseek-v4.1-flash-fast" \
 		"google/gemini-3.1-flash-lite" \
 		"google/gemini-3.5-flash" "google/gemini-3.5-flash-lite" "google/gemini-3.6-flash" \
@@ -207,8 +208,9 @@ provider "commandcode" {
 		}
 	}
 	// command-code@1.88.5 (read 2026-11-12) lists Sonnet 5.5 cache reads at 0.1,
-	// half Sonnet 5's, matching Anthropic's 2026-10-07 cut.
-	models "claude-sonnet-5-5" {
+	// half Sonnet 5's, matching Anthropic's 2026-10-07 cut. The client catalog
+	// (read 2026-12-21) prices Sonnet 5.6 and Opus 5.6 like their 5.5 versions.
+	models "claude-sonnet-5-5" "claude-sonnet-5-6" {
 		cost-patch {
 			input 2.0
 			output 10.0
@@ -249,7 +251,7 @@ provider "commandcode" {
 			cache-write 6.25
 		}
 	}
-	models "claude-opus-5-5" {
+	models "claude-opus-5-5" "claude-opus-5-6" {
 		cost-patch {
 			input 4.0
 			output 20.0

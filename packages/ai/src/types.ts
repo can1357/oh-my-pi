@@ -218,7 +218,7 @@ function isOpenAIServiceTierApi(api: Api | undefined): boolean {
 function excludesInferredOpenAIServiceTier(provider: Provider | undefined): boolean {
 	// Fireworks has its own priority-only control. GitHub Copilot proxies OpenAI
 	// models but rejects OpenAI's `service_tier` request field.
-	return provider === "fireworks" || provider === "github-copilot";
+	return provider === "fireworks" || provider === "fireworks-nexus" || provider === "github-copilot";
 }
 
 function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
@@ -343,6 +343,12 @@ export function shouldSendServiceTier(
 	// Vertex realizes only priority (via header); flex has no documented control.
 	if (provider === "google-vertex" || provider === "fireworks") {
 		return serviceTier === "priority";
+	}
+	// Nexus discovery lists the models that have a Priority lane.
+	if (provider === "fireworks-nexus") {
+		return (
+			serviceTier === "priority" && typeof target === "object" && target.serviceTiers?.includes("priority") === true
+		);
 	}
 	return false;
 }
@@ -837,6 +843,12 @@ export interface StreamOptions {
 	 */
 	parentSessionId?: string;
 	/**
+	 * Explicit cursor role in the session radix tree. Only `"main"` turns record
+	 * the session's frozen live wire root for downstream forks (e.g. V2 compaction);
+	 * local summarizers and side requests without `"main"` never overwrite it.
+	 */
+	cursorRole?: "main" | "fork";
+	/**
 	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
 	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
 	 * `configuration_update` effort baselines) are read from here, never written.
@@ -1096,6 +1108,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * {@link hideThinkingSummary} wins.
 	 */
 	thinkingProgressUpdates?: boolean;
+	/**
+	 * Show short live titles of what the model is working on instead of
+	 * reasoning summaries, where the endpoint writes them (Anthropic
+	 * `thinking.display: "titles"`). Elsewhere summaries are unchanged. Wins over
+	 * {@link thinkingProgressUpdates}; {@link hideThinkingSummary} wins over both.
+	 */
+	thinkingTitles?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
@@ -1220,6 +1239,12 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * `true`: `thinking` holds short status titles, one per line, that the provider
+	 * wrote in place of a summary (Anthropic `thinking.display: "titles"`). They
+	 * describe the reasoning without carrying it, so only the signed block replays.
+	 */
+	titles?: boolean;
 	/**
 	 * How long the model spent on this block (ms), from its `thinking_start` to its
 	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
@@ -1463,6 +1488,8 @@ export interface VideoReadToolResultMetadata {
 	type: "video_read";
 	execution: "client" | "server";
 	output: VideoReadMediaWireOutput | string;
+	/** Text sent to the model after the result, whose output has no field for it. */
+	note?: string;
 }
 
 export type ToolResultProviderMetadata =

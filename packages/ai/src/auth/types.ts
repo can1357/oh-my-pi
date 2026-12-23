@@ -720,8 +720,10 @@ export interface ResetCreditRedeemOutcome {
 	 * `no_credit`, `nothing_to_reset`. Locally-synthesized: `no_account`
 	 * (target not found), `account_unavailable` (token refresh failed),
 	 * `credit_list_failed` (transport/auth failure while listing credits —
-	 * retryable, unlike a genuine `no_credit`), `http_<status>` (unexpected
-	 * HTTP).
+	 * retryable, unlike a genuine `no_credit`), `credit_choice_required`
+	 * (Claude account banks grants that clear different limits and the target
+	 * named none), `offer_changed` (the named grant is not the one the provider
+	 * offers next), `http_<status>` (unexpected HTTP).
 	 */
 	code: string;
 	provider?: string;
@@ -1416,6 +1418,12 @@ export interface UsageApi {
 		background?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
+		/**
+		 * Called when the store's aggregate fetch (an auth broker) failed. The
+		 * result may still carry lent-login and block-derived reports, so it
+		 * cannot say this on its own.
+		 */
+		onStoreFetchFailed?: () => void;
 	}): Promise<UsageReport[] | null>;
 	/**
 	 * Ingest provider usage limits from response headers into the report of the

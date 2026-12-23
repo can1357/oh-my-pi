@@ -1,7 +1,7 @@
 // Provider-wire compat for "anthropic"; regenerated from the frozen census using deployment contract selectors.
 
 provider "anthropic" {
-	default-model "claude-opus-5-5"
+	default-model "claude-opus-5-6"
 	env "ANTHROPIC_API_KEY"
 	discovery label="Anthropic"
 	web-search "anthropic"
@@ -170,9 +170,9 @@ provider "anthropic" {
 			}
 		}
 		family "sonnet" {
-			// Sonnet 5.5 is Anthropic's default fallback for Sonnet 5.6.
+			// https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/reference/fallback-models
 			revision "=5.6" {
-				fallback-credit-targets "claude-sonnet-5-5"
+				fallback-credit-targets "claude-sonnet-5" "claude-sonnet-5-5"
 			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-sonnet-5"

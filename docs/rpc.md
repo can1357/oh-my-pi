@@ -497,9 +497,10 @@ Both wait behind user input received before them, so a `prompt` sent just before
 `tokensPerSecond` is a number when output throughput is available and `null`
 otherwise. `fastModeEnabled` reports the session's selected model-family tier
 (`priority` or `ultrafast`), while `fastModeActive` reports the actual computed
-active state. For Fireworks, `providers.fireworksTier: priority` is independent
-of the `/fast` family setting, so `fastModeActive` may remain `true` for a model
-that `/fast` cannot toggle. Fireworks `-fast` serving variants do not use priority.
+active state. For Fireworks and Fireworks Nexus, `providers.fireworksTier: priority`
+is independent of the `/fast` family setting, so `fastModeActive` may remain `true`
+for a model that `/fast` cannot toggle. Fireworks `-fast` variants and Fireworks Nexus
+models without a discovered `priority` lane do not use priority.
 
 For direct Anthropic, a provider rejection of `speed: "fast"` uses a sticky
 fallback scoped by the resolved endpoint and exact model: `fastModeEnabled` may
@@ -1678,7 +1679,10 @@ process exits.
 Live sessions run on the service `live.provider` picks: Codex with the session's
 ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
 omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
-Stencil Cloud). Set `live.endpoint` to a server's base URL (for example
+Stencil Cloud). `live.model` picks the voice model on Stencil Cloud; with
+`xai/grok-voice-3.0` only `/live` and `live_start` on this machine's own
+microphone work, since that model has no WebRTC for a peer or a remote viewer
+to connect with. Set `live.endpoint` to a server's base URL (for example
 `http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
 `live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
 sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses

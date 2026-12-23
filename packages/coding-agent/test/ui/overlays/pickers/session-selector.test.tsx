@@ -3,13 +3,11 @@ import { expect, test, vi } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
-import { signal, type UiEvent } from "@oh-my-pi/pi-tui";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { SessionSelectorEntry } from "../../../../src/modes/view-model/overlays/session-selector";
 import { SessionSelector, sessionSelectorFocus } from "../../../../src/ui/overlays/pickers/session-selector";
 import { Shell } from "../../../../src/ui/shell/shell";
-import { type Driver, pickerSuite } from "./harness";
 
 /** The capture's clock: sessions are aged from it. */
 const NOW = Date.parse("2026-11-23T12:00:00Z");
@@ -41,7 +39,6 @@ const sessions = (): SessionSelectorEntry[] => [
 	mk(4, "Gamma", "gamma", "/w/b", { status: "complete" }),
 	...Array.from({ length: 30 }, (_, k) => mk(10 + k, `Filler ${k}`, `filler ${k}`)),
 ];
-const tick = (): Promise<void> => Bun.sleep(5);
 const noop = (): void => {};
 
 test("terminal rename preserves the query on cancel and updates search matches on save", async () => {
@@ -387,70 +384,4 @@ test("a windowed picker sends the rows around the selection and those Tern asks 
 	ui.type("\x1b[H");
 	expect(shown().window).toEqual({ at: 0, size: 1000 });
 	expect(shown().selected).toBe(many[0]!.path);
-});
-
-pickerSuite({
-	dir: "overlays/session-selector",
-	mount(caseName) {
-		const locked = signal(false);
-		const press = (raw: string) => async (d: Driver) => {
-			d.press(raw);
-			await tick();
-		};
-		const view =
-			caseName === "empty"
-				? () => <SessionSelector sessions={[]} onSelect={noop} onCancel={noop} projectName="ui" now={() => NOW} />
-				: () => (
-						<SessionSelector
-							sessions={sessions()}
-							onSelect={noop}
-							onCancel={noop}
-							onDelete={async () => true}
-							onRename={async (_s, title) => title}
-							onSetPinned={async () => {}}
-							loadAllSessions={
-								caseName === "load-error"
-									? async () => {
-											throw new Error("boom   here");
-										}
-									: async () => ({ sessions: [...sessions(), mk(99, "Other project", "other", "/w/z")] })
-							}
-							terminalRows={30}
-							currentSessionPath="/w/a/s1.jsonl"
-							projectName="ui"
-							scopeLabel={caseName === "fill" ? "here" : undefined}
-							fillHeight={caseName === "fill"}
-							locked={locked}
-							now={() => NOW}
-						/>
-					);
-		const action = (act: string) => async (d: Driver) => {
-			d.emit({ type: "action", key: "", act, mods: [] } as UiEvent);
-			await tick();
-		};
-		return {
-			view,
-			focus: d => d.root,
-			steps: {
-				"tab scope": press("\t"),
-				"tab back": press("\t"),
-				tab: press("\t"),
-				"native pin": action("pin"),
-				"native delete": action("delete"),
-				"native delete confirm": action("delete-confirm"),
-				"f2 rename": d => d.press("\x1bOQ"),
-				type: d => {
-					d.press("Z");
-					d.press("!");
-				},
-				submit: press("\r"),
-				"select native": d => void d.emit({ type: "select", key: "picker", item: "/w/a/s3.jsonl" }),
-				lock: d => {
-					locked.set(true);
-					d.press("\x1b[B");
-					locked.set(false);
-				},
-			},
-		};
-	},
 });

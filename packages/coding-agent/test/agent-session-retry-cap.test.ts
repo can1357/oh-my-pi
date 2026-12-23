@@ -1437,6 +1437,65 @@ describe("AgentSession retry delay cap", () => {
 		}
 	});
 
+	it("attributes a failover org-policy 403 to message.credentialId instead of the quota-limited pin", async () => {
+		const providerSessionId = "failover-org-policy-credential-id";
+		const now = Date.now();
+		authStorage.keys.removeRuntime("anthropic");
+		await authStorage.credentials.set("anthropic", [
+			{
+				type: "oauth",
+				access: "healthy-access",
+				refresh: "healthy-refresh",
+				expires: now + 8 * 24 * 60 * 60_000,
+				email: "healthy@example.test",
+				orgId: "healthy-org",
+			},
+			{
+				type: "oauth",
+				access: "denied-access",
+				refresh: "denied-refresh",
+				expires: now + 8 * 24 * 60 * 60_000,
+				email: "denied@example.test",
+				orgId: "denied-org",
+			},
+		]);
+		const rows = authStorage.credentials.list("anthropic");
+		const healthyRow = rows.find(
+			row => row.credential.type === "oauth" && row.credential.access === "healthy-access",
+		);
+		const deniedRow = rows.find(row => row.credential.type === "oauth" && row.credential.access === "denied-access");
+		if (!healthyRow || !deniedRow) throw new Error("Expected seeded Anthropic OAuth credentials");
+		// Pin the session to the healthy account, then put it on a temporary quota block.
+		expect(await modelRegistry.getApiKeyForProvider("anthropic", providerSessionId)).toBe("healthy-access");
+		authStorage.blocks.upsert({
+			credentialId: healthyRow.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "",
+			blockedUntilMs: now + 6 * 60 * 60_000,
+		});
+		const providerError =
+			'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}},"request_id":"req_org_policy_failover"}';
+		const { session } = await run({
+			pool: providerSessionId,
+			simple: true,
+			agent: {
+				// Return a resolver with no request-layer rotation so only turn-recovery reports the 403.
+				getApiKey:
+					() =>
+					async ({ error }) =>
+						error === undefined ? { apiKey: "denied-access", credentialId: deniedRow.id } : undefined,
+			},
+			settings: { "retry.maxRetries": 0, "retry.modelFallback": false },
+			replies: () => ({ stopReason: "error", errorMessage: providerError }),
+		});
+
+		expect(session.isRetrying).toBe(false);
+		const blocksFor = (credentialId: number) =>
+			authStorage.blocks.list([credentialId]).filter(block => block.providerKey === "anthropic:oauth");
+		expect(blocksFor(deniedRow.id).some(block => block.blockScope === "oauth-org-policy")).toBe(true);
+		expect(blocksFor(healthyRow.id).some(block => block.blockScope === "oauth-org-policy")).toBe(false);
+	});
+
 	it("skips a short sibling wait after account-policy exhaustion", async () => {
 		const providerSessionId = "spent-policy-account-allowance";
 		const now = Date.now();
@@ -1634,6 +1693,43 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("auto_retry_start")).toHaveLength(1);
 		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: true, attempt: 1 }));
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered after transport error" });
+	});
+
+	it("discards a turn that failed schema enforcement and resends it at most three times", async () => {
+		const executedIds: string[] = [];
+		const contexts: string[] = [];
+		const { requested, events } = await run({
+			tools: [
+				{
+					name: "write",
+					label: "Count writes",
+					description: "Records invocations without writing files",
+					parameters: type({ "path?": "string" }),
+					execute: async id => {
+						executedIds.push(id);
+						return { content: [{ type: "text", text: "Counted write" }] };
+					},
+				},
+			],
+			settings: { "retry.baseDelayMs": 5, "retry.maxDelayMs": 5_000, "retry.maxRetries": 10 },
+			replies: ({ model, context }) => {
+				contexts.push(JSON.stringify(context.messages));
+				return scriptedStream(
+					model,
+					[{ type: "toolCall", id: "call-schema", name: "write", arguments: { path: "a.txt" } }],
+					{
+						errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+						errorId: AIError.create(AIError.Flag.ProviderFinishError),
+						stopDetails: { type: "schema_enforcement_failed" },
+					},
+				);
+			},
+		});
+
+		expect(executedIds).toEqual([]);
+		expect(requested).toHaveLength(4);
+		expect(contexts.filter(context => context.includes("call-schema"))).toEqual([]);
+		expect(events("auto_retry_end")).toContainEqual(expect.objectContaining({ success: false }));
 	});
 
 	const STALL = "Provider stream stalled while waiting for the next event";

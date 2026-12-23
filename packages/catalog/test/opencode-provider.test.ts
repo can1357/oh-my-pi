@@ -30,7 +30,9 @@ const LIVE_FREE_MODEL_IDS = [
 ] as const;
 const LIVE_PAID_MODEL_IDS = ["claude-opus-4-8", "gpt-5.5"] as const;
 /** Zen's System One rows, appended to every successful discovery. */
-const ZEN_SEED_IDS = seedModels("opencode-zen").map(model => model.id);
+const ZEN_SEED_IDS = seedModels("opencode-zen")
+	.filter(model => model.api === "typesafe")
+	.map(model => model.id);
 const GO_V1 = "https://opencode.ai/inference/go/v1";
 const ZEN = "https://opencode.ai/inference";
 const ZEN_V1 = `${ZEN}/v1`;

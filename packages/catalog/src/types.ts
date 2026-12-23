@@ -56,6 +56,7 @@ export const RUNNER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"ollama-systemone",
 	"subq-systemone",
 	"stencil-systemone",
 	"openai-images",
@@ -79,6 +80,7 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"workers-ai-systemone": "judge",
 	"liquid-systemone": "judge",
 	"nace-systemone": "judge",
+	"ollama-systemone": "judge",
 	"subq-systemone": "judge",
 	"stencil-systemone": "judge",
 	"openai-images": "image",
@@ -692,6 +694,8 @@ export interface OpenAICompat {
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
 	stripImageInput?: boolean;
+	/** Server-side router: the response `model` names the model that served the turn. Default: false. */
+	modelRouter?: boolean;
 }
 
 /**
@@ -790,6 +794,23 @@ export interface AnthropicCompat {
 	 * text while keeping reasoning omitted.
 	 */
 	supportsThinkingDisplayUpdates?: boolean;
+	/**
+	 * Whether the endpoint accepts `thinking.display: "titles"` (beta
+	 * `thinking-display-titles-2026-12-01`), which streams short status titles
+	 * in place of each thinking block's summary.
+	 */
+	supportsThinkingDisplayTitles?: boolean;
+	/**
+	 * Whether the model withholds each thinking summary until that block's
+	 * reasoning ends and sends empty `thinking_delta` events meanwhile. The
+	 * stream watchdog then counts those events as progress.
+	 */
+	sendsThinkingHeartbeat?: boolean;
+	/**
+	 * Whether strict tool schemas have no limit on optional and union-typed
+	 * parameters (Claude models later than 5.5).
+	 */
+	uncappedStrictSchemas?: boolean;
 	/**
 	 * Whether the endpoint accepts `thinking.block_binding` and reports
 	 * `input_transformations` under the thinking-binding-controls beta.
@@ -920,10 +941,11 @@ export interface AnthropicCompat {
 	stripThinkingHistory?: boolean;
 	/**
 	 * Wire form of a disabled-thinking turn: omit the field, send
-	 * `{ type: "disabled" }`, keep adaptive thinking, or send
-	 * `{ type: "between_tools" }`. Unset keeps the direct-provider behavior.
+	 * `{ type: "disabled" }`, keep adaptive thinking, send
+	 * `{ type: "between_tools" }`, or omit the field and pin effort to `low` for a
+	 * model that always thinks. Unset keeps the direct-provider behavior.
 	 */
-	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools";
+	disabledThinking?: "omit" | "disabled" | "adaptive" | "between-tools" | "low-effort";
 	/** The model is a fast-mode SKU: send `speed: "fast"` with the fast-mode beta. Default: false. */
 	fastMode?: boolean;
 	/**
@@ -1230,9 +1252,12 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsSteering"
 			| "uncachedInstructions"
 			| "stripImageInput"
+			| "modelRouter"
 			| "whenThinking"
 		>
 	> & {
+		/** Present when true (`model-router #true`); unset for non-router models to keep bundled rows unchanged. */
+		modelRouter?: boolean;
 		vercelGatewayRouting?: OpenAICompat["vercelGatewayRouting"];
 		extraBody?: OpenAICompat["extraBody"];
 		cacheControlFormat?: OpenAICompat["cacheControlFormat"];
@@ -1954,6 +1979,13 @@ export interface Model<TApi extends Api = Api> {
 	 * from the upstream provider.
 	 */
 	omitMaxOutputTokens?: boolean;
+	/**
+	 * `side-turn-cache` of this model as its gateway, extension, or `models.yml`
+	 * states it, ahead of the rules. Read through `compat/side-turn-cache.ts`.
+	 */
+	sideTurnCache?: "always" | "turn-end" | "never";
+	/** `handoff-session` as the gateway serving this row reports it, ahead of the local rules. */
+	handoffSession?: "fork" | "live";
 	headers?: Record<string, string>;
 	/**
 	 * Materialize config-backed headers immediately before a request. Catalog

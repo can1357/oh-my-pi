@@ -3457,6 +3457,9 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 			status: "completed",
 			output: readOutput,
 		} as ResponseInput[number]);
+		if (toolResult.providerMetadata?.type === "video_read" && toolResult.providerMetadata.note) {
+			hoistedUserMedia?.push({ type: "input_text", text: toolResult.providerMetadata.note });
+		}
 		return;
 	}
 	const { output, outputText } = encodeResponsesToolResultOutput(
