@@ -30,12 +30,12 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
-import { compileRuleDirectives } from "@oh-my-pi/pi-catalog/compat/axes";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
 	hasRuntimeProviderRules,
 	setRuntimeProviderRule,
+	withRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { setFallbackProviderImageBudget } from "@oh-my-pi/snapcompact";
 import {
@@ -582,6 +582,83 @@ interface EndpointProbeTarget {
 	headers: Record<string, string> | undefined;
 	/** The provider config {@link resolveProviderEndpointType} reads. */
 	config: { type?: string; discovery?: { type: string } };
+}
+
+/** `existing` redefined by a custom model of the same provider and id. */
+function replaceModelDefinition(existing: Model<Api>, custom: CustomModelOverlay): Model<Api> {
+	return applyModelPatch(
+		{
+			...existing,
+			id: custom.id,
+			provider: custom.provider,
+			providerType: custom.providerType ?? existing.providerType,
+			api: custom.api,
+			baseUrl: custom.baseUrl,
+		},
+		custom,
+		"replace",
+	);
+}
+
+function declaredModelOverlays(
+	providerName: string,
+	config: ProviderConfigInput,
+	detectedType: string | undefined,
+): CustomModelOverlay[] {
+	return (config.models ?? []).map(modelDef => {
+		const overlay = buildCustomModelOverlay(
+			providerName,
+			config.baseUrl!,
+			resolveProviderApi(config),
+			config.headers,
+			config.apiKey,
+			config.authHeader,
+			config.compat,
+			undefined,
+			config.remoteCompaction,
+			modelDef as CustomModelDefinitionLike,
+			resolveProviderEndpointType(providerName, config, detectedType),
+		);
+		if (!overlay) throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
+		return overlay;
+	});
+}
+
+const NO_COST: Model<Api>["cost"] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+/**
+ * Builds a provider's declared models, and under new `rules` its bundled ones too, so a definition the catalog cannot
+ * build fails its registration rather than every later read of the catalog. The defaults a composition takes from
+ * bundled references stay out: they cannot fail, and loading their index would slow a session's start.
+ *
+ * @throws When a rule or a model is invalid.
+ */
+function checkModelsBuild(
+	providerName: string,
+	overlays: readonly CustomModelOverlay[],
+	{ rules, fetchDynamicModels }: Pick<ProviderConfigInput, "rules" | "fetchDynamicModels">,
+): void {
+	const build = (): void => {
+		const bundled = new Map(
+			getBundledModelSlice(providerName as Parameters<typeof getBundledModelSlice>[0]).map(model => [
+				model.id,
+				model,
+			]),
+		);
+		for (const overlay of overlays) {
+			let existing = bundled.get(overlay.id);
+			if (!existing) {
+				const { name = overlay.id, input = ["text"], cost = NO_COST } = overlay;
+				existing = finalizeCustomModel({ ...overlay, name, input, cost }, { useDefaults: false });
+				// Only a discovered row of the same id would make this definition a replacement.
+				if (bundled.size === 0 && !fetchDynamicModels) continue;
+			}
+			replaceModelDefinition(existing, overlay);
+		}
+		if (rules) for (const model of bundled.values()) buildModel(toModelSpec(model));
+	};
+	if (rules) withRuntimeProviderRule(providerName, rules, build);
+	else if (overlays.length > 0) build();
 }
 
 export interface ModelRegistryRefreshOptions {
@@ -2599,18 +2676,7 @@ export class ModelRegistry {
 			// Same-id custom definitions replace bundled transport behavior, so the
 			// patch is applied with the `replace` transport policy.
 			const model = existingModel
-				? applyModelPatch(
-						{
-							...existingModel,
-							id: customModel.id,
-							provider: customModel.provider,
-							providerType: customModel.providerType ?? existingModel.providerType,
-							api: customModel.api,
-							baseUrl: customModel.baseUrl,
-						},
-						customModel,
-						"replace",
-					)
+				? replaceModelDefinition(existingModel, customModel)
 				: finalizeCustomModel(customModel, { useDefaults: true });
 			const override = this.#providerOverrides.get(model.provider);
 			// Custom composition already resolved headers and metadata. Reapply only
@@ -5969,8 +6035,16 @@ export class ModelRegistry {
 		);
 		// A rejected config must leave nothing registered, so every check runs before the first registration;
 		// registerCustomApi checks the api name itself and so comes first.
-		if (config.rules) compileRuleDirectives(config.rules);
 		const commandConfigs = this.#runtimeCommandConfigs(config);
+		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);
+		const detectedType = probeBaseUrl
+			? readEndpointTypeDetection(providerName, probeBaseUrl, this.#cacheDbPath)?.type
+			: this.#configEndpointProbes.has(providerName)
+				? this.#detectedEndpointTypes.get(providerName)
+				: undefined;
+		// Overlays that persist across refresh() cycles.
+		const newOverlays = declaredModelOverlays(providerName, config, detectedType);
+		checkModelsBuild(providerName, newOverlays, config);
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6043,12 +6117,10 @@ export class ModelRegistry {
 			this.#runtimeProviderApiKeys.set(providerName, { keyConfig: config.apiKey, fallback });
 		}
 		this.#recordRuntimeCommandConfigs(providerName, commandConfigs);
-		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);
 		if (probeBaseUrl) {
 			this.#runtimeEndpointProbes.set(providerName, { baseUrl: probeBaseUrl, headers: config.headers, config });
-			const detected = readEndpointTypeDetection(providerName, probeBaseUrl, this.#cacheDbPath)?.type;
-			if (detected === undefined) this.#detectedEndpointTypes.delete(providerName);
-			else this.#detectedEndpointTypes.set(providerName, detected);
+			if (detectedType === undefined) this.#detectedEndpointTypes.delete(providerName);
+			else this.#detectedEndpointTypes.set(providerName, detectedType);
 		} else if (this.#runtimeEndpointProbes.delete(providerName) && !this.#configEndpointProbes.has(providerName)) {
 			this.#detectedEndpointTypes.delete(providerName);
 		}
@@ -6087,28 +6159,7 @@ export class ModelRegistry {
 			});
 		}
 
-		if (config.models && config.models.length > 0) {
-			// Build model overlays that persist across refresh() cycles
-			const newOverlays: CustomModelOverlay[] = [];
-			for (const modelDef of config.models) {
-				const overlay = buildCustomModelOverlay(
-					providerName,
-					config.baseUrl!,
-					resolveProviderApi(config),
-					config.headers,
-					config.apiKey,
-					config.authHeader,
-					config.compat,
-					undefined,
-					config.remoteCompaction,
-					modelDef as CustomModelDefinitionLike,
-					resolveProviderEndpointType(providerName, config, this.#detectedEndpointTypes.get(providerName)),
-				);
-				if (!overlay) {
-					throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
-				}
-				newOverlays.push(overlay);
-			}
+		if (newOverlays.length > 0) {
 			// Store as runtime overlays so they survive #reloadStaticModels()
 			this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(m => m.provider !== providerName);
 			this.#runtimeModelOverlays.push(...newOverlays);
