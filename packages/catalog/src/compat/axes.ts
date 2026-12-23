@@ -238,6 +238,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"disabled",
 		"adaptive",
 		"between-tools",
+		"low-effort",
 	]),
 	"escape-builtin-tool-names": wire("escapeBuiltinToolNames", ["anthropic"]),
 	"fast-mode": wire("fastMode", ["anthropic"]),
@@ -261,6 +262,9 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-mid-conversation-tool-changes": wire("supportsMidConversationToolChanges", ["anthropic"]),
 	"supports-per-message-effort": wire("supportsPerMessageEffort", ["anthropic"]),
 	"supports-thinking-display-updates": wire("supportsThinkingDisplayUpdates", ["anthropic"]),
+	"supports-thinking-display-titles": wire("supportsThinkingDisplayTitles", ["anthropic"]),
+	"sends-thinking-heartbeat": wire("sendsThinkingHeartbeat", ["anthropic"]),
+	"uncapped-strict-schemas": wire("uncappedStrictSchemas", ["anthropic"]),
 	"supports-server-compaction": wire("supportsServerCompaction", ["anthropic", "bedrock"]),
 	"supports-message-threads": wire("supportsMessageThreads", ["anthropic"]),
 	"supports-between-tools-thinking": wire("supportsBetweenToolsThinking", ["anthropic"]),
@@ -273,7 +277,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"prompt-cache-mode": wire("promptCacheMode", ["bedrock"], "scalar", ["none", "automatic", "explicit"]),
 
 	// ── wire: devin-agent ──
-	"model-router": wire("modelRouter", ["devin"]),
+	"model-router": wire("modelRouter", ["openai", "devin"]),
 	"supports-parallel-tool-calls": wire("supportsParallelToolCalls", ["devin"]),
 	"temperature-floor": wire("temperatureFloor", ["devin"]),
 	"trust-explicit-thinking-only": wire("trustExplicitThinkingOnly", [...OAI, "devin"]),
@@ -571,6 +575,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"request-body-byte-limit": { key: "requestBodyByteLimit", set: "catalog", shape: "scalar" },
 	/**
+	 * Most decoded audio one request may carry, in bytes, across every recording in context: earlier turns, tool
+	 * results and video-read soundtracks included. Set by the model line's audio decoder, not the host, so it applies
+	 * on every route. The coding agent drops the oldest recordings past it. Unassigned: no audio budget.
+	 */
+	"decoded-audio-byte-budget": { key: "decodedAudioByteBudget", set: "catalog", shape: "scalar" },
+	/** Decoded bytes one second of audio costs against `decoded-audio-byte-budget`, whatever its rate and channels. */
+	"decoded-audio-bytes-per-second": { key: "decodedAudioBytesPerSecond", set: "catalog", shape: "scalar" },
+	/**
 	 * Opt-in: the host budgets above apply whenever the request reaches the provider's own catalog endpoint
 	 * (`endpoint-hosts`, or an unset `baseUrl`), for a hosted gateway whose compat names no official endpoint.
 	 * Unassigned: they apply only on the official endpoint (pi-ai `reachesOfficialEndpoint`).
@@ -650,6 +662,34 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * `compat/prompt-cache-persistent.ts`. Unassigned: entries expire.
 	 */
 	"prompt-cache-persistent": { key: "promptCachePersistent", set: "catalog", shape: "scalar", values: [true, false] },
+	/**
+	 * When a forked `:side:` turn shares the live conversation's prompt cache.
+	 * "always" (default): both mid-turn and turn-end forks hit the parent's cache.
+	 * "turn-end": only forks taken after a completed turn hit cache; mid-turn forks go cold.
+	 * "never": every forked `:side:` session misses the parent's prompt cache.
+	 * Read through `compat/side-turn-cache.ts`.
+	 */
+	"side-turn-cache": {
+		key: "sideTurnCache",
+		set: "catalog",
+		shape: "scalar",
+		values: ["always", "turn-end", "never"],
+	},
+	/**
+	 * Which provider session a blocking threshold handoff between turns runs on.
+	 * "fork" (default): its own `:side:` session.
+	 * "live": the conversation's own session id, reading its warm prefix. Declares
+	 * that the host treats each request's `context` as the truth: when it no longer
+	 * matches the conversation the host holds (the handoff turn is never part of
+	 * later requests, and may have been cancelled mid-reply), the host rebuilds
+	 * from `context`. Read through `compat/side-turn-cache.ts`.
+	 */
+	"handoff-session": {
+		key: "handoffSession",
+		set: "catalog",
+		shape: "scalar",
+		values: ["fork", "live"],
+	},
 	/**
 	 * How the provider's endpoint refreshes a prompt-cache entry without a real
 	 * reply. "prewarm": a `max_tokens: 0` request reads the prompt, refreshes
@@ -822,6 +862,11 @@ function directiveValue(name: string, axis: AxisDef, value: unknown): unknown {
 			if (!isRecord(value)) throw new Error(`\`${name}\` takes an object`);
 			return payloadValue(name, value, axis.verbatimKeys === true);
 	}
+}
+
+/** Whether this build knows the rule directive `name`. */
+export function isRuleDirective(name: string): boolean {
+	return Object.hasOwn(AXES, name);
 }
 
 /**

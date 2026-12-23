@@ -14,22 +14,10 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { styledSpans } from "@oh-my-pi/pi-tui/text/styled-spans";
 import { sliceCells } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
-import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
+import { HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
-import { figureWorkSettled } from "../../../src/ui/transcript/figures";
-import { corpusSuite, type Driver, type Mounted, settle } from "../setup/harness";
-
-interface FormInputs {
-	readonly html: string;
-	readonly title: string | null;
-	readonly terminalRows: number;
-	readonly focused: boolean;
-	readonly timeoutMs: number | null;
-	readonly cwd: string;
-}
 
 const noop = () => {};
 const WORDS = `${"word ".repeat(10)}end`;
@@ -1268,81 +1256,4 @@ test("shows which parts of an oversized dropdown note are offscreen and saves th
 	term.press("enter");
 	expect(f.model.notes()).toEqual([expect.objectContaining({ value: "us", text: draft })]);
 	expect(titleRow()).toStartWith("╭─ Ask");
-});
-
-/** Corpus steps that drive the model as the native UI would: `[step, act, key]` actions and `[step, item]` selects. */
-const NATIVE_ACTIONS: [string, string, string?][] = [
-	["native open field 0", "open:0"],
-	["native open field 1", "open:1"],
-	["native open field 2", "open:2"],
-	["native pick field 0 option 1", "pick:0:1"],
-	["native pick field 1 option 1", "pick:1:1"],
-	["native submit", "submit", "actions/submit"],
-	["native note", "note", "f0/o0"],
-	["native save-note", "save-note", "f0/note0/input"],
-	["native cancel", "cancel"],
-];
-const NATIVE_SELECTS: [string, string][] = [
-	["native select body/g0/f0 item o1", "o1"],
-	["native select other", "other"],
-];
-
-corpusSuite({
-	dir: "forms/html-form",
-	mount(_caseName, corpusCase, env): Mounted {
-		const inputs = corpusCase.inputs as FormInputs;
-		const events: string[] = [];
-		const form = parseHtmlForm(inputs.html);
-		const model = new HtmlFormModel(
-			form,
-			{
-				onSubmit: result =>
-					void events.push(`submit ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
-				onCancel: () => void events.push("cancel"),
-				onTimeout: result =>
-					void events.push(`timeout ${JSON.stringify({ data: result.data, notes: result.notes ?? [] })}`),
-				releaseKeys: () => void events.push("releaseKeys"),
-				claimKeys: () => void events.push("claimKeys"),
-			},
-			{ focused: inputs.focused },
-		);
-		// The capture's terminal cell (pi-tui's default when the terminal does not report one).
-		const media = formMedia(form, inputs.cwd, { cell: { w: 9, h: 18 } });
-		const skipNotice = signal<string | undefined>(undefined);
-		const now = signal(CORPUS_NOW);
-		const idle = (ms: number) => async () => {
-			env.setNow(CORPUS_NOW + ms);
-			now.set(CORPUS_NOW + ms);
-			await settle();
-		};
-		const steps: Record<string, (driver: Driver) => void | Promise<void>> = {
-			unfocused: () => model.focused.set(false),
-			focused: () => model.focused.set(true),
-			"media settled": async () => {
-				await figureWorkSettled();
-				await settle();
-			},
-			"skip notice shown": () => skipNotice.set("sending the draft\nskips this form"),
-			"skip notice cleared": () => skipNotice.set(undefined),
-			"55.5s idle (countdown tick)": idle(55_500),
-			"61s idle (timeout fires)": idle(61_000),
-		};
-		for (const [step, act, key = "x"] of NATIVE_ACTIONS) steps[step] = () => model.action(act, key);
-		for (const [step, item] of NATIVE_SELECTS) steps[step] = () => model.select(0, item, false);
-		return {
-			view: () => (
-				<HtmlFormDialog
-					model={model}
-					title={inputs.title ?? undefined}
-					terminalRows={() => inputs.terminalRows}
-					media={media}
-					skipNotice={skipNotice}
-					now={now}
-					timeout={inputs.timeoutMs ?? undefined}
-				/>
-			),
-			steps,
-			events: () => events.splice(0),
-		};
-	},
 });

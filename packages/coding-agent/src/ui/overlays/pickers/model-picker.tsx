@@ -10,7 +10,8 @@
  * again goes back to all), the Recent block heads the list. Keys are the
  * program's: ↑/↓ and paging move, ←/→ step the slider, Enter picks, Esc
  * clears the query then closes. The catalog is read at once and refreshed
- * in the background when stale; a refresh error shows in the head.
+ * in the background when stale, each provider's models showing as they land;
+ * a refresh error shows in the head.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
@@ -62,6 +63,8 @@ import { bindingGlyph, keyGlyph, selectNavGlyphs } from "../../styles/panels/com
 export interface ModelPickerRegistry extends ModelBrowserRegistry {
 	/** Bring the catalog up to date without rebuilding a current one; true when it moved. */
 	refreshIfStale(): Promise<boolean>;
+	/** Follow discovered models as they land; returns the unsubscribe function. */
+	onCatalogLanded(listener: () => void): () => void;
 }
 
 export interface ModelPickerProps {
@@ -460,15 +463,19 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	syncFromRegistry();
 	if (options.currentSelector) browser.selectSelector(options.currentSelector);
 	// Re-read only when the catalog moved (discovery landing, a models.yml edit).
+	const resync = async (): Promise<void> => {
+		const scope = await callbacks.onCatalogRefreshed?.();
+		if (scope) scopedModels = scope;
+		syncFromRegistry();
+	};
+	const showError = (error: unknown): void => configError.set(error instanceof Error ? error.message : String(error));
+	const stopFollowing = registry.onCatalogLanded(() => void resync().catch(showError));
+	onCleanup(stopFollowing);
 	registry
 		.refreshIfStale()
-		.then(async changed => {
-			if (!changed) return;
-			const scope = await callbacks.onCatalogRefreshed?.();
-			if (scope) scopedModels = scope;
-			syncFromRegistry();
-		})
-		.catch(error => configError.set(error instanceof Error ? error.message : String(error)));
+		.then(changed => (changed ? resync() : undefined))
+		.catch(showError)
+		.finally(stopFollowing);
 
 	effect(() => {
 		const rows = Math.max(16, props.terminalRows?.() ?? 40);
