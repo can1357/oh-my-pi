@@ -13,7 +13,17 @@ import { initTheme } from "../../../src/ui/theme/service";
 import { createModeTerminal } from "../../helpers/mode-terminal";
 
 beforeAll(() => initTheme());
-afterEach(() => resetSettingsForTest());
+/** The started harness's teardown. A test that times out is abandoned mid-body, so afterEach runs it. */
+let stopHarness: (() => Promise<void>) | undefined;
+afterEach(async () => {
+	const stop = stopHarness;
+	stopHarness = undefined;
+	try {
+		await stop?.();
+	} finally {
+		resetSettingsForTest();
+	}
+});
 
 /** The background run's working row in the empty status row. */
 const IDLE_ROW = "Handing off in the background…";
@@ -64,6 +74,16 @@ async function startHarness() {
 	const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, terminal.frame);
 	await session.prompt("Earlier request");
 	await mode.init({ suppressWelcomeIntro: true });
+	stopHarness = async () => {
+		liveResponse.resolve({ content: ["Stopped test"] });
+		handoffResponse.resolve({ content: ["## Goal\nStopped test"] });
+		mode.stop();
+		await mode.shell.stop();
+		terminal.dispose();
+		await session.dispose();
+		auth.close();
+		dir.removeSync();
+	};
 	void mode.getUserInput();
 	const screen = () => terminal.screen().join("\n");
 	return {
@@ -78,21 +98,11 @@ async function startHarness() {
 		screen,
 		/** Waits until the viewport shows every `text`. */
 		shows: (...text: string[]) => terminal.waitFor(() => text.every(part => screen().includes(part))),
-		async [Symbol.asyncDispose]() {
-			liveResponse.resolve({ content: ["Stopped test"] });
-			handoffResponse.resolve({ content: ["## Goal\nStopped test"] });
-			mode.stop();
-			await mode.shell.stop();
-			terminal.dispose();
-			await session.dispose();
-			auth.close();
-			dir.removeSync();
-		},
 	};
 }
 
 it("runs /handoff from the live composer and keeps the reply on the compacted transcript", async () => {
-	await using h = await startHarness();
+	const h = await startHarness();
 	const livePrompt = h.session.prompt("Keep working on the report");
 	await h.liveStarted.promise;
 	await h.shows("Working");
@@ -111,7 +121,7 @@ it("runs /handoff from the live composer and keeps the reply on the compacted tr
 });
 
 it("shows an idle /handoff in the status row and steps beside a turn that starts", async () => {
-	await using h = await startHarness();
+	const h = await startHarness();
 	h.terminal.type("/handoff");
 	h.terminal.press("enter");
 	await h.handoffStarted.promise;
