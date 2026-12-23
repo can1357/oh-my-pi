@@ -459,7 +459,7 @@ function registerAuthErrors(): void {
 	});
 	// Its provider, reserve and retry time travel as fields and are restored onto the rebuilt error.
 	registerRpcError("UsageReserveError", message => {
-		const error = new UsageReserveError("", 0, undefined);
+		const error = new UsageReserveError("", 0, undefined, false);
 		error.message = message;
 		return error;
 	});

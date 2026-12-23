@@ -641,6 +641,8 @@ export class CredentialSelector {
 		// Earliest reset of a window holding a candidate inside the hard reserve, by its report,
 		// or the lift of a block on a candidate that could not be measured.
 		let heldUntil: number | undefined;
+		// No candidate was measured or blocked, so none is known to be short of quota.
+		let unmeasured = true;
 		const usageResults = await Promise.all(
 			args.order.map(idx => {
 				const selection = args.credentials[idx];
@@ -744,6 +746,7 @@ export class CredentialSelector {
 				// A blocked account is never measured; it can serve again once its block lifts.
 				const releaseAtMs = resetAtMs ?? (usage === null ? blockedUntil : undefined);
 				if (releaseAtMs !== undefined) heldUntil = Math.min(heldUntil ?? releaseAtMs, releaseAtMs);
+				if (remainingFraction !== undefined || blocked) unmeasured = false;
 				continue;
 			}
 			const serviceTierOffered = args.tier
@@ -782,7 +785,7 @@ export class CredentialSelector {
 			});
 		}
 		if (args.hardReservePct !== undefined && ranked.length === 0) {
-			throw new AIError.UsageReserveError(args.provider, args.hardReservePct, heldUntil);
+			throw new AIError.UsageReserveError(args.provider, args.hardReservePct, heldUntil, unmeasured);
 		}
 		return orderUsageRankedCandidates(ranked, args.planGate !== undefined);
 	}

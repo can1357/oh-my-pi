@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { type AuthGatewayClient, hashAuthGatewayToken, parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
 import { type AuthAccountPolicies, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
-import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isUsageLimit, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { THINKING_BINDING_CONTROLS_BETA } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
@@ -579,6 +579,8 @@ describe("auth-gateway scoped clients", () => {
 			expect(error.type).toBe("rate_limit_error");
 			expect(error.message).toContain("auth-gateway client ci");
 			expect(error.message).toContain("30%");
+			// The client's own omp has only this text to see a usage limit by (`retry.fallbackOn: usage-limit`).
+			expect(isUsageLimit(new ProviderHttpError(error.message, refused.status))).toBe(true);
 			expect(servedBy.calls).toHaveLength(0);
 
 			// The gateway token is not held by a client's reserve.
@@ -587,9 +589,16 @@ describe("auth-gateway scoped clients", () => {
 
 		it("holds an account inside its own larger reserve and one whose usage cannot be measured", async () => {
 			await reportingStorage([{ provider: "mock", account: { accountId: "acc-a" }, reservePct: 60 }]);
+			await boot([servedBy], [BOTH]);
+			// Neither reports: refused, but not as spent quota.
+			const unmeasured = await chat(CI_TOKEN, "mock/granted");
+			expect(unmeasured.status).toBe(429);
+			const { error } = (await unmeasured.json()) as { error: { message: string } };
+			expect(isUsageLimit(new ProviderHttpError(error.message, unmeasured.status))).toBe(false);
+
 			// a has 50% left, above the client's 30% but inside its own 60%; b reports nothing.
 			windows.set("acc-a", [{ used: 0.5, resetInMs: 2 * HOUR }]);
-			await boot([servedBy], [BOTH]);
+			await storage.usage.invalidate("mock");
 			expect((await chat(CI_TOKEN, "mock/granted")).status).toBe(429);
 			expect(servedBy.calls).toHaveLength(0);
 		});

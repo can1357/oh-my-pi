@@ -71,7 +71,8 @@ export class OAuthRefreshUnavailableError extends Error {
  * inside its reserve or cannot be measured, so none may serve it. Carries
  * HTTP status 429; `retryAtMs` is the earliest reset of a window holding one
  * of them, when their usage reports give one, or else when a blocked one's
- * block lifts.
+ * block lifts. The message classifies as a usage limit unless no account could
+ * be measured: a missing report is no evidence of spent quota.
  */
 export class UsageReserveError extends Error {
 	readonly status = 429;
@@ -79,9 +80,12 @@ export class UsageReserveError extends Error {
 	readonly reservePct: number;
 	readonly retryAtMs: number | undefined;
 
-	constructor(provider: string, reservePct: number, retryAtMs: number | undefined) {
+	constructor(provider: string, reservePct: number, retryAtMs: number | undefined, unmeasured: boolean) {
 		super(
-			`No ${provider} account this session may use is measured above its usage reserve (${reservePct}%, or the account's own reserve if larger)` +
+			(unmeasured
+				? `No ${provider} account this session may use could be measured against its usage reserve`
+				: `Usage limit: no ${provider} account this session may use is measured above its usage reserve`) +
+				` (${reservePct}%, or the account's own reserve if larger)` +
 				(retryAtMs === undefined
 					? ""
 					: `; the earliest held window resets at ${new Date(retryAtMs).toISOString()}`),
