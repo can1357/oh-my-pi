@@ -6,7 +6,7 @@
  * terminal draws the card from the model (`../../styles/forms/html-form.ts`).
  */
 import { computed, effect, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { richTextToSpans } from "../../../atoms";
@@ -134,7 +134,7 @@ export function Block(props: {
 				</col>
 			);
 		case "pre":
-			return <code key={key} motionKey={key} role="omp.ask.pre" text={block.text.replaceAll("\t", "   ")} />;
+			return <code key={key} motionKey={key} role="omp.ask.pre" text={block.text.replaceAll("\t", "   ")} wrap />;
 		case "mermaid":
 			return <md key={key} motionKey={key} role="omp.ask.figure" text={fenced("mermaid", block.source)} />;
 		case "table": {

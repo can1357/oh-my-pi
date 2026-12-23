@@ -767,6 +767,31 @@ pub fn segment(text: &str) -> String {
 	out
 }
 
+/// Percent-decode a path segment lossily: valid `%HH` escapes are decoded and
+/// malformed `%` sequences stay verbatim; invalid UTF-8 uses replacement chars.
+pub fn percent_decode(text: &str) -> String {
+	if !text.contains('%') {
+		return text.to_owned();
+	}
+	let bytes = text.as_bytes();
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut i = 0;
+	while i < bytes.len() {
+		if bytes[i] == b'%'
+			&& let Some(hex) = text.get(i + 1..i + 3)
+			&& hex.bytes().all(|b| b.is_ascii_hexdigit())
+			&& let Ok(val) = u8::from_str_radix(hex, 16)
+		{
+			out.push(val);
+			i += 3;
+		} else {
+			out.push(bytes[i]);
+			i += 1;
+		}
+	}
+	String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Percent-decode a path segment: strict `%HH` escapes, UTF-8 result, `+`
 /// kept as is. `None` for a malformed escape or invalid UTF-8.
 pub fn decode_segment(text: &str) -> Option<Cow<'_, str>> {
@@ -926,6 +951,18 @@ pub mod testing {
 		run_with(url, |_| {}, serve)
 	}
 
+	/// Assert that every URL in `unmatched` is unclaimed (panicking on any
+	/// fetch) and every `(url, status)` in `api_failures` declines when the API
+	/// replies with that HTTP status.
+	pub fn assert_falls_through(unmatched: &[&str], api_failures: &[(&str, u16)]) {
+		for &url in unmatched {
+			assert_eq!(run(url, |_| panic!("no fetch expected")), None, "{url}");
+		}
+		for &(url, status) in api_failures {
+			assert_eq!(run(url, |_| Fetched::status(status)), None, "{url} ({status})");
+		}
+	}
+
 	/// [`run`] in a context configured by `setup`.
 	pub fn run_with(
 		url: &str,
@@ -986,5 +1023,123 @@ mod tests {
 	#[test]
 	fn unclaimed_urls_run_no_handler() {
 		assert_eq!(testing::run("https://example.test/", |_| panic!("no fetch expected")), None);
+	}
+
+	#[test]
+	fn unmatched_and_api_failure_urls_fall_through() {
+		testing::assert_falls_through(
+			&[
+				"https://artifacthub.io/packages/search",
+				"https://example.test/packages/helm/bitnami/nginx",
+				"https://formulae.brew.sh/formula/wget/1.24",
+				"https://formulae.brew.sh/",
+				"https://example.test/formula/wget",
+				"https://choosealicense.com/",
+				"https://example.com/licenses/mit",
+				"https://crates.io/search?q=serde",
+				"https://example.test/10.1000/x",
+				"https://doi.org/",
+				"https://www.discogs.com/search/",
+				"https://example.test/release/1",
+				"https://hub.docker.com/search",
+				"https://example.test/_/nginx",
+				"https://f-droid.org/",
+				"https://example.test/packages/org.example",
+				"https://addons.mozilla.org/firefox/",
+				"https://example.test/addon/many",
+				"https://flathub.org/",
+				"https://flathub.org/apps/details/a/b",
+				"https://example.test/apps/org.mozilla.firefox",
+				"https://gist.github.com/",
+				"https://gist.github.com/invalid-gist-id!",
+				"https://github.com/gaearon",
+				"https://news.ycombinator.com/user?id=pg",
+				"https://hex.pm/",
+				"https://hex.pm/invalid",
+				"https://example.test/packages/phoenix",
+				"https://eprint.iacr.org/",
+				"https://eprint.iacr.org/2023/abc",
+				"https://eprint.iacr.org/23/123",
+				"https://example.test/2023/123",
+				"https://eprint.iacr.org/2023/123.pdf",
+				"https://plugins.jetbrains.com/about",
+				"https://lemmy.ml/community/rust",
+				"https://lobste.rs/invalid",
+				"https://example.test/s/abc",
+				"https://example.test/en-US/docs/x",
+				"https://developer.mozilla.org/en-US/",
+				"https://metacpan.org/about",
+				"https://metacpan.org/release/",
+				"https://www.npmjs.com/settings",
+				"https://nvd.nist.gov/vuln/search/results?query=log4j",
+				"https://example.test/vuln/detail/CVE-2021-44228",
+				"https://open-vsx.org/extension/redhat",
+				"https://opencorporates.com/about",
+				"https://openlibrary.org/subjects/fantasy",
+				"https://openlibrary.org/isbn/12345",
+				"https://orcid.org/about",
+				"https://example.com/0000-0002-1825-0097",
+				"https://osv.dev/list",
+				"https://osv.dev/vulnerability/GHSA-x/extra",
+				"https://packagist.org/search/?q=laravel",
+				"https://example.com/packages/laravel/framework",
+				"https://ncbi.nlm.nih.gov/books/NBK1/",
+				"https://pubmed.ncbi.nlm.nih.gov/?term=things",
+				"https://pypi.org/search?q=requests",
+				"https://repology.org/",
+				"https://www.rfc-editor.org/rfc/rfc2616.pdf.gz",
+				"https://datatracker.ietf.org/doc/draft-ietf-quic",
+				"https://rubygems.org/search?q=rails",
+				"https://searchcode.com/about?q=foo",
+				"https://example.test/codesearch?q=foo",
+				"https://example.com/1084537",
+				"https://vimeo.com/invalid",
+				"https://www.w3.org/TR/",
+				"https://example.com/TR/dpub-aam",
+				"https://www.wikidata.org/wiki/Special:EntityData/Q312.json",
+				"https://example.com/wiki/Q312",
+				"https://en.wikipedia.org/",
+				"https://example.com/wiki/Computer",
+			],
+			&[
+				("https://artifacthub.io/packages/helm/bitnami/nginx", 500),
+				("https://formulae.brew.sh/formula/wget", 404),
+				("https://choosealicense.com/licenses/mit", 404),
+				("https://crates.io/crates/serde", 404),
+				("https://doi.org/10.1000/x", 404),
+				("https://www.discogs.com/release/249504", 500),
+				("https://hub.docker.com/_/nginx", 500),
+				("https://f-droid.org/packages/org.example", 503),
+				("https://addons.mozilla.org/addon/many", 404),
+				("https://flathub.org/apps/org.mozilla.firefox", 404),
+				("https://gist.github.com/edf814aeee85062bc9b9830aeaf27b88", 404),
+				("https://news.ycombinator.com/item?id=1", 503),
+				("https://hex.pm/packages/phoenix", 404),
+				("https://eprint.iacr.org/2023/123", 500),
+				("https://plugins.jetbrains.com/plugin/12345", 503),
+				("https://lemmy.ml/post/123", 404),
+				("https://lobste.rs/", 500),
+				("https://developer.mozilla.org/en-US/docs/Web/CSS/color", 404),
+				("https://metacpan.org/pod/Moose", 404),
+				("https://www.npmjs.com/package/lodash", 404),
+				("https://nvd.nist.gov/vuln/detail/CVE-2021-44228", 403),
+				("https://open-vsx.org/extension/redhat/java", 404),
+				("https://opencorporates.com/companies/us_de/2927442", 500),
+				("https://openlibrary.org/works/OL45804W", 500),
+				("https://orcid.org/0000-0002-1825-0097", 404),
+				("https://osv.dev/vulnerability/GHSA-jfh8-c2jp-5v3q", 404),
+				("https://packagist.org/packages/laravel/framework", 404),
+				("https://pubmed.ncbi.nlm.nih.gov/12345678/", 500),
+				("https://pypi.org/project/requests/", 404),
+				("https://repology.org/project/vim", 404),
+				("https://www.rfc-editor.org/rfc/rfc2616", 500),
+				("https://rubygems.org/gems/rails", 404),
+				("https://searchcode.com/codesearch/view/42", 500),
+				("https://vimeo.com/1084537", 404),
+				("https://www.w3.org/TR/dpub-aam/", 404),
+				("https://www.wikidata.org/wiki/Q312", 404),
+				("https://en.wikipedia.org/wiki/Computer", 404),
+			],
+		);
 	}
 }

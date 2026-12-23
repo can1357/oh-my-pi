@@ -366,6 +366,50 @@ describe("memories runtime", () => {
 		expect(raw.indexOf("## thread-b")).toBeLessThan(raw.indexOf("## thread-a"));
 	});
 
+	test("phase2 input drops the oldest raw memories as whole entries when over budget", async () => {
+		const fx = await createFixture();
+		const complete = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(answer({ memory_md: "# Memory\n\nMerged", memory_summary: "Merged summary", skills: [] }));
+		// Three ~30k-char entries overflow the ~80k-char phase 2 raw-memory budget.
+		const entries = [
+			["thread-old", 100],
+			["thread-mid", 200],
+			["thread-new", 300],
+		] as const;
+		const rawMemory = (id: string) => `BEGIN-${id}\n${"x".repeat(30_000)}\nEND-${id}`;
+		const db = memoryStorage.openMemoryDb(getAgentDbPath(fx.agentDir));
+		memoryStorage.upsertThreads(
+			db,
+			entries.map(([id, updatedAt]) => ({
+				id,
+				updatedAt,
+				rolloutPath: `/tmp/${id}.jsonl`,
+				cwd: fx.agentDir,
+				sourceKind: "cli",
+			})),
+		);
+		for (const [id, updatedAt] of entries) {
+			db.prepare(
+				"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)",
+			).run(id, updatedAt, rawMemory(id), `summary-${id}`, null, updatedAt);
+		}
+		memoryStorage.enqueueGlobalWatermark(db, 300, fx.agentDir, { forceDirtyWhenNotAdvanced: true });
+		memoryStorage.closeMemoryDb(db);
+
+		fx.start();
+		await settle(fx.whenSettled, "phase2 bounded raw memories");
+
+		const content = complete.mock.calls[0]?.[1].messages[0]?.content;
+		const input = Array.isArray(content) && content[0]?.type === "text" ? content[0].text : "";
+		expect(input).toContain(rawMemory("thread-new"));
+		expect(input).toContain(rawMemory("thread-mid"));
+		expect(input).not.toContain("BEGIN-thread-old");
+		expect(input).not.toContain("END-thread-old");
+		// The on-disk corpus stays complete; only the model input is bounded.
+		expect(await Bun.file(path.join(fx.root, "raw_memories.md")).text()).toContain("END-thread-old");
+	});
+
 	test("phase2 empty-input cleanup removes consolidated files and skills dir", async () => {
 		const fx = await createFixture();
 		const memoryRoot = fx.root;

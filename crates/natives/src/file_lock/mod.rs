@@ -208,6 +208,57 @@ mod tests {
 		let _ = std::fs::remove_file(&path);
 	}
 
+	/// Makes every later `socket(2)` of the calling thread fail with `EPERM`, as
+	/// a sandbox's seccomp policy does.
+	#[cfg(target_os = "linux")]
+	fn deny_sockets_on_this_thread() {
+		const fn op(code: u32, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+			libc::sock_filter { code: code as u16, jt, jf, k }
+		}
+
+		let mut filter = [
+			// `seccomp_data.nr` is at offset 0.
+			op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+			op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, libc::SYS_socket as u32),
+			op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+			op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+		];
+		let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+		// SAFETY: `program` and the filter it points to outlive the calls, which
+		// copy them; both settings apply to the calling thread only.
+		let installed = unsafe {
+			libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+				&& libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program) == 0
+		};
+		assert!(installed, "install the filter: {}", std::io::Error::last_os_error());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn lock_works_where_a_sandbox_denies_socket_creation() {
+		use std::{io::ErrorKind, os::unix::net::UnixDatagram, path::Path};
+
+		use super::FileLock;
+
+		let path = unique_lock_path("no-sockets");
+		std::thread::scope(|scope| {
+			scope.spawn(|| {
+				deny_sockets_on_this_thread();
+				let denied = UnixDatagram::unbound().expect_err("the filter denies sockets");
+				assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+
+				assert!(!FileLock::is_held_path(&path).expect("probe the free path"));
+				let mut lock = FileLock::try_acquire_path(Path::new(&path)).expect("acquire");
+				assert!(lock.is_acquired());
+				assert!(FileLock::is_held_path(&path).expect("probe the held path"));
+				let rival = FileLock::try_acquire_path(Path::new(&path)).expect("rival attempt");
+				assert!(!rival.is_acquired());
+				lock.release_native().expect("release");
+			});
+		});
+		let _ = std::fs::remove_file(&path);
+	}
+
 	/// A child that another thread forks while the lock is held keeps a copy
 	/// of its descriptor until the child execs; a release frees the lock at
 	/// once all the same. The child stops before its `exec` only until the

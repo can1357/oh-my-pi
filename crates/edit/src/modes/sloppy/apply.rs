@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-	parse::{operation_payload, parse_section},
+	parse::{defuse_row_start_headers, operation_payload, parse_section},
 	types::{
 		BlockGap, Candidate, CandidateResult, EdgeGaps, MAX_CANDIDATES, MAX_COMBINATIONS,
 		NormalizedText, Occurrence, Operation, OperationRewrite, PARSE_FAILURE_NOTICE, ParsedPattern,
@@ -87,11 +87,13 @@ pub fn normalize_text(source: &str) -> NormalizedText {
 		if character.is_ascii_whitespace() {
 			continue;
 		}
-		let normalized = if character.is_ascii() {
-			character.to_string()
-		} else {
-			normalize_unicode(&character.to_string())
-		};
+		if character.is_ascii() {
+			text.push(character);
+			starts.push(start);
+			ends.push(end);
+			continue;
+		}
+		let normalized = normalize_unicode(character.encode_utf8(&mut [0; 4]));
 		text.push_str(&normalized);
 		starts.extend(iter::repeat_n(start, normalized.len()));
 		ends.extend(iter::repeat_n(end, normalized.len()));
@@ -770,7 +772,7 @@ fn numbered_preview(content: &str, offset: usize) -> String {
 
 fn display_fragment(text: &str) -> String {
 	if text.contains('\n') && text.split('\n').count() <= 8 {
-		return format!("\n{text}");
+		return format!("\n{}", defuse_row_start_headers(text));
 	}
 	let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
 	let compact = if compact.chars().count() > 80 {
@@ -895,15 +897,18 @@ fn closest_fragment(content: &str, pattern: &str) -> (String, usize, f64) {
 	let pattern_chars: Vec<char> = pattern.chars().collect();
 	let pattern_distance = PatternDistance::new(&pattern_chars);
 	let mut candidate_chars = Vec::new();
+	let mut score_candidate = |candidate: &str| {
+		candidate_chars.clear();
+		candidate_chars.extend(candidate.chars());
+		let denominator = pattern_chars.len().max(candidate_chars.len()).max(1);
+		pattern_distance.distance(&candidate_chars) as f64 / denominator as f64
+	};
 	let mut ranked = Vec::new();
 	let mut offset = 0;
 	for line in content.split('\n') {
 		let normalized = normalize_text(line);
 		if !normalized.text.is_empty() {
-			let denominator = pattern.len().max(normalized.text.len()).max(1);
-			candidate_chars.clear();
-			candidate_chars.extend(normalized.text.chars());
-			let score = pattern_distance.distance(&candidate_chars) as f64 / denominator as f64;
+			let score = score_candidate(&normalized.text);
 			ranked.push((line, offset, normalized, score));
 			ranked.sort_by(|left, right| left.3.total_cmp(&right.3));
 			ranked.truncate(3);
@@ -933,11 +938,7 @@ fn closest_fragment(content: &str, pattern: &str) -> (String, usize, f64) {
 				if end > normalized.text.len() || !normalized.text.is_char_boundary(end) {
 					continue;
 				}
-				let candidate = &normalized.text[start..end];
-				let denominator = pattern.len().max(candidate.len()).max(1);
-				candidate_chars.clear();
-				candidate_chars.extend(candidate.chars());
-				let score = pattern_distance.distance(&candidate_chars) as f64 / denominator as f64;
+				let score = score_candidate(&normalized.text[start..end]);
 				if score >= best.2 {
 					continue;
 				}

@@ -6,6 +6,7 @@ import { PROVENANCE_LABELS, type RawSettings, type Settings } from "../../../con
 import { getAllProvidersInfo } from "../../../discovery";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
 import { setMcpServerEnabled } from "../../../mcp/config-writer";
+import type { AuthStorage } from "../../../session/auth-storage";
 import type { MCPManager } from "../../../mcp/manager";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL } from "../../../mcp/startup-events";
 import type { EventBus } from "../../../utils/event-bus";
@@ -23,11 +24,22 @@ export function createExtensionDashboardRuntime(options: {
 	/** Session extension-package lanes, so plugin and configured-package modules are listed. */
 	extensionRoots?: () => EffectiveExtensionRoots;
 	mcpManager?: MCPManager;
+	/** The session's credentials, for the same MCP discovery decisions startup makes. */
+	authStorage?: AuthStorage;
 	eventBus?: EventBus;
 	onMcpToolsChanged?: (tools: CustomTool[]) => Promise<void> | void;
 	browserMcpFilterEnabled?: () => boolean;
 }): ExtensionDashboardRuntime {
-	const { cwd, settings, extensionRoots, mcpManager, eventBus, onMcpToolsChanged, browserMcpFilterEnabled } = options;
+	const {
+		cwd,
+		settings,
+		extensionRoots,
+		mcpManager,
+		authStorage,
+		eventBus,
+		onMcpToolsChanged,
+		browserMcpFilterEnabled,
+	} = options;
 	return {
 		getDisabledExtensions: () => cfgDisabledExtensions.get(settings),
 		setExtensionDisabled: (id, disabled) => cfgDisabledExtensionList.setMember(settings, id, { member: disabled }),
@@ -90,6 +102,8 @@ export function createExtensionDashboardRuntime(options: {
 					filterExa: true,
 					filterBrowser: browserMcpFilterEnabled?.() ?? false,
 					allowedServers: cfgMcpAllowedServers.get(settings),
+					settings,
+					authStorage,
 				},
 				onStatus: event => eventBus?.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event),
 			}),

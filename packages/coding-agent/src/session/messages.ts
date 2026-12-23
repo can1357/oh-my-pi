@@ -19,6 +19,7 @@ import {
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
 	type SkillPromptDetails,
+	BTW_INJECT_MESSAGE_TYPE,
 } from "./transcript/messages";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -60,6 +61,7 @@ export {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
+	BTW_INJECT_MESSAGE_TYPE,
 } from "./transcript/messages";
 import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
@@ -755,14 +757,16 @@ export function stripInternalDetailsFields<T>(details: T | undefined): T | undef
 type SteeringUserMessage =
 	| (UserMessage & { steering: true })
 	| (CustomMessage & {
-			customType: typeof COLLAB_PROMPT_MESSAGE_TYPE;
+			customType: typeof COLLAB_PROMPT_MESSAGE_TYPE | typeof BTW_INJECT_MESSAGE_TYPE;
 			attribution: "user";
 	  });
 
 function isSteeringUserMessage(message: AgentMessage | undefined): message is SteeringUserMessage {
 	if (message?.role === "user") return message.steering === true;
 	return (
-		message?.role === "custom" && message.customType === COLLAB_PROMPT_MESSAGE_TYPE && message.attribution === "user"
+		message?.role === "custom" &&
+		(message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
+		message.attribution === "user"
 	);
 }
 
@@ -1232,6 +1236,15 @@ function liveDelegationConversation(details: unknown): LiveDelegationDetails["co
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
+	const fragment = convertOneContent(m, interruptedNext, obfuscator);
+	const first = fragment[0];
+	if (first && m.shakeRewriteAt !== undefined && first.shakeRewriteAt === undefined) {
+		fragment[0] = { ...first, shakeRewriteAt: m.shakeRewriteAt };
+	}
+	return fragment;
+}
+
+function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
 	switch (m.role) {
 		case "bashExecution":
 			if (m.excludeFromContext) {
@@ -1537,7 +1550,17 @@ function convertMessageAt(
 	// the quote: that marker still requires stripping the incomplete run.
 	if (m.role === "assistant") {
 		const next = messages[index + 1];
-		return convert(m, next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE);
+		const note = next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE ? next : undefined;
+		const fragment = convert(m, note !== undefined);
+		const assistant = fragment[0];
+		// The suppressed quote no longer reaches the provider. Carry its rewrite
+		// boundary on the assistant it followed, which precedes the same later turns.
+		if (assistant && includeInterruptedThinking && note?.excludeFromContext && note.shakeRewriteAt !== undefined) {
+			return [
+				{ ...assistant, shakeRewriteAt: Math.max(assistant.shakeRewriteAt ?? -Infinity, note.shakeRewriteAt) },
+			];
+		}
+		return fragment;
 	}
 	if (supportsVideoRead && m.role === "user") {
 		const attachments = precedingVideoAttachments(messages, index);

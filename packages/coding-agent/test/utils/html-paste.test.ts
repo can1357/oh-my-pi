@@ -1,7 +1,40 @@
 import { describe, expect, it } from "bun:test";
-import { htmlToPaste } from "@oh-my-pi/pi-coding-agent/utils/html-paste";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { htmlToPaste, withoutBlankImages } from "@oh-my-pi/pi-coding-agent/utils/html-paste";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 
 const PNG = "iVBORw0KGgo=";
+/** A page's stand-in for an image it has not loaded: one flat grey as lossy WebP, a few levels uneven once decoded. */
+const GREY_WEBP = await new Bun.Image(
+	encodeRawPng(
+		new Uint8Array(121 * 81 * 3).map((_, i) => (i % 3 === 2 ? 72 : 60)),
+		121,
+		81,
+		3,
+	),
+)
+	.webp({ quality: 75 })
+	.toBase64();
+/** The 1×1 transparent GIF lazy-loading pages show until a picture loads. */
+const SPACER_GIF = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+/** 2×1, black then white. */
+const TWO_COLOR_PNG = encodeRawPng(new Uint8Array([0, 0, 0, 255, 255, 255]), 2, 1, 3).toString("base64");
+/** 4×4 grey at level 128 crossed by a line at 136: faint, but drawn. */
+const FAINT_PNG = encodeRawPng(
+	new Uint8Array(4 * 4 * 3).map((_, i) => (i >= 24 && i < 36 ? 136 : 128)),
+	4,
+	4,
+	3,
+).toString("base64");
+/** A 1×1 GIF of two frames, black then white: its decoded first frame alone is one colour. */
+const BLINK_GIF = Buffer.concat([
+	Buffer.from("GIF89a"),
+	Buffer.from([1, 0, 1, 0, 0x80, 0, 0]), // 1×1 with a two-colour palette:
+	Buffer.from([0, 0, 0, 255, 255, 255]), // black, white
+	// One frame per pixel value: its descriptor, then the LZW codes clear, pixel, end.
+	...[0, 1].map(pixel => Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44 | (pixel << 3), 1, 0])),
+	Buffer.from([0x3b]),
+]).toString("base64");
 
 describe("htmlToPaste", () => {
 	it.each([
@@ -44,5 +77,28 @@ describe("htmlToPaste", () => {
 		["nothing for markup without text or images", "<div> <br> </div>", undefined],
 	])("pastes %s", (_name, html, paste) => {
 		expect(htmlToPaste(html)).toEqual(paste);
+	});
+});
+
+describe("withoutBlankImages", () => {
+	const image = (mimeType: string, data: string): ImageContent => ({ type: "image", mimeType, data });
+
+	it.each([
+		["a lossy grey placeholder", image("image/webp", GREY_WEBP), false],
+		["a transparent spacer", image("image/gif", SPACER_GIF), false],
+		["a two-colour picture", image("image/png", TWO_COLOR_PNG), true],
+		["a faint line on grey", image("image/png", FAINT_PNG), true],
+		["an animation whose first frame is one colour", image("image/gif", BLINK_GIF), true],
+	])("%s: kept %p", async (_name, picture, kept) => {
+		expect(await withoutBlankImages(["before\n", picture, "\nafter"])).toEqual(
+			kept ? { parts: ["before\n", picture, "\nafter"], blank: 0 } : { parts: ["before\n\nafter"], blank: 1 },
+		);
+	});
+
+	it("drops only the line breaks a leading placeholder leaves, keeping the indent after them", async () => {
+		expect(await withoutBlankImages([image("image/webp", GREY_WEBP), "\n\n    indented()\n  next"])).toEqual({
+			parts: ["    indented()\n  next"],
+			blank: 1,
+		});
 	});
 });

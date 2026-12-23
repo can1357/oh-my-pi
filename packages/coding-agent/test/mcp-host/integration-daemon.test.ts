@@ -68,6 +68,28 @@ shared.release();
 process.exit(0);
 `;
 
+/** Another OS process calling the handshake-era fixture's tool, then staying attached until stdin closes. */
+const LEGACY_PEER_SCRIPT = `
+import { holdSharedMcp } from ${JSON.stringify(path.join(SRC, "mcp", "host", "access.ts"))};
+import { MCPManager } from ${JSON.stringify(path.join(SRC, "mcp", "manager.ts"))};
+
+const [cwd, configs] = JSON.parse(process.argv[2]);
+const shared = holdSharedMcp(true);
+const manager = new MCPManager(cwd);
+await manager.connectServers(configs, {});
+await manager.waitForStartup(0);
+const tool = manager.getTools().find(tool => tool.mcpToolName === ${JSON.stringify(LEGACY_TOOL)});
+if (!tool) throw new Error("handshake-era tool is not registered");
+const result = await tool.execute("peer-call", {}, () => {}, {});
+console.log(JSON.stringify({ result: result.content[0]?.text }));
+for await (const _ of Bun.stdin.stream()) {
+	// Attached until the test closes stdin.
+}
+await manager.disconnectAll();
+shared.release();
+process.exit(0);
+`;
+
 describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	let harness: IsolatedDaemon;
 	let shared: { release(): void };
@@ -192,6 +214,41 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			// Both sessions are attached right now, and the server did not restart for the second.
 			await waitFor(() => manager.getServerRuntime(MODERN)?.links === 2, "two links on the modern unit", WAIT_MS);
 			expect(await whoami()).toBe(modernPid);
+
+			child.stdin.end();
+			expect(await child.exited).toBe(0);
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"a session in another OS process is served by the same handshake-era stdio server process",
+		async () => {
+			await connect();
+			const oldPid = await legacyPid();
+			const script = path.join(harness.dir, "legacy-peer-session.ts");
+			await Bun.write(script, LEGACY_PEER_SCRIPT);
+
+			const child = Bun.spawn(
+				[process.execPath, script, JSON.stringify([harness.dir, { [LEGACY]: CONFIGS[LEGACY] }])],
+				// Explicit: the harness repointed the daemon dir after this process started.
+				{ cwd: path.join(SRC, ".."), env: { ...process.env }, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+			);
+			children.push(child);
+			const reader = child.stdout.getReader();
+			const decoder = new TextDecoder();
+			let printed = "";
+			while (!printed.includes("\n")) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				printed += decoder.decode(value, { stream: true });
+			}
+			reader.releaseLock();
+			const peer = JSON.parse(printed) as { result: string };
+
+			expect(peer.result).toBe(LEGACY_RESULT);
+			await waitFor(() => manager.getServerRuntime(LEGACY)?.links === 2, "two links on the legacy unit", WAIT_MS);
+			expect(await legacyPid()).toBe(oldPid);
 
 			child.stdin.end();
 			expect(await child.exited).toBe(0);

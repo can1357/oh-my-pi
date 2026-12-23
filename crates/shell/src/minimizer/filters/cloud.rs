@@ -395,7 +395,7 @@ fn compact_aws_logs_events(rows: Vec<&Map<String, Value>>) -> String {
 				vec![
 					string_field_map(event, &["timestamp", "eventTimestamp"]),
 					infer_level(&msg).to_string(),
-					primitives::truncate_line(&msg, MAX_LINE_CHARS),
+					primitives::truncate_line(&msg, MAX_LINE_CHARS).into_owned(),
 				]
 			})
 			.collect::<Vec<_>>(),
@@ -1293,16 +1293,12 @@ fn is_psql_message(line: &str) -> bool {
 fn is_important_line(line: &str) -> bool {
 	const PREFIXES: [&str; 8] =
 		["ERROR", "FATAL", "PANIC", "DETAIL", "HINT", "LINE ", "SQLSTATE", "AN ERROR OCCURRED"];
+	use crate::ascii::{contains_ignore_case, starts_with_ignore_case};
 	let line = line.trim_start();
-	PREFIXES.iter().any(|prefix| {
-		line
-			.as_bytes()
-			.get(..prefix.len())
-			.is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-	}) || line
-		.as_bytes()
-		.array_windows::<{ b"EXCEPTION".len() }>()
-		.any(|window| window.eq_ignore_ascii_case(b"EXCEPTION"))
+	PREFIXES
+		.iter()
+		.any(|prefix| starts_with_ignore_case(line, prefix))
+		|| contains_ignore_case(line, "EXCEPTION")
 }
 
 #[cfg(test)]

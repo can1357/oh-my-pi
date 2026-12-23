@@ -18,7 +18,6 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
-import { getFactoryDroidCreditRate } from "@oh-my-pi/pi-catalog/models";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { sanitizeText, formatNumber } from "@oh-my-pi/pi-utils";
@@ -42,7 +41,6 @@ import {
 	measuredPerf,
 	modelIdentityKey,
 	modelSearchText,
-	nextCreditRateNote,
 	nextPriceChange,
 	parseProviderScopedQuery,
 	pickerPrice,
@@ -267,6 +265,8 @@ export interface ModelBrowserOptions {
 	readonly markOverContext?: boolean;
 	/** Host empty-state text (provider discovery status), with its indent. */
 	readonly emptyText?: () => string | undefined;
+	/** Search text when the field also contains picker-specific syntax. */
+	readonly searchQuery?: (query: string) => string;
 }
 
 /** Keys the browser takes from the query field. */
@@ -293,11 +293,10 @@ export class ModelBrowserState {
 	readonly #focused = signal(true);
 	readonly #contextTokens: number;
 	readonly #emptyText: (() => string | undefined) | undefined;
+	readonly #searchQuery?: (query: string) => string;
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	readonly #searchIndex?: ModelSearchIndex;
 	#ranker: { source: readonly BrowserRow[]; affinity: SearchAffinity; ranker: ModelItemRanker } | undefined;
-	/** When the earliest dated credit card of a listed model takes effect (the `free` search word follows it). */
-	#nextCreditChange = Number.POSITIVE_INFINITY;
 	/** The rows last sent whole as picker `items`, and the ids patched since. */
 	#pickerBase: readonly TspPickerItem[] | undefined;
 	readonly #pickerPatched = new Set<string>();
@@ -321,6 +320,7 @@ export class ModelBrowserState {
 		const tokens = options.currentContextTokens ?? 0;
 		this.#contextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#emptyText = options.emptyText;
+		this.#searchQuery = options.searchQuery;
 		this.#syncAffinity();
 	}
 
@@ -331,7 +331,6 @@ export class ModelBrowserState {
 		batch(() => {
 			const key = this.selected()?.selector;
 			this.#items.set(this.#withSeparator(items));
-			this.#trackCreditClock();
 			this.#refilter(key);
 			this.onSelectionChange?.(this.selected());
 			if (key) this.selectSelector(key);
@@ -404,6 +403,12 @@ export class ModelBrowserState {
 		return this.#line().text;
 	}
 
+	/** The trimmed query that matches rows, as opposed to the field's own text. */
+	get searchQuery(): string {
+		const query = this.query.trim();
+		return this.#searchQuery?.(query) ?? query;
+	}
+
 	get cursor(): number {
 		return this.#line().cursor;
 	}
@@ -432,13 +437,11 @@ export class ModelBrowserState {
 
 	/** The rows the list shows now, rule included. */
 	get visible(): readonly BrowserRow[] {
-		this.#syncCreditClock();
 		return this.#visible();
 	}
 
 	/** The selected model; undefined when the list is empty. */
 	selected(): ModelBrowserItem | undefined {
-		this.#syncCreditClock();
 		const row = this.#visible()[this.#selected()];
 		return row && !isSeparator(row) ? row : undefined;
 	}
@@ -641,7 +644,7 @@ export class ModelBrowserState {
 		return perfText(item, this.measured(item), mode);
 	}
 
-	/** The detail line's facts after the name: badges, window, output, price, capabilities, speed, credits, blurb. */
+	/** The detail line's facts after the name: badges, window, output, price, capabilities, speed, blurb. */
 	detailFacts(
 		item: ModelBrowserItem,
 		options: { badges: boolean; description: boolean; symbol?: (key: string) => string },
@@ -667,8 +670,6 @@ export class ModelBrowserState {
 		} else if (model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
 			facts.push(`~${formatTps(model.tps)}`);
 		}
-		const credits = nextCreditRateNote(model);
-		if (credits) facts.push(credits);
 		if (options.description) {
 			const description = flatDescription(model.description);
 			if (description) facts.push(description);
@@ -713,7 +714,6 @@ export class ModelBrowserState {
 
 	/** The terminal snapshot; `symbol` resolves the theme's glyphs. */
 	view(symbol: (key: string) => string = glyph): ModelBrowserView {
-		this.#syncCreditClock();
 		const rows = this.#visible();
 		const max = this.#maxVisible();
 		const start = this.#start();
@@ -922,9 +922,8 @@ export class ModelBrowserState {
 		hits: Record<string, [number, number][]> | undefined;
 		count: number;
 	} {
-		this.#syncCreditClock();
 		const visible = this.#visible();
-		const query = this.query.trim();
+		const query = this.searchQuery;
 		const split = visible.findIndex(isSeparator);
 		const order: (string | TspPickerGroup)[] = [];
 		let count = 0;
@@ -1009,36 +1008,6 @@ export class ModelBrowserState {
 		return ranges.length > 0 ? ranges : undefined;
 	}
 
-	/** Note the earliest upcoming dated credit card across every listed model, shown or not. */
-	#trackCreditClock(): void {
-		const now = Date.now();
-		let next = Number.POSITIVE_INFINITY;
-		for (const row of this.#items.peek()) {
-			if (isSeparator(row)) continue;
-			const at = getFactoryDroidCreditRate(row.model, now)?.next?.at;
-			if (at !== undefined && at < next) next = at;
-		}
-		this.#nextCreditChange = next;
-	}
-
-	/**
-	 * A dated credit card took effect since the query was ranked: re-rank, so
-	 * the `free` search word follows the rate in force (the selection stays
-	 * on its model when still listed).
-	 */
-	#syncCreditClock(): void {
-		if (this.#nextCreditChange === Number.POSITIVE_INFINITY || Date.now() < this.#nextCreditChange) return;
-		this.#trackCreditClock();
-		// The ranker memoizes `provider/model` haystacks, `free` word included.
-		this.#ranker = undefined;
-		if (!this.query.trim()) return;
-		batch(() => {
-			const row = this.#visible.peek()[this.#selected.peek()];
-			this.#refilter(row && !isSeparator(row) ? row.selector : undefined);
-			this.#clampWindow();
-		});
-	}
-
 	#syncAffinity(): void {
 		this.#affinity = buildSearchAffinity(this.source.modelProviderOrder, this.#roles.peek(), this.#mru.peek());
 	}
@@ -1076,7 +1045,7 @@ export class ModelBrowserState {
 
 	/** Recompute the visible rows; the selection lands on `preferred` when listed, else the first model. */
 	#refilter(preferred: string | undefined): void {
-		const query = this.query.trim();
+		const query = this.searchQuery;
 		const rows = query ? this.#rank(query) : this.#items.peek();
 		this.#visible.set(rows);
 		let index = -1;
@@ -1094,7 +1063,7 @@ export class ModelBrowserState {
 		const previousIndex = this.#selected.peek();
 		const previousRow = previous[previousIndex];
 		const previousKey = previousRow && !isSeparator(previousRow) ? previousRow.selector : undefined;
-		if (!this.query.trim()) this.#items.set(this.#withSeparator(this.#items.peek()));
+		if (!this.searchQuery) this.#items.set(this.#withSeparator(this.#items.peek()));
 		this.#refilter(resetChangedPrefix ? undefined : previousKey);
 		if (resetChangedPrefix && previousKey && this.#stablePrefix(previous, previousIndex)) {
 			const index = this.#visible.peek().findIndex(row => !isSeparator(row) && row.selector === previousKey);

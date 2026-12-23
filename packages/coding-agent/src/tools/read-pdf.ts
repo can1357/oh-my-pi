@@ -1,6 +1,12 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { type PdfPageImage, renderPdfPage } from "@oh-my-pi/pi-natives";
+import { $which, Snowflake, untilAborted, WhichCachePolicy } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
+import { readImageHeaderDimensions } from "../utils/image-resize";
+import { CHROMIUM_INSTALL_HINT, chromiumAvailability, NO_CHROME_FOR_TESTING_BUILD } from "./browser/launch";
 import type { BrowserHandle } from "./browser/registry";
 import type { ScreenshotResult } from "./browser/tab-protocol";
 import { ToolAbortError, ToolError } from "./tool-errors";
@@ -10,7 +16,8 @@ const PDF_PAGE_MEMBER_RE = /^(?:p|page[-_]?)(\d+)(?:[-_].*)?\.png$/i;
 const PDF_RENDER_TIMEOUT_MS = 30_000;
 // The viewer fits the page into the tab (`view=Fit`); a square viewport gives portrait and landscape pages
 // the same long side. In the default 1024x576 tab a letter page came back 441x568, too small for 8 pt print.
-const PDF_VIEWPORT = { width: 874, height: 874, deviceScaleFactor: 1 };
+const PDF_PAGE_LONG_SIDE = 874;
+const PDF_VIEWPORT = { width: PDF_PAGE_LONG_SIDE, height: PDF_PAGE_LONG_SIDE, deviceScaleFactor: 1 };
 
 // Chromium's PDF plugin paints in an out-of-process frame after navigation completes: wait for document
 // dimensions, then cross compositor boundaries, or the screenshot can hold only the viewer shell. Capture the
@@ -19,7 +26,11 @@ const PDF_SCREENSHOT_CODE = `
 const viewerFrame = await wait(async () => {
 	for (const frame of page.frames()) {
 		try {
-			const loaded = await frame.evaluate(() => {
+			// A frame the viewer adds can stay without a JavaScript context (its embed's), and an evaluate there never
+			// settles: probe each one briefly, so the next poll reaches the viewer instead of waiting out the render.
+			// Every poll probes afresh: one started before a frame's document can stay pending after the document
+			// loads. The stuck ones (at most one per frame per second of the render's budget) end with the tab.
+			const probe = frame.evaluate(() => {
 				const viewer = document.querySelector("pdf-viewer");
 				const toolbar = viewer?.shadowRoot?.querySelector("viewer-toolbar");
 				const pageLength = toolbar
@@ -32,6 +43,8 @@ const viewerFrame = await wait(async () => {
 				const sizer = document.querySelector("#sizer");
 				return plugin !== null && sizer !== null && sizer.clientWidth > 0 && sizer.clientHeight > 0;
 			});
+			probe.catch(() => {});
+			const loaded = await Promise.race([probe, Bun.sleep(1000).then(() => false)]);
 			if (loaded) return frame;
 		} catch {}
 	}
@@ -63,7 +76,7 @@ export interface PdfPageReadOptions {
 	signal?: AbortSignal;
 }
 
-/** Parse a former PDF image-member path as a Chromium page screenshot request. */
+/** Parse a former PDF image-member path as a page screenshot request. */
 export function splitPdfImageReadPath(readPath: string): PdfImageReadTarget | null {
 	const match = PDF_IMAGE_MEMBER_RE.exec(readPath);
 	if (!match) return null;
@@ -72,8 +85,149 @@ export function splitPdfImageReadPath(readPath: string): PdfImageReadTarget | nu
 	return { pdfPath: match[1]!, member, page: Number.isSafeInteger(page) && page > 0 ? page : 1 };
 }
 
-/** Render one PDF page through the browser capability's shared headless Chromium. */
+/** A command-line PDF rasterizer on PATH: poppler's `pdftoppm` or MuPDF's `mutool`. */
+interface PdfRasterizer {
+	name: "pdftoppm" | "mutool";
+	binary: string;
+}
+
+/** Looked up fresh on each render, so one installed after a failed render is used on the retry. */
+function findPdfRasterizer(): PdfRasterizer | undefined {
+	for (const name of ["pdftoppm", "mutool"] as const) {
+		const binary = $which(name, { cache: WhichCachePolicy.Fresh });
+		if (binary) return { name, binary };
+	}
+	return undefined;
+}
+
+/**
+ * Render one PDF page to a PNG whose long side is {@link PDF_PAGE_LONG_SIDE}.
+ *
+ * The native addon's built-in rasterizer runs first: it needs no tool on the host, spawns no process, renders
+ * identically on every machine, and reads the page count, so a page past the end fails the same way everywhere.
+ * Only a document it cannot load or render falls back to an installed `pdftoppm` or `mutool`, whose parsers have
+ * the longest track record with damaged and unusual files, then to the browser capability's shared headless
+ * Chromium, which costs a browser launch.
+ *
+ * @throws ToolError for a page past the end, a timeout, or a document no available backend could render.
+ */
 export async function renderPdfPageScreenshot(
+	session: ToolSession,
+	absolutePdfPath: string,
+	page: number,
+	signal?: AbortSignal,
+): Promise<ScreenshotResult> {
+	let builtinFailure: string;
+	try {
+		return await renderPdfPageBuiltin(absolutePdfPath, page, signal);
+	} catch (error) {
+		if (error instanceof ToolError || error instanceof ToolAbortError) throw error;
+		builtinFailure = error instanceof Error ? error.message : String(error);
+	}
+	const rasterizer = findPdfRasterizer();
+	if (rasterizer) return await rasterizePdfPage(rasterizer, absolutePdfPath, page, signal);
+	if ((await chromiumAvailability()) === "unavailable") {
+		throw new ToolError(
+			`The built-in renderer could not render PDF page ${page} (${builtinFailure}), and no fallback is available: pdftoppm (poppler-utils), mutool (mupdf-tools) and Chromium are not installed, and ${NO_CHROME_FOR_TESTING_BUILD}. ` +
+				`Install poppler-utils (e.g. \`apt-get install poppler-utils\`) and retry. Alternatively: ${CHROMIUM_INSTALL_HINT}`,
+		);
+	}
+	return await renderPdfPageInChromium(session, absolutePdfPath, page, signal);
+}
+
+/** The native rasterizer's rejection `code` for a page past the end of the document. */
+const PDF_PAGE_RANGE_ERROR_CODE = "ERR_PDF_PAGE_RANGE";
+
+/**
+ * Render one PDF page with the native addon's built-in rasterizer.
+ *
+ * @throws ToolError for a page past the end or a timeout; other rejections (a document it cannot load or render)
+ * pass through for the caller to fall back on.
+ */
+async function renderPdfPageBuiltin(
+	absolutePdfPath: string,
+	page: number,
+	signal?: AbortSignal,
+): Promise<ScreenshotResult> {
+	const timeoutSignal = AbortSignal.timeout(PDF_RENDER_TIMEOUT_MS);
+	const renderSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	let image: PdfPageImage;
+	try {
+		image = await untilAborted(renderSignal, () => renderPdfPage(absolutePdfPath, page, PDF_PAGE_LONG_SIDE));
+	} catch (error) {
+		if (signal?.aborted) throw new ToolAbortError();
+		if (timeoutSignal.aborted) throw new ToolError(`Timed out rendering PDF page ${page}.`);
+		if (error instanceof Error && "code" in error && error.code === PDF_PAGE_RANGE_ERROR_CODE) {
+			throw new ToolError(error.message);
+		}
+		throw error;
+	}
+	const dest = path.join(os.tmpdir(), `omp-pdf-page-${Snowflake.next()}.png`);
+	await Bun.write(dest, image.png);
+	return { dest, mimeType: "image/png", bytes: image.png.length, width: image.width, height: image.height };
+}
+
+async function rasterizePdfPage(
+	rasterizer: PdfRasterizer,
+	absolutePdfPath: string,
+	page: number,
+	signal?: AbortSignal,
+): Promise<ScreenshotResult> {
+	const timeoutSignal = AbortSignal.timeout(PDF_RENDER_TIMEOUT_MS);
+	const renderSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	const stem = path.join(os.tmpdir(), `omp-pdf-page-${Snowflake.next()}`);
+	const dest = `${stem}.png`;
+	const side = String(PDF_PAGE_LONG_SIDE);
+	const pageArg = String(page);
+	const argv =
+		rasterizer.name === "pdftoppm"
+			? [
+					rasterizer.binary,
+					"-f",
+					pageArg,
+					"-l",
+					pageArg,
+					"-png",
+					"-singlefile",
+					"-scale-to",
+					side,
+					absolutePdfPath,
+					stem,
+				]
+			: // Without `-f`, `-w` and `-h` bound the page and keep its aspect ratio.
+				[rasterizer.binary, "draw", "-F", "png", "-o", dest, "-w", side, "-h", side, absolutePdfPath, pageArg];
+	const child = Bun.spawn(argv, {
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "pipe",
+		signal: renderSignal,
+		killSignal: "SIGKILL",
+	});
+	const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+	if (signal?.aborted) throw new ToolAbortError();
+	if (timeoutSignal.aborted) throw new ToolError(`Timed out rendering PDF page ${page} with ${rasterizer.name}.`);
+	const bytes = await Bun.file(dest)
+		.bytes()
+		.catch(() => undefined);
+	const dimensions = bytes && readImageHeaderDimensions(bytes);
+	if (exitCode !== 0 || !bytes || !dimensions) {
+		await fs.rm(dest, { force: true });
+		const detail = stderr.trim().slice(-300);
+		throw new ToolError(
+			`${rasterizer.name} could not render PDF page ${page} (exit ${exitCode})${detail ? `: ${detail}` : "; the page may be past the end of the document."}`,
+		);
+	}
+	return {
+		dest,
+		mimeType: dimensions.mimeType,
+		bytes: bytes.length,
+		width: dimensions.width,
+		height: dimensions.height,
+	};
+}
+
+/** Render one PDF page through the browser capability's shared headless Chromium. */
+export async function renderPdfPageInChromium(
 	session: ToolSession,
 	absolutePdfPath: string,
 	page: number,

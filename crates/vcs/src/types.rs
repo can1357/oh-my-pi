@@ -457,7 +457,7 @@ pub struct PushOptions {
 pub struct CloneOptions {
 	/// Branch or tag to clone (`--branch`).
 	pub ref_name: Option<String>,
-	/// Pin to a specific commit; forces a full (non-shallow) clone.
+	/// Pin to a commit by its full SHA; forces a full (non-shallow) clone.
 	pub sha:      Option<String>,
 	/// Network deadline override.
 	pub timeout:  Option<Duration>,

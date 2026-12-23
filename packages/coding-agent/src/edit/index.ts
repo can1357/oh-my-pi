@@ -68,6 +68,7 @@ import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox
 import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import { requireOnePlace } from "./payload-scope";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest } from "../lsp/batch";
 import {
@@ -643,6 +644,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
 
+	/**
+	 * Sloppy payloads are steered by `@@:open`, `@@:find`, `@@:rep` … rows: the model is shown those
+	 * headers defused, and a copy it makes reaches the parser still defused, which keeps it as a
+	 * text row instead of opening the file or starting the operation it names.
+	 */
+	get editPayload(): boolean {
+		return !this.#magic && this.mode === "sloppy";
+	}
+
 	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
 	readonly effect = "write";
 
@@ -798,6 +808,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
 		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
+			requireOnePlace(magicEditPaths(params.input), this.session.cwd, "`# path` line", "put it in a code fence");
 			return runMagicEdit({
 				session: this.session,
 				input: params.input,
@@ -805,6 +816,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				apply: (path, edits, rawSnapshot) =>
 					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
 			});
+		}
+		if (this.editPayload) {
+			requireOnePlace(this.#writtenTargets(params), this.session.cwd, "`@@:open` row", "prefix that row with `\\`");
 		}
 		return this.#execute(toolCallId, params, signal, context);
 	}
@@ -1375,7 +1389,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			request.content,
 			signal,
 			Bun.file(request.path),
-			request.lspBatchId ? { id: request.lspBatchId, flush: request.flushLsp } : undefined,
+			request.lspBatchId
+				? {
+						id: request.lspBatchId,
+						flush: request.flushLsp,
+						onFormatted: (formattedFrom, formatted) =>
+							journal(request.path, formatted, before && { text: formattedFrom }),
+					}
+				: undefined,
 			destination => {
 				if (destination !== request.path) return undefined;
 				began = true;

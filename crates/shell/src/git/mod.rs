@@ -88,10 +88,7 @@ pub fn flag_on(value: Option<&str>) -> bool {
 /// `worktree add` reads neither.
 pub fn env_redirected<'a>(mut exported: impl Iterator<Item = &'a str>) -> bool {
 	exported.any(|name| {
-		is_git_repo_location_var(name)
-			|| name
-				.get(..10)
-				.is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_CONFIG"))
+		is_git_repo_location_var(name) || crate::ascii::starts_with_ignore_case(name, "GIT_CONFIG")
 	})
 }
 
