@@ -266,6 +266,11 @@ export interface AcquireBrowserOptions {
 	authStorage?: AuthStorage;
 	/** The omp session opening the browser: with several stored keys for a cloud vendor, it keeps using one of them. */
 	sessionId?: string;
+	/**
+	 * The cloud browser of a tab this open may reuse. It is returned while its session is reachable, whichever account
+	 * the caller's own key belongs to: a subagent reusing its parent's tab may resolve another of several stored keys.
+	 */
+	reuse?: BrowserHandle;
 }
 
 function isConnected(handle: BrowserHandle): boolean {
@@ -275,10 +280,26 @@ function isConnected(handle: BrowserHandle): boolean {
 	return handle.browser.connected;
 }
 
+/** Whether `handle` still serves its vendor session, redialing one whose connection dropped. */
+async function cloudHandleReachable(handle: BrowserHandle, signal?: AbortSignal): Promise<boolean> {
+	while (browsers.get(handle.key) === handle) {
+		if (isConnected(handle)) return true;
+		if (!("browser" in handle) || !handle.cloud) return false;
+		// Tabs drive the session over their own connections, so losing omp's does not mean it ended.
+		handle.reconnecting ??= reconnectCloudHandle(handle, handle.cloud).finally(() => {
+			handle.reconnecting = undefined;
+		});
+		const { reconnecting } = handle;
+		await untilAborted(signal, () => reconnecting);
+	}
+	return false;
+}
+
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
 	if (kind.kind === "spawned") kind = { ...kind, args: normalizeAppArgs(kind.path, kind.args, opts.cwd) };
+	if (opts.reuse && (await cloudHandleReachable(opts.reuse, opts.signal))) return opts.reuse;
 	// A cloud session belongs to the account whose key created it: the handle cache and the single flight are keyed by
-	// that account, so a caller with another key (or none: resolving throws) never receives it.
+	// that account, so a caller with another key (or none: resolving throws) receives it only to reuse a tab (`reuse`).
 	const cloud =
 		kind.kind === "cloud"
 			? await resolveCloudCredential(kind.provider, {
@@ -291,17 +312,11 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 	for (;;) {
 		const existing = browsers.get(key);
 		if (existing) {
-			if (isConnected(existing)) return existing;
 			if ("browser" in existing && existing.cloud) {
-				// Tabs drive the session over their own connections, so losing omp's does not mean it ended.
-				const { cloud } = existing;
-				existing.reconnecting ??= reconnectCloudHandle(existing, cloud).finally(() => {
-					existing.reconnecting = undefined;
-				});
-				const { reconnecting } = existing;
-				await untilAborted(opts.signal, () => reconnecting);
+				if (await cloudHandleReachable(existing, opts.signal)) return existing;
 				continue;
 			}
+			if (isConnected(existing)) return existing;
 			browsers.delete(key);
 			await disposeBrowserHandle(existing, { kill: false });
 			continue;

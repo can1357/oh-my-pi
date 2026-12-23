@@ -4,12 +4,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import {
 	type CloudBrowserProviderId,
 	openCloudBrowserSession,
 	releaseCloudBrowserSessions,
+	resolveCloudCredential,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/index";
 import { type CloudProfileStore, fileProfileStore } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
 import { BROWSER_LIVE_VIEW_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/live-view";
@@ -25,6 +27,7 @@ import { releaseIdleTabsForOwner, releaseTabsForOwner } from "@oh-my-pi/pi-codin
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { chromiumAvailable } from "./chromium-probe";
 
 const API_KEY = "sk-cloud-secret-value";
@@ -1306,6 +1309,72 @@ describe("browser tool on a cloud browser", () => {
 			steel.server.stop(true);
 		}
 	}, 30_000);
+
+	itWithChromium(
+		"lets a subagent whose session resolves another stored key reuse its parent's tab",
+		async () => {
+			const steel = startSteel(headless().wsEndpoint, [API_KEY, OTHER_KEY]);
+			delete process.env.STEEL_API_KEY;
+			const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+			const registry = new AgentRegistry();
+			const agent = (id: string, sessionId: string, parentId?: string, parentSessionKey?: string) => {
+				const { session: agentSession } = createTestSession();
+				registry.register({
+					id,
+					displayName: id,
+					kind: parentId === undefined ? "main" : "sub",
+					parentId,
+					parentSessionKey,
+					session: agentSession,
+				});
+				const tool = session(undefined, {
+					authStorage,
+					agentRegistry: registry,
+					getSessionId: () => sessionId,
+					getAgentId: () => id,
+					getAgentSession: () => agentSession,
+					getEvalKernelOwnerId: () => `kernel-${id}`,
+				});
+				const prelude = createBrowserPrelude(tool);
+				return {
+					key: agentSession.instanceKey,
+					invoke: (parameters: { action: string; [key: string]: unknown }) =>
+						prelude.invoke(parameters, { session: tool, toolCallId: `${id}-call` }),
+				};
+			};
+			try {
+				await authStorage.credentials.set("steel", [
+					{ type: "api_key", key: API_KEY },
+					{ type: "api_key", key: OTHER_KEY },
+				]);
+				const keyOf = async (sessionId: string) =>
+					(await resolveCloudCredential("steel", { authStorage, sessionId })).apiKey;
+				const parentKey = await keyOf("parent");
+				let childId: string | undefined;
+				for (let n = 0; n < 64 && childId === undefined; n++) {
+					if ((await keyOf(`child-${n}`)) !== parentKey) childId = `child-${n}`;
+				}
+				if (childId === undefined) throw new Error("Expected a session id that resolves the other key");
+
+				const parent = agent("Main", "parent");
+				const child = agent("Child", childId, "Main", parent.key);
+				await parent.invoke({ action: "open", name: "handed", url: "about:blank", timeout: 20 });
+				const reused = await child.invoke({ action: "open", name: "handed", timeout: 20 });
+				const text = reused.content.map(part => ("text" in part ? part.text : "")).join("\n");
+				expect(text).toContain('Reused tab "handed" on Steel cloud browser (session sess-1)');
+				expect(steel.createdBy).toEqual([parentKey]);
+				expect(steel.released).toEqual([]);
+				await parent.invoke({ action: "close", name: "handed" });
+				expect(steel.released).toEqual(["sess-1"]);
+			} finally {
+				await releaseTabsForOwner("kernel-Main");
+				await disposeTestSessions();
+				authStorage.close();
+				steel.server.stop(true);
+			}
+		},
+		30_000,
+	);
 
 	it("releases the session when attaching to it fails, naming the session rather than its URL", async () => {
 		const dialed: string[] = [];

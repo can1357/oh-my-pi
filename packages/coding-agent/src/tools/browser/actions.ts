@@ -701,6 +701,12 @@ async function openOnKind(
 	const bound = getTab(name);
 	// Another agent's tab is refused here, with the name read: a WSL relay probe below would otherwise advise closing it.
 	if (bound) claimTabName(bound, opener, "reuse");
+	// A cloud tab is reused in the session it runs in, whichever stored key the caller resolves: a subagent handed its
+	// parent's tab may get another. Tabs without an owner are not checked above, so those stay apart by account.
+	const reuse =
+		kind.kind === "cloud" && bound?.state === "alive" && bound.ownerSessionId && opener.ownerSessionId
+			? bound.browser
+			: undefined;
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
 	const boundKind = bound?.browser.kind;
 	if (!wslRelay || (boundKind !== undefined && boundKind.kind !== "relay")) matchingTab(name, kind, opener);
@@ -753,6 +759,7 @@ async function openOnKind(
 				signal: openSignal,
 				authStorage: session.authStorage,
 				sessionId: session.getSessionId?.() ?? undefined,
+				reuse,
 			}),
 		);
 
