@@ -61,12 +61,53 @@
 	transition-duration: 0s;
 }
 
+/* Collapsed aside / /btw note: a thin single-line marker in the transcript. */
+[data-role="omp.btw.aside"]:has(> [data-role="omp.btw.aside.folded"]) {
+	border-left-width: 1px;
+	padding-left: 8px;
+	opacity: 0.78;
+	transition: opacity 0.15s var(--ease);
+}
+[data-role="omp.btw.aside"]:has(> [data-role="omp.btw.aside.folded"]):hover {
+	opacity: 1;
+}
+.sf-row[data-role="omp.btw.aside.folded"] {
+	gap: 6px;
+	font-size: 0.9em;
+	line-height: 1.25;
+}
 /* So is the minimized line's chevron, until the pointer is on the line. */
 [data-role="omp.btw.aside.folded"] > .sf-icon {
 	color: var(--t3);
 	transition: color 0.15s var(--ease);
 }
+[data-role="omp.btw.aside.folded"] > .sf-icon .ico {
+	width: 12px;
+	height: 12px;
+}
 [data-role="omp.btw.aside.folded"]:hover > .sf-icon {
 	color: var(--t1);
 	transition-duration: 0s;
+}
+
+/* Drafted steer block (`omp.btw.inject`): only a line above and a line below. */
+[data-role="omp.btw.inject"] {
+	align-self: stretch;
+	border-top: 1px solid color-mix(in srgb, var(--tc, var(--accent)) 35%, transparent);
+	border-bottom: 1px solid color-mix(in srgb, var(--tc, var(--accent)) 35%, transparent);
+	padding: 6px 0;
+	margin: 2px 0;
+}
+
+/* Clickable steer offer action inside a drafted `<inject>` block. */
+[data-role="omp.btw.inject.action"] {
+	cursor: pointer;
+	width: fit-content;
+	padding: 2px 6px;
+	margin-left: -6px;
+	border-radius: 3px;
+	transition: background-color 0.15s var(--ease);
+}
+[data-role="omp.btw.inject.action"]:hover {
+	background: var(--fill-2);
 }
