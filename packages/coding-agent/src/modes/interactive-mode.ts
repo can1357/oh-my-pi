@@ -1824,9 +1824,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A cloud browser tab's live view grants control of its session: it is shown here, never to the model.
 				eventBus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => {
 					if (!isBrowserLiveViewEvent(data)) return;
+					// Sent once per tab, so a later status must not replace it.
 					this.showStatus(
 						`${data.vendor} live view of browser tab ${JSON.stringify(data.tab)} (session ${data.session}), to watch or take over a sign-in, 2FA or captcha; the link controls the session, so keep it private: ${data.url}`,
-						{ dim: false },
+						{ dim: false, collapse: false },
 					);
 				}),
 			);
