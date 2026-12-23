@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { startMockGateway } from "./helpers/tai7";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { startGateway, startMockGateway } from "./helpers/tai7";
 
 const chat = (extra: object = {}) => ({
 	model: "mock/header-model",
@@ -36,6 +38,33 @@ describe("auth-gateway diagnostic response headers", () => {
 		expect(res.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
 		expect(res.headers.get("x-litellm-response-cost")).toBeNull();
 		await res.text();
+	});
+
+	it.each([
+		["the provider's wait in whole seconds", { "retry-after-ms": "90500" }, "91"],
+		["no Retry-After when the provider gave no wait", { "x-should-retry": "false" }, null],
+	])("a rate-limited turn carries %s", async (_case, headers, expected) => {
+		await using gw = await startGateway({
+			keys: { openai: "test-key" },
+			models: [getBundledModel("openai", "gpt-4o-mini")],
+			upstream: () => Response.json({ error: { message: "Rate limit reached" } }, { status: 429, headers }),
+		});
+		const res = await gw.post("/v1/chat/completions", chat({ model: "gpt-4o-mini", stream: false }));
+		expect(res.status).toBe(429);
+		expect(res.headers.get("retry-after")).toBe(expected);
+	});
+
+	it("a rate limit the provider stream throws carries the wait from the error's headers", async () => {
+		await using gw = await startMockGateway({
+			provider: "openrouter",
+			id: "mock/header-model",
+			handler: () => {
+				throw new ProviderHttpError("slow down", 429, { headers: new Headers({ "retry-after": "120" }) });
+			},
+		});
+		const res = await gw.post("/v1/chat/completions", chat({ stream: false }));
+		expect(res.status).toBe(429);
+		expect(res.headers.get("retry-after")).toBe("120");
 	});
 
 	it("marks client-declared tools for execution outside the gateway", async () => {

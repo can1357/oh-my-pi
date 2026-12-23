@@ -48,6 +48,7 @@ import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
+import { extractProviderRetryHint, formatErrorMessageWithRetryAfter } from "../utils/retry-after";
 import { TUNNEL_SUBPROTOCOL } from "../providers/delta-tunnel-frame";
 import { applyCallerTrust } from "./caller-options";
 import { type AuthGatewayClientScope, AuthGatewayClientTable } from "./clients";
@@ -376,6 +377,25 @@ interface GatewayTurn {
 }
 
 /**
+ * A failed turn in its wire's envelope. A 429 whose provider said when to retry, in its headers
+ * (which `errorDetail` carries as a trailing hint) or its text, repeats that wait as `Retry-After`.
+ */
+function turnErrorResponse(
+	turn: GatewayTurn,
+	status: number,
+	type: string,
+	message: string,
+	errorDetail: string,
+): Response {
+	const response = turn.wire.errorResponse(status, type, message);
+	if (status === 429) {
+		const retryAfterMs = extractProviderRetryHint(turn.model.provider, errorDetail, turn.model.baseUrl);
+		if (retryAfterMs) response.headers.set("Retry-After", String(Math.ceil(retryAfterMs / 1000)));
+	}
+	return response;
+}
+
+/**
  * Runs a chat turn for a gateway route and answers in its wire: one completion for a non-streaming
  * request, otherwise an SSE stream that takes over the provider-state lease (and a scoped client's
  * hold) until the turn settles. Records observed usage either way.
@@ -414,7 +434,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
 				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
+				return turnErrorResponse(turn, classified.status, classified.type, errorMessage, errorMessage);
 			}
 			return json(
 				200,
@@ -425,7 +445,13 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 			if (controller.signal.aborted) return aborted();
 			const classified = classifyGatewayError(error);
 			logger.warn("auth-gateway non-streaming aborted", { format: wire.label, error: classified.message, peer });
-			return wire.errorResponse(classified.status, classified.type, classified.message);
+			return turnErrorResponse(
+				turn,
+				classified.status,
+				classified.type,
+				classified.message,
+				formatErrorMessageWithRetryAfter(error),
+			);
 		} finally {
 			// Every non-streaming outcome — answered, upstream error, thrown,
 			// client gone — is done with the provider state here.
