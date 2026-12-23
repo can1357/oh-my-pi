@@ -2,12 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Automatic handoffs between turns can reuse the conversation's warm cache on providers that opt in with `"handoff-session": "live"` ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
+- Extensions can pass `optionalRules` to `registerProvider` to use new rule directives without failing on omp versions that lack them, and `modelRules` to set rules for individual models or globs ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
+
 ### Changed
 
+- Automatic threshold compaction now skips `handoff` in favor of the next usable method when the handoff would miss the model's prompt cache ([#23945](https://github.com/can1357/oh-my-pi/issues/23945)).
 - Automatic forked side turns (`title-fork`, subagent completion probes, speculative/bridge/idle `handoff`, composer and precise predictions, and idle recaps) now respect each model's `side-turn-cache` capability, avoiding cold full-transcript replays on stateful transports such as `antigravity-acp` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932), [#21841](https://github.com/can1357/oh-my-pi/issues/21841)).
 
 ### Fixed
 
+- An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 
 ## [19.8.10] - 2026-12-22
