@@ -147,7 +147,8 @@ import {
 	cfgAdvisorReviewMode,
 	cfgAdvisorSyncBacklog,
 } from "../advisor/settings";
-import { cfgCompaction, cfgContextPromotionEnabled, cfgToolsTextToolCalls } from "./context-settings";
+import { cfgCompaction, cfgContextPromotionEnabled } from "./context-settings";
+import { textToolCallsAllowed } from "./text-tool-call-consent";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
 
@@ -1615,7 +1616,7 @@ export class SessionAdvisors {
 				getToolContext: getAdvisorScopedToolContext,
 				getApiKey: requestModel => this.#host.modelRegistry.resolver(requestModel, advisorProviderSessionId),
 				streamFn: advisorStreamFn,
-				textToolCalls: cfgToolsTextToolCalls.get(this.#host.settings),
+				textToolCalls: requestModel => textToolCallsAllowed(this.#host.settings, requestModel),
 				// Maintenance installs compactionSummary messages; the core Agent's
 				// default converter drops custom roles and would discard their replay.
 				convertToLlm: (messages, reader) => this.#host.convertToLlmForSideRequest(messages, reader),

@@ -2,6 +2,7 @@
 
 provider "openai-codex" {
 	default-model "gpt-5.5"
+	native-tool-calls #true
 	env "OPENAI_CODEX_OAUTH_TOKEN"
 	dynamic-models-authoritative #true
 	// Desktop voice draws down the included budget; the credit rate applies only to paid credit usage.
