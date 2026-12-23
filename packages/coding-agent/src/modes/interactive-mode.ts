@@ -2053,8 +2053,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController = new InputController(this);
 		this.collabController = new CollabController(this);
 		this.session.setPromptDropped?.(prompt => this.restoreDroppedPrompt(prompt));
-		// No run opened, so no `agent_end` returns the asides sent during the turn's setup.
-		this.session.setTurnDropped?.(() => this.returnAsides());
+		// Neither a stop nor a turn that ends in its setup is sure to close the run, whose `agent_end` returns asides.
+		this.session.setTurnStopped?.(() => this.returnAsides());
 		this.#observerRegistry = new SessionObserverRegistry();
 		this.session.attachSubagentObservers(this.#observerRegistry);
 		const observers = this.#observerRegistry;
@@ -2773,7 +2773,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						aborted: event.message.stopReason === "aborted" || event.message.stopReason === "error",
 					});
 				}
-				// Background work can keep a stopped run open: its unjudged messages return without waiting for that.
+				// Asides sent after the stop, while it unwound: background work can keep the stopped run open.
 				if (event.type === "agent_pause" && this.session.stoppedByUser) this.returnAsides();
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
@@ -3790,8 +3790,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
 		this.rebuildChatFromMessages();
-		// Ahead of `setTurnDropped`: the prompt goes in front of the asides sent during its setup.
-		if (!this.session.isRunActive) this.returnAsides();
+		// Ahead of `setTurnStopped`: the prompt goes in front of the asides sent during its setup.
+		if (this.session.turnUnstarted) this.returnAsides();
 		if (prompt.takeBack) return prompt.takeBack(prompt.reason);
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);

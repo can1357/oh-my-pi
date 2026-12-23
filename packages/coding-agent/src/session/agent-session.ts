@@ -1587,10 +1587,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Host hook invoked when a typed user prompt is dropped before dispatch;
 	 *  see {@link setPromptDropped}. */
 	#promptDropped: ((prompt: DroppedPrompt) => void) | undefined;
-	/** See {@link setTurnDropped}. */
-	#turnDropped: (() => void) | undefined;
-	/** A turn began its setup with no run open, and none has opened since. */
-	#turnUnopened = false;
+	/** See {@link setTurnStopped}. */
+	#turnStopped: (() => void) | undefined;
+	/** See {@link turnUnstarted}. */
+	#turnUnstarted = false;
 	#titleGenerationAbortController = new AbortController();
 	#toolChoiceQueue = new ToolChoiceQueue();
 
@@ -2023,7 +2023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#beginInFlight(): number {
-		if (!this.#runActive) this.#turnUnopened = true;
+		if (!this.agent.state.isStreaming) this.#turnUnstarted = true;
 		this.#promptInFlightCount++;
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
@@ -6154,6 +6154,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#loopEnd) this.#pauseLoop(this.#loopEnd);
 			this.#loopEnd = undefined;
 			this.#runStoppedByUser = false;
+			this.#turnUnstarted = false;
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
@@ -7523,7 +7524,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#openRun(): void {
 		if (this.#runActive || this.#isDisposed) return;
 		this.#runActive = true;
-		this.#turnUnopened = false;
+		this.#turnUnstarted = false;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
 	}
@@ -11232,7 +11233,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// own drain must resume the run with it rather than a second continuation racing it.
 			const queued =
 				this.hasInterruptibleInput || this.agent.peekDeliveringMessages().some(isDisplayableQueuedMessage);
-			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued, detachTools: queued });
+			await this.abort({
+				reason: USER_INTERRUPT_LABEL,
+				deliverQueuedMessages: queued,
+				detachTools: queued,
+				resuming: true,
+			});
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
 			await this.#resumeIdle(() => {
@@ -15234,16 +15240,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptDropped = handler;
 	}
 
-	/** Install the host hook called once a turn of any origin settled without a run open or another turn in flight.
-	 *  Its prompt, when reported, came first ({@link setPromptDropped}); its sender sees the outcome after. */
-	setTurnDropped(handler: (() => void) | undefined): void {
-		this.#turnDropped = handler;
+	/** Install the host hook called as soon as the user stops the work, and once a turn of any origin settled in its
+	 *  setup, whether or not a paused run is open. In the second case its prompt, when reported, came first
+	 *  ({@link setPromptDropped}); its sender sees the outcome after. */
+	setTurnStopped(handler: (() => void) | undefined): void {
+		this.#turnStopped = handler;
+	}
+
+	/** A turn began its setup, and no model loop has started since. */
+	get turnUnstarted(): boolean {
+		return this.#turnUnstarted;
 	}
 
 	#reportDroppedTurn(): void {
-		if (!this.#turnUnopened || this.isStreaming || this.#admittedSubmissionCount > 0 || this.#isDisposed) return;
-		this.#turnUnopened = false;
-		this.#turnDropped?.();
+		if (!this.#turnUnstarted || this.isStreaming || this.#admittedSubmissionCount > 0 || this.#isDisposed) return;
+		this.#turnUnstarted = false;
+		this.#turnStopped?.();
 	}
 
 	/** Stop work owned by the abandoned conversation before a transcript edit or retry. */
@@ -15290,6 +15302,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		 * the agent, not stopping its work.
 		 */
 		detachTools?: boolean;
+		/** The caller goes on with the turn at once ({@link resume}): this is no stop. */
+		resuming?: boolean;
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
 	}): Promise<void> {
@@ -15302,8 +15316,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pausedRun = this.#runActive && !this.isStreaming;
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
-			// An interrupt that sends queued input redirects the run instead of stopping it.
-			this.#runStoppedByUser = this.#runActive && !options?.deliverQueuedMessages;
+			// An interrupt that sends queued input or resumes redirects the run instead of stopping it.
+			const stops = !options?.deliverQueuedMessages && !options?.resuming;
+			this.#runStoppedByUser = this.#runActive && stops;
+			// Right here: a run already paused on background work neither pauses again nor closes after it.
+			if (stops) this.#turnStopped?.();
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
 			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
 				this.#turnSettledSinceUserInterrupt = false;

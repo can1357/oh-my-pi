@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { flattenRichText, type RichText, type TspSpan } from "@oh-my-pi/pi-wire";
+import type { RichText, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
@@ -127,7 +127,6 @@ import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selec
 import type { BranchVariantPath, RewindOpen } from "../view-model/overlays/rewind-selector";
 import type { SubmenuOption } from "../../config/settings-defs";
 import { renderUsageReports } from "./command-controller";
-import type { BtwSpanMessage } from "./btw-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
 import type { AdvisorConfigCallbacks, AdvisorConfigDeps } from "../../ui/overlays/advisor-config/model";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
@@ -330,6 +329,20 @@ interface OpenMenu {
  */
 export function focusActiveEditorArea(ctx: InteractiveModeContext): void {
 	ctx.shell.focus(null);
+}
+
+/** A piece of a composer draft, with the images its text refers to. */
+interface ReturnedDraft {
+	readonly richText: RichText;
+	readonly images?: readonly ImageContent[];
+	readonly links?: readonly (string | undefined)[];
+}
+
+/** Asides a rewind returned to the composer before its picker opened again, and the draft right after. */
+interface ReturnedAsides {
+	readonly asides: readonly ReturnedDraft[];
+	readonly text: string;
+	readonly images: readonly ImageContent[];
 }
 
 export class SelectorController {
@@ -1676,9 +1689,9 @@ export class SelectorController {
 
 	/**
 	 * The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…).
-	 * `asides`: what the pick that reopens it had returned to the composer.
+	 * `returned`: the asides the pick that reopens it had returned to the composer.
 	 */
-	async showUserMessageSelector(options?: RewindOpen, asides?: readonly BtwSpanMessage[]): Promise<void> {
+	async showUserMessageSelector(options?: RewindOpen, returned?: ReturnedAsides): Promise<void> {
 		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
@@ -1719,9 +1732,9 @@ export class SelectorController {
 							onSelect: (entryId, part) =>
 								void this.#rewindTo(entryId, {
 									done,
-									reopen: returned => void this.showUserMessageSelector({ startAt: entryId }, returned),
+									reopen: asides => void this.showUserMessageSelector({ startAt: entryId }, asides),
 									part,
-									asides,
+									returned,
 								}),
 							onCancel: done,
 						}),
@@ -1770,9 +1783,9 @@ export class SelectorController {
 		target: string | SubmittedUserInput,
 		options: {
 			done?: () => void;
-			reopen?: (asides: readonly BtwSpanMessage[]) => void;
+			reopen?: (returned: ReturnedAsides | undefined) => void;
 			/** Asides a pick before this one returned to the composer. */
-			asides?: readonly BtwSpanMessage[];
+			returned?: ReturnedAsides;
 			summarize?: boolean;
 			turn?: "edit" | "retry";
 			part?: number;
@@ -1791,32 +1804,40 @@ export class SelectorController {
 		};
 		const composer = this.ctx.composer;
 		const stops = turn !== undefined || this.ctx.session.isBusyForSnapshot;
-		// The ones the user has since sent or deleted stay gone.
-		const kept = composer.text();
-		const earlier = kept.trim()
-			? (options.asides ?? []).filter(({ draft }) =>
-					flattenRichText(draft.richText ?? draft.text).every(
-						part => typeof part !== "string" || kept.includes(part.trim()),
-					),
-				)
-			: [];
+		const composerDraft = () => ({
+			richText: composer.richText(),
+			images: composer.pendingImages.slice(),
+			links: composer.pendingImageLinks.slice(),
+		});
+		// Once the user edited, sent or deleted any of them, only the composer knows which are left: keep all it holds.
+		const { returned } = options;
+		const untouched =
+			returned?.text === composer.text() &&
+			returned.images.length === composer.pendingImages.length &&
+			returned.images.every((image, i) => image === composer.pendingImages[i]);
+		const earlier = untouched ? returned.asides : returned && composer.text().trim() ? [composerDraft()] : [];
 		// The stop below would return them too, but into a draft that is then replaced.
-		const asides = stops ? [...earlier, ...this.ctx.returnAsides()] : earlier;
+		const stopped = stops ? this.ctx.returnAsides() : [];
+		const asides: readonly ReturnedDraft[] = [
+			...earlier,
+			...stopped.map(({ draft, images }) => ({
+				richText: draft.richText ?? draft.text,
+				images,
+				links: draft.imageLinks,
+			})),
+		];
 		/** Replaces the draft with the prompt, `asides` behind it; Retry sends the prompt alone. */
 		const restorePrompt = (rich: RichText, images: readonly ImageContent[] = [], links?: (string | undefined)[]) => {
 			composer.setRichText(rich, images, links);
 			if (turn === "retry") composer.submit();
 			if (asides.length === 0) return;
 			if (turn !== "retry") composer.setRichText([], []);
-			for (const { draft, images } of asides.toReversed())
-				restoreDetachedDraft(composer, draft.richText ?? draft.text, images, draft.imageLinks);
+			for (const aside of asides.toReversed())
+				restoreDetachedDraft(composer, aside.richText, aside.images, aside.links);
 			if (turn !== "retry") restoreDetachedDraft(composer, rich, images, links);
 		};
-		const draft = {
-			richText: composer.richText(),
-			images: composer.pendingImages.slice(),
-			links: composer.pendingImageLinks.slice(),
-		};
+		const draft = composerDraft();
+		const reopened = asides.length > 0 ? { asides, text: composer.text(), images: draft.images } : undefined;
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
 		try {
@@ -1879,7 +1900,7 @@ export class SelectorController {
 						{ kind: "user" },
 					);
 					if (choice === undefined) {
-						reopen?.(asides);
+						reopen?.(reopened);
 						return;
 					}
 					summarize = choice !== "No summary";
@@ -1936,7 +1957,7 @@ export class SelectorController {
 			}
 			if (result.aborted) {
 				done();
-				reopen?.(asides);
+				reopen?.(reopened);
 				return;
 			}
 			if (result.cancelled) {
@@ -2116,8 +2137,8 @@ export class SelectorController {
 		});
 	}
 
-	/** `asides`: what the pick that reopens it had returned to the composer. */
-	async showTreeSelector(asides?: readonly BtwSpanMessage[]): Promise<void> {
+	/** `returned`: the asides the pick that reopens it had returned to the composer. */
+	async showTreeSelector(returned?: ReturnedAsides): Promise<void> {
 		const tree = this.ctx.sessionManager.getTree();
 		const realLeafId = this.ctx.sessionManager.getLeafId();
 
@@ -2127,14 +2148,14 @@ export class SelectorController {
 		}
 
 		return this.#openHistoryPicker(treeSize(tree) >= SLOW_TREE_PICKER_ENTRIES, () =>
-			this.#mountTreeSelector(tree, realLeafId, asides),
+			this.#mountTreeSelector(tree, realLeafId, returned),
 		);
 	}
 
 	#mountTreeSelector(
 		tree: readonly SessionTreeNode[],
 		realLeafId: string | null,
-		asides: readonly BtwSpanMessage[] | undefined,
+		returned: ReturnedAsides | undefined,
 	): void {
 		this.#showInEditorArea(done =>
 			TreeSelector({
@@ -2144,9 +2165,9 @@ export class SelectorController {
 				onSelect: (entryId, options) =>
 					this.#rewindTo(entryId, {
 						done,
-						reopen: returned => void this.showTreeSelector(returned),
+						reopen: asides => void this.showTreeSelector(asides),
 						summarize: options.summarize,
-						asides,
+						returned,
 					}),
 				onCancel: done,
 				onLabelChange: (entryId, label) => this.ctx.sessionManager.appendLabelChange(entryId, label),

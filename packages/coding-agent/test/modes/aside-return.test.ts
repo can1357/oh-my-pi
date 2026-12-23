@@ -12,6 +12,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { cfgBranchSummaryEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { legacyTextToRichText } from "../../src/atoms";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
 
@@ -142,8 +143,9 @@ describe("undecided asides return to the prompt once", () => {
 	/** Presses Esc and waits until it reached the session: the terminal holds a lone Esc back for a moment. */
 	async function pressEsc(): Promise<void> {
 		const abort = vi.spyOn(h.session, "abort");
+		const before = abort.mock.calls.length;
 		h.term.press("escape");
-		await h.term.waitFor(() => abort.mock.calls.length > 0);
+		await h.term.waitFor(() => abort.mock.calls.length > before);
 	}
 
 	/** Registers `/skill:foo`. */
@@ -380,6 +382,142 @@ describe("undecided asides return to the prompt once", () => {
 		expect(h.mode.composer.text()).toBe("my draft");
 	});
 
+	describe("while the run waits for a background job", () => {
+		const returned = joined("first aside", "second aside");
+		let job: PromiseWithResolvers<string>;
+
+		/** A run whose last message ended while a job it owns still works. */
+		async function waiting(): Promise<void> {
+			job = Promise.withResolvers<string>();
+			jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+			mainReply = Promise.resolve({ content: ["Done."] });
+			void h.session.prompt("Long task").catch(() => {});
+			await h.term.waitFor(
+				() => h.session.isRunActive && !h.session.isStreaming && h.session.wakeSources !== undefined,
+			);
+			mainReply = undefined;
+			expect(h.session.isRunActive).toBe(true);
+		}
+
+		/** Prepares the next turn, a typed prompt or a skill, and sends asides during its setup. */
+		async function preparing(kind: string) {
+			if (kind === "skill") await addSkill();
+			const setup = heldSetup();
+			const text = "/skill:foo now";
+			const prompted =
+				kind === "skill" ? h.mode.composer.onSubmit?.(text, [text]) : h.session.prompt("Next task").catch(() => {});
+			await setup.entered();
+			await ask("");
+			const typed = vi.spyOn(h.session, "prompt");
+			const custom = vi.spyOn(h.session, "promptCustomMessage");
+			return {
+				text: kind === "skill" ? text : "Next task",
+				drop: async () => {
+					setup.answer(undefined);
+					await prompted;
+				},
+				start: () => setup.answer("test-key"),
+				sent: () => [
+					...typed.mock.calls.map(([text]) => text),
+					...custom.mock.calls.map(([message]) => message.content),
+				],
+			};
+		}
+
+		/** The job's result starts a turn, which answers it. */
+		async function wake(): Promise<void> {
+			mainReply = Promise.resolve({ content: ["Build seen."] });
+			job.resolve("done");
+			await h.term.waitFor(() => JSON.stringify(h.session.messages).includes("Build seen."));
+		}
+
+		async function finishJob(): Promise<void> {
+			await wake();
+			await idle();
+			await h.term.settle();
+		}
+
+		it.each([
+			["prompt", 1],
+			["prompt", 2],
+			["skill", 1],
+		])("when Esc stops the %s being prepared, pressed %d time(s)", async (kind, presses) => {
+			await waiting();
+			const next = await preparing(kind);
+			for (let i = 0; i < presses; i++) await pressEsc();
+			// On the stop itself, not once the setup has unwound.
+			expect(h.mode.composer.text()).toBe(returned);
+			await next.drop();
+			await h.term.settle();
+			const text = joined(kind === "skill" ? "" : next.text, returned);
+			expect(h.mode.composer.text()).toBe(text);
+
+			// The job still wakes the agent, unless the second Esc ended the wait too; the asides neither go nor return again.
+			if (presses === 1) await finishJob();
+			else {
+				await idle();
+				job.resolve("done");
+				await h.term.settle();
+				expect(h.session.isRunActive).toBe(false);
+			}
+			expect(next.sent()).toEqual([]);
+			expect(h.mode.composer.text()).toBe(text);
+		});
+
+		it.each(["prompt", "skill"])("when the %s being prepared is refused", async kind => {
+			await waiting();
+			const next = await preparing(kind);
+			await next.drop();
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe(joined(next.text, returned));
+			await finishJob();
+			expect(next.sent()).toEqual([]);
+			expect(h.mode.composer.text()).toBe(joined(next.text, returned));
+		});
+
+		it.each(["prompt", "skill"])("when the job finishes right after Esc, before the %s has unwound", async kind => {
+			await waiting();
+			const next = await preparing(kind);
+			await pressEsc();
+			// Its result waits for the setup to unwind, then wakes the agent.
+			job.resolve("done");
+			await h.term.settle();
+			await next.drop();
+			await finishJob();
+			await h.term.settle();
+			expect(next.sent()).toEqual([]);
+			expect(h.mode.composer.text()).toBe(joined(kind === "skill" ? "" : next.text, returned));
+		});
+
+		it("not at all when the prompt being prepared starts", async () => {
+			await waiting();
+			const next = await preparing("prompt");
+			const reply = Promise.withResolvers<MockResponse>();
+			mainReply = reply.promise;
+			next.start();
+			await h.term.waitFor(() => h.session.agent.state.isStreaming);
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe("");
+			mainReply = undefined;
+			reply.resolve({ content: ["Done."] });
+			await finishJob();
+			await h.term.waitFor(() => next.sent().length === 2);
+			expect(next.sent()).toEqual(["first aside", "second aside"]);
+			expect(h.mode.composer.text()).toBe("");
+		});
+
+		it("not again when Esc stops the waiting run itself with no prompt in setup", async () => {
+			await waiting();
+			h.mode.composer.setText("my draft");
+			await pressEsc();
+			await idle();
+			job.resolve("done");
+			await h.term.settle();
+			expect(h.session.isRunActive).toBe(false);
+			expect(h.mode.composer.text()).toBe("my draft");
+		});
+	});
+
 	it("when Esc cancels the compaction after the last message", async () => {
 		const hook = await heldHook("session_before_compact");
 		const reply = Promise.withResolvers<MockResponse>();
@@ -448,6 +586,24 @@ describe("undecided asides return to the prompt once", () => {
 		await hook.entered;
 		const sent = vi.spyOn(h.session, "prompt");
 		hook.release();
+		await h.term.waitFor(() => sent.mock.calls.length === 2);
+		await h.term.settle();
+		expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
+		expect(h.mode.composer.text()).toBe("my draft");
+	});
+
+	it("but stay with the run when a resume interrupts it only to go on", async () => {
+		await working();
+		await ask("my draft");
+		const next = Promise.withResolvers<MockResponse>();
+		mainReply = next.promise;
+		await h.session.resume();
+		await h.term.waitFor(() => h.session.agent.state.isStreaming);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe("my draft");
+		const sent = vi.spyOn(h.session, "prompt");
+		mainReply = undefined;
+		next.resolve({ content: ["Done."] });
 		await h.term.waitFor(() => sent.mock.calls.length === 2);
 		await h.term.settle();
 		expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
@@ -563,4 +719,61 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe(joined("Long task", "first aside", "second aside"));
 		},
 	);
+
+	it.each([
+		["one was edited", "first aside, edited\n\nok", "first aside, edited\n\nok"],
+		["a short one was deleted and another word holds it", "first aside\n\nlook", "first aside\n\nlook"],
+		["one of two alike was deleted", "first aside", "first aside"],
+		["all were deleted", "", ""],
+	])("as the user left them when a rewind is picked again after %s", async (_what, left, kept) => {
+		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
+		await working();
+		await ask("", ["first aside", "ok", "first aside"]);
+		await h.term.waitFor(() => h.session.messages.some(message => message.role === "user"));
+		await h.mode.showTreeSelector();
+		await h.term.waitFor(shows("Session Tree"));
+		sideReply = Promise.resolve({ content: ["Summary"], delayMs: 60_000 });
+		h.term.feed("\x1b[13;2u");
+		await h.term.waitFor(shows("Summarizing branch"));
+		await h.term.waitFor(() => sideReply === undefined);
+		expect(h.mode.composer.text()).toBe(joined("first aside", "ok", "first aside"));
+		h.mode.composer.setText(left);
+		h.session.abortBranchSummary();
+		await h.term.waitFor(shows("Session Tree"));
+		h.term.press("up");
+		await h.term.settle();
+		h.term.press("enter");
+		await h.term.waitFor(() => h.mode.composer.text().startsWith("Long task"));
+		expect(h.mode.composer.text()).toBe(joined("Long task", kept));
+	});
+
+	it.each(["kept", "deleted"])("with its image %s when a rewind is picked again", async how => {
+		const shows = (text: string) => (screen: string[]) => screen.some(line => line.includes(text));
+		const image = { type: "image" as const, data: "aGk=", mimeType: "image/png" };
+		const richText = legacyTextToRichText("[Image #1]", { imageCount: 1 });
+		await working();
+		expect(
+			await h.mode.askBtwWhileWorking({
+				question: "[Image #1]",
+				images: [image],
+				draft: { text: "[Image #1]", richText },
+			}),
+		).toBe(true);
+		await h.term.waitFor(() => sideCalls === 1 && h.session.messages.some(message => message.role === "user"));
+		await h.mode.showTreeSelector();
+		await h.term.waitFor(shows("Session Tree"));
+		sideReply = Promise.resolve({ content: ["Summary"], delayMs: 60_000 });
+		h.term.feed("\x1b[13;2u");
+		await h.term.waitFor(shows("Summarizing branch"));
+		await h.term.waitFor(() => sideReply === undefined);
+		expect(h.mode.composer.pendingImages.map(({ data }) => data)).toEqual([image.data]);
+		if (how === "deleted") h.mode.composer.setRichText([], []);
+		h.session.abortBranchSummary();
+		await h.term.waitFor(shows("Session Tree"));
+		h.term.press("up");
+		await h.term.settle();
+		h.term.press("enter");
+		await h.term.waitFor(() => h.mode.composer.text().startsWith("Long task"));
+		expect(h.mode.composer.pendingImages.map(({ data }) => data)).toEqual(how === "kept" ? [image.data] : []);
+	});
 });
