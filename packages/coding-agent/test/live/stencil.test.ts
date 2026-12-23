@@ -12,6 +12,7 @@ import {
 	toPublicLiveMessage,
 } from "@oh-my-pi/pi-coding-agent/live/public-protocol";
 import { LiveTransport, resolveLiveProvider } from "@oh-my-pi/pi-coding-agent/live/transport";
+import { validateStencilLiveVoice } from "@oh-my-pi/pi-coding-agent/live/voices";
 
 /** Variables that would hand the test a real Stencil credential or Cloud deployment. */
 const ISOLATED_ENV = ["STENCIL_API_KEY", "STENCIL_CLOUD_URL", "TERN_PANE", "TERN_PANE_SOCKET"];
@@ -33,6 +34,16 @@ afterEach(() => {
 function receiveAll(adapter: PublicLiveAdapter, events: object[]): LiveServerEvent[] {
 	return events.flatMap(event => adapter.receive(JSON.stringify(event)));
 }
+
+describe("Stencil GPT-Live voice validation", () => {
+	test("allows documented voices and rejects unsupported Codex-only voices clearly", () => {
+		expect(validateStencilLiveVoice("marin")).toBe("marin");
+		expect(validateStencilLiveVoice(undefined)).toBeUndefined();
+		expect(() => validateStencilLiveVoice("breeze")).toThrow(
+			'Live voice "breeze" is not supported by Stencil GPT-Live. Supported voices:',
+		);
+	});
+});
 
 describe("public GPT-Live adapter", () => {
 	test("a role's next turn starts after a pause the other role spoke in, and turns end in timeline order", () => {

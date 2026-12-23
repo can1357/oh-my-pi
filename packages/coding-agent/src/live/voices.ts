@@ -63,3 +63,28 @@ export function matchLiveVoice(requested: string, voices: readonly LiveVoice[]):
 	);
 	throw new Error(`Live voice "${wanted}" is not available. Account picker voices: ${available.join(", ")}.`);
 }
+
+
+/** Voices supported by the public GPT-Live API used through Stencil Cloud. */
+export const STENCIL_GPT_LIVE_VOICES = [
+	"alloy",
+	"ash",
+	"ballad",
+	"cedar",
+	"coral",
+	"echo",
+	"marin",
+	"sage",
+	"shimmer",
+	"verse",
+] as const;
+
+/** Reject voices that Stencil's GPT-Live backend cannot accept, before opening a live session. */
+export function validateStencilLiveVoice(requested: string | undefined): string | undefined {
+	const voice = requested?.trim();
+	if (!voice) return undefined;
+	if (STENCIL_GPT_LIVE_VOICES.some(allowed => allowed.toLowerCase() === voice.toLowerCase())) return voice;
+	throw new Error(
+		`Live voice "${voice}" is not supported by Stencil GPT-Live. Supported voices: ${STENCIL_GPT_LIVE_VOICES.join(", ")}.`,
+	);
+}
