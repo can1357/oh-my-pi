@@ -1125,8 +1125,9 @@ export class PluginManager {
 	}
 
 	/**
-	 * Run health checks on the plugin system. Loads the extensions of enabled npm, git and linked
-	 * plugins, so their module and factory code runs.
+	 * Run health checks on the plugin system. Extension entries are checked for file existence by
+	 * default; pass `loadExtensions: true` to import and initialize enabled npm, git, and linked
+	 * plugins' extensions.
 	 */
 	async doctor(options: DoctorOptions = {}): Promise<DoctorCheck[]> {
 		const checks: DoctorCheck[] = [];
@@ -1328,11 +1329,12 @@ export class PluginManager {
 				}
 			}
 
-			// Check extension entries exist and, unless the plugin is disabled, load: an omp upgrade
-			// can break an extension that passed install validation.
+			// Check extension entries exist and, when opted in for an enabled plugin, load them: an
+			// omp upgrade can break an extension that passed install validation.
 			const plugin = await this.#resolvePlugin(name, pluginPath, config, projectOverrides);
 			if (plugin) {
-				for (const { entry, message } of await this.#collectExtensionFailures(plugin, { load: plugin.enabled })) {
+				const load = options.loadExtensions === true && plugin.enabled;
+				for (const { entry, message } of await this.#collectExtensionFailures(plugin, { load })) {
 					checks.push({ name: `plugin:${name}:extension:${entry}`, status: "error", message });
 				}
 			}
