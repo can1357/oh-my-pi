@@ -30,6 +30,7 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { compileRuleDirectives } from "@oh-my-pi/pi-catalog/compat/axes";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -909,14 +910,24 @@ export class ModelRegistry {
 		for (const config of runtimeConfigs) invalidateCommandConfig(config);
 	}
 
-	#recordRuntimeCommandConfigs(providerName: string, config: ProviderConfigInput): void {
-		const target = this.#runtimeCommandConfigsByProvider.get(providerName) ?? new Set<string>();
-		this.#collectCommandConfigValues(target, config.apiKey, config.headers);
+	/** @throws When an apiKey or header value is no string. */
+	#runtimeCommandConfigs(config: ProviderConfigInput): Set<string> {
+		const commands = new Set<string>();
+		this.#collectCommandConfigValues(commands, config.apiKey, config.headers);
 		for (const modelDef of config.models ?? []) {
-			this.#collectCommandConfigValues(target, undefined, modelDef.headers);
+			this.#collectCommandConfigValues(commands, undefined, modelDef.headers);
 		}
-		if (target.size > 0) this.#runtimeCommandConfigsByProvider.set(providerName, target);
-		else this.#runtimeCommandConfigsByProvider.delete(providerName);
+		return commands;
+	}
+
+	#recordRuntimeCommandConfigs(providerName: string, commands: Set<string>): void {
+		if (commands.size === 0) return;
+		const recorded = this.#runtimeCommandConfigsByProvider.get(providerName);
+		if (!recorded) {
+			this.#runtimeCommandConfigsByProvider.set(providerName, commands);
+			return;
+		}
+		for (const command of commands) recorded.add(command);
 	}
 
 	/** Fold `!command` headers from a live `fetchDynamicModels` payload into the runtime tracker. */
@@ -5956,6 +5967,10 @@ export class ModelRegistry {
 			},
 			"runtime-register",
 		);
+		// A rejected config must leave nothing registered, so every check runs before the first registration;
+		// registerCustomApi checks the api name itself and so comes first.
+		if (config.rules) compileRuleDirectives(config.rules);
+		const commandConfigs = this.#runtimeCommandConfigs(config);
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6027,7 +6042,7 @@ export class ModelRegistry {
 			// Persist runtime API keys so they survive #reloadStaticModels() cycles
 			this.#runtimeProviderApiKeys.set(providerName, { keyConfig: config.apiKey, fallback });
 		}
-		this.#recordRuntimeCommandConfigs(providerName, config);
+		this.#recordRuntimeCommandConfigs(providerName, commandConfigs);
 		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);
 		if (probeBaseUrl) {
 			this.#runtimeEndpointProbes.set(providerName, { baseUrl: probeBaseUrl, headers: config.headers, config });
