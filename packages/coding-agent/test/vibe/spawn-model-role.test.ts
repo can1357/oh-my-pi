@@ -54,6 +54,7 @@ describe("vibe worker spawn options", () => {
 			);
 			expect(options.modelOverride).toEqual([override ?? model]);
 			expect(options.modelRole).toBe(override ? undefined : role);
+			expect(options.modelSelectionTier).toBe(override ? "agent-override" : "agent-frontmatter");
 		},
 	);
 

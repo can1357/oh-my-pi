@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Subagent results and the `before_subagent_spawn` event report `modelSelectionTier`, naming which setting chose the model ([#21773](https://github.com/can1357/oh-my-pi/pull/21773) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- A per-call `model` that names no model (`default`, `inherit`, `@default`, `*`, `pi/default`) is refused as ambiguous, with an error that says to omit `model` ([#21773](https://github.com/can1357/oh-my-pi/pull/21773) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

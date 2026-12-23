@@ -3,6 +3,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
+import type { ModelSelectionTier } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
@@ -159,6 +160,8 @@ export interface EvalAgentResult {
 		agent: string;
 		id: string;
 		model?: string | string[];
+		/** Which source chose the pre-fallback, pre-hook selection: the call's own `model`, an agent override, agent frontmatter, the parent's model, or `modelRoles.default`. Absent when none supplied one. */
+		modelSelectionTier?: ModelSelectionTier;
 		structured: boolean;
 		schemaSource?: "caller" | "agent" | "session";
 		schemaMode?: StructuredSubagentSchemaMode;
@@ -245,6 +248,7 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 			agent: result.agent,
 			id: result.id,
 			...(model !== undefined ? { model } : {}),
+			...(policy.modelSelectionTier !== undefined ? { modelSelectionTier: policy.modelSelectionTier } : {}),
 			structured,
 			...(schemaSource !== undefined ? { schemaSource } : {}),
 			...(schemaMode !== undefined ? { schemaMode } : {}),
