@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- `/commit` and `commit.draft()` defer reading the contents of changed paths no agent edited until you `show` or `take` them, listing those paths by status and size, and no longer leave a loose object in `.git` for each binary or large one ([#21660](https://github.com/can1357/oh-my-pi/issues/21660), [#21495](https://github.com/can1357/oh-my-pi/pull/21495) by [@tcoppi](https://github.com/tcoppi))
 
 ## [19.8.10] - 2026-12-22
 
