@@ -7624,13 +7624,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.parkView({
 			optimistic: !!this.#pendingSubmittedInput || this.#optimisticUserMessageBlocks.length !== 0,
 		});
+		this.#btwController.leaveMainView();
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {
 		// A focus switch replays another session's transcript: claim that session's link schemes first.
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();
-		await this.#uiHelpers.renderInitialMessages(options);
+		await this.#uiHelpers.renderInitialMessages({
+			...options,
+			onCommit: context => {
+				if (!this.focusedAgentId) this.#btwController.returnToMainView();
+				options?.onCommit?.(context);
+			},
+		});
 		this.#reconcileWithTranscript();
 	}
 

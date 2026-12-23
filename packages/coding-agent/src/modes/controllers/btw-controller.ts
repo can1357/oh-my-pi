@@ -47,6 +47,7 @@ import {
 	localObfuscator,
 } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
+import type { SessionEntry } from "../../session/session-entries";
 import { cfgBtwInject, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -114,8 +115,10 @@ interface BtwAsideView extends FoldableSideEntry {
 	settledAt?: number;
 	/** Completed main turns observed after `settledAt` while this card remained held. */
 	mainTurnsSinceSettled: number;
+	/** When the message was sent: its place once {@link anchor} is gone. */
+	readonly sentAt: number;
 	/** The transcript's last block when the message was sent (none: an empty transcript): placed right after it. */
-	readonly anchor: TranscriptBlock | undefined;
+	anchor?: TranscriptBlock;
 	/** The `btw → main` message its request went to main as, once queued. */
 	injected?: AgentMessage;
 }
@@ -239,6 +242,18 @@ export class BtwController {
 	#heldAside: BtwAsideView | undefined;
 	/** The newest aside card or /btw note: the one the fold key acts on. */
 	readonly #latestEntry = signal<BtwAsideView | BtwNoteView | undefined>(undefined);
+	/**
+	 * Set while an agent's view covers main's transcript: main's session then, and the edits that transcript
+	 * gets, in order, once it is back on screen ({@link returnToMainView}).
+	 */
+	#mainAway:
+		| {
+				readonly sessionId: string;
+				/** Main's {@link #latestEntry}. */
+				latestEntry: BtwAsideView | BtwNoteView | undefined;
+				readonly edits: (() => void)[];
+		  }
+		| undefined;
 	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
 	readonly #asideBlocks = new WeakSet<TranscriptBlock>();
 
@@ -542,6 +557,42 @@ export class BtwController {
 		this.#placeHeldAside();
 	}
 
+	/** An agent's view takes the screen: main's held aside leaves with main's transcript. */
+	leaveMainView(): void {
+		if (this.#mainAway) return;
+		this.#mainAway = {
+			sessionId: this.ctx.sessionManager.getSessionId(),
+			latestEntry: this.#latestEntry.peek(),
+			edits: [],
+		};
+		this.#latestEntry.set(undefined);
+		this.ctx.shell.dock.slot("btwAside").clear();
+	}
+
+	/**
+	 * Main's transcript was just committed to the screen: applies the edits that waited for it and shows the held
+	 * aside again. Cards of a session main has left meanwhile go nowhere.
+	 */
+	returnToMainView(): void {
+		const away = this.#mainAway;
+		if (!away) return;
+		this.#mainAway = undefined;
+		const held = this.#heldAside;
+		if (away.sessionId !== this.ctx.sessionManager.getSessionId()) {
+			if (held) this.#dropAside(held);
+			return;
+		}
+		for (const edit of away.edits) edit();
+		this.#latestEntry.set(away.latestEntry);
+		if (held) this.#showHeldAside(held);
+	}
+
+	/** Runs `edit` on main's transcript: now, or once it is back on screen. */
+	#editMainTranscript(edit: () => void): void {
+		if (this.#mainAway) this.#mainAway.edits.push(edit);
+		else edit();
+	}
+
 	/**
 	 * Main finished a turn (`turn_end`). A final reply (no tool calls, with visible text) retires a settled held
 	 * aside and folds unfocused settled `/btw` notes right away; a tool turn advances staleness so a long run
@@ -640,13 +691,23 @@ export class BtwController {
 			handBack: signal<BtwAsideHandBack | undefined>(undefined),
 			folded: signal(false),
 			mainTurnsSinceSettled: 0,
-			anchor: untrack(this.ctx.shell.transcript.blocks).at(-1),
+			sentAt: this.now(),
 		};
+		this.#editMainTranscript(() => {
+			view.anchor = untrack(this.ctx.shell.transcript.blocks).at(-1);
+		});
 		this.#placeHeldAside();
 		this.#heldAside = view;
-		this.#latestEntry.set(view);
-		this.ctx.shell.dock.slot("btwAside").set(() => this.#asideCard(view));
+		if (this.#mainAway) this.#mainAway.latestEntry = view;
+		else {
+			this.#latestEntry.set(view);
+			this.#showHeldAside(view);
+		}
 		return view;
+	}
+
+	#showHeldAside(view: BtwAsideView): void {
+		this.ctx.shell.dock.slot("btwAside").set(() => this.#asideCard(view));
 	}
 
 	#asideCard(view: BtwAsideView): JSXNode {
@@ -702,6 +763,7 @@ export class BtwController {
 	#tabMinimizes(view: BtwAsideView): boolean {
 		return (
 			view === this.#heldAside &&
+			!this.#mainAway &&
 			!view.folded() &&
 			cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
 			this.ctx.composer.tabIdle()
@@ -733,20 +795,28 @@ export class BtwController {
 
 	/**
 	 * Moves the held card into the transcript where its message was sent: right after the block that was last then,
-	 * after any card placed there before it. Without that block (removed by a rebuild), at the end. It stays there,
-	 * still updating while its answer streams.
+	 * after any card placed there before it. Without that block (a rebuild or a view switch redrew it), before the
+	 * first newer message. It stays there, still updating while its answer streams.
 	 */
 	#placeHeldAside(): void {
 		const view = this.#heldAside;
 		if (!view) return;
 		this.#heldAside = undefined;
 		this.ctx.shell.dock.slot("btwAside").clear();
+		this.#editMainTranscript(() => this.#insertAside(view));
+	}
+
+	#insertAside(view: BtwAsideView): void {
 		const blocks = untrack(this.ctx.shell.transcript.blocks);
-		let at = view.anchor ? blocks.indexOf(view.anchor) + 1 : 0;
+		const { anchor } = view;
+		let at = anchor ? blocks.indexOf(anchor) + 1 : 0;
 		let before: TranscriptBlock | undefined;
-		if (at > 0 || !view.anchor) {
+		if (at > 0 || !anchor) {
 			while (at < blocks.length && this.#asideBlocks.has(blocks[at]!)) at++;
 			before = blocks[at];
+		} else {
+			const messages = this.#messageBlocks(this.#sessionManager.getBranch(), new Set(blocks));
+			before = messages.find(message => message.at > view.sentAt)?.block;
 		}
 		view.block = this.ctx.present(() => this.#asideCard(view), { live: true, ...(before ? { before } : {}) });
 		this.#asideBlocks.add(view.block);
@@ -764,7 +834,11 @@ export class BtwController {
 		if (view === this.#heldAside) {
 			this.#heldAside = undefined;
 			this.ctx.shell.dock.slot("btwAside").clear();
-		} else if (view.block) this.ctx.shell.transcript.remove(view.block);
+			return;
+		}
+		this.#editMainTranscript(() => {
+			if (view.block) this.ctx.shell.transcript.remove(view.block);
+		});
 	}
 
 	/** Puts a message back in front of the composer's draft, with its images. */
@@ -1745,17 +1819,25 @@ export class BtwController {
 		}
 	}
 
-	#placeNotes(store: BtwHistoryStore): void {
-		const shown = new Set(untrack(this.ctx.shell.transcript.blocks));
-		const onBranch = new Set<string>();
-		// Message blocks in transcript order with when their message was created.
-		const anchors: { at: number; block: TranscriptBlock }[] = [];
-		for (const entry of this.#sessionManager.getBranch()) {
-			onBranch.add(entry.id);
+	/** The message blocks of `branch` among `shown`, in transcript order, with when their message was created. */
+	#messageBlocks(
+		branch: readonly SessionEntry[],
+		shown: ReadonlySet<TranscriptBlock>,
+	): { at: number; block: TranscriptBlock }[] {
+		const messages: { at: number; block: TranscriptBlock }[] = [];
+		for (const entry of branch) {
 			if (entry.type !== "message") continue;
 			const block = this.ctx.transcriptBlocks.get(entry.message);
-			if (block && shown.has(block)) anchors.push({ at: entry.message.timestamp, block });
+			if (block && shown.has(block)) messages.push({ at: entry.message.timestamp, block });
 		}
+		return messages;
+	}
+
+	#placeNotes(store: BtwHistoryStore): void {
+		const shown = new Set(untrack(this.ctx.shell.transcript.blocks));
+		const branch = this.#sessionManager.getBranch();
+		const onBranch = new Set(branch.map(entry => entry.id));
+		const anchors = this.#messageBlocks(branch, shown);
 		const notes = new Map<string, BtwNoteView>();
 		const inserts: { before: TranscriptBlock | undefined; at: number; note: BtwNoteView }[] = [];
 		for (const record of this.#historyRecords(store)) {
