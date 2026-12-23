@@ -39,6 +39,7 @@ import { extractSessionInit, hasConversationalHistory, SessionManager } from "..
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
+	agentSpotlightSettings,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -422,6 +423,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 		...cacheRetentionSettings(init.cacheRetention),
+		// Like the experiment switch itself, read live: a resumed session follows the current settings.
+		...agentSpotlightSettings(spec.settings, init.agent),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
