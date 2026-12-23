@@ -1108,6 +1108,26 @@ describe("auth-gateway OpenAI Responses route", () => {
 		expect(gw.mock.calls).toHaveLength(0);
 	});
 
+	it("answers null stream, store, tool-call, response-id and tier controls with a JSON response", async () => {
+		await using gw = await startMockGateway({
+			provider: "openai",
+			id: "mock/nulls",
+			responses: [{ content: ["ok"] }],
+		});
+		const response = await gw.post("/v1/responses", {
+			model: "mock/nulls",
+			input: "hi",
+			stream: null,
+			store: null,
+			parallel_tool_calls: null,
+			previous_response_id: null,
+			service_tier: null,
+		});
+		expect(response.status).toBe(200);
+		expect(response.headers.get("content-type")).toContain("application/json");
+		expect(await response.json()).toMatchObject({ object: "response", status: "completed" });
+	});
+
 	it("preserves the native computer tool, forced choice, and include in stream options", async () => {
 		await using gw = await startMockGateway({
 			provider: "openai",
