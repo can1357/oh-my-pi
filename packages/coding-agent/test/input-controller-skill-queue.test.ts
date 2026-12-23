@@ -78,10 +78,7 @@ function createStub(opts: { isStreaming?: boolean; isCompacting?: boolean; loopM
 	});
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
-	const submit = async (text: string) => {
-		t.editor.setText(text);
-		await submitDraft(t.editor, text);
-	};
+	const submit = (text: string) => submitDraft(t.editor, text);
 	const followUp = async (text: string) => {
 		t.editor.setText(text);
 		await controller.handleFollowUp();

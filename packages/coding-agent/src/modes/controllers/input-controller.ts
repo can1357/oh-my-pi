@@ -1916,7 +1916,7 @@ export class InputController {
 					this.ctx.queueCompactionMessage(text, "steer", images, { richText });
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, { richText })) {
+				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, richText)) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -2608,32 +2608,24 @@ export class InputController {
 	/**
 	 * Dispatch a `/skill:<name> [args]` invocation through `promptCustomMessage`
 	 * using the supplied `streamingBehavior`. Returns false when the text is not
-	 * a registered skill command and leaves the editor state untouched. Registered
-	 * skills consume the full composer draft (text plus pending images) before
-	 * dispatch; if dispatch rejects, the draft is restored so the user can retry.
+	 * a registered skill command. The submission already left the editor, so whatever
+	 * is there now is a newer draft and stays; if dispatch rejects, the invocation goes
+	 * back in front of it so the user can retry.
 	 */
 	async #invokeSkillCommand(
 		text: string,
 		streamingBehavior: "steer" | "followUp",
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
-		options?: { richText?: readonly RichTextPart[]; preserveDraft?: boolean },
+		richText?: readonly RichTextPart[],
 	): Promise<boolean> {
-		const richText = options?.richText;
-		const preserveDraft = options?.preserveDraft;
 		if (!isKnownSkillCommand(this.ctx, text, richText)) return false;
 		const draftImages = images && images.length > 0 ? [...images] : undefined;
 		const draftImageLinks = draftImages && imageLinks && imageLinks.length > 0 ? [...imageLinks] : undefined;
-		const restoreDraft = () => {
-			if (preserveDraft) {
-				restoreDetachedDraft(this.ctx.composer, richText ?? text, draftImages, draftImageLinks);
-			} else {
-				this.ctx.composer.setRichText(richText ?? text, draftImages ?? [], draftImageLinks);
-			}
-		};
+		const restoreDraft = () =>
+			restoreDetachedDraft(this.ctx.composer, richText ?? text, draftImages, draftImageLinks);
 
-		if (preserveDraft) this.ctx.composer.addToHistory(text, richText);
-		else this.#clearDraft(text, richText);
+		this.ctx.composer.addToHistory(text, richText);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
 				images: draftImages,
@@ -2981,7 +2973,7 @@ export class InputController {
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;
 		// Ctrl+Enter (this handler) routes them as `followUp`.
-		if (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, { richText, preserveDraft: true })) {
+		if (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, richText)) {
 			return;
 		}
 

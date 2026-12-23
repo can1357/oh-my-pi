@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -8,7 +9,7 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
@@ -113,6 +114,19 @@ describe("undecided asides return to the prompt once", () => {
 		const key = Promise.withResolvers<string | undefined>();
 		const lookup = vi.spyOn(h.modelRegistry, "getApiKey").mockImplementationOnce(() => key.promise);
 		return { entered: () => h.term.waitFor(() => lookup.mock.calls.length > 0), answer: key.resolve };
+	}
+
+	/** Registers `/skill:foo`. */
+	async function addSkill(): Promise<void> {
+		const filePath = path.join(h.dir, "SKILL.md");
+		await Bun.write(filePath, "Do foo.");
+		h.mode.skillCommands.set("skill:foo", {
+			name: "foo",
+			description: "Does foo",
+			filePath,
+			baseDir: h.dir,
+			source: "test",
+		});
 	}
 
 	async function idle(): Promise<void> {
@@ -248,6 +262,31 @@ describe("undecided asides return to the prompt once", () => {
 			await h.term.settle();
 			expect(h.mode.composer.text()).toBe(joined("do this too", draft));
 		});
+	});
+
+	it("when a skill turn is sent again by retry", async () => {
+		await addSkill();
+		const text = "/skill:foo now";
+		const skills = () =>
+			h.session.messages.filter(
+				message => message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE,
+			);
+		const answers = () => h.session.messages.filter(message => message.role === "assistant");
+		const step = Promise.withResolvers<MockResponse>();
+		mainReply = step.promise;
+		void h.mode.composer.onSubmit?.(text, [text]);
+		await h.term.waitFor(() => h.session.isRunActive && skills().length === 1);
+		// A finished step gives the turn an answer to pick Retry on; the next one stays open.
+		mainReply = undefined;
+		step.resolve({ content: [{ type: "toolCall", name: "missing", arguments: {} }] });
+		await h.term.waitFor(() => h.session.messages.some(message => message.role === "toolResult"));
+		await ask("");
+		const sent = vi.spyOn(h.session, "promptCustomMessage");
+		await new SelectorController(h.mode).runTurnAction("retry", { role: "assistant", at: answers()[0]!.timestamp });
+		await h.term.waitFor(() => sent.mock.calls.length > 0);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside"));
+		expect(sent).toHaveBeenCalledTimes(1);
 	});
 
 	it.each(["edit", "retry"] as const)("behind the prompt on %s", async turn => {
