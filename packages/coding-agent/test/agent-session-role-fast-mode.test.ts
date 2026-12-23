@@ -303,6 +303,38 @@ describe("role model fast mode", () => {
 		}
 	});
 
+	it("keeps a fast role's primary on Priority when a new session starts on a same-family fallback without it", async () => {
+		const dir = TempDir.createSync("@pi-startup-family-fallback-fast-");
+		const stencilOnly = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		try {
+			stencilOnly.keys.setRuntime("stencil", "test-key");
+			const registry = new ModelRegistry(stencilOnly, path.join(dir.path(), "models.yml"));
+			const fallback = bundled("stencil", "openai/gpt-6.2-sol");
+			await startSession(
+				{
+					settings: Settings.isolated({
+						modelRoles: { default: "openai/gpt-5.5" },
+						modelRoleFast: { default: true },
+						"retry.modelFallback": true,
+						"retry.fallbackChains": { default: ["stencil/openai/gpt-6.2-sol"] },
+					}),
+					authStorage: stencilOnly,
+					modelRegistry: registry,
+					seedRoleFast: true,
+				},
+				started => {
+					// The fallback itself runs standard; recovery returns to the primary, which must run fast.
+					expect(started.isFastModeActive()).toBe(false);
+					expect(started.realizedFastTier(gpt())).toBe("priority");
+				},
+				fallback,
+			);
+		} finally {
+			stencilOnly.close();
+			dir.removeSync();
+		}
+	});
+
 	it("starts a main session whose role has no preference on standard once another role has one, as a switch back to it does", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "anthropic/claude-sonnet-4-5" },

@@ -5661,7 +5661,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A new main session starts on its role's `modelRoleFast` preference, as a switch to that role
 		// would, recorded so a resume restores it; a resumed session keeps the tier its transcript (or
 		// the tier.* settings) gives it, and an explicit tier option for a family wins. A retry fallback
-		// standing in for an unusable primary seeds the primary's family too, which recovery returns to.
+		// standing in for an unusable primary seeds the primary too, which recovery returns to: even in the
+		// same family, only one of the two may offer the tier.
 		const startupRole = aliasRole ?? "default";
 		const seedsStartupRoleFast = options.seedRoleFast === true && !hasExistingSession;
 		const startupRoleFast =
@@ -5681,12 +5682,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			? modelRegistry.find(retryPrimarySelector.provider, retryPrimarySelector.id)
 			: undefined;
 		const retryPrimaryFamily = retryPrimary ? serviceTierFamily(retryPrimary) : undefined;
-		if (
-			retryPrimary &&
-			retryPrimaryFamily &&
-			retryPrimaryFamily !== modelTierFamily &&
-			!explicitServiceTierFamilies.includes(retryPrimaryFamily)
-		) {
+		if (retryPrimary && retryPrimaryFamily && !explicitServiceTierFamilies.includes(retryPrimaryFamily)) {
 			const primaryFast = settings.getRoleSwitchFast(startupRole);
 			if (primaryFast !== undefined) {
 				initialServiceTierByFamily = withRoleFastTier(initialServiceTierByFamily, retryPrimary, primaryFast);
