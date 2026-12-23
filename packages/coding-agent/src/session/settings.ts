@@ -973,7 +973,7 @@ export const cfgRetryUsageAwareFallback = register({
 		group: "Retry & Fallback",
 		label: "Usage-Aware Fallback",
 		description:
-			"Use reliable coding-plan quota reports to prefer same-provider accounts, then configured fallback models, before a hard usage limit. Ordinary configured API keys are excluded.",
+			"Use reliable coding-plan quota reports to prefer same-provider accounts, then configured fallback models, before a hard usage limit. After a failed request, also skip fallback models whose usage is depleted or inside the reserve. Ordinary configured API keys are excluded, except Bifrost and LiteLLM keys.",
 	},
 });
 
