@@ -14,6 +14,9 @@
  *   instead of disabling it.
  * - Writes, disables, and rate-limit blocks stay in memory. A disabled login
  *   stays hidden until its source lends a different access token.
+ * - A source registered again for a provider, which session setup does when a
+ *   subagent starts, takes over the logins its predecessor lent until its own
+ *   first successful listing.
  * - A lent login for an account the store already holds is left out, so the
  *   pool's duplicate pruning never deletes the stored row.
  * - `coversUsage` is false for lent logins, so their usage is probed and cached
@@ -111,6 +114,13 @@ interface Lender {
 	readonly source: CredentialSource;
 	readonly abort: AbortController;
 	readonly rows: Map<string, LentRow>;
+	/**
+	 * Keys whose rows came from the predecessor. The lender's first successful listing replaces
+	 * them whatever their expiry: the predecessor's token lasts only until that listing.
+	 */
+	adopted: Set<string>;
+	/** Registration order; a refresh asked a lender registered before the provider's last reconciled one gets that one's answer. */
+	readonly seq: number;
 	timer: Timer | undefined;
 	listing: Promise<void> | undefined;
 }
@@ -131,33 +141,59 @@ interface LentBlock {
  */
 export class CredentialSources {
 	readonly #lenders = new Map<string, Lender>();
+	/** Sources withdrawn this turn whose logins a `set` that follows can lend on; dropped otherwise. */
+	readonly #parked = new Map<string, Lender>();
 	readonly #rows = new Map<number, LentRow>();
 	readonly #blocks = new Map<number, Map<string, LentBlock>>();
 	readonly #listeners = new Set<() => void>();
+	/** Highest {@link Lender.seq} of each provider whose first successful listing has adopted its rows. */
+	readonly #reconciled = new Map<string, number>();
+	#seq = 0;
 	#closed = false;
 
-	/** Lend `source`'s logins to `provider`, replacing its previous source. */
+	/**
+	 * Lend `source`'s logins to `provider`, replacing its previous source. The logins the
+	 * previous source lent stay in the pool until the new source's first successful listing
+	 * reconciles them: session setup withdraws a provider's source and lends it again back to
+	 * back, and the pool would otherwise have no login for the provider until that listing
+	 * answers.
+	 */
 	set(provider: string, source: CredentialSource): void {
 		if (this.#closed) return;
-		const dropped = this.#drop(provider);
+		const previous = this.#parked.get(provider) ?? this.#lenders.get(provider);
+		this.#parked.delete(provider);
+		if (previous) this.#stop(previous);
 		const lender: Lender = {
 			provider,
 			source,
 			abort: new AbortController(),
-			rows: new Map(),
+			rows: previous?.rows ?? new Map(),
+			adopted: new Set(previous?.rows.keys() ?? []),
+			seq: ++this.#seq,
 			timer: undefined,
 			listing: undefined,
 		};
 		this.#lenders.set(provider, lender);
 		lender.timer = setInterval(() => void this.#list(lender), source.pollMs ?? DEFAULT_POLL_MS);
 		lender.timer.unref();
-		if (dropped) this.#emit();
 		void this.#list(lender);
 	}
 
-	/** Withdraw `provider`'s source and the logins it lent. */
+	/**
+	 * Withdraw `provider`'s source. Its logins go at the end of this turn, so a `set` that
+	 * follows synchronously lends them on and the pool never sees the provider without them.
+	 */
 	remove(provider: string): void {
-		if (this.#drop(provider)) this.#emit();
+		const lender = this.#lenders.get(provider);
+		if (!lender) return;
+		this.#lenders.delete(provider);
+		this.#stop(lender);
+		this.#parked.set(provider, lender);
+		queueMicrotask(() => {
+			if (this.#parked.get(provider) !== lender) return;
+			this.#parked.delete(provider);
+			if (this.#forget(lender)) this.#emit();
+		});
 	}
 
 	/** Re-list every source now; resolves once each listing settled. */
@@ -174,10 +210,7 @@ export class CredentialSources {
 	/** Stop every source; the logins stay readable but never change again. */
 	close(): void {
 		this.#closed = true;
-		for (const lender of this.#lenders.values()) {
-			clearInterval(lender.timer);
-			lender.abort.abort();
-		}
+		for (const lender of this.#lenders.values()) this.#stop(lender);
 		this.#listeners.clear();
 	}
 
@@ -249,25 +282,60 @@ export class CredentialSources {
 		signal?: AbortSignal,
 	): Promise<OAuthCredentials> {
 		const row = this.#rows.get(id);
-		const lender = row && this.#lenders.get(row.provider);
+		let lender = row && this.#lenders.get(row.provider);
 		if (!row || !lender || row.provider !== provider) throw unavailable(provider, "it is no longer lent");
-		let fetched: SourcedOAuthCredential | null;
-		try {
-			fetched = await lender.source.fetch(row.key, signal);
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			throw unavailable(provider, `its source failed: ${String(error)}`, error);
+		// Whether a lender registered after `of` has listed successfully, which ends `of`'s say over the provider's logins.
+		const superseded = (of: Lender): boolean => (this.#reconciled.get(row.provider) ?? 0) > of.seq;
+		const ask = async (of: Lender): Promise<SourcedOAuthCredential | null> => {
+			try {
+				return await of.source.fetch(row.key, signal);
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				throw unavailable(provider, `its source failed: ${String(error)}`, error);
+			}
+		};
+		const current = () => {
+			const live = this.#rows.get(id);
+			return { live, successor: live && this.#lenders.get(row.provider) };
+		};
+		let fetched = await ask(lender);
+		// A source replaced while this refresh waited speaks for the login only until a later lender's first
+		// successful listing; after that the provider's current lender answers instead, whatever the replaced
+		// source's answer carried. The same source object lent again in the same turn is not a replacement.
+		let { live, successor } = current();
+		if (successor && successor !== lender && successor.source !== lender.source && superseded(lender)) {
+			fetched = await ask(successor);
+			lender = successor;
+			({ live, successor } = current());
+			if (successor && successor !== lender && successor.source !== lender.source && superseded(lender)) {
+				throw unavailable(provider, "its source was replaced while this refresh waited");
+			}
 		}
 		if (fetched === null) {
-			if (lender.rows.get(row.key) === row) {
+			// A source replaced while this refresh waited no longer speaks for the provider's logins:
+			// its successor's own listing decides whether the login stays.
+			if (this.#lenders.get(row.provider) === lender && lender.rows.get(row.key) === row) {
 				lender.rows.delete(row.key);
 				this.#rows.delete(id);
 				this.#emit();
 			}
 			throw unavailable(provider, "its source no longer lends it");
 		}
+		// Until a later listing, and for the same source object lent again in the same turn, the answer is
+		// compared by access alone: the same token under a later expiry is still the login this refresh
+		// attempted, a forced caller hands an `expires: 0` copy of it, and a listing that already lent
+		// the token this answer carries leaves nothing to refuse either.
 		const credential = lend(fetched);
 		if (!credential) throw unavailable(provider, "its source returned no usable token");
+		if (
+			live &&
+			successor &&
+			successor !== lender &&
+			live.credential.access !== attempted.access &&
+			live.credential.access !== credential.access
+		) {
+			throw unavailable(provider, "its source was replaced while this refresh waited");
+		}
 		if (credential.access === attempted.access) throw unavailable(provider, "its source holds no newer token");
 		if (credential.expires <= Date.now()) throw unavailable(provider, "its source's token has expired");
 		return credential;
@@ -350,13 +418,14 @@ export class CredentialSources {
 		return listed;
 	}
 
-	/** Stop `provider`'s source and forget its logins; true when any were lent. Blocks outlive it by id. */
-	#drop(provider: string): boolean {
-		const lender = this.#lenders.get(provider);
-		if (!lender) return false;
-		this.#lenders.delete(provider);
+	/** Stop `lender`'s polling and any listing in flight. */
+	#stop(lender: Lender): void {
 		clearInterval(lender.timer);
 		lender.abort.abort();
+	}
+
+	/** Forget `lender`'s logins; true when any were lent. Blocks outlive them by id. */
+	#forget(lender: Lender): boolean {
 		for (const row of lender.rows.values()) this.#rows.delete(row.id);
 		return lender.rows.size > 0;
 	}
@@ -376,7 +445,9 @@ export class CredentialSources {
 				}
 				return;
 			}
-			if (this.#lenders.get(lender.provider) === lender && this.#merge(lender, listed)) this.#emit();
+			if (this.#lenders.get(lender.provider) !== lender) return;
+			this.#reconciled.set(lender.provider, Math.max(this.#reconciled.get(lender.provider) ?? 0, lender.seq));
+			if (this.#merge(lender, listed)) this.#emit();
 		})().finally(() => {
 			lender.listing = undefined;
 		});
@@ -385,6 +456,9 @@ export class CredentialSources {
 
 	/** Adopt a listing into `lender`'s rows; true when anything the pool sees changed. */
 	#merge(lender: Lender, listed: readonly SourcedCredential[]): boolean {
+		// Logins taken over from the predecessor end with this, the lender's first successful listing.
+		const adopted = lender.adopted;
+		lender.adopted = new Set();
 		const seen = new Set<string>();
 		let changed = false;
 		for (const entry of listed) {
@@ -411,8 +485,12 @@ export class CredentialSources {
 				changed = true;
 				continue;
 			}
-			// A listing that raced a refetch may carry the older token; keep the later one.
-			if (credential.expires >= row.credential.expires && !authCredentialEquals(row.credential, credential)) {
+			// A listing that raced a refetch may carry the older token; keep the later one. The token a
+			// taken-over login still holds is the predecessor's, so this listing replaces it whatever its expiry.
+			if (
+				(adopted.has(entry.key) || credential.expires >= row.credential.expires) &&
+				!authCredentialEquals(row.credential, credential)
+			) {
 				row.credential = credential;
 				changed = true;
 			}
