@@ -72,8 +72,9 @@ import {
 	createInputOccurrence,
 	type InputOccurrence,
 	inputJournal,
-	inputOccurrences,
 	removeInputOccurrences,
+	takeInputOccurrences,
+	undeliveredCheck,
 } from "./input-occurrences";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -793,7 +794,7 @@ export function agentLoop(
 		try {
 			const newMessages: AgentMessage[] = [...prompts];
 			const initial = [...prompts];
-			const occurrences = inputOccurrences(prompts);
+			const occurrences = takeInputOccurrences(prompts);
 			bindInputOccurrences(initial, occurrences);
 			const journal = inputJournal(stream);
 			for (const [index, occurrence] of occurrences.entries()) journal.set(index, occurrence);
@@ -1460,8 +1461,12 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: InputOccurrence[] = [];
 	let liveDeferred: InputOccurrence[] = [];
+	// The message-level callback cannot tell a prompt from a queued copy of the same message.
+	const exactUndelivered = undeliveredCheck(config.isUndeliveredQueuedMessage);
 	const undelivered = (occurrence: InputOccurrence): boolean =>
-		occurrence.disposition === "pending" && !!config.isUndeliveredQueuedMessage?.(occurrence.message);
+		exactUndelivered
+			? exactUndelivered(occurrence)
+			: occurrence.disposition === "pending" && !!config.isUndeliveredQueuedMessage?.(occurrence.message);
 	const endAbortedBeforeModel = async (messages: InputOccurrence[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		preparation?.end("aborted", messages.length);
@@ -1484,7 +1489,7 @@ async function runLoopBody(
 		return true;
 	};
 	try {
-		let messagesToEmit = [...inputOccurrences(initialMessages)];
+		let messagesToEmit = [...takeInputOccurrences(initialMessages)];
 		if (isDeadlineExceeded(config.deadline)) {
 			emitInputMessages(stream, messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -1496,7 +1501,7 @@ async function runLoopBody(
 		try {
 			pendingMessages = signal?.aborted
 				? []
-				: [...inputOccurrences((await config.getSteeringMessages?.(signal)) || [])];
+				: [...takeInputOccurrences((await config.getSteeringMessages?.(signal)) || [])];
 			deliveryLaps.lap("steeringMs");
 		} catch (error) {
 			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
@@ -1800,8 +1805,8 @@ async function runLoopBody(
 				} finally {
 					const channel = preparedProviderCall.liveSteering;
 					if (channel) {
-						liveAccepted.push(...inputOccurrences(channel.accepted));
-						liveDeferred.push(...inputOccurrences(channel.deferred));
+						liveAccepted.push(...takeInputOccurrences(channel.accepted));
+						liveDeferred.push(...takeInputOccurrences(channel.deferred));
 					}
 				}
 				if (recovered) {
@@ -2091,14 +2096,14 @@ async function runLoopBody(
 					const steeringLaps = new Laps();
 					const steering = signal?.aborted
 						? []
-						: [...live, ...inputOccurrences((await config.getSteeringMessages?.(signal)) || [])];
+						: [...live, ...takeInputOccurrences((await config.getSteeringMessages?.(signal)) || [])];
 					steeringLaps.lap("steeringMs");
 					if (steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
 						const asides = signal?.aborted
 							? []
-							: inputOccurrences(resolveAsides(await config.getAsideMessages?.("work")));
+							: takeInputOccurrences(resolveAsides(await config.getAsideMessages?.("work")));
 						steeringLaps.lap("asidesMs");
 						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
 					} else {
@@ -2130,17 +2135,17 @@ async function runLoopBody(
 			// this poll it would strand in the queue until the next manual prompt.
 			const lateSteering = signal?.aborted
 				? []
-				: inputOccurrences((await config.getSteeringMessages?.(signal)) || []);
+				: takeInputOccurrences((await config.getSteeringMessages?.(signal)) || []);
 			yieldLaps.lap("steeringMs");
 			const asideMessages = signal?.aborted
 				? []
-				: inputOccurrences(resolveAsides(await config.getAsideMessages?.("stop")));
+				: takeInputOccurrences(resolveAsides(await config.getAsideMessages?.("stop")));
 			yieldLaps.lap("asidesMs");
 			let followUpMessages: readonly InputOccurrence[];
 			try {
 				followUpMessages = signal?.aborted
 					? []
-					: inputOccurrences((await config.getFollowUpMessages?.(signal)) || []);
+					: takeInputOccurrences((await config.getFollowUpMessages?.(signal)) || []);
 			} catch (error) {
 				discardAsides(
 					asideMessages.map(occurrence => occurrence.message),

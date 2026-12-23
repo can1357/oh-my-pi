@@ -4,8 +4,9 @@
 
 ### Fixed
 
-- A throwing `queuedMessageGate.release` no longer loses input or changes a run's outcome, and resetting an agent keeps taken input hidden until its owning run records it or releases its claim.
-- Withdrawing queued input or aborting a run no longer drops an earlier recorded copy of the same message from the run's final `agent_end` messages, and input taken back with `withdrawUndeliveredQueuedMessages` is no longer recorded when another run also took the same message.
+- A throwing `queuedMessageGate.release` no longer loses input or changes a run's outcome, and resetting an agent keeps taken input hidden until its owning run records it or releases its claim ([#24076](https://github.com/can1357/oh-my-pi/pull/24076) by [@sjawhar](https://github.com/sjawhar)).
+- Withdrawing queued input or aborting a run no longer drops an earlier recorded copy of the same message from the run's final `agent_end` messages, and a prompt aborted before its model call is no longer dropped when queued steering took the same message object ([#24076](https://github.com/can1357/oh-my-pi/pull/24076) by [@sjawhar](https://github.com/sjawhar)).
+- After `reset()` without `abort()`, a replaced run no longer keeps taking queued messages once the agent has stopped following its events, and a take it had already started puts its messages back ([#24076](https://github.com/can1357/oh-my-pi/pull/24076) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.11] - 2026-12-23
 

@@ -9,6 +9,7 @@ const batches = new WeakMap<readonly AgentMessage[], readonly InputOccurrence[]>
 const inputEvents = new WeakMap<AgentEvent, InputOccurrence>();
 const terminalEvents = new WeakMap<AgentEvent, ReadonlyMap<number, InputOccurrence>>();
 const journals = new WeakMap<object, Map<number, InputOccurrence>>();
+const undeliveredChecks = new WeakMap<(message: AgentMessage) => boolean, (occurrence: InputOccurrence) => boolean>();
 
 export function createInputOccurrence(message: AgentMessage): InputOccurrence {
 	return { message, disposition: "pending" };
@@ -18,14 +19,36 @@ export function bindInputOccurrences(messages: readonly AgentMessage[], occurren
 	batches.set(messages, occurrences);
 }
 
-export function inputOccurrences(messages: readonly AgentMessage[]): readonly InputOccurrence[] {
+/** Hands a batch's provenance over once: an array a host keeps and reuses later starts fresh occurrences. */
+export function takeInputOccurrences(messages: readonly AgentMessage[]): readonly InputOccurrence[] {
+	const occurrences = batches.get(messages);
+	if (!occurrences) return messages.map(message => createInputOccurrence(message));
+	batches.delete(messages);
+	return occurrences;
+}
+
+export function peekInputOccurrences(messages: readonly AgentMessage[]): readonly InputOccurrence[] {
 	return batches.get(messages) ?? messages.map(message => createInputOccurrence(message));
 }
 
-export function appendInputOccurrences(target: AgentMessage[], source: readonly AgentMessage[]): void {
-	const existing = [...inputOccurrences(target), ...inputOccurrences(source)];
-	target.push(...source);
+export function appendInputOccurrences(target: AgentMessage[], occurrences: readonly InputOccurrence[]): void {
+	const existing = [...takeInputOccurrences(target), ...occurrences];
+	target.push(...occurrences.map(occurrence => occurrence.message));
 	batches.set(target, existing);
+}
+
+/** Lets the loop ask an agent about one exact acquisition behind its message-level `isUndeliveredQueuedMessage`. */
+export function bindUndeliveredCheck(
+	callback: (message: AgentMessage) => boolean,
+	check: (occurrence: InputOccurrence) => boolean,
+): void {
+	undeliveredChecks.set(callback, check);
+}
+
+export function undeliveredCheck(
+	callback: ((message: AgentMessage) => boolean) | undefined,
+): ((occurrence: InputOccurrence) => boolean) | undefined {
+	return callback && undeliveredChecks.get(callback);
 }
 
 export function inputJournal(owner: object): Map<number, InputOccurrence> {

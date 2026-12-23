@@ -46,10 +46,12 @@ import {
 } from "./agent-loop";
 import {
 	bindInputOccurrences,
+	bindUndeliveredCheck,
 	createInputOccurrence,
 	type InputOccurrence,
 	inputEventOccurrence,
-	inputOccurrences,
+	peekInputOccurrences,
+	takeInputOccurrences,
 	terminalOccurrence,
 } from "./input-occurrences";
 import { agentPauseGate } from "./pause";
@@ -1292,7 +1294,6 @@ export class Agent {
 		const prepare = this.prepareQueuedMessages;
 		if (messages.length === 0) return messages;
 		const occurrences = messages.map(message => createInputOccurrence(message));
-		bindInputOccurrences(messages, occurrences);
 		if (!prepare) {
 			this.#queuedMessageDeliveries.add({
 				queue,
@@ -1304,6 +1305,7 @@ export class Agent {
 				additional: [],
 			});
 			this.#emitQueueChanged();
+			bindInputOccurrences(messages, occurrences);
 			return messages;
 		}
 
@@ -1334,7 +1336,12 @@ export class Agent {
 				additional: context,
 			});
 			this.#emitQueueChanged();
-			if (!additional?.length) return messages;
+			// Provenance rides only on the array handed to the loop, which takes it once; an array
+			// the loop never receives must not keep it, since the host may hold on to `messages`.
+			if (!additional?.length) {
+				bindInputOccurrences(messages, occurrences);
+				return messages;
+			}
 			const prepared = [...messages, ...additional];
 			bindInputOccurrences(prepared, [...occurrences, ...context]);
 			return prepared;
@@ -1428,7 +1435,7 @@ export class Agent {
 
 	/** Move steering the run's live steering took out of its queue-delivery records into {@link #liveSteered}. */
 	#adoptLiveSteering(taken: readonly AgentMessage[], controller: AbortController): void {
-		const remaining = [...inputOccurrences(taken)];
+		const remaining = [...peekInputOccurrences(taken)];
 		let adopted = false;
 		for (const delivery of this.#queuedMessageDeliveries) {
 			if (!this.#matchesQueuedMessageOwner(delivery, controller)) continue;
@@ -1895,6 +1902,23 @@ export class Agent {
 		return false;
 	}
 
+	#holdsUndeliveredOccurrence(occurrence: InputOccurrence, controller: AbortController): boolean {
+		for (const entry of this.#liveSteered) {
+			if (
+				this.#matchesQueuedMessageOwner(entry, controller) &&
+				(entry.occurrence === occurrence || entry.additional?.includes(occurrence))
+			) {
+				return true;
+			}
+		}
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if (!this.#matchesQueuedMessageOwner(delivery, controller)) continue;
+			if (delivery.additional.includes(occurrence)) return true;
+			if (delivery.occurrences.indexOf(occurrence, delivery.next) >= 0) return true;
+		}
+		return false;
+	}
+
 	/** Dequeued messages not yet in the transcript: steering a provider took into its
 	 *  in-flight response via live steering ({@link peekLiveSteeredMessages}), and messages
 	 *  on their way into the next request ({@link peekDeliveringMessages}). Aborting the run
@@ -2241,7 +2265,12 @@ export class Agent {
 					dequeueSignal,
 					continuationAbortController,
 				);
-				if (this.#abortController !== continuationAbortController) return;
+				// The `finally` below releases a batch this run no longer delivers; its provenance must
+				// not stay on an array the host may hold.
+				if (this.#abortController !== continuationAbortController) {
+					takeInputOccurrences(queuedSteering);
+					return;
+				}
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
 					return;
@@ -2252,7 +2281,10 @@ export class Agent {
 					dequeueSignal,
 					continuationAbortController,
 				);
-				if (this.#abortController !== continuationAbortController) return;
+				if (this.#abortController !== continuationAbortController) {
+					takeInputOccurrences(queuedFollowUp);
+					return;
+				}
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(queuedFollowUp, undefined, signal, true);
 					return;
@@ -2432,6 +2464,23 @@ export class Agent {
 		let firstRequestEffort = options?.firstRequestEffort;
 		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
 		const agent = this;
+		// The producer keeps running after the consumer below stops reading it, and nothing would
+		// record or restore input it took from then on: it takes nothing new, and settles a take
+		// already in flight.
+		let consumerDone = false;
+		const takeForRun = async (queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> => {
+			if (consumerDone) return [];
+			const messages = await this.#dequeueAfterHooks(queue, signal, loopAbortController);
+			if (!consumerDone || messages.length === 0) return messages;
+			takeInputOccurrences(messages);
+			this.#restoreUndeliveredQueuedMessages(loopAbortController);
+			return [];
+		};
+		const isUndeliveredQueuedMessage = (message: AgentMessage) =>
+			this.#isUndeliveredQueuedMessage(message, loopAbortController);
+		bindUndeliveredCheck(isUndeliveredQueuedMessage, occurrence =>
+			this.#holdsUndeliveredOccurrence(occurrence, loopAbortController),
+		);
 		const config: AgentLoopConfig = {
 			...this.conversationStreamOptions(),
 			model,
@@ -2556,9 +2605,9 @@ export class Agent {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
-				return this.#dequeueAfterHooks("steering", signal ?? loopSignal, loopAbortController);
+				return takeForRun("steering", signal ?? loopSignal);
 			},
-			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message, loopAbortController),
+			isUndeliveredQueuedMessage,
 			hasSteeringMessages: () =>
 				steeringQueueState(
 					this.#steeringQueue,
@@ -2571,7 +2620,7 @@ export class Agent {
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,
-			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal, loopAbortController),
+			getFollowUpMessages: signal => takeForRun("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
@@ -2813,6 +2862,7 @@ export class Agent {
 			}
 		} finally {
 			this.#isPaused = false;
+			consumerDone = true;
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
 			resolveRun?.();
 			if (this.#detachController === detachController) this.#detachController = undefined;

@@ -9,7 +9,7 @@
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import { appendInputOccurrences } from "./input-occurrences";
+import { appendInputOccurrences, takeInputOccurrences } from "./input-occurrences";
 import type { AgentMessage } from "./types";
 
 /** Steering-queue access for one provider call, supplied by the agent loop. */
@@ -60,6 +60,8 @@ export class LiveSteeringChannel implements LiveSteering {
 			return undefined;
 		}
 		if (messages.length === 0) return undefined;
+		// Provenance leaves the batch array before host code (`toProvider`) can keep that array.
+		const occurrences = takeInputOccurrences(messages);
 		let providerMessages: UserMessage[] | undefined;
 		try {
 			providerMessages = await this.#queue.toProvider(messages, signal);
@@ -69,7 +71,7 @@ export class LiveSteeringChannel implements LiveSteering {
 			});
 		}
 		if (!providerMessages) {
-			appendInputOccurrences(this.deferred, messages);
+			appendInputOccurrences(this.deferred, occurrences);
 			return undefined;
 		}
 		let settled = false;
@@ -78,12 +80,12 @@ export class LiveSteeringChannel implements LiveSteering {
 			accept: () => {
 				if (settled) return;
 				settled = true;
-				appendInputOccurrences(this.accepted, messages);
+				appendInputOccurrences(this.accepted, occurrences);
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
-				appendInputOccurrences(this.deferred, messages);
+				appendInputOccurrences(this.deferred, occurrences);
 			},
 		};
 	}
