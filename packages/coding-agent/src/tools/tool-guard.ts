@@ -34,7 +34,6 @@ import {
 	prompt,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
-import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import type { Settings } from "../config/settings";
 import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import type { JsonValue as SecretJson } from "../secrets/obfuscator";
@@ -53,7 +52,6 @@ import { type AskConsent, maskAskConsent } from "./details/ask";
 import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
-import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { parseHtmlForm } from "./html-form/parse";
 import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
 import { splitTopLevelSemicolons } from "./read";
@@ -320,7 +318,7 @@ export interface ToolGuardHost extends ToolGuardAgent {
  * Every `bash` call is judged, a line of tool commands included: its persistent shell can redefine any name the
  * command uses (a function, an alias, `PATH`), run a trap before each
  * command, and carry environment and git config the guard cannot see, so no command text is safe on its own. A
- * built-in write is skipped only when every target it names stays in the session; one that names none (an image
+ * built-in write is skipped only when every path it names is plain ({@link isPlainPath}) and stays in the session; one that names none (an image
  * request to a provider, a notebook) is judged. An extension's write is always judged: its `approvalCacheTargets` are
  * approval-cache keys, no proof that its `execute()` touches nothing else.
  */
@@ -334,7 +332,10 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	const writes = call.tier === "write" || (call.tier === "read" && inTable(FILE_WRITE_TOOLS, call.toolName));
 	if (writes && !call.extension) {
 		const targets = call.targets ?? [];
-		return targets.length === 0 || [...targets, ...(call.paths ?? [])].some(target => !staysInside(target, cwd));
+		// The spelling is checked as written: a cache key is already resolved, one tool's way.
+		const written = call.paths ?? [];
+		if (targets.length === 0 || written.length === 0 || !written.every(isPlainPath)) return true;
+		return [...targets, ...written].some(target => !staysInside(target, cwd));
 	}
 	return true;
 }
@@ -369,41 +370,42 @@ function followsDanglingLink(file: string): boolean {
 	}
 }
 
-/** `target` without the `[path#TAG]` headers around it: `write` unwraps one when it reads the path and one when it resolves it. */
-function unwrapHeaders(target: string): string {
-	for (;;) {
-		const inner = unwrapHashlineHeaderPath(target);
-		if (inner === target) return target;
-		target = inner;
-	}
-}
+/**
+ * One name in a path no tool rewrites: letters, digits, spaces and common punctuation, not ending in a dot or space.
+ * `:` (schemes, archive members, database rows), `%`, `~`, `?`, `*`, `\` and any other character are left out.
+ */
+const PLAIN_NAME = /^[\p{L}\p{M}\p{N} _.,+=()[\]{}@#$&!'^-]*[\p{L}\p{M}\p{N}_,+=()[\]{}@#$&!'^-]$/u;
 
-/** Whether the file a write to `name` changes lies inside `cwd` once symlinks are followed. */
-function fileStaysInside(name: string, cwd: string): boolean {
-	let file = resolveToCwd(name, cwd);
-	// An absolute path keeps its `..`, which the system follows from where a link before it leads.
-	if (file.split(/[\\/]/).includes("..")) {
-		file = path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+/**
+ * Whether every tool resolves `written` to the file it plainly names: a relative or absolute path of
+ * {@link PLAIN_NAME}s, or the session's own `local://` URL of them. `write` and `edit` each expand paths in their own
+ * way (`file://`, percent escapes, `~`, a leading `@` or `:`, `[path#TAG]` headers, a URL behind a path, `..` after a
+ * link), so a path that any of them could take for something else is never plain.
+ */
+function isPlainPath(written: string): boolean {
+	const url = SESSION_URL.test(written);
+	let names = url ? written.replace(SESSION_URL, "") : written;
+	if (!url) {
+		if (/^[[@ ]/.test(names)) return false;
+		if (process.platform === "win32") {
+			// Only a drive path is absolute for every tool: `/c/x` is a drive to some and a folder to others.
+			if (/^[\\/]/.test(names)) return false;
+			names = names.replace(/^[a-z]:[\\/]/i, "").replaceAll("\\", "/");
+		}
 	}
-	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
+	// A path of no name (`/`, `.`) is the whole working directory, or another one to some tools.
+	const named = names.split("/").filter(name => name !== "" && name !== ".");
+	return named.length > 0 && named.every(name => PLAIN_NAME.test(name));
 }
 
 /**
  * Whether a write to `target` stays in the session: a {@link SESSION_URL}, or a file inside `cwd` once symlinks
- * are followed, through the deepest existing ancestor for a file not yet there. A write through a dangling symlink and
- * any other URL (`https://`, `ssh://`, `conflict://` behind a path) are judged. Which split of `a.zip:b.db:c` is the
- * archive or database depends on the files that exist, so every container the path could name must stay inside too.
+ * are followed, through the deepest existing ancestor for a file not yet there, and through no dangling symlink.
  */
 function staysInside(target: string, cwd: string): boolean {
-	const name = InternalUrlRouter.instance().normalize(unwrapHeaders(target));
-	if (SESSION_URL.test(name)) return true;
-	if (name.replace(/^file:\/\//i, "").includes("://")) return false;
-	const files = [
-		name,
-		...parseArchivePathCandidates(name).map(candidate => candidate.archivePath),
-		...parseSqlitePathCandidates(name).map(candidate => candidate.sqlitePath),
-	];
-	return files.every(file => fileStaysInside(file, cwd));
+	if (SESSION_URL.test(target)) return true;
+	const file = resolveToCwd(target, cwd);
+	return pathIsWithin(cwd, file, { throughMissing: true }) && !followsDanglingLink(file);
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */

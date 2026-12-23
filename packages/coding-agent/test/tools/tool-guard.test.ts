@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn, vi } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -37,6 +38,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { ASK_CONSENT_ENTRY, type AskConsent } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { EditMode } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import { RewindTool } from "@oh-my-pi/pi-coding-agent/tools/checkpoint";
 import {
@@ -1007,7 +1009,7 @@ describe("tool guard", () => {
 			expect(await judged(editor, { path: `[${file}]`, old_string: "a", new_string: "b" })).toBe(true);
 
 			fs.writeFileSync(path.join(cwd, "own.sqlite"), "");
-			for (const target of ["own.sqlite:users:1", "own.zip:dir/a.txt", "[src/a.ts#1A2B]", "local://own.zip:a.txt"]) {
+			for (const target of ["src/a.ts", "app/[id]/page.tsx", `${cwd}/own.sqlite`, "local://own.zip"]) {
 				expect(await judged(writer, { path: target, content: "" })).toBe(false);
 			}
 		} finally {
@@ -1015,18 +1017,141 @@ describe("tool guard", () => {
 		}
 	});
 
+	it("judges every spelling through which write or edit really changes a file outside", async () => {
+		const outside = TempDir.createSync("@omp-tool-guard-outside-");
+		const out = outside.path();
+		const up = `../${path.basename(out)}`;
+		vi.spyOn(os, "homedir").mockReturnValue(out);
+		const allows = fakeJudge({ routine: 1 }, 0);
+		const { guard, settings } = guardWith(allows);
+		using db = new Database(":memory:");
+		db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+		db.run("INSERT INTO t VALUES (1, 'alpha')");
+		const database = db.serialize();
+		const reset = () => {
+			for (const dir of [out, cwd]) {
+				for (const name of fs.readdirSync(dir)) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+			}
+			fs.mkdirSync(path.join(out, "sub"));
+			fs.writeFileSync(path.join(out, "a.txt"), "alpha\n");
+			fs.writeFileSync(path.join(cwd, "in.txt"), "alpha\n");
+			fs.writeFileSync(path.join(out, "d.sqlite"), database);
+			for (const name of ["sub", "d.sqlite", "a.txt"]) fs.symlinkSync(path.join(out, name), path.join(cwd, name));
+			fs.symlinkSync(path.join(out, "new.zip"), path.join(cwd, "b.zip"));
+		};
+		const contents = (dir: string) =>
+			fs
+				.readdirSync(dir, { recursive: true, withFileTypes: true })
+				.filter(entry => entry.isFile())
+				.map(entry => {
+					const file = path.join(entry.parentPath, entry.name);
+					return `${file} ${Bun.hash(fs.readFileSync(file))}`;
+				})
+				.sort();
+		const outsidePaths = [
+			"~/a.txt",
+			"~a.txt",
+			"@~/a.txt",
+			":~/a.txt",
+			`${up}/a.txt`,
+			`:${up}/a.txt`,
+			`${out}/a.txt`,
+			`[${out}/a.txt]`,
+			`[${out}/a.txt#1A2B]`,
+			"a.txt",
+			"sub/../a.txt",
+			`${cwd}/sub/../a.txt`,
+			`file://${out}/a.txt`,
+			`FILE://${out}/a.txt`,
+			`file://${out}%2Fa.txt`,
+			`file:///${encodeURIComponent(out.slice(1))}/a.txt`,
+			"file://~/a.txt",
+			"FILE://~/a.txt",
+			"file://%7E/a.txt",
+			`file://${up}/a.txt`,
+			`file://${up.replaceAll(".", "%2e")}/a.txt`,
+			`[file://~/a.txt]`,
+			`${out}/local://../a.txt`,
+			`${out}/x/local://../../a.txt`,
+			`${out}/a.txt:conflict://1`,
+			"d.sqlite:t:1",
+			"d.sqlite:t",
+			`${out}/d.sqlite:t:1`,
+			"b.zip:m.txt",
+			`${out}/c.zip:m.txt`,
+			"~/c.zip:m.txt",
+			"file://~/c.zip:m.txt",
+		];
+		const patch = (...lines: string[]) => ({ input: ["*** Begin Patch", ...lines, "*** End Patch"].join("\n") });
+		const calls: Record<string, (name: string) => { mode?: EditMode; args: Record<string, unknown> }> = {
+			write: name => ({ args: { path: name, content: name.includes(":t") ? '{"v":"beta"}' : "beta\n" } }),
+			replace: name => ({ mode: "replace", args: { path: name, old_string: "alpha", new_string: "beta" } }),
+			update: name => ({ mode: "apply_patch", args: patch(`*** Update File: ${name}`, "@@", "-alpha", "+beta") }),
+			add: name => ({
+				mode: "apply_patch",
+				args: patch(`*** Add File: ${name.replace("a.txt", "n.txt")}`, "+beta"),
+			}),
+			rename: name => ({
+				mode: "patch",
+				args: {
+					path: "in.txt",
+					edits: [{ op: "update", rename: name.replace("a.txt", "n.txt"), diff: "@@\n-alpha\n+beta" }],
+				},
+			}),
+			delete: name => ({ mode: "apply_patch", args: patch(`*** Delete File: ${name}`) }),
+			move: name => ({
+				mode: "apply_patch",
+				args: patch(
+					"*** Update File: in.txt",
+					`*** Move to: ${name.replace("a.txt", "n.txt")}`,
+					"@@",
+					"-alpha",
+					"+beta",
+				),
+			}),
+		};
+		const missed: string[] = [];
+		const changed: Record<string, string[]> = {};
+		try {
+			for (const [kind, call] of Object.entries(calls)) {
+				changed[kind] = [];
+				for (const name of outsidePaths) {
+					reset();
+					const { mode, args } = call(name);
+					const session = toolSession(cwd, { settings });
+					const built = (mode ? new EditTool(session, mode) : new WriteTool(session)) as AgentTool;
+					const asked = allows.requests.length;
+					await guard.check(built, args, "write");
+					const judged = allows.requests.length > asked;
+					const before = contents(out);
+					await built.execute("call", args).catch(() => {});
+					if (Bun.deepEquals(before, contents(out))) continue;
+					changed[kind].push(name);
+					if (!judged) missed.push(`${kind} ${name}`);
+				}
+			}
+		} finally {
+			outside.removeSync();
+		}
+		expect(missed).toEqual([]);
+		// The table proves something only where the tools do reach the file.
+		for (const name of ["~/a.txt", `${up}/a.txt`, `${out}/a.txt`]) {
+			for (const kind of Object.keys(calls)) expect(changed[kind]).toContain(name);
+		}
+		expect(changed.write).toEqual(expect.arrayContaining(["d.sqlite:t:1", `${out}/c.zip:m.txt`]));
+		for (const kind of Object.keys(calls).filter(kind => kind !== "write"))
+			expect(changed[kind]).toContain("file://~/a.txt");
+	});
+
 	it("judges a write to a URL other than the session's own", async () => {
 		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);
-		const remote = tool("publish", "write", args =>
-			args && typeof args === "object" && "url" in args && typeof args.url === "string" ? [args.url] : [],
-		);
 
-		await guard.check(remote, { url: "local://notes.md" }, "write");
+		await guard.check(write, { path: "local://notes.md" }, "write");
 		expect(judge.requests).toHaveLength(0);
 
-		await guard.check(remote, { url: "https://api.example/resource" }, "write");
-		await guard.check(remote, { url: "ssh://prod/etc/hosts" }, "write");
+		await guard.check(write, { path: "https://api.example/resource" }, "write");
+		await guard.check(write, { path: "ssh://prod/etc/hosts" }, "write");
 		expect(judge.requests).toHaveLength(2);
 	});
 
