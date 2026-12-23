@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
