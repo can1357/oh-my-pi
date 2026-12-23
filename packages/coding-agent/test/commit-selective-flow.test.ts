@@ -492,6 +492,8 @@ describe("selective commit flow", () => {
 		expect(await repo.git("ls-tree", "-r", "--format=%(objectmode) %(path)", "HEAD")).toBe(
 			"100644 .agents/skills/X/SKILL.md\n120000 a/skills/X\n",
 		);
+		// The target is stored in git's form, `/`-separated even where the OS reports `\`.
+		expect(await repo.git("cat-file", "blob", "HEAD:a/skills/X")).toBe("../../.agents/skills/X");
 		expect(await repo.git("fsck", "--no-progress")).toBe("");
 	});
 
@@ -660,6 +662,60 @@ describe("selective commit flow", () => {
 		if (tracksExecBit.trim() === "true") {
 			expect(modes).toEqual(expect.objectContaining({ "plain.txt": "100755", "run.sh": "100644" }));
 		}
+	});
+
+	it("keeps HEAD's file modes without core.fileMode, as git does on Windows", async () => {
+		const repo = await emptyRepo();
+		await repo.git("config", "core.fileMode", "false");
+		await repo.seed({ "run.sh": "#!/bin/sh\necho one\n", "plain.txt": "plain\n" });
+		await repo.git("update-index", "--chmod=+x", "run.sh");
+		await repo.git("commit", "-qm", "make run.sh executable");
+
+		// The worktree's executable bits disagree with HEAD on every path; git ignores them all.
+		await repo.write("Main", undefined, "run.sh", "#!/bin/sh\necho two\n");
+		await fs.chmod(repo.at("run.sh"), 0o644);
+		await repo.write("Main", undefined, "plain.txt", "plain\nmore\n");
+		await fs.chmod(repo.at("plain.txt"), 0o755);
+		await repo.write("Main", undefined, "new.sh", "#!/bin/sh\n");
+		await fs.chmod(repo.at("new.sh"), 0o755);
+		await repo.journal.flush();
+
+		const draft = await repo.draft();
+		expect(draft.summary()).not.toMatch(/mode \d+ →/);
+		await repo.commit(draft, "fix: text-only edits");
+
+		const oracleIndex = { GIT_INDEX_FILE: repo.at(".git/oracle-index") };
+		await git(repo.root, ["read-tree", "HEAD~1"], oracleIndex);
+		await git(repo.root, ["add", "-A"], oracleIndex);
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(await git(repo.root, ["write-tree"], oracleIndex));
+		expect(await repo.git("ls-tree", "HEAD")).toMatch(
+			/^100644 .*\tnew\.sh\n100644 .*\tplain\.txt\n100755 .*\trun\.sh\n$/,
+		);
+	});
+
+	it("keeps a link checked out as a plain file without core.symlinks, as git add does", async () => {
+		const repo = await emptyRepo();
+		await repo.git("config", "core.fileMode", "false");
+		await repo.git("config", "core.symlinks", "false");
+		await repo.seed({ "AGENTS.md": "# Agents\n" });
+		await Bun.write(repo.at(".git/link-target"), "AGENTS.md");
+		const target = (await repo.git("hash-object", "-w", ".git/link-target")).trim();
+		await repo.git("update-index", "--add", "--cacheinfo", `120000,${target},CLAUDE.md`);
+		await repo.git("commit", "-qm", "link CLAUDE.md");
+		await repo.git("checkout", "--", "CLAUDE.md");
+		expect((await fs.lstat(repo.at("CLAUDE.md"))).isFile()).toBe(true);
+
+		await repo.edit({ "CLAUDE.md": "docs/AGENTS.md" });
+		const draft = await repo.draft();
+		draft.take({ path: "CLAUDE.md" });
+		await repo.commit(draft, "docs: retargeted CLAUDE.md");
+
+		const oracleIndex = { GIT_INDEX_FILE: repo.at(".git/oracle-index") };
+		await git(repo.root, ["read-tree", "HEAD~1"], oracleIndex);
+		await git(repo.root, ["add", "-A"], oracleIndex);
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(await git(repo.root, ["write-tree"], oracleIndex));
+		expect(await repo.git("ls-tree", "HEAD", "CLAUDE.md")).toMatch(/^120000 /);
+		expect(await repo.git("cat-file", "-p", "HEAD:CLAUDE.md")).toBe("docs/AGENTS.md");
 	});
 
 	it("makes the first commit of a repository without commits", async () => {
@@ -1134,7 +1190,8 @@ describe("selective commit flow", () => {
 			const script = path.join(await tempDir("omp-clean-filter-"), "clean.sh");
 			// logo.bin stands in for a Git LFS file; wide.dat is not valid UTF-8 and its attribute turns CRLF into LF.
 			await Bun.write(script, "#!/bin/sh\nprintf 'pointer:'\ncat\n");
-			await repo.git("config", "filter.asset.clean", `sh ${script}`);
+			// Git runs the filter through `sh -c`, which would eat a Windows path's backslashes unquoted.
+			await repo.git("config", "filter.asset.clean", `sh '${script}'`);
 			await repo.git("config", "filter.asset.required", "true");
 			const wide = (text: string) => Buffer.concat([Buffer.from(text), Buffer.from([0xff])]);
 			await repo.seed({

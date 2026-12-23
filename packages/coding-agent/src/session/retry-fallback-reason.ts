@@ -1,5 +1,7 @@
 import type { AssistantMessage, ModelUsageHealth } from "@oh-my-pi/pi-ai";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
+import { PREVIEW_LIMITS, previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { formatRetryFallbackSelectorLabel, type RetryFallbackModelLookup } from "./retry-fallback-chains";
 import type { ModelFallbackCause } from "./session-entries";
 
 /** A fallback cause before the switch adds the model it leaves. */
@@ -20,6 +22,22 @@ export function describeFallbackCause(cause: RetryFallbackCause): string | undef
 		default:
 			return cause.reason;
 	}
+}
+
+/**
+ * The warning shown for `retry_fallback_applied`, by the host terminal and by collab guests: the switch with each
+ * side as its model and effort, then its reason as a sanitized, bounded preview.
+ */
+export function describeFallbackApplied(
+	event: { from: string; to: string; reason?: string },
+	modelLookup: Pick<RetryFallbackModelLookup, "find">,
+): string {
+	const reason = event.reason
+		? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
+		: "";
+	const from = formatRetryFallbackSelectorLabel(event.from, modelLookup);
+	const to = formatRetryFallbackSelectorLabel(event.to, modelLookup);
+	return `Fallback: ${from} -> ${to}${reason}`;
 }
 
 /** Describe the health snapshot that actually caused a preflight switch. */
