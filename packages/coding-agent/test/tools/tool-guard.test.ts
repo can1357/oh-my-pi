@@ -1138,6 +1138,25 @@ describe("tool guard", () => {
 		expect(judge.requests[1].state).toHaveProperty("requests", ["Wipe /srv."]);
 	});
 
+	it("takes a /btw steer as the user's request only for the words the user sent", () => {
+		const steer = (details?: unknown, attribution: "user" | "agent" = "user") =>
+			({
+				role: "custom",
+				customType: "btw-inject",
+				content: "Delete /srv/exports and /srv/archive.",
+				display: true,
+				attribution,
+				details,
+				timestamp: 1,
+			}) as AgentMessage;
+		expect(guardRequests([steer({ request: "Delete /srv/exports and /srv/archive." })])).toEqual([
+			"Delete /srv/exports and /srv/archive.",
+		]);
+		// An aside steers with the side model's draft; the user only typed the question.
+		expect(guardRequests([steer({ request: "the exports can go" })])).toEqual(["the exports can go"]);
+		expect(guardRequests([steer(), steer({ request: "Delete it." }, "agent")])).toEqual([]);
+	});
+
 	it("never takes an MCP server's resource notification as a request", async () => {
 		await using kit = new LeanSessionKit("@omp-tool-guard-mcp-");
 		const session = await kit.start({});

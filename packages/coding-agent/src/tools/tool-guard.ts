@@ -47,7 +47,7 @@ import { extractUriScheme } from "../internal-urls/parse";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import tooLongTemplate from "../prompts/tools/tool-guard-too-long.md" with { type: "text" };
-import { operatorTitleText, textFromContent } from "../session/messages";
+import { BTW_INJECT_MESSAGE_TYPE, operatorTitleText, textFromContent } from "../session/messages";
 import type { ParentRequest } from "../session/parent-request";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
 import type { AskConsent } from "./details/ask";
@@ -435,8 +435,16 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 	return message.role === "user";
 }
 
+/** What the user asked for in a steer a /btw side answer wrote; one that does not record it asks for nothing. */
+function btwSteerRequest(message: AgentMessage): string | undefined {
+	if (message.role !== "custom" || message.customType !== BTW_INJECT_MESSAGE_TYPE) return undefined;
+	if (message.attribution !== "user" || !isRecord(message.details)) return undefined;
+	const { request } = message.details;
+	return typeof request === "string" ? request : undefined;
+}
+
 /**
- * What the session asked for, oldest first: the user's own messages; in a session with none (a
+ * What the session asked for, oldest first: the user's own messages and the /btw steers the user sent; in a session with none (a
  * subagent), the assignment and step prompts its parent sent, and `parentRequests`, the bridge's records of the
  * parent's later messages. Harness-injected messages never count, nor steers sent into a subagent's run: its request
  * budget notice is one, and an extension can shape a message like a parent's.
@@ -444,7 +452,7 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
 function requestTexts(messages: readonly AgentMessage[], parentRequests: readonly ParentRequest[]): string[] {
 	const texts = messages.flatMap(message => {
 		if (userRole(message) && message.synthetic) return [];
-		const text = operatorTitleText(message);
+		const text = operatorTitleText(message) ?? btwSteerRequest(message);
 		return text ? [text] : [];
 	});
 	if (texts.length > 0) return texts;
