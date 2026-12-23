@@ -4600,19 +4600,21 @@ export class ModelRegistry {
 	 */
 	#withIdleAccounts(options: ModelManagerOptions<Api>): ModelManagerOptions<Api> {
 		const { providerId, cacheProviderId = providerId, fetchDynamicModels } = options;
-		if (!fetchDynamicModels || !refreshesOnUseOnly(providerId)) return options;
+		if (!fetchDynamicModels) return options;
 		return {
 			...options,
 			fetchDynamicModels: async signal => {
 				const listed = await fetchDynamicModels(signal);
-				if (!listed || this.authStorage.keys.source(providerId)?.kind !== "oauth") return listed;
+				if (!listed || !refreshesOnUseOnly(providerId)) return listed;
+				if (this.authStorage.keys.source(providerId)?.kind !== "oauth") return listed;
 				const now = Date.now();
 				const idle = getOAuthCredentialsForProvider(this.authStorage, providerId).filter(
 					credential => credential.expires <= now,
 				);
 				if (idle.length === 0) return listed;
 				const idleKeys = new Set(idle.map(oauthAccountKey));
-				const bundled = getBundledModelSlice(providerId);
+				// An empty static list replaces the bundled models.
+				const bundled = options.staticModels?.length === 0 ? [] : getBundledModelSlice(providerId);
 				const cache = readModelCache<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 				let kept: readonly Model<Api>[];
 				if (!options.dynamicModelsAuthoritative) {
@@ -6437,7 +6439,7 @@ export class ModelRegistry {
 			const providerBaseUrl = config.baseUrl ?? "";
 			const providerApi = resolveProviderApi(config);
 			const providerCompat = config.compat;
-			const managerOptions: ModelManagerOptions<Api> = {
+			const managerOptions = this.#withIdleAccounts({
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
@@ -6486,7 +6488,7 @@ export class ModelRegistry {
 					}
 					return results.map(toModelSpec);
 				},
-			};
+			});
 			this.#runtimeModelManagers.set(providerName, { options: managerOptions, sourceId: sourceId ?? "" });
 			// Discovery is driven by refreshRuntimeProviders() after the drain — not
 			// here, so registration has no network side effect and callers can await.

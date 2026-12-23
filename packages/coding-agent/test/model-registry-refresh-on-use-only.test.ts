@@ -388,6 +388,30 @@ test("discovery lists the live accounts and keeps the models of an idle one", as
 	expect(exchanges).toEqual([]);
 });
 
+test("fetchDynamicModels keeps the models of an idle account while another account is live", async () => {
+	const keys: (string | undefined)[] = [];
+	const fetchDynamicModels = async (key?: string) => {
+		keys.push(key);
+		return [row(key === "token-a" ? "only-a" : "only-b"), row("shared")];
+	};
+	await fx.auth.credentials.set("acme-on-use", [login("a", HOUR_MS), login("b", HOUR_MS)]);
+	const registry = openRegistry("acme-on-use", { ...STATIC, models: undefined, fetchDynamicModels }, notFound);
+	const listed = () => providerIds(registry, "acme-on-use").sort();
+	await registry.refreshProvider("acme-on-use", "online");
+	expect(listed()).toEqual(["only-a", "shared"]);
+
+	await fx.auth.credentials.set("acme-on-use", [login("a", -HOUR_MS), login("b", HOUR_MS)]);
+	await registry.refreshProvider("acme-on-use", "online");
+	expect(listed()).toEqual(["only-a", "only-b", "shared"]);
+
+	// With every account live again, the listing is the whole roster.
+	await fx.auth.credentials.set("acme-on-use", [login("b", HOUR_MS), login("a", HOUR_MS)]);
+	await registry.refreshProvider("acme-on-use", "online");
+	expect(listed()).toEqual(["only-b", "shared"]);
+	expect(keys).toEqual(["token-a", "token-b", "token-b"]);
+	expect(exchanges).toEqual([]);
+});
+
 test("a session restricted to an account pool gets only a live token of its own accounts", async () => {
 	await fx.auth.credentials.set("acme-on-use", [login("a", HOUR_MS), login("b", HOUR_MS)]);
 	const registry = openRegistry("acme-on-use", STATIC, notFound);
