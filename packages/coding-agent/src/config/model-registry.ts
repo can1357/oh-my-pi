@@ -42,7 +42,7 @@ import {
 	collapsedVariantAliasRevision,
 	reviewedCollapseTable,
 } from "@oh-my-pi/pi-catalog/compat/collapse";
-import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
+import { compileRuleDirectives, isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
@@ -6099,6 +6099,35 @@ export class ModelRegistry {
 			},
 			"runtime-register",
 		);
+		const rules = ruleDirectives(providerName, config);
+		const modelRules = Object.entries(config.modelRules ?? {}).map(([models, set]) => ({
+			models,
+			directives: ruleDirectives(providerName, set) ?? {},
+		}));
+		const hasRules = rules !== undefined || config.modelRules !== undefined;
+		// Reject bad rules before anything changes: a failed takeover must leave the current owner intact.
+		if (rules) compileRuleDirectives(rules);
+		for (const rule of modelRules) compileRuleDirectives(rule.directives);
+
+		// A takeover drops everything the previous source registered, so it comes before this source's own state.
+		let sourceHandoff = false;
+		if (sourceId) {
+			this.#registeredProviderSources.add(sourceId);
+			const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
+			if (previousSourceId && previousSourceId !== sourceId) {
+				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
+				previousProviders?.delete(providerName);
+				if (previousProviders && previousProviders.size === 0) {
+					this.#runtimeProvidersBySource.delete(previousSourceId);
+				}
+				this.#clearRuntimeProviderState(providerName);
+				sourceHandoff = true;
+			}
+			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
+			sourceProviders.add(providerName);
+			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
+			this.#runtimeProviderSourceByName.set(providerName, sourceId);
+		}
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6124,37 +6153,7 @@ export class ModelRegistry {
 		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
 		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
 		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
-		const rules = ruleDirectives(providerName, config);
-		const hasRules = rules !== undefined || config.modelRules !== undefined;
-		if (hasRules) {
-			setRuntimeProviderRule(
-				providerName,
-				rules,
-				Object.entries(config.modelRules ?? {}).map(([models, set]) => ({
-					models,
-					directives: ruleDirectives(providerName, set) ?? {},
-				})),
-			);
-		}
-
-		let sourceHandoff = false;
-		if (sourceId) {
-			this.#registeredProviderSources.add(sourceId);
-			const previousSourceId = this.#runtimeProviderSourceByName.get(providerName);
-			if (previousSourceId && previousSourceId !== sourceId) {
-				const previousProviders = this.#runtimeProvidersBySource.get(previousSourceId);
-				previousProviders?.delete(providerName);
-				if (previousProviders && previousProviders.size === 0) {
-					this.#runtimeProvidersBySource.delete(previousSourceId);
-				}
-				this.#clearRuntimeProviderState(providerName);
-				sourceHandoff = true;
-			}
-			const sourceProviders = this.#runtimeProvidersBySource.get(sourceId) ?? new Set<string>();
-			sourceProviders.add(providerName);
-			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
-			this.#runtimeProviderSourceByName.set(providerName, sourceId);
-		}
+		if (hasRules) setRuntimeProviderRule(providerName, rules, modelRules);
 		if (sourceHandoff || hasRules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}

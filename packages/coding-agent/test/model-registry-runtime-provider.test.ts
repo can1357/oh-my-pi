@@ -12,6 +12,7 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { resolveSideTurnCache } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -746,6 +747,34 @@ describe("ModelRegistry runtime provider registration", () => {
 		register("anthropic", { headers: { "X-Source-B-Header": "from-source-b" } }, "ext://b");
 		await acrossRefresh("anthropic", () => expectHeader("anthropic", "X-Source-A-Header", undefined));
 		await expectHeader("anthropic", "X-Source-B-Header", "from-source-b");
+	});
+
+	test("a provider takeover installs the new source's hooks and rules and drops the old source's", () => {
+		const provider = "taken-over-provider";
+		const generateImage: NonNullable<ProviderConfigInput["generateImage"]> = async () => {
+			throw new Error("unused");
+		};
+		const webSearch: NonNullable<ProviderConfigInput["webSearch"]> = async () => {
+			throw new Error("unused");
+		};
+		const config = (extra: ProviderConfigInput) => runtime({ models: [spec("m")], ...extra });
+		const cacheOf = () => resolveSideTurnCache(registry.find(provider, "m")!);
+		register(provider, config({ generateImage, rules: { "side-turn-cache": "turn-end" } }), "ext://a");
+
+		// A rejected takeover leaves the current owner in place.
+		expect(() =>
+			register(provider, config({ stream: streamSimple, rules: { "no-such-directive": 1 } }), "ext://b"),
+		).toThrow("no-such-directive");
+		expect(getProviderHooks(provider)).toEqual({ generateImage });
+		expect(cacheOf()).toBe("turn-end");
+
+		register(provider, config({ stream: streamSimple, webSearch, rules: { "side-turn-cache": "never" } }), "ext://b");
+		expect(getProviderHooks(provider)).toEqual({ stream: streamSimple });
+		expect(registry.getProviderWebSearch(provider)).toBe(webSearch);
+		expect(cacheOf()).toBe("never");
+
+		registry.clearSourceRegistrations("ext://b");
+		expect(getProviderHooks(provider)).toBeUndefined();
 	});
 
 	test("clearSourceRegistrations and syncExtensionSources remove source-scoped API and OAuth providers", () => {
