@@ -1200,6 +1200,8 @@ export function planProgressiveShake(
 		region =>
 			region.kind !== "prose" &&
 			region.kind !== "toolExchange" &&
+			// Rescue (no compact stage) may still drop a paste that alone overflows the window.
+			(region.entryIndex !== scan.lastUserEntryIndex || !allowCompactStage) &&
 			(!region.inProtectTail || (region.kind === "toolResult" && region.useless && !region.isError)),
 	);
 	const deadWeight = contentRegionsOutsideTail.filter(isDeadWeight).sort(byShedOrder);
