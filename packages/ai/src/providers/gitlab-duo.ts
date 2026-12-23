@@ -1,5 +1,6 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getGitLabDuoModels, resolveGitLabDuoModelIdentity } from "@oh-my-pi/pi-catalog/provider-models";
 import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice, standardEffort } from "../stream";
@@ -131,9 +132,11 @@ export function streamGitLabDuo(
 			// thinking budget. The OpenAI routes take the flags themselves, mirroring
 			// mapOptionsForApi(), and keep the requested effort for their own
 			// off/fallback handling.
-			const reasoningEffort = standardEffort(options.reasoning);
-			const anthropicReasoningEffort =
-				options.disableReasoning || options.forceReasoningOff ? undefined : reasoningEffort;
+			const thinkingOff = options.disableReasoning || options.forceReasoningOff;
+			// Persistent is unused when thinking is off, so skip its validation then.
+			const reasoningEffort =
+				thinkingOff && options.reasoning === Effort.Persistent ? undefined : standardEffort(options.reasoning);
+			const anthropicReasoningEffort = thinkingOff ? undefined : reasoningEffort;
 
 			const inner =
 				route.api === "anthropic-messages"

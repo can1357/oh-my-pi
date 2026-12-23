@@ -162,7 +162,7 @@ const OP_TITLES: Readonly<Record<string, string>> = {
 
 const WORD_TITLES: Readonly<Record<string, string>> = { pr: "PR", prs: "PRs", ci: "CI" };
 
-const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
+export const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
 	success: "success",
 	running: "warning",
 	failure: "error",
