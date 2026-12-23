@@ -6,6 +6,10 @@
 
 - Terminals that show no images now draw a table's chart under it in text cells (braille lines, horizontal bars, scatter dots), each series in its own color and glyph so it reads without color too ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Line charts of tables whose steps are intervals (`1–9`, `10–49`) now space the steps evenly instead of placing each at its lower end ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
