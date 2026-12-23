@@ -93,6 +93,7 @@ import type {
 	ToolShellEnvironmentContext,
 	WriteToolResultEvent,
 } from "./extensions/types";
+import { createCustomToolContext } from "./extensions/types";
 import { Type } from "./legacy-typebox";
 import { getEnabledPlugins, resolvePluginExtensionPaths, type ScopedInstalledPlugin } from "./plugins/loader";
 import type { Skill } from "./skills";
@@ -196,6 +197,11 @@ export interface WriteToolOptions {
 const legacyBashSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds" })),
+	pty: Type.Optional(
+		Type.Boolean({
+			description: "Run in a pseudo-terminal (pty=true only takes effect when connected to an interactive UI)",
+		}),
+	),
 });
 
 const legacyReadSchema = Type.Object({
@@ -542,10 +548,11 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 			return textRows(`${themedTitle(theme, "bash")} ${themedMuted(theme, command)}`);
 		},
 		renderResult: legacyRenderResult,
-		execute: (toolCallId, params, signal, onUpdate) => {
+		execute: (toolCallId, params, signal, onUpdate, ctx) => {
 			const rawCommand = stringField(params, "command") ?? "";
 			const command = options?.commandPrefix ? `${options.commandPrefix}\n${rawCommand}` : rawCommand;
 			const timeout = numberField(params, "timeout");
+			const pty = booleanField(params, "pty");
 			const spawn = options?.spawnHook?.({ command, cwd, env: process.env });
 			if (options?.operations) {
 				return executeLegacyBashOperations(
@@ -562,7 +569,30 @@ export function createBashToolDefinition(cwd: string, options?: BashToolOptions)
 			// exec options.
 			const spawnCwd = spawn?.cwd ?? cwd;
 			const runner = spawnCwd === cwd ? tool : createRegistryTool(spawnCwd, "bash");
-			return runner.execute(toolCallId, { command: spawn?.command ?? command, timeout }, signal, onUpdate);
+			// ToolDefinition.execute receives an ExtensionContext; the built-in bash
+			// runner takes AgentToolContext, whose `ui`/`hasUI` gate the PTY overlay
+			// (bash-pty-selection.ts). Bridge only through `toolContext` — the call's
+			// own UI reach — so `createCustomToolContext` leaves `ui`/`hasUI`/
+			// `toolCall` undefined when it is absent and `pty` falls back with its
+			// unavailable notice. Never forward the extension's own `ui`/`hasUI`.
+			// `hasUI` alone is not a terminal: ACP form-only and RPC tool contexts
+			// carry `ui`/`hasUI` whose `custom()` resolves `undefined` without
+			// spawning, which would select the overlay and never run the command.
+			// The interactive TUI is the only host that marks its UI with both
+			// `supportsEditor` and `timeoutStartsOnPresentation`, so clear
+			// `ui`/`hasUI` for other hosts but still forward the caller's `pty`:
+			// bash then falls back and emits `[pty unavailable; ran without]`,
+			// which stripping `pty` would suppress.
+			const bridged = ctx ? createCustomToolContext(ctx) : undefined;
+			const canHostPty = bridged?.ui?.supportsEditor === true && bridged.ui.timeoutStartsOnPresentation === true;
+			const agentContext = !bridged || canHostPty ? bridged : { ...bridged, ui: undefined, hasUI: false };
+			return runner.execute(
+				toolCallId,
+				{ command: spawn?.command ?? command, timeout, pty },
+				signal,
+				onUpdate,
+				agentContext,
+			);
 		},
 	});
 }
