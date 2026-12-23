@@ -9,8 +9,16 @@ import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { cfgBranchSummaryEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	cfgBranchSummaryEnabled,
+	cfgCompactionEnabled,
+	cfgCompactionKeepRecentTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	BTW_INJECT_MESSAGE_TYPE,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { legacyTextToRichText } from "../../src/atoms";
 import { initTheme } from "../../src/ui/theme/service";
@@ -511,6 +519,32 @@ describe("undecided asides return to the prompt once", () => {
 			expect(h.mode.composer.text()).toBe(returned);
 		});
 
+		it("not at all when Esc cancels only a background compaction", async () => {
+			job = Promise.withResolvers<string>();
+			jobs.register("bash", "build", () => job.promise, { ownerId: "Main" });
+			const { finish } = await working();
+			await ask("");
+			finish();
+			await h.term.waitFor(() => !h.session.isStreaming && h.session.wakeSources !== undefined);
+			const hook = await heldHook("session_before_compact");
+			// Otherwise the session is too small to compact.
+			cfgCompactionKeepRecentTokens.set(h.session.settings, 1);
+			void h.mode.handleCompactCommand(undefined, "handoff");
+			await hook.entered;
+			expect(h.session.isBackgroundCompacting).toBe(true);
+			const sent = vi.spyOn(h.session, "prompt");
+			const cancel = vi.spyOn(h.session, "abortCompaction");
+			h.term.press("escape");
+			await h.term.waitFor(() => cancel.mock.calls.length > 0);
+			hook.release();
+			await h.term.settle();
+			expect(h.mode.composer.text()).toBe("");
+			await wake();
+			await h.term.waitFor(() => sent.mock.calls.length === 2);
+			expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
+			expect(h.mode.composer.text()).toBe("");
+		});
+
 		it("not at all when the prompt being prepared starts", async () => {
 			await waiting();
 			const next = await preparing("prompt");
@@ -557,6 +591,62 @@ describe("undecided asides return to the prompt once", () => {
 		await idle();
 		expect(h.mode.composer.text()).toBe(joined("first aside", "second aside", "my draft"));
 		expect(sent).not.toHaveBeenCalled();
+	});
+
+	it("but stay with the turn when Esc cancels only the compaction in its setup", async () => {
+		cfgCompactionEnabled.set(h.session.settings, false);
+		mainReply = Promise.resolve({
+			content: ["Done."],
+			usage: { input: 199_000, output: 10, totalTokens: 199_010 },
+		});
+		await h.session.prompt("Long task");
+		await idle();
+		cfgCompactionEnabled.set(h.session.settings, true);
+		const hook = await heldHook("session_before_compact");
+		const reply = Promise.withResolvers<MockResponse>();
+		mainReply = reply.promise;
+		const setup = heldSetup();
+		void h.session.prompt("Next task").catch(() => {});
+		await setup.entered();
+		await ask("my draft");
+		setup.answer("test-key");
+		await hook.entered;
+		const sent = vi.spyOn(h.session, "prompt");
+		const cancel = vi.spyOn(h.session, "abortCompaction");
+		h.term.press("escape");
+		await h.term.waitFor(() => cancel.mock.calls.length > 0);
+		hook.release();
+		await h.term.waitFor(() => h.session.agent.state.isStreaming);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe("my draft");
+		cfgCompactionEnabled.set(h.session.settings, false);
+		mainReply = undefined;
+		reply.resolve({ content: ["Done."] });
+		await h.term.waitFor(() => sent.mock.calls.length === 2);
+		await h.term.settle();
+		expect(sent.mock.calls.map(([text]) => text)).toEqual(["first aside", "second aside"]);
+		expect(h.mode.composer.text()).toBe("my draft");
+	});
+
+	it("but not a request still queued when Esc pauses the loop: the agent gets it", async () => {
+		h.mode.loopModeEnabled = true;
+		h.mode.setLoopPrompt("Long task");
+		void h.session.prompt("Long task").catch(() => {});
+		await h.term.waitFor(() => h.session.agent.state.isStreaming);
+		sideReply = Promise.resolve({ content: ["<inject>Also add tests.</inject>"] });
+		await ask("", ["also add tests"]);
+		await h.term.waitFor(() => h.session.agent.peekSteeringQueue().length === 1);
+		await pressEsc();
+		const taken = () =>
+			h.session.messages.some(
+				message => message.role === "custom" && message.customType === BTW_INJECT_MESSAGE_TYPE,
+			);
+		await h.term.waitFor(taken);
+		await h.term.settle();
+		expect(h.mode.composer.text()).toBe("");
+		const screen = h.term.screen().join("\n");
+		expect(screen).toContain("also add tests");
+		expect(screen).not.toContain("Back in the editor");
 	});
 
 	it("when a fork from a message stops a run past its last message", async () => {

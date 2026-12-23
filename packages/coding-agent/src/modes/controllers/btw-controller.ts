@@ -576,11 +576,12 @@ export class BtwController {
 		const request = this.#activeRequest;
 		if (request?.span === span && isRunning(request.record)) this.handleCancel();
 		if (outcome === "stopped") {
-			const taken = this.ctx.session.messages;
-			for (const view of span.asides) {
-				if (!view.injected || taken.includes(view.injected)) continue;
-				view.delivery.set("failed");
-				view.handBack.set("editor");
+			const { session } = this.ctx;
+			for (const { injected, delivery, handBack } of span.asides) {
+				// Not every stop withdraws the queue: main still gets a request left there.
+				if (!injected || session.messages.includes(injected) || session.isMessagePending(injected)) continue;
+				delivery.set("failed");
+				handBack.set("editor");
 			}
 		}
 		for (const view of span.asides) this.#autoFoldAside(view);

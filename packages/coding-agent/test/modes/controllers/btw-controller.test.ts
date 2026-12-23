@@ -86,6 +86,7 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): Session {
 			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 			isStreaming: false,
 			messages: [],
+			isMessagePending: () => false,
 			runEphemeralTurn,
 			/** A `btw → main` message reaches the same `prompt` mock, its type in the options. */
 			promptCustomMessage(

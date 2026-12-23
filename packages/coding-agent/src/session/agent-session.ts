@@ -14444,6 +14444,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return undefined;
 	}
 
+	/**
+	 * Whether the agent still gets `message` unless it is withdrawn: queued, held to be put back, or
+	 * dequeued but not yet in the transcript.
+	 */
+	isMessagePending(message: AgentMessage): boolean {
+		return (
+			this.agent.peekSteeringQueue().includes(message) ||
+			this.agent.peekFollowUpQueue().includes(message) ||
+			this.agent.peekUndeliveredQueuedMessages().includes(message) ||
+			this.#heldQueuedMessages.has(message)
+		);
+	}
+
 	/** Queued messages currently held out of the agent queues to be put back later, in queue order. */
 	get heldQueuedMessages(): ReadonlySet<AgentMessage> {
 		return this.#heldQueuedMessages;
