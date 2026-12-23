@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A message from another agent, an extension aside or an aside you send while the agent works is no longer lost when the turn ends before it reaches the model (for example, when preparing a queued follow-up fails or is interrupted); it waits for the next turn.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
