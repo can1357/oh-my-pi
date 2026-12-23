@@ -9,7 +9,14 @@ import {
 	type TtsrTestArgs,
 } from "@oh-my-pi/pi-coding-agent/cli/ttsr-cli";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getProjectAgentDir, getProjectDir, removeSyncWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
+import {
+	getConfigRootDir,
+	getProjectAgentDir,
+	getProjectDir,
+	removeSyncWithRetries,
+	setAgentDir,
+	setProjectDir,
+} from "@oh-my-pi/pi-utils";
 
 const testTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ttsr-tests-"));
 afterAll(() => removeSyncWithRetries(testTmpDir));
@@ -174,6 +181,26 @@ it("omp ttsr shows a rule's gate and onJudgeError in the listing and in test det
 		expect(await run({ action: "test", test: { ...test, verbose: true } })).toContain("onJudgeError: block");
 	} finally {
 		setProjectDir(originalCwd);
+		resetSettingsForTest();
+	}
+});
+
+it("omp ttsr list shows a command gate's command", async () => {
+	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const agentDir = uniqueDir("agent");
+	await Bun.write(
+		path.join(agentDir, "rules", "check-rm.md"),
+		"---\ncondition: rm\\s\ncommand: ~/checks/check-rm.sh\ngate: before\nscope: tool:bash\n---\nNever delete.",
+	);
+	resetSettingsForTest();
+	setAgentDir(agentDir);
+	try {
+		const line = (await run({ action: "list" })).split("\n").find(l => l.includes("check-rm"));
+		expect(line).toContain("command: ~/checks/check-rm.sh");
+		expect(line).toContain("gate: before");
+	} finally {
+		setAgentDir(originalAgentDir || path.join(getConfigRootDir(), "agent"));
+		if (!originalAgentDir) delete process.env.PI_CODING_AGENT_DIR;
 		resetSettingsForTest();
 	}
 });

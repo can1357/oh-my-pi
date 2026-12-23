@@ -551,6 +551,7 @@ async function runList(json: boolean, cwd: string): Promise<void> {
 		if ((rule.condition ?? []).length > 0) condParts.push(`condition: ${rule.condition!.join(", ")}`);
 		if ((rule.astCondition ?? []).length > 0) condParts.push(`astCondition: ${rule.astCondition!.join(", ")}`);
 		if (rule.question) condParts.push(`question: ${rule.question}`);
+		if (rule.command) condParts.push(`command: ${rule.command}`);
 		if (rule.gate) condParts.push(`gate: ${rule.gate}`);
 		if (rule.onJudgeError) condParts.push(`onJudgeError: ${rule.onJudgeError}`);
 		if ((rule.scope ?? []).length > 0) condParts.push(`scope: ${rule.scope!.join(", ")}`);
