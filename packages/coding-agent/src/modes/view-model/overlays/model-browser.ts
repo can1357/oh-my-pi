@@ -7,7 +7,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
-import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual, planRateAt } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
@@ -811,7 +811,7 @@ export class ModelSearchIndex {
 		const raw = modelSearchText(item);
 		if (entry?.dynamicText === raw) return entry;
 		const fresh: ModelSearchEntry = { text: new FuzzyText(raw) };
-		if (item.model.cost?.timeBased) fresh.dynamicText = raw;
+		if (item.model.cost?.timeBased || item.model.planRate?.changes?.length) fresh.dynamicText = raw;
 		this.#entries.set(item, fresh);
 		return fresh;
 	}
@@ -990,8 +990,13 @@ function listPrice(model: Model, text: string): string {
 	return pricingDeclaration(model) === "included" ? text.replace(/./gu, "$&\u0336") : text;
 }
 
-/** No token price (unless a pricing state is declared). */
+/** No token price and no plan draw now. */
 export function isFreeModel(model: Model): boolean {
+	return hasFreeTokens(model) && (planRateAt(model)?.rate ?? 0) === 0;
+}
+
+/** No token price: zero rates, unless a pricing state is declared (then only `free`). */
+function hasFreeTokens(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
 	return declared === undefined ? hasFreeRates(model) : declared === "free";
 }
@@ -1009,6 +1014,25 @@ export function formatCostLeg(n: number): string {
 	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
 }
 
+/** `2× from 2027-01-15` when a dated change alters the plan rate in force now. */
+export function nextPlanRateNote(model: Model): string | undefined {
+	const next = planRateAt(model)?.next;
+	return next ? `${formatCostLeg(next.rate)}× from ${new Date(next.at).toISOString().slice(0, 10)}` : undefined;
+}
+
+/**
+ * The token price fact `tokens` with the plan rate in force now after it (`$3/15 2×`, `included 2×`); the
+ * rate alone when the tokens are free (`2×`), and `tokens` as is when the plan draws nothing either.
+ */
+function withPlanRate(model: Model, tokens: string): string {
+	const rate = planRateAt(model)?.rate;
+	if (rate === undefined) return tokens;
+	const free = hasFreeTokens(model);
+	if (free && rate === 0) return tokens;
+	const badge = `${formatCostLeg(rate)}×`;
+	return free ? badge : `${tokens} ${badge}`;
+}
+
 const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {
 	free: { short: "free", detail: "free" },
 	included: { short: "included", detail: "included" },
@@ -1016,7 +1040,7 @@ const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: stri
 	unknown: { short: "unknown", detail: "pricing unknown" },
 };
 
-/** The price in `sep`-joined legs (`$3/15`, `$3·15`); `free`; a declared pricing state. */
+/** The token price in `sep`-joined legs (`$3/15`, `$3·15`); `free`; a declared pricing state. */
 function priceWith(model: Model, sep: string): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
@@ -1025,40 +1049,52 @@ function priceWith(model: Model, sep: string): string {
 	return listPrice(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
 }
 
-/** `$3/15` per-million price column. */
+/** `$3/15` per-million price column, with the plan rate in force (`$3/15 2×`). */
 export function formatCostPair(model: Model): string {
-	return priceWith(model, "/");
+	return withPlanRate(model, priceWith(model, "/"));
 }
 
-/** `$3/15 per M`, or the declared pricing state in words. */
+/** `$3/15 per M`, or the declared pricing state in words; the plan rate in force after it (`$3/15 per M 2×`). */
 export function formatCostDetail(model: Model): string {
 	const declared = declaredPricingStatus(model);
-	return declared !== undefined
-		? PRICING_LABELS[declared].detail
-		: `${formatCostPair(model)} per M${pricingDeclaration(model) === "included" ? " (included)" : ""}`;
+	return withPlanRate(
+		model,
+		declared !== undefined
+			? PRICING_LABELS[declared].detail
+			: `${priceWith(model, "/")} per M${pricingDeclaration(model) === "included" ? " (included)" : ""}`,
+	);
 }
 
 /**
- * When the price facts of `model` (its price, `free`) may next change: the
- * earliest dated rate card still ahead; infinity when none is pending. Reads
- * the clock only for rows with dated cards.
+ * When the price facts of `model` (its price, `free`, the plan-rate badge) may
+ * next change: the earliest dated rate card or plan-rate change still ahead;
+ * infinity when none is pending. Reads the clock only for rows with dated ones.
  */
 export function nextPriceChange(model: Model): number {
 	const rates = model.cost?.timeBased?.effectiveRates;
-	if (!rates?.length) return Number.POSITIVE_INFINITY;
+	if (!rates?.length && !model.planRate?.changes?.length) return Number.POSITIVE_INFINITY;
 	const now = Date.now();
-	let next = Number.POSITIVE_INFINITY;
-	for (const card of rates) if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
+	let next = planRateAt(model, now)?.next?.at ?? Number.POSITIVE_INFINITY;
+	for (const card of rates ?? []) if (card.effectiveFrom > now && card.effectiveFrom < next) next = card.effectiveFrom;
 	return next;
 }
 
-/** `$3·15` price fact of a picker row. */
+/** `$3·15` price fact of a picker row, with the plan rate in force (`$3·15 2×`). */
 export function pickerPrice(model: Model): string {
-	return priceWith(model, "·");
+	return withPlanRate(model, priceWith(model, "·"));
 }
 
-/** Per-million token rates, or a non-rate pricing label without units. */
+/**
+ * Per-million token rates, or a non-rate pricing label without units; then the plan rate in force and its
+ * next dated change (`$3 in · $15 out per M 2× (1× from 2027-01-15)`, `free (2× from 2027-01-15)`).
+ */
 export function previewPrice(model: Model): string {
+	const price = withPlanRate(model, previewTokenPrice(model));
+	const note = nextPlanRateNote(model);
+	return note ? `${price} (${note})` : price;
+}
+
+function previewTokenPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	if (hasFreeRates(model)) return "free";

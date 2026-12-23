@@ -272,6 +272,7 @@ export interface ModelPatch {
 	compactionModel?: string;
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	premiumMultiplier?: number;
+	planRate?: Model<Api>["planRate"];
 	voice?: string;
 	speechFormats?: Model<Api>["speechFormats"];
 }
@@ -319,6 +320,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		result.remoteCompaction = mergeRemoteCompactionConfig(base.remoteCompaction, patch.remoteCompaction);
 	}
 	if (patch.premiumMultiplier !== undefined) result.premiumMultiplier = patch.premiumMultiplier;
+	if (patch.planRate !== undefined) result.planRate = patch.planRate;
 	if (patch.voice !== undefined) result.voice = patch.voice;
 	if (patch.speechFormats !== undefined) result.speechFormats = patch.speechFormats;
 	if (patch.cost) {

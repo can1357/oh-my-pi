@@ -274,6 +274,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		() => (roleMode() ? `  No quick roles in the ${cycleKey} cycle` : undefined),
 		options.agentTargets ? query => agentSearch(query).base : undefined,
 	);
+	onCleanup(() => browser.dispose());
 
 	const mode = (): Mode => (taskMode() ? "task" : roleMode() ? "role" : "session");
 

@@ -297,10 +297,12 @@ export class ModelHubState {
 		this.browser = new ModelBrowserState(source, {
 			emptyText: () => this.emptyStateMessage(),
 			searchIndex: this.#searchIndex,
+			watchedModels: () => this.#pricedModels(),
 		});
 		this.browser.onActivate = item => this.#activateItem(item);
 		this.browser.onCancel = () => this.callbacks.onCancel();
 		this.browser.onQueryChange = query => this.#onQueryChanged(query);
+		this.browser.onPriceChange = () => this.#onQueryChanged(this.browser.query);
 		this.browser.onSelectionChange = item => {
 			if (item?.selector !== this.#committed?.selector) this.#committed = null;
 		};
@@ -335,9 +337,10 @@ export class ModelHubState {
 		}
 	}
 
-	/** Cancel pending provider refreshes (the host calls this when the hub closes). */
+	/** Cancel pending provider refreshes and price wakeups (the host calls this when the hub closes). */
 	dispose(): void {
 		this.#disposed = true;
+		this.browser.dispose();
 		this.#stopFollowing?.();
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
@@ -592,7 +595,15 @@ export class ModelHubState {
 		| { item: ModelBrowserItem; thinkingLevel: ConfiguredThinkingLevel | undefined; upstream: string | undefined }
 		| undefined {
 		const raw = this.fallbackChains()[role]?.[index];
-		if (!raw || raw.endsWith("/*")) return undefined;
+		return raw ? this.#resolveFallback(raw) : undefined;
+	}
+
+	#resolveFallback(
+		raw: string,
+	):
+		| { item: ModelBrowserItem; thinkingLevel: ConfiguredThinkingLevel | undefined; upstream: string | undefined }
+		| undefined {
+		if (raw.endsWith("/*")) return undefined;
 		const parsed = this.#parseFallbackEntry(raw);
 		if (!parsed) return undefined;
 		const item = this.#findFallbackModel(parsed.provider, parsed.id);
@@ -870,6 +881,20 @@ export class ModelHubState {
 		this.#cancelScheduledRefreshesExcept(entry.kind === "provider" ? entry.providerId : undefined);
 	}
 
+	/** Models whose price the hub shows or searches in any scope; roles and chains also name signed-out providers' models. */
+	*#pricedModels(): Generator<Model, void, undefined> {
+		for (const item of this.#availableItems) yield item.model;
+		for (const role in this.#roles) {
+			const assignment = this.#roles[role];
+			if (assignment) yield assignment.model;
+		}
+		for (const chain of Object.values(this.fallbackChains()))
+			for (const raw of chain) {
+				const resolved = this.#resolveFallback(raw);
+				if (resolved) yield resolved.item.model;
+			}
+	}
+
 	#applyScope(): void {
 		const entry = this.activeEntry();
 		switch (entry.kind) {
@@ -887,6 +912,8 @@ export class ModelHubState {
 				break;
 			case "roles":
 				this.#roleIndex = Math.min(this.#roleIndex, Math.max(0, this.#rolesRows.length - 1));
+				// Roles sets no list rows, yet its previews show prices of models that may have just landed.
+				this.browser.watchPrices();
 				break;
 			default:
 				this.browser.setShowProvider(true);

@@ -165,6 +165,8 @@ It throws while extensions are loading, so call it from a handler (a command, `s
 
 Provider `models` entries and rows returned by `fetchDynamicModels` accept the same `api`/`kind` pairs as `models.yml` (see [Models](./models.md)): a runner API such as `openai-images` implies its kind, so the model reaches the `image` role and `generate_image` instead of registering as chat. A static `models` entry whose `kind` its api cannot serve fails `registerProvider`; such a `fetchDynamicModels` row is dropped with a logged warning.
 
+A model a subscription meters by a multiplier rather than a price can declare `planRate`: `{ rate: 2 }` draws the plan's allowance twice as fast as its base rate, and dated `changes` (`[{ effectiveFrom: <Unix ms>, rate: 1 }]`, ascending) switch the rate from a date; a change dated past the JavaScript `Date` range never takes effect. The model picker shows the rate in force beside the token price or pricing state (`$3·15 2×`, `included 2×`, or `2×` alone when the tokens are free), the next change in the detail line (`1× from 2027-01-15`), updates an open list when a change takes effect, and does not call a model `free` while the plan meters it. It is display data only and never enters cost accounting.
+
 ```ts
 pi.registerProvider("my-gateway", {
 	baseUrl: "https://gateway.example.com/v1",

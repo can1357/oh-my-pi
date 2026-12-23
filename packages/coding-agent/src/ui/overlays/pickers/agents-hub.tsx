@@ -16,7 +16,7 @@
  * flow), and the footer's hints or chip strip.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
-import { computed, type JSXNode, type KeyEvent, signal, type UiEvent, untrack } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, onCleanup, signal, type UiEvent, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type {
 	TspKvProps,
@@ -262,6 +262,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		emptyText: () => "  No models available — configure a provider in /models first.",
 	});
 	browser.setShowProvider(true);
+	onCleanup(() => browser.dispose());
 
 	const createActive = (): boolean => create !== null || generating || spec !== null;
 
