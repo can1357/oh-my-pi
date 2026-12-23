@@ -1071,9 +1071,15 @@ export class ModelBrowserState {
 				// The ranker memoizes `provider/model` haystacks, `free` word included.
 				this.#ranker = undefined;
 				if (this.searchQuery) {
-					const row = this.#visible.peek()[this.#selected.peek()];
-					this.#refilter(row && !isSeparator(row) ? row.selector : undefined);
-					this.#clampWindow();
+					const index = this.#selected.peek();
+					const start = this.#start.peek();
+					const shown = index >= start && index < start + this.#maxVisible.peek();
+					const row = this.#visible.peek()[index];
+					const key = row && !isSeparator(row) ? row.selector : undefined;
+					this.#refilter(key);
+					// Only a window panned away from a selection that stays listed keeps its place.
+					if (shown || this.selected()?.selector !== key) this.#reveal();
+					else this.#clampWindow();
 					this.onSelectionChange?.(this.selected());
 				}
 				this.#priceEpoch.update(epoch => epoch + 1);

@@ -462,6 +462,60 @@ describe("ModelBrowser native model metadata", () => {
 		expect(firstRow(makeBrowser([metered]), 160)).toContain("$0.3/1.2");
 	});
 
+	/** 60 `free` matches listed from model-59 down; the `metered` ones start drawing the plan at the dated change. */
+	function freeUntil(metered: (index: number) => boolean) {
+		const now = Date.UTC(2027, 0, 1);
+		const change = Date.UTC(2027, 0, 15);
+		vi.useFakeTimers({ now });
+		const models = Array.from({ length: 60 }, (_, index) => {
+			const model = makeModel(`demo/model-${String(index).padStart(2, "0")}`);
+			return metered(index)
+				? { ...model, planRate: { rate: 0, changes: [{ effectiveFrom: change, rate: 2 }] } }
+				: model;
+		});
+		const browser = makeBrowser(models);
+		onTestFinished(() => {
+			browser.dispose();
+			vi.useRealTimers();
+		});
+		expect(freeCount(browser)).toBe(60);
+		return { browser, passChange: () => vi.advanceTimersByTime(change - now) };
+	}
+
+	/** The selector on the selected row of the painted window; undefined when that row is scrolled out. */
+	function shownSelection(browser: ModelBrowserState): string | undefined {
+		const { selected, start, maxVisible } = browser.view(key => key);
+		return selected >= start && selected < start + maxVisible ? browser.selected()?.selector : undefined;
+	}
+
+	test("the list scrolls to the new selection when a dated change drops the selected model from a search", () => {
+		const { browser, passChange } = freeUntil(index => index === 30);
+		browser.selectSelector("demo/model-30");
+		expect(shownSelection(browser)).toBe("demo/model-30");
+
+		passChange();
+		expect(browser.selected()?.selector).toBe("demo/model-59");
+		expect(shownSelection(browser)).toBe("demo/model-59");
+	});
+
+	test("the selected model stays on screen when a dated change drops the rows above it from a search", () => {
+		const { browser, passChange } = freeUntil(index => index >= 40);
+		browser.selectSelector("demo/model-30");
+		expect(shownSelection(browser)).toBe("demo/model-30");
+
+		passChange();
+		expect(shownSelection(browser)).toBe("demo/model-30");
+	});
+
+	test("a dated change keeps a window panned away from a selection that stays listed", () => {
+		const { browser, passChange } = freeUntil(index => index === 0);
+		browser.wheel(25, null);
+
+		passChange();
+		expect(browser.selected()?.selector).toBe("demo/model-59");
+		expect(browser.view(key => key).start).toBe(25);
+	});
+
 	test("shows the rate card in force, not the one current when the row was built", () => {
 		const rate = (effectiveFrom: number, scale: number) => ({
 			effectiveFrom,
