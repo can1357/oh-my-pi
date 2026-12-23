@@ -1595,7 +1595,7 @@ export async function findRecentSessionContinuation(
  * `<time>_<id>.jsonl`, except one a session resumed by path keeps writing
  * (`current.jsonl`), so only files with other names are read when that name misses.
  */
-async function findSessionInDirectory(
+export async function findSessionInDirectory(
 	dir: string,
 	id: string,
 	storage: SessionStorage,

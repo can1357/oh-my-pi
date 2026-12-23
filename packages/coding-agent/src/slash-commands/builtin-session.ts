@@ -99,7 +99,7 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 	const parsed = parseScheduleCommand(command.args);
 	if (parsed.kind === "list") {
 		clearSubmittedText(runtime);
-		const text = formatScheduledList(scheduler.prompts, Date.now());
+		const text = formatScheduledList(scheduler.prompts, Date.now(), prompt => scheduler.isHeld(prompt));
 		if (scheduler.prompts.length === 0) ctx.showStatus(text);
 		else ctx.showCommandReport({ title: "Scheduled prompts", body: () => reportTextView(text) });
 		return;

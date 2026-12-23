@@ -275,9 +275,10 @@ export interface SessionStorage {
 	 * session journaled at `sessionPath`, observed without taking it, so the
 	 * probe never makes the owner's own claim fail. `SessionManager.continueRecent`
 	 * starts a new session instead of resuming one a running process writes.
+	 * `whenUnknown` (default true) is the answer while the lease service cannot tell.
 	 * Optional for the same reason as `claimSession`.
 	 */
-	isSessionOwnedElsewhere?(sessionPath: string): boolean;
+	isSessionOwnedElsewhere?(sessionPath: string, whenUnknown?: boolean): boolean;
 	/**
 	 * Atomically delete a session and its artifacts only when `shouldDelete`
 	 * accepts the current session content. Optional because backends without a
@@ -1126,12 +1127,12 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/** A session claimed by this realm is not owned elsewhere. */
-	isSessionOwnedElsewhere(sessionPath: string): boolean {
+	isSessionOwnedElsewhere(sessionPath: string, whenUnknown = true): boolean {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
 		const profile = this.profile ?? getSessionsDir();
 		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
 		const { held, unknown } = probeSessionLeases([sessionId], profile);
-		return held.length !== 0 || unknown.length !== 0;
+		return held.length !== 0 || (whenUnknown && unknown.length !== 0);
 	}
 
 	/**

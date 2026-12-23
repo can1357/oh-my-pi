@@ -131,7 +131,7 @@ import {
 	localObfuscator,
 } from "../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
-import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
+import { formatScheduledStatus, type ScheduledPrompt, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import {
 	type BashExecutionMessage,
@@ -8459,12 +8459,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	#runScheduledPrompts(): () => void {
 		const scheduler = this.session.scheduledPrompts;
+		const isHeld = (prompt: ScheduledPrompt): boolean => scheduler.isHeld(prompt);
 		let refresh: NodeJS.Timeout | undefined;
 		const render = (): void => {
 			clearTimeout(refresh);
 			const now = Date.now();
-			this.setHookStatus(SCHEDULED_PROMPTS_STATUS_KEY, formatScheduledStatus(scheduler.prompts, now));
-			const delay = scheduledStatusRefreshMs(scheduler.prompts, now);
+			this.setHookStatus(SCHEDULED_PROMPTS_STATUS_KEY, formatScheduledStatus(scheduler.prompts, now, isHeld));
+			const delay = scheduledStatusRefreshMs(scheduler.prompts, now, isHeld);
 			if (delay === undefined) return;
 			refresh = setTimeout(render, delay);
 			refresh.unref?.();

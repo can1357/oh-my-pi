@@ -69,6 +69,13 @@ import {
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
+import {
+	readScheduledPrompts,
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
+	type ScheduledPrompt,
+	type ScheduledPromptsEntryData,
+	scheduledPromptsIn,
+} from "./scheduled-prompts";
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
@@ -122,6 +129,7 @@ import {
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
+	findSessionInDirectory,
 	isEmptySession,
 	listAllSessions,
 	listAllSessionsForPicker,
@@ -4403,6 +4411,63 @@ export class SessionManager {
 		return this.#sessionOwnedElsewhere();
 	}
 
+	/**
+	 * What became of `prompt` in a session this one continues (`continuationOf`); undefined when this session
+	 * sends it.
+	 * - `settled`: that session's file shows it sent or cancelled.
+	 * - `held`: another process has that session open with the prompt pending.
+	 *
+	 * This session's own file needs no check: the write every start makes claims it, or moves this session off
+	 * it. An unanswered ownership probe does not hold the prompt: it could wait forever for no process.
+	 */
+	async scheduledPromptElsewhere(prompt: ScheduledPrompt): Promise<"held" | "settled" | undefined> {
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile || prompt.createdAt > Date.parse(this.#header.timestamp)) return undefined;
+		const seen = new Set([this.#sessionId]);
+		let id = this.#header.continuationOf;
+		while (id && !seen.has(id)) {
+			seen.add(id);
+			const source: SessionInfo | undefined = await findSessionInDirectory(
+				path.dirname(sessionFile),
+				id,
+				this.#storage,
+			);
+			if (!source) return undefined;
+			// Probed before the read: a process that sends the prompt and exits in between has recorded it.
+			const open = this.#storage.isSessionOwnedElsewhere?.(source.path, false) === true;
+			const state = await this.#scheduledPromptStateIn(source.path, prompt);
+			// The write that moved this session here can be the one that scheduled the prompt, so its
+			// creation time alone does not make it inherited.
+			if (state === "never") return undefined;
+			if (state === "settled") return "settled";
+			if (open) return "held";
+			id = source.continuationOf;
+		}
+		return undefined;
+	}
+
+	/** Whether the session in `file` never held `prompt`, holds it still, or sent or cancelled it. */
+	async #scheduledPromptStateIn(file: string, prompt: ScheduledPrompt): Promise<"never" | "pending" | "settled"> {
+		let state = "never" as "never" | "pending" | "settled";
+		try {
+			await visitEntriesFromFile(
+				file,
+				entry => {
+					const prompts = scheduledPromptsIn(entry);
+					if (!prompts) return;
+					if (prompts.some(({ id, createdAt }) => id === prompt.id && createdAt === prompt.createdAt)) {
+						state = "pending";
+					} else if (state === "pending") state = "settled";
+				},
+				this.#storage,
+			);
+		} catch (error) {
+			logger.warn("Could not read a session for its scheduled prompts", { file, error: String(error) });
+			return "never";
+		}
+		return state;
+	}
+
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.sessionDir;
 		return artifactsDirectoryFor(this.#sessionFile);
@@ -5632,6 +5697,8 @@ export class SessionManager {
 	 * auto-named `<timestamp>_<id>.jsonl` in `sessionDir`). Artifacts are copied
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
+	 *
+	 * Pending scheduled prompts stay with the source.
 	 */
 	static async forkFrom(
 		sourcePath: string,
@@ -5646,6 +5713,8 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			/** Picks the pending scheduled prompts the fork sends; default none. */
+			keepScheduledPrompts?: (prompt: ScheduledPrompt) => boolean;
 			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
 			sessionId?: string;
 		},
@@ -5733,6 +5802,19 @@ export class SessionManager {
 		if (options?.repairInterruptedTail) {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
 			manager.#index.rebuild(history);
+		}
+		// Part of the first write, so no crash leaves both files holding a prompt.
+		const scheduled = readScheduledPrompts(history);
+		const prompts = options?.keepScheduledPrompts ? scheduled.prompts.filter(options.keepScheduledPrompts) : [];
+		if (prompts.length < scheduled.prompts.length) {
+			const entry: CustomEntry<ScheduledPromptsEntryData> = {
+				type: "custom",
+				customType: SCHEDULED_PROMPTS_CUSTOM_TYPE,
+				data: { nextId: scheduled.nextId, prompts },
+				...manager.#freshEntryFields(),
+			};
+			history.push(entry);
+			manager.#index.insert(entry);
 		}
 		manager.#forceFileCreation = true;
 		try {

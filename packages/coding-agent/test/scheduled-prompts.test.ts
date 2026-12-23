@@ -9,6 +9,8 @@ import type { UsageLimit } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import {
 	BUSY_RETRY_MS,
+	formatScheduledList,
+	formatScheduledStatus,
 	PromptScheduler,
 	RESET_GRACE_MS,
 	type ScheduledPrompt,
@@ -16,6 +18,7 @@ import {
 	type ScheduledPromptsEntryData,
 	resolveRateLimitResetAt,
 	resolveScheduleWhen,
+	scheduledStatusRefreshMs,
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
@@ -175,6 +178,58 @@ describe("PromptScheduler", () => {
 		busy = false;
 		await advance(BUSY_RETRY_MS);
 		expect(delivered).toEqual(["hello"]);
+	});
+
+	it("keeps a prompt another process holds without delaying others, looking again ever less often up to a minute", async () => {
+		let held = true;
+		let looks = 0;
+		const { scheduler, delivered, advance } = fakeScheduler(prompt => {
+			if (prompt.text !== "held") return "done";
+			looks++;
+			return held ? "held" : "done";
+		});
+		scheduler.start();
+		scheduler.add("held", MIN);
+		scheduler.add("other", MIN);
+		await advance(MIN);
+		expect(delivered).toEqual(["other"]);
+		expect(scheduler.prompts.map(prompt => prompt.text)).toEqual(["held"]);
+
+		for (const [index, seconds] of [2, 4, 8, 16, 32, 60, 60].entries()) {
+			await advance(seconds * 1000 - 1);
+			expect(looks).toBe(index + 1);
+			await advance(1);
+			expect(looks).toBe(index + 2);
+		}
+		held = false;
+		await advance(MIN);
+		expect(delivered).toEqual(["other", "held"]);
+	});
+
+	it("shows a held prompt as waiting while the status line counts down to the next one", async () => {
+		const { scheduler, advance } = fakeScheduler(() => "held");
+		const isHeld = (prompt: ScheduledPrompt): boolean => scheduler.isHeld(prompt);
+		scheduler.start();
+		scheduler.add("held", MIN);
+		const later = scheduler.add("later", 5 * MIN + 500);
+		let redraws = 0;
+		scheduler.subscribe(() => redraws++);
+		await advance(MIN);
+		expect(redraws).toBe(1);
+
+		const status = formatScheduledStatus(scheduler.prompts, MIN, isHeld);
+		const laterAlone = formatScheduledStatus([later], MIN, isHeld)!;
+		expect(status).toContain("2 scheduled");
+		expect(status).toContain(laterAlone.slice("scheduled ".length));
+		expect(scheduledStatusRefreshMs(scheduler.prompts, MIN, isHeld)).toBe(500);
+		const waiting = formatScheduledList(scheduler.prompts, MIN, isHeld)
+			.split("\n")
+			.filter(row => row.includes("waiting"));
+		expect(waiting).toEqual([expect.stringMatching(/^#1 /)]);
+
+		scheduler.cancel(later.id);
+		expect(formatScheduledStatus(scheduler.prompts, MIN, isHeld)).toContain("waiting");
+		expect(scheduledStatusRefreshMs(scheduler.prompts, MIN, isHeld)).toBeUndefined();
 	});
 
 	it("never sends a cancelled prompt", async () => {
