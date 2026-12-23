@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added linear pace and run-out estimates for windowed usage limits (`computeUsagePace`, `enrichReportWithPace`) ([#23154](https://github.com/can1357/oh-my-pi/pull/23154) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

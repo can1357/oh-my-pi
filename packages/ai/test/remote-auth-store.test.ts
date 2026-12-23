@@ -718,12 +718,15 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		});
 		const credA = oauth({ access: "ax", ...identityA });
 		const credB = oauth({ access: "bx", ...identityB });
-		const overlay = report("anthropic", { ...identityA, headersUpdatedAt: 1_780_000_000_000 }, [
-			limit("anthropic:7d:fable", 61, {
-				window: { resetsAt: 1_780_617_600_000 },
-				amount: { remainingFraction: 0.39 },
-			}),
-		]);
+		const overlay = {
+			...report("anthropic", { ...identityA, headersUpdatedAt: 1_780_000_000_000 }, [
+				limit("anthropic:7d:fable", 61, {
+					window: { resetsAt: 1_780_617_600_000 },
+					amount: { remainingFraction: 0.39 },
+				}),
+			]),
+			fetchedAt: Date.now() + 60_000,
+		};
 		expect(store.ingestUsageReport("anthropic", credA, overlay)).toBe(true);
 
 		const reports = await store.fetchUsageReports();
@@ -740,6 +743,10 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 			]),
 		);
 		expect(reportA.limits.filter(l => l.id === "anthropic:7d:fable")).toHaveLength(1);
+		// Broker rows the overlay did not replace keep the broker's sample time.
+		expect(requireLimit(reportA, "anthropic:7d:opus").sampledAt).toBeLessThan(reportA.fetchedAt);
+		const fable = requireLimit(reportA, "anthropic:7d:fable");
+		expect(fable.sampledAt ?? reportA.fetchedAt).toBe(reportA.fetchedAt);
 		expect(requireLimit(reportA, "anthropic:7d:fable").window?.resetsAt).toBe(1_780_617_600_000);
 		expect(reportB.metadata?.headersUpdatedAt).toBeUndefined();
 		expect(requireLimit(reportB, "anthropic:7d:fable").amount.used).toBe(13);

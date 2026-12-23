@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
 import type { UsageFetchContext, UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import { resolveSampledPace } from "@oh-my-pi/pi-ai/usage/pace";
 import { parseStencilRateLimitHeaders, stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 
 const BASE = "https://cloud.example.test";
@@ -53,6 +54,33 @@ describe("Stencil Cloud usage", () => {
 		const second = await stencilUsageProvider.fetchUsage(params(), { ...ctx, previousReport: first ?? undefined });
 		expect(sent[1].headers.get("if-none-match")).toBe('"v1"');
 		expect(second?.limits).toEqual(first?.limits ?? []);
+	});
+
+	it("paces a row kept by a partial header merge from the 304 that confirms it", async () => {
+		const DAY = 86_400_000;
+		const now = Date.now();
+		const body = {
+			...USAGE_BODY,
+			windows: { weekly7d: { usedFraction: 0.5, resetsAt: (now + 3 * DAY) / 1000, state: "ok" } },
+		};
+		const polled = await stencilUsageProvider.fetchUsage(params(), {
+			fetch: async () => Response.json(body, { headers: { etag: '"v1"' } }),
+		});
+		if (!polled) throw new Error("expected a usage report");
+		// A later response carried only the 5h gauge, so the weekly row kept its two-day-old sample time.
+		const previousReport = {
+			...polled,
+			limits: polled.limits.map(limit => ({ ...limit, sampledAt: now - 2 * DAY })),
+		};
+
+		const revalidated = await stencilUsageProvider.fetchUsage(params(), {
+			fetch: async () => new Response(null, { status: 304 }),
+			previousReport,
+		});
+		if (!revalidated) throw new Error("expected the cached report on 304");
+		const pace = resolveSampledPace(revalidated.limits[0]!, revalidated.fetchedAt, revalidated.fetchedAt);
+		expect(pace?.expectedUsedPercent).toBeCloseTo((4 / 7) * 100, 1);
+		expect(pace?.willLastToReset).toBe(true);
 	});
 
 	it("attributes the report to the OAuth login's sub and email, not the workspace", async () => {
