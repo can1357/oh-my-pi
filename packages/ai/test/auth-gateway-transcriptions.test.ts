@@ -109,7 +109,12 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		const harness = await boot();
 		const observed: object[] = [];
 		vi.spyOn(harness.storage.usage, "observe").mockImplementation(entry => observed.push(entry));
-		const body = form("openai/whisper-1", { language: "en" }, new File([AUDIO], "sample.wav", { type: "audio/wav" }));
+		// Bun before 1.5 rewrote a multipart `audio/wav` part to `audio/x-wav`; `audio/mpeg` survives either way.
+		const body = form(
+			"openai/whisper-1",
+			{ language: "en" },
+			new File([AUDIO], "sample.mp3", { type: "audio/mpeg" }),
+		);
 		const response = await send(harness, body, { "x-omp-app": "dictation-client" });
 
 		expect(response.status).toBe(200);
@@ -121,8 +126,8 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 				model: "whisper-1",
 				responseFormat: "json",
 				language: "en",
-				fileName: "sample.wav",
-				mimeType: "audio/x-wav",
+				fileName: "sample.mp3",
+				mimeType: "audio/mpeg",
 				audio: AUDIO,
 			},
 		]);

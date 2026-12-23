@@ -234,7 +234,10 @@ class StreamProjector {
 		if (source === undefined || text === undefined) return;
 		let live = this.#live.get(index);
 		if (live === undefined) this.#live.set(index, (live = { source: "", cut: 0, sent: "" }));
-		if (live.held || text.length - live.source.length < Math.max(MIN_STREAM_STEP, text.length >> 6)) return;
+		const titles = source.type === "thinking" && source.titles === true;
+		if (live.held || (!titles && text.length - live.source.length < Math.max(MIN_STREAM_STEP, text.length >> 6))) {
+			return;
+		}
 		if (!text.startsWith(live.source)) {
 			live.held = true;
 			return;
@@ -266,7 +269,12 @@ class StreamProjector {
 			live.open = open;
 			return json === live.sent ? undefined : { block: pendingCall(source, parseStreamingJson(json)), json };
 		}
-		const cut = this.obfuscator.streamPrefixEnd(text, live.cut);
+		// Each thinking title arrives as a whole line and the next may be seconds away: a finished line is
+		// redacted like a finished block, not held in case it grows into a secret.
+		const cut =
+			source.type === "thinking" && source.titles
+				? text.lastIndexOf("\n") + 1
+				: this.obfuscator.streamPrefixEnd(text, live.cut);
 		if (cut === live.cut) return undefined;
 		live.cut = cut;
 		const prefix = text.slice(0, cut);
@@ -275,7 +283,13 @@ class StreamProjector {
 				return { block: { type: "text", text: prefix } };
 			case "thinking":
 				return {
-					block: { type: "thinking", thinking: prefix, summary: source.summary, narration: source.narration },
+					block: {
+						type: "thinking",
+						thinking: prefix,
+						summary: source.summary,
+						narration: source.narration,
+						titles: source.titles,
+					},
 				};
 			case "toolCall":
 				return { block: pendingCall(source, { input: prefix }) };
@@ -313,7 +327,13 @@ class StreamProjector {
 					content.push({ type: "text", text: "" });
 					break;
 				case "thinking":
-					content.push({ type: "thinking", thinking: "", summary: block.summary, narration: block.narration });
+					content.push({
+						type: "thinking",
+						thinking: "",
+						summary: block.summary,
+						narration: block.narration,
+						titles: block.titles,
+					});
 					break;
 				case "toolCall":
 					content.push(pendingCall(block, {}));
