@@ -287,6 +287,19 @@ describe("config file edits under a running session", () => {
 		}
 	});
 
+	it("keeps a selected tool when navigating back to an older Codex head", async () => {
+		const { session, settings, sent } = await start(CODEX);
+		const reply = session.sessionManager.getLeafId();
+		if (!reply) throw new Error("missing first reply");
+		cfgFindEnabled.override(settings, "on");
+		await settle(session);
+		await session.prompt("selected");
+		await session.navigateTree(reply);
+		await session.prompt("on the other branch");
+		expect(sent[0]!.toolNames).not.toContain("find");
+		expect(sent.at(-1)!.toolNames).toContain("find");
+	});
+
 	it("forgets a pending server when the transcript changes", async () => {
 		const { session, sent } = await start(CODEX);
 		await session.setActiveToolsByName(["read"]);

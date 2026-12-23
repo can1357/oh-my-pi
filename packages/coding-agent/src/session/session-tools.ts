@@ -2420,7 +2420,6 @@ export class SessionTools {
 	 */
 	restartHeads(restored: PersistedHead | undefined): void {
 		this.#heads.clear();
-		this.#userTools.clear();
 		this.#userMcpServers.clear();
 		this.#headDrift = true;
 		this.#restartSeq = this.#host.forcedSeq();
@@ -3291,6 +3290,7 @@ export class SessionTools {
 			// Sampled before the delta: it still carries names mounted under the
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
+			const mounted = userInitiated && this.#toolCommands ? [...this.#toolCommands.mountedNames] : [];
 			const delta = await reconcile(name => this.#builtInToolNames.has(name));
 			for (const name of delta.removed) {
 				enabled.delete(name);
@@ -3311,7 +3311,7 @@ export class SessionTools {
 				[...enabled],
 				undefined,
 				undefined,
-				userInitiated ? delta.added.map(tool => tool.name) : [],
+				userInitiated ? [...mounted, ...delta.added.map(tool => tool.name)] : [],
 			);
 		});
 	}
