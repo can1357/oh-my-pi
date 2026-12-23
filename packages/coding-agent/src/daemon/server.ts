@@ -542,7 +542,7 @@ class Daemon {
 
 	/** Arm (or re-arm) the idle timer for the time left on the current wait. */
 	#armIdleTimer(remainingMs: number): void {
-		if (this.#closing || this.#keepsDaemonAlive()) return;
+		if (this.#closing || this.#keepsDaemonAlive() || !Number.isFinite(remainingMs)) return;
 		if (remainingMs <= 0) {
 			if (!this.#touch || this.#touch.stopIfIdle()) void this.shutdown();
 			return;
@@ -620,7 +620,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 			store,
 			resumed,
 			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
-			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS, { allowInfinite: true }),
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {

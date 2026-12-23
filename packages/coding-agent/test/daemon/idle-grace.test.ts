@@ -1,8 +1,8 @@
 /**
  * `OMP_DAEMON_IDLE_GRACE_MS` is the daemon's idle-exit wait after its last client
- * disconnects: `-1` exits at once, `0` / other negative / non-numeric values fall
- * back to the 3 s default, and a long grace (including one past `setTimeout`'s
- * 32-bit limit) does not collapse into a near-instant exit.
+ * disconnects: `-1` keeps the daemon running indefinitely, `0` / other negative /
+ * non-numeric values fall back to the 3 s default, and a long grace (including one
+ * past `setTimeout`'s 32-bit limit) does not collapse into a near-instant exit.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -28,12 +28,12 @@ async function startDaemon(env: Record<string, string>): Promise<{ daemon: TestD
 }
 
 describe("daemon idle grace from env", () => {
-	it("parses OMP_DAEMON_IDLE_GRACE_MS as a JavaScript number, honoring -1 as 0 and falling back on 0, other negatives, blank, non-finite, or non-numeric values", () => {
+	it("parses OMP_DAEMON_IDLE_GRACE_MS as a JavaScript number, honoring -1 as infinite and falling back on 0, other negatives, blank, non-finite, or non-numeric values", () => {
 		const saved = process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
 		try {
 			for (const [value, expected] of [
-				["-1", 0],
-				[" -1 ", 0],
+				["-1", Number.POSITIVE_INFINITY],
+				[" -1 ", Number.POSITIVE_INFINITY],
 				["1", 1],
 				["3000", 3000],
 				["2.5", 2.5],
@@ -43,26 +43,34 @@ describe("daemon idle grace from env", () => {
 				[" 250 ", 250],
 			] as const) {
 				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
-				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(expected);
+				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS, { allowInfinite: true })).toBe(
+					expected,
+				);
 			}
 			for (const value of ["0", "-0", "-2", "5s", "abc", "", "   ", "Infinity", "-Infinity", "NaN"]) {
 				process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = value;
-				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(DEFAULT_GRACE_MS);
+				expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS, { allowInfinite: true })).toBe(
+					DEFAULT_GRACE_MS,
+				);
 			}
-			delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
+			// Without allowInfinite (e.g. resume lease grace), -1 still falls back to the default.
+			process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = "-1";
 			expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS)).toBe(DEFAULT_GRACE_MS);
+			delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
+			expect(graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DEFAULT_GRACE_MS, { allowInfinite: true })).toBe(
+				DEFAULT_GRACE_MS,
+			);
 		} finally {
 			if (saved === undefined) delete process.env[DAEMON_IDLE_EXIT_GRACE_ENV];
 			else process.env[DAEMON_IDLE_EXIT_GRACE_ENV] = saved;
 		}
 	});
 
-	it("exits at once when OMP_DAEMON_IDLE_GRACE_MS is -1", async () => {
+	it("stays alive past the 3 s default when OMP_DAEMON_IDLE_GRACE_MS is -1", async () => {
 		const { conn, daemon: d } = await startDaemon({ [DAEMON_IDLE_EXIT_GRACE_ENV]: "-1" });
 		await conn.close();
-		// The shutdown clears the lock on exit; -1 disables the 3 s default grace.
-		await until(() => (d.running ? undefined : true), "daemon to exit with -1 idle grace", 3_000);
-		expect(d.running).toBe(false);
+		await Bun.sleep(4_000);
+		expect(d.running).toBe(true);
 	}, 30_000);
 
 	it("waits the 3 s default after the last client leaves when the grace is 0", async () => {
@@ -103,8 +111,8 @@ describe("daemon idle grace from env", () => {
 		expect(d.running).toBe(true);
 	}, 30_000);
 
-	it("keeps the startup wait when an unauthenticated socket closes before sending hello with a -1 grace", async () => {
-		const started = await TestDaemon.startRaw({ env: { [DAEMON_IDLE_EXIT_GRACE_ENV]: "-1" } });
+	it("keeps the startup wait when an unauthenticated socket closes before sending hello with a short grace", async () => {
+		const started = await TestDaemon.startRaw({ env: { [DAEMON_IDLE_EXIT_GRACE_ENV]: "100" } });
 		daemon = started.daemon;
 		started.raw.destroy();
 		await Bun.sleep(1_000);

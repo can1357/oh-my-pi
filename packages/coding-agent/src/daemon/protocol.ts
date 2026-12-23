@@ -42,14 +42,14 @@ export const DAEMON_IDLE_EXIT_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
 
 /**
  * Milliseconds from env var `name`, parsed as a JavaScript number: `1e6` reads as `1000000`,
- * `2.5` as `2.5`. `-1` disables the grace (returns `0`, so an idle daemon exits at once); `0`,
- * other negative values, blank, non-finite, non-numeric, and unset values use `fallback`.
+ * `2.5` as `2.5`. When `allowInfinite` is set, `-1` returns `Infinity` (never expire); `0`,
+ * negative values, blank, non-finite, non-numeric, and unset values use `fallback`.
  */
-export function graceMsFromEnv(name: string, fallback: number): number {
+export function graceMsFromEnv(name: string, fallback: number, options?: { allowInfinite?: boolean }): number {
 	const raw = process.env[name]?.trim();
 	if (!raw) return fallback;
 	const graceMs = Number(raw);
-	if (graceMs === -1) return 0;
+	if (options?.allowInfinite && graceMs === -1) return Number.POSITIVE_INFINITY;
 	return Number.isFinite(graceMs) && graceMs > 0 ? graceMs : fallback;
 }
 
