@@ -685,6 +685,85 @@ describe("AgentSession handoff", () => {
 		expect(streamOptions.parentSessionId).toBe(session.sessionId);
 	});
 
+	describe("handoff-session live", () => {
+		async function rebuildLive(handoffSession: "fork" | "live" = "live") {
+			await rebuild({
+				agent: { initialState: { model: { ...model, handoffSession } } },
+				settings: {
+					"compaction.idleMethodOrder": ["handoff"],
+					"compaction.methodOrder": ["handoff"],
+				},
+			});
+			return vi.spyOn(session, "releaseSideSession");
+		}
+
+		it("runs an automatic handoff on the live session and drops its provider state, even on success", async () => {
+			const release = await rebuildLive();
+			const main = useMock([{ content: ["main reply"] }]);
+			await session.prompt("main question");
+			const mainSessionId = main.calls[0]!.options?.sessionId;
+			if (!mainSessionId) throw new Error("Expected the main turn to send a session id");
+			const spy = mockHandoff();
+			await session.runIdleCompaction();
+
+			const options = spy.mock.calls[0]![2];
+			expect(options.liveSession).toBe(true);
+			expect(options.streamOptions.sessionId).toBe(mainSessionId);
+			expect(options.streamOptions.cursorRole).toBe("fork");
+			expect(release.mock.calls).toEqual([[mainSessionId]]);
+			expect(hasCompaction()).toBe(true);
+		});
+
+		it("keeps a rejected live handoff out of the next turn and drops the provider state it left", async () => {
+			const release = await rebuildLive();
+			mockHandoff("not a handoff document");
+			await session.runIdleCompaction();
+			expect(release.mock.calls).toEqual([[session.agent.sessionId!]]);
+			expect(hasCompaction()).toBe(false);
+
+			const mock = useMock([{ content: ["next reply"] }]);
+			await session.prompt("next question");
+			const sent = JSON.stringify(mock.calls[0]!.context.messages);
+			expect(sent).toContain("next question");
+			expect(sent).not.toContain("not a handoff document");
+			expect(sent).not.toContain("## Goal");
+		});
+
+		it("drops the live provider state at the abort, not when the cancelled request settles", async () => {
+			const release = await rebuildLive();
+			const started = Promise.withResolvers<void>();
+			const settle = Promise.withResolvers<string>();
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(() => {
+				started.resolve();
+				return settle.promise;
+			});
+			const idle = session.runIdleCompaction();
+			await started.promise;
+			expect(release).not.toHaveBeenCalled();
+			session.abortCompaction();
+			expect(release.mock.calls).toEqual([[session.agent.sessionId!]]);
+
+			settle.resolve(HANDOFF_TEXT);
+			await idle;
+			expect(release).toHaveBeenCalledTimes(1);
+			expect(hasCompaction()).toBe(false);
+		});
+
+		it("still forks for a manual background handoff and for a model that has not opted in", async () => {
+			await rebuildLive();
+			const spy = mockHandoff();
+			await session.compact(undefined, { mode: "handoff" });
+			await rebuildLive("fork");
+			await session.runIdleCompaction();
+
+			expect(spy).toHaveBeenCalledTimes(2);
+			for (const [, , options] of spy.mock.calls) {
+				expect(options.liveSession).toBe(false);
+				expect(options.streamOptions.sessionId).toContain(":side:");
+			}
+		});
+	});
+
 	it("saves auto-handoff but not manual handoff when artifact writing is enabled", async () => {
 		cfgCompactionHandoffSaveToDisk.set(session.settings, true);
 		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);

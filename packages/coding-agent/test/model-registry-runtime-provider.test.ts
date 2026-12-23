@@ -12,6 +12,7 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { resolveSideTurnCache } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -1013,6 +1014,51 @@ describe("ModelRegistry runtime provider registration", () => {
 		if (modelUrl) expect(configured.find("charm-hyper", "glm-5.3")?.baseUrl).toBe(modelUrl);
 		else expect(configured.getAll().some(model => model.provider === "charm-hyper")).toBe(false);
 		expect(configured.getProviderBaseUrl("charm-hyper")).toBe("https://gateway.internal");
+	});
+
+	test("optionalRules skip unknown directives but still reject invalid values", () => {
+		const provider = "optional-rules-provider";
+		const config = (rules: ProviderConfigInput) => runtime({ models: [spec("m")], ...rules });
+		const cacheOf = () => resolveSideTurnCache(registry.find(provider, "m")!);
+
+		register(provider, config({ optionalRules: { "from-a-newer-omp": 1, "side-turn-cache": "never" } }));
+		expect(cacheOf()).toBe("never");
+		register(
+			provider,
+			config({ rules: { "side-turn-cache": "turn-end" }, optionalRules: { "side-turn-cache": "never" } }),
+		);
+		expect(cacheOf()).toBe("turn-end");
+
+		expect(() => register(provider, config({ rules: { "from-a-newer-omp": 1 } }))).toThrow("from-a-newer-omp");
+		expect(() => register(provider, config({ optionalRules: { "side-turn-cache": "sometimes" } }))).toThrow(
+			"sometimes",
+		);
+		registry.unregisterProvider(provider);
+	});
+
+	test("modelRules override provider rules per model, and unregistering drops them", () => {
+		const provider = "model-rules-provider";
+		const models = ["claude-a", "claude-b", "gemini-a"].map(id => spec(id));
+		const caches = () => models.map(({ id }) => resolveSideTurnCache(registry.find(provider, id)!));
+		register(
+			provider,
+			runtime({
+				models,
+				rules: { "side-turn-cache": "never" },
+				modelRules: {
+					"claude-b": { rules: { "side-turn-cache": "always" } },
+					"*": { optionalRules: { "from-a-newer-omp": true } },
+					"claude-*": { rules: { "side-turn-cache": "never" } },
+					"CLAUDE*": { rules: { "side-turn-cache": "turn-end" } },
+				},
+			}),
+		);
+		expect(caches()).toEqual(["turn-end", "always", "never"]);
+
+		registry.unregisterProvider(provider);
+		register(provider, runtime({ models }));
+		expect(caches()).toEqual(["always", "always", "always"]);
+		registry.unregisterProvider(provider);
 	});
 
 	describe("auth-gated discovery and the model cache", () => {
