@@ -127,9 +127,12 @@ const LOCAL_TEXT_TOOLS = wordTable("ask todo wait checkpoint rewind yield think"
 const FILE_WRITE_TOOLS = wordTable("write edit");
 /**
  * URL schemes that resolve on this machine without running anything; any other (`https://`, `ssh://`, `issue://`,
- * `mcp://`) leaves it, and `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters).
+ * `mcp://`) leaves it, `git://` runs git, which runs the repository's configured hooks (fsmonitor, filters), and
+ * `vault://` runs the Obsidian CLI.
  */
-const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp conflict");
+const LOCAL_URL_SCHEMES = wordTable(
+	"local file skill rule memory agent history session proc cfg security attachment help omp conflict",
+);
 
 /** Whether any string in `value` names a URL that leaves this machine. */
 function namesRemoteUrl(value: unknown): boolean {

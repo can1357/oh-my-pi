@@ -716,6 +716,9 @@ describe("tool guard", () => {
 			"file:///repo/photo.png%3Fq=describe",
 			"skill://design/photo.png?q=describe",
 			"README.md;skill://design/photo.png?q=describe",
+			"attachment://1?q=describe",
+			// Obsidian's CLI answers these.
+			"vault://notes/a.md",
 			// A URI no built-in scheme owns is asked of the MCP servers.
 			"urn:example:SECRET",
 			"README.md,urn:example:SECRET",
@@ -740,6 +743,11 @@ describe("tool guard", () => {
 			"state.db:users?q=SELECT 1",
 			"history://Main?turns=-1",
 			"local://notes.md;src/*.ts",
+			"rule://style",
+			"attachment://1",
+			"memory://root/notes.md",
+			"cfg://tools",
+			"security://scans",
 		];
 		expect(local.filter(path => judged("read", path))).toEqual([]);
 	});
