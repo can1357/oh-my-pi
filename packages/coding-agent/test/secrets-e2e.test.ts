@@ -484,65 +484,67 @@ describe("session secret boundaries", () => {
 		"a prompt": (session, text) => session.prompt(text),
 		"a prompt from the composer": (session, text) => session.prompt(text, { richText: [text] }),
 		"an extension's user message": (session, text) => session.sendUserMessage(text),
-		"a steering message": async (session, text) => {
-			const running = session.prompt("first");
-			await session.steer(text);
-			await running;
-			await session.waitForIdle();
-		},
-		"a queued follow-up": async (session, text) => {
-			const running = session.prompt("first");
-			await session.followUp(text);
-			await running;
-			await session.waitForIdle();
-		},
+	};
+	const QUEUE_PATHS: typeof PROMPT_PATHS = {
+		"a steering message": (session, text) => session.steer(text),
+		"a queued follow-up": (session, text) => session.followUp(text),
 	};
 	for (const mode of ["auto", "on"] as const) {
-		it.each(Object.entries(PROMPT_PATHS))(
-			`keeps math and unknown tokens in %s (secrets ${mode})`,
-			async (_name, send) => {
-				const model = createMockModel({ handler: () => ({ content: ["ok"] }) });
-				const target = await openSession(model, { "secrets.enabled": mode });
-				await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
-				const math = "In $$2026$$ and $$NASA$$";
+		it.each([
+			...Object.entries(PROMPT_PATHS).map(([name, send]) => [name, send, false] as const),
+			...Object.entries(QUEUE_PATHS).map(([name, send]) => [name, send, true] as const),
+		])(`keeps math in %s, without another session's token (secrets ${mode})`, async (_name, send, queued) => {
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const model = createMockModel({
+				handler: async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["ok"] };
+				},
+			});
+			const target = await openSession(model, { "secrets.enabled": mode });
+			await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+			const text = `In $$2026$$ and $$NASA$$, ${FOREIGN} now ${SECRET}`;
 
-				await send(target, `${math}, ${FOREIGN} now`);
-				await target.prompt(`Use ${SECRET} in $$2026$$`);
-				await target.sessionManager.flush();
+			if (queued) {
+				const running = target.prompt("first");
+				await started.promise;
+				await send(target, text);
+				release.resolve();
+				await running;
+				await target.waitForIdle();
+			} else {
+				release.resolve();
+				await send(target, text);
+			}
+			await target.sessionManager.flush();
 
-				const sent = JSON.stringify(model.calls.map(call => call.context.messages));
-				expect(sent).toContain(`${math}, ${FOREIGN} now`);
-				const jsonl = await Bun.file(target.sessionFile!).text();
-				const stored = jsonl
-					.split("\n")
-					.filter(Boolean)
-					.map(line => JSON.parse(line) as RawFileEntry)
-					.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []))
-					.find(message => JSON.stringify(message).includes("$$NASA$$"));
-				expect(JSON.stringify(stored?.content)).toContain(math);
-				expect(JSON.stringify(stored)).toContain("FORMER_BADC0DE7KQ4M:U");
-				expect(stored?.richText).toEqual([
-					`${math}, `,
-					{ type: "secret", id: "", ref: FOREIGN.slice(2, -2) },
-					" now",
-				]);
-				expect(sent).toContain("Use $$SEC1$$ in $$2026$$");
-				for (const text of [sent, jsonl]) expect(text).not.toContain(SECRET);
-			},
-		);
+			const requests = model.calls.map(call => JSON.stringify(call.context.messages));
+			expect(requests).toHaveLength(queued ? 2 : 1);
+			if (queued) expect(requests[0]).not.toContain("NASA");
+			const delivered = requests.at(-1)!;
+			expect(delivered).toContain("In $$2026$$ and $$NASA$$,  now $$SEC1$$");
+			const jsonl = await Bun.file(target.sessionFile!).text();
+			expect(jsonl).toContain("In $$2026$$ and $$NASA$$,  now @s:api-key");
+			expect(delivered).not.toContain("FORMER");
+			for (const saved of [delivered, jsonl]) expect(saved).not.toContain(SECRET);
+		});
 	}
 
-	it("sends the model what an older entry kept of a dropped token", async () => {
+	it("keeps refs that older entries saved out of the model request", async () => {
 		const model = createMockModel({ handler: () => ({ content: ["ok"] }) });
 		const target = await openSession(model);
 		target.agent.state.messages.push({
 			role: "user",
 			content: [{ type: "text", text: "In  now" }],
-			richText: ["In ", { type: "secret", id: "", ref: "2026" }, " now"],
+			richText: ["In ", { type: "secret", id: "", ref: FOREIGN.slice(2, -2) }, " now"],
 			timestamp: 1,
 		});
 		await target.prompt("next");
-		expect(JSON.stringify(model.calls[0]?.context.messages)).toContain("In $$2026$$ now");
+		const sent = JSON.stringify(model.calls[0]?.context.messages);
+		expect(sent).toContain("In  now");
+		expect(sent).not.toContain("FORMER");
 	});
 
 	it.each(["auto", "on"] as const)("scans unregistered environment secrets only in on mode (%s)", async mode => {

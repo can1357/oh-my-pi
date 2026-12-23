@@ -4,7 +4,7 @@ import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { queueChipRichText, toRestoredQueuedMessage } from "../src/session/queued-messages";
 import { Composer } from "../src/ui/composer/composer";
-import { pngImage } from "./helpers/tcodingagen16";
+import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 test("dequeue keeps secret, model and mention atoms and the correct image after merging with a draft", () => {
 	const draftImage = pngImage("ZHJhZnQ=");
@@ -53,4 +53,22 @@ test("dequeue keeps secret, model and mention atoms and the correct image after 
 		[media.dims, media.blob, queuedImage],
 		[draft.dims, undefined, draftImage],
 	]);
+});
+
+test("a queued message stored as text keeps its math through dequeue, editor and submit", async () => {
+	const text = "In $$2026$$ now";
+	const queued = { role: "user" as const, timestamp: 1, content: text };
+	const { ctx, editor, session } = createInputContext({
+		session: {
+			isStreaming: true,
+			clearQueue: () => ({ steering: [toRestoredQueuedMessage(queued)], followUp: [] }),
+		},
+	});
+	const controller = new InputController(ctx);
+	controller.setupEditorSubmitHandler();
+
+	expect(controller.restoreQueuedMessagesToEditor()).toBe(1);
+	expect(editor.richText()).toEqual([text]);
+	await submitDraft(editor, editor.expandedText());
+	expect(session.prompt.mock.calls[0]![0]).toBe(text);
 });

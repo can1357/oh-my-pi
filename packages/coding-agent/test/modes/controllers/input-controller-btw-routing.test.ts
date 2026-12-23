@@ -6,7 +6,10 @@ import { SecretObfuscator } from "../../../src/secrets/obfuscator";
 import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
 
 /** An editor wired for Enter while main streams, with `steeringTarget` set and the /btw side taking `takes`. */
-function streaming(target: "steer" | "aside", takes = true, obfuscator?: SecretObfuscator) {
+function streaming(
+	target: "steer" | "aside",
+	{ takes = true, obfuscator }: { takes?: boolean; obfuscator?: SecretObfuscator } = {},
+) {
 	const askBtwWhileWorking = vi.fn(async (_message: BtwSpanMessage) => takes);
 	const t = createInputContext({
 		ctx: { settings: Settings.isolated({ steeringTarget: target }), askBtwWhileWorking },
@@ -35,7 +38,7 @@ describe("Enter while main works", () => {
 	it("with aside, keeps math and masks secrets in the side question", async () => {
 		const secrets = new SecretObfuscator([], "K".repeat(43));
 		const token = secrets.registerNamedSecret("staging", "invented-value-57");
-		const t = streaming("aside", true, secrets);
+		const t = streaming("aside", { obfuscator: secrets });
 		await t.submit("In $$2026$$ use invented-value-57");
 		expect(t.askBtwWhileWorking.mock.calls[0]![0]).toMatchObject({ question: `In $$2026$$ use ${token}` });
 	});
@@ -44,7 +47,7 @@ describe("Enter while main works", () => {
 		for (const [t, text] of [
 			[streaming("steer"), "also add new arrivals"],
 			[streaming("aside"), "/unknown thing"],
-			[streaming("aside", false), "also add new arrivals"],
+			[streaming("aside", { takes: false }), "also add new arrivals"],
 		] as const) {
 			await t.submit(text);
 			expect(t.session.prompt).toHaveBeenCalledTimes(1);

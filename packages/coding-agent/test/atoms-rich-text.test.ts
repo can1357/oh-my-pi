@@ -18,6 +18,7 @@ import {
 	richTextFromProviderText,
 	richTextToLlmText,
 	richTextToMarkdownView,
+	richTextToPlainCopy,
 	richTextToSpans,
 	SessionAtomRefs,
 	stripAtomRefs,
@@ -167,23 +168,23 @@ describe("parser and secret projections", () => {
 		expect(parts.at(-1)).toBe("]");
 	});
 
-	it("masks a stale placeholder in clipboard and legacy display, and sends the model its token", () => {
+	it("masks a stale placeholder in clipboard and legacy display without replaying it", () => {
 		const raw = "left $$FORMER_BADC0DE7KQ4M:U$$ right";
 		const projected = richTextFromProviderText(raw);
 		const body = { type: "secret", id: "", ref: "FORMER_BADC0DE7KQ4M:U" } as const;
 		expect(projected).toEqual(["left ", body, " right"]);
 		expect(legacyTextToRichText(raw)).toEqual(flattenRichText(projected));
-		expect(richTextToLlmText(projected)).toBe(raw);
+		expect(richTextToLlmText(projected)).toBe("left  right");
 		expect(encodeRichTextClipboard(projected).text).toBe("left  right");
 	});
 
-	it("sends scanner refs as their token, never as the value", () => {
+	it("sends recognized scanner refs only with their original obfuscator", () => {
 		const value = "scanner-value-T97H";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: value }], "K".repeat(43));
 		const token = obfuscator.obfuscate(value);
 		const rich = richTextFromProviderText(token, obfuscator);
 		expect(richTextToLlmText(rich, { obfuscator })).toBe(token);
-		expect(richTextToLlmText(rich)).toBe(token);
+		expect(richTextToLlmText(rich)).toBe("");
 		expect(encodeRichTextClipboard(rich).richtextJson).not.toContain(value);
 	});
 
@@ -199,6 +200,8 @@ describe("parser and secret projections", () => {
 			"$$ABCD:U$$",
 			"$$ABCDEFGHIJKLM$$",
 			"$$SEC123456789$$",
+			"$$SEC123456789:U$$",
+			"$$X_SEC123456789$$",
 		]) {
 			const text = `In ${math} now`;
 			expect(obfuscateRichText(text, obfuscator)).toEqual([text]);
@@ -214,7 +217,18 @@ describe("parser and secret projections", () => {
 			secret,
 		]);
 		// The value's token starts at the closing delimiter of what looks like math.
-		expect(obfuscateRichText(`$$2026${value}`, obfuscator)).toMatchObject(["$$2026", secret]);
+		for (const letters of ["$$2026", "$$ABCDEFGHIJKL"]) {
+			const rich = obfuscateRichText(letters + value, obfuscator);
+			expect(rich).toMatchObject([letters, secret]);
+			const { text, marks } = richTextToMarkdownView(rich);
+			expect(marks.map(mark => mark.t)).toEqual([expect.stringContaining("#deploy")]);
+			expect(text).toBe(letters + marks[0]!.t);
+			expect(richTextToPlainCopy(rich)).toBe(`${letters}@s:deploy`);
+			expect(richTextToLlmText(rich, { obfuscator })).toBe(letters + known);
+		}
+		const foreign = obfuscateRichText(`$$FORMER_BADC0DE7KQ4M:U${value}`, obfuscator);
+		expect(foreign).toMatchObject([{ type: "secret", id: "", ref: "FORMER_BADC0DE7KQ4M:U" }, secret]);
+		expect(richTextToLlmText(foreign, { obfuscator })).toBe(known);
 	});
 
 	it("obfuscates nested paste text and mention URL metadata without retaining the value", () => {

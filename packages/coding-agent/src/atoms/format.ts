@@ -272,8 +272,10 @@ export function richTextToLlmText(rich: RichText, context: RichTextLlmContext = 
 		switch (part.type) {
 			case "secret": {
 				if (part.id) text += obfuscator?.placeholderForNamedSecret(part.id) ?? atomPlainCopy(part);
-				// Another session's token goes out as it is: it holds no value, and only a session that knows the secret can resolve it.
-				else if (part.ref) text += `$$${part.ref}$$`;
+				else if (part.ref) {
+					const token = `$$${part.ref}$$`;
+					if (obfuscator?.describePlaceholder(token)) text += token;
+				}
 				break;
 			}
 			case "image": {
