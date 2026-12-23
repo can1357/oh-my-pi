@@ -2095,6 +2095,16 @@ export class Settings {
 		return this.#agentDir;
 	}
 
+	/** Whether this instance exists only in memory (`Settings.isolated`, overlays, projections). */
+	get isInMemory(): boolean {
+		return this.#configPath === null;
+	}
+
+	/** Whether this instance persists global state to disk (`false` for in-memory and read-only loads). */
+	get isPersisted(): boolean {
+		return this.#persist;
+	}
+
 	/** Resolved absolute paths of the config overlays supplied to this instance. */
 	getConfigFiles(): readonly string[] {
 		return [...this.#configFiles];

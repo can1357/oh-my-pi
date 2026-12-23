@@ -3,7 +3,6 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
-	cfgSeenDefaults,
 	cfgSetupVersion,
 	cfgSteeringTarget,
 	cfgThemeDark,
@@ -13,6 +12,7 @@ import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
 	type DefaultChange,
+	readSeenDefaults,
 	runDefaultChangePrompts,
 	runProviderSetupWizard,
 	runSetupWizard,
@@ -254,7 +254,7 @@ describe("the setup page in Tern", () => {
 			previous: "steer",
 			text: { about: "About.", before: "Before.", now: "Now.", why: "Why." },
 		};
-		const scenes = selectDefaultChangeScenes(settings, { isTTY: true }, [change]);
+		const scenes = await selectDefaultChangeScenes(settings, { isTTY: true }, [change]);
 		const done = runDefaultChangePrompts(ctx, scenes);
 		await settle();
 
@@ -274,7 +274,7 @@ describe("the setup page in Tern", () => {
 		await done;
 		expect(ui.page()).toBeUndefined();
 		expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
-		expect(cfgSeenDefaults.get(settings)[cfgSteeringTarget.id]).toBe("aside");
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("aside");
 		expect(cfgSetupVersion.get(settings)).toBe(0);
 		expect(events).toEqual([]);
 	});
@@ -294,9 +294,10 @@ describe("the setup page in Tern", () => {
 				setting: cfgThemeDark,
 				previous: "dark",
 				text: { about: "About theme.", before: "Before.", now: "Now.", why: "Why." },
+				audience: "any",
 			},
 		];
-		const scenes = selectDefaultChangeScenes(settings, { isTTY: true }, history);
+		const scenes = await selectDefaultChangeScenes(settings, { isTTY: true }, history);
 		expect(scenes).toHaveLength(2);
 		const done = runDefaultChangePrompts(ctx, scenes);
 		await settle();
@@ -304,15 +305,15 @@ describe("the setup page in Tern", () => {
 		// Confirm scene 1 (Keep) → marks steeringTarget seen and advances to scene 2.
 		ui.type(ENTER);
 		await settle();
-		expect(cfgSeenDefaults.get(settings)[cfgSteeringTarget.id]).toBe("aside");
-		expect(cfgSeenDefaults.get(settings)[cfgThemeDark.id]).toBeUndefined();
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("aside");
+		expect((await readSeenDefaults(settings))[cfgThemeDark.id]).toBeUndefined();
 
 		// Abort on scene 2 with Ctrl+C → closes immediately without marking theme.dark seen.
 		ui.type(CTRL_C);
 		await done;
 		expect(ui.page()).toBeUndefined();
-		expect(cfgSeenDefaults.get(settings)[cfgThemeDark.id]).toBeUndefined();
-		expect(selectDefaultChangeScenes(settings, { isTTY: true }, history).map(scene => scene.id)).toEqual([
+		expect((await readSeenDefaults(settings))[cfgThemeDark.id]).toBeUndefined();
+		expect((await selectDefaultChangeScenes(settings, { isTTY: true }, history)).map(scene => scene.id)).toEqual([
 			"changed-default-theme.dark",
 		]);
 		expect(events).toEqual([]);
