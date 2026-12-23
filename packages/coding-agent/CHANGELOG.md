@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Sessions with server-managed context no longer compact or switch models just because the local transcript is large when the server reports enough headroom ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+- When a provider rejects a history rebuild, omp tries compaction up to twice, then stops without switching models or silently continuing if the request still fails or compaction cannot help ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

@@ -1928,6 +1928,12 @@ export interface AssistantMessage {
 	 */
 	errorInternal?: boolean;
 	/**
+	 * True when the provider rejected the request because it requires a shorter
+	 * history, even if the request fits the local context window. Routes directly
+	 * to history compaction without retry, fallback-model switch, or context promotion.
+	 */
+	errorRequiresCompaction?: boolean;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the

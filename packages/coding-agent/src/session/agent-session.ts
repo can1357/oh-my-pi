@@ -6724,10 +6724,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
 				if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-					// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
+					// Early return skips the error tail; still record why the goal stopped.
 					if (
 						compactionResult.automaticContinuationBlocked &&
-						(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
+						(AIError.isPayloadRejection(msg) ||
+							msg.errorRequiresCompaction === true ||
+							!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
 					) {
 						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 					}
@@ -6858,7 +6860,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 			}
-			if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
+			if (
+				compactionResult.automaticContinuationBlocked &&
+				(AIError.isPayloadRejection(msg) || msg.errorRequiresCompaction === true)
+			) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
@@ -7019,7 +7024,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// that just failed — an unbounded loop. Skip the cooldown-expiry revert
 			// for retries; the primary can still be restored on the next user
 			// prompt or after the saga terminates.
-			const isAutomaticRetry = request.options.source === "automatic-retry";
+			const isAutomaticRetry =
+				request.options.source === "automatic-retry" ||
+				request.options.source === "compaction-retry" ||
+				request.options.source === "shake-retry" ||
+				request.options.source === "experimental-context-rollover-retry";
 			let reverted = false;
 			if (!isAutomaticRetry) {
 				try {
