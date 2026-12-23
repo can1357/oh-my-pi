@@ -2002,7 +2002,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
+		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v9`, [
 			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
 		]);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
@@ -2037,6 +2037,29 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("vllm-fast", "Fresh")?.contextWindow).toBe(262_144);
 		expect(registry.find("vllm-fast", "Stale")).toBeUndefined();
 	});
+
+	test.each([
+		["openai-models-list", "gw:openai-models-list-context-v10"],
+		["proxy", "gw:proxy-v2-context-v8"],
+		["lm-studio", "gw:lm-studio-context-v2"],
+		["litellm", "gw:litellm-rich-v11"],
+	] as const)(
+		"%s discovery refetches rows cached before input_types was read (#23764)",
+		async (type, cacheProviderId) => {
+			const baseUrl = `${GW}/v1`;
+			const id = "acme-tensorfold-model";
+			writeRawModelsJson({ gw: provider(baseUrl, type) });
+			cacheModels(cacheProviderId, [localModel("gw", id, { api: "openai-completions", baseUrl })]);
+			// Unmatched native LM Studio and rich LiteLLM endpoints return 404.
+			const fetch = routes({ [`${baseUrl}/models`]: { data: [{ id, input_types: ["text", "image"] }] } });
+			const registry = newRegistry(fetch);
+
+			await registry.refreshDiscoverableProviders(["gw"], "online-if-uncached");
+
+			expect(fetch.to(`${baseUrl}/models`)).toHaveLength(1);
+			expect(registry.find("gw", id)?.input).toEqual(["text", "image"]);
+		},
+	);
 
 	test.each([
 		["openai-models-list", "gw:openai-models-list-context-v8"],
@@ -2758,6 +2781,49 @@ describe("ModelRegistry runtime discovery", () => {
 			medium: ["text"],
 		});
 	});
+
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s uses input_types as a fallback modality list (#23764)",
+		async type => {
+			const vision: Model["input"] = ["text", "image"];
+			const models = await discoverRows(
+				[
+					{ id: "acme-uppercase-vision", input_modalities: [], input_types: ["TEXT", "IMAGE"] },
+					{ id: "gpt-5", input_types: ["text"] },
+					{ id: "acme-primary-input", input: ["text"], input_types: vision },
+					{ id: "acme-primary-modalities", input_modalities: ["text"], input_types: vision },
+					{ id: "gpt-4o", input_types: [] },
+					{ id: "gpt-5.4", input_types: "text" },
+					{ id: "acme-invalid-types", input_types: "image" },
+					{ id: "acme-vision-flag", capabilities: { vision: true } },
+				],
+				type,
+			);
+
+			expect(Object.fromEntries(models.map(model => [model.id, model.input]))).toEqual({
+				"acme-uppercase-vision": vision,
+				"gpt-5": ["text"],
+				"acme-primary-input": ["text"],
+				"acme-primary-modalities": ["text"],
+				"gpt-4o": vision,
+				"gpt-5.4": vision,
+				"acme-invalid-types": ["text"],
+				"acme-vision-flag": ["text"],
+			});
+		},
+	);
+
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s lets modelOverrides override input_types (#23764)",
+		async type => {
+			const id = "acme-tensorfold-model";
+			const registry = await discoverGateway(type, [{ id, input_types: ["text", "image"] }], {
+				modelOverrides: { [id]: { input: ["text"] } },
+			});
+
+			expect(registry.find("gw", id)?.input).toEqual(["text"]);
+		},
+	);
 
 	function rosterFor(registry: ModelRegistry, kind: ModelKind) {
 		return registry
