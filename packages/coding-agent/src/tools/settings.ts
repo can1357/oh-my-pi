@@ -553,7 +553,7 @@ export const cfgToolGuardEnabled = register({
 		group: "Approvals",
 		label: "Tool Guard",
 		description:
-			"After approval allows a call that can do harm (a shell command that is not only reads, a write outside the working directory, eval, browser, MCP tools), ask the judge model what it would do and whether the user asked for it, and refuse a risky call nobody asked for. Any judge failure lets the call through.",
+			"After approval allows a call that can do harm (any shell command, a write outside the working directory, a read that sends something off this machine, eval, browser, MCP tools), ask the judge model what it would do and whether the user asked for it, and refuse a risky call nobody asked for. Any judge failure lets the call through.",
 	},
 });
 

@@ -41,6 +41,8 @@ import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachmen
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 import { ASK_CONSENT_ENTRY, type AskConsent, type AskToolDetails } from "./details/ask";
+import type { JsonValue } from "../secrets/obfuscator";
+import { mapJsonStrings } from "../secrets/placeholder-scan";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
@@ -726,14 +728,19 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};
 		// The user's own submission, recorded here rather than read back from the result, which a `tool_result` hook
-		// can rewrite: the tool guard counts only these as consents. A form the timeout submitted is no answer.
+		// can rewrite: the tool guard counts only these as consents. A form the timeout submitted is no answer. The
+		// record goes to the session file and the judge model, so configured secrets are masked in it.
 		if (!answered.timedOut) {
 			const consent: AskConsent = {
 				toolCallId,
 				answers: details.answers,
 				...(details.notes ? { notes: details.notes } : {}),
 			};
-			this.session.sessionManager?.appendCustomEntry(ASK_CONSENT_ENTRY, consent);
+			const { obfuscate } = this.session;
+			this.session.sessionManager?.appendCustomEntry(
+				ASK_CONSENT_ENTRY,
+				obfuscate ? mapJsonStrings(consent as unknown as JsonValue, obfuscate) : consent,
+			);
 		}
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
