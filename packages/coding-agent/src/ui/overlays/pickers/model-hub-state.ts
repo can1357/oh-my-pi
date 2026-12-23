@@ -26,6 +26,7 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
 import {
 	formatModelSelectorValue,
+	literalModelIdLookup,
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseRoutedModelString,
 	type RoutedModelString,
@@ -1312,7 +1313,7 @@ export class ModelHubState {
 	#parseFallbackEntry(raw: string): RoutedModelString | undefined {
 		return parseRoutedModelString(raw, {
 			...MAX_THINKING_SUFFIX_OPTIONS,
-			isLiteralModelId: (provider, id) => this.#findFallbackModel(provider, id) !== undefined,
+			isLiteralModelId: literalModelIdLookup((provider, id) => this.registry.find(provider, id)),
 		});
 	}
 

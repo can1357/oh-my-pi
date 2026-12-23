@@ -5,6 +5,7 @@ import { cfgModelRoles } from "../config/model-settings";
 import {
 	formatModelSelectorLabel,
 	formatModelSelectorValue,
+	literalModelIdLookup,
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseModelString,
 	parseRoutedModelString,
@@ -192,7 +193,7 @@ export function formatRetryFallbackSelectorLabel(
 ): string {
 	const parsed = parseRoutedModelString(selector, {
 		...MAX_THINKING_SUFFIX_OPTIONS,
-		isLiteralModelId: (provider, id) => modelLookup?.find(provider, id) !== undefined,
+		isLiteralModelId: literalModelIdLookup((provider, id) => modelLookup?.find(provider, id)),
 	});
 	if (!parsed) return selector;
 	const model = `${parsed.provider}/${parsed.id}`;

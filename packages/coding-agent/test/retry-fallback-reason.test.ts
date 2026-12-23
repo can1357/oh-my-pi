@@ -1,5 +1,45 @@
 import { expect, test, vi } from "bun:test";
-import { describeUsageFallback } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-reason";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
+import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	describeFallbackApplied,
+	describeUsageFallback,
+} from "@oh-my-pi/pi-coding-agent/session/retry-fallback-reason";
+
+test("names a literal id ending in an effort word whole, and splits an alias of the same shape", () => {
+	const model = (id: string, thinking?: ThinkingConfig) =>
+		buildModel({
+			id,
+			name: id,
+			api: "openai-completions",
+			provider: "test",
+			baseUrl: "https://test.example.com",
+			reasoning: thinking !== undefined,
+			thinking,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		});
+	const models = [
+		model("router"),
+		model("router:high"),
+		// Its per-effort wire ids resolve to it, though no model has such an id.
+		model("tier", {
+			mode: "effort",
+			efforts: [Effort.High, Effort.Max],
+			effortRouting: { [Effort.High]: "tier:high", [Effort.Max]: "tier:max" },
+		}),
+	];
+	const modelLookup = {
+		find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
+	};
+	const notice = (from: string, to: string) => describeFallbackApplied({ from, to }, modelLookup);
+	expect(notice("test/router:low", "test/router:high")).toBe("Fallback: test/router · low -> test/router:high");
+	expect(notice("test/tier:high", "test/tier:max")).toBe("Fallback: test/tier · high -> test/tier · max");
+});
 
 test("does not describe plan-ineligible accounts as exhausted quota", () => {
 	// Health drops plan-ineligible accounts before computing the depleted state.

@@ -1212,6 +1212,22 @@ describe("parseRoutedModelString", () => {
 		],
 		[`${GLM_CEREBRAS}:high`, undefined, glm],
 		["openrouter/z-ai/glm-4.7:high@cerebras", undefined, glm],
+		// A literal id that ends in an effort word is that model, not its shorter sibling at that effort.
+		[
+			"nanogpt/coding-router:high",
+			{ isLiteralModelId: literalIds("nanogpt/coding-router", "nanogpt/coding-router:high") },
+			{ provider: "nanogpt", id: "coding-router:high", upstream: undefined },
+		],
+		[
+			"nanogpt/coding-router:high:low",
+			{ isLiteralModelId: literalIds("nanogpt/coding-router", "nanogpt/coding-router:high") },
+			{ provider: "nanogpt", id: "coding-router:high", thinkingLevel: Effort.Low, upstream: undefined },
+		],
+		[
+			"openrouter/z-ai/glm-4.7:high@cerebras",
+			{ isLiteralModelId: literalIds("openrouter/z-ai/glm-4.7", "openrouter/z-ai/glm-4.7:high") },
+			{ provider: "openrouter", id: "z-ai/glm-4.7:high", upstream: "cerebras" },
+		],
 		["claude-opus-4-8", undefined, undefined],
 	])("%s with options %j", (selector, options, expected) => {
 		expect(parseRoutedModelString(selector, options)).toEqual(expected);
