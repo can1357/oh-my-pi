@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type Judge, type JudgmentRequest, type JudgmentResult, tokenUsage } from "@oh-my-pi/pi-ai";
 import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import { ProcessWatch, registerProcessWatchDelivery } from "@oh-my-pi/pi-coding-agent/async/process-watch";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
-import { PROCESS_WATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import {
+	type CustomMessage,
+	PROCESS_WATCH_MESSAGE_TYPE,
+	type ProcessWatchNotice,
+} from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 
 type Probabilities = Record<string, number>;
 
@@ -74,11 +77,15 @@ async function advance(seconds: number): Promise<void> {
 	await flush();
 }
 
-function drain(queue: YieldQueue): AgentMessage[] {
+/** The process-watch notices the agent gets at its next turn boundary. */
+function drain(queue: YieldQueue): CustomMessage<ProcessWatchNotice>[] {
 	return queue
 		.drainLazy()
 		.map(thunk => thunk())
-		.filter((message): message is AgentMessage => message !== null);
+		.filter(
+			(message): message is CustomMessage<ProcessWatchNotice> =>
+				message?.role === "custom" && message.customType === PROCESS_WATCH_MESSAGE_TYPE,
+		);
 }
 
 describe("ProcessWatch", () => {
@@ -177,13 +184,18 @@ describe("ProcessWatch", () => {
 		await advance(30);
 		const messages = drain(queue);
 		expect(messages).toHaveLength(1);
-		const message = messages[0]!;
-		expect(message.role === "custom" && message.customType).toBe(PROCESS_WATCH_MESSAGE_TYPE);
-		const text = message.role === "custom" && typeof message.content === "string" ? message.content : "";
-		expect(text).toContain("bg1");
-		expect(text).toContain("looks stalled");
-		expect(text).toContain("\n  Last output:\n  fetching metadata\n  retrying registry\n");
-		expect(text).not.toContain("bg2");
+		const { content, details } = messages[0]!;
+		expect(details?.jobs).toEqual([
+			expect.objectContaining({
+				jobId: "bg1",
+				verdict: "stalled",
+				lastOutput: "fetching metadata\nretrying registry",
+			}),
+		]);
+		// The agent reads the content: it carries the flagged job's id and output, and nothing of the healthy one.
+		expect(content).toContain("bg1");
+		expect(content).toContain("retrying registry");
+		expect(content).not.toContain("bg2");
 		expect(drain(queue)).toHaveLength(0);
 	});
 
@@ -197,9 +209,7 @@ describe("ProcessWatch", () => {
 
 		const messages = drain(queue);
 		expect(messages).toHaveLength(1);
-		const text = messages[0]!.role === "custom" ? String(messages[0]!.content) : "";
-		expect(text).toContain("looks up and ready");
-		expect(text).not.toContain("looks stalled");
+		expect(messages[0]!.details?.jobs.map(flag => [flag.jobId, flag.verdict])).toEqual([["bg1", "ready"]]);
 	});
 
 	it("says nothing when the flagged share stays below the threshold", async () => {
@@ -245,9 +255,9 @@ describe("ProcessWatch", () => {
 			disk_gib: { free: 120, total: 200 },
 		});
 		const messages = drain(queue);
-		const text = messages[0]?.role === "custom" ? String(messages[0].content) : "";
-		expect(text).toContain("The host shows memory pressure");
-		expect(text).toContain("moving heavy work off this host");
+		expect(messages).toHaveLength(1);
+		expect(messages[0]!.details?.jobs.map(flag => [flag.jobId, flag.verdict])).toEqual([["bg1", "stalled"]]);
+		expect(messages[0]!.details?.hostStrain).toEqual(["memory pressure"]);
 	});
 
 	it("honors a configured threshold", async () => {
@@ -280,9 +290,7 @@ describe("ProcessWatch", () => {
 		await advance(30);
 		const messages = drain(queue);
 		expect(messages).toHaveLength(1);
-		const text = messages[0]!.role === "custom" ? String(messages[0]!.content) : "";
-		expect(text).toContain("bg2");
-		expect(text).not.toContain("bg1");
+		expect(messages[0]!.details?.jobs.map(flag => flag.jobId)).toEqual(["bg2"]);
 	});
 
 	it("skips a choice answer whose probabilities fall outside 0..1 or name no verdict", async () => {
