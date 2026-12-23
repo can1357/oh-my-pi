@@ -38,13 +38,22 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { ASK_CONSENT_ENTRY, type AskConsent } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { JsRuntime } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
+import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { EditMode } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { acquireBrowser, type PuppeteerBrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import type { WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
+import { acquireTab, releaseTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import { RewindTool } from "@oh-my-pi/pi-coding-agent/tools/checkpoint";
+import { createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
+import type { ComputerWorkerInbound, ComputerWorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/computer/protocol";
+import { ComputerSupervisor } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
 	type GuardJudge,
@@ -60,6 +69,7 @@ import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import { toolSession } from "../helpers/ucodingagen7";
+import { type FakeAnswer, startFakeDaemon } from "./tern-fake-daemon";
 
 type Probabilities = Partial<Record<string, number>>;
 
@@ -121,6 +131,38 @@ const write = tool("write", "write", args =>
 
 function call(tool: AgentTool, args: unknown, tier: ToolTier, prompted = false): ToolGuardCall {
 	return { toolCallId: "call-1", tool, args, tier, prompted };
+}
+
+/** Runs the code of a tab's or the desktop's worker here, its tool calls going to the supervisor as messages. */
+function scriptedRuns(cwd: string, send: (message: { type: "tool-call" } & ToolCallMessage) => void) {
+	const runtime = new JsRuntime({ initialCwd: cwd, sessionId: `scripted-${crypto.randomUUID()}` });
+	const replies = new Map<string, PromiseWithResolvers<unknown>>();
+	return {
+		run: (runId: string, code: string) =>
+			runtime.run(code, `scripted-${runId}.js`, {
+				onText: () => {},
+				onDisplay: () => {},
+				callTool: (name, args) => {
+					const id = crypto.randomUUID();
+					const reply = Promise.withResolvers<unknown>();
+					replies.set(id, reply);
+					send({ type: "tool-call", id, runId, name, args });
+					return reply.promise;
+				},
+			}),
+		reply: (id: string, reply: { ok: true; value: unknown } | { ok: false; error: { message: string } }) => {
+			if (reply.ok) replies.get(id)?.resolve(reply.value);
+			else replies.get(id)?.reject(new Error(reply.error.message));
+		},
+		dispose: () => runtime.dispose(),
+	};
+}
+
+interface ToolCallMessage {
+	id: string;
+	runId: string;
+	name: string;
+	args: unknown;
 }
 
 describe("tool guard", () => {
@@ -1571,7 +1613,12 @@ describe("tool guard", () => {
 						);
 						const { guard, settings } = guardWith(
 							fakeJudge({ routine: 1 }, 0),
-							{ "tools.approvalMode": "yolo", "eval.tools.enabled": true },
+							{
+								"tools.approvalMode": "yolo",
+								"eval.tools.enabled": true,
+								"browser.enabled": true,
+								"computer.enabled": true,
+							},
 							{
 								gate: async ({ tool }) => {
 									if (tool.name !== "flagged") return { covered: false };
@@ -1655,6 +1702,148 @@ describe("tool guard", () => {
 						expect(stops).toEqual([stopped]);
 					});
 
+					describe.each(["a worker's tab", "an in-process tab", "the desktop"] as const)("in %s", place => {
+						const tabName = `guard-tab-${language}`;
+						const cleanups: Array<() => unknown> = [];
+
+						afterEach(async () => {
+							for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+						});
+
+						/** Opens the place before any message; returns a cell whose `run` there makes the bash calls. */
+						async function open(session: ToolSession): Promise<(...commands: string[]) => string> {
+							if (place === "a worker's tab") await openWorkerTab();
+							else if (place === "an in-process tab") await openTernTab();
+							const desktop = new ComputerSupervisor(session, desktopWorker, undefined, callSessionTool, {
+								read: () => 0,
+								forget: () => {},
+							});
+							cleanups.push(() => desktop.close());
+							const preludes = [createBrowserPrelude(session), createComputerPrelude(session, () => desktop)];
+							session.getEvalPreludes = () => preludes;
+							const target = place === "the desktop" ? "computer" : `browser.tab("${tabName}")`;
+							return (...commands) => {
+								const code = `for (const command of ${JSON.stringify(commands)}) await tool.bash({ command }).catch(() => {});`;
+								return `await ${target}.run(${JSON.stringify(code)})`;
+							};
+						}
+
+						async function openWorkerTab(): Promise<void> {
+							const realWorker = globalThis.Worker;
+							globalThis.Worker = class extends EventTarget {
+								readonly #runs = scriptedRuns(cwd, message => this.#send(message));
+								#send(data: WorkerOutbound) {
+									this.dispatchEvent(new MessageEvent("message", { data }));
+								}
+								postMessage(message: WorkerInbound) {
+									if (message.type === "init") {
+										const viewport = { width: 800, height: 600 };
+										this.#send({ type: "setup" });
+										this.#send({ type: "ready", info: { targetId: "guard", url: "about:blank", viewport } });
+									} else if (message.type === "run") {
+										const { id } = message;
+										const payload = { displays: [], returnValue: undefined, screenshots: [] };
+										void this.#runs
+											.run(id, message.code)
+											.then(() => this.#send({ type: "result", id, ok: true, payload }));
+									} else if (message.type === "tool-reply") {
+										this.#runs.reply(message.id, message.reply);
+									} else if (message.type === "close") {
+										queueMicrotask(() => this.#send({ type: "closed" }));
+									}
+								}
+								terminate() {
+									this.#runs.dispose();
+								}
+							} as unknown as typeof Worker;
+							try {
+								const browser = {
+									key: tabName,
+									kind: { kind: "headless", headless: true },
+									browser: { connected: true, targets: () => [], process: () => null, close: async () => {} },
+									wsEndpoint: "ws://127.0.0.1/guard",
+									refCount: 0,
+									stealth: {},
+								} as unknown as PuppeteerBrowserHandle;
+								await acquireTab(tabName, browser, { timeoutMs: 5_000 });
+							} finally {
+								globalThis.Worker = realWorker;
+							}
+							cleanups.push(() => releaseTab(tabName, { kill: false }));
+						}
+
+						async function openTernTab(): Promise<void> {
+							const url = "about:blank";
+							const daemon = await startFakeDaemon((op): FakeAnswer => {
+								if (op.op === "open") return { ok: { block: 9, url } };
+								if (op.op === "events") {
+									const events = op.after === 0 ? [{ seq: 1, type: "loaded", url }] : [];
+									return { ok: { events, next: 1, dropped: 0 } };
+								}
+								if (op.op === "state") {
+									return { ok: { url, title: "", loading: false, shown: true, width: 800, height: 600 } };
+								}
+								return { ok: {} };
+							});
+							cleanups.push(() => daemon.close());
+							const browser = await acquireBrowser(
+								{ kind: "tern", socketPath: daemon.socketPath, pane: 3 },
+								{ cwd },
+							);
+							await acquireTab(tabName, browser, { timeoutMs: 5_000 });
+							cleanups.push(() => releaseTab(tabName, { kill: false }));
+						}
+
+						function desktopWorker() {
+							const handlers = new Set<(message: ComputerWorkerOutbound) => void>();
+							const send = (message: ComputerWorkerOutbound) => {
+								for (const handler of handlers) handler(message);
+							};
+							const runs = scriptedRuns(cwd, send);
+							return {
+								send: (message: ComputerWorkerInbound) => {
+									if (message.type === "run") {
+										const { id } = message;
+										const payload = { displays: [], returnValue: undefined, screenshots: [] };
+										void runs
+											.run(id, message.code)
+											.then(() => send({ type: "result", id, ok: true, payload }));
+									} else if (message.type === "tool-reply") {
+										runs.reply(message.id, message.reply);
+									} else if (message.type === "close") {
+										queueMicrotask(() => send({ type: "closed" }));
+									}
+								},
+								onMessage: (handler: (message: ComputerWorkerOutbound) => void) => {
+									handlers.add(handler);
+									queueMicrotask(() => handler({ type: "ready" }));
+									return () => handlers.delete(handler);
+								},
+								onError: () => () => {},
+								terminate: async () => runs.dispose(),
+							};
+						}
+
+						it("counts the calls refused in one run once", async () => {
+							const { send, session } = realTools();
+							const runCell = await open(session);
+							await send("first", runCell(mixed, mixed, bare, mixed));
+							expect(refused).toBe(4);
+							expect(stops).toEqual([]);
+						});
+
+						it("stops the run after three messages whose cell had one call refused there", async () => {
+							const { send, session } = realTools();
+							const runCell = await open(session);
+							await send("first", runCell(mixed));
+							await send("second", runCell(bare));
+							expect(stops).toEqual([]);
+							await send("third", runCell(mixed));
+							expect(refused).toBe(3);
+							expect(stops).toEqual([stopped]);
+						});
+					});
+
 					it("counts the parallel calls a subagent's message makes to a kernel-defined tool once", async () => {
 						const { send, session, context } = realTools();
 						await send(
@@ -1686,6 +1875,47 @@ describe("tool guard", () => {
 				},
 			);
 		}
+	});
+
+	it("stops the run after three messages whose shell apply_patch was refused", async () => {
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			cwd,
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		const { guard, settings } = guardWith(
+			fakeJudge({ routine: 1 }, 0),
+			{ "tools.approvalMode": "yolo" },
+			{
+				gate: async ({ tool }) =>
+					tool.name === "edit" ? { covered: true, refusal: "frozen" } : { covered: false },
+			},
+		);
+		runner.setToolGuard(guard);
+		const wrap = (inner: AgentTool<any>) => new ExtensionToolWrapper<any>(inner, runner);
+		const edit = wrap({ ...tool("edit", "write"), customWireName: "apply_patch" });
+		const bashTool = wrap(
+			new BashTool(
+				toolSession(cwd, { settings, getToolForEvalBridge: name => (name === "apply_patch" ? edit : undefined) }),
+			),
+		);
+		const command = "apply_patch <<'EOF'\n*** Begin Patch\n*** Delete File: a.ts\n*** End Patch\nEOF";
+		const send = async (batchId: string) => {
+			const context = {
+				settings,
+				toolCall: { batchId, index: 0, total: 1, toolCalls: [{ id: `${batchId}-0`, name: "bash" }] },
+			} as unknown as AgentToolContext;
+			await expect(bashTool.execute(`${batchId}-0`, { command }, undefined, undefined, context)).rejects.toThrow(
+				"frozen",
+			);
+		};
+		await send("first");
+		await send("second");
+		expect(stops).toEqual([]);
+		await send("third");
+		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
 	});
 
 	describe("when an extension's tool delegates to the built-in it replaces", () => {

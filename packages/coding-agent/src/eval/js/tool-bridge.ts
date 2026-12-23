@@ -286,6 +286,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		const request = parsePreludeRequest(args);
 		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
 		const info = describePreludeCall(options.session, request.name, request.parameters, options.cellTimeoutMs);
+		const context = options.session.getToolContext?.();
 		try {
 			// Browser/computer operations own their deadlines. Charging their host
 			// wait to Eval as well can kill its kernel during a first-use browser
@@ -299,7 +300,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 						parentToolCallId: options.parentToolCallId,
 						signal,
 						cellTimeoutMs: options.cellTimeoutMs,
-						context: options.session.getToolContext?.(),
+						context: context && { ...context, origin: options.origin },
 						syncFileChanges: options.touchLog?.sync,
 						print: options.onText,
 					}),

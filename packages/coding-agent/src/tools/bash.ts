@@ -2089,7 +2089,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (shellPatch === null) {
 					throw new ToolError("apply_patch is a tool, not a shell command: call it with the patch text.");
 				}
-				const patched = await applyPatch.execute(toolCallId, { input: shellPatch }, signal, undefined, ctx);
+				const patched = await applyPatch.execute(
+					toolCallId,
+					{ input: shellPatch },
+					signal,
+					undefined,
+					ctx && { ...ctx, origin: nestedCallOrigin(ctx, toolCallId) },
+				);
 				return { content: patched.content, isError: patched.isError, details: {} };
 			}
 		}
