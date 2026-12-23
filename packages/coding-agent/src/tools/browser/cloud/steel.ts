@@ -44,15 +44,16 @@ export const steelProvider: CloudBrowserProvider = {
 			body.persistProfile = true;
 			if (profileId) body.profileId = profileId;
 		}
+		request.beginCreate();
 		const session = await cloudRequest(request, "Steel", "POST", "/v1/sessions", { headers, body });
 		const id = requireString(session, "id", "Steel");
-		const release = async () => {
+		const release = request.track(id, async () => {
 			await cloudRequest(request, "Steel", "POST", `/v1/sessions/${encodeURIComponent(id)}/release`, {
 				headers,
 				timeoutMs: 10_000,
 			});
-		};
-		return await releaseOnFailure("Steel", release, async () => {
+		});
+		return await releaseOnFailure(release, async () => {
 			const cdpUrl = requireString(session, "websocketUrl", "Steel");
 			const createdProfile = optionalString(session, "profileId");
 			if (key && !profileId && createdProfile) await request.profiles.add(key, createdProfile);

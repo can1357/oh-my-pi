@@ -571,6 +571,104 @@ describe("cloud browser vendors", () => {
 		expect(attempts).toBe(2);
 		expect(await releaseCloudBrowserSessions()).toBe(0);
 	});
+
+	it.each<[CloudBrowserProviderId, string, Reply, string]>([
+		["steel", "POST /v1/sessions", { body: { id: "f1" } }, "POST /v1/sessions/f1/release"],
+		["browserbase", "POST /v1/sessions", { body: { id: "f1" } }, "POST /v1/sessions/f1"],
+		["kernel", "POST /browsers", { body: { session_id: "f1" } }, "DELETE /browsers/f1"],
+		["browser-use", "POST /api/v4/browsers", { body: { id: "f1" } }, "PATCH /api/v4/browsers/f1"],
+	])(
+		"%s: releases at exit a session whose setup and first release both failed",
+		async (provider, create, reply, release) => {
+			let attempts = 0;
+			const vendor = fakeVendor({
+				[create]: reply,
+				[release]: () =>
+					++attempts === 1 ? { status: 503, body: { message: "try again later" } } : { status: 204 },
+			});
+			const failure = await open(provider, vendor).catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(ToolError);
+			expect(attempts).toBe(1);
+			expect(await releaseCloudBrowserSessions()).toBe(1);
+			expect(vendor.routes()).toEqual([create, release, release]);
+			expect(await releaseCloudBrowserSessions()).toBe(0);
+		},
+	);
+
+	it("releases open sessions at exit without waiting for a create that has not reached the vendor", async () => {
+		const released = Promise.withResolvers<void>();
+		const vendor = fakeVendor({
+			"POST /browsers": { body: { session_id: "k12", cdp_ws_url: "wss://k/cdp" } },
+			"DELETE /browsers/k12": () => {
+				released.resolve();
+				return { status: 204 };
+			},
+		});
+		await open("kernel", vendor);
+		const lock = Promise.withResolvers<never>();
+		const locking = Promise.withResolvers<void>();
+		const exclusive = () => {
+			locking.resolve();
+			return lock.promise;
+		};
+		const waiting = open("browserbase", vendor, {
+			profile: "work",
+			profiles: { ...memoryProfiles(), exclusive },
+		}).catch((error: unknown) => error);
+		await locking.promise;
+		const exiting = releaseCloudBrowserSessions();
+		await released.promise;
+		lock.reject(new ToolError("lock not acquired"));
+		expect(await exiting).toBe(1);
+		await waiting;
+	});
+
+	it("creates no session once omp's exit has begun", async () => {
+		// A real exit in a child process: the exit hook does not run on a cleanup the process survives.
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`
+				import { postmortem } from "@oh-my-pi/pi-utils";
+				import { openCloudBrowserSession } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/index";
+				import { writeSync } from "node:fs";
+				let exiting = false;
+				// Registered before the cloud hook, so it runs after it: the profile is ready only once exit has begun.
+				postmortem.register("probe", () => {
+					exiting = true;
+					writeSync(1, "exit began\\n");
+				});
+				const opening = openCloudBrowserSession("steel", "work", {
+					env: { STEEL_API_KEY: "key" },
+					pollIntervalMs: 1,
+					profiles: { get: async () => ["p1"], add: async () => {}, exclusive: allocate => allocate() },
+					fetch: async (url, init) => {
+						const { pathname } = new URL(url);
+						writeSync(1, init.method + " " + pathname + "\\n");
+						if (pathname === "/v1/profiles/p1") {
+							void postmortem.quit(0);
+							return Response.json({ status: exiting ? "READY" : "UPLOADING" });
+						}
+						return Response.json({ id: "s1", websocketUrl: "wss://steel/s1" });
+					},
+				});
+				await opening.catch(() => {});
+				`,
+			],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+		const lines = stdout.trim().split("\n");
+		expect(lines).toContain("GET /v1/profiles/p1");
+		expect(lines).toContain("exit began");
+		expect(lines).not.toContain("POST /v1/sessions");
+	}, 30_000);
 });
 
 describe("cloud browser selection", () => {
@@ -788,6 +886,36 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 			const message = (failure as Error).message;
 			expect(message).toContain("Steel session sess-1");
 			expect(message).not.toContain("tok-secret");
+			expect(steel.released).toEqual(["sess-1"]);
+		} finally {
+			steel.server.stop(true);
+		}
+	}, 30_000);
+
+	it("keeps a discovered websocket URL out of a failed attach", async () => {
+		using discovery = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(req) {
+				const { host, pathname } = new URL(req.url);
+				if (pathname !== "/json/version") return new Response("no", { status: 403 });
+				return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/tok-path?token=tok-query` });
+			},
+		});
+		const steel = startSteel(`http://127.0.0.1:${discovery.port}`);
+		try {
+			const tool = session();
+			const failure = await createBrowserPrelude(tool)
+				.invoke(
+					{ action: "open", name: "cloud-discovery-refused", timeout: 20 },
+					{ session: tool, toolCallId: "cloud-discovery-refused" },
+				)
+				.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(ToolError);
+			const message = (failure as Error).message;
+			expect(message).toContain("Steel session sess-1");
+			expect(message).not.toContain("tok-path");
+			expect(message).not.toContain("tok-query");
 			expect(steel.released).toEqual(["sess-1"]);
 		} finally {
 			steel.server.stop(true);

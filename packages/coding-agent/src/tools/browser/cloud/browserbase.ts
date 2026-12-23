@@ -79,17 +79,18 @@ export const browserbaseProvider: CloudBrowserProvider = {
 		if (context) browserSettings.context = { id: context, persist: true };
 		const body: Record<string, unknown> = { browserSettings };
 		if (projectId) body.projectId = projectId;
+		request.beginCreate();
 		const session = await cloudRequest(request, "Browserbase", "POST", "/v1/sessions", { headers, body });
 		const id = requireString(session, "id", "Browserbase");
 		const route = `/v1/sessions/${encodeURIComponent(id)}`;
-		const release = async () => {
+		const release = request.track(id, async () => {
 			await cloudRequest(request, "Browserbase", "POST", route, {
 				headers,
 				body: projectId ? { status: "REQUEST_RELEASE", projectId } : { status: "REQUEST_RELEASE" },
 				timeoutMs: 10_000,
 			});
-		};
-		return await releaseOnFailure("Browserbase", release, async () => ({
+		});
+		return await releaseOnFailure(release, async () => ({
 			id,
 			cdpUrl: requireString(session, "connectUrl", "Browserbase"),
 			// One link per page, listed once the page exists: the session-wide link shows whichever page is in front.

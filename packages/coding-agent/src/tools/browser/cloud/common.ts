@@ -39,6 +39,13 @@ export interface CloudSessionRequest {
 	env: Record<string, string | undefined>;
 	/** How long to wait between checks of a profile the vendor is still saving. */
 	pollIntervalMs: number;
+	/** Call right before the request that creates the session: throws once omp's exit has begun, else exit waits for it. */
+	beginCreate(): void;
+	/**
+	 * Call as soon as the vendor's session id is known: omp's exit releases the session until a release is confirmed.
+	 * Returns `release` made idempotent; a failure is logged, never thrown.
+	 */
+	track(id: string, release: () => Promise<void>): () => Promise<void>;
 }
 
 /** A vendor session omp created and must release: until then the vendor bills it. */
@@ -160,17 +167,11 @@ export function optionalString(body: unknown, field: string): string | undefined
 /**
  * Finish setting up a created session; any failure releases it first, since the vendor bills it until then.
  */
-export async function releaseOnFailure<T>(
-	label: string,
-	release: () => Promise<void>,
-	finish: () => Promise<T>,
-): Promise<T> {
+export async function releaseOnFailure<T>(release: () => Promise<void>, finish: () => Promise<T>): Promise<T> {
 	try {
 		return await finish();
 	} catch (err) {
-		await release().catch(releaseErr => {
-			logger.warn(`Failed to release a ${label} session after a failed setup`, { error: errorMessage(releaseErr) });
-		});
+		await release();
 		throw err;
 	}
 }

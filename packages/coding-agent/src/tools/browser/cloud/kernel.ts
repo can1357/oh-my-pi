@@ -53,15 +53,16 @@ export const kernelProvider: CloudBrowserProvider = {
 			await ensureProfile(request, profile, headers);
 			body.profile = { name: profile, save_changes: true };
 		}
+		request.beginCreate();
 		const browser = await cloudRequest(request, "Kernel", "POST", "/browsers", { headers, body });
 		const id = requireString(browser, "session_id", "Kernel", "browser");
-		const release = async () => {
+		const release = request.track(id, async () => {
 			await cloudRequest(request, "Kernel", "DELETE", `/browsers/${encodeURIComponent(id)}`, {
 				headers,
 				timeoutMs: 10_000,
 			});
-		};
-		return await releaseOnFailure("Kernel", release, async () => {
+		});
+		return await releaseOnFailure(release, async () => {
 			const cdpUrl = requireString(browser, "cdp_ws_url", "Kernel", "browser");
 			const liveViewUrl = optionalString(browser, "browser_live_view_url");
 			return { id, cdpUrl, liveView: async () => liveViewUrl, release };

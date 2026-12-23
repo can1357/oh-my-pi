@@ -68,13 +68,16 @@ export interface OpenCloudSessionOptions {
 	pollIntervalMs?: number;
 }
 
-/** Sessions whose release has not been confirmed. */
-const liveSessions = new Set<CloudBrowserSession>();
+/** Releases of the sessions whose release has not been confirmed. */
+const unreleased = new Set<() => Promise<void>>();
 /** Creates still in flight: the vendor may bill a session before omp has its id. */
-const pendingCreates = new Set<Promise<unknown>>();
+const pendingCreates = new Set<Promise<void>>();
+/** Set when omp's exit begins: a create sent later could outlive the exit's wait and leave a session nobody releases. */
+let exiting = false;
 let cancelExitRelease: (() => void) | undefined;
-/** How long omp's exit waits to release sessions: a create's request timeout plus a release's, with margin. */
-const EXIT_RELEASE_DEADLINE_MS = 45_000;
+/** How long omp's exit waits to release sessions: a create's request timeout plus two releases' (a failed setup's own, then
+ * the retry), with margin. */
+const EXIT_RELEASE_DEADLINE_MS = 55_000;
 
 /**
  * The account `provider` sessions use: a stored credential for the provider id, else its environment variable, and
@@ -100,11 +103,42 @@ export async function resolveCloudCredential(
 	return { provider, apiKey, baseUrl, scope };
 }
 
+/** Keep a session in {@link unreleased} until its release is confirmed; see `CloudSessionRequest.track`. */
+function trackSession(label: string, id: string, requestRelease: () => Promise<void>): () => Promise<void> {
+	let ended = false;
+	let releasing: Promise<void> | undefined;
+	const release = (): Promise<void> => {
+		if (ended) return Promise.resolve();
+		// Concurrent calls share one request; a failed one leaves the session for the next call or omp's exit.
+		releasing ??= (async () => {
+			try {
+				await requestRelease();
+				ended = true;
+			} catch (err) {
+				// Already ended at the vendor (its own timeout, a release that landed but timed out here).
+				if (err instanceof CloudApiError && (err.status === 404 || err.status === 410)) ended = true;
+				else {
+					logger.warn(`Failed to release the ${label} browser session; it bills until released or timed out`, {
+						session: id,
+						error: errorMessage(err),
+					});
+				}
+			} finally {
+				if (ended) unreleased.delete(release);
+				releasing = undefined;
+			}
+		})();
+		return releasing;
+	};
+	unreleased.add(release);
+	return release;
+}
+
 /**
  * Create a session at `provider`, starting from (and saving back to) `profile` when set. The create request is not
  * tied to `opts.signal`: dropping its response would leave a session omp cannot release, billed until the vendor's
  * timeout. A caller that aborted meanwhile disposes the handle, which releases the session. omp's exit waits for
- * creates in flight and releases what they made.
+ * creates in flight and releases what they made; an open still preparing its profile then creates none.
  */
 export async function openCloudBrowserSession(
 	provider: CloudBrowserProviderId,
@@ -118,12 +152,14 @@ export async function openCloudBrowserSession(
 	cancelExitRelease ??= postmortem.register(
 		"browser-cloud-sessions",
 		async () => {
+			exiting = true;
 			await releaseCloudBrowserSessions();
 		},
-		// Past postmortem's 10 s pass: a create may still wait out its 30 s request timeout, then the 10 s release.
+		// Past postmortem's 10 s pass: a create may still wait out its 30 s request timeout, then the 10 s releases.
 		{ exitOnly: true, deadlineMs: EXIT_RELEASE_DEADLINE_MS, waitMessage: "Releasing cloud browser sessions" },
 	);
-	const opening = (async () => {
+	const settled = Promise.withResolvers<void>();
+	try {
 		const created = await vendor.create({
 			apiKey,
 			baseUrl: credential.baseUrl,
@@ -132,10 +168,13 @@ export async function openCloudBrowserSession(
 			fetch: opts.fetch ?? fetch,
 			env,
 			pollIntervalMs: opts.pollIntervalMs ?? 1_000,
+			beginCreate() {
+				if (exiting) throw new ToolError(`omp is exiting; no ${vendor.label} browser session was created`);
+				pendingCreates.add(settled.promise);
+			},
+			track: (id, release) => trackSession(vendor.label, id, release),
 		});
-		let ended = false;
-		let releasing: Promise<void> | undefined;
-		const session: CloudBrowserSession = {
+		return {
 			provider,
 			label: vendor.label,
 			id: created.id,
@@ -150,38 +189,11 @@ export async function openCloudBrowserSession(
 					return undefined;
 				}
 			},
-			release() {
-				if (ended) return Promise.resolve();
-				// Concurrent calls share one request; a failed one leaves the session for the next call or omp's exit.
-				releasing ??= (async () => {
-					try {
-						await created.release();
-						ended = true;
-					} catch (err) {
-						// Already ended at the vendor (its own timeout, a release that landed but timed out here).
-						if (err instanceof CloudApiError && (err.status === 404 || err.status === 410)) ended = true;
-						else {
-							logger.warn(
-								`Failed to release the ${vendor.label} browser session; it bills until released or timed out`,
-								{ session: created.id, error: errorMessage(err) },
-							);
-						}
-					} finally {
-						if (ended) liveSessions.delete(session);
-						releasing = undefined;
-					}
-				})();
-				return releasing;
-			},
+			release: created.release,
 		};
-		liveSessions.add(session);
-		return session;
-	})();
-	pendingCreates.add(opening);
-	try {
-		return await opening;
 	} finally {
-		pendingCreates.delete(opening);
+		pendingCreates.delete(settled.promise);
+		settled.resolve();
 	}
 }
 
@@ -191,7 +203,7 @@ export async function openCloudBrowserSession(
  */
 export async function releaseCloudBrowserSessions(): Promise<number> {
 	await Promise.allSettled(pendingCreates);
-	const open = [...liveSessions];
-	await Promise.all(open.map(session => session.release()));
+	const open = [...unreleased];
+	await Promise.all(open.map(release => release()));
 	return open.length;
 }

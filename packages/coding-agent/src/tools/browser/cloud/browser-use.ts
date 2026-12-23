@@ -75,16 +75,17 @@ export const browserUseProvider: CloudBrowserProvider = {
 	async create(request) {
 		const headers = { "X-Browser-Use-API-Key": request.apiKey };
 		const body = request.profile ? { profileId: await profileId(request, request.profile, headers) } : {};
+		request.beginCreate();
 		const browser = await cloudRequest(request, "Browser Use", "POST", "/browsers", { headers, body });
 		const id = requireString(browser, "id", "Browser Use", "browser");
-		const release = async () => {
+		const release = request.track(id, async () => {
 			await cloudRequest(request, "Browser Use", "PATCH", `/browsers/${encodeURIComponent(id)}`, {
 				headers,
 				body: { action: "stop" },
 				timeoutMs: 10_000,
 			});
-		};
-		return await releaseOnFailure("Browser Use", release, async () => {
+		});
+		return await releaseOnFailure(release, async () => {
 			const cdpUrl = requireString(browser, "cdpUrl", "Browser Use", "browser");
 			const liveViewUrl = optionalString(browser, "liveUrl");
 			return { id, cdpUrl, liveView: async () => liveViewUrl, release };

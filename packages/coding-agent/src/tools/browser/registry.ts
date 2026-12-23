@@ -27,6 +27,7 @@ import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
 	BROWSER_PROTOCOL_TIMEOUT_MS,
+	CdpUpgradeError,
 	closeLaunchedBrowser,
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
@@ -399,9 +400,9 @@ async function openCloudHandle(
 	} catch (err) {
 		await cloud.release();
 		if (err instanceof ToolAbortError) throw err;
-		throw new ToolError(
-			`Cannot attach to the ${cloud.label} cloud browser: ${cloudEndpointRedactor(cloud)(errorMessage(err))}`,
-		);
+		// An HTTP discovery endpoint answers with a websocket URL of its own, which can carry a token too.
+		const redact = cloudEndpointRedactor(cloud, err instanceof CdpUpgradeError ? [err.endpoint] : []);
+		throw new ToolError(`Cannot attach to the ${cloud.label} cloud browser: ${redact(errorMessage(err))}`);
 	}
 }
 
