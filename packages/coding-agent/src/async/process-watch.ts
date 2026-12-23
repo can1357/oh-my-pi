@@ -112,7 +112,15 @@ export interface ProcessWatchHost {
 	 * nothing was flagged, so a newer verdict always replaces an older one.
 	 * A look that failed or timed out calls nothing.
 	 */
-	notify(notice: ProcessWatchNotice): void;
+	notify(look: ProcessWatchLook): void;
+}
+
+/** What one completed look tells the agent. */
+export interface ProcessWatchLook {
+	/** The flagged jobs, each with the generation judged: a later job can take the id of one that is gone. */
+	jobs: { generation: number; flag: ProcessWatchFlag }[];
+	/** Host strain the look's snapshot showed, when a flagged job looks stalled. */
+	hostStrain?: string[];
 }
 
 /** A job as one look shows it, every text masked. `id` is what the judge sees; `job.id` stays the agent's handle. */
@@ -290,7 +298,7 @@ export class ProcessWatch {
 
 		const threshold = cfgAsyncProcessWatchThreshold.get(this.#host.settings);
 		const verdicts: ProcessWatchVerdictRecord[] = [];
-		const flagged: ProcessWatchFlag[] = [];
+		const flagged: ProcessWatchLook["jobs"] = [];
 		for (const [i, entry] of shown.entries()) {
 			const answer = answers[`p${i}`];
 			if (answer?.type !== "choice") continue;
@@ -310,17 +318,20 @@ export class ProcessWatch {
 			});
 			if (isFlagged) {
 				flagged.push({
-					jobId: entry.job.id,
-					command: entry.command,
-					ageMs: entry.ageMs,
-					...(entry.quietMs === undefined ? {} : { quietMs: entry.quietMs }),
-					...(entry.lastOutput ? { lastOutput: entry.lastOutput } : {}),
-					verdict: worst(answer),
+					generation: entry.job.generation,
+					flag: {
+						jobId: entry.job.id,
+						command: entry.command,
+						ageMs: entry.ageMs,
+						...(entry.quietMs === undefined ? {} : { quietMs: entry.quietMs }),
+						...(entry.lastOutput ? { lastOutput: entry.lastOutput } : {}),
+						verdict: worst(answer),
+					},
 				});
 			}
 		}
 		logger.info("process-watch: look", { judge: judge.label, threshold, verdicts });
-		const strain = pressure && flagged.some(flag => flag.verdict === "stalled") ? hostStrain(pressure) : [];
+		const strain = pressure && flagged.some(({ flag }) => flag.verdict === "stalled") ? hostStrain(pressure) : [];
 		this.#host.notify(strain.length > 0 ? { jobs: flagged, hostStrain: strain } : { jobs: flagged });
 	}
 }
@@ -442,29 +453,29 @@ function worst(answer: ChoiceAnswer): FlaggedVerdict {
  * wake an idle agent at every look. Every completed look replaces the notice
  * not yet delivered: a look that flags nothing withdraws it, so a verdict the
  * latest look ruled out never reaches the agent. A notice names only the jobs
- * `isRunning` still reports running when it is injected; once every flagged
- * job ended it is dropped.
+ * `isRunning` still reports running, by id and generation, when it is injected;
+ * once every flagged job ended it is dropped.
  */
 export function registerProcessWatchDelivery(
 	queue: YieldQueue,
-	isRunning: (jobId: string) => boolean,
-): (notice: ProcessWatchNotice) => void {
-	queue.register<ProcessWatchNotice>(PROCESS_WATCH_MESSAGE_TYPE, {
+	isRunning: (jobId: string, generation: number) => boolean,
+): (look: ProcessWatchLook) => void {
+	queue.register<ProcessWatchLook>(PROCESS_WATCH_MESSAGE_TYPE, {
 		skipIdleFlush: true,
-		isStale: notice => !notice.jobs.some(job => isRunning(job.jobId)),
-		build: notices => {
-			const latest = notices[notices.length - 1];
-			return latest
-				? buildMessage(
-						latest.jobs.filter(job => isRunning(job.jobId)),
-						latest.hostStrain,
-					)
-				: null;
+		isStale: look => !look.jobs.some(({ flag, generation }) => isRunning(flag.jobId, generation)),
+		build: looks => {
+			const latest = looks[looks.length - 1];
+			if (!latest) return null;
+			const running = latest.jobs.filter(({ flag, generation }) => isRunning(flag.jobId, generation));
+			return buildMessage(
+				running.map(({ flag }) => flag),
+				latest.hostStrain,
+			);
 		},
 	});
-	return notice => {
+	return look => {
 		queue.clear(PROCESS_WATCH_MESSAGE_TYPE);
-		if (notice.jobs.length > 0) queue.enqueue(PROCESS_WATCH_MESSAGE_TYPE, notice);
+		if (look.jobs.length > 0) queue.enqueue(PROCESS_WATCH_MESSAGE_TYPE, look);
 	};
 }
 

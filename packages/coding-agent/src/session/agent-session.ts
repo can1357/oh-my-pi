@@ -3689,7 +3689,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				recent: () => buildTitleDriftTurns(this.agent.state.messages, mask),
 				mask,
 				hostPressure: () => readHostPressure(this.sessionManager.getCwd()),
-				notify: registerProcessWatchDelivery(this.yieldQueue, jobId => manager.getJob(jobId)?.status === "running"),
+				notify: registerProcessWatchDelivery(this.yieldQueue, (jobId, generation) => {
+					const job = manager.getJob(jobId);
+					return job?.status === "running" && job.generation === generation;
+				}),
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones

@@ -1,17 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { type Judge, type JudgmentRequest, type JudgmentResult, tokenUsage } from "@oh-my-pi/pi-ai";
 import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import { LineJournal, runJobOutputs } from "@oh-my-pi/pi-coding-agent/async/job-output";
 import { ProcessWatch, registerProcessWatchDelivery } from "@oh-my-pi/pi-coding-agent/async/process-watch";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import {
 	type CustomMessage,
 	PROCESS_WATCH_MESSAGE_TYPE,
 	type ProcessWatchNotice,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { createInMemoryAuthStorage, sonnet } from "./helpers/agent-session-setup";
 
 type Probabilities = Record<string, number>;
 
@@ -113,7 +119,9 @@ describe("ProcessWatch", () => {
 			judge: () => judge,
 			recent: () => [{ role: "user", text: "run the integration suite" }],
 			...(host ? { hostPressure: async () => host } : {}),
-			notify: registerProcessWatchDelivery(queue, jobId => jobs.some(j => j.id === jobId)),
+			notify: registerProcessWatchDelivery(queue, (jobId, generation) =>
+				jobs.some(j => j.id === jobId && j.generation === generation),
+			),
 		});
 		watch.poke();
 	}
@@ -592,12 +600,70 @@ describe("registerProcessWatchDelivery", () => {
 			},
 		});
 		const notify = registerProcessWatchDelivery(queue, () => true);
-		notify({ jobs: [{ jobId: "bg1", command: "bun run dev", ageMs: 60_000, verdict: "stalled" }] });
+		notify({
+			jobs: [{ generation: 1, flag: { jobId: "bg1", command: "bun run dev", ageMs: 60_000, verdict: "stalled" } }],
+		});
 		queue.requestIdleFlush();
 
 		expect(idleFlushes).toBe(0);
 		// Still pending for the next boundary, and visible to `wait`.
 		expect(queue.hasDeliverable(PROCESS_WATCH_MESSAGE_TYPE)).toBe(true);
 		expect(drain(queue)).toHaveLength(1);
+	});
+
+	it("drops a session's notice about a job that ended when a later job runs under its id", async () => {
+		const answer = { type: "choice", choice: "stalled", probabilities: { stalled: 1 }, confidence: 1 };
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async () => ({
+			api: "fake",
+			provider: "fake",
+			model: "judge",
+			answers: { p0: answer } as never,
+			usage: tokenUsage(0, 0),
+		}));
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const auth = createInMemoryAuthStorage();
+		const settings = Settings.isolated({
+			"async.processWatch.enabled": true,
+			"async.processWatch.schedule": [0.01],
+		});
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet(), systemPrompt: ["Test"], tools: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: new ModelRegistry(auth, undefined, { settings }),
+			agentId: "Lead",
+			asyncJobManager: manager,
+		});
+		const queue = session.yieldQueue;
+		const flagged = Promise.withResolvers<void>();
+		const enqueue = queue.enqueue.bind(queue);
+		vi.spyOn(queue, "enqueue").mockImplementation((kind, entry) => {
+			enqueue(kind, entry);
+			if (kind === PROCESS_WATCH_MESSAGE_TYPE) flagged.resolve();
+		});
+		const first = Promise.withResolvers<string>();
+		const second = Promise.withResolvers<string>();
+		const helper = { id: "Helper", ownerId: "Lead", holdsRun: false };
+		try {
+			manager.register("task", "Helper", () => first.promise, helper);
+			await flagged.promise;
+			expect(queue.hasDeliverable(PROCESS_WATCH_MESSAGE_TYPE)).toBe(true);
+
+			const ended = manager.getJob("Helper")!;
+			first.resolve("done");
+			await ended.promise;
+			manager.evictCompletedJobs();
+			expect(manager.register("task", "Helper", () => second.promise, helper)).toBe("Helper");
+
+			// Before the watch has looked at the new job.
+			expect(queue.hasDeliverable(PROCESS_WATCH_MESSAGE_TYPE)).toBe(false);
+			expect(drain(queue)).toHaveLength(0);
+		} finally {
+			second.resolve("done");
+			vi.restoreAllMocks();
+			await session.dispose();
+			await manager.dispose();
+			auth.close();
+		}
 	});
 });
