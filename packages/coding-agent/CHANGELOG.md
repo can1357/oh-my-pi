@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `registerProvider` accepts `transcribe`, so an extension provider serves dictation and the `/v1/audio/transcriptions` route of `omp auth-gateway stdio` with its own speech-to-text transport ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

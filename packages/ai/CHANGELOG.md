@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `transcribeAudio` takes an optional handler that transcribes in place of a transcription model's transport, and the auth gateway's `transcriptionHandler` route option supplies one per provider to `/v1/audio/transcriptions` ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

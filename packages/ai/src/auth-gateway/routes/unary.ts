@@ -20,6 +20,7 @@ export interface UnaryGatewayRoute<Parsed extends { modelId: string }, Result ex
 		model: Model<Api>,
 		parsed: Parsed,
 		options: { apiKey: ApiKey; fetch?: FetchImpl; signal: AbortSignal },
+		routeOptions: AuthGatewayRouteOptions,
 	): Promise<Result>;
 	encode(result: Result, parsed: Parsed): unknown;
 }
@@ -70,11 +71,12 @@ export async function handleUnaryGatewayRoute<Parsed extends { modelId: string }
 	});
 
 	try {
-		const result = await route.call(model, parsed, {
+		const callOptions = {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, route.format, peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
-		});
+		};
+		const result = await route.call(model, parsed, callOptions, bootOpts);
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
 		return json(
 			200,
