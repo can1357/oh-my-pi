@@ -5,6 +5,7 @@
 ### Fixed
 
 - Terminal Markdown no longer reads punctuation inside `marks` labels as formatting. Pass labels you style yourself as `literals` to protect them too. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
+- Tern no longer shows a caret in an extension sheet’s text field while the sheet owns the keys. Clicking the field takes keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
 
 ## [19.8.7] - 2026-12-21
 
