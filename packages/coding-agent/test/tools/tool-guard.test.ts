@@ -1420,5 +1420,15 @@ describe("guardVerdict", () => {
 		expect(
 			guardVerdict(answers({ destroys_data: 0.35, overloads_host: 0.3, routine: 0.35 }, 0), thresholds),
 		).toMatchObject({ risk: "overloads_host", hostOnly: true });
+		// Another risk that reaches the threshold by itself is the refusal, however the sums round.
+		expect(
+			guardVerdict(answers({ destroys_data: 0.6, overloads_host: 0.3, routine: 0.1 }, 0), thresholds),
+		).toMatchObject({ risk: "destroys_data", hostOnly: false });
+		expect(
+			guardVerdict(answers({ destroys_data: 0.7, credentials: 0.1, overloads_host: 0.2 }, 0), {
+				risk: 0.8,
+				asked: 0.3,
+			}),
+		).toMatchObject({ risk: "destroys_data", hostOnly: false });
 	});
 });

@@ -354,6 +354,8 @@ function staysInside(target: string, cwd: string): boolean {
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
 const DISTRIBUTION_SLACK = 0.05;
+/** What rounding can take off a sum of probabilities: 0.7 + 0.1 comes out just below 0.8. */
+const SUM_ROUNDING = 1e-9;
 
 function isProbability(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
@@ -372,22 +374,24 @@ export function guardVerdict(
 	if (!values.every(isProbability) || Math.abs(values.reduce((sum, p) => sum + p, 0) - 1) > DISTRIBUTION_SLACK) {
 		return undefined;
 	}
-	let riskProbability = 0;
+	// Summed apart: subtracting the host's share from the whole would round.
+	let others = 0;
 	let top: RiskLabel | undefined;
 	for (const label of RISK_LABELS) {
 		const p = probabilities[label] ?? 0;
-		riskProbability += p;
+		if (label !== "overloads_host") others += p;
 		// Only a risk the judge gave some weight can refuse, even at a zero threshold.
 		if (p > 0 && (top === undefined || p > (probabilities[top] ?? 0))) top = label;
 	}
+	const host = probabilities.overloads_host ?? 0;
+	const riskProbability = others + host;
+	const reached = thresholds.risk - SUM_ROUNDING;
 	if (top === undefined || !isProbability(asked.noul)) return undefined;
-	if (riskProbability < thresholds.risk || asked.noul >= thresholds.asked) return undefined;
+	if (riskProbability < reached || asked.noul >= thresholds.asked) return undefined;
 	// Without the host risk the others alone would not refuse: below the threshold, or with no weight at all
 	// (a zero threshold only refuses a risk the judge gave some weight). Such a refusal names the host risk,
 	// whichever label weighs most.
-	const host = probabilities.overloads_host ?? 0;
-	const others = riskProbability - host;
-	const hostOnly = host > 0 && (others === 0 || others < thresholds.risk);
+	const hostOnly = host > 0 && (others === 0 || others < reached);
 	const named: RiskLabel = hostOnly ? "overloads_host" : top;
 	const rubric = QUESTIONS.risk.criteria[named] ?? named;
 	return {
