@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the keyless Firecrawl Developer Index search engine (`web/firecrawl-dev`) for GitHub issues, pull requests and documentation; `site:github.com/<owner>/<repo>` scopes it to one repository ([#21342](https://github.com/can1357/oh-my-pi/pull/21342) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

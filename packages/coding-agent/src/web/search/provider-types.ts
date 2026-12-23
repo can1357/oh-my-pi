@@ -27,6 +27,7 @@ export const SEARCH_PROVIDER_LABELS = {
 	kagi: "Kagi",
 	tavily: "Tavily",
 	firecrawl: "Firecrawl",
+	"firecrawl-dev": "Firecrawl Developer Index",
 	brave: "Brave",
 	deepseek: "DeepSeek",
 	kimi: "Kimi",
@@ -55,6 +56,11 @@ export function getSearchProviderLabel(id: string): string {
 export interface SearchSource {
 	title: string;
 	url: string;
+	/**
+	 * The same page under the address a `site:` directive named, when `url` has another one (a renamed
+	 * repository). Only the `site:` filter reads it: the old address may be dead, so never show or open it.
+	 */
+	aliasUrl?: string;
 	snippet?: string;
 	/** ISO date string or relative ("2d ago") */
 	publishedDate?: string;
