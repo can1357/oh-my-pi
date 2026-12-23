@@ -1331,7 +1331,7 @@ const kSpotlightWindow = Symbol("read.spotlightWindow");
 const kSpotlightWide = Symbol("read.spotlightWide");
 
 /** Split `text` on `;` outside quotes and `()`/`[]`/`{}` nesting, where a jq filter keeps its own `;`. */
-function splitTopLevelSemicolons(text: string): string[] {
+export function splitTopLevelSemicolons(text: string): string[] {
 	const parts: string[] = [];
 	let depth = 0;
 	let quoted = false;

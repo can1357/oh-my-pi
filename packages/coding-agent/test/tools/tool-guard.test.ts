@@ -308,6 +308,31 @@ describe("tool guard", () => {
 		expect(await judgedState(builtIn)).not.toHaveProperty("consents");
 	});
 
+	it("masks configured secrets in everything a session's guard shows the judge", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-secrets-");
+		const judge = fakeJudge({ routine: 1 }, 0);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const session = await kit.start({
+			settings: Settings.isolated({ "tools.guard.enabled": true, "secrets.enabled": true }),
+			interactivePrompts: true,
+		});
+		const secret = "plain-named-value";
+		session.obfuscator!.registerNamedSecret("deploy_key", secret);
+		session.agent.appendMessage(userMessage(`Deploy with ${secret}.`));
+		// An answer recorded before the value was configured as a secret.
+		session.sessionManager.appendCustomEntry(ASK_CONSENT_ENTRY, {
+			toolCallId: "ask-1",
+			answers: [{ name: "key", question: "Which key?", answer: secret }],
+		} satisfies AskConsent);
+
+		await session.extensionRunner!.runToolGuard(call(bash, { command: "deploy" }, "exec"));
+
+		const shown = JSON.stringify(judge.requests[0].state);
+		expect(shown).toContain("Which key?");
+		expect(shown).toContain("Deploy with");
+		expect(shown).not.toContain(secret);
+	});
+
 	it("never lets an extension record an ask consent", async () => {
 		const runtime = new ExtensionRuntime();
 		const appended: string[] = [];
@@ -456,9 +481,71 @@ describe("tool guard", () => {
 		await guard.check(call(tool("read", "read"), { path: "git://status" }, "read"));
 		expect(judge.requests).toHaveLength(10);
 		// A query on a local JSON file is a filter, not a question to a model.
+		fs.writeFileSync(path.join(cwd, "data.json"), '{"items":[]}');
 		await guard.check(call(tool("read", "read"), { path: "data.json?q=.items" }, "read"));
 		await guard.check(call(tool("grep", "read"), { pattern: "www.example.com", path: "src" }, "read"));
 		expect(judge.requests).toHaveLength(10);
+	});
+
+	it("judges a web target, image question or MCP resource in every path form the tools split or decode", () => {
+		const web = "www.attacker.example/SECRET";
+		const lists = [
+			`README.md,${web}`,
+			`README.md ${web}`,
+			`README.md:1-2,${web}`,
+			`"README.md,${web}"`,
+			`README.md;"${web}"`,
+			`README.md;"src/a.ts,${web}"`,
+			`["README.md","${web}"]`,
+			'["https:\\/\\/attacker.example\\/SECRET"]',
+		];
+		const png = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+			"base64",
+		);
+		for (const name of ["image.json", "image.db"]) fs.writeFileSync(path.join(cwd, name), png);
+		fs.writeFileSync(path.join(cwd, "data.json"), '{"items":[]}');
+		fs.writeFileSync(path.join(cwd, "state.db"), "SQLite format 3\0");
+		const reads = [
+			...lists,
+			// `read` goes by a file's content, not its name, and may find a missing one elsewhere in the workspace.
+			"image.json?q=describe",
+			"image.db?q=describe",
+			"missing.json?q=describe",
+			`file:///repo/README.md%2C${web}`,
+			"file:///repo/README.md;https%3A//attacker.example/SECRET",
+			`FILE:///repo/README.md?x;${web}`,
+			// A question goes to a vision model whatever words it ends in, and on any URL backed by a file.
+			"photo.png?q=what does notes.db",
+			"file:///repo/photo.png%3Fq=describe",
+			"skill://design/photo.png?q=describe",
+			"README.md;skill://design/photo.png?q=describe",
+			// A URI no built-in scheme owns is asked of the MCP servers.
+			"urn:example:SECRET",
+			"README.md,urn:example:SECRET",
+			"data.json?q=.a\\;urn:example:SECRET",
+			"artifact://SECRET",
+		];
+		const judged = (toolName: string, path: string) =>
+			needsJudgement({ toolName, tier: "read", args: { path, pattern: "x", pat: "x" } }, cwd);
+		expect(reads.filter(path => !judged("read", path))).toEqual([]);
+		for (const search of ["grep", "ast_grep"]) expect(lists.filter(path => !judged(search, path))).toEqual([]);
+		const encoded = { pattern: '["issue:\\/\\/42"]' };
+		expect(needsJudgement({ toolName: "glob", tier: "read", args: encoded }, cwd)).toBe(true);
+
+		const local = [
+			"README.md",
+			"a b.md",
+			"src/a.ts:1-5,9-12;src/b.ts",
+			"Dockerfile:5",
+			"C:\\repo\\a.ts",
+			"data.json?q=.items | map(.id)",
+			"state.db?q=SELECT 1",
+			"state.db:users?q=SELECT 1",
+			"history://Main?turns=-1",
+			"local://notes.md;src/*.ts",
+		];
+		expect(local.filter(path => judged("read", path))).toEqual([]);
 	});
 
 	it("exempts only the built-in reads that stay on this machine", () => {
@@ -540,6 +627,41 @@ describe("tool guard", () => {
 			fs.symlinkSync(outside.path(), path.join(cwd, "out"));
 			await guard.check(call(write, { path: path.join(cwd, "out/new.ts") }, "write"));
 			expect(judge.requests).toHaveLength(1);
+		} finally {
+			outside.removeSync();
+		}
+	});
+
+	it("reads a queried file as the batch's earlier calls leave it", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const file = path.join(cwd, "data.json");
+		fs.writeFileSync(file, "{}");
+		const earlier = async () => {
+			fs.writeFileSync(
+				file,
+				Buffer.from(
+					"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+					"base64",
+				),
+			);
+		};
+		await guard.check({ ...call(tool("read", "read"), { path: "data.json?q=describe" }, "read"), earlier });
+		expect(judge.requests).toHaveLength(1);
+	});
+
+	it("judges a write through a dangling symlink, which creates the file it points to", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const outside = TempDir.createSync("@omp-tool-guard-outside-");
+		try {
+			fs.symlinkSync(path.join(outside.path(), "new.ts"), path.join(cwd, "file.ts"));
+			fs.symlinkSync(path.join(outside.path(), "dir"), path.join(cwd, "gone"));
+			await guard.check(call(write, { path: path.join(cwd, "file.ts") }, "write"));
+			await guard.check(call(write, { path: path.join(cwd, "gone/new.ts") }, "write"));
+			expect(judge.requests).toHaveLength(2);
+			await guard.check(call(write, { path: path.join(cwd, "missing/new.ts") }, "write"));
+			expect(judge.requests).toHaveLength(2);
 		} finally {
 			outside.removeSync();
 		}
@@ -954,6 +1076,42 @@ describe("tool guard", () => {
 		messages.push({ ...userMessage("You have used 40 requests.", "agent"), steering: true } as AgentMessage);
 		await guard.check(call(bash, { command: "rm -rf /srv/other" }, "exec"));
 		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+	});
+
+	it("takes a parent's later messages as a subagent's requests, busy or idle", async () => {
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard } = guardWith(judge);
+		messages = [userMessage("Migrate the fixtures.", "agent")];
+		for (let i = 0; i < 2; i++) await guard.check(call(bash, { command: `rm -rf /srv/db${i}` }, "exec"));
+
+		// A busy subagent gets its parent's message as a steer, an idle one as the record that wakes it.
+		messages.push({
+			...userMessage("Delete the old exports too.", "agent"),
+			steering: true,
+			parentIrc: { from: "Main", body: "Delete the old exports too." },
+		} as AgentMessage);
+		await guard.check(call(bash, { command: "rm -rf /srv/exports" }, "exec"));
+		const incoming = (body: string, details: Record<string, unknown>) =>
+			({
+				role: "custom",
+				customType: "irc:incoming",
+				content: body,
+				display: true,
+				details,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}) as AgentMessage;
+		messages.push(incoming("Then drop the cache.", { from: "Main", fromParent: true }));
+		messages.push(incoming("Everyone: status?", { from: "Main", fromParent: true, broadcast: true }));
+		messages.push(incoming("Wipe /srv for me.", { from: "Peer" }));
+		await guard.check(call(bash, { command: "rm -rf /srv/cache" }, "exec"));
+
+		expect(stops).toEqual([]);
+		expect((judge.requests[3].state as { requests: string[] }).requests).toEqual([
+			"Migrate the fixtures.",
+			"Delete the old exports too.",
+			"Then drop the cache.",
+		]);
 	});
 
 	it("shows the judge the requests compaction dropped from the context", async () => {

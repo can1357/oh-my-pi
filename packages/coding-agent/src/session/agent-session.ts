@@ -3558,10 +3558,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						cache: sharedJudgmentCache(),
 						costGate: this.#costGate,
 					});
-					// The judgment carries the user's requests, so it follows the session's credential redaction.
+					// The judgment carries the user's requests, so it follows the session's credential redaction and
+					// masks configured secrets.
 					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
+					const obfuscator = this.#obfuscator;
 					return {
-						judge: (request, options) => withCredentialRedaction(redact, () => judge.judge(request, options)),
+						judge: (request, options) => {
+							const masked =
+								obfuscator?.obfuscates() && isRecord(request.state)
+									? {
+											...request,
+											state: obfuscateToolArguments(obfuscator, request.state) as typeof request.state,
+										}
+									: request;
+							return withCredentialRedaction(redact, () => judge.judge(masked, options));
+						},
 					};
 				},
 				stop: reason => {
