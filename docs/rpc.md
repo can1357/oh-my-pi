@@ -513,7 +513,8 @@ is re-armed.
 Entering is refused while `plan.enabled` is off, in a `--no-tools` or
 `--plan-yolo` session, for a `--no-ui` host (which cannot show the plan
 approval), or while a goal is set. Plan mode belongs to one transcript: a new,
-switched, forked or reopened session starts outside it.
+switched, forked or reopened session starts outside it, on the service tiers it
+had before planning.
 
 `fastModeSupported` reports whether turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support while `fastModeActive` stays `true` until the endpoint rejects Fast. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Hosts that predate the field omit it, and support is then unknown.
 

@@ -367,7 +367,7 @@ export class ModelControls {
 					? PREWALK_MODEL_CHANGE_ROLE
 					: options?.ephemeral
 						? EPHEMERAL_MODEL_CHANGE_ROLE
-						: TEMPORARY_MODEL_CHANGE_ROLE,
+						: (options?.role ?? TEMPORARY_MODEL_CHANGE_ROLE),
 			);
 			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 		}
@@ -919,12 +919,17 @@ export class ModelControls {
 		const model = this.#model;
 		if (!model) return false;
 		// A fast-mode SKU sends Fast whatever the tier, so only the endpoint's fallback latch turns it off.
+		if (!anthropicForcesFastMode(model) && !this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
+		return !this.#fastTierLapsed(model);
+	}
+
+	/** Whether requests to `model` lose their fast tier: its family's tier is withheld or Anthropic fast mode fell back. */
+	#fastTierLapsed(model: Model): boolean {
 		if (!anthropicForcesFastMode(model)) {
-			if (!this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
 			const family = serviceTierFamily(model);
-			if (family && this.#withheldTierFamilies.has(family)) return false;
+			if (family && this.#withheldTierFamilies.has(family)) return true;
 		}
-		return !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model);
+		return isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model);
 	}
 
 	/**
@@ -937,13 +942,12 @@ export class ModelControls {
 
 	/**
 	 * The fast tier a request to `model` realizes now, as the statusline marks it: the effective tier
-	 * (a provider tier setting such as Fireworks' included) where `model` realizes it, and none on the
-	 * active model while its tier is withheld or Anthropic fast mode fell back.
+	 * (a provider tier setting such as Fireworks' included) where `model` realizes it, and none while its
+	 * family's tier is withheld or Anthropic fast mode fell back.
 	 */
 	realizedFastTier(model: Model): FastServiceTier | undefined {
 		const tier = this.#realizedFastTier(model, this.#serviceTierByFamily);
-		if (!tier || !modelsAreEqual(model, this.#model)) return tier;
-		return this.isFastModeActive() ? tier : undefined;
+		return tier && !this.#fastTierLapsed(model) ? tier : undefined;
 	}
 
 	#realizedFastTier(model: Model, tiers: ServiceTierByFamily): FastServiceTier | undefined {

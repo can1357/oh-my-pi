@@ -78,12 +78,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
-import {
-	prePlanJournalData,
-	prePlanServiceTierJournalData,
-	readPrePlanJournalData,
-	readPrePlanServiceTierJournalData,
-} from "../../plan-mode/journal";
+import { prePlanJournalData, prePlanServiceTierJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
@@ -2861,22 +2856,21 @@ export class AcpAgent implements Agent {
 		const prePlan = readPrePlanJournalData(entry.data);
 		if (entry.mode !== "plan" && !(entry.mode === "none" && prePlan)) return;
 		if (prePlan) {
-			const { identity, thinkingLevel } = prePlan;
+			const { identity, thinkingLevel, role } = prePlan;
 			// Background discovery may not have listed the pre-plan model yet.
 			await session.modelRegistry.awaitBackgroundRefresh();
 			const model = resolveExactModelIdentity(identity, session.modelRegistry);
 			try {
 				if (!model) logger.warn("ACP could not find the pre-plan model of a reopened session", { identity });
 				else if (routedModelsAreEqual(session.model, model)) session.setThinkingLevel(thinkingLevel);
-				else await session.setModelTemporary(model, thinkingLevel);
+				else await session.setModelTemporary(model, thinkingLevel, { role });
 			} catch (error) {
 				// Keep the session loadable when the pre-plan model lost its credentials.
 				logger.warn("ACP could not restore the pre-plan model of a reopened session", { identity, error });
 			}
 		}
 		// The reopen restored the tiers PLAN's fast preference set: return the ones planning replaced.
-		const prePlanTiers = readPrePlanServiceTierJournalData(entry.data);
-		if (prePlanTiers) session.setServiceTiers(prePlanTiers);
+		session.restorePrePlanServiceTiers();
 		session.sessionManager.appendModeChange("none");
 	}
 

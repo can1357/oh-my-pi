@@ -274,6 +274,7 @@ import { parseTurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
+import { readPrePlanServiceTierJournalData } from "../plan-mode/journal";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import type { PlanModeState, PlanModeStateOptions } from "../plan-mode/state";
 import goalModeContextPrompt from "../prompts/goals/goal-mode-context.md" with { type: "text" };
@@ -1378,6 +1379,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #seedRoleFast: boolean;
 	/** Families an explicit tier option pins ({@link AgentSessionConfig.explicitServiceTierFamilies}). */
 	readonly #explicitServiceTierFamilies: readonly ServiceTierFamily[];
+	/** The tiers launch started on and the mode change its transcript ended in: explicit launch tiers win over that entry's. */
+	readonly #launchTiers: { tiers: ServiceTierByFamily; modeEntryId: string | undefined };
 	/** The service tiers plan mode's PLAN fast preference replaced, returned when it ends ({@link setPlanModeState}). */
 	#prePlanServiceTiers: ServiceTierByFamily | undefined;
 	/** What a fresh transcript starts from with `modelRoleStorage: session` ({@link #restoreLaunchModelState}). */
@@ -3077,6 +3080,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#seedRoleFast = config.seedRoleFast === true;
 		this.#explicitServiceTierFamilies = config.explicitServiceTierFamilies ?? [];
+		this.#launchTiers = {
+			tiers: config.serviceTierByFamily ?? {},
+			modeEntryId: this.sessionManager.getBranchView().findLast(item => item.type === "mode_change")?.id,
+		};
 
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
@@ -10531,6 +10538,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The service tiers plan mode's PLAN fast preference replaced, which leaving it returns; none outside plan mode. */
 	get prePlanServiceTiers(): ServiceTierByFamily | undefined {
 		return this.#prePlanServiceTiers;
+	}
+
+	/**
+	 * The service tiers to return to when leaving the plan mode this transcript's journal ends in; none without
+	 * one that recorded them. When launch opened that transcript, a family an explicit option set keeps that tier.
+	 */
+	journaledPrePlanServiceTiers(): ServiceTierByFamily | undefined {
+		const entry = this.sessionManager.getBranchView().findLast(item => item.type === "mode_change");
+		if (entry?.type !== "mode_change" || entry.mode !== "plan") return undefined;
+		const journaled = readPrePlanServiceTierJournalData(entry.data);
+		if (!journaled || entry.id !== this.#launchTiers.modeEntryId) return journaled;
+		const tiers = { ...journaled };
+		for (const family of this.#explicitServiceTierFamilies) {
+			const tier = this.#launchTiers.tiers[family];
+			if (tier) tiers[family] = tier;
+			else delete tiers[family];
+		}
+		return tiers;
+	}
+
+	/**
+	 * Returns the service tiers planning replaced, for a host that opens a transcript saved in plan mode without
+	 * resuming the mode: the open restored PLAN's.
+	 */
+	restorePrePlanServiceTiers(): void {
+		const tiers = this.journaledPrePlanServiceTiers();
+		if (tiers) this.#models.setServiceTiers(tiers);
 	}
 
 	/**

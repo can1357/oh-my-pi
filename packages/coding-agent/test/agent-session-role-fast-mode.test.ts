@@ -1,7 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Model, ServiceTier, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, ServiceTier, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import { SERVICE_TIER_UNAVAILABLE_FEATURE } from "@oh-my-pi/pi-ai/auth-retry";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	applyModelPreset,
@@ -16,6 +18,8 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { RpcPlanController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
+import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
 
@@ -513,6 +517,105 @@ describe("role model fast mode", () => {
 			},
 			gpt(),
 		);
+	});
+
+	describe("reopening a transcript saved in plan mode outside plan mode", () => {
+		/** Plans over RPC with DEFAULT and PLAN on one model, only PLAN fast, then opens the saved transcript again. */
+		async function reopenPlan(
+			extra: Partial<CreateAgentSessionOptions>,
+			check: (reopened: AgentSession) => void | Promise<void>,
+			defaultFast = false,
+		): Promise<void> {
+			const dir = TempDir.createSync("@pi-reopen-plan-");
+			try {
+				const settings = Settings.isolated({
+					modelRoles: { default: "openai/gpt-5.5", plan: "openai/gpt-5.5" },
+					modelRoleFast: { default: defaultFast, plan: true },
+				});
+				let file = "";
+				await startSession(
+					{ settings, seedRoleFast: true, sessionManager: SessionManager.create(dir.path(), dir.path()) },
+					async planning => {
+						await new RpcPlanController(planning, async () => undefined).setEnabled(true);
+						expect(planning.serviceTierByFamily.openai).toBe("priority");
+						await planning.sessionManager.ensureOnDisk();
+						await planning.sessionManager.flush();
+						file = planning.sessionFile!;
+					},
+					gpt(),
+				);
+				const sessionManager = await SessionManager.open(file, dir.path());
+				await startSession({ settings, seedRoleFast: true, sessionManager, ...extra }, check, gpt());
+			} finally {
+				dir.removeSync();
+			}
+		}
+
+		it("returns the standard tier over RPC", async () => {
+			await reopenPlan({}, reopened => {
+				new RpcPlanController(reopened, async () => undefined);
+				expect(reopened.serviceTierByFamily).toEqual({});
+				expect(reopened.sessionManager.buildSessionContext()).toMatchObject({
+					mode: "none",
+					serviceTier: undefined,
+				});
+			});
+		});
+
+		it("returns the standard tier in print mode", async () => {
+			await reopenPlan({}, async reopened => {
+				await runPrintMode(reopened, { mode: "text" });
+				expect(reopened.serviceTierByFamily).toEqual({});
+			});
+		});
+
+		it("keeps an explicit `--service-tier none` over journaled Priority", async () => {
+			await reopenPlan(
+				{ openAIServiceTier: null },
+				reopened => {
+					new RpcPlanController(reopened, async () => undefined);
+					expect(reopened.serviceTierByFamily).toEqual({});
+				},
+				true,
+			);
+		});
+	});
+
+	it("shows no fast tier on any model of a family whose tier is withheld", async () => {
+		const live = createSession({ modelRoles: { default: "openai/gpt-5.5" } });
+		const sibling = bundled("openai", "gpt-5.4");
+		live.setFastMode(true);
+		expect(live.realizedFastTier(sibling)).toBe("priority");
+
+		// Credential selection served the turn without the tier.
+		live.agent.streamFn = model => {
+			const stream = new AssistantMessageEventStream();
+			const message: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "ok" }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				disabledFeatures: [SERVICE_TIER_UNAVAILABLE_FEATURE],
+				timestamp: Date.now(),
+			};
+			stream.push({ type: "done", reason: "stop", message });
+			return stream;
+		};
+		await live.prompt("hello");
+		await live.waitForIdle();
+
+		expect(live.realizedFastTier(gpt())).toBeUndefined();
+		expect(live.realizedFastTier(sibling)).toBeUndefined();
 	});
 
 	it("re-arms a tier enabled for a model that is not the active one", () => {

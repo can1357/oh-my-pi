@@ -11,6 +11,8 @@ export interface PrePlanSelection {
 	/** The pre-plan model as `formatModelStringWithRouting` prints it. */
 	identity: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The role that model was assigned for; none for a temporary selection. */
+	role?: string;
 }
 
 /** The journal fields for `selection`; none without one. */
@@ -19,6 +21,7 @@ export function prePlanJournalData(selection: PrePlanSelection | undefined): Rec
 	return {
 		prePlanModelIdentity: selection.identity,
 		...(selection.thinkingLevel !== undefined ? { prePlanThinkingLevel: selection.thinkingLevel } : {}),
+		...(selection.role !== undefined ? { prePlanModelRole: selection.role } : {}),
 	};
 }
 
@@ -28,7 +31,12 @@ export function readPrePlanJournalData(data: Record<string, unknown> | undefined
 	if (typeof identity !== "string") return undefined;
 	const level = data?.prePlanThinkingLevel;
 	const thinkingLevel = typeof level === "string" ? parseConfiguredThinkingLevel(level) : undefined;
-	return thinkingLevel === undefined ? { identity } : { identity, thinkingLevel };
+	const role = data?.prePlanModelRole;
+	return {
+		identity,
+		...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+		...(typeof role === "string" ? { role } : {}),
+	};
 }
 
 /** The journal field for the service tiers plan mode's PLAN fast preference replaced; none without a snapshot. */
