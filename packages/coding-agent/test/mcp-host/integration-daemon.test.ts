@@ -103,13 +103,15 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		manager = new MCPManager(harness.dir);
 	});
 
+	// Stopping MCP first can take about 2 s (a stdio server gets SIGKILL after 2 s), then dispose() waits up to 10 s
+	// for the daemon to exit. Without --timeout, Bun gives a hook only 5 s; 30 s also keeps CI's --timeout=30000.
 	afterEach(async () => {
 		for (const child of children.splice(0)) child.kill("SIGKILL");
 		await manager.disconnectAll();
 		shared.release();
 		await disposeLocalMcpHost();
 		await harness.dispose();
-	});
+	}, 30_000);
 
 	async function connect(): Promise<void> {
 		harness.track((await daemonClient()).welcome.daemon.pid);

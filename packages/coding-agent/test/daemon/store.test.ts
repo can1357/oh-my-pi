@@ -14,10 +14,12 @@ import { type DaemonConn, pidAlive, shProc, TestDaemon, until } from "../fixture
 
 let daemon: TestDaemon | undefined;
 
+// dispose() can wait on a 5 s hello, a 1 s stop per running unit and the shutdown, up to 5 s for the daemon to exit
+// and a 10 s sweep of leftover processes; without --timeout, Bun gives a hook only 5 s.
 afterEach(async () => {
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, 30_000);
 
 async function startDaemon(): Promise<{ daemon: TestDaemon; conn: DaemonConn; root: string }> {
 	const started = await TestDaemon.start();

@@ -119,6 +119,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 	});
 
 	// #11497: B consumed A's draft and wrote a conversation; A's stale close must re-read before deleting.
+	// dispose() at the end can wait up to 10 s for the daemon to exit, on top of a body that takes a few seconds.
 	it("serializes a concurrent append before the close-time draft GC decision", async () => {
 		// The cross-process lock is a daemon publish lease; both processes share this isolated daemon.
 		await using daemon = await IsolatedDaemon.running();
@@ -158,5 +159,5 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 				await appender.exited;
 			}
 		}
-	});
+	}, 30_000);
 });
