@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `--model provider/id:level` now works for models an extension registers, instead of failing with `Model "…" not found` ([#23987](https://github.com/can1357/oh-my-pi/issues/23987)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
