@@ -4,6 +4,7 @@ import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+import { hasKnownNativeToolCalls } from "@oh-my-pi/pi-catalog/compat/native-tool-calls";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
@@ -660,6 +661,34 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			else if (!arg || arg === "toggle") enabled = await session.toggleSkillful();
 			else return undefined;
 			return `Skill listing ${enabled ? "enabled" : "disabled"} for this session.`;
+		}),
+	},
+	{
+		name: "text-tools",
+		inline: true,
+		icon: "compass",
+		description: "Dangerously allow the current model to call tools by writing them as text (saved per model)",
+		acpDescription: "Allow tool calls written as text (dangerous)",
+		acpInputHint: "[on|off|reset|status]",
+		subcommands: subcommands({
+			on: inlineChoice("Dangerous: run calls this model writes as text, injected ones included"),
+			off: inlineChoice("Refuse them without notices"),
+			reset: inlineChoice("Forget what is saved for this model"),
+			status: inlineChoice("Show whether they run"),
+		}),
+		allowArgs: true,
+		...replyHandlers("Usage: /text-tools [on|off|reset|status]", async (args, session) => {
+			const arg = args.trim().toLowerCase();
+			const model = session.model;
+			if (!model) return { error: "No model selected." };
+			const consent = session.textToolCallConsent;
+			if (arg === "on" && hasKnownNativeToolCalls(model)) return { error: consent.status(model) };
+			if (arg === "on" || arg === "off" || arg === "reset") {
+				consent.set(model, arg === "reset" ? undefined : arg === "on");
+				// An in-band dialect carries the tools in the prompt.
+				if (session.agent.configuredDialect(model) !== undefined) await session.forceHeadFold();
+			} else if (arg && arg !== "status") return undefined;
+			return { result: consent.status(model) };
 		}),
 	},
 	{

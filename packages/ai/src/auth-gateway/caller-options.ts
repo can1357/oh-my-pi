@@ -121,6 +121,7 @@ const OPTION_TIERS = {
 	dumpRefusals: "server",
 	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
 	textToolCalls: "server",
+	textCallLacksIntent: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

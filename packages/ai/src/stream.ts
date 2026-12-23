@@ -1008,6 +1008,7 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
+						event.error.errorRequiresCompaction !== true &&
 						isRetryableUpstreamError(
 							model,
 							event.error,
@@ -1698,6 +1699,7 @@ function mapOptionsForApi<TApi extends Api>(
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		dumpRefusals: options?.dumpRefusals,
 		textToolCalls: options?.textToolCalls,
+		textCallLacksIntent: options?.textCallLacksIntent,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
