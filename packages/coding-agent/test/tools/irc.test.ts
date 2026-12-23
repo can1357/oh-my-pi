@@ -432,6 +432,7 @@ describe("IRC", () => {
 				turns.push(Promise.resolve(finish?.()));
 			};
 			const bridge = new IrcBridge({
+				sessionManager: SessionManager.inMemory("/tmp"),
 				isDisposed: () => false,
 				isStreaming: () => false,
 				planModeEnabled: () => false,

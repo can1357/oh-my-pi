@@ -42,6 +42,7 @@ import { resolvePath, withHostGuard } from "../utils";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import { notifyTranscriptPresentersChanged } from "../../session/transcript/transcript-presentation";
+import { PARENT_REQUEST_ENTRY } from "../../session/parent-request";
 import { ASK_CONSENT_ENTRY } from "../../tools/details/ask";
 import type {
 	AssistantTextRenderer,
@@ -420,8 +421,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	appendEntry(customType: string, data?: unknown): void {
-		// Only the built-in `ask` tool records the user's form answers the tool guard reads as consents.
-		if (customType === ASK_CONSENT_ENTRY) throw new Error(`Custom entry type "${customType}" is reserved`);
+		// The tool guard reads these as what the user or the parent agent asked for; only the harness records them.
+		if (customType === ASK_CONSENT_ENTRY || customType === PARENT_REQUEST_ENTRY)
+			throw new Error(`Custom entry type "${customType}" is reserved`);
 		this.runtime.appendEntry(customType, data);
 	}
 

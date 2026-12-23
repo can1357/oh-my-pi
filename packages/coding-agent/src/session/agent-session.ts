@@ -325,6 +325,7 @@ import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text"
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { ASK_CONSENT_ENTRY, type AskToolDetails, isAskConsent } from "../tools/details/ask";
+import { isParentRequest, PARENT_REQUEST_ENTRY } from "./parent-request";
 import { recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
@@ -3579,6 +3580,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						.getBranch()
 						.flatMap(entry =>
 							entry.type === "custom" && entry.customType === ASK_CONSENT_ENTRY && isAskConsent(entry.data)
+								? [entry.data]
+								: [],
+						),
+				// The IRC bridge's own records, for the same reason.
+				parentRequests: () =>
+					this.sessionManager
+						.getBranch()
+						.flatMap(entry =>
+							entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
 								? [entry.data]
 								: [],
 						),
