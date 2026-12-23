@@ -19,12 +19,13 @@ import {
 	matchesSite,
 	parseSearchQuery,
 	type QuerySyntax,
+	scopeConstraints,
 	type StructuredQuery,
 } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { classifyProviderHttpError, withHardTimeout } from "./utils";
+import { classifyProviderHttpError, mergeHalves, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 100;
@@ -285,9 +286,12 @@ interface DeveloperRepoScope {
 	types: readonly string[];
 }
 
+/** Owner or repository name; the API rejects a request whose `repos` holds anything else. */
+const GITHUB_SLUG_SEGMENT = /^[\w.-]+$/;
+
 /**
  * Map `site:` values to repository scopes. Other hosts are skipped: only
- * documentation can match them, and `repos` does not restrict documentation.
+ * documentation can match them, and it needs a request without `repos`.
  * A GitHub value the `repos` filter cannot express leaves the whole search
  * unscoped (empty result), and the central `site:` filter enforces the sites.
  */
@@ -297,7 +301,7 @@ function developerRepoScopes(sites: readonly string[]): DeveloperRepoScope[] {
 		const [host, owner, repo, section] = site.split("/");
 		if (host !== "github.com" && host !== "www.github.com") continue;
 		const types = DEVELOPER_REPO_TYPES.get(section);
-		if (!owner || !repo || !types) return [];
+		if (!types || !GITHUB_SLUG_SEGMENT.test(owner ?? "") || !GITHUB_SLUG_SEGMENT.test(repo ?? "")) return [];
 		scopes.push({ site, host, repo: `${owner}/${repo}`, types });
 	}
 	return scopes;
@@ -356,8 +360,9 @@ async function callFirecrawlDeveloper(
  * Search Firecrawl's Developer Index (`GET /v2/search/developer`): ranked
  * GitHub issues, merged pull requests, READMEs and curated documentation with
  * their matched passages in Markdown. Works keyless; a Firecrawl credential
- * raises the rate limit. `site:github.com/<owner>/<repo>` scopes the repository
- * results to that repository. The index has no date filter, so `recency` is ignored.
+ * raises the rate limit. `site:github.com/<owner>/<repo>` scopes the search to
+ * that repository; other sites named next to it add a documentation request.
+ * The index has no date filter, so `recency` is ignored.
  */
 export async function searchFirecrawlDeveloper(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -368,27 +373,31 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 		passages: String(DEVELOPER_PASSAGES),
 	});
 	const scopes = developerRepoScopes(parsed.sites);
+	const queries = [query];
 	if (scopes.length > 0) {
-		const types = new Set(scopes.flatMap(scope => scope.types));
-		if (scopes.length < parsed.sites.length) types.add("doc");
+		// A request with `repos` returns no documentation, so other sites need their own.
+		if (scopes.length < parsed.sites.length) {
+			const docsQuery = new URLSearchParams(query);
+			docsQuery.set("types", "doc");
+			queries.push(docsQuery);
+		}
 		query.set("repos", [...new Set(scopes.map(scope => scope.repo))].join(","));
-		query.set("types", [...types].join(","));
+		query.set("types", [...new Set(scopes.flatMap(scope => scope.types))].join(","));
 	}
 
-	const { data, apiKey: resolvedKey } = await withFirecrawlKey(
+	const { data: responses, apiKey: resolvedKey } = await withFirecrawlKey(
 		params,
 		"firecrawl-dev",
-		key => callFirecrawlDeveloper(key, query, params),
+		key => Promise.all(queries.map(entry => callFirecrawlDeveloper(key, entry, params))),
 		{ hostedOnly: true },
 	);
 
 	const canonicalRepos = new Map<string, string>();
-	for (const { repo, canonicalRepo } of data.repos ?? []) {
+	for (const { repo, canonicalRepo } of responses.flatMap(response => response.repos ?? [])) {
 		if (repo && canonicalRepo) canonicalRepos.set(repo.toLowerCase(), canonicalRepo.toLowerCase());
 	}
-	const sources: SearchSource[] = [];
-	for (const result of data.results ?? []) {
-		if (!result.url) continue;
+	const toSource = (result: FirecrawlDeveloperResult): SearchSource[] => {
+		if (!result.url) return [];
 		// The index lists pull requests under `/issues/<n>`.
 		const url = result.id?.startsWith("pull_request:")
 			? result.url.replace(/^(https:\/\/github\.com\/[^/]+\/[^/]+)\/issues\//, "$1/pull/")
@@ -398,12 +407,23 @@ export async function searchFirecrawlDeveloper(params: SearchParams): Promise<Se
 			.map(passage => passage.text?.trim())
 			.filter(Boolean)
 			.join("\n\n");
-		sources.push({
-			title: result.title?.trim() || url,
-			url,
-			...(aliasUrl === undefined ? {} : { aliasUrl }),
-			snippet: passages.slice(0, DEVELOPER_SNIPPET_CHARS) || undefined,
-		});
+		return [
+			{
+				title: result.title?.trim() || url,
+				url,
+				...(aliasUrl === undefined ? {} : { aliasUrl }),
+				snippet: passages.slice(0, DEVELOPER_SNIPPET_CHARS) || undefined,
+			},
+		];
+	};
+	const [results, docs] = responses.map(response => (response.results ?? []).flatMap(toSource));
+	let sources = results;
+	const scope = docs && scopeConstraints(parsed);
+	if (scope) {
+		// The documentation request spans every indexed site, so only results in scope may take slots.
+		// With none in scope, the unfiltered lists let the central filter report the miss.
+		sources = mergeHalves(results.filter(scope.matches), docs.filter(scope.matches), numResults);
+		if (sources.length === 0) sources = [...results, ...docs];
 	}
 	return {
 		provider: "firecrawl-dev",

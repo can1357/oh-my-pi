@@ -120,6 +120,12 @@ export function toSearchSources(
 	}));
 }
 
+/** `lead` comes first and takes half the slots, `rest` the others; either backfills the other's shortfall. */
+export function mergeHalves(lead: SearchSource[], rest: SearchSource[], count: number): SearchSource[] {
+	const picked = lead.slice(0, Math.max(Math.ceil(count / 2), count - rest.length));
+	return [...picked, ...rest.slice(0, count - picked.length)];
+}
+
 /** Parsed scraper results as sources: first occurrence of each URL, at most `numResults`. */
 export function uniqueResultSources(
 	results: Iterable<{ title: string; url: string; snippet?: string }>,

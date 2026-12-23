@@ -297,20 +297,6 @@ describe("Firecrawl Developer Index provider", () => {
 			kept: ["https://github.com/react/react/pull/14069"],
 		},
 		{
-			name: "keeps a renamed repository's results next to another site",
-			query: "effect cleanup (site:github.com/facebook/react/issues OR site:react.dev)",
-			scope: { repos: "facebook/react", types: "issue,doc" },
-			reply: {
-				repos: [{ repo: "facebook/react", canonicalRepo: "react/react" }],
-				results: [
-					{ id: "issue:react/react#24553", url: "https://github.com/react/react/issues/24553" },
-					{ id: "doc:https://react.dev/reference", url: "https://react.dev/reference" },
-					{ id: "doc:https://vuejs.org/guide", url: "https://vuejs.org/guide" },
-				],
-			},
-			kept: ["https://github.com/react/react/issues/24553", "https://react.dev/reference"],
-		},
-		{
 			name: "leaves canonical URLs alone when the query names both the old and the new slug",
 			query: "effect cleanup site:github.com/facebook/react OR site:github.com/react/react",
 			scope: { repos: "facebook/react,react/react", types: "issue,pull_request,readme" },
@@ -338,17 +324,16 @@ describe("Firecrawl Developer Index provider", () => {
 			kept: ["https://github.com/oven-sh/bun/issues/1234"],
 		},
 		{
-			name: "adds documentation to the repository types when another site is named",
-			query: "update test snapshots (site:github.com/oven-sh/bun OR site:bun.com)",
-			scope: { repos: "oven-sh/bun", types: "issue,pull_request,readme,doc" },
+			name: "searches unscoped when a GitHub site: value is not a plain owner/repo slug",
+			query: "update test snapshots (site:github.com/oven-sh/bun?tab=readme-ov-file OR site:bun.com)",
+			scope: {},
 			reply: {
 				results: [
 					{ id: "doc:https://bun.com/docs/test/snapshots", url: "https://bun.com/docs/test/snapshots" },
-					{ id: "issue:oven-sh/bun#1234", url: "https://github.com/oven-sh/bun/issues/1234" },
 					{ id: "doc:https://jestjs.io/docs/snapshot-testing", url: "https://jestjs.io/docs/snapshot-testing" },
 				],
 			},
-			kept: ["https://bun.com/docs/test/snapshots", "https://github.com/oven-sh/bun/issues/1234"],
+			kept: ["https://bun.com/docs/test/snapshots"],
 		},
 		{
 			name: "searches unscoped for a repository path no repository type can satisfy",
@@ -372,6 +357,68 @@ describe("Firecrawl Developer Index provider", () => {
 		// The central `site:` filter runs on whatever the provider returns.
 		const { sources } = applyQueryConstraints(response.sources, parseSearchQuery(query));
 		expect(sources.map(source => source.url)).toEqual(kept);
+	});
+
+	it.each<{
+		name: string;
+		query: string;
+		limit: number;
+		scopes: Array<Record<string, string>>;
+		index: Array<{ id: string; url: string }>;
+		kept: string[];
+	}>([
+		{
+			name: "searches documentation separately when another site is named next to a renamed repository",
+			query: "effect cleanup (site:github.com/facebook/react/issues OR site:react.dev)",
+			limit: 10,
+			scopes: [{ repos: "facebook/react", types: "issue" }, { types: "doc" }],
+			index: [
+				{ id: "issue:react/react#24553", url: "https://github.com/react/react/issues/24553" },
+				{ id: "doc:https://react.dev/reference", url: "https://react.dev/reference" },
+				{ id: "doc:https://vuejs.org/guide", url: "https://vuejs.org/guide" },
+			],
+			kept: ["https://github.com/react/react/issues/24553", "https://react.dev/reference"],
+		},
+		{
+			name: "gives result slots only to documentation from the named site",
+			query: "update test snapshots (site:github.com/oven-sh/bun OR site:bun.com)",
+			limit: 3,
+			scopes: [{ repos: "oven-sh/bun", types: "issue,pull_request,readme" }, { types: "doc" }],
+			index: [
+				{ id: "issue:oven-sh/bun#1", url: "https://github.com/oven-sh/bun/issues/1" },
+				{ id: "issue:oven-sh/bun#2", url: "https://github.com/oven-sh/bun/issues/2" },
+				{ id: "issue:oven-sh/bun#3", url: "https://github.com/oven-sh/bun/issues/3" },
+				{ id: "doc:https://jestjs.io/docs/snapshot-testing", url: "https://jestjs.io/docs/snapshot-testing" },
+				{ id: "doc:https://vitest.dev/guide/snapshot", url: "https://vitest.dev/guide/snapshot" },
+				{ id: "doc:https://bun.com/docs/test/snapshots", url: "https://bun.com/docs/test/snapshots" },
+			],
+			kept: [
+				"https://github.com/oven-sh/bun/issues/1",
+				"https://github.com/oven-sh/bun/issues/2",
+				"https://bun.com/docs/test/snapshots",
+			],
+		},
+	])("$name", async ({ query, limit, scopes, index, kept }) => {
+		// Like the live index, a request with `repos` never returns documentation, whatever `types` says.
+		const { fetch, requests } = recordingFetch(({ searchParams }) => {
+			const repos = searchParams.get("repos");
+			const types = searchParams.get("types")?.split(",") ?? [];
+			return {
+				...(repos === "facebook/react" ? { repos: [{ repo: repos, canonicalRepo: "react/react" }] } : {}),
+				results: index
+					.filter(({ id }) => types.includes(id.slice(0, id.indexOf(":"))) && !(repos && id.startsWith("doc:")))
+					.slice(0, Number(searchParams.get("k"))),
+			};
+		});
+		const response = await searchFirecrawlDeveloper({ ...devParams(query), numSearchResults: limit, fetch });
+		const { sources } = applyQueryConstraints(response.sources, parseSearchQuery(query));
+		expect(sources.map(source => source.url)).toEqual(kept);
+		expect(
+			requests.map(({ url }) => {
+				const { query: _query, k: _k, passages: _passages, ...sent } = Object.fromEntries(url.searchParams);
+				return sent;
+			}),
+		).toEqual(scopes);
 	});
 
 	it("caps the joined passage snippet at 2,000 characters", async () => {
