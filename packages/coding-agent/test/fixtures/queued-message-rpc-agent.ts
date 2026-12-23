@@ -22,6 +22,9 @@ const held: MockResponse = { content: ["Started"], delayMs: 600_000 };
 const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 	while (!(await agent.hasQueuedAsides?.())) await delay(10, undefined, { signal });
 };
+const followUpQueued = async (signal: AbortSignal | undefined): Promise<void> => {
+	while (agent.peekFollowUpQueue().length === 0) await delay(10, undefined, { signal });
+};
 // QUEUED_RPC_SCRIPT varies the first model call, which otherwise answers at once:
 // - "hold": streams until aborted.
 // - "slow-revoke": streams until aborted; a computer-use controller acknowledges each abort only after
@@ -38,6 +41,8 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 // - "fail-on-aside": streams until an aside is queued, then fails, so the run ends without reading it.
 // - "agent-run": the agent starts a run on its own (no client prompt) at startup; its call
 //   answers once a submission is admitted while it streams.
+// - "hold-delivery": streams until a follow-up is queued, then answers; the request carrying that follow-up is
+//   held at its API key lookup, announced by a notice, until a steer is queued or the follow-up is taken back.
 // The "setup-" scripts hold the first prompt in turn setup, before its run starts:
 // - "setup-hold": until aborted.
 // - "setup-no-key": until an aside is queued; that prompt then fails for want of an API key, later ones run.
@@ -53,6 +58,10 @@ const firstCall: Record<string, MockHandler> = {
 		const signal = options?.signal;
 		if (!live || !signal) throw new Error("queued-message-rpc-agent: the mock call has no live steering channel");
 		await live.wait(signal);
+		return started;
+	},
+	"hold-delivery": async (_context, options) => {
+		await followUpQueued(options?.signal);
 		return started;
 	},
 	"internal-steer": () => {
@@ -85,7 +94,7 @@ const firstCall: Record<string, MockHandler> = {
 	},
 };
 const failOnFollowUp: MockHandler = async (_context, options) => {
-	while (agent.peekFollowUpQueue().length === 0) await delay(10, undefined, { signal: options?.signal });
+	await followUpQueued(options?.signal);
 	return { stopReason: "error", errorMessage: "invalid request" };
 };
 const script = Bun.env.QUEUED_RPC_SCRIPT ?? "";
@@ -122,7 +131,15 @@ const mock = createMockModel({
 	handler: { content: ["Handled queued request"] },
 });
 const agent = new Agent({
-	getApiKey: () => "test-key",
+	getApiKey: async () => {
+		if (script === "hold-delivery" && agent.peekDeliveringMessages("followUp").length > 0) {
+			session.emitNotice("info", "delivery held");
+			while (agent.peekSteeringQueue().length === 0 && agent.peekDeliveringMessages("followUp").length > 0) {
+				await delay(10);
+			}
+		}
+		return "test-key";
+	},
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Removing or promoting one queued message no longer loses track of another from the same queue that is already on its way into the next request: it stays listed until the transcript records it, and aborting puts it back on the queue. ([#23423](https://github.com/can1357/oh-my-pi/pull/23423) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

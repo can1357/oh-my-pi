@@ -27,6 +27,7 @@ describe("RPC queued-message editing", () => {
 		| "hold"
 		| "slow-revoke"
 		| "hold-then-fail"
+		| "hold-delivery"
 		| "until-steer"
 		| "internal-steer"
 		| "live-steer"
@@ -983,6 +984,7 @@ describe("RPC queued-message editing", () => {
 		type Frame = RpcPromptResultFrame | { type: "session_settled" };
 		const FOLLOW_UP = "keep me queued";
 		const QUEUED = "queued own";
+		const DELIVERING = "on its way";
 		const SKILL = "/skill:reviewer go";
 
 		/** Records `prompt_result` and `session_settled` frames in arrival order, for the rest of the test. */
@@ -1104,6 +1106,47 @@ describe("RPC queued-message editing", () => {
 			await frames.untilResult(promptId, 10_000);
 			expect(frames.resultsOf(qId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
 			expect(frames.resultsOf(promptId)).toMatchObject([{ status: "completed" }]);
+		}, 30_000);
+
+		/** Queues DELIVERING, waits until it is on its way into a held request, then queues QUEUED behind it. */
+		async function holdDelivery() {
+			await startStreamingTurn("hold-delivery");
+			const frames = recordFrames();
+			const held = Promise.withResolvers<void>();
+			client.onSessionEvent(event => {
+				if (event.type === "notice" && event.message === "delivery held") held.resolve();
+			});
+			const deliveringId = await client.prompt(DELIVERING, undefined, "followUp");
+			await withTimeout(held.promise, 10_000, "The follow-up was never taken for a request");
+			const queuedId = await client.prompt(QUEUED, undefined, "followUp");
+			return { deliveringId, queuedId, frames };
+		}
+
+		test("remove_queued_message leaves a prompt already on its way to the model to the run that reads it", async () => {
+			const { deliveringId, queuedId, frames } = await holdDelivery();
+			expect(await client.removeQueuedMessage(QUEUED, "followUp")).toEqual({ removed: true });
+			await frames.untilResult(queuedId, 2_000);
+			// The steer releases the held request.
+			await client.steer("go");
+			await frames.untilResult(deliveringId, 10_000);
+			await client.waitForSettled(10_000);
+			expect(frames.resultsOf(queuedId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			expect(frames.resultsOf(deliveringId)).toMatchObject([{ status: "completed", agentInvoked: true }]);
+			expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn", DELIVERING, "go"));
+		}, 30_000);
+
+		test("abort_and_restore_queue reports aborted both the prompt on its way to the model and the one behind it", async () => {
+			const { deliveringId, queuedId, frames } = await holdDelivery();
+			expect(await client.abortAndRestoreQueue()).toMatchObject({
+				followUp: [{ text: DELIVERING }, { text: QUEUED }],
+			});
+			await frames.untilResult(deliveringId, 2_000);
+			await frames.untilResult(queuedId, 2_000);
+			await client.getState();
+			for (const id of [deliveringId, queuedId]) {
+				expect(frames.resultsOf(id)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			}
+			expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn"));
 		}, 30_000);
 	});
 });
