@@ -15,7 +15,6 @@ import {
 	useInteractiveMode,
 	zeroUsage,
 } from "../../helpers/tcodingagen17";
-import { footerTitles } from "../../helpers/turn-footers";
 
 const CMD = "which psql";
 const READ_PATH = "src/index.ts";
@@ -82,7 +81,9 @@ describe("EventController retracts tool cards of superseded turns", () => {
 	const billed = (input: number) => ({ ...zeroUsage, input, output: 10, totalTokens: input + 10 });
 	const answer = (text: string, stopReason: AssistantMessage["stopReason"], input: number) =>
 		assistantMessage(text, { stopReason, timestamp: 2, usage: billed(input) });
-	const footers = () => footerTitles(fixture.mode.shell.transcript.blocks().map(block => block.node));
+	/** Token total of every turn usage footer the transcript paints, in order. */
+	const footers = () =>
+		Array.from(transcriptText(fixture.mode.shell).matchAll(/(\S+) tok this turn/g), match => match[1]);
 
 	it("keeps a TTSR-rewound request inside the turn: one usage line, at the turn's end", async () => {
 		await send({ type: "agent_start" });
@@ -98,7 +99,7 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		);
 
 		// The rewound request's usage carries into the re-run's footer: one footer, on the answer, with both requests.
-		expect(footers()).toEqual([expect.stringContaining("520 tokens")]);
+		expect(footers()).toEqual(["520"]);
 	});
 
 	it("keeps a TTSR-rewound request in the turn when its rerun clears the rewind before the reply's links resolve", async () => {
@@ -122,7 +123,7 @@ describe("EventController retracts tool cards of superseded turns", () => {
 			{ type: "message_end", message: answer("final", "stop", 300) },
 		);
 
-		expect(footers()).toEqual([expect.stringContaining("520 tokens")]);
+		expect(footers()).toEqual(["520"]);
 	});
 
 	it("keeps a user-aborted reply its own turn when a newer response's rewind is pending before its links resolve", async () => {
@@ -141,7 +142,7 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		links.resolve(new Map());
 		await abortedEnd;
 
-		expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
+		expect(footers()).toEqual(["210"]);
 	});
 
 	it("shows a TTSR-rewound request's usage on its own reply when the rerun never comes", async () => {
@@ -159,7 +160,7 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		// The rewind is cancelled (or its rerun skipped): the rewound request was the turn's last.
 		ttsrRewind(false);
 		await send({ type: "ttsr_rewind_cancelled" });
-		expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
+		expect(footers()).toEqual(["210"]);
 	});
 
 	it("replays scrollback when the cancelled rewind's footer lands on a reply already in history", async () => {
@@ -184,7 +185,7 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		try {
 			ttsrRewind(false);
 			await send({ type: "ttsr_rewind_cancelled" });
-			expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
+			expect(footers()).toEqual(["210"]);
 			expect(replays).toBe(1);
 		} finally {
 			transcript.attach(undefined);
