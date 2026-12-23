@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
+import { convertTools } from "@oh-my-pi/pi-ai/providers/google-shared";
+import { Settings } from "../src/config/settings";
 import * as leanProof from "../src/lean-proof";
 import { buildOutputValidator } from "../src/tools/output-schema-validator";
+import { YieldTool } from "../src/tools/yield";
 import {
 	resolveWorkerResultRequest,
 	validateWorkerResult,
@@ -50,6 +53,26 @@ describe("explicit worker results", () => {
 			);
 			expect(validator?.validate(payload).success).toBe(accepted);
 		}
+	});
+
+	test.each([
+		["status", STATUS],
+		["lean4", LEAN],
+	] as const)("the yield tool sends providers the %s report shape without omp's internal marker", (_l, contract) => {
+		const tool = new YieldTool({
+			cwd: "/tmp",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			outputSchema: workerResultSchema(contract),
+			outputSchemaMode: "strict",
+		});
+		// Google rejects the whole request for a field name it does not know.
+		const google = JSON.stringify(convertTools([tool]));
+		expect(google).toContain("requestedActions");
+		expect(google).not.toContain("x-omp-worker-result");
+		expect(JSON.stringify(tool.parameters)).not.toContain("x-omp-worker-result");
 	});
 
 	test.each([

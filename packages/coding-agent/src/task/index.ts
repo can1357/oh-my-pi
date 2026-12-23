@@ -1887,7 +1887,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const structured = singleResult?.structuredOutput;
 					if (resultFailed) {
 						// Mark the job itself failed; the failed agent stays interrogable.
-						throw new TaskJobError(deliveryText, structured);
+						// An `isError` or missing result carries raw error text, not a task summary.
+						const taskSummary = result.isError !== true && singleResult !== undefined;
+						throw new TaskJobError(deliveryText, structured, taskSummary);
 					}
 					return { text: deliveryText, taskSummary: true, ...(structured ? { structured } : {}) };
 				} catch (error) {

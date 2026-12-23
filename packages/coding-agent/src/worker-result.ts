@@ -58,6 +58,13 @@ export function isWorkerResultSchema(schema: unknown): boolean {
 	return isRecord(schema) && schema[MARKER] !== undefined;
 }
 
+/** The schema as a provider may see it: the built-in report schema without omp's marker, any other unchanged. */
+export function withoutWorkerResultMarker(schema: unknown): unknown {
+	if (!isRecord(schema) || !isWorkerResultSchema(schema)) return schema;
+	const { [MARKER]: _marker, ...wire } = schema;
+	return wire;
+}
+
 /**
  * The contract a run settles under, from its own opt-in and the schema its session carries (both restored
  * from the transcript on a revive). `undefined` = no report requested. A string = the saved contract is
