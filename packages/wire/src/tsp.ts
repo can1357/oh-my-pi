@@ -1487,7 +1487,7 @@ export interface TspChartSeries {
 	fg?: string;
 	/** One per x position (`labels`); `null` is a gap. */
 	values: readonly (number | null)[];
-	/** Each value as written (`$1.2M`, `45 ms`), printed beside bars; one per value. */
+	/** Each value as written (`$1.2M`, `45 ms`), printed beside bars, or a missing one's status (`TIMEOUT`); one per value. */
 	texts?: readonly (string | null)[];
 }
 
@@ -1543,7 +1543,7 @@ export interface TspChartProps {
 	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
 	/** scatter, and line/area with {@link xValues}: log₁₀ x axis. */
 	xLog?: boolean;
-	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space; omp's terminal painter prints byte counts in `B` as decimal and in `iB` as binary sizes). */
+	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space; omp's terminal painter prints byte counts in `B` as decimal and in `iB` as binary sizes, and seconds in `s` as `ms`, `min`, `h` or `d` where they read better). */
 	xUnit?: string;
 	yUnit?: string;
 	/** scatter: axis names (`$/M`, `Int`). */

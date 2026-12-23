@@ -22,10 +22,11 @@
  * of line, scatter and several-series bar charts take their `fg` or `token`,
  * else the theme's accent, success, warning, error, link and heading colors in
  * turn, and a marker each (`●` `■` `▲` `◆` `✚` `✱`) on their points (every
- * few points where they would crowd) and in the legend, so they stay apart
- * without color (stacked segments take `█▓▒░▚▞` there). Labels, names, units
- * and value texts print as plain text on one line (controls and escape
- * sequences dropped). Values beyond what a domain can span draw nothing. Rows
+ * few points where they would crowd), before their grouped bars and in the
+ * legend, so they stay apart without color; stacked segments and their legend
+ * keys take `█▓▒░▚▞` instead. A bar without a value prints its written text
+ * (`TIMEOUT`) in its place. Labels, names, units and value texts print as
+ * plain text on one line (controls and escape sequences dropped). Values beyond what a domain can span draw nothing. Rows
  * never exceed the width. A `summary` follows as a muted line.
  */
 import type { TspChartBar, TspChartPoint, TspChartProps, TspChartSeries, TspTone } from "@oh-my-pi/pi-wire";
@@ -277,9 +278,16 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
 /**
  * `value` compact ({@link formatNumber}: three significant digits below a thousand, `K`, `M`, `B` above), in `unit`
  * (`$` leads, `%` `×` `°` attach, words follow a space). A tick `step` from its neighbours carries the decimals that
- * tell them apart (`88.01%`, `88.02%`).
+ * tell them apart (`88.01%`, `88.02%`). Seconds (`s`) read in the duration unit `magnitude` does (`8 h`, `35 min`):
+ * the value's own size by default, an axis' largest tick to keep its labels in one unit.
  */
-function valueText(value: number, unit: string | undefined, step?: number): string {
+function valueText(value: number, unit: string | undefined, step?: number, magnitude = Math.abs(value)): string {
+	if (unit === "s") {
+		const [seconds, name] = durationUnit(magnitude);
+		value /= seconds;
+		if (step !== undefined) step /= seconds;
+		unit = name;
+	}
 	const size = Math.abs(value);
 	// A `B` or `iB` unit is a byte count: sizes read in decimal or binary units (`4.0MB`), as the table wrote them, a
 	// tick between them (`10 ** 2.5` on a log axis) in whole bytes, and ticks closer than a tenth of their unit to the
@@ -294,6 +302,24 @@ function valueText(value: number, unit: string | undefined, step?: number): stri
 	const shown = plain(unit);
 	if (/^[$€£¥]/.test(shown)) return digits.startsWith("−") ? `−${shown}${digits.slice(1)}` : `${shown}${digits}`;
 	return /^[%×°]/.test(shown) ? `${digits}${shown}` : `${digits} ${shown}`;
+}
+
+/** Units durations read in: each one's length in seconds, its name and the least magnitude that reads in it. */
+const DURATION_UNITS: readonly (readonly [seconds: number, name: string, from: number])[] = [
+	[86_400, "d", 172_800],
+	[3600, "h", 7200],
+	[60, "min", 120],
+	[1, "s", 1],
+	[1e-3, "ms", 1e-3],
+	[1e-6, "µs", 1e-6],
+	[1e-9, "ns", 0],
+];
+
+/** The {@link DURATION_UNITS} entry `magnitude` seconds read in; zero reads in seconds. */
+function durationUnit(magnitude: number): readonly [number, string, number] {
+	// A sum's rounding error (`0.1 + 0.2 + 0.7`) does not drop it a unit.
+	const size = Number(magnitude.toPrecision(12)) || 1;
+	return DURATION_UNITS.find(([, , from]) => size >= from)!;
 }
 
 /** `size` (zero or above) as {@link valueText} writes it, ticks `step` apart told apart. */
@@ -323,23 +349,39 @@ function plain(text: string): string {
 }
 
 /**
- * Legend lines: each series' marker and name, as many as fit `width`, then `note` (scale notices, axis names) on the
- * same line, or on its own line when the keys leave no room for it.
+ * Legend lines: each series' glyph and name, on as many rows of `width` as they need (a name wider than a row is cut),
+ * then `note` (scale notices, axis names) on the last of them, or on its own line when the keys leave no room for it.
  */
-function legendRows(names: readonly string[], paint: Paint, width: number, note?: string): string[] {
+function legendRows(
+	names: readonly string[],
+	paint: Paint,
+	width: number,
+	note?: string,
+	glyphs: readonly string[] = MARKERS,
+): string[] {
+	const rows: string[] = [];
 	let out = "";
 	let used = 0;
+	const add = (text: string, size: number): void => {
+		if (used && used + 2 + size > width) {
+			rows.push(out);
+			out = "";
+			used = 0;
+		}
+		out += used ? `  ${text}` : text;
+		used += (used ? 2 : 0) + size;
+	};
 	if (names.length >= 2)
 		for (const [at, name] of names.entries()) {
-			const key = `${MARKERS[at % MARKERS.length]} ${plain(name)}`;
-			const gap = used === 0 ? 0 : 2;
-			if (used + gap + visibleWidth(key) > width) break;
-			out += " ".repeat(gap) + paint(at, key);
-			used += gap + visibleWidth(key);
+			const key = truncate(`${glyphs[at % glyphs.length]} ${plain(name)}`, width);
+			add(paint(at, key), visibleWidth(key));
 		}
-	if (!note) return used ? [out] : [];
-	if (used && used + 2 + visibleWidth(note) <= width) return [`${out}  ${note}`];
-	return used ? [out, truncate(note, width)] : [truncate(note, width)];
+	if (note) {
+		const shown = truncate(note, width);
+		add(shown, visibleWidth(shown));
+	}
+	if (used) rows.push(out);
+	return rows;
 }
 
 /** A grid of braille cells, each dot owned by the series drawn into it last; markers stand over cells. */
@@ -489,12 +531,14 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 	if (series.length === 0 || count === 0 || !domain) return [];
 	const [low, high] = domain;
 	const unscale = (at: number): number => (log ? 10 ** at : at);
-	// Linear ticks print to the decimals their spacing needs; log ones are whole decades and the one between.
+	// Linear ticks print to the decimals their spacing needs, in one unit; log ones are whole decades and the one
+	// between, each in its own.
 	const step = log ? undefined : (high - low) / 2;
+	const magnitude = log ? undefined : Math.max(Math.abs(low), Math.abs(high));
 	const ticks: [string, string, string] = [
-		valueText(unscale(high), props.unit, step),
-		valueText(unscale((low + high) / 2), props.unit, step),
-		valueText(unscale(low), props.unit, step),
+		valueText(unscale(high), props.unit, step, magnitude),
+		valueText(unscale((low + high) / 2), props.unit, step, magnitude),
+		valueText(unscale(low), props.unit, step, magnitude),
 	];
 	const axisWidth = Math.max(...ticks.map(tick => visibleWidth(tick)));
 	const cols = width - axisWidth - 2;
@@ -614,10 +658,12 @@ function paintScatter(props: TspChartProps, theme: Theme, width: number): string
 		return at >= 0 ? at : groups.push(name) - 1;
 	};
 	const [yLow, yHigh] = yDomain;
+	const yStep = (yHigh - yLow) / 2;
+	const yMagnitude = Math.max(Math.abs(yLow), Math.abs(yHigh));
 	const ticks: [string, string, string] = [
-		valueText(yHigh, props.yUnit, (yHigh - yLow) / 2),
-		valueText((yLow + yHigh) / 2, props.yUnit, (yHigh - yLow) / 2),
-		valueText(yLow, props.yUnit, (yHigh - yLow) / 2),
+		valueText(yHigh, props.yUnit, yStep, yMagnitude),
+		valueText((yLow + yHigh) / 2, props.yUnit, yStep, yMagnitude),
+		valueText(yLow, props.yUnit, yStep, yMagnitude),
 	];
 	const axisWidth = Math.max(...ticks.map(tick => visibleWidth(tick)));
 	const cols = width - axisWidth - 2;
@@ -640,19 +686,19 @@ function paintScatter(props: TspChartProps, theme: Theme, width: number): string
 	const unscale = (at: number): number => (log ? 10 ** at : at);
 	// A linear x axis prints its ends to the decimals their span needs; a log one's are whole decades.
 	const xStep = log ? undefined : xHigh - xLow;
+	const xMagnitude = log ? undefined : Math.max(Math.abs(xLow), Math.abs(xHigh));
 	const axis = spreadLabels(
 		cols + 1,
-		valueText(unscale(xLow), props.xUnit, xStep),
-		valueText(unscale(xHigh), props.xUnit, xStep),
+		valueText(unscale(xLow), props.xUnit, xStep, xMagnitude),
+		valueText(unscale(xHigh), props.xUnit, xStep, xMagnitude),
 	);
 	rows.push(theme.fg("muted", `${" ".repeat(axisWidth + 1)}${axis}`));
 	return rows.map(row => truncate(row, width));
 }
 
-/** A horizontal bar `cells` long (fractional cells in eighths), in `fill` where the chart has no color. */
-function barCells(cells: number, fill: string | undefined): string {
+/** A horizontal bar `cells` long (fractional cells in eighths). */
+function barCells(cells: number): string {
 	const eighths = Math.max(0, Math.round(cells * 8));
-	if (fill) return fill.repeat(Math.round(eighths / 8));
 	return "█".repeat(eighths >> 3) + EIGHTHS[eighths & 7];
 }
 
@@ -662,7 +708,6 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 	const count = Math.min(MAX_BAR_LABELS, total);
 	if (series.length === 0 || count === 0) return [];
 	const stacked = props.stacked === true && series.length > 1;
-	const colored = theme.has("accent");
 	const paint = seriesPaint(theme, series);
 	const value = (entry: TspChartSeries, at: number): number => {
 		const raw = entry.values[at];
@@ -680,29 +725,35 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 	};
 	const figures = stacked
 		? totals.map(total => valueText(total, props.unit))
-		: series.flatMap(entry => Array.from({ length: count }, (_, at) => text(entry, at)));
+		: series.flatMap(entry =>
+				Array.from({ length: count }, (_, at) => (present(entry.values[at]) ? text(entry, at) : "")),
+			);
 	const figureWidth = Math.max(0, ...figures.map(figure => visibleWidth(figure)));
 	const labels = Array.from({ length: count }, (_, at) => plain(props.labels?.[at] ?? ""));
 	const labelWidth = Math.min(Math.floor(width * 0.3), Math.max(0, ...labels.map(label => visibleWidth(label))));
-	const room = width - labelWidth - 1 - (figureWidth > 0 ? figureWidth + 1 : 0);
+	// Bars of several series each start with their series' marker.
+	const marked = !stacked && series.length > 1;
+	const room = width - labelWidth - 1 - (marked ? 2 : 0) - (figureWidth > 0 ? figureWidth + 1 : 0);
 	if (room < 4) return [];
 	const rows: string[] = [];
 	rows.push(
 		...legendRows(
-			series.map((entry, at) =>
-				!colored && series.length > 1
-					? `${FILLS[at % FILLS.length]}${entry.label ?? ""}`
-					: (entry.label ?? `${at + 1}`),
-			),
+			series.map((entry, at) => entry.label ?? `${at + 1}`),
 			paint,
 			width,
+			undefined,
+			stacked ? FILLS : MARKERS,
 		),
 	);
 	for (let at = 0; at < count; at++) {
 		const label = theme.fg("muted", padTo(truncate(labels[at]!, labelWidth), labelWidth));
 		if (stacked) {
-			// A row holding none of the parts (status words such as `TIMEOUT`) has no total to state.
-			if (!series.some(entry => present(entry.values[at]))) continue;
+			// A row holding none of the parts has no total to state, only the status word (`TIMEOUT`) in their place.
+			if (!series.some(entry => present(entry.values[at]))) {
+				const note = series.map(entry => text(entry, at)).find(Boolean);
+				if (note) rows.push(`${label} ${theme.fg("muted", note)}`);
+				continue;
+			}
 			let bar = "";
 			let drawn = 0;
 			let end = 0;
@@ -712,22 +763,20 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 				end = Math.min(room, end + fractionOf(value(entry, at), 0, max) * room);
 				const cells = Math.round(end) - drawn;
 				if (cells <= 0) continue;
-				bar += paint(index, (colored ? "█" : FILLS[index % FILLS.length]!).repeat(cells));
+				bar += paint(index, FILLS[index % FILLS.length]!.repeat(cells));
 				drawn += cells;
 			}
 			rows.push(`${label} ${bar} ${theme.fg("muted", figures[at]!)}`);
 			continue;
 		}
+		let lead = label;
 		for (const [index, entry] of series.entries()) {
-			const raw = entry.values[at];
-			if (!present(raw)) continue;
-			const fill = colored || series.length === 1 ? undefined : FILLS[index % FILLS.length];
-			const bar = barCells(fractionOf(value(entry, at), 0, max) * room, fill);
-			const lead =
-				index === 0 || series.every((other, before) => before >= index || !present(other.values[at]))
-					? label
-					: " ".repeat(labelWidth);
-			rows.push(`${lead} ${paint(index, bar)}${bar ? " " : ""}${theme.fg("muted", text(entry, at))}`);
+			const figure = text(entry, at);
+			if (!present(entry.values[at]) && !figure) continue;
+			const marker = marked ? `${paint(index, MARKERS[index % MARKERS.length]!)} ` : "";
+			const bar = barCells(fractionOf(value(entry, at), 0, max) * room);
+			rows.push(`${lead} ${marker}${bar ? `${paint(index, bar)} ` : ""}${theme.fg("muted", figure)}`);
+			lead = " ".repeat(labelWidth);
 		}
 	}
 	if (total > count) rows.push(theme.fg("muted", `… ${total - count} more`));

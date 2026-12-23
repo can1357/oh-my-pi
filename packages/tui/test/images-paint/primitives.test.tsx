@@ -448,3 +448,111 @@ test("the chart painter totals a stack whose parts sum just under a thousand", (
 		dispose();
 	});
 });
+
+test("the chart painter prints seconds in the duration unit their axis or total reads in", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const ticks = (values: number[]) => {
+			const node = (<chart kind="line" unit="s" series={[{ label: "time", values }]} />) as UiNode;
+			if (!isUiNode(node)) throw new Error("expected a node");
+			return paintNode(env, node, 40)
+				.rows.map(row => Bun.stripANSI(row))
+				.filter(row => row.includes("┤"))
+				.map(row => row.slice(0, row.indexOf("┤")).trim());
+		};
+		expect(ticks([7200, 10800, 18000, 14400, 28800])).toEqual(["8 h", "4 h", "0 h"]);
+		expect(ticks([172800, 2592000])).toEqual(["30 d", "15 d", "0 d"]);
+		expect(ticks([0.12, 0.34])).toEqual(["340 ms", "170 ms", "0 ms"]);
+		const stack = (
+			<chart
+				kind="bars"
+				stacked
+				unit="s"
+				labels={["api", "web"]}
+				series={[
+					{ label: "Build", values: [600, 0.1] },
+					{ label: "Test", values: [1200, 0.2] },
+					{ label: "Deploy", values: [300, 0.7] },
+				]}
+			/>
+		) as UiNode;
+		if (!isUiNode(stack)) throw new Error("expected a node");
+		const rows = paintNode(env, stack, 60).rows.map(row => Bun.stripANSI(row));
+		expect(rows.find(row => row.startsWith("api"))).toEndWith(" 35 min");
+		// Parts whose sum falls a rounding error short of a second still read as one.
+		expect(rows.find(row => row.startsWith("web"))).toEndWith(" 1 s");
+		dispose();
+	});
+});
+
+test("the chart painter names every series, on further legend rows where one is too short", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const names = [
+			"North America requests",
+			"Western Europe requests",
+			"Southeast Asia requests",
+			"Latin America requests",
+		];
+		const series = names.map((label, at) => ({ label, values: [at + 1, at + 2] }));
+		const node = (<chart kind="bars" labels={["Q1", "Q2"]} series={series} />) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const wide = paintNode(env, node, 70).rows.map(row => Bun.stripANSI(row));
+		for (const name of names) expect(wide.join("\n")).toContain(name);
+		const narrow = paintNode(env, node, 20).rows;
+		for (const row of narrow) expect(visibleWidth(row)).toBeLessThanOrEqual(20);
+		// A name wider than the row is shortened, not dropped.
+		const keys = Bun.stripANSI(narrow.slice(0, 4).join("\n"));
+		for (const key of ["● North", "■ Western", "▲ Southeast", "◆ Latin"]) expect(keys).toContain(key);
+		dispose();
+	});
+});
+
+test.each(["colored", "plain"])("the chart painter matches bars to the legend by glyph in a %s theme", kind => {
+	createRoot(dispose => {
+		const env = kind === "colored" ? corpusEnvironment("dark") : staticEnvironment(PLAIN_THEME, { now: 0 });
+		const series = [
+			{ label: "Parse", values: [10, 20] },
+			{ label: "Check", values: [20, 10] },
+			{ label: "Emit", values: [30, 15] },
+		];
+		const paint = (stacked: boolean) => {
+			const node = (<chart kind="bars" stacked={stacked} labels={["a", "b"]} series={series} />) as UiNode;
+			if (!isUiNode(node)) throw new Error("expected a node");
+			const [legend, ...rows] = paintNode(env, node, 60).rows.map(row => Bun.stripANSI(row));
+			const keys = series.map(entry => new RegExp(`(\\S) ${entry.label}`).exec(legend!)![1]!);
+			expect(new Set(keys).size).toBe(3);
+			return { keys, rows };
+		};
+		const stack = paint(true);
+		const parts = stack.rows[0]!.split(" ")[1]!;
+		expect([...new Set(parts)]).toEqual(stack.keys);
+		const grouped = paint(false);
+		expect(grouped.rows.slice(0, 3).map(row => row.slice(2, 3))).toEqual(grouped.keys);
+		dispose();
+	});
+});
+
+test("the chart painter prints the status word of a bar without a value", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const rowsOf = (stacked: boolean) => {
+			const node = (
+				<chart
+					kind="bars"
+					stacked={stacked}
+					labels={["a", "b"]}
+					series={[
+						{ label: "p", values: [10, null], texts: ["10", "TIMEOUT"] },
+						{ label: "q", values: [20, null] },
+					]}
+				/>
+			) as UiNode;
+			if (!isUiNode(node)) throw new Error("expected a node");
+			return paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+		};
+		expect(rowsOf(false)).toContain("b ● TIMEOUT");
+		expect(rowsOf(true)).toContain("b TIMEOUT");
+		dispose();
+	});
+});
