@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed agent views opening empty in Tern when the main chat was very long.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added
