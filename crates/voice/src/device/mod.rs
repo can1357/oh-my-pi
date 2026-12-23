@@ -9,6 +9,7 @@
 //! system default. Ids are stable for a device across reconnects where the OS
 //! allows:
 //! - macOS: the `CoreAudio` device UID.
+//! - iOS: the system input or output route, even when the port changes.
 //! - Windows: the WASAPI endpoint id string.
 //! - Linux: `pulse:<sink or source name>` when a `PulseAudio` (or
 //!   `PipeWire`-pulse) server is reachable, otherwise `alsa:<PCM name>`.
@@ -17,8 +18,8 @@
 //!
 //! # Backends
 //! One backend per platform, each implementing the same two devices against
-//! the OS audio API directly: `CoreAudio` `AudioQueue` on macOS, shared-mode
-//! WASAPI with automatic format conversion on Windows, and the `PulseAudio`
+//! the OS audio API directly: `CoreAudio` `AudioQueue` on macOS, `RemoteIO`
+//! on iOS, shared-mode WASAPI on Windows, and the `PulseAudio`
 //! simple API with an ALSA fallback (both loaded via `dlopen`) on Linux.
 //! Every backend delegates format conversion, channel mixing, and resampling
 //! to the OS so the engine keeps a single mono `f32` contract at the
@@ -46,6 +47,11 @@ mod coreaudio;
 #[cfg(target_os = "macos")]
 use coreaudio as imp;
 
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(target_os = "ios")]
+use ios as imp;
+
 #[cfg(target_os = "windows")]
 mod wasapi;
 #[cfg(target_os = "windows")]
@@ -56,9 +62,19 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+	target_os = "macos",
+	target_os = "ios",
+	target_os = "windows",
+	target_os = "linux"
+)))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+	target_os = "macos",
+	target_os = "ios",
+	target_os = "windows",
+	target_os = "linux"
+)))]
 use unsupported as imp;
 
 use crate::VoiceResult;
@@ -181,7 +197,8 @@ impl PlaybackDevice {
 /// opened with this config, before a fill callback observing no new data
 /// can be trusted as genuine drain rather than an in-flight refill. Fixed
 /// at three for backends with a hardware/API-enforced queue depth
-/// (`CoreAudio` `AudioQueue` buffer count, WASAPI padding cap); `PulseAudio`
+/// (`CoreAudio` `AudioQueue` buffer count, WASAPI padding cap) and as
+/// headroom for `RemoteIO`'s hardware render cycle on iOS. `PulseAudio`
 /// scales this with the widened remote/`PULSE_LATENCY_MSEC` backlog before
 /// the stream even opens (see `linux::playback_drain_periods`).
 #[cfg(target_os = "linux")]

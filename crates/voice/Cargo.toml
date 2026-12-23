@@ -21,6 +21,21 @@ sonora.workspace = true
 tokio.workspace = true
 webrtc.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-core-audio-types = { version = "=0.3.2", default-features = false, features = ["CoreAudioBaseTypes"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+   "std",
+   "block2",
+   "NSDictionary",
+   "NSError",
+   "NSNotification",
+   "NSOperation",
+   "NSString",
+   "NSValue",
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # dlopen/dlsym for the PulseAudio and ALSA backends: no link-time dependency
 # on libpulse/libasound, so the prebuilt addon loads on systems without them.
