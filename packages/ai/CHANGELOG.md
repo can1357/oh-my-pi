@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `computeUsagePace`, `dualBarFractions`, `resolveSampledPace` and `enrichReportWithPace` for linear pace and burn-rate ETA of windowed usage limits, plus optional `pace` and `sampledAt` fields on `UsageLimit`; usage report merges set `sampledAt` on rows they carry over from an older sample ([#23154](https://github.com/can1357/oh-my-pi/pull/23154) by [@Xytronix](https://github.com/Xytronix))
+- Added linear pace and run-out estimates for windowed usage limits (`computeUsagePace`, `enrichReportWithPace`) ([#23154](https://github.com/can1357/oh-my-pi/pull/23154) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.11] - 2026-12-23
 
