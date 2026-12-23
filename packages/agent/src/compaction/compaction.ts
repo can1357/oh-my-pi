@@ -794,6 +794,11 @@ export interface SummaryOptions {
 	 * prompt-cache key (falling back to `sessionId`, never `promptCacheKey`).
 	 */
 	remotePromptCacheKey?: string;
+	/**
+	 * Codex cache route the live turns of a fork use (`StreamOptions.cacheAffinitySessionId`).
+	 * Without it a compaction routes away from the cached prefix and replaces the session's socket.
+	 */
+	cacheAffinitySessionId?: string;
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
@@ -1113,6 +1118,7 @@ function completeSummaryPrompt(
 			fetch: options?.fetch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
+			cacheAffinitySessionId: options?.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
 			cursorRole: "fork",
 			...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
@@ -1411,6 +1417,7 @@ async function generateShortSummary(
 					fetch: options?.fetch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
+					cacheAffinitySessionId: options?.cacheAffinitySessionId,
 					providerSessionState: options?.providerSessionState,
 					cursorRole: "fork",
 					...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
@@ -2121,6 +2128,7 @@ export async function compact(
 			const baseRequestOptions = {
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
+				cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
 				retainedMessageBudget: settings.v2RetainedMessageBudget,
 			};
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
@@ -2404,6 +2412,7 @@ export async function compact(
 						fetch: summaryOptions.fetch,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
+						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,

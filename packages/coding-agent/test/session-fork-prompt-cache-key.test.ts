@@ -105,6 +105,7 @@ describe("provider prompt-cache key session affinity", () => {
 			prompt_cache_key?: string;
 			previous_response_id?: string;
 			client_metadata: { session_id: string };
+			input: { type?: string }[];
 		}[] = [];
 		await using server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -118,15 +119,23 @@ describe("provider prompt-cache key session affinity", () => {
 			},
 			websocket: {
 				message(socket, raw) {
-					requests.push(JSON.parse(raw.toString()));
-					for (const event of codexResponseEvents({ text: "OK", responseId: `resp_${requests.length}` }))
-						socket.send(JSON.stringify(event));
+					const request: (typeof requests)[number] = JSON.parse(raw.toString());
+					requests.push(request);
+					const events = codexResponseEvents({ text: "OK", responseId: `resp_${requests.length}` });
+					if (request.input.at(-1)?.type === "compaction_trigger") {
+						const item = { type: "compaction", encrypted_content: "compacted" };
+						events.splice(0, events.length - 1, { type: "response.output_item.done", item });
+					}
+					for (const event of events) socket.send(JSON.stringify(event));
 				},
 			},
 		});
 		await using kit = new LeanSessionKit();
 		const cwd = kit.dir.path();
-		const model = createCodexTestModel(server.url.origin, { id: "gpt-6.3-astra" });
+		const model = createCodexTestModel(server.url.origin, {
+			id: "gpt-6.3-astra",
+			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
+		});
 		const token = createCodexTestToken();
 		kit.authStorage.keys.setRuntime(model.provider, token);
 		const find = kit.modelRegistry.find.bind(kit.modelRegistry);
@@ -188,7 +197,12 @@ describe("provider prompt-cache key session affinity", () => {
 		await pinned.dispose();
 
 		const memory = SessionManager.inMemory(cwd);
-		const ephemeral = await kit.start({ model, sessionManager: memory, getApiKey: () => token });
+		const ephemeral = await kit.start({
+			model,
+			sessionManager: memory,
+			settings: Settings.isolated({ "compaction.keepRecentTokens": 1 }),
+			getApiKey: () => token,
+		});
 		const parent = ephemeral.sessionId;
 		await ephemeral.prompt("In memory");
 		expect(await ephemeral.fork(memory.getLeafId()!)).toBe(true);
@@ -197,6 +211,13 @@ describe("provider prompt-cache key session affinity", () => {
 		expect(handshakes.at(-1)?.get("session-id")).toBe(parent);
 		expect(handshakes.at(-1)?.get("x-client-request-id")).toBe(ephemeral.sessionId);
 		expect(requests.at(-1)?.prompt_cache_key).toBe(parent);
+
+		// Compaction reuses the fork's socket; another route would close it and miss the cache.
+		const opened = handshakes.length;
+		await ephemeral.compact();
+		expect(requests.at(-1)?.input.at(-1)?.type).toBe("compaction_trigger");
+		expect(requests.at(-1)?.prompt_cache_key).toBe(parent);
+		expect(handshakes).toHaveLength(opened);
 	});
 
 	it("initializes a full fork with child request lineage and parent prompt-cache affinity", async () => {

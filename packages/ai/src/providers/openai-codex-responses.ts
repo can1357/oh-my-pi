@@ -261,6 +261,8 @@ export interface OpenAICodexCompactionStreamOptions extends Omit<OpenAICodexResp
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
 export interface OpenAICodexCompatibilityMetadataOptions {
 	sessionId?: string;
+	/** Inherited prompt-cache route of a fork; see {@link OpenAICodexResponsesOptions.cacheAffinitySessionId}. */
+	cacheAffinitySessionId?: string;
 	providerSessionState?: Map<string, ProviderSessionState>;
 	requestKind: OpenAICodexRequestKind;
 	compaction?: CodexCompactionRequestContext;
@@ -751,6 +753,7 @@ export function createOpenAICodexCompatibilityMetadata(
 		clientMetadata: options.clientMetadata,
 		parentTurnId: options.parentTurnId,
 		compaction: options.compaction,
+		affinitySessionId: normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options)),
 	});
 	const headers = new Headers();
 	applyCodexCompatibilityHeaders(headers, metadata);
@@ -1940,7 +1943,7 @@ async function openCodexWebSocketTransport(
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
-		// Reconnecting (closed socket, idle eviction, token refresh, or routing-hint
+		// Reconnecting (closed socket, idle eviction, token refresh, or route
 		// change) resets `canAppend`; discard any delta built against the old socket.
 		if (!websocketState.canAppend) {
 			canAppendBeforeRequest = false;
@@ -4136,7 +4139,7 @@ class CodexWebSocketConnection {
 	/**
 	 * Reserve the socket for a request that selected it but has not started
 	 * streaming yet (e.g. while `onPayload` runs). The reservation only keeps
-	 * prewarm and routing-hint reconnects off the socket; concurrent turns still
+	 * prewarm and route-change reconnects off the socket; concurrent turns still
 	 * race for it, and the first to start streaming wins (the other falls back to
 	 * SSE). Pass the returned release to {@link streamRequest}, which drops the
 	 * reservation once it owns the socket; callers that never iterate that stream
