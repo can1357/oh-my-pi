@@ -24,6 +24,9 @@
 ### Fixed
 
 - `omp plugin doctor` now reports an error for an enabled npm, git, or linked plugin whose extension fails to load, such as one importing `@earendil-works/pi-tui` ([#23995](https://github.com/can1357/oh-my-pi/issues/23995)).
+### Fixed
+
+- Fixed `omp update` upgrading Node instead of omp when omp was installed with `npm install -g` under a Node that mise manages ([#23993](https://github.com/can1357/oh-my-pi/issues/23993)).
 
 ## [19.8.11] - 2026-12-23
 
