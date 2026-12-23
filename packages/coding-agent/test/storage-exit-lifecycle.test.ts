@@ -92,7 +92,7 @@ describe("HistoryStorage deferred writes", () => {
 			{ id: storedId, prompt: "repeat", cwd: "/second", sessionId: "session-b", useCount: 2 },
 		]);
 		const typo = storage.search("typo", 10)[0]!;
-		storage.delete(typo.id);
+		storage.delete(typo.id, typo.prompt);
 		expect(storage.getRecent(10).map(entry => entry.prompt)).toEqual(["repeat"]);
 		HistoryStorage.close();
 

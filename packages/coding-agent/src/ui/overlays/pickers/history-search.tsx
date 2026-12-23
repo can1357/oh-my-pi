@@ -39,7 +39,7 @@ export interface HistorySource {
 	/** Search for `query` in steps (`HistoryStorage.searchSteps`); `return()` abandons it. */
 	searchSteps(query: string, limit: number): HistorySearchSteps;
 	getRecent(limit: number): readonly HistorySearchEntry[];
-	delete(id: number): void;
+	delete(id: number, prompt: string): void;
 }
 
 /** Runs `run` after `ms`; returns its cancel. */
@@ -215,7 +215,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 			flush();
 			const row = rowByKey(selected());
 			if (row) {
-				props.source.delete(row.entry.id);
+				props.source.delete(row.entry.id, row.entry.prompt);
 				refresh();
 			}
 			return true;

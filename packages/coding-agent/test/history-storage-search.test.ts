@@ -36,7 +36,7 @@ describe("HistoryStorage.search", () => {
 		const storage = await freshStorage();
 		await seed(storage, ["commit one", "commit two"]);
 		const deleted = storage.search("commit one", 10)[0]!;
-		storage.delete(deleted.id);
+		storage.delete(deleted.id, deleted.prompt);
 		expect(storage.getRecent(10).map(entry => entry.prompt)).toEqual(["commit two"]);
 		expect(storage.search("commit", 10).map(entry => entry.prompt)).toEqual(["commit two"]);
 		await seed(storage, ["commit one"]);
