@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Fixed MCP tool command guidance leading with the raw MCP name, which made agents run `<raw-name> --help` (command not found) instead of the registered `mcp__...` command ([#22794](https://github.com/can1357/oh-my-pi/issues/22794), [#22918](https://github.com/can1357/oh-my-pi/pull/22918) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.10] - 2026-12-22
 
