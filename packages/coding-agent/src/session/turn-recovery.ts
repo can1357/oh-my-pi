@@ -2555,6 +2555,7 @@ export class TurnRecovery {
 		try {
 			health = await this.#host.modelRegistry.authStorage.health.model(currentModel.provider, {
 				modelId: currentModel.id,
+				freeModel: currentModel.pricingStatus === "free",
 				sessionId: this.#host.sessionId(),
 				baseUrl: currentModel.baseUrl,
 				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
@@ -2691,6 +2692,7 @@ export class TurnRecovery {
 						candidateModel.provider,
 						{
 							modelId: candidateModel.id,
+							freeModel: candidateModel.pricingStatus === "free",
 							sessionId: this.#host.sessionId(),
 							baseUrl: candidateModel.baseUrl,
 							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
@@ -3021,6 +3023,7 @@ export class TurnRecovery {
 					try {
 						const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(candidate.provider, {
 							modelId: candidate.id,
+							freeModel: candidate.pricingStatus === "free",
 							sessionId: this.#host.sessionId(),
 							baseUrl: candidate.baseUrl,
 							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,

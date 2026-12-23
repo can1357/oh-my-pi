@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LiteLLM models whose input and output prices the gateway reports as zero are now marked as free ([#20287](https://github.com/can1357/oh-my-pi/pull/20287) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

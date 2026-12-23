@@ -807,6 +807,21 @@ describe("LiteLLM provider discovery", () => {
 		expect(models?.[0]?.cost).toEqual(cost);
 	});
 
+	const zeroPrice = { input_cost_per_token: 0, output_cost_per_token: 0 };
+	const deployments = (...infos: Record<string, unknown>[]) => ({
+		[V2]: rows(...infos.map(model_info => ({ model_name: "local", model_info }))),
+	});
+	test.each<[string, Routes, string | undefined]>([
+		["zero input and output prices", { [GROUP]: rows({ model_group: "local", ...zeroPrice }) }, "free"],
+		["null prices", deployments({ input_cost_per_token: null, output_cost_per_token: null }), undefined],
+		["only a zero input price", deployments({ input_cost_per_token: 0 }), undefined],
+		["a priced deployment before a zero-priced one", deployments(perToken, zeroPrice), undefined],
+		["a priced deployment after a zero-priced one", deployments(zeroPrice, perToken), undefined],
+	])("declares a LiteLLM model free only for an explicit zero price: %s", async (_, routes, pricingStatus) => {
+		const { models } = await discover({ [MODELS]: ids("local"), ...routes });
+		expect(models?.map(model => model.pricingStatus)).toEqual([pricingStatus as "free" | undefined]);
+	});
+
 	test.each([
 		["rich", { [GROUP]: rows({ model_group: "glm-5.2", model_name: "GLM-5.2" }) }],
 		["/v1/models fallback", {}],

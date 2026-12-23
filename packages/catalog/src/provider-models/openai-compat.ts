@@ -3932,6 +3932,8 @@ type LiteLLMRichEndpointModel<TApi extends Api> = {
 	hasDeploymentModelInfo: boolean;
 	effortLevels: LiteLLMEffortLevels | undefined;
 	reportedCost: Partial<ModelSpec<Api>["cost"]>;
+	/** Whether the reported input and output prices are both zero; undefined until an endpoint reports both. */
+	zeroCost: boolean | undefined;
 };
 /** A deployment's declared `model_info.reasoning_effort_levels`, split into OMP tiers and the thinking-off value. */
 type LiteLLMEffortLevels = {
@@ -4089,6 +4091,14 @@ function getLiteLLMReportedCost(entry: LiteLLMRichModelEntry): Partial<ModelSpec
 		if (perToken !== undefined && perToken > 0) cost[leg] = perToken * 1_000_000;
 	}
 	return cost;
+}
+
+/** LiteLLM waives budgets on a zero input and output price; an unpriced deployment reports `null` (v1.108+). */
+function getLiteLLMZeroCost(entry: LiteLLMRichModelEntry): boolean | undefined {
+	const input = toNumber(getLiteLLMMetadataValue(entry, "input_cost_per_token"));
+	const output = toNumber(getLiteLLMMetadataValue(entry, "output_cost_per_token"));
+	if ((input ?? 0) > 0 || (output ?? 0) > 0) return false;
+	return input === undefined || output === undefined ? undefined : true;
 }
 
 function getLiteLLMRichModelId(entry: LiteLLMRichModelEntry): string | undefined {
@@ -4262,6 +4272,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		hasDeploymentModelInfo: endpoint !== "/model_group/info",
 		effortLevels: getLiteLLMEffortLevels(entry),
 		reportedCost,
+		zeroCost: getLiteLLMZeroCost(entry),
 	};
 }
 
@@ -4324,6 +4335,8 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 		effortLevels: next.effortLevels ?? existing.effortLevels,
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 		reportedCost: { ...existing.reportedCost, ...next.reportedCost },
+		// One priced deployment makes the group paid.
+		zeroCost: existing.zeroCost === false ? false : (next.zeroCost ?? existing.zeroCost),
 		hasContextWindow: existing.hasContextWindow || next.hasContextWindow,
 		hasMaxTokens: existing.hasMaxTokens || next.hasMaxTokens,
 		hasToolMetadata: existing.hasToolMetadata || next.hasToolMetadata,
@@ -4565,9 +4578,10 @@ async function fetchLiteLLMRichModelsInternal<TApi extends Api>(
 		return {
 			// Applied once, after every endpoint merged: the declaration owns the
 			// effort surface over the reference and the params-list verdict.
-			models: Array.from(deduped.values(), entry =>
-				entry.effortLevels ? applyLiteLLMEffortLevels(entry.model, entry.effortLevels) : entry.model,
-			).sort((left, right) => left.id.localeCompare(right.id)),
+			models: Array.from(deduped.values(), entry => {
+				const model = entry.effortLevels ? applyLiteLLMEffortLevels(entry.model, entry.effortLevels) : entry.model;
+				return entry.zeroCost ? { ...model, pricingStatus: "free" as const } : model;
+			}).sort((left, right) => left.id.localeCompare(right.id)),
 			excludedModelIds,
 		};
 	};

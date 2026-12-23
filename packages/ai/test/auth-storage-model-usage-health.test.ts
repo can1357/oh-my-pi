@@ -436,6 +436,36 @@ describe("AuthStorage model usage health", () => {
 		]);
 	});
 
+	it.each([
+		{ name: "ignores the user budget for a team key", team: "t1", keySpend: 1, state: "healthy" },
+		{ name: "applies the user budget to a personal key", team: null, keySpend: 1, state: "depleted" },
+		{ name: "applies a team key's own budget", team: "t1", keySpend: 100, state: "depleted" },
+		{ name: "ignores spent budgets for a free model", team: null, keySpend: 100, freeModel: true, state: "unknown" },
+	])("LiteLLM config key: $name", async ({ team, keySpend, freeModel, state }) => {
+		const routes: Record<string, unknown> = {
+			"https://gw.example/key/info": { info: { team_id: team, spend: keySpend, max_budget: 100 } },
+			"https://gw.example/v2/user/info": { user_id: "u1", spend: 20, max_budget: 20 },
+		};
+		const storage = new AuthStorage(makeStore([]), {
+			usageProviderResolver: provider => (provider === "litellm" ? litellmUsageProvider : undefined),
+			configValueResolver: async value => value,
+			usageFetch: Object.assign(async (input: string | URL | Request) => Response.json(routes[String(input)]), {
+				preconnect: fetch.preconnect,
+			}),
+		});
+		storages.push(storage);
+		storage.keys.setConfig("litellm", "sk-gateway");
+		await storage.usage.reports({ provider: "litellm", baseUrlResolver: () => "https://gw.example/v1" });
+		const health = await storage.health.model("litellm", {
+			modelId: "gpt-5",
+			freeModel,
+			baseUrl: "https://gw.example/v1",
+			reserveFraction: 0.1,
+			requestKeyOnly: true,
+		});
+		expect(health.state).toBe(state);
+	});
+
 	it("cancels the caller without cancelling the shared local usage fetch", async () => {
 		const pending = Promise.withResolvers<UsageReport | null>();
 		const storage = await openStorage(makeStore([apiKeyRow(1, "login")]), {

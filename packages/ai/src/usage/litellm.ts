@@ -133,6 +133,19 @@ async function fetchLiteLLMUsage(params: UsageFetchParams, ctx: UsageFetchContex
 }
 
 /**
+ * Budgets LiteLLM enforces on a request. It checks none for a model priced at
+ * zero, and by default checks the user's own budget only for a key outside any
+ * team. `apply_user_budget_to_team_keys` is not visible to a client, so the
+ * user budget counts only for a key known to be personal.
+ */
+function litellmRequestLimits(report: UsageReport, { freeModel }: RequestLimitContext): UsageLimit[] {
+	if (freeModel) return [];
+	if (report.metadata?.personalKey === true) return report.limits;
+	const userBudget = `${report.provider}:user:budget`;
+	return report.limits.filter(limit => limit.id !== userBudget);
+}
+
+/**
  * Key and user USD budgets from a LiteLLM gateway. Not a built-in default:
  * `ModelRegistry` registers it for `litellm` and every `discovery.type: litellm`
  * provider in models.yml.

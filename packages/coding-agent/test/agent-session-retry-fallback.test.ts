@@ -765,6 +765,57 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
+	it("switches to a zero-cost LiteLLM model although the key's budget is spent", async () => {
+		const baseUrl = "https://litellm.example.net/v1";
+		const routes: Record<string, unknown> = {
+			"https://litellm.example.net/key/info": { info: { spend: 50, max_budget: 50 } },
+			"https://litellm.example.net/model_group/info": {
+				data: [
+					{
+						model_group: "local-llama",
+						mode: "chat",
+						max_input_tokens: 200_000,
+						max_output_tokens: 32_000,
+						input_cost_per_token: 0,
+						output_cost_per_token: 0,
+					},
+				],
+			},
+		};
+		const gatewayFetch = Object.assign(
+			async (input: string | URL | Request) => {
+				const body = routes[input instanceof Request ? input.url : String(input)];
+				return body ? Response.json(body) : new Response(null, { status: 404 });
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		using dir = TempDir.createSync("omp-fallback-gateway-free-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"), { usageFetch: gatewayFetch });
+		try {
+			auth.keys.setRuntime("anthropic", "anthropic-test-key");
+			const config = await writeLitellmConfig(dir, "gateway-models.json", {
+				baseUrl,
+				apiKey: "sk-gateway",
+				discovery: { type: "litellm" },
+			});
+			h.registry = new ModelRegistry(auth, config, { fetch: gatewayFetch });
+			await h.registry.refreshProvider("litellm", "online");
+			await auth.usage.reports({ provider: "litellm", baseUrlResolver: () => baseUrl });
+			const { session, requested } = h.fallback({
+				chains: ["litellm/local-llama"],
+				settings: USAGE_AWARE,
+				respond: { [SONNET]: { throw: OVERLOADED_503 } },
+			});
+
+			await turn(session, "Recover on the free gateway model");
+
+			expect(requested).toEqual([SONNET, "litellm/local-llama"]);
+			await session.dispose();
+		} finally {
+			auth.close();
+		}
+	});
+
 	it("walks a fallback chain without probing usage when usage-aware fallback is off", async () => {
 		const usageHealth = vi
 			.spyOn(h.registry.authStorage.health, "model")
