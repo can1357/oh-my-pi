@@ -6049,7 +6049,13 @@ export class ModelRegistry {
 				: undefined;
 		// Overlays that persist across refresh() cycles.
 		const newOverlays = declaredModelOverlays(providerName, config, detectedType);
-		checkModelsBuild(providerName, newOverlays, config);
+		// A registration without models keeps those its source declared before; new rules apply to them too.
+		const keepsModels = config.rules && this.#runtimeProviderSourceByName.get(providerName) === sourceId;
+		const builtOverlays =
+			newOverlays.length === 0 && keepsModels
+				? this.#runtimeModelOverlays.filter(overlay => overlay.provider === providerName)
+				: newOverlays;
+		checkModelsBuild(providerName, builtOverlays, config);
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
