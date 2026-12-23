@@ -99,6 +99,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
+import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
@@ -680,7 +681,12 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
-import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
+import {
+	countServerOccupancyTail,
+	isAuthoritativeServerAnchor,
+	SessionStatsTracker,
+	type SessionStatsTrackerHost,
+} from "./session-stats";
 import type { AiuTotals } from "./aiu-billing";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
@@ -3932,6 +3938,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
+			getServerManagedOccupancy: (model, messages) => this.#stats.getServerManagedOccupancy(model, messages),
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
@@ -8297,15 +8304,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#tools.proposeHeadRefresh();
 	}
 
-	/** Prompt size (input + cacheRead + cacheWrite) of the most recent real provider response. */
+	/** Prompt size (input + cacheRead + cacheWrite) of the last assistant turn, for cache-warmer pricing. */
 	lastPromptTokens(): number {
 		const messages = this.messages;
 		for (let index = messages.length - 1; index >= 0; index--) {
 			const message = messages[index];
-			if (message.role === "assistant")
-				return message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+			if (message.role === "assistant") {
+				const usage = message.usage;
+				return usage ? usage.input + usage.cacheRead + usage.cacheWrite : 0;
+			}
 		}
 		return 0;
+	}
+
+	/** Context occupancy for cache-bridge pressure admission, falling back to billable prompt tokens. */
+	bridgeContextTokens(): number {
+		const model = this.model;
+		if (model && providerManagesServerContext(this.#providerSessionState, model, this.sessionId)) {
+			if (this.agent.state.isStreaming) {
+				const messages = this.messages;
+				const index = messages.findLastIndex(message => message.role === "assistant");
+				const assistant = messages[index];
+				if (assistant?.role === "assistant") {
+					return isAuthoritativeServerAnchor(assistant, model)
+						? assistant.usage.contextTokens + countServerOccupancyTail(this.agent.tokenizer, messages, index)
+						: this.lastPromptTokens();
+				}
+			}
+			const occupancy = this.#stats.getServerManagedOccupancy(model);
+			if (occupancy) return occupancy.tokens;
+		}
+		return this.lastPromptTokens();
 	}
 
 	/**

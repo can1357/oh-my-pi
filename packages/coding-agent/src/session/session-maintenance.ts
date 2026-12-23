@@ -65,6 +65,7 @@ import type {
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -164,6 +165,11 @@ import type { SessionManager } from "./session-manager";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
+import {
+	type AuthoritativeServerOccupancy,
+	countServerOccupancyTail,
+	isAuthoritativeServerAnchor,
+} from "./session-stats";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
@@ -649,6 +655,10 @@ export interface SessionMaintenanceHost {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined;
+	getServerManagedOccupancy(
+		model: Pick<Model, "provider" | "id">,
+		pendingMessages?: readonly AgentMessage[],
+	): AuthoritativeServerOccupancy | undefined;
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
 	/** Prompt-cache status for the active model (used by the shared cold-resumption idle gate). */
 	getPromptCacheStatus(nowMs?: number): PromptCacheStatus | undefined;
@@ -3440,7 +3450,16 @@ export class SessionMaintenance {
 		);
 	}
 
+	#managesServerContext(model: Model): boolean {
+		return providerManagesServerContext(this.#host.providerSessionState, model, this.#host.sessionId());
+	}
+
 	#estimatePrePromptContextTokens(messages: AgentMessage[], contextWindow: number): number {
+		const model = this.#model;
+		if (model && this.#managesServerContext(model)) {
+			const occupancy = this.#host.getServerManagedOccupancy(model, messages);
+			if (occupancy) return occupancy.tokens;
+		}
 		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
 		const unswappedArchiveTokens = this.#unswappedArchiveTokens();
 		const localEstimate = this.#estimateStoredContextTokens(messages) + (unswappedArchiveTokens ?? 0);
@@ -3614,8 +3633,12 @@ export class SessionMaintenance {
 		settings: CompactionSettings,
 		modelSwitched: boolean,
 	): IdleCompactionGateDecision {
-		const storedTokens = this.#estimateStoredContextTokens();
-		const contextTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		// A cold prompt cache does not invalidate server-managed history. A new model still needs the local replay.
+		const occupancy =
+			!modelSwitched && this.#managesServerContext(model) ? this.#host.getServerManagedOccupancy(model) : undefined;
+		const contextTokens =
+			occupancy?.tokens ??
+			Math.max(this.#estimateStoredContextTokens(), this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
 		return evaluateIdleCompactionGate({
 			mode: "cold-resume",
 			model,
@@ -3919,20 +3942,39 @@ export class SessionMaintenance {
 			return;
 		}
 
-		const lastAssistant = [...activeMessages]
-			.reverse()
-			.find((message): message is AssistantMessage => message.role === "assistant");
-		if (!lastAssistant || lastAssistant.stopReason === "aborted" || lastAssistant.stopReason === "error") return;
+		const lastAssistantIndex = activeMessages.findLastIndex(message => message.role === "assistant");
+		const lastAssistant = activeMessages[lastAssistantIndex];
+		if (
+			lastAssistant?.role !== "assistant" ||
+			lastAssistant.stopReason === "aborted" ||
+			lastAssistant.stopReason === "error"
+		) {
+			return;
+		}
 
 		// Decide from the live agent context before waiting for the asynchronous
 		// session journal. Ordinary turns and grace-band deferrals do not await
 		// persistence; rewrites and dead-end cut-point rechecks do. Awaiting it on every tool turn lets
 		// a slow message_end listener leave the TUI "generating" with no provider
 		// request or tool running.
-		// A cold pass just rewrote the history this reply was billed for, so only the stored estimate measures it.
-		const billedContextTokens = coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage);
-		const storedContextTokens = this.#estimateStoredContextTokens();
-		const contextTokens = compactionContextTokens(billedContextTokens, storedContextTokens);
+		let serverTokens: number | undefined;
+		if (model && this.#managesServerContext(model)) {
+			if (coldPassRan) {
+				// The cold pass persisted the turn. Only trust an anchor that survived the rewrite.
+				serverTokens = this.#host.getServerManagedOccupancy(model)?.tokens;
+			} else if (isAuthoritativeServerAnchor(lastAssistant, model)) {
+				serverTokens =
+					lastAssistant.usage.contextTokens +
+					countServerOccupancyTail(this.#tokenizer, activeMessages, lastAssistantIndex);
+			}
+		}
+		// Billing for the pre-pass history no longer measures the stored conversation.
+		const contextTokens =
+			serverTokens ??
+			compactionContextTokens(
+				coldPassRan ? 0 : calculateContextTokens(lastAssistant.usage),
+				this.#estimateStoredContextTokens(),
+			);
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
 		// the threshold says. One still summarizing leaves this turn on the old, still warm, context.
 		if (this.#speculation?.bridge && this.#speculation.armed) {
@@ -4559,7 +4601,13 @@ export class SessionMaintenance {
 		const assistantUsageContextTokens = assistantPredatesCompaction
 			? 0
 			: calculateContextTokens(assistantMessage.usage);
-		const storedContextTokens = this.#estimateStoredContextTokens();
+		const model = this.#model;
+		const serverManaged = model !== undefined && this.#managesServerContext(model);
+		const serverTokens =
+			serverManaged && !assistantPredatesCompaction && isAuthoritativeServerAnchor(assistantMessage, model)
+				? assistantMessage.usage.contextTokens
+				: undefined;
+		const storedContextTokens = serverTokens === undefined ? this.#estimateStoredContextTokens() : undefined;
 		// Pruning frees bytes for the NEXT prompt; it does not change the size of
 		// the prompt the LLM just billed for. Earlier revisions subtracted the
 		// per-turn supersede/prune `tokensSaved` from the threshold input, which
@@ -4571,11 +4619,15 @@ export class SessionMaintenance {
 		// last turn's billed context tokens, floored by the post-prune
 		// stored-conversation estimate so a payload-compression hook still can't
 		// deflate the trigger.
-		const contextTokens = compactionContextTokens(assistantUsageContextTokens, storedContextTokens);
-		const postMaintenanceContextTokens = compactionContextTokens(
-			Math.max(0, assistantUsageContextTokens - maintenanceTokensFreed),
-			storedContextTokens,
-		);
+		const contextTokens =
+			serverTokens ?? compactionContextTokens(assistantUsageContextTokens, storedContextTokens ?? 0);
+		const postMaintenanceContextTokens =
+			serverManaged || maintenanceTokensFreed <= 0
+				? contextTokens
+				: compactionContextTokens(
+						Math.max(0, assistantUsageContextTokens - maintenanceTokensFreed),
+						storedContextTokens ?? 0,
+					);
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
 		logger.debug("Auto-compaction threshold decision", {

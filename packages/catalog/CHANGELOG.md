@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Usage reports can distinguish server-measured context occupancy from local estimates ([#22321](https://github.com/can1357/oh-my-pi/pull/22321) by [@jidibinlin](https://github.com/jidibinlin)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
