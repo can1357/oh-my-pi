@@ -9,6 +9,7 @@
 - Spotlight keeps changes under the right file in shortened Git diffs instead of showing a later file's changes under an earlier file's name ([#23432](https://github.com/can1357/oh-my-pi/pull/23432) by [@will-bogusz](https://github.com/will-bogusz))
 - Secrets in summaries, guest prompts, message cards, tangent reports, and advisor notes now show as their label. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
 - Display math such as `$$2026$$` no longer shows as a locked secret, and secret names keep their underscores. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
+- `/context` and context estimates now use the tool definitions the active model receives, including intent fields and descriptions held for prompt caching ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Added
 

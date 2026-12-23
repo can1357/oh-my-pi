@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `Agent.contextTools()` to inspect the active model's tool definitions, including in-band tools, without reading standby tools ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Fixed
 
 - Compaction and branch summaries mark files changed by `edit` as modified even when the call names them only inside the patch ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))

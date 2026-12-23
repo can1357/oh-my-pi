@@ -3569,6 +3569,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
+			this.#stats.capturePendingHead();
 			this.#inFlightFold = this.#unpersistedHead;
 			this.#recordModelCallSystemPrompt(prompt);
 			// Set here, not at dispatch: transforms and credentials may take a while, and this request
