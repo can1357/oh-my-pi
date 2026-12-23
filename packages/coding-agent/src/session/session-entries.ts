@@ -7,6 +7,7 @@ import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
 	ImageContent,
+	Message,
 	MessageAttribution,
 	ServiceTierByFamily,
 	StopReason,
@@ -570,7 +571,7 @@ export interface ModeChangeEntry extends SessionEntryBase {
  * - false: hidden entirely
  * - true: rendered with distinct styling (different from user messages)
  */
-export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
+export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<Message, "shakeRewriteAt"> {
 	type: "custom_message";
 	customType: string;
 	content: string | (TextContent | ImageContent)[];
