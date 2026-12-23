@@ -27,7 +27,12 @@ let bundledCatalogHash: string | undefined;
 
 /** Content identity of the generated catalog, independent of which providers have been decoded. */
 export function getBundledCatalogHash(): string {
-	return (bundledCatalogHash ??= Bun.hash(JSON.stringify(modelsData)).toString(36));
+	if (bundledCatalogHash !== undefined) return bundledCatalogHash;
+	const hashes = catalog.data.providerHashes;
+	if (hashes && Object.keys(hashes).length === catalog.data.providers.length) {
+		return (bundledCatalogHash = Bun.hash(`${catalog.data.version}:${JSON.stringify(hashes)}`).toString(36));
+	}
+	return (bundledCatalogHash = Bun.hash(JSON.stringify(modelsData)).toString(36));
 }
 const bundledProviders: readonly GeneratedProvider[] = Object.freeze(getCatalogProviders(catalog));
 const bundledProviderSet = new Set<string>(bundledProviders);
