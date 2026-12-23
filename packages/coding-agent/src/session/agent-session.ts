@@ -1493,8 +1493,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const wake of this.#queueDrainWaiters) wake();
 		this.#queueDrainWaiters.clear();
 	}
-	/** Queued messages a session path took out of the agent queues to put back later (follow-ups
-	 *  parked behind an IRC wake turn, a session switch's rollback snapshot), in queue order. */
+	/** Queued messages a session path took out of the agent queues to put back or record later
+	 *  (follow-ups parked behind an IRC wake turn, a session switch's rollback snapshot, agent work
+	 *  an abort records once it has unwound), in queue order. */
 	readonly #heldQueuedMessages = new Set<AgentMessage>();
 	/** Held messages the editor took back meanwhile; their holder does not put them back. */
 	readonly #withdrawnHeldMessages = new WeakSet<AgentMessage>();
@@ -14489,7 +14490,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return undefined;
 	}
 
-	/** Queued messages currently held out of the agent queues to be put back later, in queue order. */
+	/** Queued messages currently held out of the agent queues to be put back or recorded later, in queue order. */
 	get heldQueuedMessages(): ReadonlySet<AgentMessage> {
 		return this.#heldQueuedMessages;
 	}
@@ -15375,6 +15376,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// before any await so the post-abort stranded-message drain can't auto-resume the run on
 		// them. They are recorded in the transcript once the agent settles (below).
 		const strandedMessages = this.#extractInterruptedQueuedMessages(userInterrupt);
+		// Until then no run has read them: a host must not take their prompts for done.
+		this.#holdQueuedMessages(strandedMessages);
 		// Session switch/compact paths disconnect first; explicit aborts should
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
@@ -15471,6 +15474,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		} finally {
+			this.#releaseHeldQueuedMessages(strandedMessages);
 			this.#abortInProgress = false;
 			this.#drainStrandedQueuedMessages();
 			if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount--;

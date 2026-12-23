@@ -25,6 +25,7 @@ describe("RPC queued-message editing", () => {
 	/** Selects the fixture's first model call (QUEUED_RPC_SCRIPT). */
 	type FirstCallScript =
 		| "hold"
+		| "slow-revoke"
 		| "hold-then-fail"
 		| "until-steer"
 		| "internal-steer"
@@ -637,6 +638,29 @@ describe("RPC queued-message editing", () => {
 			const messages = await client.getMessages();
 			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "custom"]);
 			expect(messages[2]).toMatchObject(fromSupervisor("check the build"));
+		}, 30_000);
+
+		test("a held follow-up reports before session_settled when the abort that records it takes long to unwind", async () => {
+			await startStreamingTurn("slow-revoke");
+			const frames: unknown[] = [];
+			const settled = Promise.withResolvers<void>();
+			const id = await client.prompt("check the build", undefined, "followUp", supervisor);
+			await client.abort();
+			expect((await client.getState()).queuedMessageCount).toBe(1);
+			const unsubscribes = [
+				client.onPromptResult(result => frames.push({ id: result.id, status: result.status })),
+				client.onSessionSettled(() => {
+					frames.push("session_settled");
+					settled.resolve();
+				}),
+			];
+			try {
+				await client.abortAndRestoreQueue();
+				await withTimeout(settled.promise, 10_000, "The session never settled");
+				expect(frames).toEqual([{ id, status: "aborted" }, "session_settled"]);
+			} finally {
+				for (const unsubscribe of unsubscribes) unsubscribe();
+			}
 		}, 30_000);
 
 		test("after a host abort, a follow-up its failed run never read still takes the next turn", async () => {

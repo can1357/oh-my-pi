@@ -10,6 +10,7 @@ import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/owner-state";
 
 // Real RPC dispatch and session queues; only the external model response is scripted.
 const authStorage = await AuthStorage.create(path.join(process.cwd(), "auth.db"));
@@ -23,6 +24,8 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 };
 // QUEUED_RPC_SCRIPT varies the first model call, which otherwise answers at once:
 // - "hold": streams until aborted.
+// - "slow-revoke": streams until aborted; a computer-use controller acknowledges each abort only after
+//   the settle check had time to run.
 // - "hold-then-fail": streams until aborted; the second call streams until a follow-up is queued, then
 //   fails, so that run ends without reading it.
 // - "until-steer": streams until a steer is queued (e.g. a follow-up promoted mid-turn), then
@@ -43,6 +46,7 @@ const asideQueued = async (signal: AbortSignal | undefined): Promise<void> => {
 //   until an aside is queued; that prompt then fails for want of a key.
 const firstCall: Record<string, MockHandler> = {
 	hold: held,
+	"slow-revoke": held,
 	"hold-then-fail": held,
 	"until-steer": async (_context, options) => {
 		const live = options?.liveSteering;
@@ -145,5 +149,14 @@ const session = new AgentSession({
 	skillsSettings: { enableSkillCommands: true },
 });
 jobs?.register("bash", "wake the run", ({ signal }) => delay(600_000, "job finished", { signal }), { ownerId: "Main" });
+if (script === "slow-revoke") {
+	registerComputerController(session.getEvalKernelOwnerId(), {
+		run: () => Promise.reject(new Error("queued-message-rpc-agent: no computer run is scripted")),
+		revokeControl: () => delay(200),
+		capabilities: async () => undefined,
+		reset: async () => {},
+		close: async () => {},
+	});
+}
 if (Bun.env.QUEUED_RPC_SCRIPT === "agent-run") void agent.prompt("agent-started turn");
 await runRpcMode(session);
