@@ -65,6 +65,49 @@ describe("PrefixEpochGuard", () => {
 		expect(drifts()).toHaveLength(0);
 	});
 
+	test("guards top-level OpenAI reasoning when reasoningStable is enabled", () => {
+		const drifts = spyDrifts();
+		const guard = new PrefixEpochGuard();
+
+		guard.observe({
+			api: "openai-responses",
+			modelKey: "openai:gpt-6-luna",
+			epoch: 1,
+			body: { ...baseBody, reasoning: { effort: "low", summary: "auto" } },
+			role: "main",
+			reasoningStable: true,
+		});
+		// Same pinned top-level reasoning with growing input (e.g. configuration_update appended) is clean.
+		guard.observe({
+			api: "openai-responses",
+			modelKey: "openai:gpt-6-luna",
+			epoch: 1,
+			body: {
+				...baseBody,
+				reasoning: { effort: "low", summary: "auto" },
+				input: [
+					{ role: "user", content: "turn 1" },
+					{ type: "configuration_update", reasoning: { effort: "high" } },
+					{ role: "user", content: "turn 2" },
+				],
+			},
+			role: "main",
+			reasoningStable: true,
+		});
+		expect(drifts()).toHaveLength(0);
+
+		// Mutating top-level reasoning mid-epoch when configuration_update should have pinned it is caught.
+		guard.observe({
+			api: "openai-responses",
+			modelKey: "openai:gpt-6-luna",
+			epoch: 1,
+			body: { ...baseBody, reasoning: { effort: "high", summary: "auto" } },
+			role: "main",
+			reasoningStable: true,
+		});
+		expect(drifts()).toEqual([{ modelKey: "openai:gpt-6-luna", epoch: 1, role: "main", changedKeys: ["reasoning"] }]);
+	});
+
 	test("allows sanctioned per-request tool subsets and defers committing tools on a forced-tool turn 1", () => {
 		const drifts = spyDrifts();
 		const guard = new PrefixEpochGuard();
