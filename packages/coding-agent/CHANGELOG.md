@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- A forged secret placeholder prefix that spells part of a real secret (such as a GitHub token head) no longer restores that secret when tool arguments are deobfuscated, regardless of the secret's length ([#22131](https://github.com/can1357/oh-my-pi/issues/22131), [#22909](https://github.com/can1357/oh-my-pi/pull/22909) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.10] - 2026-12-22
 
