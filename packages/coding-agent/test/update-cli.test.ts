@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { BuildAnswer, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/cli/build-service";
+import * as buildService from "@oh-my-pi/pi-coding-agent/cli/build-service";
 import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
@@ -1214,8 +1215,14 @@ describe("update-cli mise shim on PATH", () => {
 	 * it and `upgrade` replace it. Otherwise `which` fails, `upgrade` reports
 	 * everything up to date and changes nothing, and the shim runs the next `omp` on
 	 * PATH, if any.
+	 *
+	 * `appOmp` puts an `omp` that the app Tern maintains on PATH in place of the
+	 * Homebrew one. `shim: false` leaves the mise shim off PATH.
 	 */
-	async function updateThroughShim(installed: string, { brewOmp = true, active = false } = {}) {
+	async function updateThroughShim(
+		installed: string,
+		{ brewOmp = true, active = false, appOmp = false, shim = true } = {},
+	) {
 		const root = await makeTempDir();
 		const installedFile = path.join(root, "mise-data", "installs", installed);
 		await writeScript(installedFile, "echo omp/1.0.0");
@@ -1270,14 +1277,27 @@ esac`,
 		await fs.symlink(path.join(root, "mise"), path.join(shims, "omp"));
 		await fs.symlink(keg, path.join(root, "brew", "opt", "omp"));
 		if (brewOmp) await fs.symlink(kegOmp, path.join(brewBin, "omp"));
+		const appPath = path.join(root, "app", "bin", "omp");
+		if (appOmp) {
+			await writeScript(appPath, "echo omp/1.0.0");
+			await Bun.write(path.join(root, "app", "manager.json"), JSON.stringify({ manager: "tern", name: "Tern" }));
+		}
 		process.env.MISE_DATA_DIR = path.join(root, "mise-data");
 		delete process.env.MISE_INSTALLS_DIR;
 		process.env.PI_BUILD_URL = "https://build.test";
 		// `root` holds mise; nothing from the host joins target resolution.
-		process.env.PATH = [shims, brewBin, root].join(path.delimiter);
+		const ompBin = appOmp ? path.dirname(appPath) : brewBin;
+		process.env.PATH = [...(shim ? [shims] : []), ompBin, root].join(path.delimiter);
 		spyOn(console, "error").mockImplementation(() => {});
 		spyOn(cfgUpdateChannel, "get").mockReturnValue("stable");
 		spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => Response.json({ version: "999.0.0" })));
+		if (appOmp) {
+			// A downloadable build, so a binary update that reaches the app's omp really
+			// replaces it. The build check is stubbed: its manifest must be signed.
+			const build = buildAnswer("999.0.0", exeFor("999.0.0"));
+			spyOn(buildService, "fetchBuild").mockResolvedValue(build);
+			spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(serveDownload(build, exeFor("999.0.0"))));
+		}
 
 		const miseBinary = await Bun.file(path.join(root, "mise")).text();
 
@@ -1291,6 +1311,8 @@ esac`,
 			brew: await calls(brewCalls),
 			output: logSpy.mock.calls.map(args => args.join(" ")).join("\n"),
 			miseIntact: (await Bun.file(path.join(shims, "omp")).text()) === miseBinary,
+			appPath,
+			appScript: appOmp ? await Bun.file(appPath).text() : undefined,
 		};
 	}
 
@@ -1335,6 +1357,18 @@ esac`,
 			expect(run.miseIntact).toBe(true);
 		},
 	);
+
+	it.skipIf(process.platform === "win32").each([
+		["behind a leftover mise shim", true],
+		["found directly on PATH", false],
+	])("leaves an omp that Tern maintains alone when it is %s", async (_where, shim) => {
+		const run = await updateThroughShim("node/1.0.0/bin/node", { appOmp: true, shim });
+
+		expect(run.outcome).toEqual({ kind: "unsupported", reason: expect.stringContaining(run.appPath) });
+		expect(run.outcome).toEqual({ kind: "unsupported", reason: expect.stringContaining("Tern") });
+		expect(run.appScript).toBe("#!/bin/sh\necho omp/1.0.0\n");
+		expect(run.mise.filter(call => /^(upgrade|install) (?!--help)/.test(call))).toEqual([]);
+	});
 });
 
 describe("update-cli concurrent binary updates", () => {
