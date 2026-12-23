@@ -308,6 +308,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Identity: SEC asks automated clients to declare who they are. Requests send `SEC_EDGAR_USER_AGENT` (`Name contact@example.com`) when set, else `omp/<version>`. A 403 names that variable.
       - `after:`/`before:` become the inclusive filing-date window `startdt`/`enddt` (`before:` is exclusive, so `enddt` is the day before); without either, `recency` sets `startdt` to the UTC start of the day 1/7/30/365 days ago.
       - `limit` / `num_search_results`: collapsed and clamped to `1..100` (one API page), default `10`.
+      - `site:`: when every value is inside a filer's archive directory (`sec.gov/Archives/edgar/data/<cik>`), the zero-padded CIKs are sent as `ciks`, and a joint filing is linked under the requested filer. Hits outside the query's scope are removed from the page before it is cut to the result limit.
       - Output: `sources` only. Each links the matching document in the EDGAR archives (`https://www.sec.gov/Archives/edgar/data/<cik>/<accession>/<file>`), titled `<filer>: <form>` plus the exhibit type for exhibits; the snippet carries the document description, period, filing date, and business location. An `error` in a 200 response raises a 400 `SearchProviderError`.
    - **Public Web** — `packages/coding-agent/src/web/search/providers/public.ts`
       - Availability: explicit selection only (`isAvailable()` is `false`; `isExplicitlyAvailable()` is `true`).

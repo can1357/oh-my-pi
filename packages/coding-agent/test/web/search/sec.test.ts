@@ -196,6 +196,73 @@ describe("SEC EDGAR full-text search provider", () => {
 		]);
 	});
 
+	it.each([
+		["one filer", "site:sec.gov/Archives/edgar/data/320193", "0000320193"],
+		[
+			"several filers",
+			"site:sec.gov/Archives/edgar/data/320193 site:www.sec.gov/Archives/edgar/data/1318605/000110465926000777",
+			"0000320193,0001318605",
+		],
+		["a filer and all filings", "site:sec.gov/Archives/edgar/data/320193 site:sec.gov/Archives", null],
+	])("limits EDGAR to the filers whose archive directories scope the query: %s", async (_name, sites, ciks) => {
+		const capture = captureFetch();
+
+		await searchSecEdgar(makeParams(`revenue ${sites}`, capture.fetchMock));
+
+		expect(capture.requests[0]!.url.searchParams.get("q")).toBe("revenue");
+		expect(capture.requests[0]!.url.searchParams.get("ciks")).toBe(ciks);
+	});
+
+	it("links a joint filing under the filer the query is scoped to", async () => {
+		const capture = captureFetch({
+			hits: {
+				hits: [
+					{
+						_id: "0001193125-16-747978:d273228d425.htm",
+						_source: {
+							ciks: ["0001408356", "0001318605"],
+							display_names: ["SOLARCITY CORP  (CIK 0001408356)", "TESLA MOTORS INC  (TSLA)  (CIK 0001318605)"],
+							adsh: "0001193125-16-747978",
+							form: "425",
+							biz_locations: ["San Mateo, CA", "Palo Alto, CA"],
+						},
+					},
+				],
+			},
+		});
+
+		const result = await searchSecEdgar(
+			makeParams("merger site:sec.gov/Archives/edgar/data/1318605", capture.fetchMock),
+		);
+
+		expect(result.sources).toMatchObject([
+			{
+				title: "TESLA MOTORS INC (TSLA): 425",
+				url: "https://www.sec.gov/Archives/edgar/data/1318605/000119312516747978/d273228d425.htm",
+				snippet: "Palo Alto, CA",
+			},
+		]);
+	});
+
+	it("fills the requested count from hits inside a filing's directory", async () => {
+		const hit = (accession: string, document: string) => ({
+			_id: `${accession}:${document}`,
+			_source: { ciks: ["0000000001"], adsh: accession, form: "8-K" },
+		});
+		const capture = captureFetch({
+			hits: { hits: [hit("0000000001-26-000001", "other.htm"), hit("0000000001-26-000002", "wanted.htm")] },
+		});
+
+		const result = await searchSecEdgar({
+			...makeParams("merger site:sec.gov/Archives/edgar/data/1/000000000126000002", capture.fetchMock),
+			limit: 1,
+		});
+
+		expect(result.sources.map(source => source.url)).toEqual([
+			"https://www.sec.gov/Archives/edgar/data/1/000000000126000002/wanted.htm",
+		]);
+	});
+
 	it("reports an EDGAR query error answered with 200 as a 400", async () => {
 		const capture = captureFetch({ error: "Invalid date range.", hits: { hits: [] } });
 
