@@ -470,6 +470,44 @@ finally:
 		TEST_TIMEOUT_MS,
 	);
 
+	it.skipIf(!cc || process.arch !== "x64")(
+		"reads and clears a local note on code two functions share, whichever Binary Ninja lists first",
+		async () => {
+			if (!cc) throw new Error("no C compiler on PATH");
+			const src = tmp.join("src");
+			const branch = (name: string, register: string, value: number) =>
+				`".type ${name}, @function\\n${name}: test %${register}, %${register}\\n je .Lshared\\n mov $${value}, %eax\\n ret\\n.size ${name}, .-${name}\\n"`;
+			await Bun.write(
+				path.join(src, "shared.c"),
+				`int main(void) { return 0; }
+__asm__(".text\\n" ${branch("left", "edi", 1)} ${branch("right", "esi", 2)}
+	".Lshared: mov $3, %eax\\n add $4, %eax\\n ret\\n");
+`,
+			);
+			await $`${cc} -O0 -o shared shared.c`.cwd(src).quiet();
+			const { worker } = await store(path.join(src, "shared"));
+			const setup = await exec(
+				worker,
+				`starts = lambda name: {block.start for block in func(name).basic_blocks}
+shared, = starts('left') & starts('right')
+print(hex(shared))`,
+			);
+			expect(setup.error).toBeNull();
+			const target = setup.output.trim();
+			await worker.request("comment", { target, text: "note" });
+			// Reopening the database can reverse this order.
+			await exec(
+				worker,
+				"listed = bv.get_functions_containing\nbv.get_functions_containing = lambda ea: list(listed(ea))[::-1]",
+			);
+			expect((await exec(worker, "func(shared).get_comment_at(shared)")).value).toBe("'note'");
+			await worker.request("comment", { target, text: "" });
+			expect((await exec(worker, "[f.name for f in listed(shared) if f.get_comment_at(shared)]")).value).toBe("[]");
+			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	it(
 		"retains edits across reconnect, discards on close, and saves on SIGTERM",
 		async () => {

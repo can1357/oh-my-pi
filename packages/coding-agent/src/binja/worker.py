@@ -456,9 +456,8 @@ def _function_containing(ea):
     f = bv.get_function_at(ea)
     if f is not None:
         return f
-    for f in bv.get_functions_containing(ea):
-        return f
-    return None
+    # Functions can share code, and Binary Ninja's order for them can change when the database is reopened.
+    return min(bv.get_functions_containing(ea), key=lambda f: f.start, default=None)
 
 
 def func(t):
