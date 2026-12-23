@@ -10,6 +10,10 @@
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- The shared headless browser can idle out again after an open that replaces a tab fails to close the old one ([#24031](https://github.com/can1357/oh-my-pi/issues/24031), [#24104](https://github.com/can1357/oh-my-pi/pull/24104) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
