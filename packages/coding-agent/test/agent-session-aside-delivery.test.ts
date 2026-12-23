@@ -378,6 +378,44 @@ describe("AgentSession aside delivery", () => {
 		},
 	);
 
+	it("takes the next turn when an agent-started run begins while a custom prompt's image is prepared", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const wakeReply = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				async () => {
+					wakeStarted.resolve();
+					await wakeReply.promise;
+					return { content: ["wake reply"] };
+				},
+				{ content: ["prompt reply"] },
+			],
+			config: { agentId: "Main" },
+		});
+		const { started, release } = holdNormalize();
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+		const prompted = session.promptCustomMessage(
+			{
+				customType: "ext-aside",
+				content: [{ type: "text", text: "IMAGE_PROMPT" }, image],
+				display: true,
+				attribution: "agent",
+			},
+			{ waitOutAgentStartedRuns: true, throwOnDrop: true },
+		);
+		await started.promise;
+		const wake = session.agent.prompt("AGENT_STARTED");
+		await wakeStarted.promise;
+		release.resolve();
+		await setImmediate();
+		wakeReply.resolve();
+		expect(await prompted).toBe(true);
+		await wake;
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 0)).not.toContain("IMAGE_PROMPT");
+		expect(sent(mock, 1)).toContain("IMAGE_PROMPT");
+	});
+
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const started = Promise.withResolvers<void>();
 		const { session, mock } = createSession({ responses: [stall(started), { content: ["peer reply"] }] });

@@ -327,6 +327,30 @@ describe("RPC queued-message editing", () => {
 			expect(JSON.stringify(messages)).not.toContain("NOTES_FILE_BODY");
 		}, 30_000);
 
+		test("on an idle session its image is resized before it enters the transcript", async () => {
+			const seed = Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+				"base64",
+			);
+			const large = await new Bun.Image(seed).resize(3840, 2160, { filter: "nearest" }).png().bytes();
+			await client.start();
+			const result = await promptResultOf(() =>
+				client.prompt(
+					"look at this",
+					[{ type: "image", mimeType: "image/png", data: Buffer.from(large).toBase64() }],
+					undefined,
+					supervisor,
+				),
+			);
+			expect(result).toMatchObject({ agentInvoked: true, status: "completed" });
+			const [message] = await client.getMessages();
+			const content = message && "content" in message && Array.isArray(message.content) ? message.content : [];
+			const stored = content.find(part => part.type === "image");
+			if (!stored) throw new Error("The prompt's image never reached the transcript");
+			const { width, height } = await new Bun.Image(Buffer.from(stored.data, "base64")).metadata();
+			expect(Math.max(width, height)).toBe(1568);
+		}, 30_000);
+
 		test("without a streamingBehavior it waits out a run the agent started on its own and takes the next turn", async () => {
 			client = createClient("agent-run");
 			await client.start();

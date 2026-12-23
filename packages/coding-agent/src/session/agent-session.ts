@@ -11780,8 +11780,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns true when the message is (or will be) picked up by an agent turn
 	 * — queued into a running turn, or a new turn started synchronously. A drop
 	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
-	 * a drop while waiting out an agent-started run, during image preparation or
-	 * aside queueing resolves `true`, and a drop during turn setup resolves `false`.
+	 * a drop while waiting out an agent-started run or during aside queueing resolves
+	 * `true`, and a drop during idle image preparation or turn setup resolves `false`.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
@@ -11878,7 +11878,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
-		if (options?.waitOutAgentStartedRuns && !options.streamingBehavior && !options.queueOnly) {
+		const waitsForOwnTurn =
+			options?.waitOutAgentStartedRuns === true && !options.streamingBehavior && !options.queueOnly;
+		if (waitsForOwnTurn) {
 			const parkedGeneration = this.#promptGeneration;
 			await this.#waitOutAgentStartedRuns(0);
 			// Same drop as #dispatchPrompt: abort() while parked must not start a turn afterwards.
@@ -11952,19 +11954,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(customMessage);
-		const hasSkillImages =
-			isUserInvokedSkillPrompt(customMessage) &&
-			Array.isArray(customMessage.content) &&
-			customMessage.content.some(part => part.type === "image");
-		const preparationGeneration = this.#promptGeneration;
-		const preparedMessage = hasSkillImages ? await this.#normalizeAgentMessageImages(customMessage) : customMessage;
-		// Same drop as #dispatchPrompt: abort() during normalization must not publish
-		// the skill or start a turn afterwards.
-		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
-			outcome.sessionClaimed = false;
-			this.#reportDroppedCustomPrompt(message, options, followUps);
-			if (options?.throwOnDrop) throw new PromptDroppedError();
-			return true;
+		let preparedMessage = customMessage;
+		if (Array.isArray(customMessage.content) && customMessage.content.some(part => part.type === "image")) {
+			const preparationGeneration = this.#promptGeneration;
+			preparedMessage = await this.#normalizeAgentMessageImages(customMessage);
+			// An agent-started run may have begun during the await above.
+			if (waitsForOwnTurn) await this.#waitOutAgentStartedRuns(0);
+			// Same drop as #dispatchPrompt: abort() during normalization must not publish
+			// the message or start a turn afterwards.
+			if (this.#promptGeneration !== preparationGeneration || this.#isDisposed) {
+				outcome.sessionClaimed = false;
+				this.#reportDroppedCustomPrompt(message, options, followUps);
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return false;
+			}
 		}
 
 		// Image normalization suspends after the
