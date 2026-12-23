@@ -237,29 +237,31 @@ function promptsWithoutLog(dbPath: string): HistoryRow[] {
  * The rows of `saved` that the damaged store `db` lost with their table page: `readable` lacks them, but every
  * index that can be read still lists them. All change in the same transaction as the table, so a row missing
  * from one was deleted. With no index readable nothing tells the two apart, and none count as lost.
+ * A newer time in the chronological index means the log held a later submission: the row takes that time and
+ * drops its outdated project and session.
  */
 function lostPrompts(db: Database, readable: HistoryRow[], saved: HistoryRow[]): HistoryRow[] {
 	const known = new Set(readable.map(row => row.id));
 	const missing = saved.filter(row => !known.has(row.id));
 	if (missing.length === 0) return [];
-	const listings: Set<number>[] = [];
-	for (const index of [
-		"history INDEXED BY sqlite_autoindex_history_1",
-		"history INDEXED BY idx_history_created_at",
-		"history_fts_docsize",
+	const listings: Map<number, number | undefined>[] = [];
+	for (const listing of [
+		"id FROM history INDEXED BY sqlite_autoindex_history_1",
+		"id, created_at FROM history INDEXED BY idx_history_created_at",
+		"id FROM history_fts_docsize",
 	]) {
 		try {
-			listings.push(
-				new Set(
-					db
-						.query<{ id: number }, []>(`SELECT id FROM ${index}`)
-						.all()
-						.map(row => row.id),
-				),
-			);
+			const rows = db.query<{ id: number; created_at?: number }, []>(`SELECT ${listing}`).all();
+			listings.push(new Map(rows.map(row => [row.id, row.created_at])));
 		} catch {}
 	}
-	return listings.length === 0 ? [] : missing.filter(row => listings.every(ids => ids.has(row.id)));
+	if (listings.length === 0) return [];
+	return missing
+		.filter(row => listings.every(ids => ids.has(row.id)))
+		.map(row => {
+			const latest = Math.max(...listings.map(ids => ids.get(row.id) ?? 0));
+			return latest > row.created_at ? { ...row, created_at: latest, cwd: null, session_id: null } : row;
+		});
 }
 
 /**

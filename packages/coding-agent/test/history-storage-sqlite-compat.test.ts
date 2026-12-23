@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { deleteHistoryRowsForSessions } from "@oh-my-pi/pi-coding-agent/session/session-db-purge";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { readTableSql } from "./helpers/sqlite-inspect";
 
@@ -656,6 +657,31 @@ it.each([
 	expect(reopened.search("gamma", 10)).toHaveLength(1);
 	// With prompts missing, the store as it was found stays next to the one moved aside.
 	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toHaveLength(1);
+});
+
+it("restores a prompt submitted again only in the log with its new time and without its old session", async () => {
+	tempDir = TempDir.createSync("omp-history-wal-resubmitted-");
+	const dbPath = tempDir.join("history.db");
+	const resubmittedAt = Math.floor(Date.now() / 1000) + 60;
+	const storage = await openWithDamagedLog(dbPath, ["history"], store => {
+		const now = vi.spyOn(Date, "now").mockReturnValue(resubmittedAt * 1000);
+		try {
+			void store.add("alpha prompt 3", "/new", "session-b");
+			void store.flush();
+		} finally {
+			now.mockRestore();
+		}
+	});
+	await storage.add("gamma prompt after damage", "/project", "session-c");
+
+	const [newest] = storage.getRecent(1);
+	expect(newest).toMatchObject({ prompt: "alpha prompt 3", created_at: resubmittedAt });
+	expect(newest?.cwd).toBeUndefined();
+	expect(newest?.sessionId).toBeUndefined();
+	expect(storage.getRecent(100, { cwd: "/project", sessionId: "session-a" })).toHaveLength(29);
+
+	deleteHistoryRowsForSessions(dbPath, ["session-a"]);
+	expect(storage.search("alpha", 100).map(entry => entry.prompt)).toEqual(["alpha prompt 3"]);
 });
 
 it("does not bring back a deleted prompt that an outdated page of the unique index still lists", async () => {
