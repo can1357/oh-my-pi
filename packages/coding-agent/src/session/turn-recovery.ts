@@ -3797,10 +3797,9 @@ export class TurnRecovery {
 				// Usage probes and the model swap can wait; register their signal as
 				// the retry controller so `abortRetry()` cancels the hop like the
 				// backoff sleep below.
-				const walkAbortController = new AbortController();
-				this.#retryAbortController?.abort();
-				this.#retryAbortController = walkAbortController;
+				const walkAbortController = this.#armRetryWait();
 				try {
+					walkAbortController.signal.throwIfAborted();
 					switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 						exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 						pinFallback: classifierRefusal,

@@ -788,6 +788,30 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(SONNET);
 	});
 
+	it("neither probes nor switches to a chain entry when the retry was cancelled before the walk", async () => {
+		const checks = depleteUsageOf(h, "gpt-4o-mini");
+		const { session, requested, events } = h.fallback({
+			chains: [MINI, GPT4O],
+			settings: USAGE_AWARE,
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
+		});
+		// The failed model's cooldown is recorded after the saga opens and before the walk: no wait is armed there.
+		const suppress = h.registry.suppressSelector.bind(h.registry);
+		vi.spyOn(h.registry, "suppressSelector").mockImplementation((selector, untilMs) => {
+			suppress(selector, untilMs);
+			session.abortRetry();
+		});
+
+		await turn(session, "Cancel the retry before its fallback walk");
+
+		expect(checks).not.toContain("gpt-4o-mini");
+		expect(checks).not.toContain("gpt-4o");
+		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(events("auto_retry_end").map(event => event.finalError)).toEqual(["Retry cancelled"]);
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+	});
+
 	it("retries a Codex quota failure on a background result without waiting for speculative handoff", async () => {
 		const codex = bundled("openai-codex/gpt-6.2-sol");
 		const opus = "anthropic/claude-opus-5-5";
