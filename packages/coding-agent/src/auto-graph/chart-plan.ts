@@ -732,9 +732,29 @@ function stepRun(
 			)
 		);
 	});
-	return run && forward && even && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD
-		? measures
-		: undefined;
+	return run && forward && even && whole && rowsShareScale(measures, rows) ? measures : undefined;
+}
+
+/**
+ * Whether the typical sizes of `rows` over `columns` stay within {@link QUANTITY_SPREAD}× of each other. A row's typical
+ * size is the median of its nonzero numbers without their signs: `-4500` is as far from `42` as `4500` is. A row of
+ * zeros fits any scale.
+ */
+function rowsShareScale(columns: readonly TableColumn[], rows: readonly number[]): boolean {
+	let least = Number.POSITIVE_INFINITY;
+	let most = 0;
+	for (const row of rows) {
+		const sizes: number[] = [];
+		for (const column of columns) {
+			const cell = column.cells[row];
+			if (isNumber(cell) && cell.value !== 0) sizes.push(Math.abs(cell.value));
+		}
+		if (sizes.length === 0) continue;
+		const typical = sizes.sort((a, b) => a - b)[sizes.length >> 1]!;
+		least = Math.min(least, typical);
+		most = Math.max(most, typical);
+	}
+	return most < QUANTITY_SPREAD * least;
 }
 
 /** Distinct series colors (`c1`…`c6`): the most segments a stacked bar tells apart. */
@@ -5831,10 +5851,15 @@ function guessReference(
  * judge's shading answer.
  */
 export function guessShading(columns: readonly TableColumn[], rows: readonly number[]): Shading {
-	const byColumn = positiveColumns(columns, rows);
-	const grid = rows.map((_, at) => byColumn.map(values => values[at]!));
+	const grid = rows.map(row =>
+		columns.map(column => {
+			const cell = column.cells[row];
+			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
+		}),
+	);
 	if (pairSpread(grid) >= QUANTITY_SPREAD) return "series";
-	if (pairSpread(byColumn) < QUANTITY_SPREAD) return "shared";
+	const transposed = columns.map((_, at) => grid.map(values => values[at]!));
+	if (pairSpread(transposed) < QUANTITY_SPREAD) return "shared";
 	// Shades from zero tell a row's cells apart only when they differ by a good share (`458 | 163`, not `3.56s | 4.14s`).
 	const contrasts = grid
 		.map(values => values.filter(Number.isFinite))
@@ -5842,16 +5867,6 @@ export function guessShading(columns: readonly TableColumn[], rows: readonly num
 		.map(values => Math.max(...values) / Math.min(...values))
 		.sort((a, b) => a - b);
 	return (contrasts[contrasts.length >> 1] ?? 1) >= ROW_CONTRAST ? "row" : "shared";
-}
-
-/** Each of `columns` as its positive numbers over `rows`, `NaN` where a cell holds none: {@link pairSpread}'s grid. */
-function positiveColumns(columns: readonly TableColumn[], rows: readonly number[]): number[][] {
-	return columns.map(column =>
-		rows.map(row => {
-			const cell = column.cells[row];
-			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
-		}),
-	);
 }
 
 /**

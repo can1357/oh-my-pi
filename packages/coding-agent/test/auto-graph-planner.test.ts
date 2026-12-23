@@ -271,6 +271,22 @@ describe("local guess", () => {
 		expect(lines(["Region", ...months], filledMarch)).toBe(true);
 	});
 
+	it("weighs a negative row's size like a positive one's before drawing rows on one scale", () => {
+		const lines = (rows: string[][]) => {
+			const plan = planChart(analyzeTable(["Item", "Q1", "Q2", "Q3", "Q4"], rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const small = [
+			["NPS", "42", "44", "41", "47"],
+			["Seats", "60", "66", "72", "78"],
+		];
+		expect(lines([["Net change", "4500", "4700", "5200", "5600"], ...small])).toBe(false);
+		expect(lines([["Net change", "-4500", "-4700", "-5200", "-5600"], ...small])).toBe(false);
+		expect(lines([["Net change", "0", "0", "-5200", "0"], ...small])).toBe(false);
+		expect(lines([["Net change", "-45", "-47", "-52", "-56"], ...small])).toBe(true);
+		expect(lines([["Net change", "0", "0", "0", "0"], ...small])).toBe(true);
+	});
+
 	it("compares numbered names that begin like another language's month, and keeps month rows a line", () => {
 		const kind = (names: string[]) => {
 			const values = ["120", "181", "152", "213"];
