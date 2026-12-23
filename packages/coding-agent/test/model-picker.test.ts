@@ -27,6 +27,7 @@ function createPicker(options: {
 	scoped?: boolean;
 	settings?: Settings;
 	refreshIfStale?: () => Promise<boolean>;
+	onCatalogLanded?: ModelRegistry["onCatalogLanded"];
 	picker?: ModelPickerOptions;
 	onCatalogRefreshed?: () => Promise<ReadonlyArray<{ model: Model }>>;
 }) {
@@ -34,6 +35,7 @@ function createPicker(options: {
 	const modelsFn = typeof models === "function" ? models : () => models;
 	const registry = {
 		refreshIfStale: options.refreshIfStale ?? (async () => false),
+		onCatalogLanded: options.onCatalogLanded ?? (() => () => {}),
 		getError: () => undefined,
 		getAvailable: modelsFn,
 		getAll: modelsFn,
@@ -167,6 +169,27 @@ describe("ModelPicker", () => {
 		await Bun.sleep(0);
 		picker.handleInput("\n");
 		expect(picked()?.id).toBe("cc-model");
+	});
+
+	test("lists models that land while the rest of the refresh is still pending", async () => {
+		let available = [makeModel("old-model")];
+		let land = () => {};
+		const { picker, picked } = createPicker({
+			models: () => available,
+			refreshIfStale: () => Promise.withResolvers<boolean>().promise,
+			onCatalogLanded: listener => {
+				land = listener;
+				return () => {};
+			},
+		});
+
+		available = [...available, makeModel("new-model")];
+		land();
+		// Drain the re-read's continuation chain.
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+		picker.handleInput("new-model");
+		picker.handleInput("\n");
+		expect(picked()?.id).toBe("new-model");
 	});
 
 	test("a --models scope lists a model the catalog refresh found", async () => {

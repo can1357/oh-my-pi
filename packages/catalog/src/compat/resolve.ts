@@ -623,6 +623,8 @@ function detectOpenAICompat(
 			facts.is("glm") && facts.revGte("4.7") && (endpoint.hosts.url.zai || endpoint.hosts.url.zhipu),
 		clampOutputToModelMax: d.isLocalOpenAICompatBackend,
 		stripImageInput: false,
+		// Present as a key so KDL `model-router #true` and models.yml `compat` can set it; unset unless assigned.
+		modelRouter: undefined,
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
@@ -934,6 +936,9 @@ function resolveAnthropicPolicy(
 		supportsMidConversationToolChanges: false,
 		supportsPerMessageEffort: false,
 		supportsThinkingDisplayUpdates: false,
+		supportsThinkingDisplayTitles: false,
+		sendsThinkingHeartbeat: false,
+		uncappedStrictSchemas: false,
 		supportsThinkingBindingControls: false,
 		supportsBetweenToolsThinking: false,
 		supportsForcedToolChoice: !requiresThinkingEnabled && !facts.family("fable", "mythos"),

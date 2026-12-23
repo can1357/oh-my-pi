@@ -162,6 +162,18 @@ export function mapCredentials(
 		case "jwt":
 			expires = jwtExpiryMs(access, expiry.skewMs) ?? Date.now() + (expiry.fallbackMs ?? 60 * 60 * 1000);
 			break;
+		case "timestamp": {
+			const at = jsonPath(body, expiry.path);
+			const ms = typeof at === "string" ? Date.parse(at) : Number.NaN;
+			if (!Number.isFinite(ms)) {
+				throw new AIError.OAuthError(`${provider} token response missing ${expiry.path}`, {
+					kind: "validation",
+					provider,
+				});
+			}
+			expires = ms - expiry.skewMs;
+			break;
+		}
 		case "seconds": {
 			const seconds = jsonPath(body, expiry.path);
 			if (typeof seconds === "number" && Number.isFinite(seconds)) {

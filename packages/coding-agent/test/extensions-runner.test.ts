@@ -773,11 +773,11 @@ describe("ExtensionRunner", () => {
 			]);
 		});
 
-		it("passes response metadata to after_provider_response handlers and reports their errors without throwing", async () => {
+		it("passes response metadata including the signing credential to after_provider_response handlers", async () => {
 			const { runner, errors } = await setup({
 				"response.ts": ext(`
-					pi.on("after_provider_response", ({ status, headers, requestId, metadata }) => {
-						globalThis.__rec.push({ status, headers, requestId, metadata });
+					pi.on("after_provider_response", ({ status, headers, requestId, metadata, credentialId }) => {
+						globalThis.__rec.push({ status, headers, requestId, metadata, credentialId });
 					});
 					pi.on("after_provider_response", async () => { throw new Error("response failed"); });
 					pi.on("after_provider_response", event => { globalThis.__rec.push({ afterError: event.status }); });`),
@@ -787,6 +787,7 @@ describe("ExtensionRunner", () => {
 				headers: { "x-request-id": "req_123", "content-type": "text/event-stream" },
 				requestId: "req_123",
 				metadata: { provider: "test" },
+				credentialId: 42,
 			};
 			await runner.emitAfterProviderResponse(response);
 			expect(rec).toEqual([response, { afterError: 202 }]);
