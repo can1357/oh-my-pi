@@ -50,6 +50,7 @@ import {
 	all as allSettings,
 	bindEffects,
 	inheritWarnings,
+	isPlainObject,
 	lookup as lookupSetting,
 	resetRegistryForTest,
 	settingValuesEqual,
@@ -281,20 +282,16 @@ function deleteByPath(obj: RawSettings, segments: readonly string[]): void {
 	}
 }
 
-/**
- * A deep copy of `value` whose records down to `depth` levels are shared with nothing else, so they can be edited in
- * place. `copies` maps originals to their copies: a block that contains itself, at any depth, leads back to its own
- * copy and so still equals the file. Below `depth` it is shared between siblings, which keeps aliases there linear.
- */
-function copyRecords<T>(value: T, depth: number, copies: Map<unknown, unknown> = new Map()): T {
-	if (typeof value !== "object" || value === null) return value;
-	const known = copies.get(value);
-	if (known) return known as T;
-	const copy = (Array.isArray(value) ? [] : {}) as RawSettings;
-	const inner = depth > 0 ? new Map(copies) : copies;
-	inner.set(value, copy);
-	for (const [key, child] of Object.entries(value)) setOwn(copy, key, copyRecords(child, depth - 1, inner));
-	return copy as T;
+/** A copy of `record` whose records down to `depth` levels can be edited in place. Everything else is shared with it. */
+function copyRecords(record: Readonly<RawSettings>, depth: number): RawSettings {
+	const copy = { ...record };
+	if (depth > 1) {
+		for (const key of Object.keys(copy)) {
+			const child = copy[key];
+			if (isPlainObject(child)) setOwn(copy, key, copyRecords(child, depth - 1));
+		}
+	}
+	return copy;
 }
 
 /** Whether `prefix` is `segments` or the path of one of its ancestors. */
