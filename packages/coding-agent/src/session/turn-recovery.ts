@@ -496,7 +496,8 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
-	#retrySagaCompactedForFallback = false;
+	/** Window the saga last compacted for: only a smaller fallback compacts again, and none does after a pass that did not fit. */
+	#retrySagaCompactedWindow = Number.POSITIVE_INFINITY;
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
@@ -1206,7 +1207,7 @@ export class TurnRecovery {
 		this.#fallbackWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
-		this.#retrySagaCompactedForFallback = false;
+		this.#retrySagaCompactedWindow = Number.POSITIVE_INFINITY;
 		if (this.#retryResolve) {
 			this.#retryResolve();
 			this.#retryResolve = undefined;
@@ -3029,7 +3030,7 @@ export class TurnRecovery {
 				if (
 					needsCompaction &&
 					(options?.refusalWalk ||
-						this.#retrySagaCompactedForFallback ||
+						(candidate.contextWindow ?? 0) >= this.#retrySagaCompactedWindow ||
 						!this.#shouldCompactBeforeFallback(sourceModel, candidate))
 				) {
 					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
@@ -3046,7 +3047,7 @@ export class TurnRecovery {
 				}
 				if (!apiKey) continue;
 				if (needsCompaction) {
-					this.#retrySagaCompactedForFallback = true;
+					this.#retrySagaCompactedWindow = 0;
 					// `abortRetry()` cancels the summary request along with the retry.
 					const wait = this.#armRetryWait();
 					const fits = await this.#host.compactForTargetModel(candidate, {
@@ -3069,6 +3070,7 @@ export class TurnRecovery {
 						this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 						continue;
 					}
+					this.#retrySagaCompactedWindow = candidate.contextWindow ?? 0;
 				}
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];

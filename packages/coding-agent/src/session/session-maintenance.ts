@@ -125,6 +125,7 @@ import {
 	resolveMethodSettings,
 	resolveSpeculationMethod,
 	runSmolscanCompaction,
+	runsOnActiveModel,
 	type ShakeMode,
 	type ShakeResult,
 	type SpotlightCompactionRankResult,
@@ -5777,6 +5778,42 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Whether `method` can run before a switch to `target`: one the active model serves needs that model
+	 * working, and native remote compaction also needs a target that can replay its payload.
+	 */
+	#runsBeforeSwitch(method: CompactionMethod, target: FallbackCompactionTarget): boolean {
+		if (!runsOnActiveModel(method)) return true;
+		const live = this.#model;
+		if (!live || !this.#healthyBeforeSwitch(live, target)) return false;
+		return method !== "remote" || canReplayRemoteCompactionFrom(live, target.model);
+	}
+
+	/** Whether `model` can take a request before a switch to `target`: it did not just fail and is not cooling down. */
+	#healthyBeforeSwitch(model: Model, target: FallbackCompactionTarget): boolean {
+		return (
+			!(target.failedTurn && modelsAreEqual(model, this.#model)) &&
+			!this.#host.modelRegistry.isSelectorSuppressed(`${model.provider}/${model.id}`)
+		);
+	}
+
+	/** Context size `spotlight` and `smolscan` trim to: the configured target, or less when `reader` holds less. */
+	#trimTargetTokens(reader?: Model): number {
+		const settings = this.#compactionSettings;
+		const configured = settings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+		const window = reader?.contextWindow ?? 0;
+		if (!reader || window <= 0) return configured;
+		const nonMessageTokens = computeNonMessageTokens(
+			this.#host.nonMessageTokenSource(),
+			this.#tokenizerForModel(reader),
+			this.#host.settings.revision,
+		);
+		return Math.max(
+			0,
+			Math.min(configured, window - resolveBudgetReserveTokens(window, settings) - nonMessageTokens),
+		);
+	}
+
+	/**
 	 * Make one compaction pass for an undersized retry fallback or restored primary.
 	 * The model may still not be switched, so the pass never discards attachments.
 	 */
@@ -6778,27 +6815,28 @@ export class SessionMaintenance {
 		// were being persisted), drop the stale request rather than fall through
 		// to ordinary summary compaction: no summary-provider request was agreed.
 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
-		const methods =
+		let methods =
 			options.methodsOverride ??
 			resolveCompactionMethodOrder(
 				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
 			);
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
+		if (target) {
+			const runnable = methods.filter(candidate => this.#runsBeforeSwitch(candidate, target));
+			methods = runnable.length > 0 ? runnable : ["soft"];
+		}
 		const compactionModel = target?.model ?? this.#model;
 		const availability = this.#availability();
-		const candidateUsable = (method: CompactionMethod) => {
-			// These methods use the active model's provider, session prefix, or @smol
-			// model. They cannot be assumed portable and healthy before a retry swap.
-			if (target && (method === "remote" || method === "handoff" || method === "smolscan")) return false;
-			return isCompactionMethodUsable(
+		const candidateUsable = (method: CompactionMethod) =>
+			isCompactionMethodUsable(
 				method,
 				reason,
-				compactionModel,
+				// The next model reads the result, but the active one still serves its own methods.
+				runsOnActiveModel(method) ? this.#model : compactionModel,
 				compactionSettings,
 				options.excludeMediaMethods === true,
 				availability,
 			);
-		};
 		const laterMethodUsable = (index: number, skip?: CompactionMethod) =>
 			methods.slice(index + 1).some(next => next !== skip && candidateUsable(next));
 		const generation = this.#host.promptGeneration();
@@ -6937,6 +6975,7 @@ export class SessionMaintenance {
 				options.pendingContextTokens,
 				options.idleTrigger,
 				options.fallbackFromMethod,
+				target,
 			);
 			if (outcome !== "fallback") return outcome;
 			return await tryNextMethod();
@@ -7529,20 +7568,17 @@ export class SessionMaintenance {
 				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
 			} else {
 				const liveModel = this.#model;
-				const registry = this.#host.modelRegistry;
+				const servesMethod =
+					method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
+						? (candidate: Model) => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
+						: undefined;
 				let candidates: Model[];
 				if (target) {
-					const healthy = (candidate: Model) =>
-						!(target.failedTurn && modelsAreEqual(candidate, liveModel)) &&
-						!registry.isSelectorSuppressed(`${candidate.provider}/${candidate.id}`);
-					candidates = this.#getCompactionModelCandidates(availableModels.filter(healthy), healthy);
+					const usable = (candidate: Model) =>
+						this.#healthyBeforeSwitch(candidate, target) && (servesMethod?.(candidate) ?? true);
+					candidates = this.#getCompactionModelCandidates(availableModels.filter(usable), usable);
 				} else {
-					candidates = this.#getCompactionModelCandidates(
-						availableModels,
-						method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
-							? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
-							: undefined,
-					);
+					candidates = this.#getCompactionModelCandidates(availableModels, servesMethod);
 				}
 				const retrySettings = cfgRetry.get(this.#host.settings);
 				const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
@@ -8181,12 +8217,16 @@ export class SessionMaintenance {
 		activeModel: Model | undefined,
 		query: string | undefined,
 		signal: AbortSignal,
+		target?: FallbackCompactionTarget,
 	): Promise<CompactionResult | undefined> {
 		const available = this.#host.modelRegistry.getAvailable();
 		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
 		const smolModel = resolved.model;
 		if (!smolModel) {
 			throw new Error("smolscan requires a configured @smol model");
+		}
+		if (target && !this.#healthyBeforeSwitch(smolModel, target)) {
+			throw new Error(`the @smol model ${smolModel.provider}/${smolModel.id} is unavailable`);
 		}
 		const sessionId = this.#host.sessionId();
 		const apiKey = await this.#host.modelRegistry.getApiKey(smolModel, sessionId);
@@ -8197,7 +8237,7 @@ export class SessionMaintenance {
 			purpose: "compaction:smolscan",
 			usageOnly: true,
 		});
-		const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+		const targetTokens = this.#trimTargetTokens(target?.model);
 		return await runSmolscanCompaction({
 			entries: branchEntries,
 			tokenizer: this.#tokenizer,
@@ -8225,17 +8265,18 @@ export class SessionMaintenance {
 		pendingContextTokens?: number,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
+		target?: FallbackCompactionTarget,
 	): Promise<CompactionCheckResult | "fallback"> {
 		const action = "smolscan";
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
-		const signal = controller.signal;
+		const signal = target?.signal ? AbortSignal.any([controller.signal, target.signal]) : controller.signal;
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const branchEntries = this.#host.sessionManager.getModelBranch();
-			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal);
+			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal, target);
 			if (signal.aborted) {
 				await emitAuto(
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
@@ -8282,6 +8323,7 @@ export class SessionMaintenance {
 				autoCompactionSignal: signal,
 				onCommitted: () => {},
 				pendingContextTokens,
+				target,
 			});
 		} catch (error) {
 			if (signal.aborted || error instanceof CompactionCancelledError) {
@@ -8333,7 +8375,7 @@ export class SessionMaintenance {
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
-			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+			const targetTokens = this.#trimTargetTokens(target?.model);
 			const shakeConfig =
 				action === "spotlight"
 					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }

@@ -35,6 +35,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		modeDescription:
 			"Summarize via OpenAI-compatible or Anthropic server compaction, then fall back to a local summary",
 		requiresWarmPrefix: true,
+		runsOnActiveModel: true,
 		autoAction: "remote",
 		engineStrategy: "context-full",
 		manualOverrides: { methodOrder: ["remote", "soft"] },
@@ -45,6 +46,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		description: "Archive history onto dense bitmap images the active vision model reads back; no LLM call",
 		modeDescription: "Archive history onto dense bitmap images the model reads back (no LLM call)",
 		requiresWarmPrefix: false,
+		runsOnActiveModel: false,
 		autoAction: "snapcompact",
 		engineStrategy: "snapcompact",
 		rejectsFocus: true,
@@ -56,6 +58,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		description: "Generate a handoff document and continue from it as the compaction summary",
 		modeDescription: "Generate a handoff summary in the background and compact in place",
 		requiresWarmPrefix: true,
+		runsOnActiveModel: true,
 		autoAction: "handoff",
 		engineStrategy: "handoff",
 		background: true,
@@ -68,6 +71,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 			"Rank conversation context against the followup query with Spotlight and progressively trim to budget",
 		modeDescription: "Rank context against a followup query with Spotlight and progressively trim to budget",
 		requiresWarmPrefix: false,
+		runsOnActiveModel: false,
 		autoAction: "spotlight",
 		engineStrategy: "spotlight",
 		manualOverrides: { methodOrder: ["spotlight"] },
@@ -80,6 +84,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		modeDescription:
 			"Progressively compact and elide heavy tool results, arguments, and blocks in place (no LLM call)",
 		requiresWarmPrefix: false,
+		runsOnActiveModel: false,
 		autoAction: "shake",
 		engineStrategy: "shake",
 		rejectsFocus: true,
@@ -91,6 +96,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		description: "Have the @smol model scan the turn index, mark key turns verbatim, and deliver a grounded digest",
 		modeDescription: "Use @smol to extract and mark key turns verbatim tailored to a followup query",
 		requiresWarmPrefix: false,
+		runsOnActiveModel: false,
 		autoAction: "smolscan",
 		engineStrategy: "smolscan",
 		manualOverrides: { methodOrder: ["smolscan"] },
@@ -101,6 +107,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 		description: "Summarize in place with a compaction model without using server compaction",
 		modeDescription: "Summarize locally with the active model (skip server compaction)",
 		requiresWarmPrefix: true,
+		runsOnActiveModel: false,
 		autoAction: "context-full",
 		engineStrategy: "context-full",
 		manualOverrides: { methodOrder: ["soft"] },
@@ -136,6 +143,11 @@ export const DEFAULT_IDLE_COMPACTION_METHOD_ORDER: CompactionMethod[] = ["spotli
 /** Look up the canonical {@link CompactionMethodDef} for `method`. */
 export function getCompactionMethodDef(method: CompactionMethod): CompactionMethodDef {
 	return METHOD_DEF_BY_ID[method];
+}
+
+/** Whether `method` is served by the active model itself, and so cannot run once that model has failed. */
+export function runsOnActiveModel(method: CompactionMethod): boolean {
+	return METHOD_DEF_BY_ID[method].runsOnActiveModel;
 }
 
 /** Whether `method` requires the active model's warm prompt-cache prefix (and therefore runs on the idle timer instead of cold resumption). */

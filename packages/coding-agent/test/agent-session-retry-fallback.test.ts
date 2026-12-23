@@ -447,7 +447,12 @@ async function useWindowedRegistry(h: RetryFallbackHarness): Promise<(selector: 
 	if (!windowedRegistry) {
 		const configPath = path.join(h.tempDir.path(), "windowed-models.json");
 		const providers = {
-			anthropic: { modelOverrides: { "claude-sonnet-4-5": { contextWindow: 1_000_000 } } },
+			anthropic: {
+				modelOverrides: {
+					"claude-sonnet-4-5": { contextWindow: 1_000_000 },
+					"claude-haiku-4-5": { contextWindow: 12_000 },
+				},
+			},
 			openai: {
 				modelOverrides: {
 					"gpt-4o-mini": { contextWindow: 4000, contextPromotionTarget: GPT4O },
@@ -3722,6 +3727,76 @@ describe("AgentSession retry fallback", () => {
 		expect(events("auto_compaction_end")).toEqual([
 			expect.objectContaining({ action: "context-full", result: expect.objectContaining({ summary }) }),
 		]);
+	});
+
+	it.each([
+		{ order: ["shake", "soft"], runs: ["shake", "context-full"] },
+		{ order: ["spotlight", "shake", "soft"], runs: ["spotlight", "shake", "context-full"] },
+		{ order: ["soft", "spotlight"], runs: ["context-full"] },
+		// The failed model would serve these itself.
+		{ order: ["remote", "handoff", "spotlight", "soft"], runs: ["spotlight", "context-full"] },
+		{ order: ["handoff"], runs: ["context-full"] },
+		// @smol is the failed model here, so smolscan gives up without asking it.
+		{ order: ["smolscan", "soft"], runs: ["smolscan", "context-full"] },
+	])("follows compaction.methodOrder $order before a smaller fallback", async ({ order, runs }) => {
+		const windowed = await useWindowedRegistry(h);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(GPT4O)]);
+		const summarize = summarizeForFallback("Retained decisions");
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			roles: { default: SONNET, smol: SONNET },
+			agent: { convertToLlm },
+			session: { sideStreamFn: summarize },
+			settings: { ...PRE_SWAP_COMPACTION, "compaction.methodOrder": order, "retry.fallbackOn": "usage-limit" },
+			respond: { [SONNET]: [{ content: [BIG_TEXT] }, { throw: "HTTP 402 Payment Required" }] },
+		});
+		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(true);
+		const shake = vi
+			.spyOn(session, "shake")
+			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
+		await turn(session, "Build a large turn");
+		await turn(session, "Fall back to the smaller window");
+
+		expect(events("auto_compaction_start").map(event => event.action)).toEqual([...runs]);
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
+		expect(summarize.mock.calls.map(([model]) => sel(model))).not.toContain(SONNET);
+		// Spotlight's configured 64k target would not fit the fallback's 4k window.
+		for (const [, options] of shake.mock.calls) {
+			if (options?.useSpotlight) expect(options.config?.targetTokens).toBeLessThan(4000);
+		}
+	});
+
+	it("compacts again when the chain goes on to an even smaller fallback", async () => {
+		const windowed = await useWindowedRegistry(h);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(GPT4O)]);
+		const { session, requested, contexts, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [HAIKU, MINI],
+			agent: { convertToLlm },
+			session: { sideStreamFn: summarizeForFallback("Retained decisions") },
+			settings: { ...PRE_SWAP_COMPACTION, "retry.fallbackOn": "usage-limit" },
+			respond: {
+				[SONNET]: [
+					{ content: [`old work: ${BIG_TEXT}`] },
+					// Fits the middle window, not the last one.
+					{ content: [`recent work: ${"lorem ipsum ".repeat(1700)}`] },
+					{ throw: "HTTP 402 Payment Required" },
+				],
+				[HAIKU]: [{ throw: "HTTP 402 Payment Required" }],
+			},
+		});
+		await turn(session, "Build a large turn");
+		await turn(session, "Build a smaller turn");
+		await turn(session, "Walk down the chain");
+
+		expect(requested).toEqual([SONNET, SONNET, SONNET, HAIKU, MINI]);
+		expect(events("auto_compaction_start")).toHaveLength(2);
+		const [middle, last] = contexts.slice(-2).map(context => JSON.stringify(context.messages));
+		expect(middle).not.toContain("old work:");
+		expect(middle).toContain("recent work:");
+		expect(last).not.toContain("recent work:");
+		expect(last).toContain("Retained decisions");
 	});
 
 	it.each([true, false])(
