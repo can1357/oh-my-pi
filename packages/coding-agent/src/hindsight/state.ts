@@ -125,6 +125,8 @@ export class HindsightRetainQueue {
 	#operationPollAt = 0;
 	#operationPollDelay = OPERATION_POLL_INITIAL_MS;
 	#operationPolling?: Promise<void>;
+	/** Ends the status requests in flight when the queue is disposed. */
+	readonly #operationAbort = new AbortController();
 
 	constructor(state: HindsightSessionState, agentDir: string) {
 		this.#state = state;
@@ -253,7 +255,7 @@ export class HindsightRetainQueue {
 	async #runOperationPoll(): Promise<void> {
 		let pending = false;
 		try {
-			const result = await this.#getOperationTracker().poll({ reportFailures: () => !this.#closed });
+			const result = await this.#getOperationTracker().poll({ signal: this.#operationAbort.signal });
 			const failed = result.failures.filter(failure => !failure.expired);
 			const expired = result.failures.filter(failure => failure.expired);
 			const shown = failed[0] ?? expired[0];
@@ -290,7 +292,8 @@ export class HindsightRetainQueue {
 				bankId: this.#state.bankId,
 				error: String(err),
 			});
-			pending = (await this.#operationTracker?.hasPending().catch(() => false)) ?? false;
+			// The store could not be read or updated, so nothing says the operations are settled.
+			pending = true;
 		}
 		if (this.#closed) return;
 		if (pending) {
@@ -396,6 +399,7 @@ export class HindsightRetainQueue {
 			clearTimeout(this.#timer);
 			this.#timer = undefined;
 		}
+		this.#operationAbort.abort();
 		if (this.#operationTimer) {
 			clearTimeout(this.#operationTimer);
 			this.#operationTimer = undefined;

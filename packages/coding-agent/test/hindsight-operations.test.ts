@@ -43,7 +43,6 @@ describe("Hindsight operation tracking", () => {
 			seen.push(`${bankId}:${operationId}`);
 			return operation(operationId, "pending");
 		});
-		expect(await second.hasPending()).toBe(true);
 		expect(await second.poll()).toEqual({ failures: [], pending: 2 });
 		expect(seen).toEqual(["bank:op-1", "bank:op-2"]);
 	});
@@ -64,7 +63,6 @@ describe("Hindsight operation tracking", () => {
 			{ operationId: "cancelled", errorMessage: "operation was cancelled" },
 		]);
 		expect(first.pending).toBe(0);
-		expect(await tracked.hasPending()).toBe(false);
 		expect((await tracked.poll()).failures).toEqual([]);
 	});
 
@@ -76,11 +74,20 @@ describe("Hindsight operation tracking", () => {
 		});
 		await tracked.record({ operation_id: "op-1" });
 		expect(await tracked.poll()).toEqual({ failures: [], pending: 1 });
-		expect(await tracked.hasPending()).toBe(true);
 
 		fail = false;
 		expect(await tracked.poll()).toEqual({ failures: [], pending: 0 });
-		expect(await tracked.hasPending()).toBe(false);
+	});
+
+	it("stops after one unanswered batch instead of timing out on every operation", async () => {
+		let requests = 0;
+		const tracked = tracker(async () => {
+			requests++;
+			throw new HindsightError("request timed out");
+		});
+		await tracked.record({ operation_ids: Array.from({ length: 40 }, (_, index) => `op-${index}`) });
+		expect(await tracked.poll()).toEqual({ failures: [], pending: 40 });
+		expect(requests).toBe(8);
 	});
 
 	it("leaves a failure on disk when the poller cannot report it", async () => {
@@ -89,7 +96,7 @@ describe("Hindsight operation tracking", () => {
 		};
 		const first = tracker(async (_bankId, operationId) => statuses[operationId] ?? null);
 		await first.record({ operation_id: "op" });
-		expect(await first.poll({ reportFailures: () => false })).toEqual({ failures: [], pending: 1 });
+		expect(await first.poll({ signal: AbortSignal.abort() })).toEqual({ failures: [], pending: 1 });
 
 		const second = tracker(async (_bankId, operationId) => statuses[operationId] ?? null);
 		expect(await second.poll()).toEqual({
@@ -115,7 +122,6 @@ describe("Hindsight operation tracking", () => {
 			expect(await tracked.poll()).toEqual({ failures: [], pending: 1 });
 			mode = "completed";
 			expect(await tracked.poll()).toEqual({ failures: [], pending: 0 });
-			expect(await tracked.hasPending()).toBe(false);
 		} finally {
 			setSystemTime();
 			vi.useRealTimers();
@@ -141,16 +147,15 @@ describe("Hindsight operation tracking", () => {
 
 			const result = await tracked.poll();
 			expect(result.failures).toEqual([
-				{ operationId: "opFailed", errorMessage: "extraction failed" },
 				{ operationId: "opStuck", errorMessage: "operation was still processing after 7 days", expired: true },
 				{
 					operationId: "opAuth",
 					errorMessage: "operation status could not be confirmed within 7 days: unauthorized",
 					expired: true,
 				},
+				{ operationId: "opFailed", errorMessage: "extraction failed" },
 			]);
 			expect(result.pending).toBe(2);
-			expect(await tracked.hasPending()).toBe(true);
 			expect((await tracked.poll()).failures).toEqual([]);
 		} finally {
 			setSystemTime();

@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { HindsightError, type HindsightClientApi, type OperationStatusResponse, type RetainResponse } from "./client";
+import { type HindsightClientApi, HindsightError, type OperationStatusResponse, type RetainResponse } from "./client";
 
 const OPERATIONS_FILE = "operations.json";
 const OPERATIONS_LOCK = "operations";
@@ -20,23 +20,11 @@ interface OperationsRecord {
 	operations: TrackedOperation[];
 }
 
-interface OperationOutcome {
-	status: "completed" | "failed" | "cancelled" | "expired" | "pending";
-	failureMessage?: string;
-}
-
-interface CheckedOperation {
-	entry: TrackedOperation;
-	status: OperationStatusResponse | null;
-	error?: undefined;
-}
-
-interface FailedOperationCheck {
-	entry: TrackedOperation;
-	error: string;
-	permanent: boolean;
-	status?: undefined;
-}
+/**
+ * What one status request said. A `settled` operation leaves the store, with the failure to report
+ * if it had one; `unreachable` is a transient error, which says nothing about the operation.
+ */
+type OperationCheck = "pending" | "unreachable" | { settled: FailedRetainOperation | null };
 
 export interface FailedRetainOperation {
 	operationId: string;
@@ -56,8 +44,8 @@ export interface HindsightOperationTrackerOptions {
 }
 
 export interface OperationPollOptions {
-	/** When false, terminal failures stay on disk for a live session to report. */
-	reportFailures?: () => boolean;
+	/** Aborts the status requests; every operation then stays on disk for the next live session to report. */
+	signal?: AbortSignal;
 }
 
 function isPermanentStatusError(error: unknown): boolean {
@@ -127,128 +115,77 @@ export class HindsightOperationTracker {
 					capacity: MAX_TRACKED_OPERATIONS,
 				});
 			}
-			await writeFileAtomically(this.#file, JSON.stringify({ version: 1, operations } satisfies OperationsRecord));
+			await this.#write(operations);
 		});
 		return true;
 	}
 
-	async hasPending(): Promise<boolean> {
-		try {
-			return (await this.#read()).length > 0;
-		} catch (error) {
-			logger.warn("Hindsight: could not read tracked operations", { error: String(error) });
-			return false;
-		}
-	}
-
 	/**
 	 * Checks every tracked operation once. Terminal failures are removed and reported only by the
-	 * poller that removed them; transient status errors keep the operation for the next poll. While
-	 * `reportFailures` is false, failures stay on disk for the next live session to report.
+	 * poller that removed them; transient status errors keep the operation for the next poll. A batch
+	 * without a single answer ends the poll, so an unreachable server costs one round of timeouts.
 	 */
-	async poll(options: OperationPollOptions = {}): Promise<OperationPollResult> {
+	async poll({ signal }: OperationPollOptions = {}): Promise<OperationPollResult> {
 		const operations = await this.#read();
 		if (operations.length === 0) return { failures: [], pending: 0 };
 
-		const checked: Array<CheckedOperation | FailedOperationCheck> = [];
+		const settled = new Map<string, FailedRetainOperation | null>();
 		for (let start = 0; start < operations.length; start += OPERATION_CHECK_CONCURRENCY) {
 			const batch = operations.slice(start, start + OPERATION_CHECK_CONCURRENCY);
-			const results = await Promise.all(
-				batch.map(async entry => {
-					try {
-						return { entry, status: await this.#client.getOperation(this.#bankId, entry.id) };
-					} catch (error) {
-						return {
-							entry,
-							error: error instanceof Error ? error.message : String(error),
-							permanent: isPermanentStatusError(error),
-						};
-					}
-				}),
-			);
-			checked.push(...results);
+			const checks = await Promise.all(batch.map(entry => this.#check(entry, signal)));
+			if (signal?.aborted) return { failures: [], pending: operations.length };
+			checks.forEach((check, index) => {
+				if (typeof check === "object") settled.set(batch[index].id, check.settled);
+			});
+			if (checks.every(check => check === "unreachable")) break;
 		}
+		if (settled.size === 0) return { failures: [], pending: operations.length };
 
-		const now = Date.now();
-		const outcomes = new Map<string, OperationOutcome>();
-		for (const result of checked) {
-			const entry = result.entry;
-			const expired = now - entry.recordedAt > OPERATION_TTL_MS;
-			if (result.error !== undefined) {
-				logger.debug("Hindsight: could not check tracked operation", {
-					operationId: entry.id,
-					error: result.error,
-				});
-				outcomes.set(
-					entry.id,
-					expired && result.permanent
-						? {
-								status: "expired",
-								failureMessage: `operation status could not be confirmed within 7 days: ${result.error}`,
-							}
-						: { status: "pending" },
-				);
-				continue;
-			}
-			const status = result.status;
-			if (status === null || status.status === "not_found" || status.status === "completed") {
-				outcomes.set(entry.id, { status: "completed" });
-			} else if (status.status === "failed" || status.status === "cancelled") {
-				const fallback = status.status === "cancelled" ? "operation was cancelled" : "operation failed";
-				outcomes.set(entry.id, {
-					status: status.status,
-					failureMessage: status.error_message?.trim() || fallback,
-				});
-			} else {
-				outcomes.set(
-					entry.id,
-					expired
-						? { status: "expired", failureMessage: `operation was still ${status.status} after 7 days` }
-						: { status: "pending" },
-				);
-			}
-		}
-
-		const failures: FailedRetainOperation[] = [];
-		const pending = await withFileLock(this.#lock, async () => {
-			const reportFailures = options.reportFailures?.() ?? true;
+		return withFileLock(this.#lock, async () => {
 			const current = await this.#read();
-			const removed = new Set<string>();
+			if (signal?.aborted) return { failures: [], pending: current.length };
+			const failures: FailedRetainOperation[] = [];
 			const remaining: TrackedOperation[] = [];
 			for (const entry of current) {
-				const outcome = outcomes.get(entry.id);
-				const terminalFailure =
-					outcome !== undefined &&
-					(outcome.status === "failed" || outcome.status === "cancelled" || outcome.status === "expired");
-				if (outcome?.status === "completed" || (terminalFailure && reportFailures)) {
-					removed.add(entry.id);
-				} else {
-					remaining.push(entry);
-				}
+				const failure = settled.get(entry.id);
+				if (failure === undefined) remaining.push(entry);
+				else if (failure) failures.push(failure);
 			}
-			if (removed.size > 0) {
-				await writeFileAtomically(
-					this.#file,
-					JSON.stringify({ version: 1, operations: remaining } satisfies OperationsRecord),
-				);
-			}
-			for (const result of checked) {
-				const entry = result.entry;
-				const outcome = outcomes.get(entry.id);
-				const terminalFailure =
-					outcome !== undefined &&
-					(outcome.status === "failed" || outcome.status === "cancelled" || outcome.status === "expired");
-				if (!terminalFailure || !removed.has(entry.id)) continue;
-				failures.push({
-					operationId: entry.id,
-					errorMessage: outcome.failureMessage ?? "operation failed",
-					...(outcome.status === "expired" ? { expired: true } : {}),
-				});
-			}
-			failures.sort((a, b) => Number(a.expired ?? false) - Number(b.expired ?? false));
-			return remaining.length;
+			if (remaining.length < current.length) await this.#write(remaining);
+			return { failures, pending: remaining.length };
 		});
-		return { failures, pending };
+	}
+
+	async #check(entry: TrackedOperation, signal: AbortSignal | undefined): Promise<OperationCheck> {
+		const expired = Date.now() - entry.recordedAt > OPERATION_TTL_MS;
+		const expire = (errorMessage: string): OperationCheck =>
+			expired ? { settled: { operationId: entry.id, errorMessage, expired: true } } : "pending";
+		let operation: OperationStatusResponse | null;
+		try {
+			operation = await this.#client.getOperation(this.#bankId, entry.id, { signal });
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			logger.debug("Hindsight: could not check tracked operation", { operationId: entry.id, error: message });
+			if (!isPermanentStatusError(error)) return "unreachable";
+			return expire(`operation status could not be confirmed within 7 days: ${message}`);
+		}
+		if (operation === null) return { settled: null };
+		switch (operation.status) {
+			case "not_found":
+			case "completed":
+				return { settled: null };
+			case "failed":
+			case "cancelled": {
+				const fallback = operation.status === "cancelled" ? "operation was cancelled" : "operation failed";
+				return { settled: { operationId: entry.id, errorMessage: operation.error_message?.trim() || fallback } };
+			}
+			default:
+				return expire(`operation was still ${operation.status} after 7 days`);
+		}
+	}
+
+	#write(operations: TrackedOperation[]): Promise<void> {
+		return writeFileAtomically(this.#file, JSON.stringify({ version: 1, operations } satisfies OperationsRecord));
 	}
 
 	async #read(): Promise<TrackedOperation[]> {
