@@ -12,7 +12,6 @@ export type GuardedWireApi = OpenAIWireApi | "anthropic-messages";
 const OPENAI_EPOCH_TRANSIENT_ROOT_KEYS: Readonly<Record<string, true>> = {
 	tool_choice: true,
 	access_programs: true,
-	reasoning: true,
 	// Carried after the cached prefix by the fold model's `toolsOnly` ("tool-change") path without bumping sentFormEpoch.
 	additional_tools: true,
 };
@@ -108,6 +107,8 @@ export class PrefixEpochGuard {
 		epoch: number;
 		body: Readonly<Record<string, unknown>>;
 		role: OpenAICursorRole;
+		/** When true, top-level OpenAI `reasoning` is pinned via `configuration_update` and must not mutate mid-epoch. */
+		reasoningStable?: boolean;
 	}): void {
 		const isAnthropic = args.api === "anthropic-messages";
 		const root = extractWireCacheRoot(args.api, args.body);
@@ -136,6 +137,7 @@ export class PrefixEpochGuard {
 		const changedKeys: string[] = [];
 		for (const key of new Set([...Object.keys(existing.root), ...Object.keys(root)])) {
 			if (!isAnthropic && OPENAI_EPOCH_TRANSIENT_ROOT_KEYS[key]) continue;
+			if (!isAnthropic && key === "reasoning" && !args.reasoningStable) continue;
 			if (key === "tools" && (subset || !existing.unforcedCommitted)) continue;
 			if (isAnthropic && key === "thinking" && (thinkingSuppressed || !existing.unforcedCommitted)) continue;
 			if (!Bun.deepEquals(existing.root[key], root[key])) changedKeys.push(key);

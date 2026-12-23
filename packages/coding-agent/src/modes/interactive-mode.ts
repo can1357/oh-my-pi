@@ -2755,6 +2755,16 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
 				if (event.type === "config_warnings_changed") this.#syncHeaderExtras();
+				if (event.type === "turn_end" && event.message.role === "assistant") {
+					const hasToolCalls =
+						event.toolResults.length > 0 || event.message.content.some(part => part.type === "toolCall");
+					const hasText = event.message.content.some(part => part.type === "text" && part.text.trim().length > 0);
+					this.#btwController.noteMainTurnEnd({
+						hasToolCalls,
+						hasText,
+						aborted: event.message.stopReason === "aborted" || event.message.stopReason === "error",
+					});
+				}
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
@@ -8257,6 +8267,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleBtwFoldKey(): boolean {
 		return this.#btwController.handleFoldKey();
+	}
+
+	retireHeldAside(): void {
+		this.#btwController.retireHeldAside();
 	}
 
 	async handleBtwBranch(
