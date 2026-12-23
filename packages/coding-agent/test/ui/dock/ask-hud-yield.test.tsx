@@ -10,7 +10,7 @@ import "../../../src/ui/styles/panels/ask-dialog";
 const task = (content: string) => ({ content, status: "pending" as const });
 
 /** A terminal of `rows` rows with both HUDs and a status-plus-composer stand-in docked; no ask yet. */
-function mount(rows: number) {
+function mount(rows: number, options = [{ label: "Rewrite" }, { label: "Patch" }]) {
 	const todo = new TodoHudModel();
 	todo.phases.set([
 		{ name: "Investigate", tasks: Array.from({ length: 7 }, (_, i) => task(`step ${i + 1}`)) },
@@ -36,7 +36,7 @@ function mount(rows: number) {
 		{ columns: 80, rows },
 	);
 	const model = new AskDialogModel(
-		[{ id: "q", question: "Which approach?", options: [{ label: "Rewrite" }, { label: "Patch" }] }],
+		[{ id: "q", question: "Which approach?", options }],
 		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
 		{ terminalRows: () => rows },
 	);
@@ -51,6 +51,22 @@ function mount(rows: number) {
 		answer: () => dock.slot("ask").clear(),
 	};
 }
+
+test("enlarging the terminal under a waiting ask gives the ask the new rows before the HUDs", () => {
+	const options = Array.from({ length: 6 }, (_, i) => ({ label: `Option ${i}`, description: `what option ${i} does` }));
+	const resized = mount(26, options);
+	const fresh = mount(40, options);
+	try {
+		resized.ask();
+		resized.screen();
+		resized.term.resize(80, 40);
+		fresh.ask();
+		expect(resized.term.screen().slice(-40).join("\n")).toBe(fresh.screen());
+	} finally {
+		resized.term.dispose();
+		fresh.term.dispose();
+	}
+});
 
 test.each([34, 30, 28, 26])("a waiting ask stays readable under both HUDs on a %i-row terminal", rows => {
 	const { term, screen, ask, answer } = mount(rows);

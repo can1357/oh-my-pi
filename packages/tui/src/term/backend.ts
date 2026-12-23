@@ -537,6 +537,8 @@ export class TermBackend {
 	readonly #withContent = new Set<UiNode>();
 	/** Covering, `fittable` or yielding dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
 	readonly #dockFit = new WeakMap<UiNode, { readonly height: number; readonly block: Block }>();
+	/** Screen height of the last dock paint. */
+	#dockScreen = 0;
 	/** The next frame is the shutdown flush (see {@link flush}). */
 	#flushing = false;
 	/**
@@ -949,6 +951,11 @@ export class TermBackend {
 	 */
 	#paintDock(width: number, height: number): Block[] {
 		const nodes = this.#surface.dock();
+		// Another screen height starts over: a block fitted to the old one must not count against the yielders.
+		if (height !== this.#dockScreen) {
+			this.#dockScreen = height;
+			for (const node of nodes) if (this.#dockFit.delete(node)) releasePaintTree(node);
+		}
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
 		// The flag, not the claimant's rows: a claimant fitted to nothing must not bring the yielders back.
