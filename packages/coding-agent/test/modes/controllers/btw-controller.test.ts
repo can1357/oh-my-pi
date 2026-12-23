@@ -6,9 +6,16 @@ import * as path from "node:path";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { BtwController, type BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
+import {
+	ASIDE_STALE_MS,
+	ASIDE_STALE_TURNS,
+	BtwController,
+	type BtwSpanMessage,
+} from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
-import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgBtwInject, cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { Composer } from "../../../src/ui/composer/composer";
+import { actionKey } from "../../../src/ui/keys/hints";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
@@ -23,7 +30,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
-import { KITTY } from "../../ui/transcript/figures/harness";
+import { KITTY } from "../../ui/transcript/messages/harness";
 import {
 	btwShellMembers,
 	historySheet,
@@ -356,10 +363,11 @@ describe("BtwController", () => {
 			expect(followUp.p.role).toBe(role);
 			expect(ui.children(opening).some(child => child.p.role === "omp.user.images")).toBe(false);
 			const [question, previews] = ui.children(followUp);
-			expect(question?.p.text).toMatch(/^Compare .*#1$/);
+			const spans = question?.p.spans as readonly { t: string }[] | undefined;
+			expect(spans?.map(span => span.t).join("") ?? question?.p.text).toMatch(/^Compare .*#1$/);
 			expect(previews?.c).toContain(ui.node("image").id);
 		};
-		checkTurns("omp.btw.note.turn");
+		checkTurns("omp.btw.aside.turn");
 		note.press("btw-fold");
 		note.press("btw-history");
 		checkTurns("omp.btw.turn");
@@ -434,15 +442,15 @@ describe("BtwController", () => {
 
 		expect(controller.hasActiveRequest()).toBe(false);
 		// Only the head takes the click: one in the answer (reading, selecting) leaves the composer alone.
-		expect(note.clicks("btw-focus")).toEqual(["omp.btw.note.head"]);
+		expect(note.clicks("btw-focus")).toEqual(["omp.btw.aside.head"]);
 		note.press("btw-focus");
 		expect(controller.isFocused()).toBe(true);
-		expect(note.role).toBe("omp.btw.note.active");
-		expect(note.clicks("btw-focus")).toEqual(["omp.btw.note.head"]);
+		expect(note.outside).toBe("btw-blur");
+		expect(note.clicks("btw-focus")).toEqual(["omp.btw.aside.head"]);
 		expect(controller.hasActiveRequest()).toBe(true);
 		expect(controller.handleEscape()).toBe(true);
 		expect(controller.isFocused()).toBe(false);
-		expect(note.role).toBe("omp.btw.note");
+		expect(note.outside).toBeUndefined();
 		expect(turn.mock.calls[0]?.[0].signal?.aborted).toBe(false);
 
 		// Folding the note it talks to points the composer back too; a click on the line reopens both.
@@ -466,7 +474,7 @@ describe("BtwController", () => {
 		expect(note.outside).toBe("btw-blur");
 		note.press("btw-blur");
 		expect(controller.isFocused()).toBe(false);
-		expect(note.role).toBe("omp.btw.note");
+		expect(note.outside).toBeUndefined();
 		// A second press before Tern drew the first one's answer leaves it alone, unlike a click.
 		note.press("btw-blur");
 		expect(controller.isFocused()).toBe(false);
@@ -496,7 +504,7 @@ describe("BtwController", () => {
 		const session = fakeSession(answering("Because."), { prompt });
 		const { ctx, controller } = await ask({ native: true, session, question: "Why?" });
 		const note = noteIn(ctx.shell);
-		expect(note.clicks("btw-steer")).toEqual(["omp.btw.note.tool"]);
+		expect(note.clicks("btw-steer")).toEqual(["omp.btw.aside.tool"]);
 		expect(note.menu).toContain("btw-steer");
 		note.press("btw-steer");
 		note.press("btw-steer");
@@ -1091,6 +1099,7 @@ describe("BtwController while working", () => {
 		await controller.flush();
 		await drain();
 
+		expect(ctx.showStatus).not.toHaveBeenCalledWith(expect.stringContaining("answer ready"), expect.anything());
 		expect(inlineText(ctx.shell)).toBe("");
 		expect(notesIn(ctx.shell)).toHaveLength(0);
 		// Held at the transcript's end while main works; placed in the transcript once it yields.
@@ -1111,10 +1120,11 @@ describe("BtwController while working", () => {
 		expect(heldTone(ctx)).toBe("success");
 		controller.endWorkingSpan("finished");
 		expect(heldCard(ctx)).toBe("");
-		// Minimized with main's reply: the answer goes, the request main got stays.
+		// Minimized with main's reply to a single line: the answer goes, the request main got stays inline.
 		const [placed] = transcriptCards(ctx, "also add new arrivals");
 		expect(placed).not.toContain("Passing it on.");
 		expect(placed).toContain("Also add the new arrivals.");
+		expect(placed!.split("\n")).toHaveLength(1);
 	});
 
 	it("places each answer back where its message was sent, in send order, ahead of what main said after", async () => {
@@ -1159,7 +1169,46 @@ describe("BtwController while working", () => {
 		expect(heldTone(ctx)).toBeUndefined();
 	});
 
-	it("minimizes an answered aside to one line when another comes in or main finishes, unless the user opened it", async () => {
+	it("minimizes the open aside with Tab only while the composer has no use for it and asides are on", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Still on the tests.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session, { steeringTarget: "aside" });
+		const composer = new Composer();
+		Object.assign(ctx, { composer });
+		const controller = track(new BtwController(ctx));
+		expect(controller.handleTabKey()).toBe(false);
+		expect(await controller.askWhileWorking(said("how is it going"))).toBe(true);
+		await controller.flush();
+		await drain();
+		const tabHint = `${actionKey("tui.input.tab", ctx.keybindings)} minimize`;
+		const foldHint = `${actionKey("app.btw.fold", ctx.keybindings)} minimize`;
+		expect(heldCard(ctx)).toContain(tabHint);
+
+		// A draft or a shown prediction keeps Tab, and the hint names the other key.
+		composer.setText("src/");
+		expect(controller.handleTabKey()).toBe(false);
+		expect(heldCard(ctx)).toContain(foldHint);
+		composer.setText("");
+		composer.setPredictions({ choices: () => ["run the tests"], shown: () => {}, accepted: () => {} });
+		expect(controller.handleTabKey()).toBe(false);
+		expect(heldCard(ctx)).toContain(foldHint);
+		composer.setPredictions(undefined);
+		cfgSteeringTarget.override(ctx.settings, "steer");
+		expect(controller.handleTabKey()).toBe(false);
+		cfgSteeringTarget.override(ctx.settings, "aside");
+		expect(heldCard(ctx)).toContain("Still on the tests.");
+
+		// It minimizes and immediately parks at its anchor: the tail clears and the next Tab is the composer's again.
+		expect(controller.handleTabKey()).toBe(true);
+		expect(heldCard(ctx)).toBe("");
+		const [parked] = transcriptCards(ctx, "how is it going");
+		expect(parked).not.toContain("Still on the tests.");
+		expect(parked!.split("\n")).toHaveLength(1);
+		expect(controller.handleTabKey()).toBe(false);
+		expect(heldCard(ctx)).toBe("");
+	});
+
+	it("minimizes an answered aside to one line and parks it on fold, while an explicitly reopened card stays open", async () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Still on the tests.")));
 		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
 		const ctx = makeCtx(session);
@@ -1177,11 +1226,12 @@ describe("BtwController while working", () => {
 		expect(first).not.toContain("Still on the tests.");
 		expect(first.split("\n")).toHaveLength(1);
 
-		// The key acts on the newest card, both ways; one the user opened stays open when main finishes.
+		// Folding the held card parks it immediately; pressing fold again reopens it in place and marks it user-expanded.
 		expect(controller.handleFoldKey()).toBe(true);
-		expect(heldCard(ctx)).not.toContain("Still on the tests.");
+		expect(heldCard(ctx)).toBe("");
+		expect(transcriptCards(ctx, "second question")[0]).not.toContain("Still on the tests.");
 		expect(controller.handleFoldKey()).toBe(true);
-		expect(heldCard(ctx)).toContain("Still on the tests.");
+		expect(transcriptCards(ctx, "second question")[0]).toContain("Still on the tests.");
 		await ask("third question");
 		controller.endWorkingSpan("finished");
 		expect(transcriptCards(ctx, "second question")[0]).toContain("Still on the tests.");
@@ -1191,11 +1241,70 @@ describe("BtwController while working", () => {
 		// Still reachable once placed.
 		expect(controller.handleFoldKey()).toBe(true);
 		expect(transcriptCards(ctx, "third question")[0]).toContain("Still on the tests.");
-		// A question longer than the line leaves room for the key that opens it.
+		// A question longer than the line parks as a single line leaving room for the key that opens it.
 		await ask(`fourth question ${"and more ".repeat(40)}`);
 		expect(controller.handleFoldKey()).toBe(true);
-		expect(heldCard(ctx).split("\n")).toHaveLength(1);
-		expect(heldCard(ctx)).toContain("expand");
+		expect(heldCard(ctx)).toBe("");
+		const fourth = transcriptCards(ctx, "fourth question")[0]!;
+		expect(fourth.split("\n")).toHaveLength(1);
+		expect(fourth).toContain("expand");
+	});
+
+	it("retires a settled held aside on handoff or dual-signal long-run staleness, and auto-folds unfocused /btw notes when main answers", async () => {
+		let now = 1_000;
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Checked it.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx, () => now));
+		const settle = async () => {
+			await controller.flush();
+			await drain();
+		};
+
+		// Dual-signal staleness: turns alone or time alone never park the held aside; both together do.
+		ctx.present(() => jsx("md", { text: "step 1" }));
+		expect(await controller.askWhileWorking(said("quick check"))).toBe(true);
+		await settle();
+		for (let i = 0; i < ASIDE_STALE_TURNS; i++) {
+			controller.noteMainTurnEnd({ hasToolCalls: true, hasText: false });
+		}
+		expect(heldCard(ctx)).toContain("Checked it.");
+		now += ASIDE_STALE_MS;
+		controller.noteMainTurnEnd({ hasToolCalls: true, hasText: false });
+		expect(heldCard(ctx)).toBe("");
+		const [staleCard] = transcriptCards(ctx, "quick check");
+		expect(staleCard).not.toContain("Checked it.");
+		expect(staleCard!.split("\n")).toHaveLength(1);
+
+		// Time alone without enough turns keeps the held aside visible.
+		expect(await controller.askWhileWorking(said("second check"))).toBe(true);
+		await settle();
+		now += ASIDE_STALE_MS * 2;
+		for (let i = 0; i < ASIDE_STALE_TURNS - 1; i++) {
+			controller.noteMainTurnEnd({ hasToolCalls: true, hasText: false });
+		}
+		expect(heldCard(ctx)).toContain("Checked it.");
+
+		// An interactive tail blocker (`retireHeldAside`, e.g. ask/approval) parks a settled aside right away.
+		controller.retireHeldAside();
+		expect(heldCard(ctx)).toBe("");
+		expect(transcriptCards(ctx, "second check")[0]).not.toContain("Checked it.");
+
+		// A final main answer retires a settled aside and folds unfocused settled /btw notes, leaving focused notes open.
+		expect(await controller.start("unfocused note")).toBe(true);
+		await settle();
+		expect(await controller.start("focused note")).toBe(true);
+		await settle();
+		const [unfocused, focused] = notesIn(ctx.shell);
+		focused!.press("btw-focus");
+		expect(await controller.askWhileWorking(said("before reply"))).toBe(true);
+		await settle();
+		controller.noteMainTurnEnd({ hasToolCalls: false, hasText: true });
+		expect(heldCard(ctx)).toBe("");
+		expect(transcriptCards(ctx, "before reply")[0]).not.toContain("Checked it.");
+		expect(unfocused!.folded).toBe(true);
+		expect(focused!.folded).toBe(false);
 	});
 
 	it("puts a /btw note below the asides sent before it and above those sent after", async () => {
@@ -1231,7 +1340,8 @@ describe("BtwController while working", () => {
 		expect(await controller.askWhileWorking(said("third aside"))).toBe(true);
 		await settle();
 		expect(controller.handleFoldKey()).toBe(true);
-		expect(heldCard(ctx)).not.toContain("On it.");
+		expect(heldCard(ctx)).toBe("");
+		expect(transcriptCards(ctx, "third aside")[0]).not.toContain("On it.");
 		expect(noteIn(ctx.shell).folded).toBe(false);
 		controller.endWorkingSpan("finished");
 
@@ -1442,17 +1552,17 @@ describe("BtwController inject", () => {
 		fakeSession(turn, { prompt, ...extra }) as Session & { prompt: Mock<InjectPrompt> };
 	const shown = (ctx: InteractiveModeContext) => inlineText(ctx.shell, 100);
 
-	/** Asks for a steering answer; `inject` defaults to on. */
+	/** Asks for a steering answer; omits the setting by default so the default-on behavior is exercised. */
 	async function steer(
 		options: { prompt?: Mock<InjectPrompt>; inject?: boolean; native?: boolean; extra?: object } = {},
 	) {
 		const session = injectSession(steeringTurn(), options.prompt, options.extra);
-		const settings = options.inject === false ? {} : { "btw.inject": true };
+		const settings = options.inject === false ? { "btw.inject": false } : {};
 		const fixture = await ask({ session, settings, native: options.native, question });
 		return { ...fixture, turn: session.runEphemeralTurn as unknown as Turn, session };
 	}
 
-	it("with btw.inject on, shows the block and sends it verbatim and unexpanded, exactly once", async () => {
+	it("by default, offers actionable steers and sends the block verbatim and unexpanded, exactly once", async () => {
 		const { ctx, controller, turn, session } = await steer();
 		expect(turn.mock.calls[0]?.[0].promptText).toContain("<inject>");
 		expect(shown(ctx)).toContain(BTW_INJECT_LABEL);
@@ -1571,15 +1681,29 @@ describe("BtwController inject", () => {
 		expect(note.menu).not.toContain("btw-inject");
 	});
 
-	it("in Tern sends from the note's menu, once per answer", async () => {
+	it("in Tern offers a clickable steer action on the note card and sends with Alt+I or menu, once per answer", async () => {
 		const { ctx, session } = await steer({ native: true });
 		const note = noteIn(ctx.shell);
 		expect(note.text()).toContain(BTW_INJECT_LABEL);
 		expect(note.menu).toContain("btw-inject");
+		expect(note.clicks("btw-inject")).toContain("omp.btw.inject.action");
 		note.press("btw-inject");
 		note.press("btw-inject");
 		expect(session.prompt).toHaveBeenCalledTimes(1);
 		expect(session.prompt).toHaveBeenCalledWith(steeringPrompt, expect.anything());
+		expect(note.clicks("btw-inject")).toEqual([]);
+		// Folding a note whose steer was sent keeps the sent steer inline on a single green-rail line.
+		note.press("btw-fold");
+		expect(note.folded).toBe(true);
+		expect(note.text()).toContain(steeringPrompt);
+		expect(note.text().split("\n")).toHaveLength(1);
+
+		// Alt+I also sends directly for an active Tern note without opening history.
+		const second = await steer({ native: true });
+		expect(second.controller.canInject()).toBe(true);
+		expect(second.controller.handleInject()).toBe(true);
+		expect(second.session.prompt).toHaveBeenCalledTimes(1);
+		expect(second.session.prompt).toHaveBeenCalledWith(steeringPrompt, expect.anything());
 	});
 
 	it("offers no inject for answers saved by an earlier run; their blocks read as plain text", async () => {

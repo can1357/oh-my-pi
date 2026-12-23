@@ -27,6 +27,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -1627,7 +1628,7 @@ export class TurnRecovery {
 		}
 		const model = this.#host.model();
 		const runEphemeralTurn = this.#host.runEphemeralTurn;
-		if (!model || !runEphemeralTurn) return false;
+		if (!model || !runEphemeralTurn || !canCacheTurnEndSideTurn(model)) return false;
 
 		const extracted = extractPreciseTurnFacts(this.#host.agent.state.messages, assistantMessage);
 		if (!extracted) {
@@ -3590,6 +3591,7 @@ export class TurnRecovery {
 						baseUrl: currentModel.baseUrl,
 						signal: rotateAbortController.signal,
 						waitForSibling: rotationsRemaining > 0,
+						credentialId: message.credentialId,
 					},
 				);
 				switchedCredential = rotation.switched;

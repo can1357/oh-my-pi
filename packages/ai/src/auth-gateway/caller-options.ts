@@ -91,6 +91,7 @@ const OPTION_TIERS = {
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",
 	parentSessionId: "server",
+	cursorRole: "server",
 	parentProviderSessionState: "server",
 	forkEffortControls: "server",
 	minimizeEffort: "server",
