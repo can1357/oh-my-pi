@@ -54,7 +54,7 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
-import { createProviderCheck } from "../config/provider-check";
+import { usableProviderRegistrations } from "../config/provider-trial";
 import type { Settings } from "../config/settings";
 import { loadSessionExtensions } from "../extensibility/extensions/session-discovery";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
@@ -168,16 +168,18 @@ export async function loadBrokerExtensionProviders(
 		settings,
 		new EventBus(),
 	);
-	const checkProvider = createProviderCheck();
-	for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
-		try {
-			const takeover = checkProvider(name, config, sourceId);
-			if (takeover) storage?.usage.removeProvider(name);
-			if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
-			if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
-		} catch (error) {
-			logger.warn("Skipping invalid extension provider", { provider: name, path: sourceId, error: String(error) });
+	const sources = new Map<string, string>();
+	for (const { name, config, sourceId } of await usableProviderRegistrations(
+		runtime.pendingProviderRegistrations,
+		settings,
+	)) {
+		const previous = sources.get(name);
+		sources.set(name, sourceId);
+		if (previous !== undefined && previous !== sourceId) {
+			storage?.usage.removeProvider(name);
 		}
+		if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
+		if (config.usage) storage?.usage.setProvider(name, config.usage, config.apiKey);
 	}
 }
 
@@ -227,6 +229,11 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	if (flags.via && !flags.provider) {
 		throw new Error("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)");
 	}
+	if (flags.via && flags.extensions?.length) {
+		throw new Error(
+			"--extension names a file on this machine and cannot be combined with --via; install it on the broker host",
+		);
+	}
 	const settings = await resolveEffectiveSettings();
 	applyUnpausedProviders(settings);
 	await loadBrokerExtensionProviders(settings, flags);
@@ -257,7 +264,7 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	} finally {
 		rl.close();
 	}
-	await runRemoteLogin(providerArg, flags.via, flags.dryRun ?? false);
+	await runRemoteLogin(providerArg, flags.via, flags.dryRun ?? false, flags.noExtensions ?? false);
 }
 
 async function runLocalLogin(rl: readline.Interface, provider: string): Promise<void> {
@@ -274,8 +281,11 @@ async function runLocalLogin(rl: readline.Interface, provider: string): Promise<
 	}
 }
 
-/** SSH must forward the same concrete port the remote OAuth flow advertises to the browser. */
-export function remoteLoginSshArgs(provider: string, via: string): string[] {
+/**
+ * SSH must forward the same concrete port the remote OAuth flow advertises to the browser. The remote host loads its
+ * own extensions unless `noExtensions` is set.
+ */
+export function remoteLoginSshArgs(provider: string, via: string, noExtensions = false): string[] {
 	const policy = authPolicyFor(provider);
 	const callback = policy?.login?.kind === "oauth-code" ? policy.login.callback : undefined;
 	const configurable = callback?.portEnv;
@@ -294,12 +304,12 @@ export function remoteLoginSshArgs(provider: string, via: string): string[] {
 		"-o",
 		"ExitOnForwardFailure=yes",
 		via,
-		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${APP_NAME} auth-broker login ${provider}`,
+		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${APP_NAME} auth-broker login ${provider}${noExtensions ? " --no-extensions" : ""}`,
 	];
 }
 
-async function runRemoteLogin(provider: string, via: string, dryRun: boolean): Promise<void> {
-	const sshArgs = remoteLoginSshArgs(provider, via);
+async function runRemoteLogin(provider: string, via: string, dryRun: boolean, noExtensions: boolean): Promise<void> {
+	const sshArgs = remoteLoginSshArgs(provider, via, noExtensions);
 	if (dryRun) {
 		process.stdout.write(`ssh ${sshArgs.map(a => (a.includes(" ") ? `'${a}'` : a)).join(" ")}\n`);
 		return;

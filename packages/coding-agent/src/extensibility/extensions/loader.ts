@@ -855,7 +855,16 @@ export async function discoverExtensionPaths(
 		}
 	} else {
 		for (const configuredPath of configuredPaths) {
-			await addPaths(await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd)));
+			const root = resolvePath(configuredPath, cwd);
+			let hooks: string[];
+			try {
+				hooks = await discoverHooksInPackageRoot(root);
+			} catch (err) {
+				if (!options.skipInvalid) throw err;
+				logger.warn("Skipping unreadable extension hooks", { path: root, error: String(err) });
+				continue;
+			}
+			await addPaths(hooks);
 		}
 	}
 

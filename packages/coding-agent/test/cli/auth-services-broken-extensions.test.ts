@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
-import { getAgentDir, getPluginsDir, getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getPluginsDir, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests } from "@oh-my-pi/pi-utils/dirs";
 import { runAuthBrokerCommand } from "../../src/cli/auth-broker-cli";
 import { gatewayRoutableModels } from "../../src/cli/auth-gateway-cli";
@@ -171,6 +172,12 @@ test.each([
 	],
 	["thinking that is null", "acme-invalid", `${ACME}, models: [{ id: "chat", thinking: null }]`],
 	["a provider baseUrl that is no string", "anthropic", `baseUrl: 5`],
+	["a false baseUrl over a bundled provider", "openrouter", `baseUrl: false, headers: { "x-team": "a" }`],
+	[
+		"a model pair whose input is no list",
+		"acme-invalid",
+		`${ACME}, models: [{ id: "chat", input: { text: true } }, { id: "chat-thinking", input: { text: true } }]`,
+	],
 ])("the gateway serves the rest beside a provider with %s", async (_label, name, fields) => {
 	const config = `{ ${fields}, stream: () => { throw new Error("the skipped provider served a request"); } }`;
 	const invalid = await writeExtension(dir.join("invalid.ts"), name, config);
@@ -224,6 +231,48 @@ async function takeoverLogins(calls: string[][]): Promise<{ broker?: string; gat
 	}
 }
 
+test.each([
+	["before", 0],
+	["after", 1],
+])("both services skip a bad rule on an endpoint type registered %s a provider of that type", async (_label, index) => {
+	const typed = await writeExtension(
+		dir.join("typed.ts"),
+		PROVIDER,
+		`{ baseUrl: "http://127.0.0.1:9/v1", type: "vllm", apiKey: "sk-acme", models: [{ id: "chat" }], ${LOGIN("Typed")} }`,
+	);
+	const bad = await writeExtension(
+		dir.join("bad.ts"),
+		"vllm",
+		`{ ${BAD_PRICES}, ${LOGIN("Skipped")}, stream: () => { throw new Error("the skipped provider served a request"); } }`,
+	);
+	const extensions = [typed];
+	extensions.splice(index, 0, bad);
+	const names = () => getOAuthProviders().map(provider => provider.name);
+	try {
+		expect(await gatewayModels(extensions)).toContain(`${PROVIDER}/chat`);
+		expect(getProviderHooks("vllm")).toBeUndefined();
+		expect(names()).not.toContain("Skipped");
+
+		unregisterOAuthProvider(PROVIDER);
+		await brokerLogins(extensions);
+		expect(names()).toContain("Typed");
+		expect(names()).not.toContain("Skipped");
+	} finally {
+		setProviderHooks("vllm", undefined);
+		setRuntimeProviderRule("vllm", undefined);
+		unregisterOAuthProvider("vllm");
+	}
+});
+
+// Creating a symlink needs a privilege on Windows.
+test.skipIf(process.platform === "win32")("both services skip an extension path that is a symlink loop", async () => {
+	const loop = dir.join("loop.ts");
+	await fs.symlink("loop.ts", loop);
+	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
+	expect(await brokerLogins([loop, valid])).toContain(PROVIDER);
+	expect(await gatewayModels([loop, valid])).toContain(MODEL);
+});
+
 const CHAT = `${ACME}, models: [{ id: "chat" }]`;
 
 test.each([
@@ -238,9 +287,9 @@ test.each([
 		"First",
 	],
 	[
-		"models its earlier rule cannot price",
+		"valid models that follow a skipped rule of the same extension",
 		[[`${BAD_PRICES}, ${LOGIN("First")}`, `${CHAT}, ${LOGIN("Second")}`]],
-		"First",
+		"Second",
 	],
 	[
 		"a valid takeover from a provider with such a rule",
@@ -321,6 +370,25 @@ test("a session registers a provider whose rule both services skip", async () =>
 		setRuntimeProviderRule("anthropic", undefined);
 		unregisterOAuthProvider("anthropic");
 		storage.close();
+	}
+});
+
+test.each([
+	["null", "null"],
+	["no list of disabled plugins", `{ "disabled": true }`],
+])("both auth services ignore project plugin overrides that hold %s", async (_label, overrides) => {
+	await installGoodAndBad();
+	await writeExtension(path.join(getPluginsDir(), "node_modules", "bad", "ext.ts"), "acme-other", VALID_CONFIG);
+	const project = getProjectDir();
+	try {
+		setProjectDir(dir.path());
+		await Bun.write(dir.join(".omp", "plugin-overrides.json"), overrides);
+		clearClaudePluginRootsCache();
+		expect(await brokerLogins()).toContain(PROVIDER);
+		expect(await gatewayModels()).toContain(MODEL);
+	} finally {
+		setProjectDir(project);
+		unregisterOAuthProvider("acme-other");
 	}
 });
 

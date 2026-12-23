@@ -42,6 +42,7 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { getConfigRootDir, getProjectDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
+import { dropRegistrations } from "../config/provider-trial";
 import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -404,7 +405,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// a client-requested `model` field into a pi-ai `Model<Api>` before dispatch;
 	// `listModels` powers `/v1/models`. `settings` carries `disabledProviders`, so
 	// discovery skips disabled providers too.
-	const registry = await createGatewayModelRegistry(storage, settings, flags);
+	let registry = await createGatewayModelRegistry(storage, settings, flags);
 	let index = indexModelsByRequestId([], new Set());
 	// Rebuild the served catalog (a `registry.refresh()` pass, then re-index
 	// against the current credential set). Credential-triggered rebuilds force
@@ -421,7 +422,20 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			cfgModelProviderOrder.get(settings),
 		);
 	});
-	await rebuildCatalog();
+	try {
+		await rebuildCatalog();
+	} catch (error) {
+		// Each extension provider passed its trial, but one can still break on models cached or listed for a stored account.
+		const registrations = registry.runtimeRegistrations;
+		if (registrations.length === 0) throw error;
+		logger.warn("auth-gateway cannot build its catalog with the extension providers; serving without them", {
+			providers: registrations.map(({ name, sourceId }) => `${name} (${sourceId})`),
+			error: String(error),
+		});
+		dropRegistrations(registrations, storage);
+		registry = await createGatewayModelRegistry(storage, settings, { noExtensions: true });
+		await rebuildCatalog();
+	}
 
 	const handle = startAuthGateway({
 		storage,

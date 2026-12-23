@@ -10,13 +10,7 @@ import {
 import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
-import {
-	applyModelPatch,
-	authoredPatchCompat,
-	type ModelPatch,
-	mergeCompat,
-	mergeRemoteCompactionConfig,
-} from "./model-patch";
+import { authoredPatchCompat, type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
 import { parseModelString } from "./model-selector";
 import { matchesModelOverrideKey } from "./models-config";
 import type { ModelOverride, ProviderAuthMode } from "./models-config-schema";
@@ -207,22 +201,6 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 	if (resolvedModel.contextWindow !== undefined) built.contextWindow = resolvedModel.contextWindow;
 	if (resolvedModel.maxTokens !== undefined) built.maxTokens = resolvedModel.maxTokens;
 	return built;
-}
-
-/** `existing` redefined by a custom model of the same provider and id. */
-export function replaceModelDefinition(existing: Model<Api>, custom: CustomModelOverlay): Model<Api> {
-	return applyModelPatch(
-		{
-			...existing,
-			id: custom.id,
-			provider: custom.provider,
-			providerType: custom.providerType ?? existing.providerType,
-			api: custom.api,
-			baseUrl: custom.baseUrl,
-		},
-		custom,
-		"replace",
-	);
 }
 
 export function normalizeSuppressedSelector(

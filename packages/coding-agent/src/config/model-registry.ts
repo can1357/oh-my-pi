@@ -122,7 +122,6 @@ import {
 	mergeAuthHeaderSources,
 	normalizeSuppressedSelector,
 	resolveModelOverrideWithAliases,
-	replaceModelDefinition,
 } from "./custom-models";
 import {
 	createConfigHeaderResolver,
@@ -1064,6 +1063,11 @@ export class ModelRegistry {
 	 */
 	mirrorInputs(): ModelRegistryMirrorInputs {
 		return this.#mirrorInputs;
+	}
+
+	/** Every live runtime registration, in order. */
+	get runtimeRegistrations(): readonly ModelRegistryRegisterChange[] {
+		return this.#runtimeRegistrations;
 	}
 
 	/** Database shared by model discovery and request-time thinking capability probes. */
@@ -2669,7 +2673,18 @@ export class ModelRegistry {
 			// Same-id custom definitions replace bundled transport behavior, so the
 			// patch is applied with the `replace` transport policy.
 			const model = existingModel
-				? replaceModelDefinition(existingModel, customModel)
+				? applyModelPatch(
+						{
+							...existingModel,
+							id: customModel.id,
+							provider: customModel.provider,
+							providerType: customModel.providerType ?? existingModel.providerType,
+							api: customModel.api,
+							baseUrl: customModel.baseUrl,
+						},
+						customModel,
+						"replace",
+					)
 				: finalizeCustomModel(customModel, { useDefaults: true });
 			const override = this.#providerOverrides.get(model.provider);
 			// Custom composition already resolved headers and metadata. Reapply only
@@ -6717,10 +6732,7 @@ export interface ProviderDiscoveryContext {
 }
 
 /** The config's rules as one directive record, without the optional directives this build does not know. */
-export function ruleDirectives(
-	provider: string,
-	config: ProviderConfigInput,
-): Readonly<Record<string, unknown>> | undefined {
+function ruleDirectives(provider: string, config: ProviderConfigInput): Readonly<Record<string, unknown>> | undefined {
 	if (!config.optionalRules) return config.rules;
 	const directives: Record<string, unknown> = {};
 	for (const name in config.optionalRules) {

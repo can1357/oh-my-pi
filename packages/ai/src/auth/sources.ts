@@ -364,9 +364,9 @@ export class CredentialSources {
 	/** List `lender`'s source once at a time; a failed listing keeps the logins it lent before. */
 	#list(lender: Lender): Promise<void> {
 		lender.listing ??= (async () => {
-			let listed: SourcedCredential[];
 			try {
-				listed = await lender.source.list(lender.abort.signal);
+				const listed = await lender.source.list(lender.abort.signal);
+				if (this.#lenders.get(lender.provider) === lender && this.#merge(lender, listed)) this.#emit();
 			} catch (error) {
 				if (!lender.abort.signal.aborted) {
 					logger.warn("Credential source listing failed; keeping the logins it lent", {
@@ -374,9 +374,7 @@ export class CredentialSources {
 						error: String(error),
 					});
 				}
-				return;
 			}
-			if (this.#lenders.get(lender.provider) === lender && this.#merge(lender, listed)) this.#emit();
 		})().finally(() => {
 			lender.listing = undefined;
 		});

@@ -1,3 +1,4 @@
+import { CredentialSources } from "../src/auth/sources";
 import { describe, expect, test } from "bun:test";
 import { withEnv } from "./helpers";
 import { diskAuthFixture } from "./helpers/uai1";
@@ -118,4 +119,19 @@ describe("AuthStorage config-override apiKey", () => {
 			expect(fixture.auth.keys.describe("anthropic")).toBe("config override (models.yml)");
 		});
 	});
+});
+
+test.each([
+	["is no list", async () => 5 as never],
+	["holds a null entry", async () => [null as never]],
+	["holds a null credential", async () => [{ key: "a", credential: null as never }]],
+])("a credential source whose listing %s lends nothing and rejects nothing", async (_label, list) => {
+	const sources = new CredentialSources();
+	try {
+		sources.set("acme-lent", { list, fetch: async () => null });
+		await sources.sync();
+		expect(sources.active("acme-lent")).toEqual([]);
+	} finally {
+		sources.close();
+	}
 });
