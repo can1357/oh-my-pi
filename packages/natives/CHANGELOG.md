@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Computer Use screenshots failing to negotiate a video format on Wayland compositors that require a linear DMA-BUF modifier, including Niri.
+
 ## [19.8.10] - 2026-12-22
 
 ### Fixed

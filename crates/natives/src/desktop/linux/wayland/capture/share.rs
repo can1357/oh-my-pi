@@ -190,15 +190,13 @@ unsafe extern "C" fn on_state_changed(
 }
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const SpaPod) {
-	if id != pipewire::SPA_PARAM_FORMAT || param.is_null() {
+	if id != pipewire::SPA_PARAM_FORMAT {
 		return;
 	}
 	// SAFETY: as in `on_state_changed`.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
-	// SAFETY: PipeWire passes a valid POD for the duration of the call.
-	if let Some(format) = pipewire::parse_video_format(unsafe { pipewire::pod_bytes(param) }) {
-		listener.format = Some(format);
-	}
+	// SAFETY: a non-null format POD is valid for the duration of this callback.
+	listener.format = unsafe { pipewire::negotiated_format(param) };
 }
 
 unsafe extern "C" fn on_remove_buffer(data: *mut c_void, buffer: *mut pipewire::Buffer) {
@@ -323,7 +321,7 @@ impl Feed for PipeWireFeed {
 			(None, _) => Err(DesktopError::capture_failed("PipeWire negotiated an empty frame")),
 			(Some(_), None) => Err(DesktopError::capture_failed("PipeWire frame has no data plane")),
 			(Some(format), Some(plane)) => plane
-				.with_memory(|bytes| rgba_from_buffer(format, plane.chunk, bytes))
+				.with_memory(format, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
 				.unwrap_or_else(|| {
 					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
 				})
