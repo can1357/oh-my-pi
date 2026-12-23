@@ -7,6 +7,7 @@ import {
 	renderMarkdownFrame,
 	takeExtensionLinks,
 } from "../../src/text/markdown";
+import { stripEscapes } from "../../src/text/ansi";
 import { setMarkdownLook } from "../../src/text/markdown/look";
 import { setJamoWidth, visibleWidth } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
@@ -208,6 +209,14 @@ describe("styles", () => {
 		// `l (https://x) ` is 14 cells; the chip's glyph and no-break space come before the hash.
 		expect([row[16]!.fg, row[27]!.fg]).toEqual([link, cells("`abcdefg`")[0]![0]!.fg]);
 		expect(link).not.toBe(row[27]!.fg);
+	});
+
+	it("keeps the punctuation of marks and literals out of the Markdown", () => {
+		const source = "*Use* #a._b_.c or `#a._b_.c`";
+		for (const options of [{ marks: [{ t: "#a._b_.c", s: "accent" }] }, { literals: ["#a._b_.c"] }]) {
+			const row = renderMarkdownFrame(source, 60, { theme, ...options }).rows[0]!;
+			expect(stripEscapes(row).trimEnd()).toBe("Use #a._b_.c or #a._b_.c");
+		}
 	});
 
 	it("strikes GFM `~~` spans, paints hex swatches, marks and the prose style", () => {

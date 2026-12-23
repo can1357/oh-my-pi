@@ -26,10 +26,20 @@ function env(obfuscator?: SecretObfuscator): MessageFaceEnv {
 	return {
 		expanded: () => true,
 		activityVisible: () => true,
+		advisorCollapsedLines: () => 0,
 		renderer: () => undefined,
-		obfuscator: () => obfuscator,
+		onRenderError: () => {},
+		imageLinks: () => undefined,
+		audioFile: () => undefined,
+		skillPath: () => undefined,
+		actions: () => false,
+		hour12: () => undefined,
+		promptZones: () => false,
+		magicKeywords: () => [],
+		onUserAction: () => {},
 		tangents: { focused: () => undefined, act: () => {}, copy: copied },
-	} as Partial<MessageFaceEnv> as MessageFaceEnv;
+		obfuscator: () => obfuscator,
+	};
 }
 
 interface Shown {
@@ -90,21 +100,23 @@ const custom = (customType: string, extra: object = {}): object => ({
 	...extra,
 });
 
-const SURFACES: Readonly<Record<string, (obfuscator?: SecretObfuscator) => Shown>> = {
-	"a branch summary": secret => face({ role: "branchSummary", summary: TEXT, fromId: "a" }, secret),
-	"a compaction summary": secret => face({ role: "compactionSummary", summary: TEXT, tokensBefore: 10 }, secret),
-	"a handoff": secret => face(custom("handoff"), secret),
-	"a subagent's shared context": secret =>
-		show(() => <SharedContextBlock context={TEXT} expanded={() => true} obfuscator={() => secret} />),
-	"a guest's prompt": secret => face(custom("collab-prompt", { details: { from: "ana" } }), secret),
-	"a custom message card": secret => face(custom("note"), secret),
-	"a hook message card": secret => face(custom("note", { role: "hookMessage" }), secret),
-	"a message from another agent": secret =>
-		face(custom("irc:incoming", { details: { from: "Ana", message: TEXT } }), secret),
-	"a parent's message": secret =>
-		face({ role: "user", content: TEXT, parentIrc: { from: "Main", body: TEXT } }, secret),
-	"a tangent's report": secret =>
-		face(custom(TAN_RESULT_MESSAGE_TYPE, { details: { agentId: "Tan", report: TEXT } }), secret),
+const SURFACES: Readonly<Record<string, (obfuscator?: SecretObfuscator, text?: string) => Shown>> = {
+	"a branch summary": (secret, text = TEXT) => face({ role: "branchSummary", summary: text, fromId: "a" }, secret),
+	"a compaction summary": (secret, text = TEXT) =>
+		face({ role: "compactionSummary", summary: text, tokensBefore: 10 }, secret),
+	"a handoff": (secret, text = TEXT) => face(custom("handoff", { content: text }), secret),
+	"a subagent's shared context": (secret, text = TEXT) =>
+		show(() => <SharedContextBlock context={text} expanded={() => true} obfuscator={() => secret} />),
+	"a guest's prompt": (secret, text = TEXT) =>
+		face(custom("collab-prompt", { content: text, details: { from: "ana" } }), secret),
+	"a custom message card": (secret, text = TEXT) => face(custom("note", { content: text }), secret),
+	"a hook message card": (secret, text = TEXT) => face(custom("note", { content: text, role: "hookMessage" }), secret),
+	"a message from another agent": (secret, text = TEXT) =>
+		face(custom("irc:incoming", { details: { from: "Ana", message: text } }), secret),
+	"a parent's message": (secret, text = TEXT) =>
+		face({ role: "user", content: text, parentIrc: { from: "Main", body: text } }, secret),
+	"a tangent's report": (secret, text = TEXT) =>
+		face(custom(TAN_RESULT_MESSAGE_TYPE, { details: { agentId: "Tan", report: text } }), secret),
 };
 
 /** Drawn as the message's source lines in a terminal, or not at all: only Tern renders its Markdown. */
@@ -133,6 +145,24 @@ describe("secret placeholders in the transcript", () => {
 			const { markdown, marks, terminal } = render();
 			expect(marks).toHaveLength(1);
 			for (const text of [markdown, terminal]) expect(text).not.toMatch(/staging/i);
+		});
+	}
+
+	const punctuated = new SecretObfuscator([], "K".repeat(43));
+	const PUNCTUATED = punctuated.registerNamedSecret("prod._api_", VALUE);
+	for (const [name, render] of Object.entries(SURFACES)) {
+		it(`keep Markdown punctuation of a secret's name in ${name}`, () => {
+			const { markdown, terminal } = render(punctuated, `Use ${PUNCTUATED}, *then* \`run ${PUNCTUATED}\`.`);
+			expect(markdown.split("#prod._api_")).toHaveLength(3);
+			if (name === "a tangent's report") return;
+			expect(terminal.split("#prod._api_")).toHaveLength(3);
+			if (!PLAIN_IN_TERMINAL[name]) expect(terminal).not.toContain("*then*");
+		});
+
+		it(`leave math that only resembles a secret as math in ${name}`, () => {
+			const { markdown, marks } = render(secrets, `In $$2026$$, ${TOKEN}`);
+			expect(markdown).toContain("In $$2026$$, ");
+			expect(marks).toHaveLength(1);
 		});
 	}
 

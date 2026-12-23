@@ -80,8 +80,10 @@ export interface MarkdownOptions {
 	 * extension link marker (`./links`) the host takes out of the rows.
 	 */
 	readonly linkSchemes?: readonly string[];
-	/** Literal runs drawn as these spans wherever they occur in prose. */
+	/** Literal runs drawn as these spans wherever they occur in prose. Their punctuation is not Markdown. */
 	readonly marks?: readonly TspSpan[];
+	/** Further runs whose punctuation is not Markdown: labels the caller styled itself. */
+	readonly literals?: readonly string[];
 	/**
 	 * The source is a prefix of a document still arriving: an open link or
 	 * math span in the last block renders closed, and the row being written
@@ -1502,6 +1504,13 @@ function withHostLook(options: MarkdownOptions): MarkdownOptions {
 	};
 }
 
+const MARKDOWN_PUNCTUATION = /[\\`*_~[\]<>|&$]/g;
+/** One-cell private-use stand-ins for {@link MARKDOWN_PUNCTUATION}: the ASCII code above this base. */
+const STAND_IN_BASE = 0xe000;
+const STAND_INS = /[\ue024-\ue07e]/g;
+const standIn = (char: string): string => String.fromCharCode(STAND_IN_BASE + char.charCodeAt(0));
+const standsFor = (char: string): string => String.fromCharCode(char.charCodeAt(0) - STAND_IN_BASE);
+
 /**
  * Rows of `source` at `width` and the stable prefix among them: the rows of
  * every block before the last one being written (and the blank row after
@@ -1509,7 +1518,23 @@ function withHostLook(options: MarkdownOptions): MarkdownOptions {
  * is a fenced code block ({@link streamingFence}). With `stream` off nothing is
  * stable: the caller owns the whole document.
  */
-export function renderMarkdownFrame(source: string, width: number, given: MarkdownOptions): MarkdownFrame {
+export function renderMarkdownFrame(source: string, width: number, options: MarkdownOptions): MarkdownFrame {
+	const { marks, literals } = options;
+	if (!marks?.length && !literals?.length) return renderFrame(source, width, options);
+	let guarded = source;
+	const guard = (label: string): string => {
+		const safe = label.replace(MARKDOWN_PUNCTUATION, standIn);
+		if (safe !== label) guarded = guarded.replaceAll(label, safe);
+		return safe;
+	};
+	literals?.forEach(guard);
+	const safeMarks = marks?.map(mark => ({ ...mark, t: guard(mark.t) }));
+	if (guarded === source) return renderFrame(source, width, options);
+	const { rows, stable } = renderFrame(guarded, width, { ...options, marks: safeMarks });
+	return { rows: rows.map(row => row.replace(STAND_INS, standsFor)), stable };
+}
+
+function renderFrame(source: string, width: number, given: MarkdownOptions): MarkdownFrame {
 	if (!source.trim()) return { rows: [], stable: 0 };
 	const options = withHostLook(given);
 	const stream = options.stream ?? false;

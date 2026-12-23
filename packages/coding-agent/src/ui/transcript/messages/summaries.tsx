@@ -17,7 +17,7 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { compactionLabel, compactionSummaryLabel } from "../../../session/compaction/labels";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { cardExpansion } from "../expansion";
-import { providerDisplayText, providerMarkdown } from "../provider-text";
+import { providerMarkdown } from "../provider-text";
 import { Notice } from "./notices";
 
 /** What a summary divider shows in a text terminal. */
@@ -29,6 +29,8 @@ export interface SummaryTerm {
 	readonly warning?: boolean;
 	/** The expanded detail, as Markdown, its secrets as their labels. */
 	readonly detail: string;
+	/** The labels in `detail`. */
+	readonly marks?: readonly TspSpan[];
 }
 
 /** A collapsible history-collapse summary. */
@@ -123,11 +125,10 @@ export function CompactionSummaryBlock(props: {
 			head={head}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
-			term={() => ({
-				label: name() + tokenSuffix,
-				warning: !!message.warning,
-				detail: providerDisplayText(compactionDetail(message, frames), props.obfuscator?.()),
-			})}
+			term={() => {
+				const { text, marks } = providerMarkdown(compactionDetail(message, frames), props.obfuscator?.());
+				return { label: name() + tokenSuffix, warning: !!message.warning, detail: text ?? "", marks };
+			}}
 		>
 			<text propKey="caption" role="omp.compaction.caption" spans={[{ t: caption, s: "dim" }]} />
 			{message.warning && <Notice tone="warning" nodeKey="warning" message={message.warning} />}
@@ -168,7 +169,7 @@ export function HandoffSummaryBlock(props: {
 			head={() => [{ t: label(), s: "muted" }]}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
-			term={() => ({ label: label(), detail: shown.text ?? "" })}
+			term={() => ({ label: label(), detail: shown.text ?? "", marks: shown.marks })}
 		>
 			<md {...shown} />
 		</SummaryDivider>
@@ -190,7 +191,7 @@ export function SharedContextBlock(props: {
 			role="omp.task.context"
 			head={[{ t: "Shared context", s: "muted" }]}
 			expanded={props.expanded}
-			term={{ glyph: "icon.context", label: "shared context", detail: shown.text ?? "" }}
+			term={{ glyph: "icon.context", label: "shared context", detail: shown.text ?? "", marks: shown.marks }}
 		>
 			<md {...shown} />
 		</SummaryDivider>
@@ -211,7 +212,7 @@ export function BranchSummaryBlock(props: {
 			head={[{ t: "Branch summarized", s: "muted" }]}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
-			term={{ glyph: "icon.branch", label: "branch", detail: shown.text ?? "" }}
+			term={{ glyph: "icon.branch", label: "branch", detail: shown.text ?? "", marks: shown.marks }}
 		>
 			<md {...shown} />
 		</SummaryDivider>

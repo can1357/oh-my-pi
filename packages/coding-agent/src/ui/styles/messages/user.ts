@@ -93,6 +93,7 @@ export function bubbleMarkdown(
 		paddingX: padding,
 		paddingY: padding,
 		textStyle: options.synthetic ? "dim" : "userMessageText",
+		literals: options.chips?.map(chip => chip.t),
 	}).rows;
 }
 
