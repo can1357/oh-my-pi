@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed sessions getting stuck on HTTP 500 behind Anthropic-compatible proxies that check signed turns, after a reply quoted a reasoning tag or an edit header ([#23978](https://github.com/can1357/oh-my-pi/issues/23978)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

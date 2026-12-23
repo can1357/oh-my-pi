@@ -9,6 +9,10 @@
  * is taken back out of what the model copies into call arguments and visible
  * text. Stored history is never touched.
  *
+ * A signed Anthropic Messages turn is the exception: a host may bind the
+ * signature to the turn's text, so that text is replayed as the model wrote it.
+ * What it copied stays defused there ({@link TextContent.restoredMarkup}).
+ *
  * A request is defused once ({@link withDefusedToolMarkup}, or the in-band
  * rewrite through {@link defuseInbandMessages}) and marked
  * `Context.markupDefused`. Tool definitions are not defused: they come from
@@ -22,7 +26,17 @@ import type { MarkupOpener } from "../dialect/markup";
 import { QWEN_XML_MARKUP } from "../dialect/qwen-xml";
 import { THINKING_MARKUP } from "../dialect/thinking";
 import { reachesOfficialEndpoint } from "../providers/anthropic-state";
-import type { Api, AssistantMessage, Context, Message, Model, Tool, ToolCall } from "../types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	RestoredMarkup,
+	TextContent,
+	Tool,
+	ToolCall,
+} from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
 import { transformValue } from "./glyph-codec";
 import { replyCallGrammar, type StreamMarkupHealingPattern } from "./stream-markup-healing";
@@ -173,14 +187,55 @@ function refusedCalls(messages: readonly Message[]): ReadonlySet<string> {
 	return ids;
 }
 
-/** `message` with its text and call arguments defused; itself when nothing changed. */
+/** Whether `message` carries reasoning a host signed, which it may check against the rest of the turn. */
+function isSigned(message: AssistantMessage): boolean {
+	return message.content.some(
+		block =>
+			block.type === "redactedThinking" || (block.type === "thinking" && Boolean(block.thinkingSignature?.trim())),
+	);
+}
+
+/** The spaces `restored` lacks of `written`, the text it was restored from. */
+function spacesTakenOut(written: string, restored: string): RestoredMarkup {
+	const offsets: number[] = [];
+	for (let from = 0, to = 0; from < written.length; from++) {
+		if (written[from] === restored[to]) to++;
+		else offsets.push(to);
+	}
+	return { length: restored.length, offsets };
+}
+
+/** `block`'s text as the model wrote it; defused in full when it was rewritten since what it copied was restored. */
+function writtenText(block: TextContent, defuse: TextMap): string {
+	const { text, restoredMarkup } = block;
+	if (!restoredMarkup) return text;
+	if (restoredMarkup.length !== text.length) return defuse(text);
+	let written = "";
+	let start = 0;
+	for (const offset of restoredMarkup.offsets) {
+		written += text.slice(start, offset) + ZWSP;
+		start = offset;
+	}
+	return written + text.slice(start);
+}
+
+/**
+ * `message` with its text and call arguments defused; itself when nothing changed. `target` is the
+ * model a native request replays it to: the text of a turn signed for its API stays as written.
+ */
 function defuseMessage(
 	message: Message,
 	defusers: RequestDefusers,
 	editTools: ReadonlySet<string>,
 	refused: ReadonlySet<string>,
+	target?: Model<Api>,
 ): Message {
 	if (message.role === "toolResult" && refused.has(message.toolCallId)) return message;
+	const signed =
+		target?.api === "anthropic-messages" &&
+		message.role === "assistant" &&
+		message.api === target.api &&
+		isSigned(message);
 	const map =
 		message.role === "toolResult" && editTools.has(message.toolName)
 			? defusers.editResults.defuse
@@ -193,7 +248,7 @@ function defuseMessage(
 		let changed = false;
 		const content = message.content.map(block => {
 			if (block.type === "text") {
-				const text = map(block.text);
+				const text = signed ? writtenText(block, map) : map(block.text);
 				if (text === block.text) return block;
 				changed = true;
 				return { ...block, text };
@@ -280,6 +335,7 @@ export function restoreToolMarkup<T>(
 /**
  * Restore `message`'s visible text, so nothing defused is stored or shown. Only
  * once every recovery that reads that text has run: restored markup is live again.
+ * A signed Anthropic Messages reply records what was restored, to be replayed as written.
  */
 export function restoreReplyText(
 	message: AssistantMessage,
@@ -290,8 +346,12 @@ export function restoreReplyText(
 ): void {
 	const restore = defusersFor(model, dialect, editPayload)?.content.restore;
 	if (!restore) return;
+	const signed = !dialect && model.api === "anthropic-messages" && isSigned(message);
 	for (const block of message.content) {
-		if (block.type === "text") block.text = restore(block.text);
+		if (block.type !== "text") continue;
+		const written = block.text;
+		block.text = restore(written);
+		if (signed && block.text !== written) block.restoredMarkup = spacesTakenOut(written, block.text);
 	}
 }
 
@@ -342,7 +402,9 @@ function defuseRequest(model: Model<Api>, context: Context): DefusedRequest {
 	if (!defusers) return { wire: context, editTools };
 	const systemPrompt = context.systemPrompt && mapChanged(context.systemPrompt, defusers.instructions.defuse);
 	const refused = refusedCalls(context.messages);
-	const messages = mapChanged(context.messages, message => defuseMessage(message, defusers, editTools, refused));
+	const messages = mapChanged(context.messages, message =>
+		defuseMessage(message, defusers, editTools, refused, model),
+	);
 	// Shown nothing defused, the model can copy nothing that needs restoring.
 	if (systemPrompt === context.systemPrompt && messages === context.messages) {
 		return { wire: { ...context, markupDefused: true }, editTools };

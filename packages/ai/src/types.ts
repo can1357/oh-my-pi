@@ -1214,6 +1214,21 @@ export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
+	/**
+	 * Where `text` of a signed Anthropic Messages turn differs from what the model
+	 * wrote: it copied defused markup, which is stored restored
+	 * (`utils/tool-markup-defuse.ts`). Replay puts the spaces back, so the turn's
+	 * signature still covers its text. Never sent to a provider.
+	 */
+	restoredMarkup?: RestoredMarkup;
+}
+
+/** The zero-width spaces taken out of a {@link TextContent.text}. */
+export interface RestoredMarkup {
+	/** Length of the text they were taken out of; any other length means the text was rewritten since. */
+	length: number;
+	/** Ascending offsets into that text, one per space. */
+	offsets: number[];
 }
 
 export interface ThinkingContent {
