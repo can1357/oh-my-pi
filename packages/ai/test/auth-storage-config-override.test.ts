@@ -1,6 +1,8 @@
+import { CredentialSources } from "../src/auth/sources";
 import { describe, expect, test } from "bun:test";
 import { withEnv } from "./helpers";
-import { diskAuthFixture } from "./helpers/uai1";
+import { SqliteAuthCredentialStore } from "../src/auth-storage";
+import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
 
 const SUPPRESS_ANTHROPIC_ENV = {
 	ANTHROPIC_API_KEY: undefined,
@@ -118,4 +120,71 @@ describe("AuthStorage config-override apiKey", () => {
 			expect(fixture.auth.keys.describe("anthropic")).toBe("config override (models.yml)");
 		});
 	});
+});
+
+test.each([
+	["is no list", async () => 5 as never],
+	["holds a null entry", async () => [null as never]],
+	["holds a null credential", async () => [{ key: "a", credential: null as never }]],
+])("a credential source whose listing %s lends nothing and rejects nothing", async (_label, list) => {
+	const sources = new CredentialSources();
+	try {
+		sources.set("acme-lent", { list, fetch: async () => null });
+		await sources.sync();
+		expect(sources.active("acme-lent")).toEqual([]);
+	} finally {
+		sources.close();
+	}
+});
+
+test("a login listed before a malformed entry is lent once the source lists it again", async () => {
+	const valid = { key: "a", credential: { access: "token-a", expires: Date.now() + 3_600_000 } };
+	let listing = [valid, null as never];
+	const sources = new CredentialSources();
+	let changes = 0;
+	try {
+		sources.onChange(() => changes++);
+		sources.set("acme-lent", { list: async () => listing, fetch: async () => null });
+		await sources.sync();
+		expect(sources.active("acme-lent")).toEqual([]);
+		expect(changes).toBe(0);
+		listing = [valid];
+		await sources.sync();
+		expect(sources.active("acme-lent")).toHaveLength(1);
+		expect(changes).toBe(1);
+	} finally {
+		sources.close();
+	}
+});
+
+describe("a credential source that lists a malformed login", () => {
+	const fixture = diskAuthFixture();
+
+	test.each(["access", "accountId", "email", "orgId", "projectId"])(
+		"with a numeric %s lends its other logins and leaves other providers' login changes working",
+		async field => {
+			const expires = Date.now() + 3_600_000;
+			fixture.auth.credentials.setSource("acme-lent", {
+				list: async () => [
+					{ key: "bad", credential: { access: "token-bad", expires, [field]: 5 } },
+					{ key: "good", credential: { access: "token-good", expires } },
+				],
+				fetch: async () => null,
+			});
+			const otherProcess = await SqliteAuthCredentialStore.open(fixture.dbPath);
+			try {
+				await otherProcess.upsertAuthCredential("anthropic", oauthCredential("added"));
+			} finally {
+				otherProcess.close();
+			}
+			await fixture.auth.credentials.revalidate();
+			const held = fixture.auth.credentials.snapshot().credentials;
+			expect(
+				Object.fromEntries(
+					held.map(({ provider, credential }) => [provider, credential.type === "oauth" && credential.access]),
+				),
+			).toEqual({ anthropic: "access-added", "acme-lent": "token-good" });
+			expect(held).toHaveLength(2);
+		},
+	);
 });
