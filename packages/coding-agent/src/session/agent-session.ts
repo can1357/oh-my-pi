@@ -1836,7 +1836,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Resolvers woken when the in-flight bracket drains or is reset (see {@link #waitOutAgentStartedRuns}). */
 	readonly #inFlightDrainWaiters = new Set<() => void>();
 	/**
-	 * Brackets owned by a client-submitted prompt (`#prompt`) only: claimed
+	 * Brackets owned by a client-submitted prompt (`#prompt`, or a custom prompt with
+	 * `clientPrompt`) only: claimed
 	 * synchronously at submission, before any dispatch preprocessing await, and
 	 * released when the dispatched turn settles. Autonomous in-flight runs —
 	 * IRC wakes (`#wakeForIrc`), idle yield injections, scheduler continuations,
@@ -2057,11 +2058,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Parks a prompt that asked for a turn of its own while only agent-started work streams (an
 	 * IRC wake, a background delivery, a continuation), so it takes the next turn instead of
 	 * failing busy. Returns at once while another client prompt is in flight: that stays busy.
-	 * `ownClientPrompts` is how many in-flight client prompts are the caller's own (prompt()
-	 * counts itself; a custom prompt does not).
+	 * The caller is itself a client prompt and holds one claim ({@link #claimClientPrompt}).
 	 */
-	async #waitOutAgentStartedRuns(ownClientPrompts = 1): Promise<void> {
-		while (this.isStreaming && this.#clientPromptInFlightCount <= ownClientPrompts && !this.#isDisposed) {
+	async #waitOutAgentStartedRuns(): Promise<void> {
+		while (this.isStreaming && this.#clientPromptInFlightCount <= 1 && !this.#isDisposed) {
 			// Agent activity outside any in-flight bracket has no drain to wake on.
 			if (this.#promptInFlightCount === 0) {
 				await this.agent.waitForIdle();
@@ -11277,18 +11277,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// command execution, image normalization, vision-model description — so the
 		// prompt→yield delta includes the whole wait, whatever path the prompt takes.
 		const submittedAt = options?.submittedAt ?? Date.now();
-		// Client-ownership reservation: claimed before the first await so a
-		// steer landing anywhere in dispatch preprocessing (maintenance wait,
-		// command expansion, image normalization) parks instead of being
-		// declined — before this, the claim first appeared in
-		// #promptWithMessage, past those awaits. Released when the dispatched
-		// turn settles (this bracket spans dispatch + run, matching
-		// #promptWithMessage's awaited lifetime) or on every path that never
-		// starts a turn. The epoch guard keeps an aborted prompt's finally
-		// from eating a later prompt's claim after #resetInFlight zeroed the
-		// count.
-		const claimEpoch = this.#inFlightEpoch;
-		this.#clientPromptInFlightCount++;
+		const releaseClientPrompt = this.#claimClientPrompt();
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -11310,19 +11299,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (followUps?.held) this.#reportDroppedPrompt(text, options, followUps);
 			throw error;
 		} finally {
-			if (claimEpoch === this.#inFlightEpoch) {
-				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
-				// Dropped after the settle wake inside #endInFlight (this
-				// frame settles after #promptWithMessage returns): wake the
-				// parked steers again so they re-check against zero and
-				// refuse (keeping their content) instead of admitting after
-				// settle, mirroring #resetInFlight's wake.
-				if (this.#clientPromptInFlightCount === 0) {
-					this.#clientRunClaimed = false;
-					this.#wakeDispatchLiveWaiters();
-				}
-			}
+			releaseClientPrompt();
 		}
+	}
+
+	/**
+	 * Client-ownership reservation for a client-submitted prompt: claimed before its first await so a
+	 * steer landing anywhere in dispatch preprocessing (maintenance wait, command expansion, image
+	 * normalization) parks instead of being declined. The caller releases it once the dispatched turn
+	 * settles (its bracket spans dispatch + run, matching #promptWithMessage's awaited lifetime) or on
+	 * every path that never starts a turn. The epoch guard keeps an aborted prompt's release from
+	 * eating a later prompt's claim after #resetInFlight zeroed the count.
+	 */
+	#claimClientPrompt(): () => void {
+		const claimEpoch = this.#inFlightEpoch;
+		this.#clientPromptInFlightCount++;
+		return () => {
+			if (claimEpoch !== this.#inFlightEpoch) return;
+			this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
+			// Dropped after the settle wake inside #endInFlight (the caller's
+			// frame settles after #promptWithMessage returns): wake the
+			// parked steers again so they re-check against zero and
+			// refuse (keeping their content) instead of admitting after
+			// settle, mirroring #resetInFlight's wake.
+			if (this.#clientPromptInFlightCount === 0) {
+				this.#clientRunClaimed = false;
+				this.#wakeDispatchLiveWaiters();
+			}
+		};
 	}
 
 	/** Recognize explicit user shortcuts without granting permissions to strings inside a collapsed paste. */
@@ -11792,9 +11796,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
-			/** With no `streamingBehavior`, a run the agent started on its own (an IRC wake, a background
-			 *  delivery, a continuation) does not make this prompt busy: it takes the next turn, as prompt() does. */
-			waitOutAgentStartedRuns?: boolean;
+			/** A client sent this prompt, so its turn is client work, as prompt()'s is: a later prompt with no
+			 *  `streamingBehavior` fails busy while it runs. With none of its own, it waits out a run the agent
+			 *  started on its own (an IRC wake, a background delivery, a continuation) and takes the next turn. */
+			clientPrompt?: boolean;
 			/** The text is another agent's, not the user's: `@path` mentions in it are not read into context. */
 			skipFileMentions?: boolean;
 		},
@@ -11811,10 +11816,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
-			waitOutAgentStartedRuns?: boolean;
+			clientPrompt?: boolean;
 			skipFileMentions?: boolean;
 		},
 	): Promise<boolean> {
+		const releaseClientPrompt = options?.clientPrompt ? this.#claimClientPrompt() : undefined;
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -11833,6 +11839,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Setup threw before the prompt went live: its follow-ups go back with it.
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			throw error;
+		} finally {
+			releaseClientPrompt?.();
 		}
 	}
 
@@ -11871,18 +11879,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
-					waitOutAgentStartedRuns?: boolean;
+					clientPrompt?: boolean;
 					skipFileMentions?: boolean;
 			  })
 			| undefined,
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
-		const waitsForOwnTurn =
-			options?.waitOutAgentStartedRuns === true && !options.streamingBehavior && !options.queueOnly;
+		const waitsForOwnTurn = options?.clientPrompt === true && !options.streamingBehavior && !options.queueOnly;
 		if (waitsForOwnTurn) {
 			const parkedGeneration = this.#promptGeneration;
-			await this.#waitOutAgentStartedRuns(0);
+			await this.#waitOutAgentStartedRuns();
 			// Same drop as #dispatchPrompt: abort() while parked must not start a turn afterwards.
 			if (this.#promptGeneration !== parkedGeneration) {
 				outcome.sessionClaimed = false;
@@ -11959,7 +11966,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const preparationGeneration = this.#promptGeneration;
 			preparedMessage = await this.#normalizeAgentMessageImages(customMessage);
 			// An agent-started run may have begun during the await above.
-			if (waitsForOwnTurn) await this.#waitOutAgentStartedRuns(0);
+			if (waitsForOwnTurn) await this.#waitOutAgentStartedRuns();
 			// Same drop as #dispatchPrompt: abort() during normalization must not publish
 			// the message or start a turn afterwards.
 			if (this.#promptGeneration !== preparationGeneration || this.#isDisposed) {
@@ -12001,6 +12008,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
+			clientOwned: options?.clientPrompt,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
 		outcome.sessionClaimed = dispatchResult === true;
@@ -12289,7 +12297,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
-			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
+			/** The client prompt's own run ({@link #claimClientPrompt}): its claim admits parked steers. */
 			clientOwned?: boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {

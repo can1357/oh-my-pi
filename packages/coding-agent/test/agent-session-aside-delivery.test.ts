@@ -329,7 +329,7 @@ describe("AgentSession aside delivery", () => {
 		await session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", "PING_FROM_PEER"));
 		await wakeStarted.promise;
 		const parked = session
-			.promptCustomMessage(extAside("PARKED_PROMPT"), { waitOutAgentStartedRuns: true, throwOnDrop: true })
+			.promptCustomMessage(extAside("PARKED_PROMPT"), { clientPrompt: true, throwOnDrop: true })
 			.then(
 				() => "started a turn",
 				(error: unknown) => error,
@@ -401,7 +401,7 @@ describe("AgentSession aside delivery", () => {
 				display: true,
 				attribution: "agent",
 			},
-			{ waitOutAgentStartedRuns: true, throwOnDrop: true },
+			{ clientPrompt: true, throwOnDrop: true },
 		);
 		await started.promise;
 		const wake = session.agent.prompt("AGENT_STARTED");

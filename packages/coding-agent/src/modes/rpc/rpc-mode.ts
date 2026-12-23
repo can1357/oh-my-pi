@@ -2556,7 +2556,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 										onPromptAdmitted,
 										onPromptQueued: queued => promptResults.queued(ticket, queued),
 										throwOnDrop: true,
-										waitOutAgentStartedRuns: true,
+										clientPrompt: true,
 										skipFileMentions: true,
 									},
 								)

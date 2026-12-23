@@ -370,6 +370,30 @@ describe("RPC queued-message editing", () => {
 			expect(JSON.stringify(messages[2])).not.toContain("interruptible wait");
 		}, 30_000);
 
+		test("while its turn runs, a prompt without a streamingBehavior fails busy and a steer still reaches it", async () => {
+			client = createClient("until-steer");
+			await client.start();
+			const turnStarted = Promise.withResolvers<void>();
+			const unsubscribe = client.onEvent(event => {
+				if (event.type === "turn_start") turnStarted.resolve();
+			});
+			try {
+				await client.prompt("check the build", undefined, undefined, supervisor);
+				await withTimeout(turnStarted.promise, 10_000, "The agent-source turn never started streaming");
+			} finally {
+				unsubscribe();
+			}
+			const refused = rejectionOf(client.prompt("too early"));
+			expect(await withTimeout(refused, 5_000, "The second prompt was held instead of refused")).toMatchObject({
+				command: "prompt",
+			});
+			await client.steer("redirect");
+			await client.waitForSettled(10_000);
+			const messages = await client.getMessages();
+			expect(messages.map(message => message.role)).toEqual(["custom", "assistant", "user", "assistant"]);
+			expect(userTexts(messages)).toEqual(turns("redirect"));
+		}, 30_000);
+
 		test("a host abort records an undelivered aside without starting a turn for it", async () => {
 			await startStreamingTurn();
 			await client.prompt("check the build", undefined, "aside", supervisor);
