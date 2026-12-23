@@ -40,6 +40,7 @@ import {
 	realizesServiceTierSetting,
 	serviceTierSettingToTier,
 	supportedModelSpeeds,
+	withRoleFastTier,
 } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "./magic-keywords";
@@ -271,6 +272,12 @@ export class ModelControls {
 	restoreServiceTiers(tiers: ServiceTierByFamily): void {
 		this.#serviceTierByFamily = tiers;
 	}
+
+	/** Replace the per-family tiers, persisted, when they differ (restoring the pre-plan tiers). */
+	setServiceTiers(next: ServiceTierByFamily): void {
+		if (Bun.deepEquals(next, this.#serviceTierByFamily)) return;
+		this.#applyServiceTierByFamily(next);
+	}
 	resolveRoleModel(role: string): Model | undefined {
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
 			.model;
@@ -287,6 +294,8 @@ export class ModelControls {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			/** A role-driven switch: apply `role`'s `modelRoleFast` preference (see {@link applyRoleFastMode}). */
+			applyRoleFast?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
@@ -299,6 +308,7 @@ export class ModelControls {
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
+		if (options?.applyRoleFast) this.applyRoleFastMode(role);
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
 				role,
@@ -361,7 +371,7 @@ export class ModelControls {
 					? PREWALK_MODEL_CHANGE_ROLE
 					: options?.ephemeral
 						? EPHEMERAL_MODEL_CHANGE_ROLE
-						: TEMPORARY_MODEL_CHANGE_ROLE,
+						: (options?.role ?? TEMPORARY_MODEL_CHANGE_ROLE),
 			);
 			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 		}
@@ -452,7 +462,7 @@ export class ModelControls {
 	 * settings. Shared with role cycling and the plan-approval model slider.
 	 */
 	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		await this.setModel(entry.model, entry.role);
+		await this.setModel(entry.model, entry.role, { applyRoleFast: true });
 		if (entry.explicitThinkingLevel && entry.thinkingLevel !== undefined) {
 			this.setThinkingLevel(entry.thinkingLevel);
 		}
@@ -617,7 +627,7 @@ export class ModelControls {
 		const pick = role.model;
 		if (!pick) return undefined;
 		try {
-			await this.setModel(pick, "default");
+			await this.setModel(pick, "default", { applyRoleFast: true });
 			if (role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
 				this.setThinkingLevel(role.thinkingLevel);
 			}
@@ -915,12 +925,17 @@ export class ModelControls {
 		const model = this.#model;
 		if (!model) return false;
 		// A fast-mode SKU sends Fast whatever the tier, so only the endpoint's fallback latch turns it off.
+		if (!anthropicForcesFastMode(model) && !this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
+		return !this.#fastTierLapsed(model);
+	}
+
+	/** Whether requests to `model` lose their fast tier: its family's tier is withheld or Anthropic fast mode fell back. */
+	#fastTierLapsed(model: Model): boolean {
 		if (!anthropicForcesFastMode(model)) {
-			if (!this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
 			const family = serviceTierFamily(model);
-			if (family && this.#withheldTierFamilies.has(family)) return false;
+			if (family && this.#withheldTierFamilies.has(family)) return true;
 		}
-		return !isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model);
+		return isAnthropicFastModeFallbackDisabled(this.#host.providerSessionState, model);
 	}
 
 	/**
@@ -929,6 +944,16 @@ export class ModelControls {
 	 */
 	configuredFastTier(model: Model): FastServiceTier | undefined {
 		return this.#realizedFastTier(model, cfgTiers.get(this.#host.settings));
+	}
+
+	/**
+	 * The fast tier a request to `model` realizes now, as the statusline marks it: the effective tier
+	 * (a provider tier setting such as Fireworks' included) where `model` realizes it, and none while its
+	 * family's tier is withheld or Anthropic fast mode fell back.
+	 */
+	realizedFastTier(model: Model): FastServiceTier | undefined {
+		const tier = this.#realizedFastTier(model, this.#serviceTierByFamily);
+		return tier && !this.#fastTierLapsed(model) ? tier : undefined;
 	}
 
 	#realizedFastTier(model: Model, tiers: ServiceTierByFamily): FastServiceTier | undefined {
@@ -978,25 +1003,41 @@ export class ModelControls {
 		});
 	}
 
-	/** Set one family's tier (or clear it with `undefined`); persists the change. */
-	setServiceTierFamily(family: ServiceTierFamily, tier: ServiceTier | undefined): void {
+	/**
+	 * Set the fast tier of `model`'s family (`undefined` clears it), re-arming `model`'s recorded
+	 * credential refusal of the tier first as `/fast` and `/ultrafast` do. `model` need not be the
+	 * active model (the /models hub steps any row's family). `persist: false` keeps it out of the transcript.
+	 */
+	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined, options?: { persist?: boolean }): void {
+		const family = serviceTierFamily(model);
+		if (!family) return;
+		if (tier) this.#rearmServiceTier(model, tier);
+		this.setServiceTierFamily(family, tier, options);
+	}
+
+	/** Set one family's tier (or clear it with `undefined`); persists the change unless `persist` is false. */
+	setServiceTierFamily(
+		family: ServiceTierFamily,
+		tier: ServiceTier | undefined,
+		options?: { persist?: boolean },
+	): void {
 		this.#withheldTierFamilies.delete(family);
 		if (this.#serviceTierByFamily[family] === tier) return;
 		const next: ServiceTierByFamily = { ...this.#serviceTierByFamily };
 		if (tier) next[family] = tier;
 		else delete next[family];
-		this.#applyServiceTierByFamily(next);
+		this.#applyServiceTierByFamily(next, options?.persist !== false);
 	}
 
-	/** Replace the whole per-family tier map; persists + re-arms Anthropic fast mode. */
-	#applyServiceTierByFamily(next: ServiceTierByFamily): void {
+	/** Replace the whole per-family tier map; persists (unless `persist` is false) + re-arms Anthropic fast mode. */
+	#applyServiceTierByFamily(next: ServiceTierByFamily, persist = true): void {
 		// Re-arming Anthropic priority clears the per-session fast-mode auto-disable
 		// so the next request actually carries `speed: "fast"` again.
 		if (next.anthropic === "priority" && this.#serviceTierByFamily.anthropic !== "priority") {
 			clearAnthropicFastModeFallback(this.#host.providerSessionState);
 		}
 		this.#serviceTierByFamily = next;
-		this.#host.sessionManager.appendServiceTierChange(this.serviceTierEntry());
+		if (persist) this.#host.sessionManager.appendServiceTierChange(this.serviceTierEntry());
 	}
 
 	/**
@@ -1060,6 +1101,34 @@ export class ModelControls {
 	toggleFastMode(): boolean {
 		if (!this.setFastMode(!this.isFastModeEnabled())) return false;
 		return this.isFastModeEnabled();
+	}
+
+	/**
+	 * Apply `role`'s `modelRoleFast` preference to `model`'s service-tier family (the active model by
+	 * default), as a role-driven switch does (see {@link Settings.getRoleSwitchFast}). A later `/fast`
+	 * still wins until the next role switch. Returns whether the tier changed (and was recorded).
+	 */
+	applyRoleFastMode(role: string, model: Model | undefined = this.#model, options?: { persist?: boolean }): boolean {
+		if (!model) return false;
+		const fast = this.#host.settings.getRoleSwitchFast(role);
+		if (fast === undefined) return false;
+		const next = withRoleFastTier(this.#serviceTierByFamily, model, fast);
+		if (next !== this.#serviceTierByFamily) {
+			const family = serviceTierFamily(model);
+			if (!family) return false;
+			this.setFamilyFastTier(model, next[family] === "priority" ? "priority" : undefined, options);
+			return true;
+		}
+		// The family already runs a fast tier the model takes: turn it back on as `/fast` does, so a
+		// cached credential refusal, a withheld mark or Anthropic's fast-mode fallback does not keep the
+		// fast role at standard speed. Nothing new is recorded.
+		const family = serviceTierFamily(model);
+		const tier = family ? this.#serviceTierByFamily[family] : undefined;
+		if (fast && (tier === "priority" || tier === "ultrafast")) {
+			if (family === "anthropic") clearAnthropicFastModeFallback(this.#host.providerSessionState);
+			this.setFamilyFastTier(model, tier);
+		}
+		return false;
 	}
 
 	/**

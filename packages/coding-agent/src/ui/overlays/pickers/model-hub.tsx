@@ -36,6 +36,7 @@ import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import "../../styles/pickers/model-hub";
 import { compactionNotice, type ModelHubTerm, nameNotice } from "../../styles/pickers/model-hub";
 import { modelPreview } from "./model-browser";
+import { fastTierBadge } from "./model-browser-state";
 import {
 	compactionConfirmPending,
 	MODEL_KIND_LABELS,
@@ -44,8 +45,11 @@ import {
 	ROLE_TABS,
 	type RolesAction,
 	type RolesRow,
+	roleFastLabel,
+	roleFastStepLabel,
 	rolesRowKey,
 	type StripState,
+	tierStepLabel,
 } from "./model-hub-state";
 import { closeAction, pickerAction } from "./select-sheet";
 import { confirmKbd } from "../../keys/hints";
@@ -180,6 +184,11 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 		entry.kind === "provider" && !entry.locked ? pickerAction("refresh", "Refresh provider", "f5") : undefined;
 	const manage = hub.manageUrl() ? pickerAction("manage", "Manage access", "f6") : undefined;
 	const icon = hub.iconProviderId() ? pickerAction("icon", "Set icon", "f7") : undefined;
+	// `F` steps the selected model's family tier; a live query takes the letter (the button still works).
+	const tierStep = hub.serviceTierStep();
+	const tier = tierStep
+		? pickerAction("tier", tierStepLabel(tierStep.tier), hub.browser.query.length > 0 ? undefined : "F")
+		: undefined;
 	const assigning = hub.assigning;
 	if (assigning !== null) {
 		const label =
@@ -188,7 +197,12 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 				: assigning.kind === "fallbackKey"
 					? "Pick protected model"
 					: "Assign";
-		return present([pickerAction("assign", label, confirmKbd(), { primary: true }), refresh, closeAction("Cancel")]);
+		return present([
+			pickerAction("assign", label, confirmKbd(), { primary: true }),
+			tier,
+			refresh,
+			closeAction("Cancel"),
+		]);
 	}
 	if (hub.rolesView()) {
 		const row = hub.rolesRows[hub.roleIndex];
@@ -212,6 +226,9 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 				actions.push(
 					action("pick", "Pick model", "enter", true),
 					action("fallback", "Add fallback", "f"),
+					hub.canSetRoleFast(row.role)
+						? action("fast", roleFastStepLabel(hub.roleFast(row.role)), "F")
+						: undefined,
 					assigned && !assigned.autoSelected ? action("clear", "Clear", "x") : undefined,
 					hub.roleThinkingTarget(row.role) ? action("thinking", "Thinking", "t") : undefined,
 					compaction,
@@ -258,6 +275,7 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 			"enter",
 			hub.browser.pickerSelected ? { primary: true } : { primary: true, disabled: "No model selected" },
 		),
+		tier,
 		refresh,
 		manage,
 		icon,
@@ -369,23 +387,36 @@ function rolePickerItems(hub: ModelHubState): TspPickerItem[] {
 				facts.thinking = getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label;
 		} else facts.model = "—";
 		const stop = cycle.indexOf(row.role);
+		const tier = assignment ? hub.fastTier(assignment.model) : undefined;
+		const fast = hub.roleFast(row.role);
+		const badges = [
+			...(tier ? [fastTierBadge(tier)] : []),
+			...(fast !== undefined
+				? [
+						{
+							text: roleFastLabel(fast),
+							tone: fast ? ("success" as const) : ("muted" as const),
+							title: `Switching to this role turns fast mode ${fast ? "on" : "off"}`,
+						},
+					]
+				: []),
+			...(stop >= 0
+				? [
+						{
+							text: `cycle ${stop + 1}`,
+							tone: "accent" as const,
+							title: `Stop ${stop + 1} of the quick-switch cycle`,
+						},
+					]
+				: []),
+		];
 		items.push({
 			id,
 			label: tag,
 			...(info.name && info.name !== tag ? { detail: info.name } : {}),
 			facts,
 			...(assignment && !assignment.autoSelected ? {} : { tone: "muted" as const }),
-			...(stop >= 0
-				? {
-						badges: [
-							{
-								text: `cycle ${stop + 1}`,
-								tone: "accent" as const,
-								title: `Stop ${stop + 1} of the quick-switch cycle`,
-							},
-						],
-					}
-				: {}),
+			...(badges.length > 0 ? { badges } : {}),
 		});
 	});
 	return items;
@@ -433,6 +464,7 @@ function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 		case "role": {
 			const info = hub.source.getRoleInfo(row.role);
 			const assignment = hub.roles[row.role];
+			const tierText = hub.roleTierText(row.role);
 			if (assignment) {
 				children.push(...modelPreview(hub.browser, itemOf(assignment.model), "full", hub.currentSelector));
 				children.push(
@@ -444,6 +476,7 @@ function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 								v: getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label,
 							},
 							{ k: [{ s: "muted", t: "Source" }], v: assignment.autoSelected ? "auto-selected" : "configured" },
+							...(tierText ? [{ k: [{ s: "muted", t: "Tier" }], v: tierText }] : []),
 						]}
 					/>,
 				);

@@ -10,6 +10,7 @@ import {
 	defaultSessionModelPreset,
 	deleteModelPreset,
 	editSessionModelRole,
+	editSessionModelRoleFast,
 	findActiveModelPreset,
 	formatModelPresetSwitch,
 	getModelPreset,
@@ -585,6 +586,60 @@ describe("model presets", () => {
 		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
 
+	it("layers a preset's fast-mode preferences over config for the session alone", async () => {
+		const settings = isolated();
+		settings.setModelRoleFast("smol", true);
+		const { session, result } = await applyPreset(settings, {
+			modelRoles: { default: OPUS },
+			modelRoleFast: { default: true, smol: null },
+		});
+
+		expect(result.kind).toBe("switched");
+		expect(settings.getModelRolesFast()).toEqual({ default: true });
+		// A role-driven switch: the `default` role's preference applies to the live model.
+		expect(session.serviceTierByFamily.anthropic).toBe("priority");
+		// Config keeps its own preferences; a session on no preset reads them again.
+		expect(settings.getGlobalModelRoleFast("smol")).toBe(true);
+		expect(settings.getGlobalModelRoleFast("default")).toBeUndefined();
+		settings.setSessionModelPreset(undefined);
+		expect(settings.getModelRolesFast()).toEqual({ smol: true });
+	});
+
+	it("keeps a fast-mode edit to the session's preset until it is saved back", async () => {
+		const settings = isolated();
+		const { session } = await applyPreset(settings, {
+			modelRoles: { default: OPUS },
+			modelRoleFast: { default: true },
+		});
+		expect(findActiveModelPreset(settings)).toBe("p");
+
+		// A config write of a preference the preset decides becomes the session's edit.
+		settings.setModelRoleFast("default", false);
+		expect(settings.getModelRoleFast("default")).toBe(false);
+		expect(settings.getGlobalModelRoleFast("default")).toBeUndefined();
+		expect(settings.sessionModelPreset).toEqual({ preset: "p", roleFast: { default: false } });
+		expect(findActiveModelPreset(settings)).toBeUndefined();
+
+		editSessionModelRoleFast(settings, session, "smol", true);
+		saveSessionModelPreset(settings, session, "p");
+		const saved = getModelPreset(settings, "p");
+		expect(saved.kind === "found" && saved.preset.modelRoleFast).toEqual({ default: false, smol: true });
+		expect(settings.sessionModelPreset).toEqual({ preset: "p" });
+		expect(settings.getModelRolesFast()).toEqual({ default: false, smol: true });
+	});
+
+	it("rejects a preset whose fast-mode preference is not a boolean", () => {
+		const settings = Settings.isolated();
+		cfgModelPresets.setEntry(settings, "p", {
+			modelRoles: { default: OPUS },
+			modelRoleFast: { default: "yes" },
+		} as unknown as ModelPreset);
+		expect(getModelPreset(settings, "p")).toEqual({
+			kind: "invalid",
+			reason: "role `default` fast mode is not a boolean",
+		});
+	});
+
 	it("replaces --model style runtime role overrides like a model hub edit", async () => {
 		const settings = Settings.isolated();
 		settings.overrideModelRoles({ default: SONNET, smol: SONNET_46 });
@@ -750,6 +805,32 @@ describe("model presets", () => {
 		// The global `p`'s `smol` must not leak in; `slow`, which neither sets, still comes from config.
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, slow: SONNET_46 });
 		expect(session.model?.id).toBe("claude-opus-4-5");
+	});
+
+	it("leaves a fast-mode preference a --config file sets above the preset", async () => {
+		const settings = await projectSettings({ overlay: "modelRoleFast:\n  default: false\n" });
+		const { result } = await applyPreset(settings, {
+			modelRoles: { default: OPUS },
+			modelRoleFast: { default: true },
+		});
+
+		expect(result.kind).toBe("switched");
+		expect(settings.getModelRoleFast("default")).toBe(false);
+		expect(settings.getModelRoleFastProvenance("default")).toBe("overlay");
+	});
+
+	it("names a fast-mode preference a --config file still decides after a switch", async () => {
+		const settings = await projectSettings({ overlay: "modelRoleFast:\n  default: false\n" });
+		const { result } = await applyPreset(settings, {
+			modelRoles: { default: OPUS },
+			modelRoleFast: { default: true, smol: true },
+		});
+
+		expect(result).toMatchObject({
+			kind: "switched",
+			shadowedFast: [{ role: "default", expected: true, actual: false, source: "overlay" }],
+		});
+		expect(formatModelPresetSwitch("p", result)).toContain("default fast mode: off from --config file (preset: on)");
 	});
 
 	it("applies the preset's thinking level live over a project config's level", async () => {

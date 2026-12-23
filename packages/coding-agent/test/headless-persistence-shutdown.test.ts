@@ -50,6 +50,7 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 		validateRetryFallbackChains: () => {},
 		getLastAssistantMessage: () => undefined,
 		disableStopTimeTodoReminders: () => {},
+		restorePrePlanServiceTiers: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},

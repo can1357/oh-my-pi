@@ -403,6 +403,7 @@ class FakeAgentSession {
 	isUltrafastModeEnabled = (): boolean => false;
 	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
+	restorePrePlanServiceTiers = (): void => {};
 	getGoalModeState = (): undefined => undefined;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });

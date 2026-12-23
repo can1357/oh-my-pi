@@ -4,7 +4,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { isMCPToolName } from "../tools/builtin-names";
-import type { PlanModeState } from "./state";
+import type { PlanModeState, PlanModeStateOptions } from "./state";
 
 /** The session surface the plan tool swap drives. */
 export interface PlanToolHost {
@@ -20,7 +20,7 @@ export interface PlanToolHost {
 		options?: { leavingPlanMode?: boolean },
 	): Promise<void>;
 	getPlanModeState(): PlanModeState | undefined;
-	setPlanModeState(state: PlanModeState | undefined): void;
+	setPlanModeState(state: PlanModeState | undefined, options?: PlanModeStateOptions): void;
 	proposeHeadRefresh(): Promise<void>;
 }
 
@@ -47,17 +47,19 @@ export function snapshotPlanTools(host: PlanToolHost): PlanToolSnapshot {
  * previous state.
  *
  * @param snapshot the selection to restore later; a caller that must record it before the switch passes its own
+ * @param options passed with `state` to {@link PlanToolHost.setPlanModeState}
  * @returns the selection to hand back to {@link leavePlanTools}
  */
 export async function enterPlanTools(
 	host: PlanToolHost,
 	state: PlanModeState,
 	snapshot: PlanToolSnapshot = snapshotPlanTools(host),
+	options?: PlanModeStateOptions,
 ): Promise<PlanToolSnapshot> {
 	const enabled = host.getEnabledToolNames().filter(name => name !== "write");
 	if (host.hasBuiltInTool("write")) enabled.push("write");
 	const previousState = host.getPlanModeState();
-	host.setPlanModeState(state);
+	host.setPlanModeState(state, options);
 	try {
 		await host.setActiveToolsByName([...new Set(enabled)]);
 	} catch (error) {

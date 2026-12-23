@@ -6,7 +6,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Model,
+	ServiceTierByFamily,
+	Usage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
@@ -105,7 +113,7 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
+import { prePlanJournalData, prePlanServiceTierJournalData, readPrePlanJournalData } from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
@@ -146,6 +154,11 @@ import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
 import { type SessionContext } from "../session/session-context";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	PREWALK_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+} from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import {
@@ -790,10 +803,19 @@ function recoveredPrompt(
 	}
 	return { richText: formatQueuedRichText(messages), images, links };
 }
+/** Model-change roles of a switch that assigned none, so leaving plan mode has no role to return to. */
+const TRANSIENT_MODEL_CHANGE_ROLES: ReadonlySet<string> = new Set([
+	TEMPORARY_MODEL_CHANGE_ROLE,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	PREWALK_MODEL_CHANGE_ROLE,
+]);
+
 type PlanPreModelState = {
 	model?: Model;
 	identity?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The role `model` was assigned for; none for a temporary selection. */
+	role?: string;
 };
 
 export class InteractiveMode implements InteractiveModeContext {
@@ -1473,7 +1495,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#previousGoalContinuationActivity: string | undefined;
 	#goalSuppressNextContinuation = false;
 	#planModePreviousModelState: PlanPreModelState | undefined;
-	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
+	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel; role?: string } | undefined;
 	#pendingPlanModelSwitch = false;
 	#planModeHasEntered = false;
 	#planReview: PlanReviewModel | undefined;
@@ -4659,10 +4681,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const currentModel = this.session.model;
 		const resolved = this.session.resolveRoleModelWithThinking("plan");
 		if (!resolved.model) return;
+		const role = this.sessionManager.getLastModelChangeRole() ?? "default";
 		// Only an entry captures this; role changes while planning must not overwrite it.
 		this.#planModePreviousModelState = {
 			...(currentModel ? { model: currentModel, identity: formatModelStringWithRouting(currentModel) } : {}),
 			thinkingLevel: this.session.configuredThinkingLevel(),
+			...(TRANSIENT_MODEL_CHANGE_ROLES.has(role) ? {} : { role }),
 		};
 
 		await this.#applyPlanModelTransition(currentModel, resolved);
@@ -4698,20 +4722,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else if (transition.kind === "apply") {
 			try {
 				await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
+				this.#applyLandedPlanFastMode(transition.model);
 			} catch (error) {
 				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
 		}
 	}
 
+	#applyLandedPlanFastMode(model: Model): void {
+		if (this.planModeEnabled && routedModelsAreEqual(this.session.model, model)) {
+			this.session.applyRoleFastMode("plan");
+		}
+	}
+
 	/** Apply any deferred model switch after the current stream ends. */
 	async flushPendingModelSwitch(): Promise<void> {
 		const pending = this.#pendingModelSwitch;
+		const planSwitch = this.#pendingPlanModelSwitch;
 		this.#pendingModelSwitch = undefined;
 		this.#pendingPlanModelSwitch = false;
 		if (!pending) return;
 		try {
-			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
+			await this.session.setModelTemporary(pending.model, pending.thinkingLevel, { role: pending.role });
+			if (planSwitch) this.#applyLandedPlanFastMode(pending.model);
 		} catch (error) {
 			this.showWarning(`Failed to switch model after streaming: ${errorMessage(error)}`);
 		}
@@ -4844,6 +4877,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!cfgPlanEnabled.get(this.session.settings)) {
 			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
 			if (sessionContext.mode === "plan") {
+				// The resume restored PLAN's tiers: return the ones planning replaced.
+				this.session.restorePrePlanServiceTiers();
 				this.sessionManager.appendModeChange("none");
 			}
 			return;
@@ -4857,11 +4892,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#enterPlanMode({
 				planFilePath,
 				preserveRestoredModel: true,
+				prePlanServiceTiers: this.session.journaledPrePlanServiceTiers(),
 				previousModelState: prePlan
 					? {
 							...(previousModel ? { model: previousModel } : {}),
 							identity: prePlan.identity,
 							thinkingLevel: prePlan.thinkingLevel,
+							role: prePlan.role,
 						}
 					: undefined,
 			});
@@ -4880,6 +4917,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		workflow?: "parallel" | "iterative";
 		preserveRestoredModel?: boolean;
 		previousModelState?: PlanPreModelState;
+		/** The pre-plan service tiers a resumed plan session journaled (the resume restored PLAN's). */
+		prePlanServiceTiers?: ServiceTierByFamily;
 	}): Promise<void> {
 		if (this.planModeEnabled) return;
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
@@ -4914,6 +4953,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					reentry: this.#planModeHasEntered,
 				},
 				snapshot,
+				{ prePlanServiceTiers: options?.prePlanServiceTiers },
 			);
 		} catch (error) {
 			this.#planModePreviousToolPresentation = undefined;
@@ -4937,7 +4977,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
 		return {
 			planFilePath,
-			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
+			...prePlanJournalData(
+				identity ? { identity, thinkingLevel: previous?.thinkingLevel, role: previous?.role } : undefined,
+			),
+			...prePlanServiceTierJournalData(this.session.prePlanServiceTiers),
 		};
 	}
 
@@ -4950,10 +4993,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Same model: setModelTemporary() would reset provider-side sessions.
 			this.session.setThinkingLevel(prev.thinkingLevel);
 		} else if (this.session.isStreaming) {
-			this.#pendingModelSwitch = { model: prev.model, thinkingLevel: prev.thinkingLevel };
+			this.#pendingModelSwitch = { model: prev.model, thinkingLevel: prev.thinkingLevel, role: prev.role };
 			this.#pendingPlanModelSwitch = false;
 		} else {
-			await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
+			await this.session.setModelTemporary(prev.model, prev.thinkingLevel, { role: prev.role });
 		}
 	}
 

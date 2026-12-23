@@ -9,6 +9,7 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
+import { prePlanServiceTierJournalData } from "../../plan-mode/journal";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../../plan-mode/plan-files";
 import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../../plan-mode/plan-tools";
@@ -46,6 +47,8 @@ export type RpcPlanSession = Pick<
 	| "isStreaming"
 	| "getPlanModeState"
 	| "setPlanModeState"
+	| "prePlanServiceTiers"
+	| "restorePrePlanServiceTiers"
 	| "setPlanProposalHandler"
 	| "setPlanReferencePath"
 	| "markPlanReferenceSent"
@@ -164,7 +167,10 @@ export class RpcPlanController {
 			await session.sendPlanModeContext({ deliverAs: "steer" });
 			if (superseded()) return;
 		}
-		session.sessionManager.appendModeChange("plan", { planFilePath });
+		session.sessionManager.appendModeChange("plan", {
+			planFilePath,
+			...prePlanServiceTierJournalData(session.prePlanServiceTiers),
+		});
 	}
 
 	/**
@@ -220,7 +226,10 @@ export class RpcPlanController {
 					workflow: state?.workflow ?? "parallel",
 					reentry: false,
 				});
-				session.sessionManager.appendModeChange("plan", { planFilePath: DEFAULT_PLAN_FILE_URL });
+				session.sessionManager.appendModeChange("plan", {
+					planFilePath: DEFAULT_PLAN_FILE_URL,
+					...prePlanServiceTierJournalData(session.prePlanServiceTiers),
+				});
 			}
 			this.#previousTools = { ...previous, sessionId };
 			session.setPlanProposalHandler(this.#onProposal);
@@ -230,11 +239,16 @@ export class RpcPlanController {
 		}
 	}
 
-	/** Records the exit of a transcript whose journal ends in plan mode, which this controller does not restore. */
+	/**
+	 * Leaves a transcript whose journal ends in plan mode, which this controller does not restore: returns the
+	 * service tiers planning replaced and records the exit.
+	 */
 	#leaveJournaledPlanMode(): void {
 		const sessionManager = this.#session.sessionManager;
 		const last = sessionManager.getBranch().findLast(entry => entry.type === "mode_change");
-		if (last?.type === "mode_change" && last.mode === "plan") sessionManager.appendModeChange("none");
+		if (last?.type !== "mode_change" || last.mode !== "plan") return;
+		this.#session.restorePrePlanServiceTiers();
+		sessionManager.appendModeChange("none");
 	}
 
 	/**

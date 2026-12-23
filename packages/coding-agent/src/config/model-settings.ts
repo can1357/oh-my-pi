@@ -20,35 +20,41 @@ export interface ModelTagDef {
 export type ModelTagsSettings = Record<string, ModelTagDef>;
 
 /**
- * One saved model preset (`modelPresets.<name>`): the role assignments and default thinking level
- * captured by `/modelpreset save` or the model hub. A session on it takes these over `modelRoles`;
- * a `null` role is unset even where config assigns it, and roles the preset leaves out come from config.
+ * One saved model preset (`modelPresets.<name>`): the role assignments, per-role fast mode and default
+ * thinking level captured by `/modelpreset save` or the model hub. A session on it takes these over
+ * `modelRoles` and `modelRoleFast`; a `null` entry is unset even where config sets it, and roles the
+ * preset leaves out come from config.
  */
 export interface ModelPreset {
 	modelRoles: Record<string, string | null>;
 	/** `defaultThinkingLevel` at save time; absent in hand-written presets that leave it alone. */
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
+	/** `modelRoleFast` at save time (`null` unsets a role's preference); absent when no role had one. */
+	modelRoleFast?: Record<string, boolean | null>;
 }
 
 /**
  * The model preset a session is on, recorded in its session file: `modelPresets.<preset>` as it is
  * now, under the session's own edits not yet saved back with `/modelpreset save`: `roles` (`null`
- * unsets a role) and `defaultThinkingLevel`. Without `preset`, the edits apply over config
- * `modelRoles` alone (role edits made on no preset with `modelRoleStorage: session`).
+ * unsets a role), `roleFast` (`null` unsets a role's fast-mode preference) and `defaultThinkingLevel`.
+ * Without `preset`, the edits apply over config `modelRoles` alone (role edits made on no preset with
+ * `modelRoleStorage: session`).
  */
 export interface SessionModelPreset {
 	preset?: string;
 	roles?: Record<string, string | null>;
+	roleFast?: Record<string, boolean | null>;
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
 }
 
 /** Whether the session holds edits of its own over its preset (see {@link SessionModelPreset}). */
 export function hasSessionModelPresetEdits(preset: SessionModelPreset): boolean {
-	return preset.roles !== undefined || preset.defaultThinkingLevel !== undefined;
+	return preset.roles !== undefined || preset.roleFast !== undefined || preset.defaultThinkingLevel !== undefined;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_RECORD: Record<string, string> = {};
+const EMPTY_BOOLEAN_RECORD: Record<string, boolean> = {};
 const DEFAULT_CYCLE_ORDER: string[] = ["smol", "default", "slow"];
 const EMPTY_MODEL_TAGS_RECORD: ModelTagsSettings = {};
 const EMPTY_MODEL_PRESETS_RECORD: Record<string, ModelPreset> = {};
@@ -196,6 +202,11 @@ export const cfgModelRoleStorage = register({
 });
 
 export const cfgModelRoles = register({ id: "modelRoles", type: "record", default: EMPTY_STRING_RECORD });
+/**
+ * Per-role fast mode: a role-driven switch to a role set `true` selects its model family's `priority`
+ * tier, `false` clears a fast tier.
+ */
+export const cfgModelRoleFast = register({ id: "modelRoleFast", type: "record", default: EMPTY_BOOLEAN_RECORD });
 
 /** Total provider budget for one native judge candidate, including setup and retries. */
 export const cfgJudgmentAttemptTimeoutMs = register({
