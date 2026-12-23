@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Fixed messages sent with Steering Target `aside` getting lost or doubled when you stop a turn, switch sessions or quit; those not decided yet return to the prompt.
+- Fixed messages sent with Steering Target `aside` getting lost or doubled when you stop a turn, switch sessions or quit; those not decided yet return to the prompt. ([#24046](https://github.com/can1357/oh-my-pi/pull/24046) by [@Xytronix](https://github.com/Xytronix))
 - Sessions and auto-compactions waiting for a usage limit to reset now continue within seconds when you sign in with another usable account, including from a different omp process ([#24007](https://github.com/can1357/oh-my-pi/issues/24007)).
 - Prompts already saved in `history.db` are kept when saving a prompt finds only its write-ahead log (`history.db-wal`) damaged while omp is running ([#24012](https://github.com/can1357/oh-my-pi/pull/24012) by [@Xytronix](https://github.com/Xytronix)).
 - `omp plugin doctor` can check whether enabled npm, git, or linked plugin extensions fail to load (such as one importing `@earendil-works/pi-tui`) when opted in via `plugins.doctor.loadExtensions: true` in `config.yml` or `--load-extensions` ([#23995](https://github.com/can1357/oh-my-pi/issues/23995)).
