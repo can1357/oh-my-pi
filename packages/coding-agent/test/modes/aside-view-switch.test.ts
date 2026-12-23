@@ -4,7 +4,6 @@
  * `InteractiveMode`, so the focus change, the parked transcript and the keys are the real ones.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -14,6 +13,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { UiNode } from "@oh-my-pi/pi-tui";
@@ -33,6 +33,8 @@ describe.each([
 	let mode: InteractiveMode;
 	let term: ModeTerminal;
 	let answers: PromiseWithResolvers<EphemeralTurnResult>[];
+	/** Saves of side answers: a view switch waits for them, and refuses a new question meanwhile. */
+	let saves: Promise<unknown>[];
 
 	beforeAll(() => {
 		initTheme();
@@ -42,7 +44,7 @@ describe.each([
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("pi-aside-view-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		const models = new ModelRegistry(authStorage);
 		const model = models.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 in the registry");
@@ -60,6 +62,13 @@ describe.each([
 			modelRegistry: models,
 		});
 		answers = [];
+		saves = [];
+		const upsert = BtwHistoryStore.prototype.upsert;
+		vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementation(function (this: BtwHistoryStore, record) {
+			const save = upsert.call(this, record);
+			saves.push(save);
+			return save;
+		});
 		vi.spyOn(main, "runEphemeralTurn").mockImplementation(() => {
 			const answer = Promise.withResolvers<EphemeralTurnResult>();
 			answers.push(answer);
@@ -115,6 +124,7 @@ describe.each([
 		await main.settleInFlightMessagePersistence();
 		await worker.settleInFlightMessagePersistence();
 		await Bun.sleep(5);
+		await Promise.all(saves);
 	}
 
 	const ask = async (text: string) => {
@@ -133,6 +143,18 @@ describe.each([
 			messages: [message],
 		} as EphemeralTurnResult);
 		await settle();
+	};
+	/** Leaves the subagent's view with main's rebuild held back, as by an event still being handled, until `finish()`. */
+	const startReturn = () => {
+		const handling = Promise.withResolvers<void>();
+		const handled = mode.eventController.runSerialized(() => handling.promise);
+		const back = mode.unfocusSession();
+		return async () => {
+			expect(chat()).not.toContain("MAIN_PROMPT");
+			handling.resolve();
+			await Promise.all([handled, back]);
+			await settle();
+		};
 	};
 	const viewWorker = async () => {
 		await mode.focusAgentSession("AsideWorker");
@@ -261,38 +283,75 @@ describe.each([
 		]);
 	});
 
-	it("puts an aside sent before main's chat is back into main's chat, after the one it replaces", async () => {
+	it("puts asides sent before main's chat is back into main's chat, in order, with an answer that finished there", async () => {
 		await ask("FIRST_ASIDE");
 		await answer(0, "FIRST_ANSWER");
 		await viewWorker();
-		const back = mode.unfocusSession();
-		expect(await mode.askBtwWhileWorking({ question: "SECOND_ASIDE", draft: { text: "SECOND_ASIDE" } })).toBe(true);
-		await back;
-		await settle();
-		expect(order("MAIN_PROMPT", "FIRST_ASIDE", "SECOND_ASIDE", "WORKER_PROMPT")).toEqual([
+		const finish = startReturn();
+		await ask("SECOND_ASIDE");
+		await answer(1, "SECOND_ANSWER");
+		await ask("THIRD_ASIDE");
+		await answer(2, "THIRD_ANSWER");
+		expect(onScreen()).not.toContain("_ASIDE");
+		await finish();
+		expect(order("MAIN_PROMPT", "FIRST_ASIDE", "SECOND_ASIDE", "THIRD_ASIDE", "WORKER_PROMPT")).toEqual([
 			"MAIN_PROMPT",
 			"FIRST_ASIDE",
+			"SECOND_ASIDE",
 		]);
-		expect(heldCard()).toContain("SECOND_ASIDE");
+		expect(heldCard()).toContain("THIRD_ANSWER");
+	});
+
+	it("places an aside sent before main's chat is back above a reply main gave before it was", async () => {
+		await viewWorker();
+		const finish = startReturn();
+		await ask("ASIDE_QUESTION");
+		await says(main, reply("LATER_REPLY"));
+		await finish();
+		expect(heldCard()).toContain("ASIDE_QUESTION");
+		mode.handleBtwTabKey();
+		expect(order("MAIN_PROMPT", "ASIDE_QUESTION", "LATER_REPLY")).toEqual([
+			"MAIN_PROMPT",
+			"ASIDE_QUESTION",
+			"LATER_REPLY",
+		]);
+	});
+
+	it("keeps an aside sent on the way back hidden when another agent is viewed before main's chat is back", async () => {
+		await viewWorker();
+		const finish = startReturn();
+		await ask("ASIDE_QUESTION");
+		const again = mode.focusAgentSession("AsideWorker");
+		await finish();
+		await again;
+		await settle();
+		expect(chat()).toContain("WORKER_PROMPT");
+		expect(onScreen()).not.toContain("ASIDE_QUESTION");
+		await viewMain();
+		expect(heldCard()).toContain("ASIDE_QUESTION");
+		expect(chat()).not.toContain("ASIDE_QUESTION");
+	});
+
+	it("shows the aside again when the subagent's view fails to open", async () => {
+		await ask("ASIDE_QUESTION");
+		vi.spyOn(worker, "buildTranscriptSessionContext").mockImplementation(() => {
+			throw new Error("broken transcript");
+		});
+		await expect(mode.focusAgentSession("AsideWorker")).rejects.toThrow("broken transcript");
+		await settle();
+		expect(chat()).toContain("MAIN_PROMPT");
+		expect(heldCard()).toContain("ASIDE_QUESTION");
 	});
 
 	// Only Tern draws a /btw answer in the chat; a plain terminal has a panel for it.
 	it.skipIf(!native)("minimizes a /btw answer asked before main's chat is back, not the aside before it", async () => {
 		await ask("ASIDE_QUESTION");
 		await answer(0, "ASIDE_ANSWER");
-		// Waits until the answer is saved: a save still running at the switch refuses the next question.
-		await mode.withBtwSessionMove(async () => false);
 		await viewWorker();
-		// An event still being handled holds main's rebuild back while the question is asked.
-		const handling = Promise.withResolvers<void>();
-		const handled = mode.eventController.runSerialized(() => handling.promise);
-		const back = mode.unfocusSession();
+		const finish = startReturn();
 		expect(await mode.handleBtwCommand("NOTE_QUESTION")).toBe(true);
 		await answer(1, "NOTE_ANSWER");
-		expect(chat()).not.toContain("MAIN_PROMPT");
-		handling.resolve();
-		await Promise.all([handled, back]);
-		await settle();
+		await finish();
 		expect(order("MAIN_PROMPT", "ASIDE_ANSWER", "NOTE_ANSWER")).toEqual([
 			"MAIN_PROMPT",
 			"ASIDE_ANSWER",

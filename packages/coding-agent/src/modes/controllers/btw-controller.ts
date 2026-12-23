@@ -117,8 +117,11 @@ interface BtwAsideView extends FoldableSideEntry {
 	mainTurnsSinceSettled: number;
 	/** When the message was sent: its place once {@link anchor} is gone. */
 	readonly sentAt: number;
-	/** The transcript's last block when the message was sent (none: an empty transcript): placed right after it. */
-	anchor?: TranscriptBlock;
+	/**
+	 * Main's last block when the message was sent (undefined: an empty transcript): placed right after it. Null when
+	 * main's transcript was not on screen then: {@link sentAt} gives the place.
+	 */
+	readonly anchor: TranscriptBlock | undefined | null;
 	/** The `btw → main` message its request went to main as, once queued. */
 	injected?: AgentMessage;
 }
@@ -692,10 +695,8 @@ export class BtwController {
 			folded: signal(false),
 			mainTurnsSinceSettled: 0,
 			sentAt: this.now(),
+			anchor: this.#mainAway ? null : untrack(this.ctx.shell.transcript.blocks).at(-1),
 		};
-		this.#editMainTranscript(() => {
-			view.anchor = untrack(this.ctx.shell.transcript.blocks).at(-1);
-		});
 		this.#placeHeldAside();
 		this.#heldAside = view;
 		this.#setMainLatestEntry(view);
@@ -814,7 +815,7 @@ export class BtwController {
 		const { anchor } = view;
 		let at = anchor ? blocks.indexOf(anchor) + 1 : 0;
 		let before: TranscriptBlock | undefined;
-		if (at > 0 || !anchor) {
+		if (at > 0 || anchor === undefined) {
 			while (at < blocks.length && this.#asideBlocks.has(blocks[at]!)) at++;
 			before = blocks[at];
 		} else {
