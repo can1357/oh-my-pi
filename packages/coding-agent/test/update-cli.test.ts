@@ -7,8 +7,12 @@ import type { BuildAnswer, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/c
 import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
-import { $which, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { cfgUpdateChannel } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { $which, ptree, removeWithRetries, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 const miseBinary = Bun.env.MISE_BIN ?? $which("mise");
 const npmBinary = $which("npm");
@@ -1161,6 +1165,124 @@ describe("update-cli script-shim takeover", () => {
 		} finally {
 			process.env.PATH = originalPath;
 		}
+	});
+});
+
+describe("update-cli mise shim on PATH", () => {
+	const envKeys = ["PATH", "PI_BUILD_URL", "MISE_DATA_DIR", "MISE_INSTALLS_DIR"] as const;
+	let savedEnv: Record<string, string | undefined> = {};
+	let settingsState: SettingsTestState | undefined;
+
+	beforeEach(async () => {
+		savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+		settingsState = beginSettingsTest();
+		const scratch = await makeTempDir();
+		setProjectDir(scratch);
+		setAgentDir(path.join(scratch, "agent"));
+	});
+
+	afterEach(() => {
+		AgentStorage.close();
+		restoreSettingsTestState(settingsState);
+		for (const key of envKeys) {
+			if (savedEnv[key] === undefined) delete process.env[key];
+			else process.env[key] = savedEnv[key];
+		}
+	});
+
+	async function writeScript(file: string, body: string): Promise<void> {
+		await Bun.write(file, `#!/bin/sh\n${body}\n`);
+		await fs.chmod(file, 0o755);
+	}
+
+	/**
+	 * A mise shim for `omp` first on PATH, a Homebrew `omp` after it. The fake mise
+	 * answers `which omp --plugin` with `whichError`; run through the shim it execs
+	 * the Homebrew omp, or mise's own once `mise upgrade` has installed one.
+	 */
+	async function updateThroughShim(whichError: string) {
+		const root = await makeTempDir();
+		const shims = path.join(root, "mise-data", "shims");
+		const brewBin = path.join(root, "brew", "bin");
+		const keg = path.join(root, "brew", "Cellar", "omp", "1.0.0");
+		const kegOmp = path.join(keg, "bin", "omp");
+		const miseOmp = path.join(root, "mise-omp");
+		const miseCalls = path.join(root, "mise-calls");
+		const brewCalls = path.join(root, "brew-calls");
+		await writeScript(kegOmp, "echo omp/1.0.0");
+		await writeScript(
+			path.join(root, "mise"),
+			`if [ "\${0##*/}" = omp ]; then
+	[ -x "${miseOmp}" ] && exec "${miseOmp}" "$@"
+	exec "${brewBin}/omp" "$@"
+fi
+echo "$*" >> "${miseCalls}"
+case "$*" in
+	"which omp --plugin") echo '${whichError}' >&2; exit 1 ;;
+	"upgrade --help") echo --before ;;
+	"upgrade github:can1357/oh-my-pi --bump --before 0s")
+		printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${miseOmp}"
+		/bin/chmod +x "${miseOmp}" ;;
+	*) exit 1 ;;
+esac`,
+		);
+		await writeScript(
+			path.join(brewBin, "brew"),
+			`echo "$*" >> "${brewCalls}"
+case "$*" in
+	"--prefix can1357/tap/omp") echo "${root}/brew/opt/omp" ;;
+	update) ;;
+	"cleanup can1357/tap/omp") ;;
+	"upgrade can1357/tap/omp") printf '#!/bin/sh\\necho omp/999.0.0\\n' > "${kegOmp}" ;;
+	*) exit 1 ;;
+esac`,
+		);
+		await fs.mkdir(shims, { recursive: true });
+		await fs.mkdir(path.join(root, "brew", "opt"), { recursive: true });
+		await fs.symlink(path.join(root, "mise"), path.join(shims, "omp"));
+		await fs.symlink(keg, path.join(root, "brew", "opt", "omp"));
+		await fs.symlink(kegOmp, path.join(brewBin, "omp"));
+		process.env.MISE_DATA_DIR = path.join(root, "mise-data");
+		delete process.env.MISE_INSTALLS_DIR;
+		process.env.PI_BUILD_URL = "https://build.test";
+		// `root` holds mise; nothing from the host joins target resolution.
+		process.env.PATH = [shims, brewBin, root].join(path.delimiter);
+		spyOn(console, "error").mockImplementation(() => {});
+		spyOn(cfgUpdateChannel, "get").mockReturnValue("stable");
+		spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(() => Response.json({ version: "999.0.0" })));
+
+		const outcome = await updateCli.runUpdateCommand({ force: false, check: false });
+
+		const calls = async (file: string) =>
+			(await Bun.file(file).exists()) ? (await Bun.file(file).text()).trim().split("\n") : [];
+		return {
+			outcome,
+			mise: await calls(miseCalls),
+			brew: await calls(brewCalls),
+			output: logSpy.mock.calls.map(args => args.join(" ")).join("\n"),
+		};
+	}
+
+	it.skipIf(process.platform === "win32")(
+		"updates through Homebrew when mise has no omp and its leftover shim forwards there (#23828)",
+		async () => {
+			const run = await updateThroughShim("mise ERROR omp is not a mise bin. Perhaps you need to install it first.");
+
+			expect(run.outcome).toEqual({ kind: "installed", version: "999.0.0" });
+			expect(run.brew).toContain("upgrade can1357/tap/omp");
+			expect(run.mise.filter(call => /^(upgrade|install) (?!--help)/.test(call))).toEqual([]);
+			expect(run.output).not.toContain("could not verify");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("stays on mise for a managed omp that is inactive here", async () => {
+		const run = await updateThroughShim(
+			"mise ERROR omp is a mise bin however it is not currently active. Use `mise use` to activate it in this directory.",
+		);
+
+		expect(run.outcome).toEqual({ kind: "installed", version: "999.0.0" });
+		expect(run.mise).toContain("upgrade github:can1357/oh-my-pi --bump --before 0s");
+		expect(run.brew).not.toContain("upgrade can1357/tap/omp");
 	});
 });
 
