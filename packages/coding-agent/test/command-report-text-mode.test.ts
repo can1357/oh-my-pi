@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { jsx } from "@oh-my-pi/pi-tui";
-import { useModeHarness } from "./helpers/ucodingagen28";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 const ROWS = 32;
 
@@ -9,7 +9,7 @@ const rowOf = (screen: string[], text: string) => screen.findIndex(row => row.tr
 const shows = (screen: string[], text: string) => screen.some(row => row.includes(text));
 
 describe("text-mode command reports on a real terminal core", () => {
-	const h = useModeHarness("pi-command-report-", ROWS);
+	const h = useModeHarness({ terminal: { columns: 120, rows: ROWS }, settingsOverrides: { "git.enabled": false } });
 
 	async function mountTranscript(rows: number): Promise<string> {
 		await h.mode.init({ suppressWelcomeIntro: true });

@@ -10,7 +10,13 @@
  */
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { formatBenchCost } from "../cli/bench-runtime";
+import {
+	BENCH_DETAIL_WIDTH as DETAIL_WIDTH,
+	BENCH_LABEL_WIDTH as LABEL_WIDTH,
+	BENCH_PLAIN_WIDTH as PLAIN_WIDTH,
+	benchOutputWidth as outputWidth,
+	formatBenchCost,
+} from "../cli/bench-runtime";
 import { createLiveBoard, type LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import { printRows } from "../ui/print-rows";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -24,9 +30,6 @@ import type {
 import { formatParamCount, formatTierSparkline, predictBillions, SIZE_BENCH_CALIBRATION } from "./score";
 
 const BAR_WIDTH = 20;
-const LABEL_WIDTH = 34;
-const DETAIL_WIDTH = 120;
-const PLAIN_WIDTH = 160;
 
 /** Rendering surface for one `omp size-bench` run. */
 export interface SizeBenchBoard extends SizeBenchObserver {
@@ -50,11 +53,6 @@ interface RowState {
 	verbCorrect: number;
 	errors: number;
 	truncated: number;
-}
-
-function outputWidth(output: LiveBoardOutput): number {
-	const columns = output.columns ?? 0;
-	return output.isTTY && Number.isFinite(columns) && columns > 0 ? Math.trunc(columns) : PLAIN_WIDTH;
 }
 
 /** Create the live board bound to `output`. */

@@ -32,6 +32,7 @@ const EMPTY_UNKNOWN_RECORD: Record<string, unknown> = {};
 // General settings (no UI)
 // ────────────────────────────────────────────────────────────────────────
 export const cfgSetupVersion = register({ id: "setupVersion", type: "number", default: 0 });
+export const cfgSeenDefaults = register({ id: "seenDefaults", type: "record", default: EMPTY_UNKNOWN_RECORD });
 
 export const cfgAutoResume = register({
 	id: "autoResume",
@@ -1254,13 +1255,13 @@ export const cfgInterruptMode = register({
 export const cfgBtwInject = register({
 	id: "btw.inject",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "/btw Steering Inject",
 		description:
-			"When you ask /btw for a steering prompt, it drafts one in <inject> tags, highlighted in the answer; Alt+I (app.btw.inject) sends it to the main session",
+			"When /btw gets an actionable request, correction, or preference for the main session, offer a drafted steer in <inject> tags to send with a click or Alt+I (app.btw.inject)",
 	},
 });
 
@@ -1268,7 +1269,7 @@ export const cfgSteeringTarget = register({
 	id: "steeringTarget",
 	type: "enum",
 	values: ["steer", "aside"] as const,
-	default: "steer",
+	default: "aside",
 	ui: {
 		tab: "interaction",
 		group: "Input",

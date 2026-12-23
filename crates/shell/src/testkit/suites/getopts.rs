@@ -1,16 +1,7 @@
 //! `getopts`: option scanning, `OPTIND`/`OPTARG`, silent mode and bash's
 //! messages (goldens from bash 5.3.20).
 
-use crate::testkit::{FakeHost, Fault, run_script};
-
-fn run(src: &str) -> (String, String, i32) {
-	let out = run_script(FakeHost::new(), src.as_bytes(), &[], Fault::None);
-	(
-		String::from_utf8_lossy(&out.stdout).into_owned(),
-		String::from_utf8_lossy(&out.stderr).into_owned(),
-		out.status,
-	)
-}
+use super::run;
 
 #[test]
 fn scans_clustered_flags_and_arguments() {
