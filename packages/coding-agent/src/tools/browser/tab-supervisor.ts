@@ -40,7 +40,7 @@ import {
 import { stopSharedBrowserIfUnreachable } from "./shared-daemon";
 import {
 	acquireBrowser,
-	cloudEndpointRedactor,
+	endpointRedactor,
 	type BrowserHandle,
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
@@ -3564,9 +3564,9 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
  * on microtasks, so a `ready` or `init-failed` emitted right after `setup`
  * (e.g. a fast page-creation failure) could otherwise reach the
  * already-settled setup listener before a phase switch re-listens and be
- * dropped. On a cloud `browser` the session's CDP URL (it carries the
- * session's token) is replaced by the session's name in startup failures and
- * worker logs: the worker reports the endpoint it failed to reach.
+ * dropped. The worker reports the endpoint it failed to reach, and that of a
+ * connected or cloud `browser` can carry an API key or token: startup failures
+ * and worker logs show it as {@link endpointRedactor} does.
  */
 async function initializeTabWorker(
 	worker: WorkerHandle,
@@ -3577,8 +3577,8 @@ async function initializeTabWorker(
 	browser?: BrowserHandle,
 ): Promise<ReadyInfo> {
 	const redact =
-		browser && "cloud" in browser && browser.cloud
-			? cloudEndpointRedactor(browser.cloud, [browser.wsEndpoint, payload.browserWSEndpoint])
+		browser && "browser" in browser && (browser.cloud || browser.kind.kind === "connected")
+			? endpointRedactor([browser.cdpUrl, browser.wsEndpoint, payload.browserWSEndpoint], browser.cloud)
 			: undefined;
 	// Derive both phase budgets from the remaining caller budget so a
 	// retried attempt (inline fallback) cannot outlive the caller's timeout.

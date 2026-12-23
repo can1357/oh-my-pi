@@ -401,24 +401,30 @@ async function openCloudHandle(
 		await cloud.release();
 		if (err instanceof ToolAbortError) throw err;
 		// An HTTP discovery endpoint answers with a websocket URL of its own, which can carry a token too.
-		const redact = cloudEndpointRedactor(cloud, err instanceof CdpUpgradeError ? [err.endpoint] : []);
+		const redact = endpointRedactor([cloud.cdpUrl, err instanceof CdpUpgradeError ? err.endpoint : undefined], cloud);
 		throw new ToolError(`Cannot attach to the ${cloud.label} cloud browser: ${redact(errorMessage(err))}`);
 	}
 }
 
 /**
- * Replaces a cloud session's CDP URL (it carries the session's token), and any of `endpoints` derived from it, raw or
- * as {@link displayCdpUrl} shows them, with the session's name.
+ * Replaces the CDP URLs `endpoints`, which can carry a credential, in text to show: each with its {@link displayCdpUrl},
+ * or, for a `cloud` session (whose URL carries its token anywhere), both forms with the session's name.
  */
-export function cloudEndpointRedactor(
-	cloud: CloudBrowserSession,
-	endpoints: readonly string[] = [],
+export function endpointRedactor(
+	endpoints: readonly (string | undefined)[],
+	cloud?: CloudBrowserSession,
 ): (text: string) => string {
-	const session = `${cloud.label} session ${cloud.id}`;
-	const secrets = [...new Set([cloud.cdpUrl, ...endpoints].flatMap(url => (url ? [url, displayCdpUrl(url)] : [])))]
-		// The longest first, so a URL is never left half replaced by a shorter one it contains.
-		.sort((a, b) => b.length - a.length);
-	return text => secrets.reduce((redacted, secret) => redacted.replaceAll(secret, session), text);
+	const session = cloud && `${cloud.label} session ${cloud.id}`;
+	const shown = new Map<string, string>();
+	for (const url of endpoints) {
+		if (!url) continue;
+		const display = displayCdpUrl(url);
+		shown.set(url, session ?? display);
+		if (session) shown.set(display, session);
+	}
+	// The longest first, so a URL is never left half replaced by a shorter one it contains.
+	const replacements = [...shown].sort(([a], [b]) => b.length - a.length);
+	return text => replacements.reduce((redacted, [url, name]) => redacted.replaceAll(url, name), text);
 }
 
 /** Connect puppeteer to a CDP endpoint with omp's protocol timeout and no viewport override. */
@@ -595,7 +601,15 @@ async function openBrowserHandle(
 		}
 		case "connected": {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
-			return puppeteerHandle(kind, await connectCdpEndpoint(cdpUrl, opts.signal), { cdpUrl });
+			try {
+				return puppeteerHandle(kind, await connectCdpEndpoint(cdpUrl, opts.signal), { cdpUrl });
+			} catch (err) {
+				if (!(err instanceof CdpUpgradeError)) throw err;
+				// The websocket URL an HTTP endpoint advertises can carry an API key, as a given one can.
+				throw new ToolError(
+					`Cannot attach to the CDP endpoint ${displayCdpUrl(cdpUrl)}: ${endpointRedactor([err.endpoint])(err.message)}`,
+				);
+			}
 		}
 		case "cloud":
 			return await openCloudHandle(kind, opts, cloud);

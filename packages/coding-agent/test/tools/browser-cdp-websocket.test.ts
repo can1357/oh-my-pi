@@ -16,9 +16,11 @@ const CHROMIUM_AVAILABLE = await chromiumAvailable();
 /**
  * Chrome's and Edge's built-in remote debugging (chrome://inspect/#remote-debugging, issue #21938): the server answers
  * the browser websocket and nothing else, so `/json/version` and `/json` are 404. Emulated by a proxy in front of a
- * real headless Chromium. `refuse` answers the websocket upgrade with 404 as well. `/page` serves a page to list.
+ * real headless Chromium. Upgrades past the first `accept` are answered with 404 as well (default: none are).
+ * `/page` serves a page to list.
  */
-function startWebSocketOnlyServer(upstream: string, opts: { refuse?: boolean } = {}) {
+function startWebSocketOnlyServer(upstream: string, opts: { accept?: number } = {}) {
+	let upgrades = 0;
 	type Link = { upstream?: WebSocket; pending: Array<string | Buffer> };
 	return Bun.serve<Link>({
 		port: 0,
@@ -29,8 +31,8 @@ function startWebSocketOnlyServer(upstream: string, opts: { refuse?: boolean } =
 				return new Response("<title>WebSocket-only page</title>", { headers: { "content-type": "text/html" } });
 			}
 			if (
-				!opts.refuse &&
 				url.pathname.startsWith("/devtools/browser/") &&
+				++upgrades <= (opts.accept ?? Infinity) &&
 				server.upgrade(req, { data: { pending: [] } })
 			)
 				return undefined;
@@ -123,7 +125,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("connected mode with a browser websocket", 
 	}, 30_000);
 
 	it("names the endpoint, without its API key, when the websocket upgrade is refused", async () => {
-		using server = startWebSocketOnlyServer(headless().wsEndpoint, { refuse: true });
+		using server = startWebSocketOnlyServer(headless().wsEndpoint, { accept: 0 });
 		const app = `ws://127.0.0.1:${server.port}/devtools/browser/x?apiKey=sk-secret-value`;
 		const failure = await acquireBrowser({ kind: "connected", cdpUrl: app }, { cwd: process.cwd() }).catch(
 			(error: unknown) => error,
@@ -135,7 +137,41 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("connected mode with a browser websocket", 
 		);
 		expect(message).not.toContain("sk-secret-value");
 	}, 30_000);
+
+	it("names the endpoint, without its API key, when only the tab worker's connection is refused", async () => {
+		// A host at its connection limit: omp's own connection is accepted, the tab worker's is not.
+		using server = startWebSocketOnlyServer(headless().wsEndpoint, { accept: 1 });
+		const app = `ws://127.0.0.1:${server.port}/devtools/browser/x?apiKey=sk-secret-value`;
+		const tool = session();
+		const failure = await createBrowserPrelude(tool)
+			.invoke({ action: "open", name: "ws-tab-refused", timeout: 20, app }, { session: tool, toolCallId: "tab" })
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(Error);
+		const message = (failure as Error).message;
+		expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser/x`);
+		expect(message).not.toContain("sk-secret-value");
+	}, 30_000);
 });
+
+it("keeps the API key of a discovered websocket out of a refused attach", async () => {
+	using server = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(req) {
+			const { host, pathname } = new URL(req.url);
+			if (pathname !== "/json/version") return new Response("no", { status: 403 });
+			return Response.json({ webSocketDebuggerUrl: `ws://${host}/devtools/browser/x?apiKey=sk-secret-value` });
+		},
+	});
+	const cdpUrl = `http://127.0.0.1:${server.port}`;
+	const failure = await acquireBrowser({ kind: "connected", cdpUrl }, { cwd: process.cwd() }).catch(
+		(error: unknown) => error,
+	);
+	expect(failure).toBeInstanceOf(Error);
+	const message = (failure as Error).message;
+	expect(message).toContain(`ws://127.0.0.1:${server.port}/devtools/browser/x`);
+	expect(message).not.toContain("sk-secret-value");
+}, 30_000);
 
 describe("connected mode waiting on a browser websocket", () => {
 	it("stops waiting when the open is aborted, as while the user has not allowed the connection yet", async () => {
