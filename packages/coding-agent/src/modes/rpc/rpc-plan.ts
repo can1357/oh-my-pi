@@ -167,9 +167,14 @@ export class RpcPlanController {
 			await session.sendPlanModeContext({ deliverAs: "steer" });
 			if (superseded()) return;
 		}
-		session.sessionManager.appendModeChange("plan", {
+		this.#journalPlan(planFilePath);
+	}
+
+	/** Records plan mode on `planFilePath`, with the service tiers a reopened transcript returns to. */
+	#journalPlan(planFilePath: string): void {
+		this.#session.sessionManager.appendModeChange("plan", {
 			planFilePath,
-			...prePlanServiceTierJournalData(session.prePlanServiceTiers),
+			...prePlanServiceTierJournalData(this.#session.prePlanServiceTiers),
 		});
 	}
 
@@ -226,10 +231,7 @@ export class RpcPlanController {
 					workflow: state?.workflow ?? "parallel",
 					reentry: false,
 				});
-				session.sessionManager.appendModeChange("plan", {
-					planFilePath: DEFAULT_PLAN_FILE_URL,
-					...prePlanServiceTierJournalData(session.prePlanServiceTiers),
-				});
+				this.#journalPlan(DEFAULT_PLAN_FILE_URL);
 			}
 			this.#previousTools = { ...previous, sessionId };
 			session.setPlanProposalHandler(this.#onProposal);
@@ -353,7 +355,7 @@ export class RpcPlanController {
 		// Anything else keeps planning on the plan just reviewed, and the agent waits for the user's feedback.
 		if (state.planFilePath !== planFilePath) {
 			session.setPlanModeState({ ...state, planFilePath });
-			session.sessionManager.appendModeChange("plan", { planFilePath });
+			this.#journalPlan(planFilePath);
 		}
 		session.awaitUserBeforePlanDecision();
 		return notApproved(true);

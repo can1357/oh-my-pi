@@ -18,7 +18,8 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { RpcPlanController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
+import { resolvePlanFilePath } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
+import { RPC_PLAN_REFINE_OPTION, RpcPlanController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
@@ -546,6 +547,7 @@ describe("role model fast mode", () => {
 			extra: Partial<CreateAgentSessionOptions>,
 			check: (reopened: AgentSession) => void | Promise<void>,
 			defaultFast = false,
+			whilePlanning?: (planning: AgentSession) => Promise<void>,
 		): Promise<void> {
 			const dir = TempDir.createSync("@pi-reopen-plan-");
 			try {
@@ -557,8 +559,9 @@ describe("role model fast mode", () => {
 				await startSession(
 					{ settings, seedRoleFast: true, sessionManager: SessionManager.create(dir.path(), dir.path()) },
 					async planning => {
-						await new RpcPlanController(planning, async () => undefined).setEnabled(true);
+						await new RpcPlanController(planning, async () => RPC_PLAN_REFINE_OPTION).setEnabled(true);
 						expect(planning.serviceTierByFamily.openai).toBe("priority");
+						await whilePlanning?.(planning);
 						await planning.sessionManager.ensureOnDisk();
 						await planning.sessionManager.flush();
 						file = planning.sessionFile!;
@@ -588,6 +591,47 @@ describe("role model fast mode", () => {
 				await runPrintMode(reopened, { mode: "text" });
 				expect(reopened.serviceTierByFamily).toEqual({});
 			});
+		});
+
+		it("returns the standard tier after a refined plan moved to a new file", async () => {
+			await reopenPlan(
+				{},
+				reopened => {
+					new RpcPlanController(reopened, async () => undefined);
+					expect(reopened.serviceTierByFamily).toEqual({});
+				},
+				false,
+				async planning => {
+					const { sessionManager } = planning;
+					const plan = resolvePlanFilePath("local://foo-plan.md", {
+						localProtocolOptions: {
+							getArtifactsDir: () => sessionManager.getArtifactsDir(),
+							getSessionId: () => sessionManager.getSessionId(),
+						},
+						cwd: sessionManager.getCwd(),
+					});
+					await Bun.write(plan, "# Foo\n");
+					await planning.peekPlanProposalHandler()!("foo");
+					expect(planning.getPlanModeState()).toMatchObject({ enabled: true, planFilePath: "local://foo-plan.md" });
+				},
+			);
+		});
+
+		// No host reconciles plan mode here, as over ACP and with --plan-yolo.
+		it("returns the standard tier when plan mode stayed on across newSession", async () => {
+			await reopenPlan(
+				{},
+				reopened => {
+					new RpcPlanController(reopened, async () => undefined);
+					expect(reopened.serviceTierByFamily).toEqual({});
+				},
+				false,
+				async planning => {
+					expect(await planning.newSession()).toBe(true);
+					expect(planning.getPlanModeState()?.enabled).toBe(true);
+					expect(planning.serviceTierByFamily.openai).toBe("priority");
+				},
+			);
 		});
 
 		it("keeps an explicit `--service-tier none` over journaled Priority", async () => {

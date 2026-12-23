@@ -15717,9 +15717,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			else this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			// The preference goes to the carried model's family: a fallback still serving may run another family,
-			// which resume does not go back to.
+			// which resume does not go back to. Plan mode may stay on without an entry here that a resume could
+			// leave it by, so record the tiers it returns to, not PLAN's.
 			if (!this.#seedTranscriptRoleFast(carriedRole, carriedModel)) {
-				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+				const prePlan = this.#prePlanServiceTiers;
+				this.sessionManager.appendServiceTierChange(
+					prePlan ? (Object.keys(prePlan).length > 0 ? prePlan : null) : this.#models.serviceTierEntry(),
+				);
 			}
 			this.#recordModelPreset();
 
