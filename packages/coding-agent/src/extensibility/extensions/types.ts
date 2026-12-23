@@ -50,6 +50,7 @@ import type {
 	ThinkingLevel,
 	ToolApproval,
 	ToolLoadMode,
+	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ContextUsage } from "../../modes/view-model/status-line/types";
@@ -117,7 +118,8 @@ import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
-import type { ApprovalMode } from "../../tools/approval";
+import type { ApprovalMode, ResolvedApproval } from "../../tools/approval";
+import type { ApprovalCall, ApprovalReview } from "../../tools/approval-review";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import type { EventBus } from "../../utils/event-bus";
 import type {
@@ -404,6 +406,11 @@ export interface ExtensionApprovalPrompt {
 	 * that does not render them still answers `once`/`session`/`deny`.
 	 */
 	grants?: readonly ExtensionApprovalGrant[];
+	/**
+	 * Why the session's reviewer handed this call to a person (its rationale, or why it could not judge), on
+	 * one line; absent on every other prompt. A host shows it with the prompt.
+	 */
+	review?: string;
 }
 
 /** One remembered-approval choice of an `always-ask-cached` prompt. */
@@ -1738,6 +1745,14 @@ export interface ToolApprovalRequestedEvent {
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	/** What raised the prompt: the approval `mode`, a `tool` or `user` policy, or a `restriction` (`tools.restrictedFolders`). */
+	source?: ResolvedApproval["source"];
+	tier: ToolTier;
+	/**
+	 * The call itself, on a prompt the session's reviewer answers once every handler of this event returned
+	 * without answering it: the host dialog then opens only if the reviewer hands the call on.
+	 */
+	call?: ApprovalCall;
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
@@ -1764,8 +1779,13 @@ export interface ToolApprovalResolvedEvent {
 	/** The answer: true when approved. A call aborted after an approval still reports `true`; its tool result shows the abort. */
 	approved: boolean;
 	reason?: string;
-	/** `extension` when `ctx.resolveToolApproval` gave the answer; `local` for the host's dialog, an abort or a headless refusal. */
-	by: "local" | "extension";
+	/**
+	 * `reviewer` when the session's reviewer gave the answer; `extension` when `ctx.resolveToolApproval` did;
+	 * `local` for the host's dialog, an abort or a headless refusal.
+	 */
+	by: "local" | "extension" | "reviewer";
+	/** The reviewer's conclusion when it judged the call; one it handed on (`ask`) keeps the answerer who settled it. */
+	review?: ApprovalReview;
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */

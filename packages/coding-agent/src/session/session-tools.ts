@@ -70,11 +70,13 @@ import {
 	type ApprovalMode,
 	approvalRestrictions,
 	denyError,
+	type ResolvedApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
 	restrictedFolderReason,
 } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
+import { isReviewableApproval } from "../tools/approval-review";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
@@ -1615,16 +1617,6 @@ export class SessionTools {
 					if (!permissionIntent) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 					}
-					// Preserve the exact arguments authorized by a selected or
-					// persisted ACP grant; inner handlers may mutate `args` in place.
-					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
-					const command =
-						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
-							? stringProperty(args, "command")
-							: undefined;
-					const commandContent = command
-						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
-						: undefined;
 					// Short-circuit on persisted decisions.
 					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
 					if (persisted === "reject_always") {
@@ -1633,6 +1625,19 @@ export class SessionTools {
 					if (signal?.aborted) {
 						throw new ToolAbortError("Permission request cancelled");
 					}
+					// The inner broker reviews the final, possibly rewritten arguments and asks ACP on handoff.
+					// ACP's implicit-yolo prompt has no corresponding inner approval.
+					if (
+						!persisted &&
+						target instanceof ExtensionToolWrapper &&
+						mode === approvalMode &&
+						isReviewableApproval(approvalMode, acpResolved, this.#host.extensionRunner()?.approvalReviewer)
+					) {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
+					}
+					// Preserve the exact arguments authorized by a selected or
+					// persisted ACP grant; inner handlers may mutate `args` in place.
+					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
 					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
 						const aliases = [acpResolved.policyKey, target.customWireName].filter(
 							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
@@ -1669,6 +1674,13 @@ export class SessionTools {
 					if (ctx?.approvalUnavailable) {
 						throw new ToolError(`Tool "${target.name}" requires approval, but ${ctx.approvalUnavailable}.`);
 					}
+					const command =
+						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
+							? stringProperty(args, "command")
+							: undefined;
+					const commandContent = command
+						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
+						: undefined;
 					let settleApproval: (approved: boolean, reason?: string) => Promise<void> = async () => {};
 					try {
 						const outcome = await requestPermissionWithSteering(
@@ -1701,7 +1713,7 @@ export class SessionTools {
 									toolCallId,
 									target.name,
 									mode,
-									acpResolved.reason,
+									acpResolved,
 									permissionIntent.title,
 									ctx,
 								);
@@ -1754,14 +1766,16 @@ export class SessionTools {
 		toolCallId: string,
 		toolName: string,
 		approvalMode: ApprovalMode,
-		reason: string | undefined,
+		{ reason, source, tier }: ResolvedApproval,
 		title: string,
 		ctx: AgentToolContext | undefined,
 	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
 		const records = this.#host.sessionManager;
 		const secrets = ctx?.toolSecrets;
 		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
+		const approvalId = crypto.randomUUID();
 		await recordToolApprovalRequested(records, {
+			approvalId,
 			toolCallId,
 			...(ctx?.parentToolCallId !== undefined && { parentToolCallId: ctx.parentToolCallId }),
 			toolName,
@@ -1772,6 +1786,7 @@ export class SessionTools {
 			const journalReason =
 				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
 			await recordToolApprovalResolved(records, {
+				approvalId,
 				toolCallId,
 				toolName,
 				approved,
@@ -1784,7 +1799,6 @@ export class SessionTools {
 			return recordResolved;
 		}
 		const sessionId = this.#host.sessionManager.getSessionId();
-		const approvalId = crypto.randomUUID();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
@@ -1798,6 +1812,8 @@ export class SessionTools {
 			toolName,
 			...(reason ? { reason } : {}),
 			approvalMode,
+			...(source && { source }),
+			tier,
 			prompt: { full: title, compact: title },
 			safetyChecks: false,
 			answerable: false,

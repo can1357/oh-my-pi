@@ -64,6 +64,8 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
+	/** The reviewer's handoff reason, shown above the scrollable details. */
+	readonly reviewNote?: string;
 	/** A `bash` call's command, untruncated: natively drawn as the transcript draws it, in place of its details. */
 	readonly shellCommand?: string;
 	readonly grants?: readonly ApprovalGrant[];
@@ -229,12 +231,14 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		offset.set(0);
 	};
 	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
-	/** The header notes natively shown under the title (the same in the summary and the full prompt). */
+	/** The header notes natively shown under the title. */
 	const notes: string[] = [];
 	for (const line of summary.slice(1)) {
 		if (!HEADER_NOTE.test(line)) break;
 		notes.push(line);
 	}
+	const detailStart = notes.length;
+	if (options.reviewNote !== undefined) notes.push(options.reviewNote);
 	// Natively the call reads as a small terminal: the tool's icon and name in its title strip, a
 	// shell call's command as the transcript draws it, after a `$`.
 	const tool = title.startsWith(TOOL_TITLE) ? title.slice(TOOL_TITLE.length) : undefined;
@@ -277,6 +281,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			gap="md"
 			term={() => ({
 				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
+				reviewNote: options.reviewNote,
 				drafting: drafting(),
 				draftHost: options.draft !== undefined,
 				strict,
@@ -528,7 +533,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			);
 		}
 		return () => {
-			const body = details().slice(notes.length);
+			const body = details().slice(detailStart);
 			return (
 				body.length > 0 && (
 					<list key="details-scroll" role="omp.approval.code" max={{ lines: DETAIL_ROWS }}>

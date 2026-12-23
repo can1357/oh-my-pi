@@ -632,9 +632,14 @@ export class ExtensionUiController {
 	): Promise<ExtensionApprovalAnswer> {
 		const sessionLabel = prompt.session;
 		const onceLabel = approvalOnceLabel(prompt);
+		const reviewNote = prompt.review === undefined ? undefined : `Reviewer: ${prompt.review}`;
 		const request: CollabUiRequestDraft = {
 			kind: "select",
-			title: prompt.full,
+			// The guest's selector pages long details. Keep the reason on its first page.
+			title:
+				reviewNote === undefined
+					? prompt.full
+					: prompt.full.replace(/^[^\n]*/, heading => `${heading}\n${reviewNote}`),
 			options: approvalChoiceLabels(prompt),
 			approval: true,
 		};
@@ -696,6 +701,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										reviewNote,
 										shellCommand: prompt.shellCommand,
 										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 										timeout: dialogOptions?.timeout,

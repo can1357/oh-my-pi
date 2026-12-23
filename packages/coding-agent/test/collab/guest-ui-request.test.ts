@@ -8,6 +8,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -421,6 +422,24 @@ async function answerSelect(guest: RawGuest, value: string) {
 	guest.send({ t: "ui-response", reqId: request.reqId, value });
 	return request;
 }
+
+it("tells a guest why the reviewer handed the call on right below the heading, before any long details", async () => {
+	const { ctx, controller, guest } = await openAsk();
+	const getQueuedMessages = () => ({ steering: [], followUp: [], liveSteered: 0 });
+	Object.assign(ctx.session, { agent: new Agent(), getQueuedMessages });
+	const details = `Path: notes.txt\n${"Pending content\n".repeat(30)}End of content`;
+	const advice = `a human check. ${"Confirm the destination. ".repeat(20)}End of review.`;
+
+	const pending = controller.showCollabAwareApproval({
+		full: `Allow tool: write\n${details}`,
+		compact: "Allow tool: write\nPath: notes.txt",
+		review: `The destination needs ${advice}`,
+	});
+
+	const { title } = await answerSelect(guest, "Approve");
+	expect(title).toBe(`Allow tool: write\nReviewer: The destination needs ${advice}\n${details}`);
+	expect(await pending).toBe("once");
+});
 
 describe("guest ask host reconnect", () => {
 	it.each(["guest", "host"])("lets a writer answer an open ask after a %s disconnect", async disconnect => {

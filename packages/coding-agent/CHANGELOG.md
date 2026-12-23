@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Sessions can provide a reviewer for tool prompts raised by the approval mode. Extensions can see which rule raised the prompt and whether the reviewer answered it ([#23647](https://github.com/can1357/oh-my-pi/pull/23647) by [@MilesCranmerBot](https://github.com/MilesCranmerBot)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

@@ -1,8 +1,9 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
+import { type KeyEvent, nativeRendering, setNativeRenderingForTest, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -662,6 +663,37 @@ describe("ExtensionUiController tool approval", () => {
 		now = 2_000;
 		return { h, pending };
 	}
+
+	it.each(["terminal", "Tern"])("%s shows the reviewer's reason once, before and after expansion", async face => {
+		const native = nativeRendering();
+		setNativeRenderingForTest(face === "Tern");
+		const { h, pending } = approving({
+			compact: "Allow tool: write\nReason: Protected path\nSummary line",
+			full: "Allow tool: write\nReason: Protected path\nSummary line\nFull-only detail",
+			review: "The destination needs a check.",
+		});
+		const shown = () =>
+			face === "Tern" ? JSON.stringify(describeTree(h.ctx.shell.focused()!, corpusEnvironment("dark"))) : h.screen();
+		try {
+			const compact = shown();
+			expect(compact.split("Reviewer: The destination needs a check.")).toHaveLength(2);
+			expect(compact).toContain("Summary line");
+			expect(compact).not.toContain("Full-only detail");
+
+			h.press("ctrl+o");
+			const expanded = shown();
+			expect(expanded.split("Reviewer: The destination needs a check.")).toHaveLength(2);
+			expect(expanded).toContain("Full-only detail");
+
+			h.press("ctrl+o");
+			expect(shown()).toBe(compact);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		} finally {
+			setNativeRenderingForTest(native);
+			h.term.dispose();
+		}
+	});
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
 		const { h, pending } = approving({ session: "Approve bash for this session" });

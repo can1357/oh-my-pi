@@ -1,12 +1,15 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ApprovalAnswerer, ApprovalMode } from "../tools/approval";
+import type { ApprovalReview } from "../tools/approval-review";
 import type { SessionManager } from "./session-manager";
 
 const TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE = "tool_approval_requested";
 const TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE = "tool_approval_resolved";
 
-/** Persisted when a tool call starts waiting on the user's approval. */
+/** Persisted when a tool call starts waiting on the user's approval; for a call a reviewer answers, once its review ends. */
 export interface ToolApprovalRequestedData {
+	/** Pairs this record with its resolution: unlike `toolCallId`, never reused within a session. Absent in older records. */
+	approvalId?: string;
 	toolCallId: string;
 	/** Eval or kernel-defined tool invocation that dispatched this call; absent for direct calls. */
 	parentToolCallId?: string;
@@ -18,13 +21,20 @@ export interface ToolApprovalRequestedData {
 
 /** Persisted when that wait ends: approved, denied, aborted, or refused for lack of a UI. */
 export interface ToolApprovalResolvedData {
+	/** The `approvalId` of the request this resolves. Absent in older records. */
+	approvalId?: string;
 	toolCallId: string;
 	toolName: string;
 	/** The answer, not whether the call ran: a call aborted after an approval keeps `true`. */
 	approved: boolean;
 	reason?: string;
-	/** `extension` when an extension answered through `ctx.resolveToolApproval`; `local` otherwise. */
+	/**
+	 * `reviewer` when the session's reviewer answered; `extension` when an extension answered through
+	 * `ctx.resolveToolApproval`; `local` otherwise.
+	 */
 	by: ApprovalAnswerer;
+	/** The reviewer's conclusion, when it judged the call; one it handed on (`ask`) keeps the answerer who settled it. */
+	review?: ApprovalReview;
 	resolvedAt: string;
 }
 
