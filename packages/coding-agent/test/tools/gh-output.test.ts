@@ -280,6 +280,22 @@ for (const [mode, cases] of [
 	});
 }
 
+it("shows in the watch card that a passed run never finished its jobs", async () => {
+	mockSchedulerWaitWithClock();
+	const run = { id: 77, name: "CI", status: "completed", conclusion: "success" };
+	const jobs = [{ id: 1, name: "smoke", status: "in_progress" }];
+	vi.spyOn(github, "json").mockImplementation((async (_cwd: string, args: string[]) =>
+		args.some(arg => arg.endsWith("/jobs")) ? { total_count: 1, jobs } : run) as unknown as typeof github.json);
+	const result = await new GithubTool(await createSession()).execute("watch-unfinished", {
+		op: "run_watch",
+		repo: "owner/repo",
+		run: "77",
+	});
+	const rendered = card({ name: "github", args: { op: "run_watch" }, result });
+	expect(Bun.stripANSI(rendered.rows.join("\n"))).toContain("still lists 1 unfinished job.");
+	expect(rendered.native).toContain("still lists 1 unfinished job.");
+});
+
 it("keeps multiline gh stderr on one terminal diagnostic row", async () => {
 	const session = await createSession();
 	vi.spyOn(github, "json")

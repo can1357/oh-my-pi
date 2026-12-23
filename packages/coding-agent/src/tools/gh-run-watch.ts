@@ -811,7 +811,7 @@ export async function executeRunWatch(
 		Date.now() - watchStartMs < RUN_WATCH_FAST_WINDOW_MS ? RUN_WATCH_INTERVAL_DEFAULT : RUN_WATCH_INTERVAL_SLOW;
 	const pollFailures = new PollFailureBackoff(signal);
 	let unfinishedJobsSinceMs: number | undefined;
-	/** Whether to keep polling for the jobs of passed runs, up to the give-up limit. */
+	/** Whether to keep polling for the jobs of passed runs. Every poll must ask, or the give-up clock never resets. */
 	const awaitsUnfinishedJobs = (runs: GhRunSnapshot[]): boolean => {
 		if (!runs.some(isPassedRunWithUnfinishedJobs)) {
 			unfinishedJobsSinceMs = undefined;
@@ -847,6 +847,7 @@ export async function executeRunWatch(
 
 			let failedJobs = run.jobs.filter(isFailedJob);
 			const runCompleted = run.status === "completed";
+			const awaitingJobs = awaitsUnfinishedJobs([run]);
 
 			if (failedJobs.length > 0) {
 				if (!runCompleted && graceSeconds > 0) {
@@ -906,9 +907,10 @@ export async function executeRunWatch(
 				);
 			}
 
-			if (runCompleted && !awaitsUnfinishedJobs([run])) {
+			if (runCompleted && !awaitingJobs) {
 				const finalDetails = buildRunWatchDetails(repo, run, {
 					state: "completed",
+					note: describeUnfinishedJobs([run]),
 				});
 				return buildTextResult(formatRunWatchResult(repo, run, [], tail), run.url, finalDetails);
 			}
@@ -973,6 +975,7 @@ export async function executeRunWatch(
 			details,
 		});
 
+		const awaitingJobs = awaitsUnfinishedJobs(runs);
 		const outcome = getRunCollectionOutcome(runs);
 		if (outcome === "failure") {
 			let failedPairs = runs.flatMap(run => run.jobs.filter(isFailedJob).map(job => ({ run, job })));
@@ -1038,11 +1041,14 @@ export async function executeRunWatch(
 		const onlyUnfinishedJobsLeft =
 			runs.length > 0 &&
 			runs.every(run => getRunSnapshotOutcome(run) === "success" || isPassedRunWithUnfinishedJobs(run));
-		if (onlyUnfinishedJobsLeft && !awaitsUnfinishedJobs(runs)) {
+		if (onlyUnfinishedJobsLeft && !awaitingJobs) {
 			return buildTextResult(
 				formatCommitRunWatchResult(repo, headSha, branch, runs, [], tail),
 				undefined,
-				buildCommitRunWatchDetails(repo, headSha, branch, runs, { state: "completed" }),
+				buildCommitRunWatchDetails(repo, headSha, branch, runs, {
+					state: "completed",
+					note: describeUnfinishedJobs(runs),
+				}),
 			);
 		}
 		if (!everSawRuns && Date.now() - watchStartMs >= RUN_WATCH_NO_RUNS_GIVE_UP_MS) {

@@ -1232,10 +1232,15 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 		const build = { id: 201, name: "build", status: "completed", conclusion: "success" };
 
 		/** Watch run 77, which always reads as passed, serving one job list per poll and repeating the last. */
-		async function watchJobs(jobLists: object[][], otherRuns: object[] = []) {
+		async function watchJobs(
+			jobLists: object[][],
+			otherRuns: object[] = [],
+			runPolls = [runSnapshot("owner/repo", 77)],
+		) {
 			mockSchedulerWaitWithClock();
 			let jobsPoll = 0;
-			const run = runSnapshot("owner/repo", 77);
+			let runPoll = 0;
+			const nextRun = () => runPolls[Math.min(runPoll++, runPolls.length - 1)]!;
 			vi.spyOn(github, "run").mockImplementation(async (_cwd, args) => {
 				const endpoint = args.find(arg => arg.startsWith("/repos/"));
 				if (endpoint === "/repos/owner/repo/actions/jobs/202/logs") {
@@ -1243,8 +1248,9 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 				}
 				let response: unknown;
 				if (endpoint === "/repos/owner/repo/branches/main") response = { commit: { sha: "0123456789abcdef" } };
-				else if (endpoint === "/repos/owner/repo/actions/runs/77") response = run;
-				else if (endpoint === "/repos/owner/repo/actions/runs") response = { workflow_runs: [run, ...otherRuns] };
+				else if (endpoint === "/repos/owner/repo/actions/runs/77") response = nextRun();
+				else if (endpoint === "/repos/owner/repo/actions/runs")
+					response = { workflow_runs: [nextRun(), ...otherRuns] };
 				else if (endpoint === "/repos/owner/repo/actions/runs/77/jobs") {
 					const jobs = jobLists[Math.min(jobsPoll++, jobLists.length - 1)]!;
 					response = { total_count: jobs.length, jobs };
@@ -1283,6 +1289,22 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(state).toBe("completed");
 			expect(text).toContain("still lists 1 unfinished job.");
 			expect(text).not.toContain("passed.");
+		});
+
+		it("waits the full limit again when a re-run interrupts the mismatch", async () => {
+			// The re-run outlasts the limit; its own job list then lags for one poll.
+			const rerun = Array.from({ length: 40 }, () =>
+				runSnapshot("owner/repo", 77, { status: "in_progress", conclusion: null }),
+			);
+			const passed = runSnapshot("owner/repo", 77);
+			const lagging = [build, smoke("in_progress")];
+			const { text } = await watchJobs(
+				[...Array.from({ length: 42 }, () => lagging), [build, smoke("completed", "success")]],
+				[],
+				[passed, ...rerun, passed],
+			);
+			expect(text).toContain("- [success] smoke");
+			expect(text).toContain("passed.");
 		});
 
 		if (mode === "commit") {
