@@ -328,7 +328,10 @@ describe("composer predictions on another model", () => {
 				userMessage(`${"x".repeat(500)} sk-${"z".repeat(60)} private suffix`),
 				{
 					...userMessage("private expanded attachment"),
-					richText: ["Look here", { type: "paste", n: 1, wrapped: true, content: "private paste" }],
+					richText: [
+						"Look here https://privateUser@example.org/a?token=privateToken",
+						{ type: "paste", n: 1, wrapped: true, content: "private paste" },
+					],
 				},
 				{ ...userMessage("private synthetic"), synthetic: true },
 				{ ...userMessage("private instruction"), attribution: "agent" },
@@ -384,6 +387,75 @@ describe("composer predictions on another model", () => {
 			expect.stringMatching(/y+ https:\/\/example\.org\/b Continue\?$/),
 			"Predict.",
 		]);
+	});
+
+	describe("with multiple provider accounts", () => {
+		const accounts = useSessionHarness();
+
+		it("honors the session's account pin without sharing conversation lineage", async () => {
+			const auth = accounts.authStorage;
+			auth.keys.removeRuntime("anthropic");
+			await auth.credentials.set("anthropic", [
+				oauthCredential("first-fixture", { accountId: "first" }),
+				oauthCredential("second-fixture", { accountId: "second" }),
+			]);
+			const side = createMockModel({ responses: [{ content: ["Continue"] }] });
+			const { session } = accounts.create({
+				settings: { "composer.predictionModel": "anthropic/claude-haiku-4-5" },
+				config: { sideStreamFn: side.stream },
+			});
+			const second = auth.oauth.accounts("anthropic").find(account => account.accountId === "second")!;
+			expect(auth.sessions.pin("anthropic", session.sessionId, second.credentialId)).toBe(true);
+			await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." });
+			const { options } = side.calls[0]!;
+			expect(await resolveApiKeyOnce(options?.apiKey)).toBe("second-fixture");
+			expect(options?.sessionId).toBeUndefined();
+			expect(options?.parentSessionId).toBeUndefined();
+		});
+	});
+
+	const predictionSettings = {
+		"composer.predictionModel": "prediction-fixture/small",
+		"retry.enabled": true,
+		"retry.fallbackChains": { "prediction-fixture/small": ["prediction-fixture/backup"] },
+	};
+
+	it("journals every prediction attempt when only a purpose is supplied", async () => {
+		const { session, sessionManager } = harness.create({
+			settings: predictionSettings,
+			config: {
+				sideStreamFn: model =>
+					model.id === "small" ? errorStream(model, { errorMessage: "503 unavailable" }) : textStream(model, "Go"),
+			},
+		});
+		await session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict.", purpose: "extension" });
+		const entries = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+		expect(entries.map(entry => [entry.purpose, entry.model, entry.stopReason])).toEqual([
+			["extension", "small", "error"],
+			["extension", "backup", "stop"],
+		]);
+	});
+
+	it.each(["relaxed trigger", "revoked chain"] as const)("stops a prediction fallback after a %s", async mode => {
+		const operator = Settings.isolated({
+			...predictionSettings,
+			"retry.fallbackOn": mode === "relaxed trigger" ? "usage-limit" : "any",
+		});
+		const settings = operator.overlay({ "retry.fallbackOn": "any" }, { derived: true });
+		const attempted: string[] = [];
+		const { session } = harness.create({
+			config: {
+				settings,
+				sideStreamFn(model) {
+					attempted.push(model.id);
+					if (mode === "revoked chain") cfgRetryFallbackChains.override(operator, {});
+					return errorStream(model, { errorMessage: "503 unavailable" });
+				},
+			},
+		});
+		const error = await rejectionOf(session.runEphemeralTurn({ composerPrediction: true, promptText: "Predict." }));
+		expect(String(error)).toContain("503 unavailable");
+		expect(attempted).toEqual(["small"]);
 	});
 
 	it("skips inference when the selected model's window leaves no room for a reply", async () => {
