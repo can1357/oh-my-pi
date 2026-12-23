@@ -7,7 +7,12 @@
 import { type AuthStorage, type FetchImpl, resolveApiKeyOnce, seedApiKeyResolver, withAuth } from "@oh-my-pi/pi-ai";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
-import { configuredFirecrawlBaseUrl, FIRECRAWL_DEFAULT_BASE_URL, resolveFirecrawlUrl } from "../../firecrawl";
+import {
+	configuredFirecrawlBaseUrl,
+	FIRECRAWL_DEFAULT_BASE_URL,
+	isFirecrawlSelfHosted,
+	resolveFirecrawlUrl,
+} from "../../firecrawl";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
@@ -145,8 +150,7 @@ async function withFirecrawlKey<T>(
 	call: (apiKey: string | undefined) => Promise<T>,
 	{ hostedOnly }: { hostedOnly: boolean },
 ): Promise<{ data: T; apiKey: string | undefined }> {
-	const selfHosted = configuredFirecrawlBaseUrl() !== undefined;
-	if (hostedOnly && selfHosted) {
+	if (hostedOnly && isFirecrawlSelfHosted()) {
 		return { data: await call(undefined), apiKey: undefined };
 	}
 	const keyResolver = params.authStorage.keys.resolver("firecrawl", { sessionId: params.sessionId });
@@ -156,7 +160,10 @@ async function withFirecrawlKey<T>(
 		const data = await withAuth(seedApiKeyResolver(apiKey, keyResolver), key => call(key), { signal: params.signal });
 		return { data, apiKey };
 	}
-	if (params.authStorage.keys.source("firecrawl") !== undefined && !selfHosted) {
+	if (
+		params.authStorage.keys.source("firecrawl") !== undefined &&
+		(hostedOnly || configuredFirecrawlBaseUrl() === undefined)
+	) {
 		throw new SearchProviderError(
 			provider,
 			"Firecrawl credentials could not be resolved. Check your configured API key or credential helper.",
@@ -351,7 +358,7 @@ export class FirecrawlDeveloperProvider extends SearchProvider {
 
 	/** Keyless when no hosted-usable credential exists: either none is configured, or a self-hosted endpoint makes the configured one belong to that server. */
 	override isKeyless(authStorage: AuthStorage): boolean {
-		return authStorage.keys.source("firecrawl") === undefined || configuredFirecrawlBaseUrl() !== undefined;
+		return authStorage.keys.source("firecrawl") === undefined || isFirecrawlSelfHosted();
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {

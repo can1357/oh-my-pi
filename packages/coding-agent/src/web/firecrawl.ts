@@ -17,6 +17,16 @@ export function configuredFirecrawlBaseUrl(): string | undefined {
 }
 
 /**
+ * Whether the configured base URL names a server other than the hosted API, so
+ * the configured credential belongs to that server. An unparsable base counts
+ * as self-hosted: its credential must not reach the hosted API by accident.
+ */
+export function isFirecrawlSelfHosted(): boolean {
+	const configured = configuredFirecrawlBaseUrl();
+	return configured !== undefined && URL.parse(configured)?.host !== new URL(FIRECRAWL_DEFAULT_BASE_URL).host;
+}
+
+/**
  * Resolve a Firecrawl endpoint URL, applying the `FIRECRAWL_BASE_URL` (or its
  * `FIRECRAWL_API_URL` alias) self-hosting override when set. A configured base
  * keeps an explicit `/v1` or `/v2` suffix and is otherwise defaulted to `/v2`.

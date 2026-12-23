@@ -292,6 +292,20 @@ describe("Firecrawl Developer Index provider", () => {
 		expect(response.authMode).toBe("keyless");
 	});
 
+	it.each([
+		{ FIRECRAWL_BASE_URL: undefined, FIRECRAWL_API_URL: "https://api.firecrawl.dev" },
+		{ FIRECRAWL_BASE_URL: "https://API.firecrawl.dev/v1/", FIRECRAWL_API_URL: undefined },
+	])("uses the configured credential when the base URL names the hosted API: %p", async env => {
+		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
+		await withEnv(env, async () => {
+			const response = await searchFirecrawlDeveloper({ ...devParams("explicit hosted base"), fetch });
+			expect(response.authMode).toBe("api_key");
+			expect(new FirecrawlDeveloperProvider().isKeyless(providerAuthStorage)).toBe(false);
+		});
+		expect(requests[0].headers.get("Authorization")).toBe(`Bearer ${TEST_KEY}`);
+		expect(`${requests[0].url.origin}${requests[0].url.pathname}`).toBe(DEV_URL);
+	});
+
 	it("runs keyless instead of erroring when an unresolvable credential belongs to a self-hosted server", async () => {
 		const authStorage = createInMemoryAuthStorage();
 		storages.push(authStorage);
