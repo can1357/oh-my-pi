@@ -639,6 +639,17 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getToolByName(rpcHostTool.name)?.label).toBe(rpcHostTool.label);
 	});
 
+	it("rejects RPC host tools in the reserved mcp__ namespace instead of losing them on MCP refresh", async () => {
+		const session = await open();
+		await session.refreshRpcHostTools([def("demo__ping")]);
+		await expect(session.refreshRpcHostTools([def("mcp__demo_ping"), def("demo__ping")])).rejects.toThrow(
+			'RPC host tool "mcp__demo_ping" uses the "mcp__" prefix, which is reserved for MCP tools',
+		);
+		await session.refreshMCPTools([]);
+		expect(session.getToolByName("mcp__demo_ping")).toBeUndefined();
+		expect(session.getEnabledToolNames()).toContain("demo__ping");
+	});
+
 	it("serializes late extension activation with MCP refreshes", async () => {
 		const mcpTool = mcpDef("mcp__serialized_refresh_lookup", "serialized", "refresh_lookup");
 		const session = await open({ extensions: [lateExt(def("serialized_lifecycle_tool"))] });
