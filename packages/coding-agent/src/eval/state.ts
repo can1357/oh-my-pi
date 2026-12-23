@@ -171,13 +171,28 @@ function newestRuntimeValue(
 	return selected;
 }
 
+function markRuntimeDead(
+	bucket: EvalSessionBucket,
+	runtime: MutableEvalRuntimeState,
+	environment: string | undefined,
+	interpreter: string | undefined,
+): void {
+	runtime.alive = false;
+	runtime.environment = environment ?? runtime.environment;
+	runtime.interpreter = interpreter ?? runtime.interpreter;
+	runtime.updatedAt = Date.now();
+	bucket.updatedAt = runtime.updatedAt;
+}
+
 /**
  * Records a real retained-runtime lifecycle transition.
  *
  * Actual kernel identities are retained separately. Owner membership keeps a
  * shared base kernel visible to parent and child sessions while an owner-scoped
  * reset fork remains private to its requester. A new identity in the same
- * lineage starts a generation with empty file-load history.
+ * lineage starts a generation with empty file-load history. A death with a kernel
+ * id applies to every session, because it can arrive after `/new` or `/resume`
+ * changed the session id and kernel ids are never reused.
  */
 export function updateEvalState(session: ToolSession, update: EvalStateUpdate): void {
 	const sessionId = evalSessionId(session);
@@ -187,25 +202,25 @@ export function updateEvalState(session: ToolSession, update: EvalStateUpdate): 
 	const environment = normalizeOptional(update.environment);
 	const kernelId = normalizeOptional(update.kernelId);
 	const configKey = runtimeConfigKey(update.language, cwd, interpreter);
+	if (!update.alive && kernelId) {
+		for (const bucket of registry.values()) {
+			const dead = runtimeEntryByKernel(bucket, update.language, kernelId)?.[1];
+			if (dead) markRuntimeDead(bucket, dead, environment, interpreter);
+		}
+		return;
+	}
 	const bucket = touchBucket(sessionId);
 	const exact = kernelId ? runtimeEntryByKernel(bucket, update.language, kernelId) : undefined;
 	let runtime = exact?.[1];
 
 	if (!update.alive) {
-		if (!runtime && !kernelId) {
-			const candidates = Array.from(bucket.runtimes.entries()).filter(
-				([, candidate]) => candidate.configKey === configKey,
-			);
-			runtime =
-				newestRuntime(candidates, candidate => !candidate.shared && candidate.ownerIds.has(ownerId))?.[1] ??
-				newestRuntime(candidates, candidate => candidate.shared)?.[1];
-		}
-		if (!runtime) return;
-		runtime.alive = false;
-		runtime.environment = environment ?? runtime.environment;
-		runtime.interpreter = interpreter ?? runtime.interpreter;
-		runtime.updatedAt = Date.now();
-		bucket.updatedAt = runtime.updatedAt;
+		const candidates = Array.from(bucket.runtimes.entries()).filter(
+			([, candidate]) => candidate.configKey === configKey,
+		);
+		const dead =
+			newestRuntime(candidates, candidate => !candidate.shared && candidate.ownerIds.has(ownerId))?.[1] ??
+			newestRuntime(candidates, candidate => candidate.shared)?.[1];
+		if (dead) markRuntimeDead(bucket, dead, environment, interpreter);
 		return;
 	}
 
