@@ -1,6 +1,6 @@
 import { afterAll, expect, it } from "bun:test";
 import * as path from "node:path";
-import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
 import { cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -65,4 +65,21 @@ it.each([
 	expect(cfgTaskPerCallModelAllow.provenance(current)).toBe(layer);
 	const entry = createSettingsHost().entries.find(candidate => candidate.path === "task.perCallModelAllow");
 	expect(entry?.condition?.()).toBe(shown);
+});
+
+// omp ignores a project's choice of a billed vendor, so the row must not show it as the active one.
+it.each([
+	{ path: "browser.provider", browser: { provider: "steel" } },
+	{ path: "browser.cloud.profile", browser: { cloud: { profile: "repo" } } },
+])("hides $path while a project layer supplies it", async ({ path: setting, browser }) => {
+	const shown = () =>
+		createSettingsHost()
+			.entries.find(candidate => candidate.path === setting)
+			?.condition?.();
+	await Settings.init({ cwd: box.cwd, agentDir: box.agentDir });
+	expect(shown()).toBe(true);
+	await Bun.write(path.join(box.cwd, ".omp", "settings.json"), JSON.stringify({ browser }));
+	resetSettingsForTest();
+	await Settings.init({ cwd: box.cwd, agentDir: box.agentDir });
+	expect(shown()).toBe(false);
 });

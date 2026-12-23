@@ -43,6 +43,7 @@ export const cfgBrowserProvider = register({
 		label: "Browser Provider",
 		description:
 			"Where an open without app runs: local (omp's own browser, Tern, cmux) or a cloud browser vendor (steel, browserbase, kernel, browser-use). omp creates a session with the vendor's API key (STEEL_API_KEY, BROWSERBASE_API_KEY, KERNEL_API_KEY, BROWSER_USE_API_KEY), shows the user its live view link, and releases it when its last tab closes, the session ends or omp exits. Page contents, cookies and logins are then at the vendor. Only global, --config and runtime settings count: a project's settings never choose a billed vendor. The relay and an explicit app take precedence; app \"own\" opts one open out.",
+		condition: "browserProviderNotProject",
 		options: [
 			{ value: "local", label: "Local" },
 			{ value: "steel", label: "Steel" },
@@ -63,6 +64,7 @@ export const cfgBrowserCloudProfile = register({
 		label: "Cloud Browser Profile",
 		description:
 			"Name of the saved browser state a cloud session starts from and saves back to, so logins persist between runs: a Steel profile, a Browserbase context, a Kernel or Browser Use profile. omp creates it on first use. Unset: every session starts empty.",
+		condition: "browserCloudProfileNotProject",
 	},
 });
 

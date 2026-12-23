@@ -16,6 +16,7 @@ import { showsUsage } from "../modes/view-model/overlays/usage-row";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgContextFilesExtra } from "../session/context-settings";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
+import { cfgBrowserCloudProfile, cfgBrowserProvider } from "../tools/browser/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
 import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
@@ -52,6 +53,8 @@ const CONDITIONS: Record<string, () => boolean> = {
 	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
 	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
+	browserProviderNotProject: whenSettings(s => cfgBrowserProvider.provenance(s) !== "project"),
+	browserCloudProfileNotProject: whenSettings(s => cfgBrowserCloudProfile.provenance(s) !== "project"),
 	// Off, nothing calls Spotlight, so the panel does not show it as a choice either.
 	spotlightEnabled: whenSettings(s => cfgSpotlightExperimentEnabled.get(s)),
 };
