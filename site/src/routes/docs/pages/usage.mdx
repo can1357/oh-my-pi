@@ -68,7 +68,7 @@ On a Claude subscription, `/slow on` sets `providers.anthropic.slowMode: auto`. 
 
 Inside a session, run `/usage` (or `/usage show`) to view live quota windows, remaining allowances, plan tiers, and reset countdowns across your authenticated accounts (such as Claude 5-hour/weekly/extra-usage meters, ChatGPT/Codex 5-hour/weekly/Spark meters, Kiro monthly/bonus/add-on credits, ClinePass windows, GitHub Copilot, and LiteLLM).
 
-From the shell, `omp usage` prints the same breakdown with extra reporting options:
+From the shell, `omp usage` prints the same limits, adds a pace estimate, and has extra reporting options:
 
 ```sh
 omp usage                         # live breakdown across all providers
@@ -80,6 +80,8 @@ omp usage clients --days 30       # per-machine / per-app token burn (broker/gat
 omp usage accounts                # OAuth identity keys for account pools (no tokens)
 omp usage invalidate              # clear cached usage reports
 ```
+
+For limits with a known window length and reset time, `omp usage` marks with `┃` on the bar where even spending would have put you, and prints a `pace:` line below it. `ahead` means you are spending faster than that, `behind` means slower, and `on track` means within 5 percentage points. The line also says whether the allowance lasts to the reset at your current rate, or when it runs out. `omp usage --json` reports the same estimate as a `pace` object on each of those limits. Monthly limits whose exact length the provider does not report get no pace, and `/usage` does not show it.
 
 > **Note:** Usage reporting depends on what each provider exposes. Providers that do not publish quota numbers, such as pay-as-you-go API keys, do not appear in `/usage`.
 
