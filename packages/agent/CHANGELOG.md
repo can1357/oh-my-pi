@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.11] - 2026-12-23
+
 ### Fixed
 
 - Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
