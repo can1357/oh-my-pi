@@ -659,7 +659,7 @@ const streamOllamaOnce = (
 						const partialJson = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs ?? {});
 						const toolCall: InternalToolCallBlock = {
 							type: "toolCall",
-							id: `ollama:${output.content.length}:${name}`,
+							id: generateHealedToolCallId(),
 							name,
 							arguments: parseStreamingJson<Record<string, unknown>>(partialJson),
 							[kStreamingPartialJson]: partialJson,
