@@ -128,29 +128,34 @@ interface SpeechComponent {
 
 type SpeechRole = "speech" | "dictation";
 
-function resolveLocalSpeechModelId(role: SpeechRole, settings: Settings, registry: ModelRegistry): string {
-	const candidate = resolveRoleChain(role, settings, roleCandidatePool(role, settings, registry)).find(
-		entry => entry.model.provider === "local",
+/** The local models of `role`: its attempt order, built-in fallbacks included, then the rest of its own list. */
+function localCandidateIds(role: SpeechRole, settings: Settings, registry: ModelRegistry): string[] {
+	const pool = roleCandidatePool(role, settings, registry);
+	const chain = resolveRoleChain(role, settings, pool).map(candidate => candidate.model);
+	// A list of models resolves to its first usable entry only.
+	const listed = resolveConfiguredModelPatterns(settings.getModelRole(role), settings).map(
+		pattern => resolveModelRoleValue(pattern, pool, { settings }).model,
 	);
-	if (!candidate) throw new Error(`No local model is available for the ${role} role.`);
-	return candidate.model.id;
+	return [...chain, ...listed].flatMap(model => (model?.provider === "local" ? [model.id] : []));
+}
+
+function resolveLocalSpeechModelId(role: SpeechRole, settings: Settings, registry: ModelRegistry): string {
+	const id = localCandidateIds(role, settings, registry)[0];
+	if (!id) throw new Error(`No local model is available for the ${role} role.`);
+	return id;
 }
 
 /**
  * The `role` model that stays first when the user picks local model `id`: a configured model that is
- * not local, with `id` among its configured fallbacks. Undefined when `id` becomes the role's model.
+ * not local, with `id` already among the models after it. Undefined when `id` becomes the role's model.
  */
 function primaryKeptFor(id: string, role: SpeechRole, settings: Settings, registry: ModelRegistry): string | undefined {
 	// Its first choice decides: without credentials for a cloud model, a list resolves to a later entry.
-	const primary = resolveConfiguredModelPatterns(settings.getModelRole(role), settings)?.[0];
+	const primary = resolveConfiguredModelPatterns(settings.getModelRole(role), settings)[0];
 	if (!primary) return undefined;
-	const pool = roleCandidatePool(role, settings, registry);
-	const model = resolveModelRoleValue(primary, pool, { settings }).model;
+	const model = resolveModelRoleValue(primary, roleCandidatePool(role, settings, registry), { settings }).model;
 	if (model ? model.provider === "local" : primary.startsWith("local/")) return undefined;
-	const fallback = resolveRoleChain(role, settings, pool).some(
-		({ model, explicit }) => explicit && model.provider === "local" && model.id === id,
-	);
-	return fallback ? primary : undefined;
+	return localCandidateIds(role, settings, registry).includes(id) ? primary : undefined;
 }
 
 function buildSpeechComponents(settings: Settings, registry: ModelRegistry): SpeechComponent[] {
@@ -173,7 +178,7 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 		picked[role] = chosen;
 		const kept = primaryKeptFor(chosen, role, settings, registry);
 		if (kept) {
-			console.log(chalk.dim(`${kept} stays the ${role} model; local/${chosen} is its fallback`));
+			console.log(chalk.dim(`${kept} stays the ${role} model; local/${chosen} comes after it`));
 			return true;
 		}
 		settings.setModelRole(role, `local/${chosen}`);

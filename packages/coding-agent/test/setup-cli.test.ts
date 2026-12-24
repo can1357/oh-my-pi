@@ -155,6 +155,8 @@ describe("omp setup", () => {
 
 		beforeEach(() => {
 			state = beginSettingsTest();
+			// Credentials decide which cloud models a role resolves to; each test sets its own.
+			for (const name of ["XAI_API_KEY", "XAI_OAUTH_TOKEN"]) restoreEnvValue(name, undefined);
 			setAgentDir(path.join(cwd, "agent"));
 			setProjectDir(cwd);
 			initTheme();
@@ -169,12 +171,23 @@ describe("omp setup", () => {
 			restoreSettingsTestState(state);
 		});
 
-		/** Run the setup with `role` set to `primary` and `fallbacks`; `choice` is picked for that role only. */
-		async function pickFor(role: "speech" | "dictation", primary: string, fallbacks: string[], choice: string) {
+		/**
+		 * Run the setup with `role` set to `primary` and `fallbacks`; `choice` is picked for that role only.
+		 * Undefined `fallbacks` leave the built-in ones.
+		 */
+		async function pickFor(
+			role: "speech" | "dictation",
+			primary: string,
+			fallbacks: string[] | undefined,
+			choice: string,
+		) {
 			const configPath = path.join(cwd, "agent", "config.yml");
 			await Bun.write(
 				configPath,
-				Bun.YAML.stringify({ modelRoles: { [role]: primary }, retry: { fallbackChains: { [role]: fallbacks } } }),
+				Bun.YAML.stringify({
+					modelRoles: { [role]: primary },
+					...(fallbacks && { retry: { fallbackChains: { [role]: fallbacks } } }),
+				}),
 			);
 			const downloaded: string[] = [];
 			vi.spyOn(ttsClient, "downloadModel").mockImplementation(async modelKey => {
@@ -208,11 +221,33 @@ describe("omp setup", () => {
 			});
 		});
 
-		it("keeps a list of voices whose local entry was picked", async () => {
-			const voices = "xai/grok-tts,local/phonon-31m";
-			expect(await pickFor("speech", voices, [], "phonon-31m")).toEqual({
-				downloaded: ["phonon-31m"],
-				primary: voices,
+		describe.each([
+			{ credentials: "without", key: undefined },
+			{ credentials: "with", key: "xai-test" },
+		])("$credentials credentials for the cloud voice", ({ key }) => {
+			beforeEach(() => restoreEnvValue("XAI_API_KEY", key));
+
+			it.each<{ order: string; primary: string; fallbacks: string[] | undefined }>([
+				{ order: "a list naming both", primary: "xai/grok-tts,local/phonon-31m", fallbacks: [] },
+				{
+					order: "a list and the built-in fallbacks",
+					primary: "xai/grok-tts,local/phonon-31m",
+					fallbacks: undefined,
+				},
+				{ order: "the built-in fallbacks", primary: "xai/grok-tts", fallbacks: undefined },
+			])("keeps the cloud voice when the picked local one follows it in $order", async ({ primary, fallbacks }) => {
+				expect(await pickFor("speech", primary, fallbacks, "phonon-31m")).toEqual({
+					downloaded: ["phonon-31m"],
+					primary,
+				});
+			});
+		});
+
+		it("switches from a cloud model to a picked local one that is not among its fallbacks", async () => {
+			const primary = "xai-oauth/grok-voice-transcribe-2.0";
+			expect(await pickFor("dictation", primary, undefined, "parakeet-tdt-0.6b-v2")).toEqual({
+				downloaded: ["parakeet-tdt-0.6b-v2"],
+				primary: "local/parakeet-tdt-0.6b-v2",
 			});
 		});
 

@@ -23,7 +23,8 @@ import { Database } from "bun:sqlite";
  */
 import * as os from "node:os";
 import * as path from "node:path";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { getProjectDir, prompt } from "@oh-my-pi/pi-utils";
+import { Settings } from "../src/config/settings";
 import titleSystemPrompt from "../src/prompts/system/title-system.md" with { type: "text" };
 import { preprocessTinyMessage } from "../src/tiny/message-preproc";
 import { missingLocalModelMessage } from "../src/downloads/missing-model";
@@ -262,6 +263,8 @@ async function main(): Promise<void> {
 		input: preprocessTinyMessage(row.prompt),
 	}));
 
+	// The device and precision settings decide which files a model needs, as for the download command.
+	await Settings.init({ cwd: getProjectDir() });
 	await requireDownloaded(config.localModels);
 
 	console.info(`Benchmarking ${rows.length} prompts (seed ${config.seed}) from ${config.dbPath}`);
