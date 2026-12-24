@@ -2,6 +2,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { mergeHeaders } from "../providers/anthropic-headers";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type {
 	VideoAudioReference,
@@ -133,7 +134,7 @@ async function authenticatedFetch(
 	model: Model<Api>,
 	path: string,
 	options: VideoOptions,
-	init?: Omit<RequestInit, "signal">,
+	init?: Omit<RequestInit, "signal" | "headers"> & { headers?: Record<string, string> },
 ): Promise<Response> {
 	const fetchImpl = options.fetch ?? fetch;
 	return withAuth(
@@ -141,13 +142,14 @@ async function authenticatedFetch(
 		async key => {
 			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
 				...init,
-				headers: {
-					...model.headers,
-					...(await model.resolveHeaders?.(options.signal)),
-					Authorization: `Bearer ${key}`,
-					Accept: "application/json",
-					...init?.headers,
-				},
+				// A configured Authorization (any case) replaces the bearer.
+				headers: mergeHeaders(
+					{ Authorization: `Bearer ${key}` },
+					model.headers,
+					await model.resolveHeaders?.(options.signal),
+					{ Accept: "application/json" },
+					init?.headers,
+				),
 				signal: options.signal,
 			});
 			if (!response.ok) throw await responseError(response, model);

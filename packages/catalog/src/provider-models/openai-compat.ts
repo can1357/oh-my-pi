@@ -4609,7 +4609,13 @@ export function litellmModelManagerOptions(config?: ProviderConfig): ModelManage
 					if (!isSelectableLiteLLMModel(entry)) return null;
 					const model = mapWithBundledReference(entry, defaults, resolveReference(defaults.id));
 					const api = resolveLiteLLMApi(entry, model.id);
-					return { ...model, api, ...liteLLMRunnerKind(api), name: stripLiteLLMResellerUsageSuffix(model.name) };
+					const runner = liteLLMRunnerKind(api);
+					// Embedding and rerank aliases have no rich or bundled price when only /v1/models answers.
+					const cost =
+						(runner.kind === "embedding" || runner.kind === "rerank") && isRecord(entry.pricing)
+							? perTokenPricingCost(entry.pricing)
+							: model.cost;
+					return { ...model, api, ...runner, cost, name: stripLiteLLMResellerUsageSuffix(model.name) };
 				},
 				fetch: config?.fetch,
 			});

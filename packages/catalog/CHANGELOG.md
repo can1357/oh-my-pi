@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LiteLLM discovery now lists speech, transcription, embedding, image, and rerank models under their own kinds without adding them to the chat roster ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Changed
@@ -12,9 +16,6 @@
 
 - Fixed new Baseten, Novita, and ChatGPT (Codex) sign-ins starting on an arbitrary model because their default was retired; they now start on Kimi K3, Kimi K3.1 Pro, and GPT-6.1 Sol.
 - Fixed Novita login checking API keys against a model Novita no longer serves.
-### Fixed
-
-- LiteLLM discovery now lists speech, transcription, embedding, image, rerank, and video models under their own kinds without adding them to the chat roster ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
 
 ## [19.8.13] - 2026-12-24
 

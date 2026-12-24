@@ -158,7 +158,9 @@ behavior {
 	// Bare wire ids for Stencil Cloud's /v1/spotlight, default first. Not chat or /v1/rerank models.
 	spotlight-models "whiskers-latest" "whiskers-1.0.0"
 	// LiteLLM lists task models beside chat. Route tasks we can run, exclude the
-	// others, and leave unknown modes to the normal chat routing.
+	// others, and leave unknown modes to the normal chat routing. Video is excluded:
+	// our video encoder sends OpenRouter's `duration`/`frame_images`, which
+	// LiteLLM's OpenAI/Sora backend does not take.
 	discovery-modes provider="litellm" {
 		runner "audio_speech" "openai-speech"
 		runner "audio_transcription" "openai-transcriptions"
@@ -166,8 +168,7 @@ behavior {
 		runner "embedding" "openai-embeddings"
 		runner "image_generation" "openai-images"
 		runner "rerank" "openrouter-rerank"
-		runner "video_generation" "openrouter-video"
-		exclude "batch" "guardrail" "image_edit" "moderation" "ocr" "search" "vector_store"
+		exclude "batch" "guardrail" "image_edit" "moderation" "ocr" "search" "vector_store" "video_generation"
 	}
 	// models.dev rows OMP cannot route successfully: AWS does not document
 	// the jp. Opus 5 profile, and the openai.gpt-5.x rows are Mantle-only
