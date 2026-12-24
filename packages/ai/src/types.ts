@@ -2071,7 +2071,10 @@ export interface ToolResultMessage<TDetails = unknown> {
 }
 
 export type Message = (UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage) & {
-	/** When shake rewrote this part of the prefix for subsequent turns. */
+	/**
+	 * When this part of the prefix last changed for subsequent turns: a shake rewrite, or a side request replaying
+	 * earlier side replies after a main transcript that has moved on. Prefix-bound thinking signed up to then is stale.
+	 */
 	shakeRewriteAt?: number;
 };
 

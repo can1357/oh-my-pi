@@ -1221,6 +1221,50 @@ function captureLiveDumpState(ref: AgentRef): SessionDumpLiveState | undefined {
 	};
 }
 
+/** {@link sidePrefixHash} of the conversation a side reply was signed after, for a later turn that replays it. */
+const kSidePrefix = Symbol("agent-session.sidePrefix");
+
+/** Carries a side reply's prefix fingerprint; symbol-keyed, so it is never persisted or sent. */
+type SidePrefixCarrier = object & { [kSidePrefix]?: number | bigint };
+
+/**
+ * Marks the prefix of replayed side replies as rewritten when the conversation before them is no longer the one
+ * they were signed after, so `transformMessages` drops their bound thinking instead of the provider rejecting it.
+ * The mark dates from the newest stale reply: later replies were signed with the older thinking already gone.
+ */
+function invalidateStaleSideThinking(
+	context: Context,
+	history: readonly Message[],
+	prefix: number | bigint | undefined,
+): Context {
+	let staleAt = Number.NEGATIVE_INFINITY;
+	for (const message of history) {
+		if (message.role !== "assistant") continue;
+		const reply: SidePrefixCarrier = message;
+		if (prefix !== undefined && reply[kSidePrefix] === prefix) continue;
+		staleAt = Math.max(staleAt, message.timestamp);
+	}
+	if (staleAt === Number.NEGATIVE_INFINITY) return context;
+	// Without a boundary (an extension rewrote the reminder), mark from the first message on.
+	const boundary = Math.max(context.messages.findIndex(isSideRequestStart), 0);
+	return {
+		...context,
+		messages: context.messages.map((message, index) =>
+			index === boundary ? { ...message, shakeRewriteAt: staleAt } : message,
+		),
+	};
+}
+
+/**
+ * Fingerprint of the conversation a side request replays, up to its first own message; `undefined` when that
+ * boundary is missing.
+ */
+function sidePrefixHash(messages: readonly Message[]): number | bigint | undefined {
+	const end = messages.findIndex(isSideRequestStart);
+	if (end < 0) return undefined;
+	return Bun.hash(JSON.stringify(messages.slice(0, end).map(({ role, content }) => [role, content])));
+}
+
 /** A side-turn tool call answered with `text` as an error, without running anything. */
 function sideToolResult(call: ToolCall, text: string): ToolResultMessage {
 	return {
@@ -17696,7 +17740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
-		const { context: sideContext, options } = this.prepareConversationRequest(
+		const { context: preparedContext, options } = this.prepareConversationRequest(
 			model,
 			builtContext,
 			this.sideRequestOptions(model, sideSessionId, {
@@ -17708,6 +17752,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
 			}),
 		);
+		// Only a keyed conversation replays its replies, and only prefix-bound thinking depends on what precedes it.
+		const bindsPrefix = args.conversationKey !== undefined && model.thinking?.prefixBinding === true;
+		const sidePrefix = bindsPrefix ? sidePrefixHash(preparedContext.messages) : undefined;
+		const sideContext =
+			bindsPrefix && args.history
+				? invalidateStaleSideThinking(preparedContext, args.history, sidePrefix)
+				: preparedContext;
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -17840,11 +17891,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...assistantMessage,
 			content: assistantMessage.content.filter(block => block.type !== "toolCall"),
 		};
+		const messages = [...roundMessages, sanitizedMessage];
+		if (sidePrefix !== undefined) {
+			for (const message of messages) {
+				if (message.role !== "assistant") continue;
+				const reply: SidePrefixCarrier = message;
+				reply[kSidePrefix] = sidePrefix;
+			}
+		}
 		return {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
 			assistantMessage: sanitizedMessage,
-			messages: [...roundMessages, sanitizedMessage],
+			messages,
 		};
 	}
 

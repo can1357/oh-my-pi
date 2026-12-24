@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With `steeringTarget: aside`, a second message sent while the agent works no longer fails with `Invalid signature in thinking block` on Claude Opus 5.6 and other prefix-bound models after the main task has moved on ([#24109](https://github.com/can1357/oh-my-pi/issues/24109)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
