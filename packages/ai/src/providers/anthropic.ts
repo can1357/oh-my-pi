@@ -5,6 +5,7 @@ import {
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
+import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -931,7 +932,7 @@ function recordAnthropicSpeed(output: AssistantMessage, model: Model<Api>, usage
 	output.serviceTier = recordStencilServedTier(model, output.usage, usage.speed === "fast" ? "priority" : "default");
 }
 
-/** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
+/** Copy a pre-warm response's usage and billing frame onto `output`; its (empty) content is not kept. */
 function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
 	if (!isRecord(body) || !isRecord(body.usage)) {
 		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
@@ -941,6 +942,7 @@ function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, 
 	applyAnthropicUsageExtras(output.usage, usage);
 	setAnthropicUsageCounts(output.usage, usage);
 	sumUsageTokens(output.usage);
+	if (resolveCatalogPolicy(model).reportsAiu === true) applyCopilotUsageFrame(output.usage, body);
 	calculateCost(model, output.usage, output.timestamp);
 	if (typeof body.id === "string") output.responseId = body.id;
 }
@@ -2277,7 +2279,12 @@ const streamAnthropicOnce = (
 				if (options?.prewarm) {
 					// The real request's body under the same client and headers, so it lands
 					// on the same cache key; only the output cap and streaming flag differ.
-					const refusal = anthropicPrewarmRejection(wireParams, transport !== undefined);
+					// The warmer gates on `model.baseUrl`; a Copilot token can redirect to a tenant host
+					// where pre-warming is unverified, known only once the key has resolved.
+					const refusal =
+						isCopilot && !isCatalogEndpointUrl(model, baseUrl)
+							? `the Copilot endpoint ${baseUrl}`
+							: anthropicPrewarmRejection(wireParams, transport !== undefined);
 					if (refusal) {
 						throw new AIError.ConfigurationError(
 							`Anthropic prompt-cache pre-warm (max_tokens: 0) cannot be sent with ${refusal}`,
