@@ -11,7 +11,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { STANDARD_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "../effort";
-import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
+import { INPUT_MODALITIES, MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
 
 /** Value shape a directive accepts (see `rules/README.md`). */
 export type AxisShape = "scalar" | "array" | "object";
@@ -105,6 +105,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"disable-reasoning-on-forced-tool-choice": wire("disableReasoningOnForcedToolChoice", OAI),
 	"disable-reasoning-on-tool-choice": wire("disableReasoningOnToolChoice", OAI),
 	"disable-reasoning-with-tools": wire("disableReasoningWithTools", ["openai"]),
+	"dose-presets": { ...wire("dosePresets", ["openai"], "object"), verbatimKeys: true },
 	"drop-thinking-when-reasoning-effort": wire("dropThinkingWhenReasoningEffort", ["openai"]),
 	"empty-length-finish-is-context-error": wire("emptyLengthFinishIsContextError", OAI),
 	"extra-body": { ...wire("extraBody", ["openai"], "object"), verbatimKeys: true },
@@ -439,6 +440,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"cost-patch": { key: "costPatch", set: "catalog", shape: "object" },
 	"cost-fallback": { key: "costFallback", set: "catalog", shape: "object" },
 	"voice-duration-rates": { key: "voiceDurationRates", set: "catalog", shape: "object" },
+	"voice-fallback-ids": { key: "voiceFallbackIds", set: "catalog", shape: "array" },
 	/**
 	 * The host bills cache-hit input tokens at the full input rate (no cache
 	 * discount), so the built row's `cacheRead` tracks its live `input` price.
@@ -498,7 +500,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"discovery-api": { key: "discoveryApi", set: "catalog", shape: "scalar" },
 	"edit-prompt-variant": { key: "editPromptVariant", set: "catalog", shape: "scalar", values: ["full", "compact"] },
 	"edit-revision": { key: "editRevision", set: "catalog", shape: "scalar" },
-	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image", "audio"] },
+	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: INPUT_MODALITIES },
 	kind: { key: "kind", set: "catalog", shape: "scalar", values: MODEL_KINDS },
 	"web-search": {
 		key: "webSearch",
@@ -568,6 +570,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	/** Longest image edge the host passes to the model: it downscales larger images to fit first. */
 	"image-max-edge": { key: "imageMaxEdge", set: "catalog", shape: "scalar" },
 	"inline-image-byte-budget": { key: "inlineImageByteBudget", set: "catalog", shape: "scalar" },
+	/** Most base64 characters of inline audio and video one request may carry, under the same host gate. */
+	"inline-media-byte-budget": { key: "inlineMediaByteBudget", set: "catalog", shape: "scalar" },
 	/**
 	 * Largest request body the host accepts. Where set, the inline-image byte clamp keeps images within what the
 	 * request's other bytes leave of it, and keeps the newest user message's and newest tool result's images past
@@ -593,6 +597,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: [true, false],
 	},
+	/**
+	 * The provider's own endpoint is known to support native tool calls, so a call its models write as text is
+	 * never run or offered. Applied only while the request reaches that endpoint (see `endpoint-hosts`).
+	 * Unassigned: unknown.
+	 */
+	"native-tool-calls": { key: "nativeToolCalls", set: "catalog", shape: "scalar", values: [true, false] },
 	/**
 	 * Supported formats and size bounds for judgment-request images; `mime-types`
 	 * is comma-separated because object payloads have no array shape.

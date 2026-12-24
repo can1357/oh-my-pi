@@ -365,6 +365,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		showWorking: vi.fn((kind: WorkingKind) => {
 			working = kind;
 		}),
+		askBtwWhileWorking: vi.fn(async () => false),
 		clearWorking: vi.fn((kind?: WorkingKind) => {
 			if (working === undefined || (kind !== undefined && working !== kind)) return false;
 			working = undefined;

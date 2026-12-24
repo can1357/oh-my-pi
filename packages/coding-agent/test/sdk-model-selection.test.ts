@@ -413,6 +413,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			messageParts: ['Model "runtime-provider/runtime-modl" not found', `Did you mean ${RUNTIME}`],
 		},
 		{
+			name: "reports a deferred pattern with a thinking suffix whose base stays unresolved",
+			pattern: "runtime-provider/runtime-modl:high",
+			messageParts: ['Model "runtime-provider/runtime-modl:high" not found', `Did you mean ${RUNTIME}`],
+		},
+		{
 			name: "uses auth fallback when a deferred subagent pattern resolves without working credentials",
 			keyed: ["anthropic"],
 			pattern: RUNTIME,
@@ -693,6 +698,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test.each([
 		{
+			// `low` differs from the model's default (`high`): the suffix must survive deferral.
+			name: "a suffixed extension model",
+			arg: `${RUNTIME_FALLBACK}:low`,
+			model: RUNTIME_FALLBACK,
+			thinking: Effort.Low,
+		},
+		{
 			name: "a suffixed bare role",
 			arg: "task:high",
 			roles: { task: RUNTIME_FALLBACK },
@@ -728,7 +740,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		"defers CLI --model resolution for $name",
 		async ({ arg, roles, values, keyed, noExtension, model, thinking }) => {
 			const env = authed(keyed ? [keyed] : []);
-			const settings = withRoles(roles, values);
+			const settings = withRoles(roles ?? {}, values);
 			const cli = await cliOptions(["--model", arg], env.modelRegistry, settings);
 			expect(cli.model).toBeUndefined();
 			expect(cli.modelPattern).toBe(arg);
