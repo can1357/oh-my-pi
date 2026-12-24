@@ -3,7 +3,7 @@
  * database of its own, because a slow write there must not hold the lock `models.db` needs, and every
  * thread leaves the write to a worker (`./composed-catalog-worker`): subagent threads must not stop either.
  */
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import * as path from "node:path";
 import { getModelDbPath, isEnoent, logger, openSqliteDatabase, openSqliteReader } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -27,7 +27,8 @@ export interface ComposedCatalog {
 }
 
 export interface ComposedCatalogRequest {
-	readonly dbPath: string;
+	/** The model cache the catalog belongs to. */
+	readonly cacheDbPath: string;
 	readonly catalog: ComposedCatalog;
 }
 
@@ -111,6 +112,27 @@ export async function storeComposedCatalog(
 	await openSqliteDatabase(dbPath, store, { recoverCorruption: true });
 }
 
+/**
+ * Drops the catalog that versions before `models-catalog.db` kept in the model cache, so its pages take later
+ * rows. Never waits for the lock: the next stored catalog tries again. Those versions make the table again when
+ * they open the cache, and go on without a stored catalog until then.
+ */
+export function dropFormerCatalog(cacheDbPath: string): void {
+	try {
+		using db = new Database(cacheDbPath, { readwrite: true, create: false });
+		db.run("PRAGMA busy_timeout = 0");
+		db.run("PRAGMA synchronous = NORMAL");
+		// Freed pages are not overwritten: that would write the whole catalog once more, under the lock.
+		db.run("PRAGMA secure_delete = FAST");
+		if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'composed_catalog'").get()) return;
+		// The drop reads every page of the catalog; read them from a slow disk now, before it takes the lock.
+		db.query("SELECT payload FROM composed_catalog").get();
+		db.run("DROP TABLE IF EXISTS composed_catalog");
+	} catch (error) {
+		logger.debug("Former composed catalog not dropped", { error: String(error) });
+	}
+}
+
 let worker: Worker | undefined;
 /** Catalogs the worker has not answered for. */
 let writing = 0;
@@ -127,9 +149,9 @@ export function composedCatalogWrites(): Promise<void> {
  * Keep `catalog` for the next launch. Best-effort: the caller's catalog stays in use whatever happens,
  * and one that is not stored, also because omp exits first, is composed again.
  */
-export function writeComposedCatalog(catalog: ComposedCatalog, cacheDbPath?: string): void {
+export function writeComposedCatalog(catalog: ComposedCatalog, cacheDbPath: string = getModelDbPath()): void {
 	if (cacheDbPath === IN_MEMORY) return;
-	const request: ComposedCatalogRequest = { dbPath: composedCatalogDbPath(cacheDbPath), catalog };
+	const request: ComposedCatalogRequest = { cacheDbPath, catalog };
 	try {
 		worker ??= startWorker();
 		worker.postMessage(request);
@@ -187,7 +209,7 @@ export async function smokeTestComposedCatalogWorker(): Promise<void> {
 	probe.addEventListener("error", (event: ErrorEvent) => stored.reject(new Error(event.message)));
 	try {
 		const catalog = { inputs: "smoke", createdAt: 1, expiresAt: 2, payload: new Uint8Array(1) };
-		const request: ComposedCatalogRequest = { dbPath: temp.join("catalog.db"), catalog };
+		const request: ComposedCatalogRequest = { cacheDbPath: temp.join("models.db"), catalog };
 		probe.postMessage(request);
 		await stored.promise;
 	} finally {

@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
-import { readFileSync } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	type ComposedCatalog,
@@ -123,9 +122,9 @@ it("never writes a catalog to disk from the thread that reads one, even when it 
 			`import { storeComposedCatalog } from ${STORE_MODULE};
 await storeComposedCatalog(${JSON.stringify(dbPath)}, { inputs: "new", createdAt: ${now}, expiresAt: ${now + HOUR}, payload: new Uint8Array(2_000_000) });`,
 		]);
-		files.push(readFileSync(dbPath));
+		files.push(fs.readFileSync(dbPath));
 		close.call(this, throwOnError);
-		files.push(readFileSync(dbPath));
+		files.push(fs.readFileSync(dbPath));
 	});
 	expect(kept()).toBe("old");
 	expect(files).toHaveLength(2);
@@ -195,6 +194,32 @@ console.log(readComposedCatalogDescriptor(":memory:"));`,
 		{ cwd: temp.path(), stdout: "pipe", stderr: "pipe" },
 	);
 	expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
-	expect(await fs.readdir(temp.path())).toEqual([]);
+	expect(await fs.promises.readdir(temp.path())).toEqual([]);
 	expect((await new Response(child.stdout).text()).trim()).toBe("null");
+});
+
+it("drops the catalog older versions kept in models.db, but never waits for its lock", async () => {
+	const cache = new Database(cacheDbPath);
+	cache.run("PRAGMA journal_mode = WAL");
+	cache.run("CREATE TABLE composed_catalog (slot INTEGER PRIMARY KEY, payload BLOB)");
+	cache.run("INSERT INTO composed_catalog VALUES (1, zeroblob(2000000))");
+	cache.run("CREATE TABLE model_cache (provider_id TEXT)");
+	cache.run("INSERT INTO model_cache VALUES ('kept')");
+	const tables = () =>
+		cache.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").values().flat();
+
+	cache.run("BEGIN IMMEDIATE");
+	writeComposedCatalog(catalog("first", now - 1), cacheDbPath);
+	// The lock is held until the worker is done, so waiting for it would never end.
+	await composedCatalogWrites();
+	cache.run("COMMIT");
+	expect(kept()).toBe("first");
+	expect(tables()).toEqual(["composed_catalog", "model_cache"]);
+
+	writeComposedCatalog(catalog("second"), cacheDbPath);
+	await composedCatalogWrites();
+	expect(kept()).toBe("second");
+	expect(tables()).toEqual(["model_cache"]);
+	expect(cache.query("SELECT provider_id FROM model_cache").values()).toEqual([["kept"]]);
+	cache.close();
 });
