@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,9 +15,9 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveRestartCmd } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import * as natives from "@oh-my-pi/pi-natives";
-import { getProjectDir, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, logger, postmortem, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
-import { createModeTerminal } from "./helpers/mode-terminal";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 describe("InteractiveMode restart", () => {
 	let tempDir: TempDir;
@@ -57,8 +58,15 @@ describe("InteractiveMode restart", () => {
 		return { file, id: sessionManager.getSessionId() };
 	}
 
-	/** Restart with `argv` and parse the replacement command's arguments after its launcher. */
-	async function restart(argv: string[], beforeRestart?: (mode: InteractiveMode) => Promise<void>) {
+	/**
+	 * Restart with `argv` and parse the replacement command's arguments after its launcher. `onReplace` runs where
+	 * the process image would be replaced.
+	 */
+	async function restart(
+		argv: string[],
+		beforeRestart?: (mode: InteractiveMode, terminal: ModeTerminal) => Promise<void>,
+		onReplace?: () => void,
+	) {
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected bundled model");
@@ -70,19 +78,12 @@ describe("InteractiveMode restart", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		const mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		const terminal = createModeTerminal();
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 		process.argv = [originalArgv[0], originalArgv[1], ...argv];
-		await beforeRestart?.(mode);
+		await beforeRestart?.(mode, terminal);
 		// Stop only at the process replacement boundary; teardown and argv production run for real.
-		const exec = vi.spyOn(natives, "execReplace").mockImplementation(() => undefined as never);
+		const exec = vi.spyOn(natives, "execReplace").mockImplementation(() => onReplace?.() as never);
 		const spawn = vi.spyOn(Bun, "spawn").mockReturnValue({ exited: Promise.resolve(0) } as never);
 		vi.spyOn(postmortem, "cleanup").mockResolvedValue();
 		vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
@@ -170,6 +171,49 @@ describe("InteractiveMode restart", () => {
 		if (!file) throw new Error("expected allocated journal path");
 		expect(await Bun.file(file).exists()).toBe(false);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"saves a warning that waits behind a background log write before it replaces the process",
+		async () => {
+			const logs = path.join(tempDir.path(), "logs");
+			let reportWrite: (() => void) | undefined;
+			let logged = "";
+			try {
+				await restart(
+					["--model", "anthropic/claude-sonnet-4-5"],
+					async (_mode, terminal) => {
+						await terminal.start();
+						logger.setTransports({ console: false, file: logs });
+						// The write reaches the disk, but this thread does not hear of it before the restart.
+						vi.spyOn(nodeFs, "write").mockImplementationOnce(((
+							fd: number,
+							data: Uint8Array,
+							offset: number,
+							length: number,
+							_position: null,
+							done: (error: null, written: number) => void,
+						) => {
+							const written = nodeFs.writeSync(fd, data, offset, length);
+							reportWrite = () => done(null, written);
+						}) as unknown as typeof nodeFs.write);
+						logger.warn("being-written");
+						logger.warn("waiting-behind-it");
+					},
+					() => {
+						logged = nodeFs
+							.readdirSync(logs)
+							.map(name => nodeFs.readFileSync(path.join(logs, name), "utf8"))
+							.join("");
+					},
+				);
+				expect(logged).toContain("being-written");
+				expect(logged).toContain("waiting-behind-it");
+			} finally {
+				reportWrite?.();
+				logger.setTransports({ file: true });
+			}
+		},
+	);
 
 	it("replaces a relative --cwd with the resolved directory and preserves home launches across restart", async () => {
 		const homeDir = path.join(tempDir.path(), "home");
