@@ -284,6 +284,7 @@ import {
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
+	type RunningWork,
 } from "./view-model/overlays/running-subagent-badge";
 import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
@@ -1020,9 +1021,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.statusLine.refreshJobs();
 		this.#syncJobLines();
 	}
+	/** What the pills and the status line last counted. */
+	#runningWork: RunningWork = { agents: 0, jobs: 0 };
 	/**
 	 * Feed the job lines (the main session's live background jobs that run no agent: an agent's job is its
-	 * card's) and the pills' counts, so a job counts as soon as its line shows.
+	 * card's) and the pills' and status line's counts, so a job counts as soon as its line shows.
 	 */
 	#syncJobLines(): void {
 		const manager = this.session.asyncJobManager;
@@ -1031,8 +1034,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const work = countRunningWork(getRunningSubagentBadgeAgentIds(registry), running);
 		const pills = this.hud.pills;
 		pills.agentsRunning.set(pills.showAgents.peek() ? work.agents : 0);
-		if (pills.jobsRunning.peek() !== work.jobs) {
-			pills.jobsRunning.set(work.jobs);
+		pills.jobsRunning.set(work.jobs);
+		const counted = this.#runningWork;
+		if (counted.agents !== work.agents || counted.jobs !== work.jobs) {
+			this.#runningWork = work;
 			this.statusLine.refreshJobs();
 		}
 		const jobs: AsyncJob[] = [];
