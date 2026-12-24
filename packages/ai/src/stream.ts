@@ -1659,6 +1659,7 @@ function mapOptionsForApi<TApi extends Api>(
 		minP: options?.minP,
 		presencePenalty: options?.presencePenalty,
 		repetitionPenalty: options?.repetitionPenalty,
+		doses: options?.doses,
 		stopSequences: options?.stopSequences,
 		frequencyPenalty: options?.frequencyPenalty,
 		// Responses rejects smaller caps, including when selected through OpenRouter.
@@ -1694,6 +1695,7 @@ function mapOptionsForApi<TApi extends Api>(
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		codexAccessPrograms: options?.codexAccessPrograms,
 		forceReasoningOff: options?.forceReasoningOff,
+		cacheAffinitySessionId: options?.cacheAffinitySessionId,
 		providerSessionState: options?.providerSessionState,
 		thinkingCapabilityDbPath: options?.thinkingCapabilityDbPath,
 		parentSessionId: options?.parentSessionId,
