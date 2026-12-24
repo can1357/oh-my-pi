@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `startedSession(sid)` tells whether this process started that session for a command ([#24132](https://github.com/can1357/oh-my-pi/pull/24132) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

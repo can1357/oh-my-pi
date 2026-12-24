@@ -1754,7 +1754,7 @@ fn notify(host: &Host, title: &'static str, body: String) {
 		.stderr(std::process::Stdio::null());
 	// Spawned and reaped off the runtime; a missing notifier is not an error.
 	std::thread::spawn(move || {
-		if let Ok(mut child) = command.spawn() {
+		if let Ok(mut child) = crate::sessions::spawn(&mut command) {
 			let _ = child.wait();
 		}
 	});

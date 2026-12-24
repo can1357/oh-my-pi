@@ -488,7 +488,8 @@ fn system_open(request: &Request, host: &mut Host) -> i32 {
 		Ok(Fd::File(file)) => Stdio::from(file),
 		_ => Stdio::null(),
 	};
-	let mut child = match command.stdin(stdin).stdout(Stdio::piped()).spawn() {
+	command.stdin(stdin).stdout(Stdio::piped());
+	let mut child = match crate::sessions::spawn(&mut command) {
 		Ok(child) => child,
 		Err(err) => return super::fail(host, format!("{SYSTEM_OPEN}: {err}"), 1),
 	};

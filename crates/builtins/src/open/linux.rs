@@ -788,7 +788,7 @@ impl<'a> Desktop<'a> {
 				_ => command.stderr(stream),
 			};
 		}
-		let child = command.spawn().map_err(|err| failed(format!("{name}: {err}")))?;
+		let child = crate::sessions::spawn(&mut command).map_err(|err| failed(format!("{name}: {err}")))?;
 		self.children.push(child);
 		Ok(())
 	}

@@ -11,7 +11,7 @@
  * while the orphans of an omp that is gone (crashed or killed before its session-end reap)
  * pass to the process resuming the session. Only roots are reported: a member whose parent is
  * not a member. Their descendants belong to them. A process that detached itself into a session
- * of its own ({@link detachedItself}) only inherited the tag: it and the root above it are left
+ * the shell did not start ({@link detachedItself}) only inherited the tag: it and the root above it are left
  * alone.
  */
 import {
@@ -19,6 +19,7 @@ import {
 	killProcessFamily,
 	listProcessesWithEnvPrefix,
 	processInfo,
+	startedSession,
 	type TaggedProcess,
 } from "@oh-my-pi/pi-natives";
 
@@ -69,7 +70,15 @@ export function listLeftoverProcesses(
 	const excluded = new Set(excludedPids);
 	for (const pid of excludedAfterScan()) excluded.add(pid);
 	const ownTag = bashSessionTag(sessionId);
-	for (const proc of procs) if (detachedItself(proc, ownTag)) excluded.add(proc.pid);
+	// Session leaders whose liveness decides detachment, resolved in one snapshot for all members.
+	const unrecordedSids = new Set<number>();
+	for (const proc of procs) {
+		if (proc.envValue === ownTag && proc.sid !== proc.pid && proc.sid > 0 && !startedSession(proc.sid)) {
+			unrecordedSids.add(proc.sid);
+		}
+	}
+	const liveSids = new Set(unrecordedSids.size > 0 ? processInfo([...unrecordedSids]).map(proc => proc.pid) : []);
+	for (const proc of procs) if (detachedItself(proc, ownTag, liveSids)) excluded.add(proc.pid);
 	// Real ppids for pids the env scan misses (macOS hides the env of Apple-signed binaries),
 	// resolved in batched snapshots so the walk costs a couple of scans, not one per ancestor.
 	const realPpids = new Map<number, number>();
@@ -93,13 +102,19 @@ export function listLeftoverProcesses(
 
 /**
  * Whether `proc`, tagged `ownTag` by this omp process, detached itself from the bash call that
- * started it (`setsid`: a daemon such as `ovnfs serve`, `setsid cmd`). The shell makes each
- * external it spawns a session leader that stays this process's child until it exits, so a
- * session leader with another parent started its session itself. Undecidable for the orphans of
- * a gone omp: the shell's own externals lost their parent too, so those stay leftovers.
+ * started it (`setsid`: a daemon such as `ovnfs serve`, `setsid cmd`, or a double-forking one
+ * such as `git fsmonitor--daemon`). The shell makes each external it spawns a session leader
+ * that stays this process's child until it exits, so a session leader with another parent
+ * started its session itself. So did a process whose session this process never started and
+ * whose leader is gone: the intermediate of a double fork. `sh -c 'cmd &'` stays a leftover,
+ * as the shell started `sh`'s session. Undecidable for the orphans of a gone omp: the shell's
+ * own externals lost their parent too, so those stay leftovers. `liveSids` holds the live
+ * leaders among the sessions this process never started.
  */
-function detachedItself(proc: TaggedProcess, ownTag: string): boolean {
-	return proc.envValue === ownTag && proc.sid === proc.pid && proc.ppid !== process.pid;
+function detachedItself(proc: TaggedProcess, ownTag: string, liveSids: ReadonlySet<number>): boolean {
+	if (proc.envValue !== ownTag) return false;
+	if (proc.sid === proc.pid) return proc.ppid !== process.pid;
+	return proc.sid > 0 && !startedSession(proc.sid) && !liveSids.has(proc.sid);
 }
 
 /**

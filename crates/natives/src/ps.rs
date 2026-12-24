@@ -349,6 +349,13 @@ pub fn list_processes_with_env_prefix(name: String, prefix: String) -> Result<Ve
 	scan::with_env_prefix(&name, &prefix).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
+/// Whether this process started the session `sid`: a command, or a builtin's
+/// child, that it made a session leader, running or not.
+#[napi]
+pub fn started_session(sid: i32) -> bool {
+	omp_builtins::sessions::started(sid)
+}
+
 /// The record of each of `pids` that is alive (zombies and unknown pids
 /// skipped), from one process-table scan. Empty on Windows.
 #[napi]
