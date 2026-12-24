@@ -28,6 +28,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
+import { retryEndRelation } from "../session/agent-session-events";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
@@ -315,6 +316,8 @@ export class CollabHost {
 	/** An end edge was seen whose settled snapshot has not gone out yet; see `#scheduleStateBroadcast`. */
 	#compactionEndSeen = false;
 	#retryEndSeen = false;
+	/** The newest retry saga whose start was seen; another saga's end is not that retry's end. */
+	#newestRetrySaga: number | undefined;
 	/** Shed peers whose resync notice the queue refused, retried until one is admitted. */
 	#unnotified = new Set<number>();
 	#resyncRetry: Timer | null = null;
@@ -1480,8 +1483,9 @@ export class CollabHost {
 			this.#compactionEndSeen = true;
 		} else if (event.type === "auto_retry_start") {
 			this.#retryEndSeen = false;
+			this.#newestRetrySaga = event.saga;
 		} else if (event.type === "auto_retry_end") {
-			this.#retryEndSeen = true;
+			if (retryEndRelation(event, this.#newestRetrySaga) === "own") this.#retryEndSeen = true;
 		}
 		this.#scheduleStateBroadcast();
 		if (event.type === "agent_start" && !this.#streamingInterval) {

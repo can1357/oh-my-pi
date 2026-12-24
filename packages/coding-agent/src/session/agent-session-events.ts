@@ -76,6 +76,11 @@ export type AgentSessionEvent =
 	  }
 	| {
 			type: "auto_retry_start";
+			/**
+			 * The retry saga this attempt belongs to; its `auto_retry_end` carries the same number. Absent from a mirrored
+			 * host that predates it.
+			 */
+			saga?: number;
 			attempt: number;
 			maxAttempts: number;
 			delayMs: number;
@@ -84,6 +89,12 @@ export type AgentSessionEvent =
 	  }
 	| {
 			type: "auto_retry_end";
+			/**
+			 * The retry saga that ended, as its `auto_retry_start` named it. A saga's end can arrive after a newer
+			 * saga's start. An empty-stop cap that ends no retry saga carries a number no start named. Absent from a
+			 * mirrored host that predates it.
+			 */
+			saga?: number;
 			success: boolean;
 			attempt: number;
 			finalError?: string;
@@ -144,3 +155,20 @@ export interface WakeSources {
 
 /** Listener function for agent session events. */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
+
+/**
+ * How `end` relates to `start`, the saga an `auto_retry_start` the caller saw named; for the caller's retry window,
+ * its newest start. Saga numbers increase within a session.
+ * - `own`: it ends that saga, or there is no number to compare: the caller saw no start (`start` is undefined), or the
+ *   start or the end has no number (a host that predates it). It ends the window.
+ * - `older`: it ends an older saga, after that start; the newer retry's window is not its to end.
+ * - `unannounced`: no start up to that one named its saga (an empty-stop cap that ended no retry saga).
+ * Only an `own` end ends a window; each end still shows its own outcome.
+ */
+export function retryEndRelation(
+	end: Extract<AgentSessionEvent, { type: "auto_retry_end" }>,
+	start: number | undefined,
+): "own" | "older" | "unannounced" {
+	if (end.saga === undefined || start === undefined || end.saga === start) return "own";
+	return end.saga < start ? "older" : "unannounced";
+}

@@ -1121,6 +1121,8 @@ export interface AutoRetryStartEvent {
 	maxAttempts: number;
 	delayMs: number;
 	errorMessage: string;
+	/** The retry saga this attempt belongs to; its `auto_retry_end` carries the same number. Absent from older servers. */
+	saga?: number;
 	errorId?: number;
 }
 
@@ -1128,6 +1130,8 @@ export interface AutoRetryEndEvent {
 	type: "auto_retry_end";
 	success: boolean;
 	attempt: number;
+	/** The retry saga that ended; it can end after a newer saga started. An empty-stop cap that ends no retry saga carries a number no start named. Absent from older servers. */
+	saga?: number;
 	finalError?: string;
 	/** Persisted retry errors whose presentation changed when the retry settled. */
 	retryErrors?: Record<string, unknown>[];

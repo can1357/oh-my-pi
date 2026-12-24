@@ -109,6 +109,10 @@ export const eventDefs = {
 	),
 	AutoRetryStartEvent: {
 		type: "'auto_retry_start'",
+		"saga?": doc(
+			"number.integer",
+			"The retry saga this attempt belongs to; its `auto_retry_end` carries the same number. Absent from older servers.",
+		),
 		attempt: "number.integer",
 		maxAttempts: "number.integer",
 		delayMs: "number.integer",
@@ -117,6 +121,10 @@ export const eventDefs = {
 	},
 	AutoRetryEndEvent: {
 		type: "'auto_retry_end'",
+		"saga?": doc(
+			"number.integer",
+			"The retry saga that ended; it can end after a newer saga started. An empty-stop cap that ends no retry saga carries a number no start named. Absent from older servers.",
+		),
 		success: "boolean",
 		attempt: "number.integer",
 		"finalError?": "string",

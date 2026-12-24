@@ -4608,6 +4608,10 @@
 				"errorMessage": {
 					"type": "string"
 				},
+				"saga": {
+					"type": "integer",
+					"description": "The retry saga this attempt belongs to; its `auto_retry_end` carries the same number. Absent from older servers."
+				},
 				"errorId": {
 					"type": "integer"
 				}
@@ -4631,6 +4635,10 @@
 				},
 				"attempt": {
 					"type": "integer"
+				},
+				"saga": {
+					"type": "integer",
+					"description": "The retry saga that ended; it can end after a newer saga started. An empty-stop cap that ends no retry saga carries a number no start named. Absent from older servers."
 				},
 				"finalError": {
 					"type": "string"
