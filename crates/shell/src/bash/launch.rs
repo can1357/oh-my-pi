@@ -17,8 +17,9 @@ use crate::{
 	},
 	bash::{
 		syntax::{
-			ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr, List, NO_ALIASES,
-			Parser, Part, RedirTarget, Seq, Simple, Span, Word, WordPart, command_value,
+			ArithText, ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr, List,
+			NO_ALIASES, ParamOp, Parser, Part, RedirTarget, Seq, Simple, Span, Word, WordPart,
+			command_value,
 		},
 		vm::eval_operands,
 	},
@@ -161,13 +162,25 @@ pub fn is_assignment(word: &[u8]) -> bool {
 			.all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
+/// What a PATHEXT search appends to a program name on Windows: the executable
+/// and the script shims an npm-managed install launches through (`omp.exe`,
+/// `omp.cmd`, `omp.ps1`, `omp.bat`).
+const WINDOWS_SUFFIXES: [&[u8]; 4] = [b".exe", b".cmd", b".ps1", b".bat"];
+
 fn command_name(word: &[u8], windows: bool) -> Option<&str> {
 	let mut name = word
 		.rsplit(|&b| b == b'/' || (windows && b == b'\\'))
 		.next()
 		.unwrap_or(word);
-	if windows && name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
-		name = &name[..name.len() - 4];
+	if windows {
+		for suffix in WINDOWS_SUFFIXES {
+			if name.len() > suffix.len()
+				&& name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+			{
+				name = &name[..name.len() - suffix.len()];
+				break;
+			}
+		}
 	}
 	std::str::from_utf8(name).ok()
 }
@@ -323,6 +336,31 @@ fn launcher<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Option<Step> {
 		},
 		"nice" => skip_options(words, 1, b"n", &["--adjustment"], b"", &[])?,
 		"nohup" | "setsid" | "ifne" => skip_options(words, 1, b"", &[], b"", &[])?,
+		// `flock [options] <file>|<directory> <command> [<argument>…]`: the
+		// first operand is what it locks; `--fd N` locks a descriptor, so the
+		// command follows it at once. `-c`/`--command` runs a shell string
+		// instead of a positional command.
+		"flock" => {
+			let at = skip_options(
+				words,
+				1,
+				b"wE",
+				&["--timeout", "--wait", "--conflict-exit-code", "--start", "--length", "--fd"],
+				b"c",
+				&["--command"],
+			)?;
+			if words[1..at]
+				.iter()
+				.any(|w| w.as_ref() == b"--fd" || w.as_ref().starts_with(b"--fd="))
+			{
+				at
+			} else if words.get(at + 1).map(AsRef::as_ref) == Some(b"--") {
+				// `flock <file> -- <command>`: the separator is not the command.
+				at + 2
+			} else {
+				at + 1
+			}
+		},
 		"time" => {
 			let at = skip_options(words, 1, b"of", &["--output", "--format"], b"", &[])?;
 			at + words[at..]
@@ -472,7 +510,8 @@ const NPM_VALUE_OPTIONS: [&str; 11] = [
 ];
 
 /// Whether `word` names the `omp` program, by any path; with `windows`, in
-/// any case and with or without `.exe`.
+/// any case and with or without a PATHEXT suffix (`.exe`, `.cmd`, `.ps1`,
+/// `.bat`).
 pub fn is_omp(word: &[u8], windows: bool) -> bool {
 	command_name(word, windows).is_some_and(|name| {
 		if windows {
@@ -547,7 +586,12 @@ impl OmpWords<'_> {
 				}
 				self.list(for_cmd.body());
 			},
-			CommandKind::ArithFor(arith_for) => self.list(arith_for.body()),
+			CommandKind::ArithFor(arith_for) => {
+				for expr in [arith_for.init(), arith_for.cond(), arith_for.step()] {
+					self.arith(expr);
+				}
+				self.list(arith_for.body());
+			},
 			CommandKind::Case(case) => {
 				self.word(case.word());
 				for arm in case.arms() {
@@ -574,7 +618,7 @@ impl OmpWords<'_> {
 				}
 				self.command(anon.body());
 			},
-			CommandKind::Arith(_) => {},
+			CommandKind::Arith(arith) => self.arith(arith),
 		}
 		for redir in command.redirs() {
 			if let RedirTarget::Word(word) = redir.target() {
@@ -701,13 +745,31 @@ impl OmpWords<'_> {
 					for (_, word) in param.words().into_iter().flatten() {
 						self.word(word);
 					}
+					if let ParamOp::Substr { offset, len } = param.op() {
+						self.arith(offset);
+						if let Some(len) = len {
+							self.arith(len);
+						}
+					}
 				},
 				Part::Compound(elems) => self.elems(elems),
+				Part::Arith(arith) => self.arith(arith),
 				Part::Zsh(bytes) if zsh_has_nested_sub(bytes) => {
 					self.zsh_nested_subs(word_span.slice(self.script), word_span.lo);
 				},
 				_ => {},
 			}
+		}
+	}
+
+	/// The commands an arithmetic expression substitutes (`$(( $(omp …) ))`,
+	/// `${x:$(omp …):1}`, `(( … ))`, `for (( … ))`), read from the source it
+	/// was written in: zsh's arithmetic text is tokenized, so its own bytes
+	/// carry no offsets into the script.
+	fn arith(&mut self, arith: ArithText<'_>) {
+		let span = arith.span();
+		if let Some(bytes) = self.script.get(span.lo as usize..span.hi as usize) {
+			self.zsh_nested_subs(bytes, span.lo);
 		}
 	}
 

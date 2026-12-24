@@ -162,6 +162,13 @@ describe("bash internal URLs through the shell filesystem", () => {
 			const wrappedOptsOmp = await run(`'${envBin}' -C local://data.txt omp read local://data.txt:1-1`);
 			expect(wrappedOptsOmp.isError).toBeUndefined();
 			expect(wrappedOptsOmp.text).toContain(`-C\n${data}\nomp\nread\nlocal://data.txt:1-1\n`);
+
+			// `flock <file> <command>` runs its command: `omp` behind the lock file is still `omp`.
+			const flockBin = path.join(tempDir, "flock");
+			await fs.writeFile(flockBin, `#!/bin/sh\nshift\nexec "$@"\n`, { mode: 0o755 });
+			const lockedOmp = await run(`PATH='${tempDir}':"$PATH" '${flockBin}' lock omp read local://data.txt`);
+			expect(lockedOmp.isError).toBeUndefined();
+			expect(lockedOmp.text).toContain("read\nlocal://data.txt\n");
 		},
 	);
 
