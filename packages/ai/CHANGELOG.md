@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `AuthStorage.setAutoSpentResetWindows()`, which makes account ranking take the expiry of saved Claude and Codex resets into account.
+- Added `AuthStorage.setAutoSpentResetWindows()`, which makes account ranking take the expiry of saved Claude and Codex resets into account. ([#24240](https://github.com/can1357/oh-my-pi/pull/24240) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
