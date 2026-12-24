@@ -174,7 +174,7 @@ Old sessions' `artifact://N` links are not migrated and no longer resolve. `omp 
 Handled by `AgentProtocolHandler` over registered active session artifact directories and `<artifactsDir>/<id>.md`:
 
 - `agent://<id>` returns markdown text; nested subagent outputs use the dotted id (`agent://Parent.Child` reads `Parent.Child.md`)
-- resolution refreshes persisted agent-roster references when a calling session file is available and searches that root session's artifact directory before process-global registry directories
+- resolution prefers the caller root's artifact directory and the directory beside a known nested transcript. It discovers parked agents on a registry miss or before falling back to output from another tree.
 - `write agent://<id>` sends a peer message when IRC is available; `agent://all` is a write-only broadcast for the main agent (refused from subagents), not an output file
 - `write agent://<id>/model` selects the configured model of a permitted task agent kind, including user-tagged kinds such as `m1`. Add an optional effort suffix (`task:high`). `write agent://<id>/effort` changes only the current model's effort (`high`, `auto`, etc.). Both act only on the calling agent or one of its live direct children in the same instance. They report the applied selection, clamp unsupported effort to a viable level, and do not change user defaults.
 - a slash path on a read is JSON extraction: `agent://<id>/<key>/<index>/…` walks object keys and array indexes (`agent://Parent.Child/reports/0/data`)

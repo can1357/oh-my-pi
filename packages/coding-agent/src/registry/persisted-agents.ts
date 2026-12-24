@@ -90,29 +90,38 @@ function latchOwnershipValid(
 	return true;
 }
 
-async function resolveRootSessionFile(
+/**
+ * Return the highest transcript reached by checking parents in the supplied storage,
+ * without restoring parked agents. Return undefined when no transcript can anchor the climb.
+ */
+export async function resolveRosterRoot(
 	registry: AgentRegistryApi,
 	hint?: string | null,
 	storage?: SessionStorage,
 ): Promise<string | undefined> {
-	const main = registry.get(MAIN_AGENT_ID);
-	const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
-	const candidate =
-		typeof hint === "string" && hint.endsWith(".jsonl")
-			? hint
-			: typeof mainFile === "string" && mainFile.endsWith(".jsonl")
-				? mainFile
-				: undefined;
-	if (candidate === undefined) return undefined;
-	let current: string = storage ? candidate : path.resolve(candidate);
-	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
-	// fixed depth ceiling in this tree), and stopping early would make parked
-	// top-level siblings invisible to deep children.
-	for (;;) {
-		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists())))
-			return current;
-		current = parentFile;
+	storage = customSessionStorage(storage);
+	try {
+		let candidate = hint;
+		if (!candidate?.endsWith(".jsonl")) {
+			const main = registry.get(MAIN_AGENT_ID);
+			candidate = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
+			if (!candidate?.endsWith(".jsonl")) return undefined;
+		}
+		let current: string = storage ? candidate : path.resolve(candidate);
+		// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
+		// fixed depth ceiling in this tree), and stopping early would make parked
+		// top-level siblings invisible to deep children.
+		for (;;) {
+			const parentFile: string = `${path.dirname(current)}.jsonl`;
+			if (parentFile === current || !(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists())))
+				return current;
+			current = parentFile;
+		}
+	} catch (error) {
+		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
+			error: rosterScanError(error),
+		});
+		return undefined;
 	}
 }
 
@@ -211,15 +220,7 @@ export async function ensurePersistedRoster(
 	storage?: SessionStorage,
 ): Promise<string | undefined> {
 	storage = customSessionStorage(storage);
-	let root: string | undefined;
-	try {
-		root = await resolveRootSessionFile(registry, sessionFileHint, storage);
-	} catch (error) {
-		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
-			error: rosterScanError(error),
-		});
-		return undefined;
-	}
+	const root = await resolveRosterRoot(registry, sessionFileHint, storage);
 	if (!root) return undefined;
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;

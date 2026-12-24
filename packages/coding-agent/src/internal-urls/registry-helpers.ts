@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
-import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
+import { isSessionTreeRef, resolveRosterRoot } from "../registry/persisted-agents";
 import { CHANGE_JOURNAL_FILE } from "../session/artifacts-dir-entries";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
@@ -39,25 +39,13 @@ export function resetRegisteredArtifactDirsForTests(): void {
  * adopted one, so `agent://` must scan both or it 404s a live nested peer.
  * `addDir` dedup collapses the depth-0 case (both formulas agree) back to a
  * single entry.
- *
- * When `options.preferredDir` is supplied — the caller root's canonical
- * artifact directory, derived from the caller's session file — it is inserted
- * FIRST, ahead of every registry-derived dir. Under A/B same-id conflicts the
- * caller's own root must win even when the process-global registry's single
- * `Main` ref belongs to another root (or the caller's session is not
- * registered at all). Absent a preferred dir, the pre-existing process-global
- * ordering is preserved unchanged.
  */
-export function artifactsDirsFromRegistry(options?: {
-	preferredDir?: string;
-	diskTranscriptsOnly?: boolean;
-}): string[] {
+export function artifactsDirsFromRegistry(options?: { diskTranscriptsOnly?: boolean }): string[] {
 	const dirs: string[] = [];
 	const addDir = (dir: string | null | undefined) => {
 		if (!dir) return;
 		if (!dirs.includes(dir)) dirs.push(dir);
 	};
-	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
 		if (options?.diskTranscriptsOnly && agentTranscriptStorage(ref)) continue;
 		addDir(ref.session?.sessionManager?.getArtifactsDir());
@@ -214,9 +202,7 @@ export async function hasResolvableTranscript(
 		const storage = callerTranscriptStorage(context);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const root =
-			storage && context?.sessionFile
-				? await ensurePersistedRoster(registry, context.sessionFile, storage)
-				: undefined;
+			storage && context?.sessionFile ? await resolveRosterRoot(registry, context.sessionFile, storage) : undefined;
 		const lower = agentId.toLowerCase();
 		const visible = (ref: AgentRef) => ref.kind !== "advisor" && isTranscriptRefInScope(ref, root, storage);
 		let ref = registry.get(agentId);
