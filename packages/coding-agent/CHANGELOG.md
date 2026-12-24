@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title, and the agent gets a `session://` reference it can read.
+
+### Fixed
+
+- `session://<id>?turns=…` mentions show the session's title instead of the start of its id.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -1348,8 +1348,8 @@ export class Composer {
 		let document = before;
 		let move = 0;
 		let existing = 0;
-		for (const { from, to, matchEnd, atom } of typedRichTextRanges(syntax, options)) {
-			if (from < start || to > end || (!complete && matchEnd === before.text.length)) continue;
+		for (const { from, to, matchEnd, closed, atom } of typedRichTextRanges(syntax, options)) {
+			if (from < start || to > end || (!complete && !closed && matchEnd === before.text.length)) continue;
 			while (before.atoms[existing] && before.atoms[existing]!.to <= from) existing++;
 			const position = before.atoms[existing];
 			if (position && position.from < to) continue;

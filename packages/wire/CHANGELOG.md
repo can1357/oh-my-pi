@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `link` to `mention` rich-text atoms: what a click on the chip opens in place of its `url`.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

@@ -2,6 +2,7 @@ import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
 import { mentionedPrelude } from "../eval/mentionable-preludes";
 import { allowsSkillTokens, isLocalExecutionDraft, SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
 import { MODEL_MENTION_RE, resolveModelMentionToken, trimTokenPunctuation } from "../session/model-mention-syntax";
+import { parseSessionFileName } from "../session/session-header-id";
 import { splitCardTitle } from "../utils/title-card";
 
 type SecretAtom = Extract<RichTextAtom, { type: "secret" }>;
@@ -10,6 +11,9 @@ type MentionAtom = Extract<RichTextAtom, { type: "mention" }>;
 
 export const SECRET_MENTION_RE = /(^|[\s"'`(<=])@s:([a-z0-9][a-z0-9._-]{0,63})(?![a-z0-9._-])/g;
 const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh|help):\/\/[^\s"'`()<>\p{Cc}]+)/gu;
+/** Tern's "Copy link to chat", bare or as the Markdown link a rich paste makes of it (its title may hold bracket pairs). */
+const TERN_CHAT_LINK_RE =
+	/(^|[\s"'`(<=])(?:\[((?:[^[\]\n]|\[[^[\]\n]*\])*)\]\((tern:\/\/omp\?[^\s"'`()<>\p{Cc}]+)\)|(tern:\/\/omp\?[^\s"'`()<>\p{Cc}]+))/gu;
 const SKILL_TOKEN_SCAN = new RegExp(SKILL_TOKEN_RE);
 const SECRET_MENTION_SCAN = new RegExp(SECRET_MENTION_RE);
 
@@ -36,6 +40,8 @@ export interface RichTextAtomRange {
 	readonly from: number;
 	readonly to: number;
 	readonly matchEnd: number;
+	/** The token cannot continue: it is a reference even with the caret right behind it. */
+	readonly closed?: boolean;
 	readonly atom: RichTextAtom;
 }
 
@@ -77,7 +83,7 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 		}
 		case "session": {
 			if (rest.includes("/")) return undefined;
-			const title = host.sessionTitle?.(rest)?.replace(/\s+/g, " ").trim();
+			const title = host.sessionTitle?.(rest.split("?", 1)[0]!)?.replace(/\s+/g, " ").trim();
 			if (!title) return make("chat", rest.slice(0, 8));
 			const label = titleChipLabel(title);
 			return make("chat", label, `${label} (${rest.slice(0, 6)})`);
@@ -120,6 +126,13 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 	}
 }
 
+/** The `session://` URL of the chat a `tern://omp` link opens; undefined when its file name records no session id. */
+function ternChatSessionUrl(link: string): string | undefined {
+	const file = new URL(link).searchParams.get("session");
+	const id = file ? parseSessionFileName(file)?.id : undefined;
+	return id && /^[\w-]+$/.test(id) ? `session://${id}` : undefined;
+}
+
 export function mentionAtomRanges(
 	text: string,
 	host: MentionChipHost = {},
@@ -133,6 +146,20 @@ export function mentionAtomRanges(
 		if (!atom) continue;
 		const from = match.index + match[1]!.length;
 		ranges.push({ from, to: from + url.length, matchEnd: match.index + match[0].length, atom });
+	}
+	if (!text.includes("tern://omp?")) return ranges;
+	for (const match of text.matchAll(TERN_CHAT_LINK_RE)) {
+		const link = match[3] ?? trimTokenPunctuation(match[4]!);
+		const url = ternChatSessionUrl(link);
+		if (!url) continue;
+		// This machine's title is current; the pasted one names a chat it has no record of.
+		const sessionTitle = (id: string) => host.sessionTitle?.(id) ?? match[2];
+		const atom = resolve ? resolve(url) : mentionAtom(url, { sessionTitle });
+		if (!atom) continue;
+		const from = match.index + match[1]!.length;
+		const matchEnd = match.index + match[0].length;
+		const to = match[3] ? matchEnd : from + link.length;
+		ranges.push({ from, to, matchEnd, closed: true, atom: { ...atom, link } });
 	}
 	return ranges;
 }

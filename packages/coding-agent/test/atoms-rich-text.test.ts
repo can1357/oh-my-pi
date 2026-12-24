@@ -136,6 +136,51 @@ describe("parser and secret projections", () => {
 		expect(formatAtomChip(atom, () => "default").label).toBe(card);
 	});
 
+	describe("tern://omp chat links", () => {
+		const id = "01a2a70a-9a26-74e4-a4c8-7e60e8fa3787";
+		const ternLink = (file: string) => `tern://omp?v=1&pane=302&session=${encodeURIComponent(`/home/me/${file}`)}`;
+		const link = ternLink(`2026-12-24T07-53-39-622Z_${id}.jsonl`);
+		const known: MentionChipHost = { sessionTitle: key => (key === id ? "Local title" : undefined) };
+		const chip = (label: string) => expect.objectContaining({ type: "mention", url: `session://${id}`, link, label });
+
+		it("become session mentions that keep the link, bare or titled, with the text around them", () => {
+			expect(parseTypedRichText(`see ${link}, then`, { mentionHost: known })).toEqual([
+				"see ",
+				chip("Local title"),
+				", then",
+			]);
+			expect(parseTypedRichText(`[1] and [ Pasted [WIP] (x)](${link}).`, { mentionHost: known })).toEqual([
+				"[1] and ",
+				chip("Local title"),
+				".",
+			]);
+		});
+
+		it("use the pasted title for a session this machine has no title for", () => {
+			expect(parseTypedRichText(`[ Pasted [WIP] (x)](${link})`)).toEqual([chip("Pasted [WIP] (x)")]);
+			expect(parseTypedRichText(link)).toEqual([chip(id.slice(0, 8))]);
+		});
+
+		it("stay text when the file name records no session id", () => {
+			for (const text of [ternLink("notes_current.jsonl"), "tern://omp?v=1&pane=302"])
+				expect(parseTypedRichText(text, { mentionHost: known })).toEqual([text]);
+		});
+
+		it("open the link on click, copy as session://, and survive a rich copy", () => {
+			const rich = parseTypedRichText(link, { mentionHost: known });
+			expect(richTextToSpans(rich)[0]?.href).toBe(link);
+			expect(richTextToLlmText(rich)).toBe(`session://${id}`);
+			expect(decodeRichTextJson(encodeRichTextClipboard(rich).richtextJson)).toEqual(rich);
+		});
+	});
+
+	it("names a session:// mention that selects turns by the session's title", () => {
+		const [atom] = parseTypedRichText("session://abc?turns=3", {
+			mentionHost: { sessionTitle: id => (id === "abc" ? "Auth debug" : undefined) },
+		});
+		expect(atom).toMatchObject({ url: "session://abc?turns=3", label: "Auth debug" });
+	});
+
 	it("does not bind an unresolved secret, skill, model, or host URL", () => {
 		const text = "@s:unknown ^o/m /skill:unknown git://branch/unknown";
 		expect(parseTypedRichText(text, { resolveMention: () => undefined })).toEqual([text]);

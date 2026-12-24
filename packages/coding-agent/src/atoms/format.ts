@@ -127,7 +127,7 @@ export function formatAtomChip(atom: RichTextAtom, symbols: AtomSymbols = themeS
 				label: icon ? `${icon} ${atom.label}` : atom.label,
 				style: `${color} strong`,
 				plainCopy: atom.url,
-				link: atom.url,
+				link: atom.link ?? atom.url,
 			};
 		}
 	}

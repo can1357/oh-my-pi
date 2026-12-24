@@ -511,6 +511,16 @@ test("a paste ending in an @ token closes the popup and Enter sends it; typing a
 	expect(sent).toEqual(["please reply to @alice"]);
 });
 
+test("a pasted Tern chat link is a chip at once, with nothing typed after it, and sends as session://", () => {
+	const { composer, type, sent } = make({});
+	composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	const file = encodeURIComponent("/s/2026-12-24T07-53-39-622Z_01a2a70a-9a26.jsonl");
+	sendPaste(composer.node, composer.field, `[Old title](tern://omp?v=1&pane=3&session=${file})`);
+	expect(composer.richText()).toMatchObject([{ type: "mention", label: "Auth debug" }]);
+	type("\r");
+	expect(sent).toEqual(["session://01a2a70a-9a26"]);
+});
+
 describe("the completion popup's items", () => {
 	const items: AutocompleteItem[] = [
 		{
