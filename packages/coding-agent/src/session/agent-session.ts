@@ -10407,8 +10407,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return total;
 	}
 
-	buildDisplaySessionContext(model = this.model): SessionContext {
-		return this.#withEvalStateContext(this.#providerBoundary.buildDisplaySessionContext(model));
+	buildDisplaySessionContext(model = this.model, inFlightToolCallIds?: ReadonlySet<string>): SessionContext {
+		return this.#withEvalStateContext(this.#providerBoundary.buildDisplaySessionContext(model, inFlightToolCallIds));
 	}
 
 	/** Snapshots a rebuild appended that no session entry records yet. */
