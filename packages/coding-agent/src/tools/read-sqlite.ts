@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
-import { errorMessage, openSqliteReader } from "@oh-my-pi/pi-utils";
+import { errorMessage, openSqliteReader, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../sdk";
-import { type ReadToolDetails, splitPathAndSel } from "./details/read";
+import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
 import type { LimitsInput } from "./output-meta";
 import { resolveReadPath } from "./path-utils";

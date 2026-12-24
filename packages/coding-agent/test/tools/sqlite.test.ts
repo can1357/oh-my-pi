@@ -549,7 +549,9 @@ describe("SQLite tool support", () => {
 		const commentRows = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id -- page:100`);
 		expect(commentRows).toContain("Alice");
 		expect(commentRows).not.toContain("beyond end");
-		expect(await read(`${sqlitePath}?q=SELECT+name+FROM+users+ORDER+BY+id+--+page:100`)).toContain("Alice");
+		expect(
+			await read(`${sqlitePath}?q=SELECT%20id+0%20AS%20id,%20name%20FROM%20users%20ORDER%20BY%20id%20--%20page:100`),
+		).toContain("Alice");
 		expect(await read(`${sqlitePath}?q=SELECT name FROM users -- note%0AORDER BY id:1-3:raw`)).toContain("Alice");
 		expect(await read(`${sqlitePath}?q=SELECT name FROM users -- note%0AORDER BY id:1-2:raw`)).not.toContain("Alice");
 	});

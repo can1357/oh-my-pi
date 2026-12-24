@@ -136,6 +136,7 @@ class ReplayTestSession {
 	getPlanModeState = () => undefined;
 	setClientBridge = () => {};
 	setMcpServerInstructionsSource = () => {};
+	setHostMcpManager = () => {};
 	registerSessionChangeCallback = () => () => {};
 	subscribe = () => () => {};
 	refreshMCPTools = async () => {};
