@@ -150,6 +150,7 @@ function Turn(props: {
 				parts={block.parts}
 				state={block.state}
 				stream={stream}
+				fallbackText={btwQuestionText(turn)}
 				sendAction={props.sendAction}
 				sendKey={props.sendKey}
 				obfuscator={props.obfuscator}
