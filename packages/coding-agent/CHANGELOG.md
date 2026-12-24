@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- When image URLs are enabled, the public Litterbox upload host now requires explicit opt-in in `images.urls.backends`; the default chain is provider files, Tailscale, and Cloudflare, and images stay inline when no remaining backend can publish them. Existing explicit Litterbox entries keep working and users still on the old default are asked once ([#24268](https://github.com/can1357/oh-my-pi/issues/24268), [#24272](https://github.com/can1357/oh-my-pi/pull/24272) by [@koeria](https://github.com/koeria)).
+
 ### Fixed
 
 - Images, pages and SVG figures in `/btw` and aside answers now show as pictures instead of raw `<img>`, `<iframe>` or SVG source.
