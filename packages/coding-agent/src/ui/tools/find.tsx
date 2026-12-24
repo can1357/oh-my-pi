@@ -12,6 +12,7 @@ import type { TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import type { FindCoverage, FindLexicalMatch } from "../../tools/details/find";
+import { isExpiredOutputNotice } from "../../tools/output-meta-format";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -195,8 +196,7 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 			if (state.isPartial && !state.cancelled && progress) {
 				return callView(args, [[{ s: "muted", t: progress, fx: "shimmer" }]]);
 			}
-			// A stored result whose hits are gone (`omp gc --subagent-output`) still says why.
-			if (!state.isPartial && progress) {
+			if (isExpiredOutputNotice(progress)) {
 				return {
 					head: findHead(args?.query, []),
 					body: <text role="omp.tool.notice" spans={[{ s: "muted", t: progress }]} wrap="word" />,

@@ -11,6 +11,7 @@ import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { globSearchPath } from "../../tools/details/glob";
+import { isExpiredOutputNotice } from "../../tools/output-meta-format";
 import { shortenPath, splitTopLevelDelimitedPath, toPathList } from "../../utils/render-utils";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -258,13 +259,10 @@ export const globPresenter: ToolPresenter<GlobArgs, GlobDetails> = {
 				} satisfies GlobTerm,
 			};
 		}
-		// A stored result whose list is gone (`omp gc --subagent-output`) says so in its text.
-		const files =
-			details.files ??
-			resultText(result)
-				.split("\n")
-				.filter(line => line.trim() !== "");
-		const cwd = details.files && details.cwd;
+		const text = resultText(result);
+		const expired = isExpiredOutputNotice(text);
+		const files = expired ? [text] : (details.files ?? []);
+		const cwd = expired ? undefined : details.cwd;
 		const missing = details.missingPaths ?? [];
 		const notes = [
 			truncationNote(details),

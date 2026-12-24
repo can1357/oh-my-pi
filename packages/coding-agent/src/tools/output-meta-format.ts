@@ -112,6 +112,18 @@ export function formatFullOutputReference(artifactId: string, artifactElidedByte
 	return `Read ${spillUrl(artifactId)} for full output`;
 }
 
+const EXPIRED_OUTPUT = "[Output expired: omp gc removed this old subagent tool output";
+
+/** The text `omp gc --subagent-output` puts in place of a tool result's own; `logs` name its saved output. */
+export function formatExpiredOutputNotice(logs: readonly string[]): string {
+	return `${EXPIRED_OUTPUT}${logs.length > 0 ? `. Logs it referred to: ${logs.join(", ")}` : ""}]`;
+}
+
+/** Whether a result's `text` is {@link formatExpiredOutputNotice}'s. */
+export function isExpiredOutputNotice(text: string): boolean {
+	return text.startsWith(EXPIRED_OUTPUT) && text.endsWith("]") && !text.includes("\n");
+}
+
 /** Strip the last literal notice or a matching final line; optionally preserve surrounding whitespace. */
 export function stripTrailingNotice(
 	text: string,

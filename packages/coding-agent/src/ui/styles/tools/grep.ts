@@ -10,6 +10,7 @@ import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { isExpiredOutputNotice } from "../../../tools/output-meta-format";
 import { type GrepGroup, type GrepTerm, parseGrepOutput } from "../../tools/grep";
 import { hangingWrap } from "./frame";
 import { groupedLink } from "./grouped-output";
@@ -110,11 +111,10 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 		if (count < plain.length) shown.push(moreItem(theme, plain.length - count, "items"));
 		return { rows: [...rows, ...treeRows(theme, shown, cx.width)], heading };
 	}
-	const groups = parseGrepOutput(term.output);
-	if (!groups.some(group => group.lines.length > 0)) {
-		// No rows to list: the text is a notice.
+	if (isExpiredOutputNotice(term.output)) {
 		return { rows: [...rows, ...wrap(theme.fg("muted", term.output), cx.width), ...noteRows], heading };
 	}
+	const groups = parseGrepOutput(term.output);
 	const marked = groups.some(group => group.lines.some(line => line.match));
 	const budget = Math.max(0, (expanded ? EXPANDED_ROWS : COLLAPSED_ROWS) - notes.length);
 	const total = term.matchCount ?? 0;

@@ -69,6 +69,18 @@ it("counts omitted context lines but not file headers when the only match is vis
 	expect(text).toContain("12 more lines");
 });
 
+it("keeps a collapsed card short for an old result whose rows it cannot parse", () => {
+	// Before `displayContent`, grep stored its counts and `N:text` rows.
+	const rows = Array.from({ length: 300 }, (_, i) => `${i + 1}:\tneedle`);
+	const text = toolText({
+		name: "grep",
+		args: { pattern: "needle" },
+		result: { content: [{ type: "text", text: rows.join("\n") }], details: { matchCount: 300, fileCount: 1 } },
+	});
+	expect(text).toContain("300 more matches");
+	expect(text.trim().split("\n").length).toBeLessThanOrEqual(7);
+});
+
 describe("parseGrepOutput", () => {
 	it("resolves file headers at any depth against the directory chain above them", () => {
 		const output = [
