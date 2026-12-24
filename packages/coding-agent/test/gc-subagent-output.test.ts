@@ -260,6 +260,20 @@ describe("omp gc subagent output", () => {
 		["a transcript with a damaged line", `${finished(call("a"), result("a", 1))}KLUv/QRYsealed\n`],
 		["a newer session format", finished(call("a"), result("a", 1)).replace('"version":3', '"version":999')],
 		["an aborted run", subagent(user("go"), call("a"), result("a", 1), { ...say("x"), stopReason: "aborted" })],
+		[
+			"a run that gave up with an error",
+			subagent(
+				user("go"),
+				call("a"),
+				result("a", 1),
+				call("answer", "yield"),
+				result("answer", undefined, {
+					toolName: "yield",
+					content: [{ type: "text", text: "Task aborted: x" }],
+					details: { status: "aborted", error: "x" },
+				}),
+			),
+		],
 	])("keeps the output of %s", async (_name, text) => {
 		await writeFamily({ "Sub.jsonl": text });
 		const before = await snapshot();

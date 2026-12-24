@@ -162,7 +162,7 @@ function expireResult({ message, content, text, details }: ExpirableResult, mark
 	}
 }
 
-/** Whether a run whose last message is `message` ended by itself: a plain final answer or a terminal `yield`. */
+/** Whether a run whose last message is `message` finished: a plain final answer or a terminal `yield` without an error. */
 function endsRun(message: JsonRecord): boolean {
 	if (message.role === "assistant") {
 		return (
@@ -173,7 +173,7 @@ function endsRun(message: JsonRecord): boolean {
 	}
 	if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError !== false) return false;
 	const item = yieldItem(message.details);
-	return item !== undefined && endsRunOnYield(item, false);
+	return item?.status === "success" && endsRunOnYield(item, false);
 }
 
 /** Ids of the entries whose result text `record`, a shake pass, replaced in the model's context. */
