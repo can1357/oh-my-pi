@@ -84,7 +84,6 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const right = collect(effective.rightSegments);
 	const badges: StatusSeg[] = [];
 	if (badge) {
-		const count = String(facts.subagents);
 		const label = runningLabel(facts.subagents, "agent");
 		badges.push({
 			key: "subagent-badge",
@@ -93,17 +92,11 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 			icon: "agents",
 			title: label,
 			aria: label,
-			spans: [{ t: count, s: "statusLineSubagents" }],
-			look: {
-				pieces: [
-					{ icon: "agents", s: "statusLineSubagents" },
-					{ t: count, s: "statusLineSubagents" },
-				],
-			},
+			spans: [{ t: String(facts.subagents), s: "statusLineSubagents" }],
+			look: { pieces: [{ noun: "agent", count: facts.subagents, s: "statusLineSubagents" }] },
 		});
 	}
 	if (facts.jobs > 0) {
-		const count = String(facts.jobs);
 		const label = runningLabel(facts.jobs, "job");
 		badges.push({
 			key: "jobs",
@@ -112,11 +105,10 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 			icon: "job",
 			title: label,
 			aria: label,
-			spans: [{ t: count, s: "statusLineSubagents" }],
+			spans: [{ t: String(facts.jobs), s: "statusLineSubagents" }],
 			look: {
 				pieces: [
-					{ icon: "job", s: "statusLineSubagents" },
-					{ t: count, s: "statusLineSubagents" },
+					{ noun: "job", count: facts.jobs, s: "statusLineSubagents" },
 					...(facts.jobGlance ? jobGlancePieces(facts.jobGlance) : []),
 				],
 			},

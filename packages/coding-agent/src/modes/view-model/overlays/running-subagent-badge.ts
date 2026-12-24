@@ -103,7 +103,7 @@ export function runningLabel(count: number, noun: "agent" | "job"): string {
 }
 
 /** `noun`'s icon and count, or words when `symbols` is not given or a theme blanks the icon. */
-function workCount(noun: "agent" | "job", count: number, symbols: SymbolSet | undefined): string {
+export function workCount(noun: "agent" | "job", count: number, symbols: SymbolSet | undefined): string {
 	const icon = symbols?.symbol(noun === "agent" ? "icon.agents" : "icon.job");
 	return icon ? `${icon} ${count}` : formatCount(noun, count);
 }
