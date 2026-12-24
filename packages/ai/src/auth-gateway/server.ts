@@ -593,7 +593,7 @@ async function handleFormatEndpoint(
 		sessionId,
 		controller.signal,
 		peer,
-		parsed.options.serviceTier,
+		bootOpts.client === undefined ? parsed.options.serviceTier : undefined,
 	);
 	if (controller.signal.aborted) return clientClosedResponse(route);
 	if ("status" in apiKey) return route.module.formatError(apiKey.status, apiKey.type, apiKey.message);
@@ -708,7 +708,7 @@ async function handlePiNative(
 		sessionId,
 		controller.signal,
 		peer,
-		parsed.options.serviceTier,
+		bootOpts.client === undefined ? parsed.options.serviceTier : undefined,
 	);
 	if (controller.signal.aborted) return aborted();
 	if ("status" in apiKey) return noStoreErrorResponse(apiKey.status, apiKey.type, apiKey.message);
