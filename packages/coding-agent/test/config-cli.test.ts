@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import * as path from "node:path";
-import { getBaseConfigRoot, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import { expectConfigExit, runConfig, runConfigJson, useTempAgentDir } from "./helpers/ucodingagen22";
@@ -167,7 +168,10 @@ describe("config list --scope", () => {
 
 describe("a setting read from one fixed config", () => {
 	const key = "judgment.pruneCache";
-	const note = expect.stringContaining(path.join(getBaseConfigRoot(), "agent", "config.yml"));
+	// The daemon falls back to config.yaml; naming config.yml alone would make its users shadow their config.
+	const note = expect.stringContaining(
+		`${path.join(os.homedir(), ".omp", "agent", "config.yml")} (or config.yaml when that is missing)`,
+	);
 
 	it("names that file when another agent directory or an overlay supplies the value, and stays out of the panel", async () => {
 		// This agent directory is not the config root's own, so the saved value does not count.

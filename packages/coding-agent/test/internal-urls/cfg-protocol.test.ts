@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
 import * as path from "node:path";
-import { getBaseConfigRoot, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { readSeenDefaults } from "@oh-my-pi/pi-coding-agent/modes/default-changes";
@@ -312,7 +313,7 @@ describe("CfgProtocolHandler", () => {
 	it("names the one config that counts for a setting read outside the session's layers, and refuses to write it", async () => {
 		const settings = Settings.isolated({ "judgment.pruneCache": false });
 		const asked = captureApproval(settings);
-		const file = path.join(getBaseConfigRoot(), "agent", "config.yml");
+		const file = path.join(os.homedir(), ".omp", "agent", "config.yml");
 		expect((await read("cfg://judgment/pruneCache", settings)).content).toContain(`note: Only the value in ${file}`);
 		expect((await read("cfg://judgment", settings)).content).toContain(file);
 		for (const url of ["cfg://judgment/pruneCache", "cfg://judgment/pruneCache/save"]) {

@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setAgentDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../src/config/settings";
 import { closeDaemonClient } from "../../src/daemon/client";
 import { pingJudgmentDaemon } from "../../src/daemon/modules/judgment";
 import { DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
@@ -52,16 +53,19 @@ async function billedAfterMaintenance(file: string): Promise<number> {
 	return billedRequests(db);
 }
 
+/** Billed requests a running daemon leaves in a new cache once `prepare` has written the root config from scratch. */
+async function billedWith(name: string, prepare: () => Promise<unknown>): Promise<number> {
+	const agentDir = box.path("home", ".omp", "agent");
+	await fs.rm(agentDir, { recursive: true, force: true });
+	await fs.mkdir(agentDir, { recursive: true });
+	await prepare();
+	const file = seedCache(box.path(`${name}.db`));
+	await pingJudgmentDaemon(file);
+	return billedAfterMaintenance(file);
+}
+
 it("follows the root config at each run, and prunes only when it is absent or readable and on", async () => {
 	await using _daemon = await IsolatedDaemon.running();
-	const billedWith = async (name: string, prepare: () => Promise<unknown>) => {
-		await fs.rm(rootConfig("config.yml"), { recursive: true, force: true });
-		await fs.rm(rootConfig("config.yaml"), { force: true });
-		await prepare();
-		const file = seedCache(box.path(`${name}.db`));
-		await pingJudgmentDaemon(file);
-		return billedAfterMaintenance(file);
-	};
 	const billed = {
 		absent: await billedWith("absent", async () => {}),
 		on: await billedWith("on", () => Bun.write(rootConfig("config.yml"), ON)),
@@ -77,6 +81,68 @@ it("follows the root config at each run, and prunes only when it is absent or re
 		}),
 	};
 	expect(billed).toEqual({ absent: 0, on: 0, off: 1, offInYaml: 1, malformed: 1, notBoolean: 1, directory: 1 });
+}, 60_000);
+
+it("keeps an opt-out that omp moved aside with its malformed config, until the setting is readable again", async () => {
+	await using _daemon = await IsolatedDaemon.running();
+	const agentDir = box.path("home", ".omp", "agent");
+	const malformed = `${OFF}theme: [unclosed\n`;
+	/** A real omp startup, which moves the malformed config aside and fails. */
+	const startOmp = async () => {
+		await expect(Settings.loadIsolated({ cwd: box.cwd, agentDir })).rejects.toThrow("Settings config is invalid");
+	};
+	const quarantine = async (name: string, content: string | Uint8Array) => {
+		await Bun.write(rootConfig(name), content);
+		await startOmp();
+	};
+	const billed = {
+		missing: await billedWith("missing", () => quarantine("config.yml", malformed)),
+		recreated: await billedWith("recreated", async () => {
+			await quarantine("config.yaml", malformed);
+			await Bun.write(rootConfig("config.yml"), "theme:\n  dark: titanium\n");
+		}),
+		otherFileOn: await billedWith("other-file-on", async () => {
+			await quarantine("config.yml", malformed);
+			await Bun.write(rootConfig("config.yaml"), ON);
+		}),
+		utf16: await billedWith("utf16", () => quarantine("config.yml", Buffer.from(`\ufeff${malformed}`, "utf16le"))),
+		linked: await billedWith("linked", async () => {
+			const target = box.path("dotfiles", "omp.yml");
+			await Bun.write(target, malformed);
+			await fs.symlink(target, rootConfig("config.yml"), "file");
+			await startOmp();
+			await Bun.write(target, "theme:\n  dark: titanium\n");
+		}),
+		turnedOn: await billedWith("turned-on", async () => {
+			await quarantine("config.yml", malformed);
+			await Bun.write(rootConfig("config.yml"), ON);
+		}),
+		neverSet: await billedWith("never-set", () => quarantine("config.yml", "theme: [unclosed\n")),
+	};
+	expect(billed).toEqual({
+		missing: 1,
+		recreated: 1,
+		otherFileOn: 1,
+		utf16: 1,
+		linked: 1,
+		turnedOn: 0,
+		neverSet: 0,
+	});
+}, 60_000);
+
+it("does not prune while the root config is behind a symlink whose target is missing", async () => {
+	await using _daemon = await IsolatedDaemon.running();
+	const unmounted = box.path("unmounted");
+	const billed = {
+		file: await billedWith("dangling-file", () =>
+			fs.symlink(path.join(unmounted, "config.yml"), rootConfig("config.yml"), "file"),
+		),
+		directory: await billedWith("dangling-directory", async () => {
+			await fs.rm(rootConfig("."), { recursive: true });
+			await fs.symlink(unmounted, box.path("home", ".omp", "agent"), "dir");
+		}),
+	};
+	expect(billed).toEqual({ file: 1, directory: 1 });
 }, 60_000);
 
 it("applies the root config to every client, whatever their own agent directory or overlay says", async () => {
@@ -107,6 +173,7 @@ it.each([
 		[".omp", "profiles", "work"],
 		1,
 	],
+	["honors it when a client with another config root starts the daemon", OFF, { PI_CONFIG_DIR: ".alt" }, [".alt"], 1],
 ] as const)(
 	"at daemon startup, %s",
 	async (_, config, env, cacheRoot, billed) => {
