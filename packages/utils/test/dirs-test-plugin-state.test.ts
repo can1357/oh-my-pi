@@ -55,6 +55,19 @@ function developerPluginPaths(): string[] {
 const utilsUrl = pathToFileURL(Bun.resolveSync("@oh-my-pi/pi-utils", import.meta.dir)).href;
 
 /**
+ * This process's pid namespace as the plugin state cleanup names it: the inode `/proc/self/ns/pid`
+ * names, `0` on a platform without pid namespaces, or undefined on Linux when that link cannot be
+ * read. The `bun test` children these tests start run in this namespace.
+ */
+const OWN_PID_NAMESPACE = (() => {
+	try {
+		const ns = /^pid:\[([1-9]\d*)\]$/.exec(fs.readlinkSync("/proc/self/ns/pid"))?.[1];
+		if (ns) return ns;
+	} catch {}
+	return process.platform === "linux" ? undefined : "0";
+})();
+
+/**
  * Runs `source` as the test file of a `bun test` child whose HOME, the developer's home for that
  * child, is `home`, and returns the JSON the child printed after `RESULT `. `env` adds to the
  * child's environment.
@@ -358,51 +371,108 @@ test("resolves the plugin paths", () => {
 	// made outlives it; the next test process that makes one removes those of stopped processes.
 	// The OS temp dir is shared, so only a directory in the generated name form goes: not another
 	// entry with that prefix, not a name the generator cannot make (a zero-padded pid, a UUID that
-	// is not version 4), not a file, and not a link (whose target must survive).
-	it("removes the plugin state directories of stopped test processes and nothing else", async () => {
-		const home = path.join(scratch, "developer-home");
-		const tmp = path.join(scratch, "tmp");
-		fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
-		const stopped = Bun.spawn([process.execPath, "-e", ""]);
-		await stopped.exited;
-		const named = (pid: number) => path.join(tmp, `omp-test-plugins-${pid}-${crypto.randomUUID()}`);
-		const stoppedDir = named(stopped.pid);
-		const liveDir = named(process.pid);
-		const otherDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-backup`);
-		const paddedPidDir = path.join(tmp, `omp-test-plugins-0${stopped.pid}-${crypto.randomUUID()}`);
-		const nilUuidDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-00000000-0000-0000-0000-000000000000`);
-		const namedFile = named(stopped.pid);
-		const namedLink = named(stopped.pid);
-		const linkTarget = path.join(scratch, "link-target");
-		for (const dir of [stoppedDir, liveDir, otherDir, paddedPidDir, nilUuidDir, linkTarget]) {
-			fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
-		}
-		fs.writeFileSync(namedFile, "");
-		fs.symlinkSync(linkTarget, namedLink, "junction");
-		await runChildTest(
-			scratch,
-			home,
-			`import { test } from "bun:test";
+	// is not version 4), not a file, and not a link (whose target must survive). A directory named
+	// for another pid namespace stays too: there its pid may name a live process. A Linux process
+	// that cannot read its own namespace removes nothing; the next test covers that.
+	it.skipIf(OWN_PID_NAMESPACE === undefined)(
+		"removes the plugin state directories of stopped test processes and nothing else",
+		async () => {
+			const home = path.join(scratch, "developer-home");
+			const tmp = path.join(scratch, "tmp");
+			fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+			const stopped = Bun.spawn([process.execPath, "-e", ""]);
+			await stopped.exited;
+			const namespace = OWN_PID_NAMESPACE ?? "0";
+			const otherNamespace = namespace === "0" ? "1" : String(Number(namespace) + 1);
+			const named = (pid: number, ns = namespace) =>
+				path.join(tmp, `omp-test-plugins-${pid}-${ns}-${crypto.randomUUID()}`);
+			const stoppedDir = named(stopped.pid);
+			const liveDir = named(process.pid);
+			const otherNamespaceDir = named(stopped.pid, otherNamespace);
+			const otherDir = path.join(tmp, `omp-test-plugins-${stopped.pid}-backup`);
+			const paddedPidDir = path.join(tmp, `omp-test-plugins-0${stopped.pid}-${namespace}-${crypto.randomUUID()}`);
+			const nilUuidDir = path.join(
+				tmp,
+				`omp-test-plugins-${stopped.pid}-${namespace}-00000000-0000-0000-0000-000000000000`,
+			);
+			const namedFile = named(stopped.pid);
+			const namedLink = named(stopped.pid);
+			const linkTarget = path.join(scratch, "link-target");
+			for (const dir of [stoppedDir, liveDir, otherNamespaceDir, otherDir, paddedPidDir, nilUuidDir, linkTarget]) {
+				fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+			}
+			fs.writeFileSync(namedFile, "");
+			fs.symlinkSync(linkTarget, namedLink, "junction");
+			await runChildTest(
+				scratch,
+				home,
+				`import { test } from "bun:test";
 import { getPluginsLockfile } from ${JSON.stringify(utilsUrl)};
 
 test("resolves the plugin paths", () => {
 	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
 });
 `,
-			{ TMPDIR: tmp, TMP: tmp, TEMP: tmp },
-		);
-		const kept = [
-			liveDir,
-			otherDir,
-			paddedPidDir,
-			nilUuidDir,
-			namedFile,
-			namedLink,
-			path.join(linkTarget, "plugins"),
-		];
-		expect({ stopped: fs.existsSync(stoppedDir), lost: kept.filter(entry => !fs.existsSync(entry)) }).toEqual({
-			stopped: false,
-			lost: [],
-		});
-	}, 30_000);
+				{ TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+			);
+			const kept = [
+				liveDir,
+				otherNamespaceDir,
+				otherDir,
+				paddedPidDir,
+				nilUuidDir,
+				namedFile,
+				namedLink,
+				path.join(linkTarget, "plugins"),
+			];
+			expect({ stopped: fs.existsSync(stoppedDir), lost: kept.filter(entry => !fs.existsSync(entry)) }).toEqual({
+				stopped: false,
+				lost: [],
+			});
+		},
+		30_000,
+	);
+	// On Linux a pid namespace is known only from `/proc/self/ns/pid`. When that cannot be read, a
+	// stopped-looking pid may belong to a live process in another namespace, so nothing is removed.
+	it.skipIf(process.platform !== "linux")(
+		"removes nothing when it cannot read its own pid namespace",
+		async () => {
+			const home = path.join(scratch, "developer-home");
+			const tmp = path.join(scratch, "tmp");
+			fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+			const stopped = Bun.spawn([process.execPath, "-e", ""]);
+			await stopped.exited;
+			const namespace = OWN_PID_NAMESPACE ?? "0";
+			const kept = [namespace, "0"].map(ns =>
+				path.join(tmp, `omp-test-plugins-${stopped.pid}-${ns}-${crypto.randomUUID()}`),
+			);
+			for (const dir of kept) fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+			const result = await runChildTest<{ lockfile: string }>(
+				scratch,
+				home,
+				`import { mock, test } from "bun:test";
+import * as realFs from "node:fs";
+
+test("resolves the plugin paths", async () => {
+	const readlinkSync = realFs.readlinkSync;
+	mock.module("node:fs", () => ({
+		...realFs,
+		readlinkSync: (target: string, ...rest: unknown[]) => {
+			if (target === "/proc/self/ns/pid") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+			return (readlinkSync as (...args: unknown[]) => unknown)(target, ...rest);
+		},
+	}));
+	const { getPluginsLockfile } = await import(${JSON.stringify(utilsUrl)});
+	console.log("RESULT " + JSON.stringify({ lockfile: getPluginsLockfile() }));
+});
+`,
+				{ TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+			);
+			expect({
+				isolated: path.basename(path.dirname(path.dirname(result.lockfile))).startsWith("omp-test-plugins-"),
+				lost: kept.filter(entry => !fs.existsSync(entry)),
+			}).toEqual({ isolated: true, lost: [] });
+		},
+		30_000,
+	);
 });

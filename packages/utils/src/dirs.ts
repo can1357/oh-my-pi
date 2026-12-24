@@ -892,23 +892,41 @@ captureDeveloperPluginStateRoots();
 
 const TEST_PLUGIN_STATE_DIR_PREFIX = "omp-test-plugins-";
 /**
- * The name form {@link testPluginStatePath} gives a process's directory: `<prefix><pid>-<uuid>`,
- * with the pid as `process.pid` prints it and the version 4 UUID `crypto.randomUUID()` makes.
+ * The name form {@link testPluginStatePath} gives a process's directory: `<prefix><pid>-<pidns>-<uuid>`,
+ * with the pid as `process.pid` prints it, the pid namespace as {@link PID_NAMESPACE} gives it, and
+ * the version 4 UUID `crypto.randomUUID()` makes.
  */
 const TEST_PLUGIN_STATE_DIR_NAME = new RegExp(
-	`^${TEST_PLUGIN_STATE_DIR_PREFIX}([1-9]\\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
+	`^${TEST_PLUGIN_STATE_DIR_PREFIX}([1-9]\\d*)-(0|[1-9]\\d*)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
 );
+/**
+ * This process's pid namespace: the inode number `/proc/self/ns/pid` names, or `0` on a platform
+ * without pid namespaces. A pid names a process only inside its namespace, and a test process in a
+ * container or under `unshare --pid` can share this temp dir with pids this process cannot see.
+ * Undefined on Linux when `/proc/self/ns/pid` cannot be read: the namespace is then unknown.
+ */
+const PID_NAMESPACE = (() => {
+	try {
+		const ns = /^pid:\[([1-9]\d*)\]$/.exec(fs.readlinkSync("/proc/self/ns/pid"))?.[1];
+		if (ns) return ns;
+	} catch {}
+	return process.platform === "linux" ? undefined : "0";
+})();
 let testPluginStateRoot: string | undefined;
 
 /**
  * Removes the plugin state directories of `bun test` processes that have stopped, which their
- * names (`omp-test-plugins-<pid>-<uuid>`) tell. A `bun test` process emits no `exit`, also after
- * a timeout, so it cannot remove its own directory; the next test process that makes one does.
+ * names (`omp-test-plugins-<pid>-<pidns>-<uuid>`) tell. A `bun test` process emits no `exit`, also
+ * after a timeout, so it cannot remove its own directory; the next test process that makes one does.
  * The OS temp dir is shared, so only a real directory in that name form ({@link
  * TEST_PLUGIN_STATE_DIR_NAME}) goes, and where the platform has user ids only one this user owns:
- * another entry with the prefix, a file, a link, or another user's directory stays.
+ * another entry with the prefix, a file, a link, or another user's directory stays. A directory
+ * from another pid namespace stays too: its pid may belong to a live process this one cannot see.
+ * A later test process of that namespace removes it, and when the namespace has gone, the OS temp
+ * dir's own cleanup does. When this process cannot tell its own namespace, it removes nothing.
  */
 function removeStoppedTestPluginStateDirs(tmpDir: string): void {
+	if (PID_NAMESPACE === undefined) return;
 	let entries: string[];
 	try {
 		entries = fs.readdirSync(tmpDir);
@@ -917,8 +935,10 @@ function removeStoppedTestPluginStateDirs(tmpDir: string): void {
 	}
 	const uid = process.getuid?.();
 	for (const entry of entries) {
-		const pid = Number(TEST_PLUGIN_STATE_DIR_NAME.exec(entry)?.[1]);
-		if (!pid || pid === process.pid || isPidAlive(pid)) continue;
+		const match = TEST_PLUGIN_STATE_DIR_NAME.exec(entry);
+		if (!match || match[2] !== PID_NAMESPACE) continue;
+		const pid = Number(match[1]);
+		if (pid === process.pid || isPidAlive(pid)) continue;
 		const dir = path.join(tmpDir, entry);
 		try {
 			const stat = fs.lstatSync(dir);
@@ -998,7 +1018,7 @@ function testPluginStatePath(resolved: string, subpath: string): string {
 		removeStoppedTestPluginStateDirs(os.tmpdir());
 		testPluginStateRoot = path.join(
 			os.tmpdir(),
-			`${TEST_PLUGIN_STATE_DIR_PREFIX}${process.pid}-${crypto.randomUUID()}`,
+			`${TEST_PLUGIN_STATE_DIR_PREFIX}${process.pid}-${PID_NAMESPACE ?? "0"}-${crypto.randomUUID()}`,
 		);
 	}
 	return path.join(testPluginStateRoot, subpath);
