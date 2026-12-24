@@ -11,6 +11,7 @@ import {
 	sessionShellEnv,
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
+import type { HiddenExecution } from "../secrets/local-command";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
@@ -41,6 +42,8 @@ export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
 	pty?: BashPtyOptions;
+	/** Set when `command` carries hidden values: what to record instead, and how to mask the output. */
+	hidden?: HiddenExecution;
 	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
 }
@@ -98,6 +101,8 @@ export class BashRunner {
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
+		const hidden = options?.hidden;
+		const recorded = hidden?.recorded ?? command;
 		const cwd = this.#host.sessionManager.getCwd();
 		const abortController = new AbortController();
 		this.#abortControllers.add(abortController);
@@ -113,8 +118,11 @@ export class BashRunner {
 				if (hookResult?.result) {
 					this.#abortControllers.delete(abortController);
 					targetTransferred = true;
-					await this.#recordResultForTarget(target, command, hookResult.result, options);
-					return hookResult.result;
+					const supplied = hidden
+						? { ...hookResult.result, output: hidden.mask(hookResult.result.output) }
+						: hookResult.result;
+					await this.#recordResultForTarget(target, recorded, supplied, options);
+					return supplied;
 				}
 			}
 
@@ -138,7 +146,8 @@ export class BashRunner {
 			const spills: string[] = [];
 			try {
 				result = await executeBashCommand(command, {
-					onChunk,
+					onChunk: hidden && onChunk ? hidden.maskStream(onChunk) : onChunk,
+					sanitizeOutput: hidden?.mask,
 					signal: abortController.signal,
 					sessionKey: target.sessionId,
 					// A command still pending when its session was left must not keep a
@@ -147,7 +156,8 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					allocateArtifact: () => this.#claimSpill(target, spills),
-					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
+					onMinimizedSave: originalText =>
+						this.#saveOriginalArtifact(target, hidden?.mask(originalText) ?? originalText),
 					env: {
 						...shellEnv,
 						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
@@ -161,7 +171,7 @@ export class BashRunner {
 			}
 			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
-			await this.#recordResultForTarget(target, command, result, options);
+			await this.#recordResultForTarget(target, recorded, result, options);
 			return result;
 		} finally {
 			this.#abortControllers.delete(abortController);

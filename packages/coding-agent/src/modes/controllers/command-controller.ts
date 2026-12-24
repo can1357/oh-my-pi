@@ -144,6 +144,7 @@ import { actionKey } from "../../ui/keys/hints";
 import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
 import type { OverlayHandle } from "../../ui/shell/overlays";
 import { ExecRun } from "../../ui/transcript/exec-run";
+import type { HiddenExecution } from "../../secrets/local-command";
 import {
 	contextViewerView,
 	hotkeysSheetView,
@@ -2082,7 +2083,7 @@ export class CommandController {
 		}
 	}
 
-	async handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
+	async handleBashCommand(command: string, excludeFromContext = false, hidden?: HiddenExecution): Promise<void> {
 		const isDeferred = this.ctx.session.isStreaming;
 		const shouldPersistCwd = isPersistentShellCdCommand(command);
 		if (isDeferred && shouldPersistCwd) {
@@ -2091,9 +2092,11 @@ export class CommandController {
 		}
 
 		if (shouldPersistCwd) {
-			await this.#withSessionMove(() => this.#executeBashCommand(command, excludeFromContext, isDeferred, true));
+			await this.#withSessionMove(() =>
+				this.#executeBashCommand(command, excludeFromContext, isDeferred, true, hidden),
+			);
 		} else {
-			await this.#executeBashCommand(command, excludeFromContext, isDeferred, false);
+			await this.#executeBashCommand(command, excludeFromContext, isDeferred, false, hidden);
 		}
 	}
 
@@ -2103,10 +2106,11 @@ export class CommandController {
 		excludeFromContext: boolean,
 		isDeferred: boolean,
 		shouldPersistCwd: boolean,
+		hidden: HiddenExecution | undefined,
 	): Promise<boolean> {
 		const run = new ExecRun({
 			kind: "bash",
-			source: command,
+			source: hidden?.recorded ?? command,
 			excluded: excludeFromContext,
 			ptyViewport: this.#ptyViewport(),
 		});
@@ -2122,20 +2126,24 @@ export class CommandController {
 				excludeFromContext,
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
+				hidden,
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
 				// bytes render through the run's vterm replay (color-safe).
-				pty: {
-					...this.#ptyViewport(),
-					onChunk: chunk => void run.appendPtyChunk(chunk),
-					onStdin: write => {
-						if (finished) return;
-						// A TSP field without a mode handles printable keys itself and sends
-						// `edit` packets instead of raw input. Mark it while the PTY owns
-						// the keyboard so Tern delivers those keys to the interceptor.
-						detachInput = this.#forwardKeysToPty(run, write);
-						this.ctx.composer.setKeyPassthrough(true);
-					},
-				},
+				// Raw terminal bytes cannot be masked, so a hidden run takes no PTY.
+				pty: hidden
+					? undefined
+					: {
+							...this.#ptyViewport(),
+							onChunk: chunk => void run.appendPtyChunk(chunk),
+							onStdin: write => {
+								if (finished) return;
+								// A TSP field without a mode handles printable keys itself and sends
+								// `edit` packets instead of raw input. Mark it while the PTY owns
+								// the keyboard so Tern delivers those keys to the interceptor.
+								detachInput = this.#forwardKeysToPty(run, write);
+								this.ctx.composer.setKeyPassthrough(true);
+							},
+						},
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
 			run.setComplete(result.exitCode, result.cancelled, {
@@ -2149,15 +2157,15 @@ export class CommandController {
 			try {
 				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);
 			} catch (error) {
-				this.ctx.showError(
-					`Bash command completed, but OMP failed to update its working directory: ${
-						error instanceof Error ? error.message : "Unknown error"
-					}`,
-				);
+				const message = `Bash command completed, but OMP failed to update its working directory: ${
+					error instanceof Error ? error.message : "Unknown error"
+				}`;
+				this.ctx.showError(hidden?.mask(message) ?? message);
 			}
 		} catch (error) {
 			run.setComplete(undefined, false);
-			this.ctx.showError(`Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+			const message = `Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`;
+			this.ctx.showError(hidden?.mask(message) ?? message);
 		} finally {
 			finished = true;
 			detachInput?.();
@@ -2214,11 +2222,11 @@ export class CommandController {
 		return this.#relocateSession(resolvedPath);
 	}
 
-	async handlePythonCommand(code: string, excludeFromContext = false): Promise<void> {
+	async handlePythonCommand(code: string, excludeFromContext = false, hidden?: HiddenExecution): Promise<void> {
 		const isDeferred = this.ctx.session.isStreaming;
 		const run = new ExecRun({
 			kind: "eval",
-			source: code,
+			source: hidden?.recorded ?? code,
 			excluded: excludeFromContext,
 			language: "python",
 		});
@@ -2230,6 +2238,7 @@ export class CommandController {
 		try {
 			const result = await this.ctx.session.executePython(code, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				hidden,
 				onRecorded: message => presentation.record(message),
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
@@ -2240,7 +2249,8 @@ export class CommandController {
 			});
 		} catch (error) {
 			run.setComplete(undefined, false);
-			this.ctx.showError(`Python execution failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+			const message = `Python execution failed: ${error instanceof Error ? error.message : "Unknown error"}`;
+			this.ctx.showError(hidden?.mask(message) ?? message);
 		}
 
 		if (this.ctx.pythonRun === run) this.ctx.pythonRun = undefined;

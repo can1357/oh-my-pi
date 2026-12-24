@@ -109,6 +109,8 @@ export interface PythonExecutorOptions {
 	artifactsDir?: string;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output and errors before previews or spill files expose them. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * On-disk roots the prelude helpers (`read`/`write`) substitute for
 	 * internal-URL schemes (e.g. `{ local: "/…/artifacts/local" }`). Exported to
