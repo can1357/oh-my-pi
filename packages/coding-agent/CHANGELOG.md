@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Steer and follow-up messages still queued when a session closes (`/exit`, `/restart`, RPC stdin close, ACP `session/close`) are saved in its transcript instead of being dropped after they were acknowledged; a send after that point is refused with `PromptDroppedError` ([#23153](https://github.com/can1357/oh-my-pi/pull/23153) by [@mttzzz](https://github.com/mttzzz)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
