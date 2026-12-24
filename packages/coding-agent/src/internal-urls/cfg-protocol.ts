@@ -234,6 +234,8 @@ function treeComment(setting: AnySetting, value: unknown): string {
 			sentence.length > TREE_COMMENT_MAX_CHARS ? `${sentence.slice(0, TREE_COMMENT_MAX_CHARS - 1)}…` : sentence,
 		);
 	}
+	const note = setting.definition.note?.();
+	if (note) parts.push(note);
 	return parts.length > 0 ? `  # ${parts.join(" · ")}` : "";
 }
 
@@ -276,6 +278,8 @@ function renderLeaf(settings: Settings, setting: AnySetting): string {
 	if (choices) lines.push(`values: [${choices.join(", ")}]`);
 	const description = setting.ui?.description;
 	if (description) lines.push(`description: ${description}`);
+	const note = setting.definition.note?.();
+	if (note) lines.push(`note: ${note}`);
 	return lines.join("\n");
 }
 
@@ -435,6 +439,8 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			const example = `${CFG_URL_PREFIX}${path ? `${path.replaceAll(".", "/")}/` : ""}<key>`;
 			throw new Error(`${path || CFG_URL_PREFIX} is a namespace; write a single setting, e.g. ${example}.`);
 		}
+		const note = leaf.definition.note?.();
+		if (note) throw new Error(`${leaf.id} cannot be changed here. ${note}`);
 		const save = target?.save ?? false;
 		const previous = leaf.get(settings);
 		// A record write is a patch naming only the entries it changes; `value` is the whole resulting record.

@@ -2,72 +2,56 @@
  * `judgment` daemon module: migrates and prunes judgment answer caches on a worker
  * (`judgment/cache-worker.ts`) so the daemon's event loop never blocks on SQLite.
  *
- * Call-only. A starting daemon schedules the default cache; `ping` with `{ path, configDirs }` schedules
- * another (clients ping once per process on opening a cache). Runs are throttled per path and
+ * Call-only. A starting daemon schedules the default cache; `ping` with `{ path }` schedules another
+ * (clients ping once per process on opening a cache). Runs are throttled per path and
  * single-flight; `dispose` aborts the active one, whose open batch rolls back and resumes next time.
  *
- * Pruning cannot be undone and agent directories can share one cache, so each run reads
- * `judgment.pruneCache` from the global config of every directory known to use the cache, and prunes
- * only when none of them turned it off.
+ * Pruning cannot be undone, and one daemon serves every agent directory and profile, so each run takes
+ * `judgment.pruneCache` from one config it can read without any client ({@link judgmentConfigDir}).
+ *
  * The client half ({@link pingJudgmentDaemon}) lives here so both ends of the contract stay in one file.
  */
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import {
-	getAgentDir,
-	getConfigRootDir,
-	getJudgmentCacheDbPath,
-	logger,
-	MAIN_CONFIG_FILENAMES,
-} from "@oh-my-pi/pi-utils";
+import { getJudgmentCacheDbPath, isEnoent, logger, MAIN_CONFIG_FILENAMES } from "@oh-my-pi/pi-utils";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import { readConfigOverlay } from "../../config/config-overlays";
+import { YAML } from "bun";
 import { runJudgmentMigrationWorker } from "../../judgment/cache-worker-client";
-import { cfgJudgmentPruneCache } from "../../judgment/settings";
+import { cfgJudgmentPruneCache, judgmentConfigDir } from "../../judgment/settings";
 import { daemonClient } from "../client";
 import type { DaemonModule } from "../module";
 import { DAEMON_DIR_ENV } from "../protocol";
 
 const KIND = "judgment";
+/** 1: daemons that prune without consulting `judgment.pruneCache`; clients do not ask those for maintenance. */
 const VERSION = 2;
-const Ping = type({ path: "string > 0", configDirs: "string[]", "+": "reject" });
+const Ping = type({ path: "string > 0", "+": "reject" });
 const pending = new Set<string>();
-/** Agent directories seen using each cache, kept while the daemon lives so a later run still honors all of them. */
-const cacheConfigDirs = new Map<string, Set<string>>();
 const lastStarted = new Map<string, number>();
 const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
 let running: Promise<void> | undefined;
 let controller: AbortController | undefined;
 
-/** This process's agent directory, plus the config root's own: an overridden agent directory still shares the root's cache. */
-function configDirs(): string[] {
-	return [...new Set([getAgentDir(), path.join(getConfigRootDir(), "agent")])];
-}
-
-/** Whether every directory's global config allows pruning. Project settings and overlays never count; an unreadable config forbids it. */
-async function pruningAllowed(dirs: Iterable<string>): Promise<boolean> {
-	for (const dir of dirs) {
-		for (const name of MAIN_CONFIG_FILENAMES) {
-			const file = path.join(dir, name);
-			if (!(await Bun.file(file).exists())) continue;
-			try {
-				const { judgment } = await readConfigOverlay(file);
-				const value = isRecord(judgment) ? judgment.pruneCache : undefined;
-				if ((value ?? cfgJudgmentPruneCache.default) !== true) return false;
-			} catch (error) {
-				logger.warn("judgment cache pruning skipped: unreadable config", { file, error: String(error) });
-				return false;
-			}
-			break;
+/** Whether the authoritative config allows pruning. Only a missing file means the default; any other failure forbids it. */
+async function pruningAllowed(): Promise<boolean> {
+	for (const name of MAIN_CONFIG_FILENAMES) {
+		const file = path.join(judgmentConfigDir(), name);
+		try {
+			const config: unknown = YAML.parse(await Bun.file(file).text()) ?? {};
+			if (!isRecord(config)) throw new Error("expected a YAML mapping");
+			const judgment = config.judgment ?? {};
+			if (!isRecord(judgment)) throw new Error("expected `judgment` to be a mapping");
+			return (judgment.pruneCache ?? cfgJudgmentPruneCache.default) === true;
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			logger.warn("judgment cache pruning skipped: unreadable config", { file, error: String(error) });
+			return false;
 		}
 	}
-	return true;
+	return cfgJudgmentPruneCache.default === true;
 }
 
-function schedule(path: string, dirs: readonly string[]): void {
-	const known = cacheConfigDirs.get(path);
-	if (known) for (const dir of dirs) known.add(dir);
-	else cacheConfigDirs.set(path, new Set(dirs));
+function schedule(path: string): void {
 	const expired = Date.now() - MAINTENANCE_INTERVAL_MS;
 	// Entries are inserted in start order. Forget old paths rather than retaining every custom cache forever.
 	for (const [previous, time] of lastStarted) {
@@ -86,8 +70,7 @@ function schedule(path: string, dirs: readonly string[]): void {
 			pending.delete(path);
 			lastStarted.set(path, Date.now());
 			try {
-				const prune = await pruningAllowed(cacheConfigDirs.get(path) ?? []);
-				await runJudgmentMigrationWorker({ path, prune }, abort.signal);
+				await runJudgmentMigrationWorker({ path, prune: await pruningAllowed() }, abort.signal);
 			} catch (error) {
 				logger.warn("judgment cache maintenance failed", { path, error: String(error) });
 			}
@@ -108,13 +91,13 @@ export const judgmentModule: DaemonModule = {
 	policy: noUnits,
 	open: noUnits,
 	init() {
-		if (!process.env[DAEMON_DIR_ENV]) schedule(getJudgmentCacheDbPath(), configDirs());
+		if (!process.env[DAEMON_DIR_ENV]) schedule(getJudgmentCacheDbPath());
 	},
 	async call(_context, method, params) {
 		if (method !== "ping") throw new Error(`unknown judgment method: ${method}`);
 		const target = Ping(params);
 		if (target instanceof type.errors) throw new Error(`invalid judgment ping: ${target.summary}`);
-		schedule(target.path, target.configDirs);
+		schedule(target.path);
 		return {};
 	},
 	async dispose() {
@@ -122,12 +105,11 @@ export const judgmentModule: DaemonModule = {
 		controller?.abort();
 		await running;
 		lastStarted.clear();
-		cacheConfigDirs.clear();
 	},
 };
 
 /** Ask the daemon (starting it when none runs) to maintain the cache at `path`; a daemon without the module is left alone. */
 export async function pingJudgmentDaemon(path: string): Promise<void> {
 	const daemon = await daemonClient();
-	if (daemon.welcome.caps[KIND] === VERSION) await daemon.call(KIND, "ping", { path, configDirs: configDirs() });
+	if (daemon.welcome.caps[KIND] === VERSION) await daemon.call(KIND, "ping", { path });
 }

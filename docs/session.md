@@ -236,7 +236,9 @@ identified by `purpose`.
   By default the cache keeps the newest 10,000 answers per question, shared across models. Once all a
   state's answers have aged out, the cache drops its text and billing rows; the journal keeps
   the hash and answer summaries. Billing rows for retained states can still list
-  answer IDs that have been pruned. Set `judgment.pruneCache: false` in the global config to keep them all.
+  answer IDs that have been pruned. `judgment.pruneCache: false` in `~/.omp/agent/config.yml` turns off
+  the per-question limit and the removal of states without answers and their billing rows. Older `find`
+  answers superseded by one under the current question are still merged into it.
   `answers` keeps the headline
   of each answer the request produced, by question id: a noul's probability of
   yes, `[label, confidence]` for a choice, `[score, confidence]` for a score,

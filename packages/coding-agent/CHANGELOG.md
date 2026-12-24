@@ -4,7 +4,7 @@
 
 ### Added
 
-- Set `judgment.pruneCache: false` in the global config to keep every cached judge answer and its billing data; the cache then grows without a limit ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
+- Set `judgment.pruneCache: false` in `~/.omp/agent/config.yml` to turn off the judgment cache's per-question answer limit and its cleanup of old billing rows; the cache then grows without a limit ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

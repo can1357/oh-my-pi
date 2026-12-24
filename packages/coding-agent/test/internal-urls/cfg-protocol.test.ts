@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getBaseConfigRoot, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { readSeenDefaults } from "@oh-my-pi/pi-coding-agent/modes/default-changes";
@@ -306,6 +306,18 @@ describe("CfgProtocolHandler", () => {
 		await expect(write("cfg://advisor", "true", settings)).rejects.toThrow("is a namespace");
 		await expect(write("cfg://advisor/syncBacklog", "7", settings)).rejects.toThrow("Valid values: off, 1, 3, 5");
 		await expect(write("cfg://advisr/enabled", "true", settings)).rejects.toThrow("Similar: advisor.enabled");
+		expect(asked).toEqual([]);
+	});
+
+	it("names the one config that counts for a setting read outside the session's layers, and refuses to write it", async () => {
+		const settings = Settings.isolated({ "judgment.pruneCache": false });
+		const asked = captureApproval(settings);
+		const file = path.join(getBaseConfigRoot(), "agent", "config.yml");
+		expect((await read("cfg://judgment/pruneCache", settings)).content).toContain(`note: Only the value in ${file}`);
+		expect((await read("cfg://judgment", settings)).content).toContain(file);
+		for (const url of ["cfg://judgment/pruneCache", "cfg://judgment/pruneCache/save"]) {
+			await expect(write(url, "true", settings)).rejects.toThrow(file);
+		}
 		expect(asked).toEqual([]);
 	});
 });

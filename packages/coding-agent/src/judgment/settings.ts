@@ -2,18 +2,23 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
+import * as path from "node:path";
+import { getBaseConfigRoot } from "@oh-my-pi/pi-utils";
 import { register } from "../config/registry";
 
-/** Retention of the shared judgment cache; the daemon reads it from global configs only (`daemon/modules/judgment.ts`). */
+/**
+ * Directory whose `config.yml` alone decides {@link cfgJudgmentPruneCache}. Independent of the active
+ * profile and agent directory, like the daemon that reads it: whichever client starts the daemon, it is the same file.
+ */
+export function judgmentConfigDir(): string {
+	return path.join(getBaseConfigRoot(), "agent");
+}
+
+/** Retention of the judgment caches, read by the daemon (`daemon/modules/judgment.ts`), never through a settings scope. */
 export const cfgJudgmentPruneCache = register({
 	id: "judgment.pruneCache",
 	type: "boolean",
 	default: true,
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Prune Judgment Cache",
-		description:
-			"Keep only the newest 10,000 cached judge answers per question and delete older ones, with the billing rows of inputs left without answers. Off: the cache grows without a limit; turning this on later deletes the older entries. Only the global config counts",
-	},
+	note: () =>
+		`Only the value in ${path.join(judgmentConfigDir(), "config.yml")} counts; project settings, --config files, session overrides, and other profiles or agent directories have no effect.`,
 });

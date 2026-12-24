@@ -130,6 +130,12 @@ interface DefinitionBase {
 	 * `set`/`override` — e.g. flooring request limits. May throw like `validate`.
 	 */
 	normalize?: (value: unknown) => unknown;
+	/**
+	 * For a setting its consumer reads from one fixed config instead of the layered store: says which.
+	 * `omp config` and `cfg://` print it with the value, and `cfg://` refuses writes. Declare no `ui`:
+	 * the settings panel shows layered values only.
+	 */
+	note?: () => string;
 }
 
 export interface BooleanDefinition extends DefinitionBase {
