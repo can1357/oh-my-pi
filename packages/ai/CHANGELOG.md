@@ -5,6 +5,7 @@
 ### Fixed
 
 - The log now warns about removed reasoning items only when the previous reply didn't already report them, instead of repeating the full list on every reply ([#24158](https://github.com/can1357/oh-my-pi/pull/24158) by [@jorgoose](https://github.com/jorgoose)).
+- Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.13] - 2026-12-24
 
