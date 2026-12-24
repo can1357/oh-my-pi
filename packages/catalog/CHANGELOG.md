@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Added Devin plan-status dollar spend fields to the bundled Devin protocol schema ([#24244](https://github.com/can1357/oh-my-pi/pull/24244) by [@DusKing1](https://github.com/DusKing1)).
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.14] - 2026-12-24
