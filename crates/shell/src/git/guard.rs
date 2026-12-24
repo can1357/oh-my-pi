@@ -63,7 +63,135 @@ const DISCARDED_REF: &str = "refs/omp/discarded";
 const OWN_WORKTREE: &str = "In a worktree of your own (git worktree add <path> [<branch>]) it \
                             runs, and uncommitted changes it would discard are saved first.";
 
-fn own_checkout_hint(ovnfs: Option<&str>) -> Cow<'static, str> {
+/// Where to take a command the guard refuses in a worktree of a bare
+/// repository: every worktree of one may be shared, so another is refused the
+/// same way. The tip is pushed into the clone from here because a clone
+/// receives the branches, not a detached HEAD's commit.
+const OWN_CLONE: &str =
+	"This checkout is a worktree of a bare repository, so another worktree of that repository is \
+	 refused the same way. Create a non-bare clone using an absolute clone path (git clone \
+	 <repository> <clone-path>), push the tip checked out here into it from this worktree (git \
+	 push <clone-path> HEAD:refs/heads/<new-branch>; the clone lacks a detached HEAD's commit), \
+	 then add a worktree of that branch from the clone (git worktree add <worktree-path> \
+	 <new-branch>). Uncommitted changes stay in this worktree; copy any needed changes over by \
+	 hand. When the refused command works on the index, such as git commit --amend, recreate the \
+	 original index state separately from unstaged changes; staging the copied working files \
+	 wholesale can include changes that were not staged. Other local branches and stash entries \
+	 are not copied to the clone as local refs: use the clone's remote-tracking refs or transfer \
+	 the needed commits. A branch checked out in the clone cannot be switched to in its worktree; \
+	 use a new local branch at its remote-tracking ref instead. Configure the intended upstream \
+	 for commands such as git pull, and configure the intended identity and signing settings in \
+	 the clone when needed for commits. Run the command in that worktree.";
+
+/// The same for a refused `git stash`: the stash list is not copied into the
+/// clone, so the refused command is not what applies an entry there.
+const OWN_CLONE_STASH: &str =
+	"This checkout is a worktree of a bare repository, so another worktree of that repository is \
+	 refused the same way. Create a non-bare clone using an absolute clone path (git clone \
+	 <repository> <clone-path>), push the tip checked out here into it from this worktree (git \
+	 push <clone-path> HEAD:refs/heads/<new-branch>; the clone lacks a detached HEAD's commit), \
+	 then add a worktree of that branch from the clone (git worktree add <worktree-path> \
+	 <new-branch>). Uncommitted changes stay in this worktree. To save changes, copy them over by \
+	 hand, including the index state if needed, and run the stash command there. The stash list is \
+	 not copied to the clone: git stash pop and git stash apply without an entry fail there (No \
+	 stash entries found). To apply an entry, push its commit from here (git push <clone-path> \
+	 <stash-commit>:refs/heads/<stash-branch>; git rev-parse refs/stash gives the newest), then in \
+	 the new worktree run git stash apply refs/heads/<stash-branch> (the pushed branch names the \
+	 entry; the commands spell it as refs/heads/<stash-branch> because git reads a bare name made \
+	 of digits alone as a stash position, an object ID included, and resolves a bare name spelled \
+	 like an object ID or matching another ref as that instead of the branch; add --index if \
+	 requested). For git stash branch, instead add a separate worktree at the entry's base (git \
+	 worktree add -b <stash-base-branch> <stash-worktree-path> refs/heads/<stash-branch>~1) and \
+	 run git stash apply --index refs/heads/<stash-branch> there to restore its index state. That \
+	 applies the change only: the entry stays in this repository's stash list. For git stash \
+	 store, push its supplied stash commit into the clone as above, then run git stash store in \
+	 the new worktree with the same arguments (git stash store [-m <message>] \
+	 refs/heads/<stash-branch>; the message names the entry in git stash list); it stores the \
+	 entry in the clone's list, not this repository's list. The stored entry keeps its subject, \
+	 which names the branch that saved it (git log -1 --format=%s <stash-commit>): in a worktree \
+	 on a branch of another name, pop, drop and branch of it are refused as another branch's \
+	 entry, so to use it that way name <new-branch> after that branch. If that branch already \
+	 exists in the clone, or the entry was saved on a detached HEAD or has an unknown saver, \
+	 choose a different <new-branch> and run git stash apply refs/heads/<stash-branch> instead; \
+	 this does not remove the stored entry.";
+
+/// Where to take a command the guard refuses in a worktree of a bare
+/// repository whose branch has no commit yet: there is no HEAD to push into the
+/// clone, so the worktree is added there on a new branch.
+const OWN_CLONE_UNBORN: &str =
+	"This checkout is a worktree of a bare repository with no commit yet, so another worktree of \
+	 that repository is refused the same way. Create a non-bare clone using an absolute clone path \
+	 (git clone <repository> <clone-path>), add a worktree from the clone (git worktree add -b \
+	 <temporary-branch> <worktree-path>), then in that worktree create an unborn branch (git \
+	 switch --orphan <new-branch>); there is no HEAD commit to push. Uncommitted changes stay in \
+	 this worktree; copy them over by hand. When the refused command works on the index, recreate \
+	 its original state separately from unstaged changes; staging copied working files wholesale \
+	 can include unstaged changes. Other local branches and stash entries are not copied to the \
+	 clone as local refs: use the clone's remote-tracking refs or transfer the needed commits. A \
+	 branch checked out in the clone cannot be switched to in its worktree; use a new local branch \
+	 at its remote-tracking ref instead. Configure the intended upstream for commands such as git \
+	 pull, and configure the intended identity and signing settings in the clone when needed for \
+	 commits. Run the command in the new worktree.";
+
+/// The stash variant of `OWN_CLONE_UNBORN`: an unborn branch has no commit to
+/// apply a stash onto.
+const OWN_CLONE_UNBORN_STASH: &str =
+	"This checkout is a worktree of a bare repository with no commit yet, so another worktree of \
+	 that repository is refused the same way. Create a non-bare clone using an absolute clone path \
+	 (git clone <repository> <clone-path>). To save changes, add a worktree from the clone (git \
+	 worktree add -b <temporary-branch> <worktree-path>), then in that worktree create an unborn \
+	 branch  (git switch --orphan <new-branch>); there is no HEAD commit to push. Uncommitted \
+	 changes stay in this worktree.  The stash list is not copied to the clone, and a branch with \
+	 no commit cannot save a stash: to save changes, first configure the intended commit identity \
+	 and signing settings in the clone if needed and create an initial commit in the new worktree \
+	 (git commit --allow-empty -m init; an empty worktree has nothing to commit), then copy the \
+	 changes and index state over by hand and run the stash command there. A branch with no commit \
+	 also has no base to apply a stash onto: an entry that only  adds files applies there, one \
+	 that changes files of its base does not. To apply an entry, push its commit from  here (git \
+	 push <clone-path> <stash-commit>:refs/heads/<stash-branch>; git rev-parse refs/stash gives \
+	 the  newest), instead add a separate worktree from the clone at the base of that entry (git \
+	 worktree add -b <stash-base-branch> <stash-worktree-path> refs/heads/<stash-branch>~1), then \
+	 in that worktree run git stash apply refs/heads/<stash-branch> (the pushed branch names the \
+	 entry; the commands spell it as refs/heads/<stash-branch> because git reads a bare name made \
+	 of digits alone as a stash position, an object ID included, and resolves a bare name spelled \
+	 like an object ID or matching another ref as that instead of the branch; add --index if \
+	 requested or for git stash branch). That applies the change only: the entry stays in this \
+	 repository's stash list. For git stash store, push its supplied stash commit into the clone \
+	 as above, then run git stash store in a worktree of the clone with the same arguments (git \
+	 stash store [-m <message>] refs/heads/<stash-branch>; the message names the entry in git \
+	 stash list); it stores the entry in the clone's list, not this repository's list. The stored \
+	 entry keeps its subject, which names the branch that saved it (git log -1 --format=%s \
+	 <stash-commit>): in a worktree on a branch of another name, pop, drop and branch of it are \
+	 refused as another branch's entry, so to use it that way name <stash-base-branch> after that \
+	 branch. If that branch already exists in the clone, or the entry was saved on a detached HEAD \
+	 or has an unknown saver, choose a different <stash-base-branch> and run git stash apply \
+	 refs/heads/<stash-branch> instead; this does not remove the stored entry.";
+
+/// Which checkout the recovery hint sends the user to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Own {
+	/// A worktree of the checkout's own.
+	Worktree,
+	/// A worktree of a non-bare clone, on the tip pushed into it.
+	Clone,
+	/// A worktree of a non-bare clone, on a new branch: no tip to push.
+	CloneUnborn,
+}
+
+/// Whether `repo` is a linked worktree of a bare repository, where `git
+/// worktree add` does not give a checkout of one's own. The checkout
+/// classification reads it once and carries it to the recovery hint.
+fn is_worktree_of_bare_repo(repo: &GitRepo) -> Option<bool> {
+	if repo.is_linked_worktree() {
+		repo.is_common_repo_bare().ok()
+	} else {
+		None
+	}
+}
+
+/// The hint for a shared checkout: `own` selects it for a worktree of a bare
+/// repository.
+fn own_checkout_hint(ovnfs: Option<&str>, own: Own) -> Cow<'static, str> {
 	match ovnfs.map(str::trim).filter(|command| !command.is_empty()) {
 		Some(command) => {
 			// The hint is pasted into shell commands: the command is always
@@ -80,7 +208,46 @@ fn own_checkout_hint(ovnfs: Option<&str>) -> Cow<'static, str> {
 				 or another revision."
 			))
 		},
+		None if own == Own::CloneUnborn => Cow::Borrowed(OWN_CLONE_UNBORN),
+		None if own == Own::Clone => Cow::Borrowed(OWN_CLONE),
 		None => Cow::Borrowed(OWN_WORKTREE),
+	}
+}
+
+/// The hint for a refused `git stash`: the stash list is not copied into a
+/// clone of the repository, so the refused command is not what applies an
+/// entry in the recovery worktree. Other checkouts keep the general hint.
+fn own_stash_hint(ovnfs: Option<&str>, own: Own) -> Cow<'static, str> {
+	let separate = ovnfs
+		.map(str::trim)
+		.is_some_and(|command| !command.is_empty());
+	match (separate, own) {
+		(false, Own::Clone) => Cow::Borrowed(OWN_CLONE_STASH),
+		(false, Own::CloneUnborn) => Cow::Borrowed(OWN_CLONE_UNBORN_STASH),
+		_ => own_checkout_hint(ovnfs, own),
+	}
+}
+
+/// Where to take `git stash drop` or `git stash clear` the guard refuses in a
+/// worktree of a bare repository: nowhere. Every worktree of a bare repository
+/// may be shared, and a clone does not carry the stash list.
+const OWN_CLONE_REMOVE: &str = "This checkout is a worktree of a bare repository, and every \
+                                worktree of that repository may be shared, so no worktree of it \
+                                is a private checkout. The stash list is not copied to a clone (a \
+                                clone starts without stash entries), so drop and clear have no \
+                                recovery through a clone: removing entries from the shared list \
+                                stays refused in every worktree of this repository.";
+
+/// The hint for a refused `stash drop` or `stash clear`: no clone carries the
+/// shared list, so a worktree of a bare repository has no recovery to point to.
+/// Other checkouts keep the general hint.
+fn own_remove_hint(ovnfs: Option<&str>, own: Own) -> Cow<'static, str> {
+	let separate = ovnfs
+		.map(str::trim)
+		.is_some_and(|command| !command.is_empty());
+	match (separate, own) {
+		(false, Own::Clone | Own::CloneUnborn) => Cow::Borrowed(OWN_CLONE_REMOVE),
+		_ => own_checkout_hint(ovnfs, own),
 	}
 }
 
@@ -145,8 +312,19 @@ impl Review {
 		};
 		match Place::of(&site) {
 			Place::Private(repo) => in_private(&repo, sub, verdict, &site),
-			place => in_shared(&place, sub, verdict, &site.dir)
-				.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(ovnfs))),
+			place => {
+				// A worktree of a bare repository whose branch has no commit yet
+				// has nothing to push into the clone.
+				let own = match &place {
+					Place::Shared(repo, true) if repo.head_sha().is_ok_and(|head| head.is_none()) => {
+						Own::CloneUnborn
+					},
+					Place::Shared(_, true) => Own::Clone,
+					_ => Own::Worktree,
+				};
+				in_shared(&place, sub, verdict, &site.dir)
+					.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(ovnfs, own)))
+			},
 		}
 	}
 }
@@ -179,8 +357,9 @@ enum Place {
 	Unreadable,
 	/// No repository: git fails on its own.
 	Outside,
-	/// A checkout other sessions may be using.
-	Shared(GitRepo),
+	/// A checkout other sessions may be using, and whether it is a linked
+	/// worktree of a bare repository, where the recovery hint differs.
+	Shared(GitRepo, bool),
 	/// A checkout that belongs to one line of work.
 	Private(GitRepo),
 }
@@ -191,8 +370,14 @@ impl Place {
 			return Self::Redirected;
 		}
 		match GitRepo::discover(&site.dir) {
-			Ok(Some(repo)) if is_private(&repo) => Self::Private(repo),
-			Ok(Some(repo)) => Self::Shared(repo),
+			Ok(Some(repo)) => {
+				let bare_linked = is_worktree_of_bare_repo(&repo);
+				if is_private(&repo, bare_linked) {
+					Self::Private(repo)
+				} else {
+					Self::Shared(repo, bare_linked == Some(true))
+				}
+			},
 			Ok(None) => Self::Outside,
 			Err(_) => Self::Unreadable,
 		}
@@ -203,18 +388,23 @@ impl Place {
 /// worktree linked to a repository that has a main checkout of its own, or a
 /// submodule inside either. Other checkouts may be shared, including every
 /// worktree of a bare repository, where one of them is where a person works.
-fn is_private(repo: &GitRepo) -> bool {
+/// `bare_linked` is the common repository's bare status for a linked worktree;
+/// an unreadable status is unknown and must not make the checkout private.
+fn is_private(repo: &GitRepo, bare_linked: Option<bool>) -> bool {
 	if repo.config_has_local("ovnfs.checkout").unwrap_or(false) {
 		return true;
 	}
-	let info = repo.info();
 	if repo.is_linked_worktree() {
-		return matches!(repo.is_common_repo_bare(), Ok(false));
+		return bare_linked == Some(false);
 	}
+	let info = repo.info();
 	// A submodule's `.git` is a file pointing into its superproject's.
 	info.git_entry_path.is_file()
 		&& info.repo_root.parent().is_some_and(|parent| {
-			matches!(GitRepo::discover(parent), Ok(Some(superproject)) if is_private(&superproject))
+			matches!(GitRepo::discover(parent), Ok(Some(superproject)) if {
+				let bare_linked = is_worktree_of_bare_repo(&superproject);
+				is_private(&superproject, bare_linked)
+			})
 		})
 }
 
@@ -222,13 +412,14 @@ fn is_private(repo: &GitRepo) -> bool {
 /// using, if it is.
 fn in_shared(place: &Place, sub: Sub, verdict: Verdict, dir: &Path) -> Option<Refusal> {
 	let repo = match place {
-		Place::Shared(repo) => Some(repo),
+		Place::Shared(repo, _) => Some(repo),
 		// The repository found from the directory is not the one git changes.
 		Place::Redirected => return Some(Refusal::Redirected(sub)),
 		Place::Unreadable | Place::Outside | Place::Private(_) => None,
 	};
 	match verdict {
 		Verdict::Allow => None,
+		Verdict::Stash(Stash::Clear | Stash::Takes("drop", _)) => Some(Refusal::StashRemove),
 		Verdict::Stash(_) => Some(Refusal::Stash),
 		Verdict::Destructive => Some(Refusal::Destructive(sub)),
 		Verdict::BranchMove => Some(Refusal::BranchMove(sub)),
@@ -271,9 +462,9 @@ fn in_private(repo: &GitRepo, sub: Sub, verdict: Verdict, site: &Site) -> Decisi
 		| Verdict::CommitAmend
 		| Verdict::Clean => Decision::Run,
 		Verdict::Stash(Stash::Takes(op, entry)) => foreign_stash(repo, op, entry.as_deref())
-			.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(None))),
+			.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(None, Own::Worktree))),
 		Verdict::Stash(Stash::Clear) => foreign_stash(repo, "clear", None)
-			.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(None))),
+			.map_or(Decision::Run, |refusal| Decision::Refuse(refusal.message(None, Own::Worktree))),
 		// `--soft` keeps the index and working tree. `--keep` keeps working-tree
 		// changes but can drop staged ones, so it saves first.
 		Verdict::ResetTo(_, true) => Decision::Run,
@@ -328,7 +519,7 @@ fn save_then_run(repo: &GitRepo, sub: Sub, site: &Site, targeted: bool) -> Decis
 			|| info.git_dir.join("modules").is_dir()
 			|| info.common_dir.join("modules").is_dir())
 	{
-		return Decision::Refuse(Refusal::Recursive(sub).message(None));
+		return Decision::Refuse(Refusal::Recursive(sub).message(None, Own::Worktree));
 	}
 	let id = match repo.stash_create() {
 		Ok(None) => return Decision::Run,
@@ -336,11 +527,15 @@ fn save_then_run(repo: &GitRepo, sub: Sub, site: &Site, targeted: bool) -> Decis
 		Err(_) if targeted && repo.operation_in_progress().unwrap_or(false) => {
 			return Decision::Run;
 		},
-		Err(err) => return Decision::Refuse(Refusal::Unsaved(sub, err.to_string()).message(None)),
+		Err(err) => {
+			return Decision::Refuse(
+				Refusal::Unsaved(sub, err.to_string()).message(None, Own::Worktree),
+			);
+		},
 	};
 	// Once the changes are written, a failure to keep them is never exempt.
 	if let Err(err) = repo.record_ref(DISCARDED_REF, &id, &format!("before git {}", site.command)) {
-		return Decision::Refuse(Refusal::Unsaved(sub, err.to_string()).message(None));
+		return Decision::Refuse(Refusal::Unsaved(sub, err.to_string()).message(None, Own::Worktree));
 	}
 	let short = repo
 		.short_id(&id)
@@ -1423,6 +1618,9 @@ fn is_whole_tree_positive(spec: &str) -> bool {
 /// Why the guard refuses a command.
 enum Refusal {
 	Stash,
+	/// `stash drop` or `stash clear`: removes entries from the shared list,
+	/// which no private checkout of a bare repository has a copy of.
+	StashRemove,
 	Destructive(Sub),
 	CommitMove,
 	BranchMove(Sub),
@@ -1447,14 +1645,23 @@ enum Refusal {
 }
 
 impl Refusal {
-	fn message(&self, ovnfs: Option<&str>) -> String {
+	/// `own` selects the recovery hint for a worktree of a bare repository.
+	fn message(&self, ovnfs: Option<&str>, own: Own) -> String {
 		match self {
+			Self::StashRemove => format!(
+				"git stash drop/clear is blocked by workspace policy — do not work around it.\nOther \
+				 sessions may be using this checkout (it is not a private checkout): the stash list \
+				 is shared by every worktree of this repository, and dropping or clearing removes \
+				 entries other worktrees saved. git stash list, git stash show, and git stash create \
+				 run here.\n{}\n",
+				own_remove_hint(ovnfs, own)
+			),
 			Self::Stash => format!(
 				"git stash is blocked by workspace policy — do not work around it.\nOther sessions \
 				 may be using this checkout (it is not a private checkout): stash takes their \
 				 uncommitted changes out of the working tree along with yours. git stash list, git \
 				 stash show, and git stash create run here.\n{}\n",
-				own_checkout_hint(ovnfs)
+				own_stash_hint(ovnfs, own)
 			),
 			Self::Destructive(sub) => format!(
 				"git {} is blocked: this form (--hard / --force / --discard-changes, or a whole-tree \
@@ -1464,14 +1671,14 @@ impl Refusal {
 				 git checkout/restore --ours|--theirs <path>. Unstage with git reset <path> or git \
 				 restore --staged <path>.\n{}\n",
 				sub.name(),
-				own_checkout_hint(ovnfs)
+				own_checkout_hint(ovnfs, own)
 			),
 			Self::CommitMove => format!(
 				"git reset to another commit is blocked: it moves the branch checked out here, and \
 				 other sessions may be using this checkout (it is not a private checkout).\nUnstaging \
 				 is allowed — drop the commit argument: git reset [-q] [--] <path> (or bare git reset \
 				 to unstage everything), or git restore --staged <path>.\n{}\n",
-				own_checkout_hint(ovnfs)
+				own_checkout_hint(ovnfs, own)
 			),
 			Self::BranchMove(sub) => format!(
 				"git {} to another branch or commit is blocked by workspace policy — do not work \
@@ -1483,7 +1690,7 @@ impl Refusal {
 				 run; put -- before a path that shares its name with a branch. Inspect other \
 				 revisions read-only with git show <rev>:<path> / git diff / git log.\n{}\n",
 				sub.name(),
-				own_checkout_hint(ovnfs)
+				own_checkout_hint(ovnfs, own)
 			),
 			Self::OutsideConflict(sub) => format!(
 				"git {} is blocked by workspace policy — do not work around it.\nOther sessions may \
@@ -1494,7 +1701,7 @@ impl Refusal {
 				 To undo working-tree edits here, edit forward; inspect history read-only with git \
 				 diff/log/show.\n{}\n",
 				sub.name(),
-				own_checkout_hint(ovnfs)
+				own_checkout_hint(ovnfs, own)
 			),
 			Self::Redirected(sub) => format!(
 				"git {} is blocked: the guard judges the checkout found from the working directory, \
@@ -1521,7 +1728,7 @@ impl Refusal {
 					 may be using this checkout (it is not a private checkout); it moves HEAD and \
 					 rewrites the working tree under them.{resume}\n{}\n",
 					sub.name(),
-					own_checkout_hint(ovnfs)
+					own_checkout_hint(ovnfs, own)
 				)
 			},
 			Self::CommitAmend => format!(
@@ -1529,13 +1736,13 @@ impl Refusal {
 				 sessions may be using this checkout (it is not a private checkout); amending \
 				 rewrites HEAD under them. Make a new commit instead (prefer eval's commit.draft() in \
 				 a shared checkout), or amend in a separate checkout.\n{}\n",
-				own_checkout_hint(ovnfs)
+				own_checkout_hint(ovnfs, own)
 			),
 			Self::Clean => format!(
 				"git clean is blocked by workspace policy — do not work around it.\nOther sessions \
 				 may be using this checkout (it is not a private checkout); clean deletes untracked \
 				 files they may rely on. Preview with git clean -n / --dry-run.\n{}\n",
-				own_checkout_hint(ovnfs)
+				own_checkout_hint(ovnfs, own)
 			),
 			Self::ForeignStash { op, entry, subject, here } => {
 				let saver = match subject.as_deref().map(saved_on) {
@@ -1601,14 +1808,14 @@ mod tests {
 
 	#[test]
 	fn ovnfs_hint_keeps_the_command_one_literal_shell_word() {
-		let hint = own_checkout_hint(Some("C:/Program Files/$HOME/it's/ovnfs.exe"));
+		let hint = own_checkout_hint(Some("C:/Program Files/$HOME/it's/ovnfs.exe"), Own::Clone);
 		assert!(
 			hint.contains(r"('C:/Program Files/$HOME/it'\''s/ovnfs.exe' new --name <name>)"),
 			"{hint}"
 		);
 		// A leading `NAME=value` word is an environment assignment, not the
 		// command.
-		let hint = own_checkout_hint(Some("ovnfs=dev"));
+		let hint = own_checkout_hint(Some("ovnfs=dev"), Own::Clone);
 		assert!(hint.contains("('ovnfs=dev' new --name <name>)"), "{hint}");
 	}
 	#[test]
@@ -1983,6 +2190,29 @@ mod tests {
 		std::fs::read_to_string(checkout.join("tracked.txt")).expect("read tracked")
 	}
 
+	/// Whether `git` succeeds, with its output, for a call that is expected to
+	/// fail; the same config sources as [`git`].
+	#[cfg(unix)]
+	fn git_result(dir: &Path, args: &[&str]) -> (bool, String) {
+		let output = std::process::Command::new("git")
+			.args(args)
+			.current_dir(dir)
+			.env_remove("GIT_CONFIG_GLOBAL")
+			.env_remove("GIT_CONFIG_SYSTEM")
+			.env_remove("GIT_CONFIG_NOSYSTEM")
+			.env_remove("GIT_CONFIG_PARAMETERS")
+			.output()
+			.expect("run git");
+		(
+			output.status.success(),
+			format!(
+				"{}{}",
+				String::from_utf8_lossy(&output.stdout),
+				String::from_utf8_lossy(&output.stderr)
+			),
+		)
+	}
+
 	/// A linked worktree is one agent's: forms that discard changes run once
 	/// the guard has saved them, and the save brings them back, staged changes
 	/// staged. The main checkout and a clone stay guarded, whatever directory a
@@ -2217,6 +2447,22 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn linked_worktree_with_unreadable_bare_status_stays_shared() {
+		let (_temp, repo) = fixture();
+		let worktree = repo.parent().expect("parent").join("wt");
+		git(&repo, &["worktree", "add", "-q", "-b", "topic", &worktree.to_string_lossy()]);
+		let linked = GitRepo::require(&worktree).expect("linked repo");
+		assert_eq!(is_worktree_of_bare_repo(&linked), Some(false));
+		assert!(is_private(&linked, Some(false)));
+		assert!(!is_private(&linked, Some(true)));
+		git(&repo, &["config", "core.bare", "not-a-boolean"]);
+		assert!(linked.is_common_repo_bare().is_err());
+		assert_eq!(is_worktree_of_bare_repo(&linked), None);
+		assert!(!is_private(&linked, None));
+	}
+
 	/// Every worktree of a bare repository is linked, and one of them is where
 	/// a person works: none counts as one agent's.
 	#[cfg(unix)]
@@ -2226,7 +2472,18 @@ mod tests {
 		let parent = repo.parent().expect("fixture parent").to_owned();
 		let (bare, worktree) = (parent.join("bare.git"), parent.join("main"));
 		git(&parent, &["clone", "-q", "--bare", &repo.to_string_lossy(), "bare.git"]);
+		// Keep the fixture's exact file contents independent of the user's Git
+		// config.
+		git(&bare, &["config", "core.autocrlf", "false"]);
 		git(&bare, &["worktree", "add", "-q", &worktree.to_string_lossy(), "main"]);
+		// The fixture's identity is local to its repository, so the bare clone
+		// of it has none of its own; `git commit` below needs one.
+		git(&worktree, &["config", "user.name", "t"]);
+		git(&worktree, &["config", "user.email", "t@t"]);
+		// Cloning drops the fixture's local signing pin, and the test helper
+		// only clears the environment overrides: a developer's own config
+		// would otherwise make that `git commit` need a key.
+		git(&worktree, &["config", "commit.gpgSign", "false"]);
 		std::fs::write(worktree.join("tracked.txt"), "mine\n").expect("edit");
 		let (code, output) =
 			guarded(&worktree, "PI_GIT_GUARD_OVNFS=ovnfs git checkout tracked.txt").await;
@@ -2241,6 +2498,524 @@ mod tests {
 		);
 		assert!(!output.contains("git worktree add"), "{output}");
 		assert_eq!(read(&worktree), "mine\n");
+
+		// Without ovnfs the hint cannot be `git worktree add`: a worktree added
+		// from the bare repository is refused the same way. Every refusal
+		// sends the user to a worktree of a clone; the other refusals keep
+		// the recipe's last step.
+		for command in ["git switch -c next", "git clean -f"] {
+			let (code, output) = guarded(&worktree, command).await;
+			assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{command}: {output}");
+			assert!(output.contains("git clone <repository> <clone-path>"), "{command}: {output}");
+			assert!(output.contains("using an absolute clone path"), "{command}: {output}");
+			assert!(output.contains("worktree of a bare repository"), "{command}: {output}");
+			assert!(
+				output.contains("git push <clone-path> HEAD:refs/heads/<new-branch>"),
+				"{command}: {output}"
+			);
+			assert!(
+				output.contains("git worktree add <worktree-path> <new-branch>"),
+				"{command}: {output}"
+			);
+			assert!(output.contains("remote-tracking refs"), "{command}: {output}");
+			assert!(output.contains("identity and signing settings"), "{command}: {output}");
+			assert!(
+				output.contains("Uncommitted changes stay in this worktree"),
+				"{command}: {output}"
+			);
+			assert!(
+				output.contains("original index state separately from unstaged changes"),
+				"{command}: {output}"
+			);
+			assert!(output.contains("Run the command in that worktree."), "{command}: {output}");
+			assert!(!output.contains("git stash apply <stash-branch>"), "{command}: {output}");
+		}
+		// A stash entry lives in this repository's stash list, which a clone
+		// does not copy: the refused stash command is not what runs in the
+		// recovery worktree, so the hint names what does.
+		for command in
+			["git stash", "git stash pop", "git stash branch restored", "git stash store deadbeef"]
+		{
+			let (code, output) = guarded(&worktree, command).await;
+			assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{command}: {output}");
+			assert!(output.contains("git clone <repository> <clone-path>"), "{command}: {output}");
+			assert!(output.contains("using an absolute clone path"), "{command}: {output}");
+			assert!(
+				output.contains("git push <clone-path> HEAD:refs/heads/<new-branch>"),
+				"{command}: {output}"
+			);
+			assert!(
+				output.contains("git worktree add <worktree-path> <new-branch>"),
+				"{command}: {output}"
+			);
+			assert!(output.contains("No stash entries found"), "{command}: {output}");
+			assert!(
+				output.contains("<stash-commit>:refs/heads/<stash-branch>"),
+				"{command}: {output}"
+			);
+			assert!(
+				output.contains("git stash apply refs/heads/<stash-branch>"),
+				"{command}: {output}"
+			);
+			assert!(!output.contains("git stash apply <stash-branch>"), "{command}: {output}");
+			assert!(output.contains("add --index if requested"), "{command}: {output}");
+			assert!(
+				output
+					.contains("<stash-base-branch> <stash-worktree-path> refs/heads/<stash-branch>~1"),
+				"{command}: {output}"
+			);
+			assert!(output.contains("To save changes"), "{command}: {output}");
+			assert!(
+				output.contains(
+					"git reads a bare name made of digits alone as a stash position, an object ID \
+					 included"
+				),
+				"{command}: {output}"
+			);
+			assert!(
+				output.contains("resolves a bare name spelled like an object ID"),
+				"{command}: {output}"
+			);
+			assert!(
+				output.contains(
+					"git stash store [-m <message>] refs/heads/<stash-branch>; the message names the \
+					 entry in git stash list"
+				),
+				"{command}: {output}"
+			);
+			assert!(output.contains("keeps its subject"), "{command}: {output}");
+			assert!(output.contains("name <new-branch> after that branch"), "{command}: {output}");
+			assert!(output.contains("already exists in the clone"), "{command}: {output}");
+			assert!(
+				output.contains("run git stash apply refs/heads/<stash-branch> instead"),
+				"{command}: {output}"
+			);
+			assert!(!output.contains("apply the entry by commit id instead"), "{command}: {output}");
+			assert!(output.contains("does not remove the stored entry"), "{command}: {output}");
+			assert!(output.contains("stays in this repository's stash list"), "{command}: {output}");
+			assert!(!output.contains("Run the command in that worktree."), "{command}: {output}");
+		}
+		// drop and clear remove entries from the shared list; a clone does
+		// not carry it, so they have no recovery through a clone.
+		for command in ["git stash drop", "git stash clear"] {
+			let (code, output) = guarded(&worktree, command).await;
+			assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{command}: {output}");
+			assert!(output.contains("drop/clear is blocked"), "{command}: {output}");
+			assert!(output.contains("no recovery through a clone"), "{command}: {output}");
+			assert!(output.contains("worktree of a bare repository"), "{command}: {output}");
+			assert!(
+				!output.contains("git stash apply refs/heads/<stash-branch>"),
+				"{command}: {output}"
+			);
+			assert!(!output.contains("git worktree add"), "{command}: {output}");
+		}
+		assert_eq!(git(&worktree, &["branch", "--show-current"]), "main\n");
+		assert_eq!(read(&worktree), "mine\n");
+
+		// The clone checks out the bare repository's default branch, so the
+		// worktree added from it has to start at the tip refused here, which
+		// is on another branch.
+		git(&worktree, &["switch", "-q", "-c", "topic"]);
+		git(&worktree, &["commit", "-qam", "topic"]);
+		let tip = git(&worktree, &["rev-parse", "HEAD"]);
+		let tip = tip.trim();
+
+		// The suggested clone is still shared; a worktree of that clone is
+		// private. The documented recipe: clone, push the tip from here, then
+		// add a worktree of the pushed branch.
+		let clone = parent.join("remedy-clone");
+		let remedy = parent.join("remedy-worktree");
+		git(&parent, &["clone", "-q", &bare.to_string_lossy(), &clone.to_string_lossy()]);
+		git(&clone, &["config", "core.autocrlf", "false"]);
+		// The push to the checked-out branch below is refused by this receiver
+		// setting, whatever the user's configuration says.
+		git(&clone, &["config", "receive.denyCurrentBranch", "refuse"]);
+		let (code, _) = guarded(&clone, "git switch -c next").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)));
+		assert_ne!(git(&clone, &["rev-parse", "HEAD"]).trim(), tip);
+		// The clone has main checked out: using it as the saver-named
+		// recovery branch cannot receive the tip and must use apply by id.
+		let (pushed, _) =
+			git_result(&worktree, &["push", "-q", &clone.to_string_lossy(), "HEAD:refs/heads/main"]);
+		assert!(!pushed, "a checked-out clone branch cannot receive the tip");
+		git(&worktree, &["push", "-q", &clone.to_string_lossy(), "HEAD:refs/heads/remedy"]);
+		git(&clone, &["worktree", "add", "-q", &remedy.to_string_lossy(), "remedy"]);
+		assert_eq!(git(&remedy, &["rev-parse", "HEAD"]).trim(), tip);
+		let (code, output) = guarded(&remedy, "git switch -c next").await;
+		assert_eq!(code, Some(0), "{output}");
+		let (switched, _) = git_result(&remedy, &["switch", "main"]);
+		assert!(!switched, "the clone has main checked out");
+		let (code, output) = guarded(&remedy, "git switch -c private-main origin/main").await;
+		assert_eq!(code, Some(0), "{output}");
+		let (code, output) = guarded(&remedy, "git switch next").await;
+		assert_eq!(code, Some(0), "{output}");
+		std::fs::write(remedy.join("tracked.txt"), "copied change\n").expect("copy edit");
+		let (code, output) = guarded(&remedy, "git stash push -m copied").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(read(&remedy), "mine\n");
+		git(&remedy, &["stash", "drop", "-q"]);
+
+		// Clone-local names and stash reflogs are not copied. Transfer the
+		// selected stash commit without altering the original shared list.
+		assert!(!git_result(&remedy, &["show-ref", "--verify", "refs/heads/topic"]).0);
+		assert!(git_result(&remedy, &["rev-parse", "--verify", "refs/remotes/origin/topic"]).0);
+		std::fs::write(worktree.join("tracked.txt"), "stashed change\n").expect("edit");
+		git(&worktree, &["add", "tracked.txt"]);
+		git(&worktree, &["stash", "push", "-qm", "test stash"]);
+		let stash = git(&worktree, &["rev-parse", "refs/stash"]);
+		let stash = stash.trim();
+		let (stored, _) = git_result(&remedy, &["stash", "store", stash]);
+		assert!(!stored, "the clone lacks the untransferred stash commit");
+		let (listed, output) = git_result(&remedy, &["rev-parse", "--verify", "refs/stash"]);
+		assert!(!listed, "the clone must not carry the stash list: {output}");
+		// The refused command itself cannot be what runs there.
+		let (popped, output) = git_result(&remedy, &["stash", "pop"]);
+		assert!(!popped, "git stash pop must fail without a stash list: {output}");
+		assert!(output.contains("No stash entries found"), "{output}");
+		let (dropped, output) = git_result(&remedy, &["stash", "drop"]);
+		assert!(!dropped, "git stash drop must fail without a stash list: {output}");
+		assert!(output.contains("No stash entries found"), "{output}");
+		git(&worktree, &[
+			"push",
+			"-q",
+			&clone.to_string_lossy(),
+			&format!("{stash}:refs/heads/saved-stash"),
+		]);
+		// Git reads an all-digit argument as a stash position, so the hint asks
+		// for the full object ID.
+		let (applied, output) = git_result(&remedy, &["stash", "apply", "0121"]);
+		assert!(!applied, "an all-digit argument is a stash position: {output}");
+		assert!(output.contains("refs/stash"), "{output}");
+		// The boundary is the whole argument: a 40-digit one is read as a
+		// position too.
+		let (applied, output) =
+			git_result(&remedy, &["stash", "apply", "0000000000000000000000000000000000000000"]);
+		assert!(!applied, "a 40-digit argument is a stash position: {output}");
+		assert!(output.contains("refs/stash"), "{output}");
+		assert!(!output.contains("bad revision"), "{output}");
+		// The refused command's message is kept: it names the entry in the list.
+		let (code, output) =
+			guarded(&remedy, "git stash store -m transferred refs/heads/saved-stash").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(git(&remedy, &["stash", "list"]).trim(), "stash@{0}: transferred");
+		assert_eq!(git(&remedy, &["rev-parse", "refs/stash"]).trim(), stash);
+		assert_eq!(git(&worktree, &["rev-parse", "refs/stash"]).trim(), stash);
+		// Spelled bare, a branch name can fail to be the branch: `stash`
+		// collides with refs/stash even though it has letters (whether git
+		// reports the collision is a setting: core.warnAmbiguousRefs=false
+		// applies refs/stash without a word, so the probe names the setting
+		// instead of the developer's configuration), and a name spelled like
+		// an object ID resolves as that object. The recipe therefore spells
+		// the branch as refs/heads/<stash-branch>, which is the branch either
+		// way.
+		git(&remedy, &["branch", "stash", "saved-stash"]);
+		let (applied, output) =
+			git_result(&remedy, &["-c", "core.warnAmbiguousRefs=true", "stash", "apply", "stash"]);
+		assert!(!applied, "ambiguous stash ref must not be used: {output}");
+		assert!(output.contains("ambiguous"), "{output}");
+		git(&remedy, &["branch", "-D", "stash"]);
+		// The same for a name spelled like an existing object ID: the bare
+		// name is that object, the qualified name is the branch, through the
+		// guard.
+		let plain = git(&clone, &["rev-parse", "HEAD"]);
+		let plain = plain.trim();
+		assert_eq!(plain.len(), 40);
+		git(&worktree, &[
+			"push",
+			"-q",
+			&clone.to_string_lossy(),
+			&format!("{stash}:refs/heads/{plain}"),
+		]);
+		let (applied, output) = git_result(&remedy, &["stash", "apply", plain]);
+		assert!(!applied, "a bare name spelled like an object ID is that object: {output}");
+		assert!(output.contains("not a stash-like commit"), "{output}");
+		let (code, output) = guarded(&remedy, &format!("git stash apply refs/heads/{plain}")).await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(read(&remedy), "stashed change\n");
+		git(&remedy, &["checkout", "-q", "--", "tracked.txt"]);
+		// The stored entry keeps the subject of the branch that saved it: on a
+		// branch of another name the guard refuses to pop it, and the refusal
+		// names applying by commit id, which names no position.
+		let (code, output) = guarded(&remedy, "git stash pop").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("was saved on topic"), "{output}");
+		assert!(output.contains("this worktree is on next"), "{output}");
+		// Named after the branch that saved the entry, the worktree pops it;
+		// applying by commit id is what the worktree below on remedy does.
+		let named = parent.join("named-worktree");
+		git(&worktree, &["push", "-q", &clone.to_string_lossy(), "HEAD:refs/heads/topic"]);
+		git(&clone, &["worktree", "add", "-q", &named.to_string_lossy(), "topic"]);
+		let (code, output) = guarded(&named, "git stash store refs/heads/saved-stash").await;
+		assert_eq!(code, Some(0), "{output}");
+		let (code, output) = guarded(&named, "git stash pop").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(read(&named), "stashed change\n");
+		// The pop dropped the stored entry; the original list keeps its own.
+		assert_eq!(git(&named, &["stash", "list"]), "");
+		assert_eq!(git(&worktree, &["rev-parse", "refs/stash"]).trim(), stash);
+		// A stash branch starts at the entry's original base, not the current
+		// tip: applying to a conflicting newer tip fails, but its base works.
+		let diverged = parent.join("stash-diverged");
+		git(&clone, &[
+			"worktree",
+			"add",
+			"-q",
+			"-b",
+			"diverged",
+			&diverged.to_string_lossy(),
+			"refs/heads/saved-stash~1",
+		]);
+		git(&diverged, &["config", "user.name", "t"]);
+		git(&diverged, &["config", "user.email", "t@t"]);
+		git(&diverged, &["config", "commit.gpgSign", "false"]);
+		std::fs::write(diverged.join("tracked.txt"), "different change\n").expect("edit");
+		git(&diverged, &["commit", "-qam", "diverge"]);
+		let (applied, _) = git_result(&diverged, &["stash", "apply", stash]);
+		assert!(!applied, "applying at the conflicting tip must fail");
+		let stash_base = parent.join("stash-base");
+		git(&clone, &[
+			"worktree",
+			"add",
+			"-q",
+			"-b",
+			"stash-base",
+			&stash_base.to_string_lossy(),
+			"refs/heads/saved-stash~1",
+		]);
+		let (code, output) =
+			guarded(&stash_base, "git stash apply --index refs/heads/saved-stash").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(read(&stash_base), "stashed change\n");
+		assert!(git(&stash_base, &["diff", "--cached", "--name-only"]).contains("tracked.txt"));
+
+		let (code, output) = guarded(&remedy, "git stash apply --index refs/heads/saved-stash").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(read(&remedy), "stashed change\n");
+		assert!(git(&remedy, &["diff", "--cached", "--name-only"]).contains("tracked.txt"));
+		assert_eq!(git(&worktree, &["rev-parse", "refs/stash"]).trim(), stash);
+
+		// A retried amend works on the index: the copied change has to be staged
+		// in the recovery worktree first, as the general hint says.
+		git(&remedy, &["config", "user.name", "t"]);
+		git(&remedy, &["config", "user.email", "t@t"]);
+		git(&remedy, &["config", "commit.gpgSign", "false"]);
+		let amend_parent = git(&remedy, &["rev-parse", "HEAD~1"]);
+		std::fs::write(remedy.join("tracked.txt"), "stashed change\nunstaged\n")
+			.expect("unstaged edit");
+		let (code, output) = guarded(&remedy, "git commit --amend --no-edit").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(git(&remedy, &["show", "-s", "--format=%s"]).trim(), "topic");
+		assert_eq!(git(&remedy, &["rev-parse", "HEAD~1"]), amend_parent);
+		assert_eq!(git(&remedy, &["show", "HEAD:tracked.txt"]).trim(), "stashed change");
+		assert_eq!(read(&remedy), "stashed change\nunstaged\n");
+
+		// A detached HEAD at a commit no branch names is not in a clone of the
+		// bare repository, so no worktree can be added at it from the clone
+		// until the push from here carries the commit.
+		git(&worktree, &["switch", "-q", "--detach"]);
+		git(&worktree, &["commit", "-q", "--allow-empty", "-m", "detached"]);
+		let tip = git(&worktree, &["rev-parse", "HEAD"]);
+		let tip = tip.trim();
+		let clone = parent.join("detached-clone");
+		let remedy = parent.join("detached-worktree");
+		git(&parent, &[
+			"clone",
+			"-q",
+			"--no-local",
+			&bare.to_string_lossy(),
+			&clone.to_string_lossy(),
+		]);
+		let (found, output) = git_result(&clone, &["cat-file", "-e", &format!("{tip}^{{commit}}")]);
+		assert!(!found, "the clone must lack the detached tip {tip}: {output}");
+		git(&worktree, &["push", "-q", &clone.to_string_lossy(), "HEAD:refs/heads/remedy"]);
+		git(&clone, &["worktree", "add", "-q", &remedy.to_string_lossy(), "remedy"]);
+		assert_eq!(git(&remedy, &["rev-parse", "HEAD"]).trim(), tip);
+		let (code, output) = guarded(&remedy, "git switch -c next").await;
+		assert_eq!(code, Some(0), "{output}");
+
+		// A worktree whose branch has no commit yet (here of an empty bare
+		// repository; `git worktree add --orphan` gives the same HEAD) is
+		// refused the same way but has nothing to push into the clone: the
+		// hint adds the worktree on a new branch there instead.
+		let (empty, orphan) = (parent.join("empty.git"), parent.join("orphan"));
+		git(&parent, &["init", "-q", "--bare", &empty.to_string_lossy()]);
+		git(&empty, &["worktree", "add", "-q", &orphan.to_string_lossy()]);
+		std::fs::write(orphan.join("tracked.txt"), "mine\n").expect("edit");
+		let (code, output) = guarded(&orphan, "git switch -c next").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("worktree of a bare repository with no commit yet"), "{output}");
+		assert!(output.contains("git switch --orphan <new-branch>"), "{output}");
+		assert!(!output.contains("HEAD:refs/heads/<new-branch>"), "{output}");
+		assert!(output.contains("Run the command in the new worktree."), "{output}");
+		assert!(!output.contains("git stash apply <stash-branch>"), "{output}");
+		let (code, output) = guarded(&orphan, "git stash pop").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("worktree of a bare repository with no commit yet"), "{output}");
+		assert!(output.contains("no base to apply a stash onto"), "{output}");
+		assert!(output.contains("using an absolute clone path"), "{output}");
+		assert!(output.contains("To save changes, add a worktree"), "{output}");
+		assert!(output.contains("git commit --allow-empty -m init"), "{output}");
+		assert!(
+			output.contains(
+				"git reads a bare name made of digits alone as a stash position, an object ID included"
+			),
+			"{output}"
+		);
+		assert!(output.contains("resolves a bare name spelled like an object ID"), "{output}");
+		assert!(
+			output.contains(
+				"git stash store [-m <message>] refs/heads/<stash-branch>; the message names the \
+				 entry in git stash list"
+			),
+			"{output}"
+		);
+		assert!(output.contains("keeps its subject"), "{output}");
+		assert!(output.contains("name <stash-base-branch> after that branch"), "{output}");
+		assert!(output.contains("already exists in the clone"), "{output}");
+		assert!(output.contains("run git stash apply refs/heads/<stash-branch> instead"), "{output}");
+		assert!(!output.contains("apply the entry by commit id instead"), "{output}");
+		assert!(output.contains("does not remove the stored entry"), "{output}");
+		assert!(
+			output.contains("<stash-base-branch> <stash-worktree-path> refs/heads/<stash-branch>~1"),
+			"{output}"
+		);
+		assert!(!output.contains("<new-branch> <worktree-path> <stash-branch>~1"), "{output}");
+		assert!(output.contains("<stash-branch>~1"), "{output}");
+		assert!(output.contains("git stash apply refs/heads/<stash-branch>"), "{output}");
+		assert!(!output.contains("git stash apply <stash-branch>"), "{output}");
+		assert!(output.contains("<stash-commit>:refs/heads/<stash-branch>"), "{output}");
+		assert!(!output.contains("HEAD:refs/heads/<new-branch>"), "{output}");
+		assert!(!output.contains("Run the command in the new worktree."), "{output}");
+		let (code, output) = guarded(&orphan, "git stash clear").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("no recovery through a clone"), "{output}");
+		assert!(!output.contains("git switch --orphan"), "{output}");
+		assert_eq!(git(&orphan, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/orphan");
+		assert_eq!(read(&orphan), "mine\n");
+		let clone = parent.join("orphan-clone");
+		let remedy = parent.join("orphan-worktree");
+		git(&parent, &["clone", "-q", &empty.to_string_lossy(), &clone.to_string_lossy()]);
+		// Nothing can be pushed from an unborn HEAD: the committed-tip recipe
+		// fails here.
+		let (pushed, output) =
+			git_result(&orphan, &["push", "-q", &clone.to_string_lossy(), "HEAD:refs/heads/remedy"]);
+		assert!(!pushed, "an unborn HEAD must not be pushable: {output}");
+		git(&clone, &["worktree", "add", "-q", "-b", "temporary", &remedy.to_string_lossy()]);
+		let (code, output) = guarded(&remedy, "git switch --orphan remedy").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert!(!git_result(&remedy, &["rev-parse", "--verify", "HEAD"]).0);
+		let (code, output) = guarded(&remedy, "git switch -c next").await;
+		assert_eq!(code, Some(0), "{output}");
+		// Saving changes there starts from an initial commit: the empty
+		// worktree has nothing to commit without --allow-empty.
+		git(&remedy, &["config", "user.name", "t"]);
+		git(&remedy, &["config", "user.email", "t@t"]);
+		git(&remedy, &["config", "commit.gpgSign", "false"]);
+		let (plain, output) = git_result(&remedy, &["commit", "-qam", "init"]);
+		assert!(!plain, "an empty worktree has nothing to commit: {output}");
+		let (code, output) = guarded(&remedy, "git commit --allow-empty -m init").await;
+		assert_eq!(code, Some(0), "{output}");
+		std::fs::write(remedy.join("tracked.txt"), "copied change\n").expect("copy edit");
+		git(&remedy, &["add", "tracked.txt"]);
+		let (code, output) = guarded(&remedy, "git stash").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(git(&remedy, &["stash", "list"]).lines().count(), 1);
+		assert!(!remedy.join("tracked.txt").exists(), "the stash took the copy");
+
+		// An orphan worktree of a populated bare repository must not inherit
+		// the clone's default-branch commit or its tracked files.
+		let populated_orphan = parent.join("populated-orphan");
+		git(&bare, &[
+			"worktree",
+			"add",
+			"-q",
+			"-b",
+			"temporary-orphan",
+			&populated_orphan.to_string_lossy(),
+		]);
+		git(&populated_orphan, &["switch", "--orphan", "orphan"]);
+		let (code, output) = guarded(&populated_orphan, "git switch -c next").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("git switch --orphan <new-branch>"), "{output}");
+		let populated_clone = parent.join("populated-clone");
+		let populated_remedy = parent.join("populated-remedy");
+		git(&parent, &["clone", "-q", &bare.to_string_lossy(), &populated_clone.to_string_lossy()]);
+		git(&populated_clone, &["config", "core.autocrlf", "false"]);
+		git(&populated_clone, &[
+			"worktree",
+			"add",
+			"-q",
+			"-b",
+			"temporary",
+			&populated_remedy.to_string_lossy(),
+		]);
+		assert!(git_result(&populated_remedy, &["rev-parse", "--verify", "HEAD"]).0);
+		let (code, output) = guarded(&populated_remedy, "git switch --orphan remedy").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert!(!git_result(&populated_remedy, &["rev-parse", "--verify", "HEAD"]).0);
+		assert!(!populated_remedy.join("tracked.txt").exists());
+		let (code, output) = guarded(&populated_remedy, "git switch -c next").await;
+		assert_eq!(code, Some(0), "{output}");
+
+		// A stash that changes a tracked file has no base on an unborn branch:
+		// applying it there conflicts. The entry is applied in a worktree added
+		// at its base, once its commit is in the clone.
+		std::fs::write(worktree.join("tracked.txt"), "orphan apply\n").expect("edit");
+		git(&worktree, &["add", "tracked.txt"]);
+		git(&worktree, &["stash", "push", "-qm", "orphan apply"]);
+		let orphan_stash = git(&worktree, &["rev-parse", "refs/stash"]);
+		let orphan_stash = orphan_stash.trim();
+		git(&worktree, &[
+			"push",
+			"-q",
+			&populated_clone.to_string_lossy(),
+			&format!("{orphan_stash}:refs/heads/saved-stash"),
+		]);
+		let (code, output) =
+			guarded(&populated_remedy, "git stash store -m orphan refs/heads/saved-stash").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(git(&populated_remedy, &["stash", "list"]).trim(), "stash@{0}: orphan");
+		assert_eq!(git(&populated_remedy, &["rev-parse", "refs/stash"]).trim(), orphan_stash);
+		// The entry was saved on a detached HEAD, so no branch worktree may pop
+		// it; the worktree at its base applies it by commit id, as the hint says.
+		let (code, output) = guarded(&populated_remedy, "git stash pop").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("was saved on a detached HEAD"), "{output}");
+		let (code, output) = guarded(&populated_remedy, "git stash drop").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("was saved on a detached HEAD"), "{output}");
+		let (applied, output) = git_result(&populated_remedy, &["stash", "apply", &orphan_stash]);
+		assert!(
+			!applied,
+			"an unborn branch has no base for a stash that changes a tracked file: {output}"
+		);
+		assert!(output.contains("CONFLICT"), "{output}");
+		let based = parent.join("populated-based");
+		git(&populated_clone, &[
+			"worktree",
+			"add",
+			"-q",
+			"-b",
+			"based",
+			&based.to_string_lossy(),
+			"refs/heads/saved-stash~1",
+		]);
+		assert_eq!(
+			git(&based, &["rev-parse", "HEAD"]),
+			git(&populated_clone, &["rev-parse", "refs/heads/saved-stash~1"])
+		);
+		let (code, output) = guarded(&based, "git stash apply refs/heads/saved-stash").await;
+		assert_eq!(code, Some(0), "{output}");
+		assert_eq!(read(&based), "orphan apply\n");
+		assert_eq!(git(&worktree, &["rev-parse", "refs/stash"]).trim(), orphan_stash);
+
+		// The main checkout of a repository with a worktree keeps its hint.
+		let linked = parent.join("linked");
+		git(&repo, &["worktree", "add", "-q", &linked.to_string_lossy()]);
+		let (code, output) = guarded(&repo, "git stash").await;
+		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("git worktree add <path> [<branch>]"), "{output}");
+		assert!(!output.contains("git clone <repository> <clone-path>"), "{output}");
 	}
 
 	/// Mid-merge a path restore runs without a save only when git cannot
@@ -2422,11 +3197,11 @@ mod tests {
 		assert_eq!(read(&worktree), "tracked\n");
 
 		// Refusal hints avoid `git -C` and `> <file>`.
-		let redirected = Refusal::Redirected(Sub::Checkout).message(None);
+		let redirected = Refusal::Redirected(Sub::Checkout).message(None, Own::Worktree);
 		assert!(!redirected.contains("git -C"), "{redirected}");
-		let unsaved = Refusal::Unsaved(Sub::Checkout, "boom".into()).message(None);
+		let unsaved = Refusal::Unsaved(Sub::Checkout, "boom".into()).message(None, Own::Worktree);
 		assert!(!unsaved.contains("> <file>"), "{unsaved}");
-		let recursive = Refusal::Recursive(Sub::Reset).message(None);
+		let recursive = Refusal::Recursive(Sub::Reset).message(None, Own::Worktree);
 		assert!(!recursive.contains("git -C"), "{recursive}");
 		assert!(!recursive.contains("> <file>"), "{recursive}");
 
@@ -2445,6 +3220,7 @@ mod tests {
 		]);
 		git(&sep_wt, &["config", "user.name", "Test"]);
 		git(&sep_wt, &["config", "user.email", "test@example.com"]);
+		git(&sep_wt, &["config", "commit.gpgSign", "false"]);
 		std::fs::write(sep_wt.join("tracked.txt"), "tracked\n").expect("write");
 		git(&sep_wt, &["add", "tracked.txt"]);
 		git(&sep_wt, &["commit", "-qm", "init"]);
@@ -2468,6 +3244,9 @@ mod tests {
 		std::fs::write(bare_linked.join("tracked.txt"), "mine\n").expect("edit");
 		let (code, output) = guarded(&bare_linked, "git checkout tracked.txt").await;
 		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("git clone <repository> <clone-path>"), "{output}");
+		assert!(!output.contains("git worktree add <path> [<branch>]"), "{output}");
+		assert_eq!(read(&bare_linked), "mine\n");
 	}
 
 	#[cfg(unix)]
