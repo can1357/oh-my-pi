@@ -1,7 +1,9 @@
 // Provider-wire compat for "openai-codex"; regenerated from the frozen census using deployment contract selectors.
 
 provider "openai-codex" {
-	default-model "gpt-5.5"
+	// The newest Sol every plan can use: GPT-6.2 Sol needs a paid plan
+	// (`plan-requirement` in runtime/behavior.kdl).
+	default-model "gpt-6.1-sol"
 	native-tool-calls #true
 	env "OPENAI_CODEX_OAUTH_TOKEN"
 	dynamic-models-authoritative #true
