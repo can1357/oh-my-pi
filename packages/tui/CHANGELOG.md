@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an inline anchored (SIXEL) image leaving stale pixels after shifting up a row: every destination row is now erased and redrawn, like the alternate-screen path ([#22800](https://github.com/can1357/oh-my-pi/issues/22800), [#22922](https://github.com/can1357/oh-my-pi/pull/22922) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
