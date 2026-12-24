@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `@` file mentions now attach files whose path contains another `@`, such as `@src/@types/api.d.ts` or `@logo@2x.png` ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+- `@` file mentions now attach files whose path contains another `@`, such as `@src/@types/api.d.ts` or `@logo@2x.png` ([#24247](https://github.com/can1357/oh-my-pi/pull/24247) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.14] - 2026-12-24
 
