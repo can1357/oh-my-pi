@@ -10,7 +10,9 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
+import { InternalUrlRouter } from "../internal-urls";
 import type { FoundTarget } from "../tools/earlier-calls";
+import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { resolveToCwd } from "../tools/path-utils";
 
 /** Tool surface TTSR reads: identity plus the optional matcher hooks. */
@@ -95,6 +97,25 @@ function sameLeaves(a: readonly unknown[], b: readonly unknown[]): boolean {
 }
 
 /**
+ * The internal URL a tool opens for `named`, spelled as rules name it: without a `[path#TAG]` header, `@` marker or
+ * trailing selector, and percent-decoded. Undefined when `named` is no internal URL.
+ */
+function openedUrl(named: string): string | undefined {
+	const router = InternalUrlRouter.instance();
+	const authored = unwrapHashlineHeaderPath(named).trim().replace(/^@/, "");
+	if (!router.canHandle(authored)) return undefined;
+	const { path: url } = router.split(authored);
+	const authority = url.indexOf("://") + 3;
+	let rest = url.slice(authority);
+	try {
+		rest = decodeURIComponent(rest);
+	} catch {
+		// Not percent-encoded text: it names itself.
+	}
+	return url.slice(0, authority).toLowerCase() + rest;
+}
+
+/**
  * Resolves tool calls against live tool definitions and the session cwd.
  *
  * Matcher hooks are optional precision: a hook that throws counts as absent, so its call is still matched and gated, on its serialized
@@ -136,7 +157,7 @@ export class TtsrToolInspector {
 			source: "tool",
 			toolName: name,
 			streamKey: id ? `toolcall:${id}` : `tool:${name}:${contentIndex}`,
-			filePaths: this.#filePaths(toolCall, inspection.tool),
+			...this.#callPaths(toolCall, inspection.tool),
 		};
 		inspection.context = { id, name, contentIndex, cwd, value: context };
 		return context;
@@ -175,6 +196,7 @@ export class TtsrToolInspector {
 			context = {
 				...base,
 				filePaths: filePaths.length > 0 ? filePaths : [filePath],
+				languagePaths: this.#urlLanguagePaths([filePath]),
 				streamKey: base.streamKey ? `${base.streamKey}#${filePath}` : undefined,
 			};
 			cache.byPath.set(filePath, context);
@@ -374,18 +396,19 @@ export class TtsrToolInspector {
 		}
 	}
 
-	#filePaths(toolCall: ToolCall, tool: TtsrTool | undefined): string[] | undefined {
+	/** The files a call names, and the paths telling its text's language when they are not those. */
+	#callPaths(toolCall: ToolCall, tool: TtsrTool | undefined): Pick<TtsrMatchContext, "filePaths" | "languagePaths"> {
 		const args = toolCall.arguments ?? {};
-		const toolPaths = this.#callHook(tool, "matcherPaths", args);
-		if (toolPaths && toolPaths.length > 0) {
-			const normalized = toolPaths.flatMap(filePath => this.#normalizePathCandidates(filePath));
-			if (normalized.length > 0) return Array.from(new Set(normalized));
-		}
-		return this.#filePathsFromArgs(args);
+		const paths = (named: readonly string[] = []) => {
+			const filePaths = new Set(named.flatMap(filePath => this.#normalizePathCandidates(filePath)));
+			if (filePaths.size === 0) return undefined;
+			return { filePaths: Array.from(filePaths), languagePaths: this.#urlLanguagePaths(named) };
+		};
+		return paths(this.#callHook(tool, "matcherPaths", args)) ?? paths(this.#pathsFromArgs(args)) ?? {};
 	}
 
-	#filePathsFromArgs(args: unknown): string[] | undefined {
-		if (!isRecord(args)) return undefined;
+	#pathsFromArgs(args: unknown): string[] {
+		if (!isRecord(args)) return [];
 		const rawPaths: string[] = [];
 		for (const key in args) {
 			const value = args[key];
@@ -398,11 +421,24 @@ export class TtsrToolInspector {
 				for (const candidate of value) if (typeof candidate === "string") rawPaths.push(candidate);
 			}
 		}
-		const normalizedPaths = rawPaths.flatMap(filePath => this.#normalizePathCandidates(filePath));
-		return normalizedPaths.length === 0 ? undefined : Array.from(new Set(normalizedPaths));
+		return rawPaths;
 	}
 
+	/** The paths telling the language of a call's text when it names internal URLs, whose spelling can hide the extension. */
+	#urlLanguagePaths(named: readonly string[]): string[] | undefined {
+		const urls = named.map(openedUrl);
+		if (urls.every(url => url === undefined)) return undefined;
+		return named.flatMap((name, index) => urls[index] ?? this.#normalizePathCandidates(name));
+	}
+
+	/** The names globs match `rawPath` by; an internal URL also goes by the one its tool opens. */
 	#normalizePathCandidates(rawPath: string): string[] {
+		const named = this.#pathCandidates(rawPath);
+		const url = openedUrl(rawPath);
+		return url === undefined ? named : Array.from(new Set([...named, ...this.#pathCandidates(url)]));
+	}
+
+	#pathCandidates(rawPath: string): string[] {
 		const trimmed = rawPath.trim();
 		if (trimmed.length === 0) return [];
 		const normalizedInput = trimmed.replaceAll("\\", "/");

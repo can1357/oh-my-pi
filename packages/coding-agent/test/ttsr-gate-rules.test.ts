@@ -97,7 +97,7 @@ async function gateAtDeadline(coordinator: TtsrCoordinator, call: GatedCall): Pr
 	return Promise.race([gated, nextTurn()]);
 }
 
-function editTool(mode: "apply_patch" | "hashline" | "patch", cwd: string): AgentTool {
+function editTool(mode: "apply_patch" | "hashline" | "patch" | "replace" | "sloppy", cwd: string): AgentTool {
 	const session = { cwd, settings: Settings.isolated(), getSessionFile: () => null };
 	return new EditTool(session as unknown as ToolSession, mode) as AgentTool;
 }
@@ -979,6 +979,89 @@ describe("TTSR gate rules", () => {
 		const { refusal } = await coordinator.gateToolCall({ tool: edit, args: { input }, toolCallId: "call-1" });
 
 		expect(refusal).toContain("src-files guidance");
+	});
+
+	describe("on a remote file named by another spelling of its URL", () => {
+		const TEXT = "dropAll();";
+		const writeCall = (url: string) => ({
+			tool: new WriteTool(toolSession("/work")) as AgentTool,
+			args: { path: url, content: TEXT } as Record<string, unknown>,
+		});
+		const calls: Record<string, (url: string) => { tool: AgentTool; args: Record<string, unknown> }> = {
+			write: writeCall,
+			replace: url => ({
+				tool: editTool("replace", "/work"),
+				args: { path: url, edits: [{ old_text: "keep();", new_text: TEXT }] },
+			}),
+			patch: url => ({
+				tool: editTool("patch", "/work"),
+				args: { path: url, edits: [{ op: "update", diff: `@@\n+${TEXT}` }] },
+			}),
+			apply_patch: url => ({
+				tool: applyPatchTool(),
+				args: { input: `*** Begin Patch\n*** Update File: ${url}\n@@\n+${TEXT}\n*** End Patch` },
+			}),
+			hashline: url => ({
+				tool: editTool("hashline", "/work"),
+				args: { input: `[${url}#1A2B]\nPUT >1:\n+${TEXT}` },
+			}),
+			sloppy: url => ({
+				tool: editTool("sloppy", "/work"),
+				args: { input: `@@:open ${url}\n@@:find\nkeep();\n@@:rep\n${TEXT}` },
+			}),
+		};
+		const gate = async (kind: string, url: string, fields: Partial<Rule>) => {
+			const { tool, args } = calls[kind](url);
+			const rule = gateRule("no-remote", { scope: ["tool:write", "tool:edit"], onJudgeError: "block", ...fields });
+			const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [tool]);
+			return coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+		};
+		const spellings = [
+			"ssh://host/src/a.ts",
+			"ssh://host/src/a.ts:raw",
+			"ssh://host/src/a.ts:conflicts",
+			"ssh://host/src/a%2Ets",
+			"ssh://host/s%72c/a.test%2Ets:raw",
+			"[ssh://host/src/a.ts:raw#1A2B]",
+			"SSH://host/src/a.ts",
+			"ssh://h%6Fst/src/a.ts",
+		];
+
+		it.each(Object.keys(calls).flatMap(kind => spellings.map(url => [kind, url] as const)))(
+			"[gate-87] scopes a %s of %s by the file it writes",
+			async (kind, url) => {
+				expect((await gate(kind, url, { globs: ["ssh://host/src/*.ts"] })).refusal).toContain("no-remote guidance");
+				expect(await gate(kind, url, { globs: ["**/*.md"] })).toEqual({ covered: false });
+			},
+		);
+
+		// A replace call is matched as its serialized arguments, which are no source text.
+		it.each(
+			["write", "patch", "apply_patch", "hashline"].flatMap(kind => spellings.map(url => [kind, url] as const)),
+		)("[gate-88] matches the text a %s puts in %s in the file's language", async (kind, url) => {
+			expect((await gate(kind, url, { astCondition: ["dropAll()"] })).refusal).toContain("no-remote guidance");
+			expect(await gate(kind, url, { astCondition: ["other()"] })).toEqual({ covered: false });
+		});
+
+		it("[gate-89] matches each file of a patch in its own language", async () => {
+			const tool = applyPatchTool();
+			const input = [
+				"*** Begin Patch",
+				"*** Update File: ssh://host/notes.txt:raw",
+				"@@",
+				"+plain",
+				"*** Update File: src/a.ts",
+				"@@",
+				`+${TEXT}`,
+				"*** End Patch",
+			].join("\n");
+			const rule = gateRule("no-drop", { scope: ["tool:edit"], astCondition: ["dropAll()"], onJudgeError: "block" });
+			const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [tool]);
+
+			const { refusal } = await coordinator.gateToolCall({ tool, args: { input }, toolCallId: "call-1" });
+
+			expect(refusal).toContain("no-drop guidance");
+		});
 	});
 
 	it("[gate-34] judges a decided rule while another rule's grammar is still downloading", async () => {
