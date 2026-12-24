@@ -2,11 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp gc --subagent-output` permanently deletes the tool output of finished subagents, including the logs they saved, once a session and all its subagents have been idle for 90 days (`--subagent-output-after-days`). Messages, final answers and failed results stay. It is off by default; `gc.subagentOutput` adds it to a plain `omp gc` ([#24155](https://github.com/can1357/oh-my-pi/pull/24155) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
 
-- `omp gc --subagent-output` permanently deletes the tool output of finished subagents, including the logs they saved, once a session and all its subagents have been idle for 90 days (`--subagent-output-after-days`). Messages, final answers and failed results stay. It is off by default; `gc.subagentOutput` adds it to a plain `omp gc`.
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
 ## [19.8.13] - 2026-12-24
