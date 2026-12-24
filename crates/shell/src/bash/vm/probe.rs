@@ -393,7 +393,7 @@ pub fn perform(
 		},
 		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, span_parts, .. } => {
 			let handle = input_handle(k, vp, *fd);
-			let seekable = handle.kind() == Some(FileKind::Regular);
+			let seekable = handle.is_seekable();
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
 			// terminal maps the `\r` to `\n` itself (ICRNL). Pipes and files
 			// keep their `\r`, as zsh does.

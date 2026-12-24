@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In `bash`, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -112,6 +112,67 @@ async fn builtins_read_process_substitution_fds() {
 	assert_eq!((result.exit_code, output.as_str()), (Some(0), "x\n1\nb\n"));
 }
 
+/// An external inherits the shell's pipes and here-documents whether or not it
+/// reads them. The bytes read ahead for it were missing from what the shell
+/// read meanwhile: `diff - <(…)` compared a stream with a hole in it, and a
+/// loop that starts background commands ended early, both without an error
+/// (#23555).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_that_ignores_its_input_takes_none_of_it() {
+	// The foreground external gives the background one's feed time to fill.
+	let command = concat!(
+		"idle() { /bin/sleep 0.1 </dev/null; \"$@\"; kill $!; }\n",
+		"count() { local n=0; while read -r x; do n=$((n + 1)); /bin/sleep 0 </dev/null; done; ",
+		"echo \"$1 $n\"; }\n",
+		// More than the engine pipe, the OS pipe and the pump hold together.
+		"a=$(seq 60000 | { /bin/sleep 30 <&0 & idle cat; } | cksum)\n",
+		"[ \"$a\" = \"$(seq 60000 | cksum)\" ] && echo same\n",
+		"seq 20 | { /bin/sleep 30 <&0 & idle count pipe; }\n",
+		"{ /bin/sleep 30 <&0 & idle count here-string; } <<< \"$(seq 20)\"\n",
+		// What was read ahead for the external is still input to the shell.
+		"ready() { read -t 0 && read -r x && echo \"ready $x\"; }\n",
+		"{ echo a; /bin/sleep 1; } | { /bin/sleep 30 <&0 & idle ready; }",
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(20),
+		command,
+		None,
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the idle externals are killed");
+
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "same\npipe 20\nhere-string 20\nready a\n")
+	);
+}
+
+/// An external and the shell share one stream, as they share one kernel pipe
+/// in bash: the shell reads the first line though the pipe was filled for the
+/// external before, and the external, which reads once the shell did, finds the
+/// rest. (Elsewhere the shell cannot read an OS pipe a child may wait in.)
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_reads_what_the_shell_left_of_a_shared_pipe() {
+	let root = tempfile::tempdir().expect("scratch directory");
+	let share = "{ /bin/sh -c 'until [ -e go ]; do sleep 0.02; done; cat' <&0 & /bin/sleep 0.1 \
+	             </dev/null; read -r x; echo \"x=$x\"; : > go; wait; rm go; }";
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(10),
+		&format!("printf 'a\\nb\\nc\\n' | {share}; {share} <<< $'d\\ne\\nf'"),
+		Some(root.path()),
+		None,
+		CancelToken::default(),
+	)
+	.await
+	.expect("the external reads to the end of the pipe");
+
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "x=a\nb\nc\nx=d\ne\nf\n"));
+}
+
 /// Every run reads through a cancellable filesystem, and its redirects must
 /// still open a FIFO as a blocking open does. A non-blocking open let a
 /// reader that reads the descriptor itself (an external `cat`, `$(< f)`)

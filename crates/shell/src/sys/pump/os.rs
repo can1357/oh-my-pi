@@ -31,7 +31,7 @@ use std::{
 pub use self::imp::PIPE_PREFIX;
 #[cfg(unix)]
 pub use self::imp::socket_pair;
-pub use self::imp::{OsPipe, Timer, reclaim};
+pub use self::imp::{OsPipe, Timer, reader, reclaim, waiting};
 
 /// A pipe between a pump and a child: our end, and the child's end (`true`
 /// = the child reads).
@@ -228,14 +228,39 @@ mod imp {
 		}
 
 		pub fn available(&self) -> io::Result<usize> {
-			let mut n: libc::c_int = 0;
-			// SAFETY: FIONREAD stores the byte count into `n` for our open
-			// descriptor.
-			if unsafe { libc::ioctl(self.file.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			Ok(usize::try_from(n).unwrap_or(0))
+			waiting(&self.file)
 		}
+	}
+
+	/// Bytes waiting in the pipe whose read end is `read`.
+	pub fn waiting(read: &fs::File) -> io::Result<usize> {
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD stores the byte count into `n` for our open
+		// descriptor.
+		if unsafe { libc::ioctl(read.as_raw_fd(), libc::FIONREAD as _, &raw mut n) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(usize::try_from(n).unwrap_or(0))
+	}
+
+	/// A second reader of the pipe whose read end is `read`, which never
+	/// waits. Children hold duplicates of `read` and wait in it, so it cannot
+	/// be made non-blocking itself; opening it anew through `/proc` gives an
+	/// open file description of our own.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub fn reader(read: &fs::File) -> io::Result<fs::File> {
+		use std::os::unix::fs::OpenOptionsExt;
+
+		fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
+	}
+
+	/// Not here: elsewhere opening `/dev/fd/N` duplicates the descriptor.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	pub fn reader(_read: &fs::File) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	/// What a feed's pipe still holds, read through the child's end `read`
@@ -817,6 +842,17 @@ mod imp {
 		let _ = read.read_to_end(&mut back);
 		back.extend_from_slice(&unsent);
 		back
+	}
+
+	/// Not known: a peek at the child's synchronous handle waits for a read
+	/// the child has in progress on it.
+	pub fn waiting(_read: &fs::File) -> io::Result<usize> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
+	/// Not here: a pipe instance has one client, whose reads are synchronous.
+	pub fn reader(_read: &fs::File) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
 	}
 
 	impl OsPipe {
