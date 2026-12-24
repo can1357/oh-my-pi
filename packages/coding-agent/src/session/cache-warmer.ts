@@ -984,7 +984,7 @@ export class CacheWarmer {
 		try {
 			const message = await this.#request(
 				run,
-				method === "prewarm" ? { ...run.options, prewarm: true } : replayOptions(run),
+				method === "prewarm" ? { ...run.options, prewarm: true, initiatorOverride: "agent" } : replayOptions(run),
 			);
 			const sentAt = run.refreshSentAt ?? queuedAt;
 			// Record before the abort check: a refresh cancelled or replaced after the
