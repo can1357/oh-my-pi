@@ -16,7 +16,7 @@
  * The terminal draws the list and the selected job's facts as plain rows
  * (look `omp.jobs.sheet`, `src/ui/styles/pickers/jobs.ts`).
  */
-import { type Accessor, computed, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, computed, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ShellVisualization } from "@oh-my-pi/pi-natives";
 import type {
@@ -44,6 +44,7 @@ import {
 	type JobsSheetTerm,
 	type JobsTermDetail,
 	type JobsTermRow,
+	type StopAnswer,
 	type StopQuestion,
 	stopQuestion,
 } from "../../styles/pickers/jobs";
@@ -53,6 +54,7 @@ import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { ActionButton, QuietButton } from "../panels/common";
+import { confirmKbd } from "../../keys/hints";
 import { countRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 
 /** One async job as the session snapshots it. */
@@ -217,6 +219,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
 	/** The job whose stop waits for an answer. */
 	const asked = signal<string | undefined>(undefined);
+	/** The question's highlighted answer, which Enter picks. */
+	const answer = signal<StopAnswer>("keep");
 
 	const snapshot = computed(() => {
 		props.refresh?.();
@@ -280,7 +284,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	};
 
 	const question = (id: string): StopQuestion | undefined =>
-		stopQuestion(askedTitle(id), props.columns?.() ?? Number.POSITIVE_INFINITY);
+		stopQuestion(askedTitle(id), props.columns?.() ?? Number.POSITIVE_INFINITY, answer());
 
 	/** {@link asked} while that job can still be stopped and the question shows which one it is. */
 	const asking = computed(() => {
@@ -289,7 +293,10 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	});
 
 	const askStop = (id: string | undefined): void => {
-		asked.set(stoppable(id) ? id : undefined);
+		batch(() => {
+			answer.set("keep");
+			asked.set(stoppable(id) ? id : undefined);
+		});
 	};
 
 	const stop = (): void => {
@@ -322,20 +329,24 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			return true;
 		}
 		switch (selectKeyId(key)) {
+			// While the question is open the arrows go to its answer on that side.
 			case "left":
 			case "up":
-				move(-1);
+				if (asking() !== undefined) answer.set("keep");
+				else move(-1);
 				return true;
 			case "right":
 			case "down":
-				move(1);
+				if (asking() !== undefined) answer.set("stop");
+				else move(1);
 				return true;
 			case "x":
 				askStop(selectedId());
 				return true;
 			case "enter":
 				if (asking() === undefined) return false;
-				stop();
+				if (answer() === "stop") stop();
+				else asked.set(undefined);
 				return true;
 		}
 		return false;
@@ -415,7 +426,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				if (id === undefined) return null;
 				return (
 					<col key={`confirm-${stableKey(id)}`} role="omp.jobs.detail" reveal="nearest">
-						<StopConfirm title={askedTitle(id)} />
+						<StopConfirm title={askedTitle(id)} answer={answer()} />
 					</col>
 				);
 			}}
@@ -431,13 +442,25 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	);
 }
 
-/** The question before a running job is stopped, as `omp ps` asks before a kill. */
-function StopConfirm(props: { readonly title: string }): JSXNode {
+/** The question before a running job is stopped, as `omp ps` asks before a kill. Enter picks the highlighted answer. */
+function StopConfirm(props: { readonly title: string; readonly answer: StopAnswer }): JSXNode {
+	const stopping = props.answer === "stop";
+	const enter = confirmKbd();
 	return (
 		<row key="question" role="omp.app.confirm" tone="error" gap="sm" align="center">
 			<text spans={[{ s: "strong", t: `Stop “${props.title}”?` }]} truncate="end" grow={1} shrink={1} />
-			<ActionButton id="stop-cancel" label="Keep running" />
-			<ActionButton id="stop-confirm" label="Stop" tone="error" />
+			<ActionButton
+				id="stop-cancel"
+				label="Keep running"
+				tone={stopping ? undefined : "accent"}
+				keys={stopping ? undefined : enter}
+			/>
+			<ActionButton
+				id="stop-confirm"
+				label="Stop"
+				tone={stopping ? "accent" : "error"}
+				keys={stopping ? enter : undefined}
+			/>
 		</row>
 	);
 }

@@ -98,7 +98,7 @@ describe("/jobs in the native terminal", () => {
 		["a very low terminal", 3, 3],
 		["one row", 1, 1],
 		["a terminal cut below the list while the question is open", 40, 10],
-	])("shows which job a stop asks about before Enter stops it: %s", async (_name, rows, resized) => {
+	])("shows which job a stop asks about and keeps it until Stop is picked: %s", async (_name, rows, resized) => {
 		native = false;
 		for (let i = 0; i < 29; i++) job(`background task ${i}`);
 		const target = job("build the search index");
@@ -113,9 +113,16 @@ describe("/jobs in the native terminal", () => {
 		term.resize(120, resized);
 		await term.settle();
 		const question = term.screen().find(row => row.includes("Stop “build the search index”?"));
-		expect(question).toContain("keep running");
+		expect(question).toMatch(/\[\S+ keep running\]  \S+ stop/);
+		term.press("enter");
+		await term.settle();
 		expect(manager.getJob(target)?.status).toBe("running");
+		expect(term.screen().join("\n")).not.toContain("Stop “");
 
+		term.press("x");
+		term.press("down");
+		await term.settle();
+		expect(term.screen().join("\n")).toMatch(/\S+ keep running  \[\S+ stop\]/);
 		term.press("enter");
 		await term.settle();
 		expect(manager.getJob(target)?.status).toBe("cancelled");
@@ -147,7 +154,7 @@ describe("/jobs in the native terminal", () => {
 		},
 	);
 
-	it("names the job and the stop key on the narrowest and lowest terminal that lets Enter stop it", async () => {
+	it("names the job and what Enter does on the narrowest and lowest terminal that asks", async () => {
 		native = false;
 		const target = job("build the search index");
 		term.resize(29, 1);
@@ -155,6 +162,9 @@ describe("/jobs in the native terminal", () => {
 		mode.showJobsSheet(target);
 		await term.settle();
 		term.press("x");
+		await term.settle();
+		expect(term.screen()[0]).toMatch(/Stop “build the s…”\?.* keep$/);
+		term.press("down");
 		await term.settle();
 		expect(term.screen()[0]).toMatch(/Stop “build the s…”\?.* stop$/);
 		term.press("enter");

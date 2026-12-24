@@ -61,22 +61,29 @@ const WIDGET_MAX_WIDTH = 80;
 /** Cells of a longer job title the stop question must show: fewer do not tell which job it asks about. */
 const STOP_TITLE_MIN = 12;
 
+/** An answer to the stop question; Enter picks the highlighted one. */
+export type StopAnswer = "keep" | "stop";
+
 /** The question before a job is stopped, cut to its row. */
 export interface StopQuestion {
 	readonly text: string;
-	/** The key that stops the job and, where it fits, the one that keeps it. */
+	/** The answers and their keys: Enter picks the bracketed one (alone on a narrow row). */
 	readonly keys: string;
 }
 
 /**
- * The question for the job named `title` on a `columns` wide row; undefined when the name and the stop key
- * do not both fit, so nothing may be asked. It takes the sheet's first row, the one every terminal draws.
+ * The question for the job named `title` on a `columns` wide row, with `answer` highlighted; undefined when
+ * the name and what Enter does do not both fit, so nothing may be asked. It takes the sheet's first row, the
+ * one every terminal draws.
  */
-export function stopQuestion(title: string, columns: number): StopQuestion | undefined {
-	const stop = `  ${bindingGlyph("tui.select.confirm", "enter")} stop`;
-	const keep = ` · ${bindingGlyph("tui.select.cancel", "escape")} keep running`;
+export function stopQuestion(title: string, columns: number, answer: StopAnswer): StopQuestion | undefined {
+	const enter = bindingGlyph("tui.select.confirm", "enter");
+	const answers = (keep: string): string =>
+		answer === "keep"
+			? `  [${enter} ${keep}]  ${bindingGlyph("tui.select.down", "down")} stop`
+			: `  ${bindingGlyph("tui.select.up", "up")} ${keep}  [${enter} stop]`;
 	const least = Math.min(visibleWidth(title), STOP_TITLE_MIN);
-	for (const keys of [stop + keep, stop]) {
+	for (const keys of [answers("keep running"), answers("keep"), `  ${enter} ${answer}`]) {
 		const room = columns - visibleWidth(` Stop “”?${keys}`);
 		if (room >= least) return { text: ` Stop “${truncate(title, room)}”?`, keys };
 	}

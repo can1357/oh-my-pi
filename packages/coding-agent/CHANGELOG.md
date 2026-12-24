@@ -5,7 +5,7 @@
 ### Changed
 
 - The running-work counter, status line and waiting line now all read like `3 agents and 6 jobs`: an agent no longer counts as a job too, and the unlabelled figure beside the job count is gone ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
-- Stopping a running job in Background jobs (`x` or the tab's ×) now asks first ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- Stopping a running job in Background jobs (`x` or the tab's ×) now asks first, with Keep running preselected ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

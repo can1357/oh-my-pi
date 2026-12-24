@@ -110,11 +110,18 @@ test("moves selection across a painted heading and stops a tab, once confirmed, 
 		expect(groupRows()[2]).toBe(`> ${last} running  bash 7.0s  check diff`);
 		expect(bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" })).toBe(true);
 		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
-		bubbleKey([root], keyFromRaw("x"));
-		bubbleKey([root], keyFromRaw("x"));
+		cancelled.length = 0;
+		const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+		const [DOWN, RIGHT, UP] = ["\x1b[B", "\x1b[C", "\x1b[A"];
+		type("x", "\r");
+		type("x", "x", "\r");
+		type("x", DOWN, "x", "\r");
+		type("x", RIGHT, UP, "\r");
+		type("x", DOWN, "\x1b");
+		expect(cancelled).toEqual([]);
+		type("x", DOWN, "\r", "\r");
 		expect(cancelled).toEqual(["main"]);
-		bubbleKey([root], keyFromRaw("\r"));
-		expect(cancelled).toEqual(["main", "main"]);
+		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
 	});
 });
 
@@ -159,6 +166,7 @@ test("asks which job to stop and keeps it running on Escape, a tab switch or onc
 			expect(asks("check diff")).toBe(false);
 
 			press("verify");
+			bubbleKey([root], keyFromRaw("\x1b[B"));
 			jobs.set({ ...OWN_JOBS, running: OWN_JOBS.running.filter(job => job.id !== "verify") });
 			expect(asks("check diff")).toBe(false);
 			bubbleKey([root], keyFromRaw("\r"));
