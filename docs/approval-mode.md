@@ -159,7 +159,7 @@ An identical call can reuse a verdict within a turn if the evidence is unchanged
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `guard.timeoutMs` | `60000` | Time limit of one review, both answers included; then you are asked |
+| `guard.timeoutMs` | `120000` | Time limit of one review, all its answers included; then you are asked |
 | `guard.maxConsecutiveDenials` | `3` | Denials in a row before reviewed calls go to you |
 | `guard.maxRecentDenials` | `10` | Denials among the last 50 reviews of the current turn before reviewed calls go to you (at most `50`) |
 | `guard.environment` | `[]` | Facts the reviewer may rely on, e.g. `"origin is my own fork"` |

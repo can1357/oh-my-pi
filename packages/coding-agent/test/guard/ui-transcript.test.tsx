@@ -53,7 +53,8 @@ function card(...states: (GuardState | undefined)[]): ToolCall {
 }
 
 const paint = (call: ToolCall, width = 100) => printRows(() => <ToolBlock call={call} />, width, { now: NOW });
-const text = (call: ToolCall, width?: number) => stripEscapes(paint(call, width).join("\n"));
+/** Kitty draws `✓` as `✔`. */
+const text = (call: ToolCall, width?: number) => stripEscapes(paint(call, width).join("\n")).replaceAll("✔", "✓");
 
 describe("the card of a reviewed call", () => {
 	test("gains one line while the review runs, gone once the call is escalated or aborted", () => {

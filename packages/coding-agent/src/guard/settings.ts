@@ -31,7 +31,8 @@ export const GUARD_DENIAL_WINDOW = 50;
 export const cfgGuardTimeoutMs = register({
 	id: "guard.timeoutMs",
 	type: "number",
-	default: 60_000,
+	// OpenAI holds a request over its per-minute limit for up to a minute, then answers it.
+	default: 120_000,
 	validate: validatePositiveInteger("guard.timeoutMs"),
 	ui: {
 		tab: "interaction",
@@ -42,8 +43,8 @@ export const cfgGuardTimeoutMs = register({
 		options: [
 			{ value: "15000", label: "15 seconds" },
 			{ value: "30000", label: "30 seconds" },
-			{ value: "60000", label: "1 minute", description: "Default" },
-			{ value: "120000", label: "2 minutes" },
+			{ value: "60000", label: "1 minute" },
+			{ value: "120000", label: "2 minutes", description: "Default" },
 			{ value: "300000", label: "5 minutes" },
 		],
 	},
