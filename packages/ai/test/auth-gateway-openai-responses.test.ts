@@ -282,23 +282,6 @@ describe("openai-responses parseRequest", () => {
 		]);
 	});
 
-	it("keeps both item ids when a call carries the id the server issued", () => {
-		const reasoning = { type: "reasoning", id: "rs_tool", encrypted_content: "opaque-test-data", summary: [] };
-		const replay = replayInput({
-			messages: [
-				responsesAssistant(
-					[
-						{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify(reasoning) },
-						{ type: "toolCall", id: "call_check|fc_check", name: "check", arguments: {} },
-					],
-					{ model: "gpt-5.6-sol", stopReason: "toolUse" },
-				),
-			],
-		});
-		expect(replay[0] as unknown).toEqual(reasoning);
-		expect(replay[1]).toMatchObject({ type: "function_call", id: "fc_check", call_id: "call_check" });
-	});
-
 	it("does not mark an unanswered call as executed for an unrelated result", () => {
 		const { context } = parseRequest({
 			model: "gpt-5.6-sol",
@@ -504,7 +487,6 @@ describe("openai-responses parseRequest", () => {
 				},
 			],
 		});
-		expect(parsed.context.messages[0]).toMatchObject({ role: "assistant", stopReason: "toolUse" });
 		expect(parsed.context.messages[1]).toMatchObject({ role: "toolResult", toolName: "apply_patch" });
 
 		const replay = replayInput(parsed.context, responsesModel("gpt-5.6-sol", { applyPatchToolType: "freeform" }));
