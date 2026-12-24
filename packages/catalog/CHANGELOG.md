@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added OpenUncensored (`openuncensored`) with uncensored and abliterated open-weight models, live model discovery, and billed cost from the API. Sign in with `/login openuncensored` or set `OPENUNCENSORED_API_KEY` ([#24105](https://github.com/can1357/oh-my-pi/pull/24105) by [@PierrunoYT](https://github.com/PierrunoYT)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

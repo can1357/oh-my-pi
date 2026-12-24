@@ -3740,6 +3740,43 @@ export function refuselessModelManagerOptions(
 	});
 }
 
+const OPENUNCENSORED_SEED_BY_ID = new Map(
+	seedModels<"openai-completions">("openuncensored").map(model => [model.id, model] as const),
+);
+
+/** OpenUncensored: public `/v1/models` lists every routed text model with per-token `pricing` and `input_modalities`; rows no host serves right now are dropped. */
+export function openUncensoredModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "openuncensored",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("openuncensored")!,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("openuncensored", { baseUrl: config?.baseUrl }),
+		filterModel: entry => entry.available !== false,
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(
+				entry,
+				defaults,
+				reference ?? OPENUNCENSORED_SEED_BY_ID.get(defaults.id),
+			);
+			const cost = perTokenPricingCost(entry.pricing);
+			return {
+				...model,
+				// The list has no reasoning flag; models that reason are separate `-thinking` rows.
+				reasoning: classifyModel("openuncensored", model.id, { lenient: true }).thinkingVariant === true,
+				input: toInputCapabilities(entry.input_modalities),
+				// The list omits cache-read rates: keep the reviewed one, else estimate
+				// cached tokens as ordinary input rather than free.
+				cost: { ...cost, cacheRead: model.cost.cacheRead || cost.input },
+			};
+		},
+		staticModels: seedModels<"openai-completions">("openuncensored"),
+	});
+}
+
 /**
  * Map onto the reference, then re-apply Yolo-Auto's provider-wide flat-rate, no-store
  * surface: a reference from another provider's bundle would otherwise leak its pricing.

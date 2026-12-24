@@ -119,6 +119,7 @@ export const TERN_LOGOS: readonly string[] = [
 	"singularityapi-dev",
 	"abliteration",
 	"refuseless",
+	"openuncensored",
 	"yolo-auto",
 	"scaleway",
 	"ovhai",

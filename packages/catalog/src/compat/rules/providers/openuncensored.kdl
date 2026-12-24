@@ -1,0 +1,70 @@
+// OpenUncensored (openuncensored.com): a router for uncensored and abliterated
+// open-weight models behind an OpenAI-compatible API.
+// Docs: https://openuncensored.com/docs.md
+
+provider "openuncensored" {
+	default-model "deepseek-v4.1-flash-1214-uncensored"
+	env "OPENUNCENSORED_API_KEY" "OU_API_KEY"
+	base-url "https://api.openuncensored.com/v1"
+	// Which upstream host answers sets the price, so list rates are estimates;
+	// `usage.cost` is the USD taken from the key's balance.
+	reported-cost "total"
+	// `/v1/models` is public and lists every text model the router serves.
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="OpenUncensored" allow-unauthenticated=#true
+
+	// Usable before discovery runs. `/v1/models` publishes no cache-read rate or
+	// output cap; the rates are the first-party host's from `/v1/models/{id}`
+	// (2026-12-24).
+	seed api="openai-completions" base-url="https://api.openuncensored.com/v1" bundle="fallback" {
+		model "deepseek-v4.1-flash-1214-uncensored" name="DeepSeek V4.1 Flash 1214 Uncensored" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.33 output=1.32 cache-read=0.015 cache-write=0
+			limits context=1000000
+		}
+		model "deepseek-v4.1-flash-1214-uncensored-thinking" name="DeepSeek V4.1 Flash 1214 Uncensored Thinking" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.33 output=1.32 cache-read=0.015 cache-write=0
+			limits context=1000000
+		}
+		model "kimi-k3.1-pro-uncensored" name="Kimi K3.1 Pro Uncensored" {
+			reasoning #false
+			input "text"
+			cost input=2.25 output=4.5 cache-read=0.225 cache-write=0
+			limits context=1000000
+		}
+		model "glm-5.4-uncensored" name="GLM 5.4 Uncensored" {
+			reasoning #false
+			input "text"
+			cost input=1.4 output=4.4 cache-read=0.26 cache-write=0
+			limits context=131072
+		}
+	}
+
+	// `/v1/models` carries no reasoning metadata, but a `-thinking` id is the
+	// reasoning route of its bare twin: discovery marks only those as reasoning, and
+	// the pair collapses into one model whose thinking toggle picks the wire id. The docs send
+	// `reasoning_effort` to these ids without listing its values; DeepSeek V4.1
+	// Flash takes its lineage's ladder.
+	models "*-thinking" {
+		thinking-efforts "low" "medium" "high"
+	}
+	class "deepseek" {
+		models "*-thinking" {
+			thinking-efforts "low" "high" "max"
+		}
+	}
+
+	models "*" {
+		// The documented control, for every lineage (no `enable_thinking`).
+		thinking-format "openai"
+		// Off picks the bare twin, which does not reason unless an effort is sent.
+		reasoning-disable-mode "omit"
+		// Modified weights classify as the lineage they derive from, but their
+		// reasoning is not carried to or from it.
+		portable-reasoning #false
+	}
+}
