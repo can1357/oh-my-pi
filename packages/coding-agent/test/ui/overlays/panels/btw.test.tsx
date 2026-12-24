@@ -5,7 +5,7 @@ import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import type { BtwNoteHost } from "../../../../src/modes/view-model/overlays/btw-note";
 import type { BtwHistoryRecord } from "../../../../src/session/btw-history-model";
 import { patchLatestBtwTurn } from "../../../../src/session/btw-turn";
-import { BtwNote } from "../../../../src/ui/overlays/panels/btw-note";
+import { BtwCard } from "../../../../src/ui/transcript/btw-aside";
 import { encodeRawPng } from "../../../../src/utils/png-encode";
 import { nodeAtKeypath } from "../harness";
 
@@ -35,7 +35,7 @@ test("streaming a follow-up keeps both turns' pictures", () => {
 	createRoot(dispose => {
 		try {
 			const nodes = resolveChildren(() => (
-				<BtwNote record={record} folded={() => false} foldKey={() => ""} host={host} />
+				<BtwCard name="btw" record={record} folded={() => false} foldKey={() => ""} host={host} />
 			));
 			const at = (path: string) => nodeAtKeypath(nodes()[0]!, path)?.props();
 			expect(at("turn-0/0/#1")).toMatchObject({ w: 2, h: 1 });
