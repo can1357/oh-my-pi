@@ -67,6 +67,23 @@
 - A bash call that runs while another is still busy now says that later calls' `wait`, `jobs` and `%N` cannot see the background jobs it leaves running ([#24101](https://github.com/can1357/oh-my-pi/pull/24101) by [@alphastorm](https://github.com/alphastorm)).
 - A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
 - Anthropic classifier-refusal fallbacks now redeem prompt-cache credit tokens on fallback models and mask fallback-credit tokens in saved refusal records, reports, and raw SSE logs ([#23809](https://github.com/can1357/oh-my-pi/pull/23809) by [@eggpeat](https://github.com/eggpeat))
+### Fixed
+
+- The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
+### Added
+
+- `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
+- Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
+- The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+
+### Changed
+
+- A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
+- A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

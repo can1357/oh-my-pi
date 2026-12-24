@@ -6,6 +6,7 @@
 import type { AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, UiNode } from "@oh-my-pi/pi-tui";
 import type { ModelBrowserSource } from "../../modes/view-model/overlays/model-browser";
+import type { PreviewStatusSource } from "../overlays/composer-shape-preview";
 
 /** How a scene ended: its choice was saved, or the user moved on without one. */
 export type SceneResult = "done" | "skipped";
@@ -31,6 +32,8 @@ export interface HostModels {
 export interface SetupHost {
 	/** Configured values the scenes start from. */
 	readonly composerShape: string;
+	/** The live status line the composer previews show; omitted, they show none. */
+	readonly composerPreviewStatus?: PreviewStatusSource;
 	readonly symbolPreset: GlyphPreset;
 	readonly colorBlindMode: boolean;
 	/** Name of the theme in use when setup started. */
