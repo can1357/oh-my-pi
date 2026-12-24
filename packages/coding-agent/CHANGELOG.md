@@ -2,24 +2,17 @@
 
 ## [Unreleased]
 
-## [19.8.13] - 2026-12-24
-
-### Breaking Changes
-
-- Import `splitPathAndSel`, `splitInternalUrlSel`, `InternalUrlSelectorSpec`, `LINE_RANGE_CHUNK_SOURCE`, and `splitUrlScheme` from `@oh-my-pi/pi-utils` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
-- Eval tool results now use `isError` instead of `hasError`. Update checks in your cells and tools; in Python, `result.isError` is `False` on success ([#24099](https://github.com/can1357/oh-my-pi/pull/24099) by [@alphastorm](https://github.com/alphastorm)).
-
 ### Added
 
-- Configure Spotlight separately for file search and subagents. Set `spotlight.experiment.find` to `false` to keep judge-based file ranking in `find` while Spotlight shapes tool output, or use `task.agentSpotlightOverrides` to enable or disable Spotlight by exact subagent name ([#24102](https://github.com/can1357/oh-my-pi/pull/24102) by [@alphastorm](https://github.com/alphastorm), [#23691](https://github.com/can1357/oh-my-pi/issues/23691), [#24103](https://github.com/can1357/oh-my-pi/pull/24103) by [@alphastorm](https://github.com/alphastorm)).
-- When an update changes the default for a setting you explicitly configured, omp prompts once to keep your value or try the new default, and explains the change.
-- Use `/dose` with Muse Glimmer 1.5 on Stencil Cloud to apply, scale, or mix presets or adjust individual neurons. Use `/dose off` to disable the adjustments.
+- When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- `/dose` changes how Muse Glimmer 1.5 on Stencil Cloud behaves by pushing single neurons: pick a preset (`/dose cheese`), scale or mix them (`/dose french*0.5 caps`), or name neurons yourself (`/dose L43N1087+0.2 L46N9231-0.2`). `/dose off` stops.
 
 ### Changed
 
-- Click the first line of a mid-turn aside to fold it and see whether the request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron.
-- With `steeringTarget: aside`, press Enter twice quickly to send a message directly to the running agent instead of opening an aside.
-- When server compaction is unavailable, automatic compaction now prefers a background handoff that reuses the prompt cache and falls back to the next method if the handoff fails. To restore the old priority, put `snapcompact` before `handoff` in `compaction.methodOrder`.
+- Reverted the default `steeringTarget` setting to `steer`, so messages sent while the agent works go straight into the running task again; set `steeringTarget: aside` to keep side answers.
+- With `steeringTarget: aside`, messages you send in the first 20 seconds of a run now steer the agent directly, so you can quickly follow up on a prompt; later ones are answered as asides. Change the delay with `aside.armDelayMs` (`0` turns it off).
+- A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
+- Automatic compaction now prefers a handoff over snapcompact when server compaction is unavailable. The handoff reuses the warm prompt cache and is prepared in the background, so the session keeps running. To keep the old order, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
 ### Fixed
 
@@ -72,23 +65,32 @@
 - Printing a `commit` draft in eval shows only its summary, without the receipt of the last `take()` or `commit()` ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm)).
 - `d.commit(subject, amend=True)` in eval now rewords HEAD when nothing is selected; while changes await review it also needs `allow_empty=True` ([#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 - A bash call that runs while another is still busy now says that later calls' `wait`, `jobs` and `%N` cannot see the background jobs it leaves running ([#24101](https://github.com/can1357/oh-my-pi/pull/24101) by [@alphastorm](https://github.com/alphastorm)).
+- A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
+- Anthropic classifier-refusal fallbacks now redeem prompt-cache credit tokens on fallback models and mask fallback-credit tokens in saved refusal records, reports, and raw SSE logs ([#23809](https://github.com/can1357/oh-my-pi/pull/23809) by [@eggpeat](https://github.com/eggpeat))
 
-### Changed
+## [19.8.13] - 2026-12-24
 
-- Reverted the default `steeringTarget` setting to `steer`, so messages sent while the agent works go straight into the running task again; set `steeringTarget: aside` to keep side answers.
-- With `steeringTarget: aside`, messages you send in the first 20 seconds of a run now steer the agent directly, so you can quickly follow up on a prompt; later ones are answered as asides. Change the delay with `aside.armDelayMs` (`0` turns it off).
-- A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
-- Automatic compaction now prefers a handoff over snapcompact when server compaction is unavailable. The handoff reuses the warm prompt cache and is prepared in the background, so the session keeps running. To keep the old order, put `snapcompact` before `handoff` in `compaction.methodOrder`.
+### Breaking Changes
+
+- Import `splitPathAndSel`, `splitInternalUrlSel`, `InternalUrlSelectorSpec`, `LINE_RANGE_CHUNK_SOURCE`, and `splitUrlScheme` from `@oh-my-pi/pi-utils` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+- Eval tool results now use `isError` instead of `hasError`. Update checks in your cells and tools; in Python, `result.isError` is `False` on success ([#24099](https://github.com/can1357/oh-my-pi/pull/24099) by [@alphastorm](https://github.com/alphastorm)).
 
 ### Added
 
-- When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
-- `/dose` changes how Muse Glimmer 1.5 on Stencil Cloud behaves by pushing single neurons: pick a preset (`/dose cheese`), scale or mix them (`/dose french*0.5 caps`), or name neurons yourself (`/dose L43N1087+0.2 L46N9231-0.2`). `/dose off` stops.
+- Configure Spotlight separately for file search and subagents. Set `spotlight.experiment.find` to `false` to keep judge-based file ranking in `find` while Spotlight shapes tool output, or use `task.agentSpotlightOverrides` to enable or disable Spotlight by exact subagent name ([#24102](https://github.com/can1357/oh-my-pi/pull/24102) by [@alphastorm](https://github.com/alphastorm), [#23691](https://github.com/can1357/oh-my-pi/issues/23691), [#24103](https://github.com/can1357/oh-my-pi/pull/24103) by [@alphastorm](https://github.com/alphastorm)).
+- When an update changes the default for a setting you explicitly configured, omp prompts once to keep your value or try the new default, and explains the change.
+- Use `/dose` with Muse Glimmer 1.5 on Stencil Cloud to apply, scale, or mix presets or adjust individual neurons. Use `/dose off` to disable the adjustments.
+
+### Changed
+
+- Click the first line of a mid-turn aside to fold it and see whether the request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron.
+- With `steeringTarget: aside`, press Enter twice quickly to send a message directly to the running agent instead of opening an aside.
+- When server compaction is unavailable, automatic compaction now prefers a background handoff that reuses the prompt cache and falls back to the next method if the handoff fails. To restore the old priority, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
 ### Fixed
 
-- A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
-- Anthropic classifier-refusal fallbacks now redeem prompt-cache credit tokens on fallback models and mask fallback-credit tokens in saved refusal records, reports, and raw SSE logs ([#23809](https://github.com/can1357/oh-my-pi/pull/23809) by [@eggpeat](https://github.com/eggpeat))
+### Fixed
+
 - Compaction and stale-read cleanup now distinguish literal filenames such as `notes:-60` from line selections on `notes` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
 - List prices covered by a plan now display with a correctly positioned strikethrough in the model picker, `/models`, and model mentions.
 - `commit.draft()` uses less memory when a large file has been edited and committed repeatedly, and now includes changes made by LSP renames and code actions ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203), [#23670](https://github.com/can1357/oh-my-pi/issues/23670)).
