@@ -60,6 +60,7 @@
 ### Fixed
 
 - The agent no longer loses your answers to `ask` forms after `/shake` or automatic shake and Spotlight compaction, which could make it ask the same questions again ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+- Fixed `isolated: true` task spawns aborting when a nested repository under the working directory fails to open or inspect (for example, `git open: Alternates form a cycle` or missing `.git/objects`); that nested repository is now skipped with a warning while healthy repositories are still isolated, and size-limit, cancellation, and non-VCS errors still propagate ([#24566](https://github.com/can1357/oh-my-pi/pull/24566) by [@Komzpa](https://github.com/Komzpa)).
 
 ## [19.8.14] - 2026-12-24
 

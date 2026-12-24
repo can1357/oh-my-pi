@@ -205,6 +205,47 @@ describe("worktree isolation helpers", () => {
 		}
 	});
 
+	it("skips corrupt nested repos that fail to open while capturing healthy nested repos", async () => {
+		const repo = await createGitRepo({ "README.md": "hi\n" });
+
+		const missingObjects = path.join(repo, "broken-missing-objects");
+		await fs.mkdir(missingObjects);
+		await initRepo(missingObjects);
+		await fs.rm(path.join(missingObjects, ".git", "objects"), { recursive: true, force: true });
+
+		const cycle = path.join(repo, "broken-alternates-cycle");
+		await fs.mkdir(cycle);
+		await initRepo(cycle);
+		await Bun.write(
+			path.join(cycle, ".git", "objects", "info", "alternates"),
+			`${path.join(cycle, ".git", "objects")}\n`,
+		);
+
+		const healthy = path.join(repo, "healthy");
+		await fs.mkdir(healthy);
+		await initRepo(healthy);
+		await commitFiles(healthy, { "nested.txt": "ok\n" }, "init nested");
+		const healthyHead = await runGit(healthy, ["rev-parse", "HEAD"]);
+
+		const baseline = await captureBaseline(repo);
+		expect(baseline.root.headCommit).not.toBe("");
+		expect(baseline.nested.map(entry => entry.relativePath)).toEqual(["healthy"]);
+		expect(baseline.nested[0]?.baseline.headCommit).toBe(healthyHead);
+	});
+
+	it("propagates IsolationBaselineTooLargeError from a nested repo", async () => {
+		const repo = await createGitRepo({ "README.md": "hi\n" });
+		const oversized = path.join(repo, "oversized");
+		await fs.mkdir(oversized);
+		await initRepo(oversized);
+		await commitFiles(oversized, { "README.md": "ok\n" }, "init nested");
+		await writeFiles(oversized, { "big.txt": "x".repeat(64) });
+
+		const error = await captureBaseline(repo, 16).catch((err: unknown) => err);
+		expect(error).toBeInstanceOf(IsolationBaselineTooLargeError);
+		expect(error).toMatchObject({ repoRoot: oversized, budgetBytes: 16 });
+	});
+
 	// One fixture repo with an immutable mergeable task branch, shared across tests.
 	describe("git-backed worktree helpers", () => {
 		const TASK_BRANCH = "task/merge-staged";
