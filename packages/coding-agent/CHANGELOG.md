@@ -18,8 +18,8 @@
 
 ### Fixed
 
-- Reading an MKV, a video link or a `clip.mp4:start-end` part with `--no-session` shows its frames instead of failing
-- A video left out of a request for its size now says so to the model, which got only a preview image before
+- Reading an MKV, a video link or a `clip.mp4:start-end` part with `--no-session` shows its frames instead of failing ([#24265](https://github.com/can1357/oh-my-pi/pull/24265) by [@camjac251](https://github.com/camjac251))
+- A video left out of a request for its size now says so to the model, which got only a preview image before ([#24265](https://github.com/can1357/oh-my-pi/pull/24265) by [@camjac251](https://github.com/camjac251))
 
 ## [19.8.14] - 2026-12-24
 
