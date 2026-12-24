@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- URL schemes can now use `selectorStart` to keep a prefix such as `show/HEAD:` out of read selector parsing ([#24050](https://github.com/can1357/oh-my-pi/pull/24050) by [@wufei-png](https://github.com/wufei-png)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

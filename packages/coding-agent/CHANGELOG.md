@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `git://show` now reads files and directories named like selectors, such as `raw`, `1`, and `img`, at the repository root ([#24050](https://github.com/can1357/oh-my-pi/pull/24050) by [@wufei-png](https://github.com/wufei-png)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
