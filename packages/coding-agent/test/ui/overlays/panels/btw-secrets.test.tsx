@@ -179,7 +179,7 @@ describe("secret placeholders in /btw", () => {
 	});
 
 	it("are masked when this session cannot name them", () => {
-		const shown = answered("Use $$STAGING_7KQ4M2XZ:M$$ now.");
+		const shown = answered("Use $$STAGING_7KQ4M2XZ9ABC:M$$ now.");
 		expect(shown.native).not.toContain("STAGING");
 		expect(shown.terminal).not.toMatch(/STAGING|7KQ4M2XZ/);
 		expect(shown.terminal).toContain("now.");
