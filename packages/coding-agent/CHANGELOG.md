@@ -15,6 +15,10 @@
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- Entering `/vibe` with a checkpoint still open no longer makes the agent reply over and over that it cannot run `rewind` ([#23720](https://github.com/can1357/oh-my-pi/issues/23720)) ([#24077](https://github.com/can1357/oh-my-pi/pull/24077) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
