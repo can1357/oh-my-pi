@@ -13,6 +13,7 @@ import gitlabDescription from "../prompts/tools/gitlab.md" with { type: "text" }
 import { gitlab } from "../utils/gitlab";
 import { forgeFileContentResult } from "./forge-file-result";
 import { normalizeOptionalString } from "./gh-common";
+import { openedPaths } from "./opened-paths";
 import * as ci from "./gl-ci";
 import {
 	buildGlTextResult,
@@ -122,10 +123,15 @@ export class GitlabTool implements AgentTool<typeof gitlabSchema, GlToolDetails>
 
 	constructor(private readonly session: ToolSession) {}
 
-	/** A file of the remote repository, so a local link of that name is not followed. */
+	/**
+	 * A file of the remote repository, so a local link of that name is not followed; for `ci_lint` the local file that
+	 * `glab` reads.
+	 */
 	openedPaths(args: unknown): readonly string[] | undefined {
-		const { path } = args as Partial<GitlabInput>;
-		return typeof path === "string" ? [path] : undefined;
+		const { op, path } = args as Partial<GitlabInput>;
+		if (op === "ci_lint") return openedPaths([normalizeOptionalString(path) ?? ".gitlab-ci.yml"], this.session);
+		const file = normalizeOptionalString(path)?.replace(/\/+$/, "");
+		return path && file ? [path, file] : undefined;
 	}
 
 	readonly waitsFor = () => undefined;

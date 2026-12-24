@@ -10,6 +10,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, pathIsWithinLexical, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
+import type { NameLookup } from "../export/ttsr-scope";
 import { InternalUrlRouter } from "../internal-urls";
 import type { ResolveContext } from "../internal-urls/types";
 import { findsTargets, type FoundTarget } from "../tools/earlier-calls";
@@ -22,6 +23,8 @@ export type TtsrTool = Pick<
 > & {
 	/** Every path the call could open, for gates only: it looks at the disk. */
 	openedPaths?(args: unknown): readonly string[] | undefined;
+	/** The files the call opens in place of paths that do not exist, for gates only: none is looked for yet. */
+	nameLookups?(args: unknown, signal: AbortSignal): NameLookup[];
 };
 
 type MatcherEntries = readonly { path: string; digest: string }[];
@@ -252,6 +255,15 @@ export class TtsrToolInspector {
 		const content = JSON.stringify(judgmentArgs);
 		const subject = `\`${toolCall.name}\` call`;
 		return outputs.map(output => ({ output, judged: { content, context: output.context, subject } }));
+	}
+
+	/** The lookups of the files a call of `tool` opens in place of missing ones, under every name globs match them by. */
+	nameLookups(tool: TtsrTool, args: unknown, signal: AbortSignal): NameLookup[] {
+		const lookups = tool.nameLookups?.(args, signal) ?? [];
+		return lookups.map(lookup => ({
+			...lookup,
+			load: async () => (await lookup.load())?.flatMap(name => this.#normalizePathCandidates(name, true)),
+		}));
 	}
 
 	/**

@@ -8,7 +8,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { resolveSpeechCandidates, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
+import { resolveToCwd } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
+import { resolveSpeechCandidates, ttsFiles, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 
 function requireModel(provider: GeneratedProvider, id: string): Model {
@@ -241,4 +242,21 @@ describe("configured gateway speech models", () => {
 		expect(result.isError).toBe(true);
 		expect(exists("voice.wav")).toBe(false);
 	});
+});
+
+test("ttsFiles names the file every backend writes", async () => {
+	await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+	mockLocalSynthesis();
+	const names = ["a.mp3", "b.wav", "c.flac", "d", "e.MP3", "f.x/g.mp3", `file://${tempDir}/h.mp3`];
+	fs.mkdirSync(path.join(tempDir, "f.x"));
+	for (const role of ["local/phonon-31m", "xai/grok-tts"]) {
+		for (const output_path of names) {
+			const written = spyOn(Bun, "write");
+			const { result } = await speak(pinned(role), { text: "x", output_path });
+			const file = String(written.mock.lastCall?.[0]);
+			written.mockRestore();
+			expect([output_path, result.isError ?? false]).toEqual([output_path, false]);
+			expect(ttsFiles({ output_path }, tempDir).map(name => resolveToCwd(name, tempDir))).toContain(file);
+		}
+	}
 });

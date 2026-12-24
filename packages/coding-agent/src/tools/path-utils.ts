@@ -456,7 +456,10 @@ export interface PathSpellings {
 export function spellingsOf(file: string, cache: Map<string, PathSpellings>): PathSpellings {
 	const known = cache.get(file);
 	if (known) return known;
-	const plain = path.normalize(file);
+	const normalized = path.normalize(file);
+	// A lookup of `link/` follows the link instead of finding it.
+	const slashed = normalized.endsWith(path.sep) && normalized !== path.parse(normalized).root;
+	const plain = slashed ? normalized.slice(0, -1) : normalized;
 	if (plain !== file) {
 		const spellings = parentSpellings(file, spellingsOf(plain, cache), cache);
 		cache.set(file, spellings);
@@ -1544,7 +1547,7 @@ async function findUniqueWorkspaceSuffixWithGlob(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	globImpl: typeof glob,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	const normalized = rawPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 	if (!normalized) return null;
 
@@ -1564,7 +1567,7 @@ async function findUniqueWorkspaceSuffixWithGlob(
 		matches = result.matches.map(match => match.path);
 	} catch {
 		if (signal?.aborted) throw new ToolAbortError();
-		return null;
+		return undefined;
 	}
 
 	if (matches.length !== 1) return null;
@@ -1576,13 +1579,13 @@ async function findUniqueWorkspaceSuffixWithGlob(
 
 /**
  * Find a unique workspace entry whose trailing path matches a missing authored path.
- * Returns `null` for no match, ambiguity, timeout, or scan failure.
+ * Returns `null` for no match or ambiguity, `undefined` when the search timed out or failed.
  */
 export async function findUniqueWorkspaceSuffix(
 	rawPath: string,
 	cwd: string,
 	signal?: AbortSignal,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	return findUniqueWorkspaceSuffixWithGlob(rawPath, cwd, signal, glob);
 }
 
@@ -1592,7 +1595,7 @@ export async function findUniqueWorkspaceSuffixWithGlobForTest(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	globImpl: typeof glob,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	return findUniqueWorkspaceSuffixWithGlob(rawPath, cwd, signal, globImpl);
 }
 

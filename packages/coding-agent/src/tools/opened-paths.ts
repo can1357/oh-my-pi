@@ -83,24 +83,21 @@ function fileBehindUrl(url: string, session: ToolSession): string | undefined {
 	}
 }
 
-/**
- * Every path a tool could open for the path arguments `entries`: each entry and each part of a flattened path list,
- * without its selector, `?q=` query, and archive member or database row, and the file a link among them leads to. An
- * existing file is never read as a list or a selector, as in the tools; otherwise all readings count, since which one
- * a tool takes depends on the files that exist when it runs. `undefined` when there are no entries.
- *
- * `moved` is for paths the tool moves instead of opening: only the links of their directories are followed, since moving
- * a link leaves the file it leads to alone.
- */
-export function openedPaths(
-	entries: readonly string[],
-	session: ToolSession,
-	{ moved = false }: { moved?: boolean } = {},
-): string[] | undefined {
+/** The names of {@link openedPaths}, before links are followed. */
+interface EntryNames {
+	names: Set<string>;
+	/** Those of local files. */
+	local: Set<string>;
+	/** Those of entries that no reading finds a local file for. */
+	missing: Set<string>;
+}
+
+function entryNames(entries: readonly string[], session: ToolSession): EntryNames {
 	const { cwd } = session;
 	const router = InternalUrlRouter.instance();
 	const names = new Set<string>();
 	const local = new Set<string>();
+	const missing = new Set<string>();
 	const seen = new Set<string>();
 	const pending = [...entries];
 	const addLocal = (name: string) => {
@@ -125,29 +122,58 @@ export function openedPaths(
 		}
 		const add = isUrl ? (name: string) => names.add(name) : addLocal;
 		const file = internal ? router.split(target).path : splitPathAndSel(target).path;
-		add(file);
-		add(target);
 		const behind = internal ? fileBehindUrl(file, session) : undefined;
 		if (behind !== undefined) addLocal(behind);
+		const readings = new Set([file, target]);
 		// An archive member, a database row and a view of a file follow its name after a `:`.
 		const pathStart = spelledUrl ? target.indexOf("/", target.indexOf("://") + 3) : 0;
 		if (pathStart >= 0) {
 			let colon = target.indexOf(":", pathStart + 1);
 			for (let count = 0; colon >= 0 && count < MAX_COLONS; count++) {
-				add(target.slice(0, colon));
+				readings.add(target.slice(0, colon));
 				colon = target.indexOf(":", colon + 1);
 			}
 		}
+
+		for (const name of readings) add(name);
 
 		if (!isUrl && file !== target && existsLiterally(file, cwd)) continue;
 		const query = target.indexOf("?");
 		const queried = query > 0 ? target.slice(0, query) : undefined;
 		if (queried !== undefined) pending.push(queried);
+		// A `file://` URL has its turn as the path it holds.
+		if (!isUrl && !spelledUrl && ![...readings, queried ?? target].some(name => existsLiterally(name, cwd))) {
+			for (const name of readings) missing.add(name);
+		}
 		pending.push(...splitTopLevelDelimitedPath(target, "semicolon"), ...splitTopLevelSemicolons(target));
 		// The rest of an internal URL or of an existing file's query is its own text, except after a `;`.
 		if (internal || (queried !== undefined && existsLiterally(splitPathAndSel(queried).path, cwd))) continue;
 		for (const separator of LOCAL_LIST_SEPARATORS) pending.push(...splitTopLevelDelimitedPath(target, separator));
 	}
+	return { names, local, missing };
+}
+
+/** The local names `entries` can have, see {@link openedPaths}, of the entries that no file exists for. */
+export function missingNames(entries: readonly string[], session: ToolSession): string[] {
+	return Array.from(entryNames(entries, session).missing);
+}
+
+/**
+ * Every path a tool could open for the path arguments `entries`: each entry and each part of a flattened path list,
+ * without its selector, `?q=` query, and archive member or database row, and the file a link among them leads to. An
+ * existing file is never read as a list or a selector, as in the tools; otherwise all readings count, since which one
+ * a tool takes depends on the files that exist when it runs. `undefined` when there are no entries.
+ *
+ * `moved` is for paths the tool moves instead of opening: only the links of their directories are followed, since moving
+ * a link leaves the file it leads to alone.
+ */
+export function openedPaths(
+	entries: readonly string[],
+	session: ToolSession,
+	{ moved = false }: { moved?: boolean } = {},
+): string[] | undefined {
+	const { cwd } = session;
+	const { names, local } = entryNames(entries, session);
 	const links = new Map<string, PathSpellings>();
 	for (const name of local) {
 		for (const file of linkedFiles(name, cwd, links, moved)) names.add(file);

@@ -31,6 +31,7 @@ import {
 	type TtsrMatchContext,
 	type TtsrOutput,
 } from "../export/ttsr";
+import type { NameLookup } from "../export/ttsr-scope";
 import { gateTimeoutMs } from "../export/ttsr-settings";
 import ttsrGateRefusedTemplate from "../prompts/system/ttsr-gate-refused.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
@@ -810,11 +811,12 @@ export class TtsrCoordinator {
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 		const urlContext = this.#host.urlContext?.();
 		const inspector = this.#inspector.forGate(urlContext);
+		const recovered = inspector.nameLookups(tool, toolCall.arguments, deadline);
 		const verdicts = await Promise.all(
 			inspector
 				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
 				.flatMap(output => inspector.withTargets(output, targets, call.sanitizeText))
-				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases, urlContext)),
+				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases, urlContext, recovered)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
 		// between still rejects.
@@ -841,7 +843,8 @@ export class TtsrCoordinator {
 	 * Undefined when no gate rule covers `output`; else the first gate rule that refuses it, or no rule
 	 * when every one allows it. Rules whose `astCondition` or file names must be found first are judged apart
 	 * from the others, so waiting for a grammar download never uses up the others' time; one still undecided
-	 * at `deadline` is left to its `onJudgeError`. Tool scopes also match `toolAliases`.
+	 * at `deadline` is left to its `onJudgeError`. Tool scopes also match `toolAliases`; `recovered` looks up the files
+	 * the call opens in place of missing ones.
 	 */
 	async #gateOutput(
 		manager: TtsrManager,
@@ -850,11 +853,13 @@ export class TtsrCoordinator {
 		deadline: AbortSignal,
 		toolAliases: readonly string[] | undefined,
 		urlContext: ResolveContext | undefined,
+		recovered: readonly NameLookup[],
 	): Promise<OutputVerdict | undefined> {
-		const lookups = InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], {
+		const urls = InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], {
 			...urlContext,
 			signal: deadline,
 		});
+		const lookups = [...urls, ...recovered];
 		const ready: GateCandidate[] = [];
 		const waiting: GateCandidate[] = [];
 		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases, lookups)) {

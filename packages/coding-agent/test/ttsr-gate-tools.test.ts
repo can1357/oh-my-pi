@@ -18,13 +18,14 @@ import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding
 import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { WorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
+import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type GatedCall,
 	TtsrCoordinator,
 	type TtsrCoordinatorHost,
 } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
-import { BUILTIN_TOOLS, createTools, HIDDEN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
+import { BUILTIN_TOOLS, createTools, HIDDEN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
@@ -35,10 +36,12 @@ import { GithubTool } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { GitlabTool } from "@oh-my-pi/pi-coding-agent/tools/gl";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { createVibeTools } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { ManageSkillTool } from "@oh-my-pi/pi-coding-agent/tools/manage-skill";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { SecurityCoordinator } from "@oh-my-pi/pi-coding-agent/security/coordinator";
 import { SecurityScanTool } from "@oh-my-pi/pi-coding-agent/tools/security-scan";
 import { type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -221,6 +224,103 @@ describe("a gate on the files a built-in tool names", () => {
 		}
 	});
 
+	it("[gate-179] covers a github or gitlab file by its name without a line range", async () => {
+		const read: string[] = [];
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
+			const file = decodeURIComponent(args.find(arg => arg.includes("/contents/"))!.split("/contents/")[1]);
+			read.push(file);
+			const content = Buffer.from("x\ny\nz\n").toString("base64");
+			return { type: "file", name: "a", path: file, sha: "1", size: 6, encoding: "base64", content } as never;
+		});
+		const github_ = new GithubTool(session()) as unknown as AgentTool;
+		for (const end of ["", ":1-2", ":2-", ":-1", "/", "/:1-2", " "]) {
+			const args = { op: "file_read", repo: "a/b", path: `${SECRET}${end}` };
+			await github_.execute("call-1", args);
+			expect([end, read.pop()]).toEqual([end, SECRET]);
+			expect([end, await refuses(github_, args, { globs: [`src/secret/*${EXT}`] })]).toEqual([end, true]);
+			expect([end, await refuses(github_, args, { globs: ["src/open/**"] })]).toEqual([end, false]);
+		}
+		// The whole path is tried as a literal name when the file without the range is missing.
+		expect(await refuses(github_, { op: "file_read", path: "notes:1-2" }, { globs: ["notes:1-2"] })).toBe(true);
+		const gitlab_ = new GitlabTool(session()) as unknown as AgentTool;
+		expect(await refuses(gitlab_, { op: "file_read", path: `${SECRET}/ ` }, { globs: [`**/*${EXT}`] })).toBe(true);
+	});
+
+	it("[gate-180] covers the local file a gitlab ci_lint checks", async () => {
+		await fs.symlink(SECRET, path.join(cwd, ".gitlab-ci.yml"));
+		const tool = new GitlabTool(session()) as unknown as AgentTool;
+		expect(await refuses(tool, { op: "ci_lint" })).toBe(true);
+		expect(await refuses(tool, { op: "ci_lint", path: ".gitlab-ci.yml" })).toBe(true);
+		expect(await refuses(tool, { op: "ci_lint", path: OPEN })).toBe(false);
+	});
+
+	it("[gate-181] covers a read of a missing path by the file it is recovered to", async () => {
+		const artifacts = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-plan-")));
+		try {
+			await Bun.write(path.join(artifacts, "local/plan.md"), "the plan");
+			await fs.symlink("src/secret", path.join(cwd, "linked"));
+			const read = new ReadTool(
+				toolSession(cwd, {
+					settings: Settings.isolated(),
+					getArtifactsDir: () => artifacts,
+					getPlanReferencePath: () => "local://plan.md",
+				}),
+			);
+			const tool = read as unknown as AgentTool;
+			const plan = `${artifacts}/**`;
+			for (const [file, text, covered, glob] of [
+				[`secret/a${EXT}`, "target", true, "src/secret/**"],
+				[`secret/a${EXT}:1-1`, "target", true, "src/secret/**"],
+				[`${OPEN};secret/a${EXT}:1`, "target", true, `src/secret/a${EXT}`],
+				[`open/a${EXT}`, "target", false, "src/secret/**"],
+				["plan.md", "the plan", true, plan],
+			] as const) {
+				const { content } = await read.execute("call-1", { path: file });
+				expect(JSON.stringify(content)).toContain(text);
+				expect([file, await refuses(tool, { path: file }, { globs: [glob] })]).toEqual([file, covered]);
+			}
+			// An existing file is opened as it is: nothing is searched for.
+			expect(await refuses(tool, { path: OPEN }, { globs: ["src/secret/**"] })).toBe(false);
+		} finally {
+			await fs.rm(artifacts, { recursive: true, force: true });
+		}
+	});
+
+	it("[gate-182] covers the paths of a security scan as it resolves them", async () => {
+		await Bun.$`git init -q ${cwd}`.quiet();
+		const settings = Settings.isolated({ "security.enabled": true });
+		const scan = new SecurityScanTool(
+			toolSession(path.join(cwd, "src"), {
+				settings,
+				modelRegistry: {} as ModelRegistry,
+				authStorage: {} as NonNullable<ToolSession["authStorage"]>,
+			}),
+		);
+		const tool = scan as unknown as AgentTool;
+		const preflight = (args: Record<string, unknown>) => ({ action: "preflight", ...args });
+		for (const [args, covered] of [
+			[{ include_paths: ["src/secret"] }, true],
+			[{ include_paths: ["src\\secret"] }, true],
+			[{ include_paths: ["secret"] }, false],
+			[{ knowledge_base_paths: [SECRET] }, true],
+			[{ knowledge_base_paths: [OPEN] }, false],
+		] as const) {
+			const globs = ["src/secret{,/**}"];
+			expect([args, await refuses(tool, preflight(args), { globs })]).toEqual([args, covered]);
+		}
+		const planned = vi
+			.spyOn(SecurityCoordinator.prototype, "preflight")
+			.mockResolvedValue({ id: "p", fingerprint: "f" } as never);
+		for (const [root, dir] of [
+			["out", path.join(cwd, "src/out")],
+			["~/omp-scan-out", path.join(os.homedir(), "omp-scan-out")],
+		]) {
+			await scan.execute("call-1", preflight({ output_root: root }) as never);
+			expect(planned.mock.lastCall?.[0]?.outputRoot).toBe(dir);
+			expect(scan.openedPaths(preflight({ output_root: root }))).toContain(dir);
+		}
+	});
+
 	it("[gate-122] does not rule out a file an lsp call moves by its text", async () => {
 		const fields = { condition: ["SECRET_TEXT"] };
 		expect(await refuses(lsp(), { action: "rename_file", file: SECRET, new_name: "src/moved.ts" }, fields)).toBe(
@@ -352,6 +452,25 @@ describe("in a session", () => {
 		expect(await refuses(tts, { text: "x", output_path: "src/open/a.mp3" })).toBe(false);
 	});
 
+	it("[gate-178] covers a tts call by the file of each codec it can write", async () => {
+		await using kit = new LeanSessionKit("ttsr-gate-tools-");
+		const live = await kit.start({ cwd, settings: Settings.isolated({ "speechgen.enabled": true }) });
+		const tts = live.getToolByName("tts")!;
+		await fs.symlink("src/secret/new.wav", path.join(cwd, "out.wav"));
+		const covers = (file: string, glob: string) => refuses(tts, { text: "x", output_path: file }, { globs: [glob] });
+		for (const [file, glob, covered] of [
+			["src/a.mp3", "src/a.wav", true],
+			["src/a.wav", "src/a.mp3", true],
+			["src/a.flac", "src/a.wav", true],
+			["src/a", "src/a.mp3", true],
+			[fileToUri(path.join(cwd, "src/a.mp3")), "src/a.wav", true],
+			["out.mp3", "src/secret/**", true],
+			["src/a.mp3", "src/b.wav", false],
+		] as const) {
+			expect([file, glob, await covers(file, glob)]).toEqual([file, glob, covered]);
+		}
+	});
+
 	it("[gate-173] covers a tts call by the missing file a link leads to, which it creates", async () => {
 		await using kit = new LeanSessionKit("ttsr-gate-tools-");
 		const live = await kit.start({ cwd, settings: Settings.isolated({ "speechgen.enabled": true }) });
@@ -391,7 +510,14 @@ describe("in a session", () => {
 		for (const [link, to] of Object.entries(links)) await fs.symlink(to, path.join(cwd, link));
 		for (const name of [mcp.name, "custom_open", "ext_open"]) {
 			const tool = live.getToolByName(name)!;
-			for (const file of ["there.txt", "new.txt", path.join(cwd, "new.txt")]) {
+			for (const file of [
+				"there.txt",
+				"new.txt",
+				path.join(cwd, "new.txt"),
+				"there.txt/",
+				"new.txt/",
+				"new.txt//",
+			]) {
 				expect([name, file, await refuses(tool, { path: file })]).toEqual([name, file, true]);
 				expect([name, file, await refuses(tool, { paths: [OPEN, file] })]).toEqual([name, file, true]);
 			}
