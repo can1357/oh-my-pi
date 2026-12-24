@@ -8624,33 +8624,43 @@ export class SessionMaintenance {
 			// even though the post-prune history is already inside the recovery band.
 			const contextWindow = this.#model?.contextWindow ?? 0;
 			const compactionSettings = this.#compactionSettings;
-			const isOverThreshold = (): boolean => {
-				if (contextWindow <= 0) return false;
+			let stillOverThreshold = false;
+			if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {
 					const correctedTokens = Math.max(0, triggerContextTokens - result.tokensFreed);
 					const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 					const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
-					return correctedTokens > recoveryBand;
-				}
-				const postShakeTokens = this.#host.getContextUsage({ contextWindow })?.tokens ?? 0;
-				return shouldCompact(postShakeTokens, contextWindow, compactionSettings);
-			};
-			const needsMore = () => (reason === "overflow" && !reclaimed) || stillOverThreshold;
-			let stillOverThreshold = isOverThreshold();
-			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
-			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
-			if (lastMethod && reason !== "idle" && !spotlightFailed && needsMore()) {
-				// Nothing else is left to try, so the newest user message gives up its large blocks. After another
-				// method the dead-end rescue does the same.
-				const more = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
-				if (countShakenItems(more) > 0) {
-					reclaimed = true;
-					result = { ...result, tokensFreed: result.tokensFreed + more.tokensFreed };
-					stillOverThreshold = isOverThreshold();
+					stillOverThreshold = correctedTokens > recoveryBand;
+				} else {
+					const postShakeTokens = this.#host.getContextUsage({ contextWindow })?.tokens ?? 0;
+					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
 			}
+			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
+			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
+			if (
+				lastMethod &&
+				willRetry &&
+				!spotlightFailed &&
+				((reason === "overflow" && !reclaimed) || stillOverThreshold)
+			) {
+				// No method is left, so what counts is whether the retry fits the window. When it does not, the newest
+				// user message gives up its large blocks. After another method the dead-end rescue does the same.
+				if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
+				if (!reclaimed || !this.#compactionCreatedRetryFit()) {
+					const rescued = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
+					if (countShakenItems(rescued) > 0) {
+						reclaimed = true;
+						result = { ...result, tokensFreed: result.tokensFreed + rescued.tokensFreed };
+						this.#host.rebaseAfterCompaction();
+					}
+				}
+				stillOverThreshold = !this.#compactionCreatedRetryFit();
+			}
 			const shouldFallBack =
-				spotlightFailed || (reason === "idle" && !reclaimed) || (reason !== "idle" && needsMore());
+				spotlightFailed ||
+				(reason === "idle" && !reclaimed) ||
+				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
 			if (shouldFallBack) {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)

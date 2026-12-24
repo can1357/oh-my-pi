@@ -1233,8 +1233,10 @@ describe("AgentSession shake", () => {
 			endTurn();
 			await session.waitForIdle();
 
-			const shakes = shakeSpy.mock.calls.filter(([, options]) => options?.config !== RESCUE_SHAKE_CONFIG);
-			expect(shakes.map(([, options]) => options?.useSpotlight)).toEqual([true, false]);
+			// The fallback's dead-end rescue shakes once more, without a Spotlight choice.
+			expect(shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight)).toEqual(
+				fallsBack ? [true, false, undefined] : [true, false],
+			);
 			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
 		});
 

@@ -714,6 +714,43 @@ describe("AgentSession auto-compaction progress guard", () => {
 		expect(kept).not.toContain("pasted log line");
 	});
 
+	it("keeps a fitting paste in the newest message when shake alone cannot reach a low threshold", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionThresholdTokens.set(session.settings, 20_000);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = false;
+		spyLoop();
+		const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
+		sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
+
+		await endTurn(
+			assistant({ content: [{ type: "text", text: "Found it." }], stopReason: "stop", usage: usage(60_000) }),
+			{
+				persist: true,
+			},
+		);
+
+		expect(JSON.stringify(sessionManager.buildSessionContext().messages)).toContain("pasted log line");
+	});
+
+	it("retries an overflow that shake alone brings back inside the window but not below a low threshold", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionThresholdTokens.set(session.settings, 5_000);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = false;
+		const { resume } = spyLoop();
+		const paste = `\`\`\`\n${"pasted log line\n".repeat(60_000)}\`\`\``;
+		const typed = "Please keep every one of these typed words. ".repeat(3_000);
+		sessionManager.appendMessage({ role: "user", content: `${typed}\n${paste}`, timestamp: Date.now() });
+
+		await endTurn(overflow(), { persist: true });
+
+		expect(resume).toHaveBeenCalledTimes(1);
+		const kept = JSON.stringify(sessionManager.buildSessionContext().messages);
+		expect(kept).toContain("Please keep every one of these typed words.");
+		expect(kept).not.toContain("pasted log line");
+	});
+
 	it("durably caps repeated empty length-stop recovery across restart (#10594)", async () => {
 		// An empty zero-token `length` turn with no handoff document re-entered
 		// shake-retry ~once/second and persisted hundreds of empty turns.
