@@ -8,6 +8,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRender, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import type {
 	ExtensionCustomFactory,
@@ -96,6 +97,7 @@ function createContext(
 		branch?: SessionMessageEntry[];
 		cwd?: string;
 		customKeys?: readonly string[];
+		inspectPicker?: (term: TestTerminal) => void;
 		customResult?: unknown;
 		inputResult?: string;
 		editorResult?: string;
@@ -126,6 +128,7 @@ function createContext(
 		}
 		const term = mountView(output);
 		try {
+			options.inspectPicker?.(term);
 			for (const key of options.customKeys ?? [ENTER]) feed(term, key);
 		} finally {
 			term.dispose();
@@ -429,6 +432,24 @@ describe("/annotate contracts", () => {
 		);
 		expect(prompt).not.toContain("The latest assistant reply body");
 		expect(prompt).toContain("your last reply");
+	});
+
+	it.each([true, false])("respects request warnings in the session picker (%s)", async enabled => {
+		const settings = Settings.isolated({ "display.showRequestWarnings": enabled });
+		const assistant = assistantEntry("reply", "Slow reply");
+		if (assistant.message.role !== "assistant") throw new Error("Expected assistant reply");
+		assistant.message.ttft = 70_000;
+		const { ctx } = createContext({
+			branch: [userEntry("user", "go"), assistant],
+			inspectPicker(term) {
+				term.render();
+				const screen = term.screen().join("\n");
+				expect(screen).toContain("Slow reply");
+				expect(screen.includes("first token after")).toBe(enabled);
+			},
+			customKeys: ["\x1b"],
+		});
+		await withActiveSettings(settings, () => runAnnotateCommand(API, "session", ctx));
 	});
 
 	it("uses the native selector for a whole session message and preserves its entry without a block", async () => {

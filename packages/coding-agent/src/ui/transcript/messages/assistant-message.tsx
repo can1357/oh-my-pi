@@ -158,6 +158,7 @@ export interface AssistantMessageModel {
 	readonly requestExpanded?: Reactive<boolean>;
 	/** Wait (ms) before the connection line shows (`display.requestStatusDelaySeconds`); undefined: a minute. */
 	readonly requestDelayMs?: Reactive<number>;
+	/** Show settled request dividers (`display.showRequestWarnings`); defaults to true. */
 	readonly showRequestWarnings?: Reactive<boolean>;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;

@@ -98,7 +98,7 @@ describe("InteractiveMode live settings", () => {
 		expect(mode.hideThinkingBlock).toBe(true);
 	});
 
-	it("toggles request warnings on an existing reply without hiding the reply", async () => {
+	it("toggles request warnings in scrollback and the viewport without hiding replies", async () => {
 		const message = {
 			...createAssistantMessage("Completed work"),
 			provider: "anthropic",
@@ -106,16 +106,22 @@ describe("InteractiveMode live settings", () => {
 			upstreamModel: "claude-haiku-4-5",
 			ttft: 70_000,
 		};
-		mode.renderSessionContext({ ...session.sessionManager.buildSessionContext(), messages: [message] });
-		const visible = (rows: string[]) => rows.some(row => row.includes("first token after"));
+		const later = { ...createAssistantMessage(`${"progress\n".repeat(80)}Finished`), ttft: 80_000 };
+		mode.renderSessionContext({ ...session.sessionManager.buildSessionContext(), messages: [message, later] });
+		const visible = (rows: string[]) => rows.some(row => row.includes("first token after 1m20s"));
 		await term.waitFor(visible);
-		expect(term.text()).toContain("served claude-haiku-4-5");
+		expect(term.scrollback().join("\n")).toContain("served claude-haiku-4-5");
+		expect(term.scrollback().join("\n")).toContain("first token after 1m10s");
+
 		cfgDisplayShowRequestWarnings.set(session.settings, false);
-		await term.waitFor(rows => !visible(rows) && rows.some(row => row.includes("Completed work")));
-		expect(term.text()).not.toContain("served claude-haiku-4-5");
+		await term.waitFor(rows => !visible(rows) && rows.some(row => row.includes("Finished")));
+		expect(term.scrollback().join("\n")).toContain("Completed work");
+		expect(term.text()).not.toMatch(/served claude-haiku-4-5|first token after/);
+
 		cfgDisplayShowRequestWarnings.set(session.settings, true);
 		await term.waitFor(visible);
-		expect(term.text()).toContain("served claude-haiku-4-5");
+		expect(term.scrollback().join("\n")).toContain("served claude-haiku-4-5");
+		expect(term.scrollback().join("\n")).toContain("first token after 1m10s");
 	});
 
 	it("invalidates the idle checkout on both child discovery transitions", async () => {

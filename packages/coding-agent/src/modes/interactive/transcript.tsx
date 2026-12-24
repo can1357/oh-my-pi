@@ -134,6 +134,7 @@ export interface DisplayFlags {
 	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
 	/** Wait (ms) before a reply's connection line shows (`display.requestStatusDelaySeconds`). */
 	readonly requestDelayMs: Signal<number>;
+	/** Settled request dividers under replies (`display.showRequestWarnings`). */
 	readonly showRequestWarnings: Signal<boolean>;
 }
 

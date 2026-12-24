@@ -3945,7 +3945,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#applyAutoGraphSetting();
 			rebuildChat = true;
 		}
-		if (any("terminal.showImages")) resetDisplay = true;
+		if (any("terminal.showImages", "display.showRequestWarnings")) resetDisplay = true;
 		// Images in scrollback were committed under the old budget; the replay redraws them under the new one.
 		if (any("tui.maxInlineImages")) {
 			this.shell.host?.driver.images.setBudget(next["tui.maxInlineImages"]);
