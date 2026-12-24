@@ -44,8 +44,9 @@ export function kiroManagementBaseUrl(region: string): string {
 
 export type KiroCredential =
 	/**
-	 * A device or social login. `loginId` is minted at login and survives refresh;
-	 * Builder ID logins have no profile ARN and route by region alone.
+	 * A device or social login. `loginId` is minted at login and survives refresh.
+	 * Kiro rejects control-plane and runtime calls without `profileArn`; a row
+	 * lacking one needs `/login kiro` again.
 	 */
 	| { kind: "oauth"; token: string; region: string; loginId: string; profileArn?: string }
 	/** A `ksk_…` key; `region` is absent for an env key with no `KIRO_API_REGION`. */
@@ -66,7 +67,7 @@ export function encodeKiroCredential(credential: KiroCredential): string {
 /** The stored OAuth row fields a Kiro request key carries. */
 export interface KiroOAuthRow {
 	access: string;
-	/** Kiro API region: the profile's region, or `us-east-1` for Builder ID. */
+	/** Kiro API region: the profile's region. */
 	region?: string;
 	/** The login id minted at sign-in. */
 	accountId?: string;

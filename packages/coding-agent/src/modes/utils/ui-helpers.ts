@@ -12,7 +12,7 @@ import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
@@ -562,6 +562,7 @@ export class UiHelpers {
 		irc?: IrcExpiryReplay,
 	): Generator<void, void, void> {
 		const transcript = ctx.shell.transcript;
+		const { viewSession } = ctx;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
 		const activeFrames = new Map(
@@ -587,7 +588,11 @@ export class UiHelpers {
 		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
-				jsx(SharedContextBlock, { context: sharedContext, expanded: () => this.ctx.toolOutputExpanded }),
+				jsx(SharedContextBlock, {
+					context: sharedContext,
+					expanded: () => this.ctx.toolOutputExpanded,
+					obfuscator: () => localObfuscator(viewSession),
+				}),
 			);
 		}
 		const toolStarts = toolExecutionStartTimes(entries);
@@ -614,8 +619,7 @@ export class UiHelpers {
 		const items = usageItems(ctx.settings);
 		// Captions come from the `step-summary` usage entries of the selected branch's steps; one saved for a step
 		// a rewind left off the branch stays hidden.
-		const { viewSession } = ctx;
-		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
+		const obfuscator = localObfuscator(viewSession);
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(
 					viewSession.sessionManager.getBranch(),
@@ -986,6 +990,8 @@ export class UiHelpers {
 						ctx.pendingTools.delete(message.toolCallId);
 						backgroundCallIds.delete(message.toolCallId);
 						if (renderToolName === "wait" && displaceableBy(pending) === "wait") {
+							// A parallel wait of the same message is still tracked: it seals in place, as live.
+							resolveWaitingPoll();
 							waitingPoll = pending;
 						} else if (renderToolName === "todo" && displaceableBy(pending) === "todo") {
 							// A successful todo result supersedes the prior live snapshot; a failed
