@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Inline suggestions that don't fit on the terminal row now end in an ellipsis ([#23300](https://github.com/can1357/oh-my-pi/pull/23300) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
