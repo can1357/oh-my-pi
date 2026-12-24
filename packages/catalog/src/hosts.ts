@@ -310,5 +310,9 @@ export function hasLocalLoopbackBaseUrl(
 	if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(hostname)) return true;
 	// Common ".local" mDNS hostnames used for home-LAN boxes.
 	if (hostname.endsWith(".local")) return true;
+	// Single-label names are commonly Docker/Kubernetes service names. They
+	// have no public DNS suffix and are only resolvable inside the local
+	// network, so treat them like other local endpoints.
+	if (!hostname.includes(".")) return true;
 	return false;
 }

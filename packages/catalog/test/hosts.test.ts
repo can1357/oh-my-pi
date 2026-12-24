@@ -3,6 +3,7 @@ import {
 	hostMatchesUrl,
 	isVertexExpressOpenAIUrl,
 	isVertexRawPredictUrl,
+	hasLocalLoopbackBaseUrl,
 	modelMatchesHost,
 	resolveVertexEndpointHost,
 } from "@oh-my-pi/pi-catalog/hosts";
@@ -47,4 +48,14 @@ test("Vertex URL shape predicates and endpoint hosts", () => {
 		"aiplatform.us.rep.googleapis.com",
 		"europe-west4-aiplatform.googleapis.com",
 	]);
+});
+
+test.each<[string, boolean]>([
+	["http://radiance:8080/v1", true],
+	["http://host.docker.internal:8080/v1", false],
+	["https://radiance.local/v1", true],
+	["https://api.example.com/v1", false],
+])("hasLocalLoopbackBaseUrl handles container hostnames (%s)", (url, expected) => {
+	// Importing through the package entry keeps this regression on the public helper.
+	expect(hasLocalLoopbackBaseUrl(url)).toBe(expected);
 });
