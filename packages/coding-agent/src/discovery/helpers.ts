@@ -749,11 +749,17 @@ function isWithin(parent: string, child: string): boolean {
  * config directories (`repo/.agents/`, `~/.codex/`) owned by other providers.
  * The project root itself (the repository root, or cwd without one) is exempt,
  * so a repository cloned to `~/.dotfiles` still loads its own files.
+ *
+ * When `overrideFileName` is given, each directory's slot is claimed by a
+ * nonempty override file when one exists (Codex-style `AGENTS.override.md`
+ * shadowing `AGENTS.md`); a missing or empty override falls back to the base
+ * file, and the override's path is what the item reports.
  */
 export async function loadStandaloneContextFiles(
 	ctx: LoadContext,
 	providerId: string,
 	fileName: string,
+	options: { overrideFileName?: string } = {},
 ): Promise<LoadResult<ContextFile>> {
 	const items: ContextFile[] = [];
 	const warnings: string[] = [];
@@ -776,8 +782,15 @@ export async function loadStandaloneContextFiles(
 		const atHome = excludeHome && samePath(current, home);
 		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
 		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
-			const candidate = path.join(current, fileName);
-			const content = await readFile(candidate);
+			let candidate = path.join(current, fileName);
+			let content = options.overrideFileName
+				? await readFile(path.join(current, options.overrideFileName))
+				: null;
+			if (content === null || content === "") {
+				content = await readFile(candidate);
+			} else {
+				candidate = path.join(current, options.overrideFileName);
+			}
 
 			// Empty files contribute nothing and must not claim the depth scope:
 			// at a priority tie, an empty first-registered file would shadow a
