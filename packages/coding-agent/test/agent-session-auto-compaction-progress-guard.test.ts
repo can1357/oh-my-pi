@@ -692,18 +692,22 @@ describe("AgentSession auto-compaction progress guard", () => {
 	});
 
 	it.each([
-		{ order: "shake alone", methods: ["shake"] as const, compacts: false },
-		{ order: "shake and a summary", methods: ["shake", "soft"] as const, compacts: true },
-	])("recovers with $order when a paste in the newest message overflows the window", async ({ methods, compacts }) => {
+		{ order: "shake alone", methods: ["shake"] as const, compacts: false, message: "newest" },
+		{ order: "shake and a summary", methods: ["shake", "soft"] as const, compacts: true, message: "newest" },
+		{ order: "shake and a summary", methods: ["shake", "soft"] as const, compacts: true, message: "only" },
+	])("recovers with $order when a paste in the $message message overflows the window", async testCase => {
+		const { methods, compacts, message } = testCase;
 		cfgCompactionMethodOrder.set(session.settings, [...methods]);
 		cfgContextPromotionEnabled.set(session.settings, false);
 		compactHookEnabled = compacts;
 		const { resume } = spyLoop();
 		const paste = `\`\`\`\n${"pasted log line\n".repeat(60_000)}\`\`\``;
-		sessionManager.appendMessage({ role: "user", content: "earlier request", timestamp: Date.now() });
-		sessionManager.appendMessage(
-			assistant({ content: [{ type: "text", text: "earlier answer" }], stopReason: "stop" }),
-		);
+		if (message === "newest") {
+			sessionManager.appendMessage({ role: "user", content: "earlier request", timestamp: Date.now() });
+			sessionManager.appendMessage(
+				assistant({ content: [{ type: "text", text: "earlier answer" }], stopReason: "stop" }),
+			);
+		}
 		sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
 
 		await endTurn(overflow(), { compacts, persist: true });

@@ -14,8 +14,8 @@
  *    always keeping the newest user message and latest assistant reply intact.
  *
  * Text the user typed is never trimmed; only large fenced/XML blocks inside
- * their older messages are. Their newest message loses such a block only when
- * the context cannot fit with it (`ShakeConfig.newestUserBlocks`).
+ * their older messages are. Their newest message loses such a block only in a
+ * rescue pass (`ShakeConfig.newestUserBlocks`).
  *
  * Assistant thinking is a candidate whenever the caller measures what dropping
  * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
@@ -93,8 +93,8 @@ export interface ShakeConfig {
 	 */
 	compactStage?: boolean;
 	/**
-	 * Whether large fenced/XML blocks in the newest user message are eligible. Off by default: only a pass that
-	 * cannot fit the context without them sets it.
+	 * Whether large fenced/XML blocks in the newest user message are eligible. Off by default: only a rescue, after
+	 * the usual compaction did not free enough room, sets it.
 	 */
 	newestUserBlocks?: boolean;
 	/**
