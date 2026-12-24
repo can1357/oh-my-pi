@@ -17,7 +17,7 @@ Dictation and speech output run on your machine by default. Live voice sends you
 
 ## Talk to omp live
 
-Type `/live` or press `Ctrl+L`. The composer is replaced by a call panel and omp starts listening.
+Type `/live`. The composer is replaced by a call panel and omp starts listening.
 
 ```text
 /live
@@ -30,7 +30,7 @@ Say what you want, the same way you would type it. A realtime voice model listen
 | `Space` | Mute or unmute your microphone |
 | `M` | Switch the voice model |
 | `Esc` or `Ctrl+C` | End the call |
-| `Ctrl+L` | End the call |
+| Your `app.live.toggle` key, if you set one | End the call |
 
 Live voice uses your ChatGPT account. Sign in with `/login openai-codex`. See [Providers](/docs/providers).
 
@@ -199,11 +199,15 @@ The `speech.*` settings are listed under [Hear replies](#hear-replies).
 
 | Action | Default key | What it does |
 | --- | --- | --- |
-| `app.live.toggle` | `Ctrl+L` | Start or stop live voice |
+| `app.live.toggle` | unbound | Start or stop live voice |
 | `app.stt.pushToTalk` | `Space` (hold) | Record while held, transcribe on release |
 | `app.stt.toggle` | unbound | Start or stop a recording |
 
-`Ctrl+L` does not clear the screen in omp.
+To start and stop live voice with a key, put one in `~/.omp/agent/keybindings.yml`:
+
+```yaml
+app.live.toggle: Ctrl+L
+```
 
 ## Troubleshooting
 

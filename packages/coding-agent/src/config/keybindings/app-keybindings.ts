@@ -380,7 +380,7 @@ export const KEYBINDINGS = {
 		description: "Toggle speech-to-text recording",
 	},
 	"app.live.toggle": {
-		defaultKeys: "ctrl+l",
+		defaultKeys: [],
 		description: "Start or stop live voice mode (/live)",
 	},
 } as const satisfies KeybindingDefinitions;

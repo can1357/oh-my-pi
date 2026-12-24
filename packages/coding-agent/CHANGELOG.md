@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Ctrl+L no longer starts a live voice call. Use `/live`, or add `app.live.toggle: ctrl+l` to `~/.omp/agent/keybindings.yml` to get the key back. Extensions can now register Ctrl+L as a shortcut.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

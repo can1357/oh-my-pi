@@ -34,7 +34,7 @@ export interface LiveVisualizerProps {
 	onPickDevice(kind: "input" | "output"): void;
 	/** Open the voice model picker. */
 	onPickModel(): void;
-	/** Configured chords (`app.live.toggle`, Ctrl+L by default) that also end the call. */
+	/** Configured chords (`app.live.toggle`, unbound by default) that also end the call. */
 	readonly stopKeys?: readonly string[];
 }
 
