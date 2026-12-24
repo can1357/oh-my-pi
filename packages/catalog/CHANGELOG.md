@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- vLLM login asks for the endpoint URL and stores it with the key, so requests and model discovery use the configured server. An empty key stores the no-auth marker, which is never sent as a bearer token.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
