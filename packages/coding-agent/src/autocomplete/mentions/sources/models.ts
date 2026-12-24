@@ -7,8 +7,10 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import {
 	buildSearchAffinity,
 	buildSessionModelScope,
@@ -146,9 +148,8 @@ function buildModelItem(
 		chips.push({ text: effort, on: true, ...(dot ? { dot } : {}) });
 	}
 	if (speed) chips.push({ text: speed, on: true });
-	const facts: Record<string, string> = {};
+	const facts: Record<string, TspText> = { right: price };
 	if (ctx) facts.meta = ctx;
-	if (price) facts.right = price;
 
 	return {
 		category: "models",
@@ -159,7 +160,7 @@ function buildModelItem(
 		label: canonicalSelector,
 		description: label,
 		nativeDetail: item.provider,
-		state: [ctx, price].filter(Boolean).join(" · ") || undefined,
+		state: ctx ? joinText([ctx, price], " · ") : price,
 		icon: currentTheme().symbols.symbol("mention.model"),
 		iconName: "model",
 		pickerItem: {
@@ -168,7 +169,7 @@ function buildModelItem(
 			detail: item.selector,
 			mark: providerMark(item.provider),
 			...(chips.length > 0 ? { chips } : {}),
-			...(ctx || price ? { facts } : {}),
+			facts,
 		},
 		...(supported.length > 0
 			? {
