@@ -146,8 +146,9 @@ export class BashRunner {
 			const spills: string[] = [];
 			try {
 				result = await executeBashCommand(command, {
-					onChunk: hidden && onChunk ? hidden.maskStream(onChunk) : onChunk,
+					onChunk,
 					sanitizeOutput: hidden?.mask,
+					sanitizeHoldback: hidden?.holdback,
 					signal: abortController.signal,
 					sessionKey: target.sessionId,
 					// A command still pending when its session was left must not keep a

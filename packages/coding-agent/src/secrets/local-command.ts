@@ -16,8 +16,8 @@ export interface HiddenExecution {
 	/** Kept in place of the code that ran. */
 	recorded: string;
 	mask(text: string): string;
-	/** `onChunk` fed only with masked output; a value split across chunks is held until whole. */
-	maskStream(onChunk: (chunk: string) => void): (chunk: string) => void;
+	/** How much of still-arriving `pending` can be masked now; a value split across chunks is held until whole. */
+	holdback(pending: string): number;
 }
 
 export type LocalDraft =
@@ -166,16 +166,7 @@ export async function resolveLocalDraft(rich: RichText, session: LocalDraftSessi
 		hide: code => ({
 			recorded: mask(code),
 			mask,
-			maskStream: onChunk => {
-				let pending = "";
-				return chunk => {
-					pending += chunk;
-					const end = obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(pending));
-					if (end === 0) return;
-					onChunk(mask(pending.slice(0, end)));
-					pending = pending.slice(end);
-				};
-			},
+			holdback: pending => obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(pending)),
 		}),
 	};
 }

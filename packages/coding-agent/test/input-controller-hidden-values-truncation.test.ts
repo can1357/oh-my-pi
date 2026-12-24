@@ -245,7 +245,7 @@ describe("hidden values in cut or split local command output", () => {
 
 		return {
 			output,
-			wasCut: result.truncated || (result.columnTruncatedLines ?? 0) > 0,
+			wasCut: result.truncated || output.includes("…"),
 			artifacts,
 			surfaces: {
 				chunk: chunks.join(""),

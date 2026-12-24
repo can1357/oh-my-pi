@@ -111,6 +111,8 @@ export interface PythonExecutorOptions {
 	allocateArtifact?: ArtifactAllocator;
 	/** Mask captured output and errors before previews or spill files expose them. */
 	sanitizeOutput?: (text: string) => string;
+	/** Makes the sink mask its input; see `OutputSinkOptions.sanitizeHoldback`. */
+	sanitizeHoldback?: (pending: string) => number;
 	/**
 	 * On-disk roots the prelude helpers (`read`/`write`) substitute for
 	 * internal-URL schemes (e.g. `{ local: "/…/artifacts/local" }`). Exported to

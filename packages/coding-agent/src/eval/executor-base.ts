@@ -96,6 +96,8 @@ export interface KernelExecutorBaseOptions {
 	allocateArtifact?: ArtifactAllocator;
 	/** Mask captured output and errors before previews or spill files expose them. */
 	sanitizeOutput?: (text: string) => string;
+	/** Makes the sink mask its input; see `OutputSinkOptions.sanitizeHoldback`. */
+	sanitizeHoldback?: (pending: string) => number;
 	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
 	claimKernelRestartNotice?: () => boolean;
 }
@@ -572,6 +574,7 @@ export async function executeWithKernelBase<
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
 		sanitizeOutput: options?.sanitizeOutput,
+		sanitizeHoldback: options?.sanitizeHoldback,
 		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),

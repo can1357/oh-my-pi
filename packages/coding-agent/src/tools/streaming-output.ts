@@ -99,6 +99,12 @@ export interface OutputSinkOptions {
 	/** Sanitize the assembled preview and the complete retained artifact before exposing either. */
 	sanitizeOutput?: (text: string) => string;
 	/**
+	 * With `sanitizeOutput`: how many leading characters of the not-yet-masked
+	 * input can be masked now (a value still arriving stays held). The sink then
+	 * masks at its input, so no cap or window ever cuts an unmasked value.
+	 */
+	sanitizeHoldback?: (pending: string) => number;
+	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
 	 * `dump()` body never exceeds it (plus the elision marker). Output that
@@ -1013,7 +1019,11 @@ export class OutputSink {
 
 	/** Cleared when a claim comes back empty, so later chunks stop mirroring. */
 	#allocateArtifact?: ArtifactAllocator;
+	/** Masks finished text on the way out; unset when `#inputMask` already masked it on the way in. */
 	readonly #sanitizeOutput?: (text: string) => string;
+	readonly #inputMask?: { mask: (text: string) => string; holdback: (pending: string) => number };
+	/** Input `#inputMask` is holding until it can be masked. */
+	#held = "";
 	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
@@ -1047,6 +1057,7 @@ export class OutputSink {
 		const {
 			allocateArtifact,
 			sanitizeOutput,
+			sanitizeHoldback,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
 			tailBytes = Number.POSITIVE_INFINITY,
@@ -1058,7 +1069,11 @@ export class OutputSink {
 			artifactHeadBytes,
 		} = options ?? {};
 		this.#allocateArtifact = allocateArtifact;
-		this.#sanitizeOutput = sanitizeOutput;
+		if (sanitizeOutput && sanitizeHoldback) {
+			this.#inputMask = { mask: sanitizeOutput, holdback: sanitizeHoldback };
+		} else {
+			this.#sanitizeOutput = sanitizeOutput;
+		}
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
 		this.#tailWindowBytes = Math.max(0, tailBytes);
@@ -1121,18 +1136,44 @@ export class OutputSink {
 	push(chunk: string, options?: { inline?: string; emitInline?: boolean }): void {
 		if (this.#finalized) return;
 		chunk = sanitizeWithOptionalSixelPassthrough(chunk, text => sanitizeText(this.#normalizeCarriageReturns(text)));
-		const inline = options?.inline;
-		const substituted = inline !== undefined;
-		const inlineChunk = inline === undefined ? chunk : sanitizeText(inline);
+		let inline = options?.inline === undefined ? undefined : sanitizeText(options.inline);
+		const input = this.#inputMask;
+		if (input) {
+			if (inline === undefined) {
+				const pending = this.#held + chunk;
+				const end = input.holdback(pending);
+				this.#held = pending.slice(end);
+				if (end === 0) return;
+				chunk = input.mask(pending.slice(0, end));
+			} else {
+				this.#flushHeld();
+				chunk = input.mask(chunk);
+				inline = input.mask(inline);
+			}
+		}
+		this.#accept(chunk, inline, options?.emitInline);
+	}
 
-		this.#store(chunk, inlineChunk, substituted);
+	/** Mask and accept whatever input is still held; nothing more will complete it. */
+	#flushHeld(): void {
+		if (!this.#inputMask || !this.#held) return;
+		const held = this.#held;
+		this.#held = "";
+		this.#accept(this.#inputMask.mask(held));
+	}
+
+	/** Store one chunk ready to be retained and hand it to the live preview. */
+	#accept(chunk: string, inline?: string, emitInline?: boolean): void {
+		const inlineChunk = inline ?? chunk;
+
+		this.#store(chunk, inlineChunk, inline !== undefined);
 
 		// Throttled onChunk: coalesce chunks arriving inside the throttle window.
 		// A timer flushes quiet tails at the throttle boundary; dump() catches a
 		// final pending chunk when the process exits before that timer fires.
 		// Live preview gets the inline (pre-cap) chunk so the TUI never lags behind
 		// what reached the in-memory sink — the column cap is for the persisted LLM view.
-		if (this.#onChunk && options?.emitInline !== false && inlineChunk.length > 0) {
+		if (this.#onChunk && emitInline !== false && inlineChunk.length > 0) {
 			const now = Date.now();
 			if (now - this.#lastChunkTime >= this.#chunkThrottleMs) {
 				this.#emitPendingChunkWith(inlineChunk, now);
@@ -1540,6 +1581,9 @@ export class OutputSink {
 	 * branch in `dump()` against stale totals.
 	 */
 	replace(text: string): void {
+		// The artifact still gets the end of the stream being replaced.
+		this.#flushHeld();
+		if (this.#inputMask) text = this.#inputMask.mask(text);
 		this.#clearPendingChunkTimer();
 		this.#currentLineBytes = 0;
 		this.#columnEllipsisAdded = false;
@@ -1738,6 +1782,7 @@ export class OutputSink {
 			this.push(NL);
 		}
 		const noticeLine = notice ? `[${notice}]\n` : "";
+		this.#flushHeld();
 
 		// Flush any chunk still held back by the throttle so the live preview
 		// ends with the complete stream.
@@ -1826,6 +1871,7 @@ export class OutputSink {
 	 * leaked until a later unrelated read hits `EMFILE` (issue #6463).
 	 */
 	async dispose(): Promise<void> {
+		this.#flushHeld();
 		this.#clearPendingChunkTimer();
 		await this.#finalizeFile();
 	}

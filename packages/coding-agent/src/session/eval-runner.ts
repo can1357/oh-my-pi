@@ -92,8 +92,9 @@ export class EvalRunner {
 				kernelMode: cfgPythonKernelMode.get(this.#host.settings),
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
 				settings: this.#host.settings,
-				onChunk: hidden && onChunk ? hidden.maskStream(onChunk) : onChunk,
+				onChunk,
 				sanitizeOutput: hidden?.mask,
+				sanitizeHoldback: hidden?.holdback,
 				signal: abortController.signal,
 				toolSession: this.#host.evalToolSession,
 			});
