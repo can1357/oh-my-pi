@@ -118,8 +118,10 @@ function openedNames(url: InternalUrl): string[] {
 	};
 	const user = url.username ? `${plain(url.username)}@` : "";
 	const host = plain(url.hostname);
-	const rest = `${url.port ? `:${url.port}` : ""}${path}`;
-	return Array.from(new Set([host, host.toLowerCase()]), name => `ssh://${user}${name}${rest}`);
+	// Without a port SSH uses 22, unless its configuration names another; the gate then judges a call too many.
+	const ports = !url.port || url.port === "22" ? ["", ":22"] : [`:${url.port}`];
+	const hosts = Array.from(new Set([host, host.toLowerCase()]));
+	return hosts.flatMap(name => ports.map(port => `ssh://${user}${name}${port}${path}`));
 }
 
 /** The HOME-relative `decoded` path (`/~/x`) below `home`. */
