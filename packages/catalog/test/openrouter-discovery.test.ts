@@ -72,7 +72,8 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		[chat]: [
 			chatRow("openrouter/auto"),
 			chatRow(collision),
-			chatRow("fallback/modality", { modality: "text+image" }),
+			chatRow("fallback/modality", { modality: "text+audio+video->text" }),
+			chatRow("listed/modalities", { input_modalities: ["text", "image", "audio", "video"], modality: "text" }),
 			{
 				...chatRow("embeddings/not-chat"),
 				supported_parameters: [],
@@ -143,7 +144,8 @@ it("discovers endpoint-specific kinds and lets the image listing win chat id col
 		maxTokens: null,
 	});
 	expect(get("openrouter/auto")).toMatchObject({ api: "openrouter", input: ["text"] });
-	expect(get("fallback/modality")?.input).toEqual(["text", "image"]);
+	expect(get("fallback/modality")?.input).toEqual(["text", "audio", "video"]);
+	expect(get("listed/modalities")?.input).toEqual(["text", "image", "audio", "video"]);
 	expect(get("embeddings/not-chat")).toBeUndefined();
 	expect(models?.filter(model => model.id === collision)).toEqual([
 		expect.objectContaining({
