@@ -1,0 +1,53 @@
+// Fallbacks for how OpenAI-shaped hosts take inline audio. priority=-1: any
+// provider rule or models.yml compat overrides them.
+
+// Chat Completions carries inline audio as `input_audio: {data, format}`, and
+// OpenAI's contract for `format` is `wav | mp3`. Audio in any other container
+// is transcoded before the request; a host that accepts more (an `audio-url`
+// wire such as vLLM) lists its formats itself.
+on-api "openai-completions" "openrouter" priority=-1 {
+	openai-audio-input-format "input-audio"
+	openai-audio-formats "wav" "mp3"
+}
+
+// Responses carries audio as an `audio_url` data URL. No `openai-audio-formats`:
+// an unset list means upstream's Responses audio rules (formats and duration
+// cap) apply.
+on-api "openai-responses" "openai-codex-responses" "azure-openai-responses" priority=-1 {
+	openai-audio-input-format "audio-url"
+}
+on-api "openai-responses" "openai-codex-responses" "azure-openai-responses" "openrouter" priority=-1 {
+	supports-responses-audio-input #true
+}
+
+// What each wire takes as one inline recording. Chat Completions hosts are
+// described by `openai-audio-formats` instead, which also overrides these.
+
+// https://developers.openai.com/api/docs/guides/audio: 20 minutes and a 50 MiB
+// data URL per recording, on every Responses host.
+on-api "openai-responses" "openai-codex-responses" "azure-openai-responses" priority=-1 {
+	audio-input {
+		label "OpenAI Responses audio input"
+		formats "wav,mp3,m4a,webm,ogg,pcm"
+		transcode "m4a"
+		max-duration-sec 1200
+		max-encoded-bytes 52428800
+	}
+}
+// https://ai.google.dev/gemini-api/docs/audio#supported-formats
+on-api "google-generative-ai" "google-vertex" priority=-1 {
+	audio-input {
+		label "Gemini audio input"
+		formats "wav,mp3,aiff,aac,ogg,flac"
+		transcode "aac,wav"
+	}
+}
+// The Interactions API (Google AI Ultra) also takes M4A and WebM as they are,
+// which its docs do not list.
+on-api "google-interactions" priority=-1 {
+	audio-input {
+		label "Gemini audio input"
+		formats "wav,mp3,aiff,aac,ogg,flac,m4a,webm"
+		transcode "aac,wav"
+	}
+}

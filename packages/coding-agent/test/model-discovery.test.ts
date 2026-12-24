@@ -1382,6 +1382,20 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(dialect("no-capabilities")).toBeUndefined();
 	});
 
+	test("local ollama discovery keeps vision but drops audio and video for array and record /api/show payloads", async () => {
+		const shows: Record<string, Json> = {
+			"omni-array": { capabilities: ["completion", "vision", "audio", "video"] },
+			"media-record": { capabilities: { completion: true, vision: true, audio: true, video: true } },
+		};
+		const models = await discoverOllamaModels(
+			{ provider: "ollama", api: "openai-responses", baseUrl: OLLAMA, discovery: { type: "ollama" } },
+			noKeyCtx(routes(ollamaRoutes(Object.keys(shows), OLLAMA, call => shows[String(call.body?.model)]))),
+		);
+		const byId = new Map(models.map(model => [model.id, model]));
+		expect(byId.get("omni-array")?.input).toEqual(["text", "image"]);
+		expect(byId.get("media-record")?.input).toEqual(["text", "image"]);
+	});
+
 	test("loads cached local models before live refresh and preserves them when discovery fails", async () => {
 		writeRawModelsJson({ ollama: provider(`${OLLAMA}/v1`, "ollama") });
 		const failing: FetchImpl = () => {
@@ -2388,6 +2402,7 @@ describe("ModelRegistry runtime discovery", () => {
 		type: "openai-models-list" | "proxy" | "litellm",
 		referenceProvider: string,
 		compat: OpenAICompat,
+		input: Model["input"] = ["text"],
 	): Promise<Model> {
 		const reference = buildModel({
 			id: "host-pinned-model",
@@ -2396,7 +2411,7 @@ describe("ModelRegistry runtime discovery", () => {
 			api: "openai-completions",
 			baseUrl: "https://pinned-host.example/v1",
 			reasoning: true,
-			input: ["text"],
+			input,
 			cost: ZERO_COST,
 			contextWindow: 128_000,
 			maxTokens: 16_384,
@@ -2436,6 +2451,19 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
 		},
 	);
+
+	// Forwarding audio and video is the host's contract too; text and images describe the model.
+	test.each([
+		["openai-models-list", "pinned-host", ["text", "image"]],
+		["proxy", "pinned-host", ["text", "image"]],
+		["litellm", "pinned-host", ["text", "image"]],
+		["openai-models-list", "custom", ["text", "image", "audio", "video"]],
+		["proxy", "custom", ["text", "image", "audio", "video"]],
+		["litellm", "custom", ["text", "image", "audio", "video"]],
+	] as const)("%s discovery from a %s reference takes %p input", async (type, referenceProvider, expected) => {
+		const model = await discoverWithReference(type, referenceProvider, {}, ["text", "image", "audio", "video"]);
+		expect(model.input).toEqual([...expected]);
+	});
 
 	// A reference's `reasoningEffortMap` rewrites tiers on its own host's wire only.
 	test.each([
@@ -2815,12 +2843,22 @@ describe("ModelRegistry runtime discovery", () => {
 				id: "vendor/voice-chat",
 				architecture: { input_modalities: ["text", "audio"], output_modalities: ["text", "audio"] },
 			},
+			{
+				id: "vendor/omni-chat",
+				architecture: { input_modalities: ["text", "image", "audio", "video"], output_modalities: ["text"] },
+			},
 		]);
 
 		// Audio output, or text from audio input, names no endpoint: chat API.
 		for (const id of ["orpheus-tts", "lyria", "vendor/audio-reader"]) {
 			expectFields(registry.find("gw", id), { kind: undefined, api: "openai-completions" });
 		}
+		expectFields(registry.find("gw", "vendor/omni-chat"), {
+			kind: undefined,
+			api: "openai-completions",
+			input: ["text", "image", "audio", "video"],
+		});
+		expectFields(registry.find("gw", "vendor/audio-reader"), { input: ["audio"] });
 		const runner = { baseUrl: `${GW}/v1`, supportsTools: false };
 		expect(registry.find("gw", "speechify/simba-3.5")).toMatchObject({
 			kind: "tts",
@@ -2830,6 +2868,7 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gw", "x-ai/grok-stt-2.0")).toMatchObject({
 			kind: "stt",
 			api: "openai-transcriptions",
+			input: ["audio"],
 			...runner,
 		});
 		expect(rosterFor(registry, "chat")).toEqual([
@@ -2838,6 +2877,7 @@ describe("ModelRegistry runtime discovery", () => {
 			"vendor/audio-reader",
 			"vendor/chat",
 			"vendor/flash-tts",
+			"vendor/omni-chat",
 			"vendor/voice-chat",
 		]);
 		expect(rosterFor(registry, "tts")).toEqual(["openrouter/vendor/tts-lite", "speechify/simba-3.5"]);

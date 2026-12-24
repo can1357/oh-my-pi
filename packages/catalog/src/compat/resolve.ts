@@ -625,6 +625,10 @@ function detectOpenAICompat(
 		stripImageInput: false,
 		// Present as a key so KDL `model-router #true` and models.yml `compat` can set it; unset unless assigned.
 		modelRouter: undefined,
+		openaiAudioInputFormat: undefined,
+		openaiAudioFormats: undefined,
+		openaiVideoInputFormat: undefined,
+		useAudioInVideo: undefined,
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
@@ -770,6 +774,8 @@ function resolveOpenAIResponsesPolicy(
 		supportsAdditionalTools: false,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
+		supportsResponsesAudioInput: undefined,
+		supportsResponsesVideoInput: undefined,
 		reasoningEffortMap: {},
 		supportsReasoningParams: true,
 		supportsSamplingParams: true,
@@ -832,6 +838,8 @@ function resolveOpenAIResponsesPolicy(
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
 		streamFirstEventTimeoutMs: undefined,
+		openaiAudioInputFormat: undefined,
+		openaiAudioFormats: undefined,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
 			: spec.compat?.streamIdleTimeoutMs,
@@ -898,6 +906,8 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsReasoningSummary: compat.supportsReasoningSummary,
 		statefulResponses: compat.statefulResponses,
 		isVercelGatewayHost: compat.isVercelGatewayHost,
+		supportsResponsesAudioInput: compat.supportsResponsesAudioInput,
+		supportsResponsesVideoInput: compat.supportsResponsesVideoInput,
 	} satisfies ResponsesOnlyCompat;
 }
 

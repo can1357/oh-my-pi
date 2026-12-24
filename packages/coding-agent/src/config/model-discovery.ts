@@ -14,6 +14,7 @@ import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-cat
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
+	inheritReferenceInput,
 	inheritReferenceThinking,
 	resolveModelReference,
 	stripBracketedModelIdAffixes,
@@ -29,11 +30,14 @@ import {
 	perTokenPricingCost,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { ollamaInputModalitiesFromCapabilities, ollamaJudgeSpec } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import {
 	type AdvertisedReasoning,
 	withAdvertisedEfforts,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
+	INPUT_MODALITIES,
+	type InputModality,
 	type KindApiKind,
 	type ModelKind,
 	type ModelSpec,
@@ -41,7 +45,6 @@ import {
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
-import { ollamaJudgeSpec } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
@@ -308,26 +311,26 @@ type OllamaDiscoveredModelMetadata = {
 	supportsTools?: boolean;
 	/** `/api/show` `decision` capability: answers only on System One and rejects chat. */
 	decision?: boolean;
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	contextWindow?: number;
 };
 
 type LlamaCppDiscoveredServerMetadata = {
 	contextWindow?: number;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	maxTokens?: "contextWindow";
 };
 
 type DiscoveredModelRuntimeMetadata = {
 	contextWindow?: number;
 	maxTokens?: number;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 };
 
 type LlamaCppModelListEntry = {
 	id: string;
 	decision: boolean;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	runtimeContextWindow?: number;
 	/**
 	 * `--ctx-size` extracted from the entry's `status.args` (rendered CLI arg
@@ -497,7 +500,7 @@ function extractLlamaCppModelContextWindows(
 
 function extractLlamaCppModelInputCapabilities(
 	architecture: Record<string, unknown> | undefined,
-): ("text" | "image")[] | undefined {
+): InputModality[] | undefined {
 	if (!Array.isArray(architecture?.input_modalities)) {
 		return undefined;
 	}
@@ -507,7 +510,8 @@ function extractLlamaCppModelInputCapabilities(
 			modalities.add(modality.toLowerCase());
 		}
 	}
-	return modalities.has("image") ? ["text", "image"] : ["text"];
+	const input = INPUT_MODALITIES.filter(modality => modalities.has(modality));
+	return input.length > 0 ? input : ["text"];
 }
 
 function parseLlamaCppModelList(payload: unknown): LlamaCppModelListEntry[] {
@@ -576,12 +580,16 @@ function extractLlamaCppConfiguredContextWindow(item: Record<string, unknown>): 
 	return extractLlamaCppCtxSizeFromIni(status.preset);
 }
 
-function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("text" | "image")[] | undefined {
+function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): InputModality[] | undefined {
 	const modalities = payload.modalities;
 	if (!isRecord(modalities)) {
 		return undefined;
 	}
-	return modalities.vision === true ? ["text", "image"] : ["text"];
+	const input: InputModality[] = ["text"];
+	if (modalities.vision === true) input.push("image");
+	if (modalities.audio === true) input.push("audio");
+	if (modalities.video === true) input.push("video");
+	return input;
 }
 
 /** Build a discovered row under its provider's endpoint type, when the provider has one. */
@@ -700,12 +708,11 @@ async function discoverOllamaModelMetadata(
 			const normalized = new Set(
 				capabilities.flatMap(capability => (typeof capability === "string" ? [capability.toLowerCase()] : [])),
 			);
-			const supportsVision = normalized.has("vision") || normalized.has("image");
 			return {
 				reasoning: normalized.has("thinking"),
 				supportsTools: normalized.has("tools"),
 				decision: normalized.has("decision"),
-				input: supportsVision ? ["text", "image"] : ["text"],
+				input: ollamaInputModalitiesFromCapabilities(capabilities) ?? ["text"],
 				contextWindow,
 			};
 		}
@@ -715,12 +722,11 @@ async function discoverOllamaModelMetadata(
 				contextWindow,
 			};
 		}
-		const supportsVision = capabilities.vision === true || capabilities.image === true;
 		return {
 			reasoning: typeof capabilities.thinking === "boolean" ? capabilities.thinking : undefined,
 			supportsTools: typeof capabilities.tools === "boolean" ? capabilities.tools : undefined,
 			decision: capabilities.decision === true,
-			input: supportsVision ? ["text", "image"] : ["text"],
+			input: ollamaInputModalitiesFromCapabilities(capabilities) ?? ["text"],
 			contextWindow,
 		};
 	} catch {
@@ -1033,7 +1039,7 @@ function extractOpenAIModelsListInputCapabilities(item: {
 	input_modalities?: unknown;
 	architecture?: unknown;
 	metadata?: unknown;
-}): ("text" | "image")[] | undefined {
+}): InputModality[] | undefined {
 	const architecture = isRecord(item.architecture) ? item.architecture : undefined;
 	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
 	const modalities = collectModalities([
@@ -1043,7 +1049,8 @@ function extractOpenAIModelsListInputCapabilities(item: {
 		metadata?.input_modalities,
 	]);
 	if (modalities.size === 0) return undefined;
-	return modalities.has("image") ? ["text", "image"] : ["text"];
+	const input = INPUT_MODALITIES.filter(modality => modalities.has(modality));
+	return input.length > 0 ? input : ["text"];
 }
 
 /**
@@ -1332,7 +1339,7 @@ export async function discoverOpenAIModelsList(
 		const advertisedName = typeof metadata?.display_name === "string" ? metadata.display_name.trim() : "";
 		const input = nativeMetadataForModel?.input ??
 			extractOpenAIModelsListInputCapabilities(item) ??
-			reference?.input ?? ["text"];
+			(reference && inheritReferenceInput(reference, providerConfig.provider)) ?? ["text"];
 		const limits = isRecord(item.limits) ? item.limits : undefined;
 		const reportedLimitsContextWindow = nestedLimitsContextWindow(limits);
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
@@ -1612,7 +1619,8 @@ export async function discoverProxyModels(
 		// `input_modalities`, OpenRouter-style `architecture.input_modalities`,
 		// and a flat `input` array. Keep the bundled reference as the fallback so
 		// silent rows behave exactly as before.
-		const input = extractOpenAIModelsListInputCapabilities(item) ?? reference?.input ?? ["text"];
+		const input = extractOpenAIModelsListInputCapabilities(item) ??
+			(reference && inheritReferenceInput(reference, providerConfig.provider)) ?? ["text"];
 		const limits = isRecord(item.limits) ? item.limits : undefined;
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
 		const contextWindow =

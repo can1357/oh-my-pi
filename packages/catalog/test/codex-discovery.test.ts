@@ -122,6 +122,11 @@ describe("Codex model discovery", () => {
 		expect(byId.get("gpt-5.5")?.useResponsesLite).toBeUndefined();
 	});
 
+	it("does not advertise video from input_modalities, since the Codex transport cannot send it", async () => {
+		const byId = await discover([{ slug: "gpt-5.5", input_modalities: ["text", "image", "audio", "video"] }]);
+		expect(byId.get("gpt-5.5")?.input).toEqual(["text", "image", "audio"]);
+	});
+
 	it("gates Ultrafast on the discovered service_tiers list", async () => {
 		const tier = (id: string) => ({ id, name: id, description: "" });
 		const byId = await discover([

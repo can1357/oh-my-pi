@@ -26,7 +26,10 @@ Never edit `src/models.json` or `src/compat/rules.json` by hand. `models.json` i
 ```sh
 bun run gen:compat   # src/compat/rules/**/*.kdl -> src/compat/rules.json
 bun run gen:models   # upstream sources + rules -> src/models.json
+bun run gen:models:rebake   # re-apply rules to the committed src/models.json, offline (no upstream fetch)
 ```
+
+`gen:models:rebake` only rebuilds the rows already in `models.json`: rules that add or correct a value take effect, but it adds no `seed` rows, applies no roster exclusions, and keeps a value whose rule was removed. Run `gen:models` (or `gen:models --provider <id>`) for those.
 
 Model- or provider-conditional policy (identity, effort ladders, wire quirks, modality/limit/pricing corrections, API routing, roster exclusions) lives in the KDL tree — see `src/compat/rules/README.md` for the grammar and axis vocabulary. TypeScript changes are only for transport mechanics: provider entries in `provider-models/descriptors.ts`, discovery/request plumbing in `provider-models/openai-compat.ts`, and generator wiring in `scripts/generate-models.ts`. Commit `rules.json` (and a rebaked `models.json` when values change) alongside the `.kdl` edit.
 
