@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- `/review` and other explicit requests for subagents are no longer refused by GPT-6 models, whose default delegation instructions forbade starting a single subagent ([#23705](https://github.com/can1357/oh-my-pi/issues/23705), [#24112](https://github.com/can1357/oh-my-pi/pull/24112) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- The default GPT-6 delegation instructions now allow subagents that the user, a command such as `/review`, or an applicable AGENTS.md or skill explicitly requests ([#23705](https://github.com/can1357/oh-my-pi/issues/23705), [#24112](https://github.com/can1357/oh-my-pi/pull/24112) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.13] - 2026-12-24
 
