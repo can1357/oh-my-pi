@@ -725,12 +725,22 @@ export function readQueueChipText(details: unknown): string | undefined {
 	return typeof candidate === "string" ? candidate : undefined;
 }
 
+/** Extract the optional `__magicKeywordSource` field (the user-authored text a
+ *  queued inject block was rewritten from) from a CustomMessage's `details`
+ *  blob. Safe over `unknown`; returns undefined when the field is absent or
+ *  non-string. */
+export function readMagicKeywordSource(details: unknown): string | undefined {
+	if (typeof details !== "object" || details === null) return undefined;
+	const candidate = (details as { __magicKeywordSource?: unknown }).__magicKeywordSource;
+	return typeof candidate === "string" ? candidate : undefined;
+}
+
 /** Explicit allowlist of `details` field names that are AgentSession-internal
  *  transient bookkeeping and MUST be removed before SessionManager persists
  *  the CustomMessageEntry to disk. Scoped intentionally narrow: only fields
  *  declared here are stripped. Adding a new entry is a deliberate, reviewed
  *  change — unrelated future payload fields are never silently dropped. */
-export const INTERNAL_DETAILS_FIELDS = ["__queueChipText"] as const;
+export const INTERNAL_DETAILS_FIELDS = ["__queueChipText", "__magicKeywordSource"] as const;
 
 /** Return a `details` copy with every key in `INTERNAL_DETAILS_FIELDS`
  *  removed. Returns the input unchanged when there is nothing to strip

@@ -108,6 +108,61 @@ describe("AgentSession magic keyword settings", () => {
 		expect(noticeTypes(messages)).toContain("ultrathink-notice");
 	});
 
+	it("a chillax keyword in magicKeywordSource relaxes the running turn when a mid-run btw-inject is queued", async () => {
+		const { session, mock } = harness.create({
+			mock: { responses: [{ content: ["working"] }, { content: ["relaxed"] }] },
+			model: getBundledModel("anthropic", "claude-sonnet-5-5"),
+			agent: { convertToLlm },
+		});
+		session.setThinkingLevel(Effort.High);
+		let steered = false;
+		session.agent.setOnBeforeYield(async () => {
+			if (steered) return;
+			steered = true;
+			// A side-model rewrite that dropped the keyword; the source text carries it.
+			await session.promptCustomMessage(
+				{
+					customType: BTW_INJECT_MESSAGE_TYPE,
+					content: "<inject>also handle the empty input case</inject>",
+					display: true,
+					attribution: "user",
+				},
+				{ streamingBehavior: "steer", magicKeywordSource: "chillax, just wrap it up" },
+			);
+		});
+
+		await session.prompt("refactor the parser");
+
+		expect(mock.calls.map(call => call.options?.reasoning)).toEqual([Effort.High, Effort.Low]);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+	});
+
+	it("queues the magic-keyword notice ahead of a mid-run btw-inject delivered as a steer", async () => {
+		const { session } = create();
+		const steered: AgentMessage[] = [];
+		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation((m: AgentMessage) => {
+			steered.push(m);
+		});
+		// Pretend the session is mid-run so promptCustomMessage takes the queue path.
+		vi.spyOn(session, "isStreaming", "get").mockReturnValue(true);
+
+		await session.promptCustomMessage(
+			{
+				customType: BTW_INJECT_MESSAGE_TYPE,
+				content: "<inject>also handle the empty input case</inject>",
+				display: true,
+				attribution: "user",
+			},
+			{ streamingBehavior: "steer", magicKeywordSource: "ultrathink about the failure modes" },
+		);
+
+		expect(steerSpy).toHaveBeenCalled();
+		const noticeIdx = steered.findIndex(m => m.role === "custom" && m.customType === "ultrathink-notice");
+		const injectIdx = steered.findIndex(m => m.role === "custom" && m.customType === BTW_INJECT_MESSAGE_TYPE);
+		expect(noticeIdx).toBeGreaterThanOrEqual(0);
+		expect(noticeIdx).toBeLessThan(injectIdx);
+	});
+
 	it.each([
 		["a disabled ultrathink keyword does not force", "claude-sonnet-4-5", "ultrathink the refactor", Effort.Low, 1],
 		[

@@ -536,6 +536,7 @@ import {
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
 	projectSkillPromptText,
+	readMagicKeywordSource,
 	readSkillPromptDetails,
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
 	type CustomMessage,
@@ -11968,6 +11969,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
+				magicKeywordSource: options?.magicKeywordSource,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
@@ -12020,6 +12022,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
+				magicKeywordSource: options?.magicKeywordSource,
 				preprocessed: { content: preparedMessage.content },
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -12074,12 +12077,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const promptText = text.join("\n\n");
 		const preparationImages = images.length > 0 ? images : undefined;
+		// A `btw → main` inject block may be a side-model rewrite that dropped the user's magic
+		// keyword; the keyword source rides in the message details, and `chillax` must relax the
+		// running turn from it, not only the notices (#24073).
+		const keywordSource = userMessages
+			.map(message => (message.role === "custom" ? readMagicKeywordSource(message.details) : undefined))
+			.filter((source): source is string => source !== undefined)
+			.join("\n\n");
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
 		const preparation =
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#commitOnDelivery(preparation, messages, promptText);
+		return this.#commitOnDelivery(preparation, messages, promptText, keywordSource || undefined);
 	};
 
 	/**
@@ -12093,6 +12103,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		pending: Promise<QueuedMessagePreparation>,
 		messages: readonly AgentMessage[],
 		promptText: string,
+		keywordSource?: string,
 	): Promise<QueuedMessagePreparation> {
 		const referenced = referencedModelAgents(promptText);
 		function collectModels(rich: RichText): void {
@@ -12115,7 +12126,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
-				this.#models.applyChillax(promptText);
+				this.#models.applyChillax(keywordSource ? `${promptText}\n\n${keywordSource}` : promptText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
@@ -13828,18 +13839,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptAdmitted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+			/** User-authored text to scan for magic keywords at delivery (the original question behind a rewritten block). */
+			magicKeywordSource?: string;
 		},
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		const skillSteering =
 			deliverAs === "steer" && message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
+		const hasKeywordSource = options?.magicKeywordSource !== undefined;
 		const details =
-			options?.queueChipText !== undefined || skillSteering
+			options?.queueChipText !== undefined || skillSteering || hasKeywordSource
 				? ({
 						...(isRecord(message.details) ? message.details : {}),
 						...(options?.queueChipText !== undefined && { __queueChipText: options.queueChipText }),
 						...(skillSteering && { steering: true }),
+						...(hasKeywordSource && { __magicKeywordSource: options?.magicKeywordSource }),
 					} as T)
 				: message.details;
 		const appMessage: CustomMessage<T> = {
