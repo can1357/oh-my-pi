@@ -407,6 +407,9 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 		increase_grid_size_for_path(graph, &path);
 		routing::determine_label_line(graph, edge);
 	}
+	for sg in 0..graph.subgraphs.len() {
+		routing::widen_for_title(graph, sg);
+	}
 
 	for node in 0..graph.nodes.len() {
 		if let Some(grid_coordinate) = graph.nodes[node].grid_coord {

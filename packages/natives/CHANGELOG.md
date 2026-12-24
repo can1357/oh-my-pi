@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Mermaid flowcharts cutting off subgraph titles wider than the boxes inside.
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

@@ -658,6 +658,26 @@ mod tests {
 		);
 	}
 
+	/// A subgraph is as wide as a title its boxes leave no room for, no wider.
+	#[test]
+	fn subgraph_titles_stay_whole() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let title = "A title wider than any box";
+		for source in [
+			"LR\nsubgraph S[TITLE]\nA\nend\nA --> B",
+			"LR\nsubgraph S[TITLE]\nA([x])\nend",
+			"LR\nsubgraph S[TITLE]\nA([x]) --> B\nend",
+			"TD\nsubgraph S[TITLE]\nA --> B\nend\nB --> C",
+			"TD\nsubgraph O[Outer]\nsubgraph S[TITLE]\nA\nend\nend\nA --> B",
+		] {
+			let source = format!("flowchart {}", source.replace("TITLE", title));
+			let art = render(&source, &options).unwrap();
+			assert!(art.contains(title), "{art}");
+			let top = format!("┌{}┐", "─".repeat(title.len()));
+			assert!(art.contains(&top), "{art}");
+		}
+	}
+
 	/// #16773: a rerouted parallel edge keeps clear of the other edges at both
 	/// of its nodes, whatever the declaration order and layout direction.
 	#[test]
