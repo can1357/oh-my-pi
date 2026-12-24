@@ -102,6 +102,11 @@ interface PendingClient {
 	cwd: string;
 	config: ServerConfig;
 	token: symbol;
+	/**
+	 * Whether the caller that began this start gave up on it (cancelled, or out of its own time):
+	 * a failure that says nothing about the server.
+	 */
+	abandoned(): boolean;
 }
 const clientLocks = new Map<string, PendingClient>();
 const invalidatedClientKeys = new Set<string>();
@@ -1814,9 +1819,7 @@ export async function getOrCreateClient(
 
 	// Check if another coroutine is already creating this client
 	const existingLock = clientLocks.get(key);
-	if (existingLock) {
-		return existingLock.promise;
-	}
+	if (existingLock) return joinPendingClient(existingLock, initTimeoutMs, signal);
 	if (invalidatedClientKeys.has(key)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
@@ -1837,7 +1840,7 @@ export async function getOrCreateClient(
 			return clientAfterReload;
 		}
 		const lockAfterReload = clientLocks.get(key);
-		if (lockAfterReload) return lockAfterReload.promise;
+		if (lockAfterReload) return joinPendingClient(lockAfterReload, initTimeoutMs, signal);
 		if (invalidatedClientKeys.has(key)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
@@ -1855,6 +1858,7 @@ export async function getOrCreateClient(
 
 	// Create new client with lock
 	const lockToken = Symbol();
+	let shortBudgetSpent = false;
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
 		const baseArgs = config.args ?? [];
@@ -2012,6 +2016,8 @@ export async function getOrCreateClient(
 			// Short warmup/writethrough budgets don't prove the server is broken.
 			if (initTimeoutMs === undefined || !startup.signal.aborted || startupMs === LSP_STARTUP_MAX_MS) {
 				initFailures.set(key, { at: Date.now(), message });
+			} else {
+				shortBudgetSpent = true;
 			}
 			throw new Error(message, { cause: err });
 		} finally {
@@ -2023,8 +2029,32 @@ export async function getOrCreateClient(
 		if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 	});
 
-	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
+	clientLocks.set(key, {
+		promise: clientPromise,
+		cwd,
+		config,
+		token: lockToken,
+		abandoned: () => shortBudgetSpent || signal?.aborted === true,
+	});
 	return clientPromise;
+}
+
+/**
+ * Wait for the client another caller is starting, for as long as this caller's own `signal` allows.
+ * When the other caller gives up, which ends its start, this one starts the server itself.
+ */
+async function joinPendingClient(
+	pending: PendingClient,
+	initTimeoutMs?: number,
+	signal?: AbortSignal,
+): Promise<LspClient> {
+	try {
+		return await untilAborted(signal, pending.promise);
+	} catch (error) {
+		throwIfAborted(signal);
+		if (!pending.abandoned()) throw error;
+		return getOrCreateClient(pending.config, pending.cwd, initTimeoutMs, signal);
+	}
 }
 
 /** Return an active or already-starting client without starting a language server. */

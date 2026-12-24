@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `lsp` calls waiting for a language server that another call is starting no longer fail when that other call is cancelled or times out, and can be cancelled themselves right away ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
