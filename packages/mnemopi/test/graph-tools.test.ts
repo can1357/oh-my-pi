@@ -122,10 +122,10 @@ describe("EpisodicGraph gist participants", () => {
 		using db = openDatabase(":memory:");
 		const graph = new EpisodicGraph({ db });
 		const gist = graph.extractGist(
-			"[role: user] The build\n- It passed\n## To verify\n> We shipped\nGot it, Dana ok",
+			"[role: user] The build\n- It passed\n## To verify\n> We shipped… Got it, Dana ok",
 			"mem_markers",
 		);
-		expect(gist.participants).toContain("Dana");
+		expect(gist.participants[0]).toBe("Dana");
 	});
 
 	it.each([
