@@ -27,6 +27,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { guardSignal } from "../../tools/context";
 import { earlierCalls, earlierCallsOfMessage } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -697,6 +698,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			(batchCall.name === this.tool.name || batchCall.name === this.tool.customWireName)
 				? batchCall.name
 				: undefined;
+		const checkSignal = guardSignal(context, toolCallId, signal);
 		let refusal: string | undefined;
 		let runContext = context;
 		try {
@@ -713,8 +715,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				name: calledName,
 				// The calls of one message start together: the guard judges this one only once the earlier calls
 				// that can change what it reads for it have run.
-				earlier: matches => earlierCalls(context, signal, matches),
-				earlierInMessage: matches => earlierCallsOfMessage(context, signal, matches),
+				earlier: matches => earlierCalls(context, checkSignal, matches),
+				earlierInMessage: matches => earlierCallsOfMessage(context, checkSignal, matches),
 				onTargets: judgedTargets => {
 					runContext = { ...context, judgedTargets } as AgentToolContext;
 				},
@@ -722,8 +724,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// An advisor or side loop brings its own guard: its refusals neither count for nor stop this session's agent.
 			const check = async (call: ToolGuardCall) =>
 				context?.toolGuard
-					? await context.toolGuard.check(call, signal)
-					: await this.runner.runToolGuard?.(call, signal);
+					? await context.toolGuard.check(call, checkSignal)
+					: await this.runner.runToolGuard?.(call, checkSignal);
 			refusal = await check(guarded);
 			if (refusal === undefined && judgesFoundFiles(this.tool)) {
 				runContext = {

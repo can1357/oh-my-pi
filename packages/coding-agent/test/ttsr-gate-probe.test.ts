@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { applyGlyphCodec } from "@oh-my-pi/pi-ai/utils/glyph-codec";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -427,7 +428,7 @@ describe("TTSR gate command probes", () => {
 
 	describe("on a call Cursor runs", () => {
 		const GUARDED = "config.env";
-		type Frame = { earlierSettled: () => Promise<void> | undefined };
+		type Frame = { earlierSettled: () => Promise<void> | undefined; signal?: AbortSignal };
 		const frames: [string, (handlers: CursorExecHandlers, frame: Frame) => Promise<unknown>][] = [
 			["shell", (handlers, frame) => handlers.shell(shellArgs(), frame)],
 			[
@@ -438,6 +439,14 @@ describe("TTSR gate command probes", () => {
 				"piBash",
 				(handlers, frame) =>
 					handlers.piBash(
+						{ args: createMessage(PiBashExecArgsSchema, { command: "git push" }), toolCallId: "push-1" },
+						frame,
+					),
+			],
+			[
+				"piBash of a Claude model",
+				(handlers, frame) =>
+					applyGlyphCodec({ messages: [] }).wrapCursorExecHandlers(handlers).piBash!(
 						{ args: createMessage(PiBashExecArgsSchema, { command: "git push" }), toolCallId: "push-1" },
 						frame,
 					),
@@ -471,11 +480,15 @@ describe("TTSR gate command probes", () => {
 		const shellArgs = () => createMessage(ShellArgsSchema, { command: "git push", toolCallId: "push-1" });
 
 		/** Runs one frame under a probe refusing it once `config.env` exists; `ran` tells whether it took effect. */
-		async function runFrame(run: (typeof frames)[number][1], earlierSettled: Frame["earlierSettled"]) {
+		async function runFrame(
+			run: (typeof frames)[number][1],
+			earlierSettled: Frame["earlierSettled"],
+			{ command = `[ ! -e ${GUARDED} ]`, signal }: { command?: string; signal?: AbortSignal } = {},
+		) {
 			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
 			const { coordinator } = probeSetup(
 				[
-					probeRule("no-secrets", `[ ! -e ${GUARDED} ]`, {
+					probeRule("no-secrets", command, {
 						condition: ["git push", "kept"],
 						scope: ["tool:bash", "tool:delete", "tool:write"],
 					}),
@@ -513,7 +526,7 @@ describe("TTSR gate command probes", () => {
 			try {
 				const result = JSON.stringify(
 					// The provider answers a frame whose handler throws with that error.
-					await run(handlers, { earlierSettled }).catch(String),
+					await run(handlers, { earlierSettled, signal }).catch(String),
 				);
 				const untouched = fs.existsSync(kept) && fs.readFileSync(kept, "utf8") === "keep";
 				return { result, ran: push.mock.calls.length > 0 || !untouched };
@@ -536,6 +549,25 @@ describe("TTSR gate command probes", () => {
 				const { result, ran } = await runFrame(run, () => Promise.reject(new Error("run ended")));
 				expect(result).toContain("run ended");
 				expect(ran).toBe(false);
+			},
+		);
+
+		it.each(frames)(
+			"[probe-23] does not run a %s frame whose turn is cancelled while its probe runs",
+			async (_name, run) => {
+				const turn = new AbortController();
+				const started = path.join(dir, "probe-started");
+				const watcher = fs.watch(dir, (_event, file) => {
+					if (file === "probe-started") turn.abort();
+				});
+				try {
+					const command = "touch probe-started; sleep 0.3";
+					const { ran } = await runFrame(run, () => undefined, { command, signal: turn.signal });
+					expect(fs.existsSync(started)).toBe(true);
+					expect(ran).toBe(false);
+				} finally {
+					watcher.close();
+				}
 			},
 		);
 	});

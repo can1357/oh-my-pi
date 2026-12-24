@@ -47,6 +47,19 @@ export function messageEarlierSettled(context: MessagePlace | undefined): ToolCa
 	);
 }
 
+/**
+ * The signal that ends a check of the call `toolCallId`: its own, or for a call Cursor runs, which has none, the
+ * turn's. Calls it makes, which can outlive the turn in a background job, do not get the turn's.
+ */
+export function guardSignal(
+	context: AgentToolContext | undefined,
+	toolCallId: string | undefined,
+	signal: AbortSignal | undefined,
+): AbortSignal | undefined {
+	const cursorCall = context?.cursorToolCall;
+	return signal ?? (cursorCall?.id === toolCallId ? cursorCall?.signal : undefined);
+}
+
 /** The origin of the calls that `toolCallId`, itself running under `context`, makes. */
 export function nestedCallOrigin(context: MessagePlace | undefined, toolCallId: string): ToolCallOrigin {
 	const origin = context?.origin;
@@ -72,6 +85,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 			resolvedName: string;
 			/** Waits for every call the model issued before this one; the run already started it after those it depends on. */
 			earlierSettled?(): Promise<void> | undefined;
+			/** Aborts when the turn is cancelled. The tool itself runs without it: a cancel stops only what has not started. */
+			signal?: AbortSignal;
 		};
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;

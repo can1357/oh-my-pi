@@ -305,7 +305,7 @@ function createBridgeToolContext(
 	return {
 		context: base && {
 			...base,
-			cursorToolCall: { id, name, resolvedName, earlierSettled: frame?.earlierSettled },
+			cursorToolCall: { id, name, resolvedName, earlierSettled: frame?.earlierSettled, signal: frame?.signal },
 			rawImages: true,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);

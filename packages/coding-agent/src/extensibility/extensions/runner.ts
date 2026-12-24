@@ -47,7 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker, resolveToolTier } from "../../tools/approval";
-import { messageEarlierSettled, nestedCallOrigin } from "../../tools/context";
+import { guardSignal, messageEarlierSettled, nestedCallOrigin } from "../../tools/context";
 import { earlierCalls, earlierCallsOfMessage, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -1028,8 +1028,9 @@ export class ExtensionRunner {
 		const findsFiles = judgesFoundFiles(resolved.tool);
 		if (findsFiles || findsTargets(resolved.tool)) {
 			const { origin, toolCall, toolSecrets: secrets, toolGuard } = context;
+			const signal = guardSignal(context, options?.callerId, options?.signal);
 			const check = (guarded: ToolGuardCall) =>
-				toolGuard ? toolGuard.check(guarded, options?.signal) : this.runToolGuard(guarded, options?.signal);
+				toolGuard ? toolGuard.check(guarded, signal) : this.runToolGuard(guarded, signal);
 			const call: ToolGuardCall = {
 				toolCallId,
 				tool: resolved.tool,
@@ -1042,8 +1043,8 @@ export class ExtensionRunner {
 				tier: resolveToolTier(resolved.tool, params, context),
 				// Approval and the harm guard decided on the caller's call; only rule gates judge again.
 				prompted: true,
-				earlier: matches => earlierCalls(context, options?.signal, matches),
-				earlierInMessage: matches => earlierCallsOfMessage(context, options?.signal, matches),
+				earlier: matches => earlierCalls(context, signal, matches),
+				earlierInMessage: matches => earlierCallsOfMessage(context, signal, matches),
 				onTargets: judgedTargets => {
 					context = { ...context, judgedTargets };
 				},
