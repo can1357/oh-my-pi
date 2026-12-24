@@ -173,6 +173,52 @@ describe("openai-completions signed-thinking prefix mismatch recovery", () => {
 		expect(result.errorMessage).toContain("bound to a different conversation");
 	});
 
+	it("applies cached drops on a warm session but the error opt-out sends the signed history anyway", async () => {
+		// Warm the cache: the first request recovers once and latches the drop.
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const warm = await signedHistory("reasoning_details");
+		const warmRun = await runStream(target, { messages: warm }, [prefixError, answer], { providerSessionState });
+		expect(warmRun.fetch.bodies).toHaveLength(2);
+
+		// A later request on the same session state omits the signed history
+		// (the gateway never reports the mismatch again)...
+		const followUp = await signedHistory("reasoning_details");
+		const silent = await runStream(target, { messages: followUp }, [answer], { providerSessionState });
+		expect(silent.fetch.bodies).toHaveLength(1);
+		expect(JSON.stringify(silent.fetch.bodies[0])).not.toContain("sig-a");
+		expect(silent.result.stopReason).toBe("stop");
+
+		// ...but a fresh session state under the "error" opt-out must still
+		// send the block, so the gateway's 400 surfaces instead of a silent strip.
+		const optedOut = await runStream(
+			target,
+			{ messages: await signedHistory("reasoning_details") },
+			[prefixError, answer],
+			{ providerSessionState, anthropicPrefixMismatchBehavior: "error" },
+		);
+		expect(optedOut.fetch.bodies).toHaveLength(1);
+		expect(JSON.stringify(optedOut.fetch.bodies[0])).toContain("sig-a");
+		expect(optedOut.result.stopReason).toBe("error");
+	});
+
+	it("does not retry a matching 400 thrown after a 200 response", async () => {
+		// An `onResponse` hook throwing after the gateway accepted the stream
+		// must not latch a permanent history change; only the gateway's own
+		// HTTP 400 targets this recovery.
+		const messages = await signedHistory("reasoning_details");
+		let hookThrew = false;
+		const { result, fetch } = await runStream(target, { messages }, [answer], {
+			onResponse: () => {
+				hookThrew = true;
+				throw new Error("messages.3.content.0: Invalid `signature` in `thinking` block.");
+			},
+		});
+		expect(hookThrew).toBe(true);
+		expect(fetch.bodies).toHaveLength(1);
+		expect(JSON.stringify(fetch.bodies[0])).toContain("sig-a");
+		expect(result.stopReason).toBe("error");
+	});
+
 	it("does not retry an unrelated 400 with signed thinking in the history", async () => {
 		const messages = await signedHistory("reasoning_details");
 		const { result, fetch } = await runStream(target, { messages }, [
