@@ -31,7 +31,7 @@ import { type ByteSource } from "./source";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions, MemberSource } from "./types";
 
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
-const CENTRAL_HEADER_SIGNATURE = 0x02014b50;
+export const CENTRAL_HEADER_SIGNATURE = 0x02014b50;
 const ZIP64_EOCD_SIGNATURE = 0x06064b50;
 const ZIP64_LOCATOR_SIGNATURE = 0x07064b50;
 const EOCD_SIGNATURE = 0x06054b50;
@@ -44,11 +44,13 @@ const U16_MAX = 0xffff;
 const U32_MAX = 0xffffffff;
 const UTF8_FLAG = 0x0800;
 const ENCRYPTED_FLAG = 0x0001;
+const DATA_DESCRIPTOR_FLAG = 0x0008;
 const STRONG_ENCRYPTION_FLAG = 0x0040;
 const UNIX_HOST = 3;
 const OSX_HOST = 19;
 const FILE_TYPE_MASK = 0o170000;
 const DIRECTORY_TYPE = 0o040000;
+const REGULAR_TYPE = 0o100000;
 const SYMLINK_TYPE = 0o120000;
 const WINDOWS_EPOCH_FILETIME_MS = 11_644_473_600_000n;
 const SUPPORTED_METHODS: Readonly<Partial<Record<number, true>>> = {
@@ -66,7 +68,7 @@ const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
 const LEGACY_NAME_DECODER = new TextDecoder("windows-1252");
 const TEXT_ENCODER = new TextEncoder();
 
-interface CentralDirectoryInfo {
+export interface CentralDirectoryInfo {
 	entries: number;
 	offset: number;
 	size: number;
@@ -97,6 +99,32 @@ interface ParsedExtra {
 interface ParsedZipEntry {
 	entry: ArchiveIndexEntry;
 	isSymlink: boolean;
+}
+
+/** One central-directory record with what is needed to move or replace it. */
+export interface ZipRecord {
+	/** Normalized path; undefined when the stored name has no safe one. */
+	path: string | undefined;
+	isRegularFile: boolean;
+	/** The record's `[start, end)` within the central directory. */
+	centralStart: number;
+	centralEnd: number;
+	/** Where the central record keeps its local-header offset: a u64 in the ZIP64 extra field, or the plain u32. */
+	offsetField: number;
+	offsetIsZip64: boolean;
+	/** Absolute position of the local header. */
+	localOffset: number;
+	flags: number;
+	crc: number;
+	compressedSize: number;
+	uncompressedSize: number;
+}
+
+/** An indexed ZIP with its raw central directory. */
+export interface ZipIndex {
+	entries: ArchiveIndexEntry[];
+	info: CentralDirectoryInfo;
+	directory: Uint8Array;
 }
 
 function archiveError(error: unknown, context: string): ArchiveError {
@@ -453,6 +481,7 @@ function parseCentralDirectory(
 	directory: Uint8Array,
 	info: CentralDirectoryInfo,
 	options: FormatReadOptions,
+	records?: ZipRecord[],
 ): ParsedZipEntry[] {
 	const parsed: ParsedZipEntry[] = [];
 	let offset = 0;
@@ -509,6 +538,29 @@ function parseCentralDirectory(
 			throw new ArchiveError(`Encrypted ZIP member '${rawPath}' is not supported`);
 		}
 		const normalizedPath = normalizeArchiveEntryPath(rawPath);
+		let record: ZipRecord | undefined;
+		if (records) {
+			const offsetIsZip64 = localOffsetRaw === U32_MAX && extra.zip64 !== undefined;
+			record = {
+				path: normalizedPath,
+				isRegularFile: false,
+				centralStart: offset,
+				centralEnd: end,
+				offsetField: offsetIsZip64
+					? extra.zip64!.byteOffset -
+						directory.byteOffset +
+						(uncompressedRaw === U32_MAX ? 8 : 0) +
+						(compressedRaw === U32_MAX ? 8 : 0)
+					: offset + 42,
+				offsetIsZip64,
+				localOffset: values.localHeaderOffset + info.archiveOffset,
+				flags,
+				crc,
+				compressedSize: values.compressedSize,
+				uncompressedSize: values.uncompressedSize,
+			};
+			records.push(record);
+		}
 		if (normalizedPath) {
 			assertArchiveMemberSizeField(Math.max(values.uncompressedSize, values.compressedSize), normalizedPath);
 			const host = versionMadeBy >>> 8;
@@ -517,6 +569,7 @@ function parseCentralDirectory(
 			const isDirectory =
 				isArchiveDirectoryName(rawPath) || fileType === DIRECTORY_TYPE || (externalAttributes & 0x10) !== 0;
 			const isSymlink = fileType === SYMLINK_TYPE && !isDirectory;
+			if (record) record.isRegularFile = !isDirectory && (fileType === 0 || fileType === REGULAR_TYPE);
 			const localHeaderOffset = values.localHeaderOffset + info.archiveOffset;
 			checkedEnd(localHeaderOffset, 30, source.size, `local header for '${normalizedPath}'`);
 			const member = new ZipMemberSource(
@@ -544,12 +597,17 @@ function parseCentralDirectory(
 	return parsed;
 }
 
-async function readZipImpl(source: ByteSource, options: FormatReadOptions): Promise<ArchiveIndexEntry[]> {
+/** Index a ZIP, listing every central-directory record in `records` when given. */
+export async function readZipIndex(
+	source: ByteSource,
+	options: FormatReadOptions,
+	records?: ZipRecord[],
+): Promise<ZipIndex> {
 	const info = await readCentralDirectoryInfo(source, options.limits);
-	if (info.size === 0) return [];
+	if (info.size === 0) return { entries: [], info, directory: new Uint8Array(0) };
 	const directory = await source.read(info.offset, info.offset + info.size);
 	if (directory.byteLength !== info.size) throw new ArchiveError("Invalid ZIP archive: truncated central directory");
-	const parsed = parseCentralDirectory(source, directory, info, options);
+	const parsed = parseCentralDirectory(source, directory, info, options, records);
 	for (const item of parsed) {
 		if (!item.isSymlink) continue;
 		assertArchivePathBytes(item.entry.size, "symlink target", options.limits.maxPathBytes);
@@ -569,13 +627,121 @@ async function readZipImpl(source: ByteSource, options: FormatReadOptions): Prom
 			resolveTarget: targetPath !== undefined,
 		};
 	}
-	return parsed.map(item => item.entry);
+	return { entries: parsed.map(item => item.entry), info, directory };
+}
+
+/** End of `record`'s member data in `bytes`, whose local records all precede `limit`. */
+export function zipDataEnd(bytes: Uint8Array, record: ZipRecord, limit: number): number {
+	const label = record.path ?? "unsafe path";
+	const headerEnd = checkedEnd(record.localOffset, 30, limit, `local header for '${label}'`);
+	if (readUInt32LE(bytes, record.localOffset) !== LOCAL_HEADER_SIGNATURE) {
+		throw new ArchiveError(`Invalid ZIP archive: malformed local header for '${label}'`);
+	}
+	const dataStart =
+		headerEnd + readUInt16LE(bytes, record.localOffset + 26) + readUInt16LE(bytes, record.localOffset + 28);
+	return checkedEnd(dataStart, record.compressedSize, limit, `data for '${label}'`);
+}
+
+/** Byte length of the data descriptor at `offset`, whose signature and ZIP64 width are both optional. */
+export function zipDescriptorLength(bytes: Uint8Array, offset: number, record: ZipRecord): number {
+	if ((record.flags & DATA_DESCRIPTOR_FLAG) === 0) return 0;
+	for (const zip64 of [false, true]) {
+		const fields = new Uint8Array(zip64 ? 24 : 16);
+		writeUInt32LE(fields, 0, DATA_DESCRIPTOR_SIGNATURE);
+		writeUInt32LE(fields, 4, record.crc);
+		if (zip64) {
+			writeUInt64LE(fields, 8, record.compressedSize);
+			writeUInt64LE(fields, 16, record.uncompressedSize);
+		} else {
+			writeUInt32LE(fields, 8, record.compressedSize);
+			writeUInt32LE(fields, 12, record.uncompressedSize);
+		}
+		for (const descriptor of [fields, fields.subarray(4)]) {
+			if (descriptor.every((byte, index) => bytes[offset + index] === byte)) return descriptor.byteLength;
+		}
+	}
+	return 0;
+}
+
+/** The archive comment of a complete ZIP file. */
+export function zipComment(bytes: Uint8Array): Uint8Array {
+	const tail = bytes.subarray(Math.max(0, bytes.byteLength - EOCD_LENGTH - MAX_COMMENT_LENGTH));
+	return tail.subarray(findEocd(tail) + EOCD_LENGTH);
+}
+
+/** Point the central record at `offsetField` of `directory` to its moved local header. */
+export function writeZipLocalOffset(directory: Uint8Array, record: ZipRecord, localOffset: number): void {
+	if (record.offsetIsZip64) writeUInt64LE(directory, record.offsetField, localOffset);
+	else writeUInt32LE(directory, record.offsetField, localOffset);
+}
+
+/**
+ * Encode one member as {@link encodeZip} does, dated `mtime`, as separate local and central records; the
+ * central one points at `localOffset`. `replacedCentral` is the central record whose attributes it keeps.
+ */
+export async function encodeZipMember(
+	memberPath: string,
+	data: Uint8Array,
+	mtime: Date,
+	localOffset: number,
+	replacedCentral?: Uint8Array,
+): Promise<{ local: Uint8Array; central: Uint8Array }> {
+	const encoded = await encodeZip([[memberPath, data]]);
+	const centralStart = encoded.byteLength - EOCD_LENGTH - 46 - readUInt16LE(encoded, 26);
+	const local = encoded.subarray(0, centralStart);
+	const central = encoded.subarray(centralStart, encoded.byteLength - EOCD_LENGTH);
+	const time = (mtime.getHours() << 11) | (mtime.getMinutes() << 5) | (mtime.getSeconds() >> 1);
+	const date = ((mtime.getFullYear() - 1980) << 9) | ((mtime.getMonth() + 1) << 5) | mtime.getDate();
+	writeUInt16LE(local, 10, time);
+	writeUInt16LE(local, 12, date);
+	writeUInt16LE(central, 12, time);
+	writeUInt16LE(central, 14, date);
+	if (replacedCentral) {
+		// The host system that made the record decides how its attributes are read.
+		central.set(replacedCentral.subarray(4, 6), 4);
+		central.set(replacedCentral.subarray(38, 42), 38);
+	}
+	writeUInt32LE(central, 42, localOffset);
+	return { local, central };
+}
+
+/** The records closing a ZIP: end of central directory, preceded by its ZIP64 form when the count needs it. */
+export function encodeZipTrailer(
+	count: number,
+	centralSize: number,
+	centralOffset: number,
+	comment: Uint8Array = new Uint8Array(0),
+): Uint8Array {
+	const zip64 = count >= U16_MAX;
+	const eocd = zip64 ? ZIP64_EOCD_LENGTH + ZIP64_LOCATOR_LENGTH : 0;
+	const output = new Uint8Array(eocd + EOCD_LENGTH + comment.byteLength);
+	if (zip64) {
+		writeUInt32LE(output, 0, ZIP64_EOCD_SIGNATURE);
+		writeUInt64LE(output, 4, 44);
+		writeUInt16LE(output, 12, 45);
+		writeUInt16LE(output, 14, 45);
+		writeUInt64LE(output, 24, count);
+		writeUInt64LE(output, 32, count);
+		writeUInt64LE(output, 40, centralSize);
+		writeUInt64LE(output, 48, centralOffset);
+		writeUInt32LE(output, ZIP64_EOCD_LENGTH, ZIP64_LOCATOR_SIGNATURE);
+		writeUInt64LE(output, ZIP64_EOCD_LENGTH + 8, centralOffset + centralSize);
+		writeUInt32LE(output, ZIP64_EOCD_LENGTH + 16, 1);
+	}
+	writeUInt32LE(output, eocd, EOCD_SIGNATURE);
+	writeUInt16LE(output, eocd + 8, zip64 ? U16_MAX : count);
+	writeUInt16LE(output, eocd + 10, zip64 ? U16_MAX : count);
+	writeUInt32LE(output, eocd + 12, centralSize);
+	writeUInt32LE(output, eocd + 16, centralOffset);
+	writeUInt16LE(output, eocd + 20, comment.byteLength);
+	output.set(comment, eocd + EOCD_LENGTH);
+	return output;
 }
 
 /** Index a ZIP/ZIP64 archive lazily from its central directory. */
 export const readZip: FormatReader = async (source, options) => {
 	try {
-		return await readZipImpl(source, options);
+		return (await readZipIndex(source, options)).entries;
 	} catch (error) {
 		throw archiveError(error, "Failed to read ZIP archive");
 	}
@@ -661,9 +827,8 @@ export async function encodeZip(members: Iterable<readonly [string, Uint8Array]>
 		if (localSize >= U32_MAX || centralSize >= U32_MAX) {
 			throw new ArchiveError("ZIP archive is too large to write member offsets safely");
 		}
-		const zip64 = count >= U16_MAX;
-		const trailerLength = EOCD_LENGTH + (zip64 ? ZIP64_EOCD_LENGTH + ZIP64_LOCATOR_LENGTH : 0);
-		const totalSize = localSize + centralSize + trailerLength;
+		const trailer = encodeZipTrailer(count, centralSize, localSize);
+		const totalSize = localSize + centralSize + trailer.byteLength;
 		if (!Number.isSafeInteger(totalSize)) throw new ArchiveError("ZIP archive is too large to write");
 		const output = new Uint8Array(totalSize);
 		let outputOffset = 0;
@@ -675,27 +840,7 @@ export async function encodeZip(members: Iterable<readonly [string, Uint8Array]>
 			output.set(part, outputOffset);
 			outputOffset += part.byteLength;
 		}
-		if (zip64) {
-			const zip64EocdOffset = outputOffset;
-			writeUInt32LE(output, outputOffset, ZIP64_EOCD_SIGNATURE);
-			writeUInt64LE(output, outputOffset + 4, 44);
-			writeUInt16LE(output, outputOffset + 12, 45);
-			writeUInt16LE(output, outputOffset + 14, 45);
-			writeUInt64LE(output, outputOffset + 24, count);
-			writeUInt64LE(output, outputOffset + 32, count);
-			writeUInt64LE(output, outputOffset + 40, centralSize);
-			writeUInt64LE(output, outputOffset + 48, localSize);
-			outputOffset += ZIP64_EOCD_LENGTH;
-			writeUInt32LE(output, outputOffset, ZIP64_LOCATOR_SIGNATURE);
-			writeUInt64LE(output, outputOffset + 8, zip64EocdOffset);
-			writeUInt32LE(output, outputOffset + 16, 1);
-			outputOffset += ZIP64_LOCATOR_LENGTH;
-		}
-		writeUInt32LE(output, outputOffset, EOCD_SIGNATURE);
-		writeUInt16LE(output, outputOffset + 8, zip64 ? U16_MAX : count);
-		writeUInt16LE(output, outputOffset + 10, zip64 ? U16_MAX : count);
-		writeUInt32LE(output, outputOffset + 12, centralSize);
-		writeUInt32LE(output, outputOffset + 16, localSize);
+		output.set(trailer, outputOffset);
 		return output;
 	} catch (error) {
 		throw archiveError(error, "Failed to encode ZIP archive");

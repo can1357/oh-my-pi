@@ -665,14 +665,19 @@ export interface IsolationHandle {
  */
 
 /**
- * Deterministic task-isolation dir of one run (`repoRoot` + agent id) under the
- * worktrees dir: it holds the owner marker and either the native `m` mount or
- * the record of an ovnfs checkout (see `./ovnfs`).
+ * Create a fresh task-isolation dir under the worktrees dir: it holds the owner
+ * marker and either the native `m` mount or the record of an ovnfs checkout
+ * (see `./ovnfs`). Every call gets its own dir, because another omp process may
+ * be running the same agent id on the same repo.
  */
-export function taskIsolationBaseDir(repoRoot: string, id: string): string {
-	const key = `${path.resolve(repoRoot)}\0${id}`;
+export async function createTaskIsolationDir(repoRoot: string, id: string): Promise<string> {
+	const key = `${path.resolve(repoRoot)}\0${id}\0${crypto.randomUUID()}`;
 	const digest = Bun.hash(key).toString(16).padStart(16, "0").slice(-TASK_ISOLATION_DIR_DIGEST_CHARS);
-	return getWorktreeDir(`${TASK_ISOLATION_DIR_PREFIX}${digest}`);
+	const baseDir = getWorktreeDir(`${TASK_ISOLATION_DIR_PREFIX}${digest}`);
+	await fs.mkdir(path.dirname(baseDir), { recursive: true });
+	// Not recursive: a digest collision must fail here rather than share another run's dir.
+	await fs.mkdir(baseDir);
+	return baseDir;
 }
 
 /**
@@ -720,22 +725,20 @@ export async function ensureIsolation(
 ): Promise<IsolationHandle> {
 	const repoRoot = await getRepoRoot(baseCwd);
 	const sourceCommonDir = vcs.requireGit(repoRoot).info().commonDir;
-	const baseDir = taskIsolationBaseDir(repoRoot, id);
-	const mergedDir = path.join(baseDir, TASK_ISOLATION_MOUNT_DIR);
 	const resolution = await natives.isoResolve(preferred ?? null);
 	const candidates = resolution.candidates.length > 0 ? resolution.candidates : [resolution.kind];
 	let fallbackReason = resolution.reason ?? null;
 
 	for (const candidate of candidates) {
-		await fs.rm(baseDir, { recursive: true, force: true });
-		// Claim ownership before the backend materialises `m`. Backends only
-		// create/replace `mergedDir` (and overlay upper/work), never the base
-		// dir, so the marker survives `isoStart` — and a concurrent
-		// `omp worktree clear` never sees this sandbox without a live owner,
-		// even while a large clone is still in progress.
-		await fs.mkdir(baseDir, { recursive: true });
-		await writeIsolationOwner(baseDir, id);
+		const baseDir = await createTaskIsolationDir(repoRoot, id);
+		const mergedDir = path.join(baseDir, TASK_ISOLATION_MOUNT_DIR);
 		try {
+			// Claim ownership before the backend materialises `m`. Backends only
+			// create/replace `mergedDir` (and overlay upper/work), never the base
+			// dir, so the marker survives `isoStart` — and a concurrent
+			// `omp worktree clear` never sees this sandbox without a live owner,
+			// even while a large clone is still in progress.
+			await writeIsolationOwner(baseDir, id);
 			await natives.isoStart(candidate, repoRoot, mergedDir);
 			// Sever the isolation's git metadata from the source checkout. Copy
 			// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
@@ -1051,9 +1054,9 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 
 /**
  * Capture task-only changes from the isolation worktree onto a parent-repo
- * branch named `omp/task/${taskId}`. Only root-repo changes go on the branch;
- * nested-repo patches are returned separately because the parent git can't
- * track files inside gitlinks.
+ * branch named `branchName`, replacing what an earlier commit of the same run
+ * put there. Only root-repo changes go on the branch; nested-repo patches are
+ * returned separately because the parent git can't track files inside gitlinks.
  *
  * Commits are built as detached objects through temporary indexes and the
  * branch ref is written once the whole chain exists, so no checkout is ever
@@ -1078,6 +1081,7 @@ export async function commitToBranch(
 	isolationDir: string,
 	baseline: WorktreeBaseline,
 	taskId: string,
+	branchName: string,
 	description: string | undefined,
 	commitMessage?: (diff: string) => Promise<string | null>,
 	delta?: DeltaPatchResult,
@@ -1093,7 +1097,6 @@ export async function commitToBranch(
 
 	const repoRoot = baseline.root.repoRoot;
 	const repo = vcs.requireGit(repoRoot);
-	const branchName = `omp/task/${taskId}`;
 	const fallbackMessage = description || taskId;
 
 	let tip: string;
@@ -1112,7 +1115,7 @@ export async function commitToBranch(
 		// Transfer the agent's commit objects (which live in isolation's `.git`,
 		// stranded once `cleanupIsolation` tears the workspace down) into the
 		// parent repo's object DB and create the branch at the agent's HEAD.
-		// `+HEAD:…` force-overwrites a stale branch from a prior run.
+		// `+HEAD:…` force-overwrites the branch an earlier commit of this run left.
 		await repo.fetch(isolationDir, "HEAD", `refs/heads/${branchName}`, GIT_NETWORK_TIMEOUT_MS);
 		tip = isolationHead;
 		// Leftover = anything still uncommitted in isolation on top of the

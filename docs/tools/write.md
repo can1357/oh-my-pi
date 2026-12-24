@@ -65,7 +65,7 @@ Single-shot result.
 6. It calls `#resolveArchiveWritePath()`. Candidate archive files are checked longest-first; when none exists, the shortest candidate archive path is used for creating a new container.
 7. Archive writes call `enforcePlanModeWrite(..., { op: exists ? "update" : "create" })`, then `#writeArchiveEntry()`.
    - The parent directory is created recursively.
-   - Existing entries are loaded through `readArchiveEntries()`, the target is replaced in the entry map, and `writeArchive()` serializes a complete replacement.
+   - Existing archives use `updateArchive()` to replace or add one member while preserving untouched entries. New archives use `writeArchive()`. Writing over a directory member or beneath an existing symlink or file member is refused.
    - Empty writes to missing selector-shaped members are refused. Replacing an existing text member with an incomplete read projection is also refused.
    - The replacement is written to a sibling temporary path and renamed over the destination. Existing archive symlinks are resolved first so the target is updated rather than replacing the symlink.
    - ZIP-format aliases remain ZIP. Tar gzip compression is selected for `.tar.gz`/`.tgz`, zstd for `.tar.zst`/`.tzst`; `.asar` containers are rewritten through the same boundary. Read-only formats (`.7z`, `.rar`, …) are rejected.
@@ -224,7 +224,7 @@ content: ""
 
 - Archive path detection runs before SQLite detection. A path that matches an archive selector is never treated as SQLite.
 - SQLite detection declines when an existing file with a `.sqlite` / `.db` suffix lacks SQLite magic bytes; the path falls back to a plain file write.
-- Archive rewriting uses the unified `readArchiveEntries()` / `writeArchive()` boundary and a temp-file rename. String members are encoded as UTF-8.
+- Archive writes use `updateArchive()` for existing archives or `writeArchive()` for new archives, then a temp-file rename. String members are encoded as UTF-8.
 - For an existing archive symlink, the writer infers format from the resolved target's suffix, falling back to uncompressed tar when that suffix is unknown; the selector's suffix does not override this.
 - The prompt forbids two common anti-patterns: using `write` for routine edits that should use `edit`, and creating `*.md` / `README` files unless explicitly requested. It also forbids emojis unless requested.
 - Generic write receipts count UTF-8 bytes with `Buffer.byteLength(...)`; handler-owned receipts define their own content/status wording.

@@ -13,5 +13,6 @@ export * from "./reader";
 export * from "./registry";
 export * from "./source";
 export * from "./types";
+export * from "./update";
 export * from "./write";
 export * from "./zip-package";

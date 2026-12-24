@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `updateArchive` to replace or add one member of a zip, tar or asar archive while leaving every other member as it was ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

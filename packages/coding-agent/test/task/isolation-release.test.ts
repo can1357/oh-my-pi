@@ -25,14 +25,14 @@ afterEach(async () => {
 /**
  * Runs a kept-alive branch-mode isolated agent whose workspace delta is
  * `runEndPatch` when it finishes and `releasePatch` when it is released, and
- * returns how many times a task branch was committed.
+ * returns the branch each commit targeted.
  */
 async function commitsAcrossRelease(
 	id: string,
 	runEndPatch: string,
 	releasePatch: string,
 	options: { cleanup?: () => Promise<void>; afterRun?: () => Promise<void> } = {},
-): Promise<number> {
+): Promise<string[]> {
 	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
 	tempRoots.push(artifactsDir);
 	const result = taskResult(id, "task", { output: "done", durationMs: 1, requests: 0 });
@@ -49,9 +49,11 @@ async function commitsAcrossRelease(
 	vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue(baseline);
 	vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(options.cleanup ?? (async () => {}));
 	vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: releasePatch, nestedPatches: [] });
-	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
+	const branches: string[] = [];
+	vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, _baseline, _taskId, branchName) => {
 		events.push("commit");
-		return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: runEndPatch, nestedPatches: [] };
+		branches.push(branchName);
+		return { branchName, baseSha: "base", rootPatch: runEndPatch, nestedPatches: [] };
 	});
 	const session = {
 		prepareForHeadlessAdvisorDrain: () => {},
@@ -94,7 +96,7 @@ async function commitsAcrossRelease(
 	});
 	if (options.afterRun) await options.afterRun();
 	else await AgentLifecycleManager.global().release(id);
-	return commitSpy.mock.calls.length;
+	return branches;
 }
 
 describe("isolated agent release", () => {
@@ -103,9 +105,14 @@ describe("isolated agent release", () => {
 	it.each([
 		["ReleaseUnchanged", patch, 1],
 		["ReleaseChanged", `${patch}+follow-up\n`, 2],
-	] as const)("commits only changed work on release (%s)", async (id, releasePatch, commits) => {
-		expect(await commitsAcrossRelease(id, patch, releasePatch)).toBe(commits);
-	});
+	] as const)(
+		"commits only changed work on release, to the run's one branch (%s)",
+		async (id, releasePatch, commits) => {
+			const branches = await commitsAcrossRelease(id, patch, releasePatch);
+			expect(branches).toHaveLength(commits);
+			expect(new Set(branches).size).toBe(1);
+		},
+	);
 
 	it("lets held peer messages wake the agent only after the run-end branch is committed", async () => {
 		await commitsAcrossRelease("ReleaseAfterCapture", patch, patch);

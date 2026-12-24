@@ -1,6 +1,6 @@
 /**
  * A failed ovnfs checkout removal must not erase the record `omp worktree clear`
- * needs. Reusing the slot moves that record aside; a lost creation reply keeps it.
+ * needs, a lost creation reply keeps it, and no run touches another run's record.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -16,11 +16,9 @@ import { OVNFS_CHECKOUT_FILE, releaseOvnfsCheckout } from "../../src/ovnfs/task-
 import { ovnfsWorkspace } from "../../src/task/ovnfs";
 import * as executorModule from "../../src/task/executor";
 import * as worktreeModule from "../../src/task/worktree";
-import { taskIsolationBaseDir } from "../../src/task/worktree";
 import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const COMMAND = "/opt/ovnfs/ovnfs";
-const STALE = "omp-authrefactor-stale1";
 
 interface CheckoutRecord {
 	command: string;
@@ -90,18 +88,10 @@ describe("ovnfs checkout recovery", () => {
 		throw new client.OvnfsError("busy", "checkout is busy");
 	}
 
-	async function plant(repo: string, agentId: string, checkout: string, pid: number): Promise<string> {
-		const baseDir = taskIsolationBaseDir(repo, agentId);
-		await fs.mkdir(baseDir, { recursive: true });
-		await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout }));
-		await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify({ pid, id: agentId }));
-		return baseDir;
-	}
-
-	async function retainedDirs(baseDir: string): Promise<string[]> {
-		const prefix = `${path.basename(baseDir)}.retained-`;
-		const names = await fs.readdir(path.dirname(baseDir));
-		return names.filter(name => name.startsWith(prefix)).map(name => path.join(path.dirname(baseDir), name));
+	/** The task-isolation dirs on disk. */
+	async function isolationDirs(): Promise<string[]> {
+		const parent = path.join(root, "wt");
+		return (await fs.readdir(parent)).map(name => path.join(parent, name));
 	}
 
 	async function deadPid(): Promise<number> {
@@ -114,75 +104,50 @@ describe("ovnfs checkout recovery", () => {
 		return (await Bun.file(path.join(dir, OVNFS_CHECKOUT_FILE)).json()) as CheckoutRecord;
 	}
 
-	it("reuses a slot after checkout removal fails without dropping the old record", async () => {
+	/** Opens two workspaces for the same repo and agent id, as two omp processes can. */
+	async function openTwice(repo: string, agentId: string) {
+		const first = await ovnfsWorkspace(COMMAND)(repo, agentId);
+		const [firstDir] = await isolationDirs();
+		const firstRecord = await readRecord(firstDir);
+		const second = await ovnfsWorkspace(COMMAND)(repo, agentId);
+		const secondDir = (await isolationDirs()).find(dir => dir !== firstDir) ?? "";
+		return { first, firstDir, firstRecord, second, secondDir };
+	}
+
+	it("gives each run of the same repo and id its own checkout and record", async () => {
 		const removed: string[] = [];
-		let failRemoval = true;
 		removalDaemon(op => {
 			removed.push(op.checkout ?? "");
-			if (failRemoval) busy();
 		});
-		const repo = await makeRepo("reuse");
-		const agentId = "AuthRefactor";
-		const baseDir = await plant(repo, agentId, STALE, await deadPid());
-		const owner = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text();
+		const { first, firstDir, firstRecord, second, secondDir } = await openTwice(await makeRepo("same-id"), "SameId");
 
-		const workspace = await ovnfsWorkspace(COMMAND)(repo, agentId);
+		expect(removed).toEqual([]);
+		expect(await readRecord(firstDir)).toEqual(firstRecord);
+		expect(first.dir).toBe(`/mnt/ovnfs/${firstRecord.checkout}`);
+		const secondRecord = await readRecord(secondDir);
+		expect(second.dir).toBe(`/mnt/ovnfs/${secondRecord.checkout}`);
 
-		const current = await readRecord(baseDir);
-		expect(current).toEqual({ command: COMMAND, checkout: expect.stringMatching(/^omp-authrefactor-[0-9a-f]{6}$/) });
-		expect(workspace.dir).toBe(`/mnt/ovnfs/${current.checkout}`);
-		const [sibling] = await retainedDirs(baseDir);
-		expect(sibling).toBeString();
-		expect(await readRecord(sibling)).toEqual({ command: COMMAND, checkout: STALE });
-		expect(await Bun.file(path.join(sibling, ISOLATION_OWNER_FILE)).text()).toBe(owner);
+		await first.cleanup();
+		expect(removed).toEqual([firstRecord.checkout]);
+		expect(await isolationDirs()).toEqual([secondDir]);
+		expect(await readRecord(secondDir)).toEqual(secondRecord);
+	});
 
-		failRemoval = false;
-		const beforeClear = removed.length;
+	it("clears a dead run's checkout and keeps the live run with the same id", async () => {
+		const removed: string[] = [];
+		removalDaemon(op => {
+			removed.push(op.checkout ?? "");
+		});
+		const { firstDir, firstRecord, secondDir } = await openTwice(await makeRepo("clear"), "Crashed");
+		await Bun.write(
+			path.join(firstDir, ISOLATION_OWNER_FILE),
+			JSON.stringify({ pid: await deadPid(), id: "Crashed" }),
+		);
+
 		vi.spyOn(console, "log").mockImplementation(() => {});
-		const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
-		expect(cleared).toEqual({ removed: 1, failed: 0 });
-		expect(removed.slice(beforeClear)).toEqual([STALE]);
-		await expect(fs.stat(sibling)).rejects.toMatchObject({ code: "ENOENT" });
-		expect(await readRecord(baseDir)).toEqual(current);
-	});
-
-	it("replaces a slot once its previous checkout is removed", async () => {
-		const removed: string[] = [];
-		removalDaemon(op => {
-			removed.push(op.checkout ?? "");
-		});
-		const repo = await makeRepo("removed");
-		const baseDir = await plant(repo, "Removed", STALE, await deadPid());
-
-		const workspace = await ovnfsWorkspace(COMMAND)(repo, "Removed");
-
-		expect(removed).toEqual([STALE]);
-		expect(await retainedDirs(baseDir)).toEqual([]);
-		const record = await readRecord(baseDir);
-		expect(record.command).toBe(COMMAND);
-		expect(record.checkout).not.toBe(STALE);
-		expect(workspace.dir).toBe(`/mnt/ovnfs/${record.checkout}`);
-	});
-
-	it("keeps the checkout record when it cannot be moved out of the slot", async () => {
-		const ops: string[] = [];
-		mockDaemon(op => {
-			ops.push(op.op);
-			if (op.op === "rm") throw new client.OvnfsError("busy", "checkout is busy");
-			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
-			throw new Error(op.op);
-		});
-		vi.spyOn(isolationRunner, "vacateIsolationSlot").mockResolvedValue(undefined);
-		const repo = await makeRepo("stuck");
-		const baseDir = await plant(repo, "Stuck", STALE, await deadPid());
-		const owner = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text();
-
-		await expect(ovnfsWorkspace(COMMAND)(repo, "Stuck")).rejects.toThrow(/previous checkout/);
-
-		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout: STALE });
-		expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).text()).toBe(owner);
-		expect(ops).not.toContain("new");
-		expect(await retainedDirs(baseDir)).toEqual([]);
+		expect(await clearWorktrees({ all: false, dryRun: false, json: true })).toEqual({ removed: 1, failed: 0 });
+		expect(removed).toEqual([firstRecord.checkout]);
+		expect(await isolationDirs()).toEqual([secondDir]);
 	});
 
 	it.each([
@@ -220,12 +185,12 @@ describe("ovnfs checkout recovery", () => {
 			return {};
 		});
 		const repo = await makeRepo(row.id);
-		const baseDir = taskIsolationBaseDir(repo, row.id);
 		await expect(ovnfsWorkspace(COMMAND)(repo, row.id)).rejects.toThrow(row.match);
 
 		expect(requested).toMatch(new RegExp(`^omp-${row.id.toLowerCase()}-[0-9a-f]{6}$`));
 		if (row.retained) {
 			expect(removed).toContain(requested);
+			const [baseDir] = await isolationDirs();
 			const record = { command: COMMAND, checkout: requested };
 			expect(await readRecord(baseDir)).toEqual(record);
 			expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).exists()).toBe(true);
@@ -233,18 +198,17 @@ describe("ovnfs checkout recovery", () => {
 			expect(await readRecord(baseDir)).toEqual(record);
 		} else {
 			expect(removed).toEqual(row.removeError ? [requested] : []);
-			await expect(fs.stat(baseDir)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await isolationDirs()).toEqual([]);
 		}
 	});
 
 	it("removes a new slot when the daemon cannot start", async () => {
 		vi.spyOn(daemon, "startDaemon").mockRejectedValue(new Error("cannot run /opt/ovnfs/ovnfs"));
 		const repo = await makeRepo("no-daemon");
-		const baseDir = taskIsolationBaseDir(repo, "NoDaemon");
 
 		await expect(ovnfsWorkspace(COMMAND)(repo, "NoDaemon")).rejects.toThrow(/cannot run \/opt\/ovnfs\/ovnfs/);
 
-		await expect(fs.stat(baseDir)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await isolationDirs()).toEqual([]);
 	});
 
 	it("keeps the checkout record when closing a workspace cannot remove its checkout", async () => {
@@ -257,7 +221,7 @@ describe("ovnfs checkout recovery", () => {
 		const repo = await makeRepo("cleanup");
 		const agentId = "Cleanup";
 		const workspace = await ovnfsWorkspace(COMMAND)(repo, agentId);
-		const baseDir = taskIsolationBaseDir(repo, agentId);
+		const [baseDir] = await isolationDirs();
 		const record = await readRecord(baseDir);
 
 		failRemoval = true;
@@ -342,7 +306,7 @@ describe("ovnfs checkout recovery", () => {
 		});
 		const agentId = "Branch";
 		const workspace = await ovnfsWorkspace(COMMAND)(repo, agentId);
-		const baseDir = taskIsolationBaseDir(repo, agentId);
+		const [baseDir] = await isolationDirs();
 		const { checkout } = await readRecord(baseDir);
 		const start = `${checkout}-start`;
 
@@ -386,12 +350,14 @@ describe("ovnfs checkout recovery", () => {
 			nested: [],
 		};
 		const captured = vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue(baseline);
-		const committed = vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
-			branchName: `omp/task/${agentId}`,
-			baseSha: "base",
-			rootPatch: patch,
-			nestedPatches: [],
-		});
+		const committed = vi
+			.spyOn(worktreeModule, "commitToBranch")
+			.mockImplementation(async (_dir, _baseline, _taskId, branchName) => ({
+				branchName,
+				baseSha: "base",
+				rootPatch: patch,
+				nestedPatches: [],
+			}));
 		const succeeded = taskResult(agentId, "task", { output: "done", durationMs: 1, requests: 0 });
 		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(succeeded);
 		const result = await isolationRunner.runIsolatedSubprocess({
@@ -426,12 +392,12 @@ describe("ovnfs checkout recovery", () => {
 			"branch",
 			binaryPatch,
 		);
-		expect(result.branchName).toBe("omp/task/BranchRun");
+		expect(result.branchName).toMatch(/^omp\/task\/BranchRun-[0-9a-f]{8}$/);
 		const start = opened.find(op => op.base);
 		expect(start?.base).toBe("b_1");
 		expect(captured.mock.calls).toEqual([[`/mnt/ovnfs/${start?.name}`, repo]]);
 		expect(committed).toHaveBeenCalledTimes(1);
 		expect(committed.mock.calls[0]?.[1]).toBe(baseline);
-		expect(committed.mock.calls[0]?.[5]).toEqual({ rootPatch: binaryPatch, nestedPatches: [] });
+		expect(committed.mock.calls[0]?.[6]).toEqual({ rootPatch: binaryPatch, nestedPatches: [] });
 	});
 });
