@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed isolated task workers resolving workspace packages from another checkout through an inherited node_modules symlink; they now use their own workspace packages ([#16533](https://github.com/can1357/oh-my-pi/pull/16533) by [@Komzpa](https://github.com/Komzpa))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
