@@ -11,7 +11,7 @@ import type {
 	Usage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { directoryIsEnterable, isEnoent, isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
+import { directoryIsEnterable, isEnoent, isRecord, logger, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { recordForeignSessionImport } from "./foreign-session-import";
 import {
@@ -179,7 +179,8 @@ async function recordedCwd(file: string): Promise<string | undefined> {
 	return undefined;
 }
 
-async function projectFiles(root: string): Promise<Array<{ file: string; cwd: string }>> {
+/** Session transcripts under `root`; a project directory that cannot be read is skipped and its error added to `errors`. */
+async function projectFiles(root: string, errors: unknown[]): Promise<Array<{ file: string; cwd: string }>> {
 	const registered = await readRegisteredProjects(root);
 	const found: Array<{ file: string; cwd: string }> = [];
 	for (const containerName of ["projects", ".projects"]) {
@@ -192,7 +193,10 @@ async function projectFiles(root: string): Promise<Array<{ file: string; cwd: st
 			if (!project.isDirectory()) continue;
 			const directory = path.join(container, project.name);
 			const entries = await fs.readdir(directory, { withFileTypes: true }).catch(err => {
-				if (!isEnoent(err)) throw err;
+				if (!isEnoent(err)) {
+					logger.warn("Failed to read Claude project directory", { path: directory, error: String(err) });
+					errors.push(err);
+				}
 				return [];
 			});
 			const cwd = projectCwd(project.name, registered);
@@ -470,9 +474,10 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 
 	/** Lists Claude sessions, reading a bounded transcript prefix only when indexed cwd metadata is absent. */
 	async list(): Promise<ForeignSessionInfo[]> {
+		const errors: unknown[] = [];
 		const [history, files] = await Promise.all([
 			readHistoryIndex(path.join(this.#root, "history.jsonl")),
-			projectFiles(this.#root),
+			projectFiles(this.#root, errors),
 		]);
 		const sessions: ForeignSessionInfo[] = [];
 		for (const item of files) {
@@ -497,6 +502,8 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 				// Files may disappear while Claude rotates its session store.
 			}
 		}
+		// An unreadable directory must not pass for having no sessions.
+		if (sessions.length === 0 && errors.length > 0) throw errors[0];
 		return sessions.sort(
 			(left, right) => right.modified.getTime() - left.modified.getTime() || left.path.localeCompare(right.path),
 		);

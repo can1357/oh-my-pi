@@ -11,7 +11,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import { ForeignToolTranslator } from "./foreign-tools";
@@ -197,12 +197,19 @@ async function readRollout(filePath: string): Promise<Record<string, unknown>[]>
 	}
 }
 
-/** Rollout files under `directory`, plain or compressed; a compressed copy beside its plain rollout is skipped. */
-async function rolloutFiles(directory: string): Promise<string[]> {
+/**
+ * Rollout files under `directory`, plain or compressed; a compressed copy beside its plain rollout is skipped.
+ * A directory that cannot be read is skipped and its error added to `errors`.
+ */
+async function rolloutFiles(directory: string, errors: unknown[]): Promise<string[]> {
 	let entries: fs.Dirent[];
 	try {
 		entries = await fs.promises.readdir(directory, { withFileTypes: true });
-	} catch {
+	} catch (error) {
+		if (!isEnoent(error)) {
+			logger.warn("Failed to read Codex rollout directory", { path: directory, error: String(error) });
+			errors.push(error);
+		}
 		return [];
 	}
 	const names = new Set<string>();
@@ -210,7 +217,7 @@ async function rolloutFiles(directory: string): Promise<string[]> {
 	const files: string[] = [];
 	for (const entry of entries) {
 		const child = path.join(directory, entry.name);
-		if (entry.isDirectory()) files.push(...(await rolloutFiles(child)));
+		if (entry.isDirectory()) files.push(...(await rolloutFiles(child, errors)));
 		else if (!entry.isFile()) continue;
 		else if (entry.name.endsWith(".jsonl")) files.push(child);
 		else if (entry.name.endsWith(".jsonl.zst") && !names.has(entry.name.slice(0, -".zst".length))) files.push(child);
@@ -225,7 +232,8 @@ function rolloutId(filePath: string): string {
 
 async function stateDatabasePath(root: string): Promise<string | undefined> {
 	const names = await fs.promises.readdir(root).catch(err => {
-		if (!isEnoent(err)) throw err;
+		// Without the listing there is no state database to pick; the rollout scan still applies.
+		if (!isEnoent(err)) logger.warn("Failed to read Codex data directory", { path: root, error: String(err) });
 		return [];
 	});
 	return names
@@ -675,7 +683,8 @@ export class CodexSessionStore implements ForeignSessionStore {
 
 		const index = await loadIndex(this.#root);
 		const roots = ["sessions", ".sessions", "archived_sessions"].map(name => path.join(this.#root, name));
-		const files = (await Promise.all(roots.map(rolloutFiles))).flat();
+		const errors: unknown[] = [];
+		const files = (await Promise.all(roots.map(directory => rolloutFiles(directory, errors)))).flat();
 		const sessions: ForeignSessionInfo[] = [];
 		for (const filePath of files) {
 			const first = await firstJsonRecord(filePath);
@@ -698,6 +707,8 @@ export class CodexSessionStore implements ForeignSessionStore {
 				modified,
 			});
 		}
+		// An unreadable directory must not pass for having no sessions.
+		if (sessions.length === 0 && errors.length > 0) throw errors[0];
 		sessions.sort(
 			(left, right) => right.modified.getTime() - left.modified.getTime() || left.id.localeCompare(right.id),
 		);

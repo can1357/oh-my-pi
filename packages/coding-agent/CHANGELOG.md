@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Unreadable session, memory, advisor and task directories no longer look empty, and one unreadable directory no longer hides the sessions that can still be read: session and memory scans report the read error, while advisor cost restore and task discovery log it ([#11476](https://github.com/can1357/oh-my-pi/issues/11476), [#21553](https://github.com/can1357/oh-my-pi/pull/21553) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
@@ -149,7 +153,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Unreadable session, memory, advisor and task directories no longer look empty: session and memory scans report the read error, while advisor cost restore and task discovery log it ([#11476](https://github.com/can1357/oh-my-pi/issues/11476), [#21553](https://github.com/can1357/oh-my-pi/pull/21553) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.10] - 2026-12-22
 
