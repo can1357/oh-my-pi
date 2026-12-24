@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Kept live Antigravity CLI conversations intact after Stage 4a prose shake so the next turn resumes in place instead of replaying from scratch ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Kept live Antigravity CLI conversations intact after Stage 4a prose shake so the next turn resumes in place instead of replaying from scratch ([#24174](https://github.com/can1357/oh-my-pi/pull/24174) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.13] - 2026-12-24
 
