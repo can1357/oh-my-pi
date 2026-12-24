@@ -317,6 +317,19 @@ describe("TextJudge", () => {
 		});
 	});
 
+	it("never answers a shorter id from a repeated longer-id line", async () => {
+		const judge = new TextJudge(backend("risk:level: high\nrisk:level: low\nrisk: 2"));
+		const { answers } = await judge.judge({
+			state: "s",
+			questions: {
+				risk: { type: "score", instructions: "Risk?", criteria: ["none", "some", "severe"] },
+				"risk:level": { type: "choice", instructions: "Level?", criteria: { low: null, high: null } },
+			},
+		});
+		expect(answers.risk).toMatchObject({ score: 2 });
+		expect(answers["risk:level"]).toMatchObject({ choice: "high" });
+	});
+
 	it("keeps a `__proto__` question id as an answer and a required schema property", async () => {
 		// JSON.parse makes `__proto__` an own key; a plain-object assignment would set the prototype and drop it.
 		const questions = JSON.parse(

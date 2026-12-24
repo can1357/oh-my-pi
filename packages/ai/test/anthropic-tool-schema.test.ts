@@ -362,6 +362,41 @@ describe("strict tool schema — prototype-safe question ids", () => {
 		expect(tool.input_schema.required).toEqual(["__proto__"]);
 	});
 
+	it.each([
+		[
+			"keeps strict mode for question ids named like keywords",
+			'{"type":"object","properties":{"allOf":{"type":"string"},"$ref":{"type":"string"}},"required":["allOf","$ref"]}',
+			true,
+		],
+		[
+			"drops strict mode when a property schema uses `allOf`",
+			'{"type":"object","properties":{"allOf":{"allOf":[{"type":"string"}]}},"required":["allOf"]}',
+			undefined,
+		],
+		[
+			"drops strict mode when a `$defs` entry uses `$ref`",
+			'{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"$defs":{"b":{"$ref":"#/$defs/c"},"c":{"type":"string"}}}',
+			undefined,
+		],
+	])("%s", async (_name, schema, strict) => {
+		const context: Context = {
+			...userContext("Hi"),
+			tools: [{ name: "submit_judgment_answers", description: "answer", parameters: JSON.parse(schema) }],
+		};
+		const model = modelFixture({
+			id: "claude-sonnet-5",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+		});
+		const { payload } = await inspectPayload<{ tools: Array<{ name: string; strict?: boolean }> }>(observer =>
+			streamAnthropic(model, context, { ...observer, apiKey: "sk-ant-api-test", isOAuth: false }),
+		);
+		const tool = payload.tools.find(entry => entry.name === "submit_judgment_answers");
+		if (!tool) throw new Error("No submit_judgment_answers tool sent");
+		expect(tool.strict).toBe(strict);
+	});
+
 	it("keeps a `__proto__` question id in the body sent on the wire when a sibling string is repaired", async () => {
 		const parameters = JSON.parse(
 			'{"type":"object","properties":{"__proto__":{"type":"string"},"normal":{"type":"string","description":"lone \\ud800 surrogate"}},"required":["__proto__","normal"]}',
