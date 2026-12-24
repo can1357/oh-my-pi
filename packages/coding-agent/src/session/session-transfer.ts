@@ -32,6 +32,7 @@ import transferDepartedTemplate from "../prompts/session/transfer-departed.md" w
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { BLOB_HASH_RE, BlobStore } from "./blob-store";
+import { readScheduledPrompts, type ScheduledPrompt, scheduledPromptsIn } from "./scheduled-prompts";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
 import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
@@ -60,12 +61,13 @@ export interface SessionArchiveManifest {
  * Structured details of a {@link SESSION_TRANSFER_MESSAGE_TYPE} entry:
  * - `arrived` — unpacked here from `fromCwd` on another machine into `cwd`;
  * - `departed` — this copy was handed to `to` and is stale from here on;
- * - `forked` — a stale copy (`source`) was resumed, so it continued as a fork.
+ * - `forked` — a stale copy (`source`) was resumed, so it continued as a fork without the
+ *   `scheduledPrompts` pending there (their count, absent when none).
  */
 export type SessionTransferDetails =
 	| { kind: "arrived"; fromCwd: string; cwd: string }
 	| { kind: "departed"; to: string }
-	| { kind: "forked"; source: string; to: string };
+	| { kind: "forked"; source: string; to: string; scheduledPrompts?: number };
 
 /** User-facing failure of a pack, unpack, or move marker: missing input, bad archive, live owner. */
 export class SessionTransferError extends Error {
@@ -139,7 +141,12 @@ export function sessionTransferDetails(entry: FileEntry): SessionTransferDetails
 			return typeof details.to === "string" ? { kind: "departed", to: details.to } : undefined;
 		case "forked":
 			return typeof details.source === "string" && typeof details.to === "string"
-				? { kind: "forked", source: details.source, to: details.to }
+				? {
+						kind: "forked",
+						source: details.source,
+						to: details.to,
+						scheduledPrompts: typeof details.scheduledPrompts === "number" ? details.scheduledPrompts : undefined,
+					}
 				: undefined;
 		default:
 			return undefined;
@@ -162,7 +169,13 @@ function renderTransferNotice(details: SessionTransferDetails): string {
 		case "departed":
 			return prompt.render(transferDepartedTemplate, { to: details.to }).trim();
 		case "forked":
-			return prompt.render(transferStaleForkTemplate, { to: details.to, source: details.source }).trim();
+			return prompt
+				.render(transferStaleForkTemplate, {
+					to: details.to,
+					source: details.source,
+					scheduledPrompts: details.scheduledPrompts,
+				})
+				.trim();
 	}
 }
 
@@ -571,7 +584,8 @@ async function placeSession(
  * One live copy: local copies of the same session whose entries are a prefix
  * of the incoming ones are replaced (restored if placing fails); if any local
  * copy diverged, the incoming transcript lands as a fork with a new id whose
- * `parentSession` is the original id, and local copies stay untouched.
+ * `parentSession` is the original id, and local copies stay untouched. That
+ * fork sends only the scheduled prompts no live local copy ever held.
  */
 export async function unpackSession(archivePath: string, options: UnpackSessionOptions): Promise<UnpackSessionResult> {
 	const archive = path.resolve(archivePath);
@@ -602,14 +616,26 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 
 		const localCopies = await findLocalCopies(id, sessionDir);
 		let diverged = false;
+		// Ids alone can collide once two copies diverged.
+		const promptKey = ({ id, createdAt }: ScheduledPrompt): string => `${id}:${createdAt}`;
+		const heldLocally = new Set<string>();
 		for (const file of localCopies) {
 			const entries = (await loadEntriesFromFile(file)).filter(isBodyEntry);
 			if (!isTranscriptPrefix(entries, contents.entries)) diverged = true;
+			// A copy that moved away never sends anything.
+			if (lastSessionTransfer(entries)?.kind === "departed") continue;
+			for (const entry of entries) {
+				for (const scheduled of scheduledPromptsIn(entry) ?? []) heldLocally.add(promptKey(scheduled));
+			}
 		}
 
 		if (diverged) {
 			const placed = await placeSession(
-				() => SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, { trigger: "transfer" }),
+				() =>
+					SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, {
+						trigger: "transfer",
+						keepScheduledPrompts: scheduled => !heldLocally.has(promptKey(scheduled)),
+					}),
 				arrival,
 			);
 			logger.info("Unpacked session as a fork of a diverged local copy", { parent: id, ...placed });
@@ -679,7 +705,8 @@ export async function markSessionMoved(sessionFile: string, label: string): Prom
  * return `manager` itself.
  */
 export async function forkIfMovedAway(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
-	const marker = lastSessionTransfer(manager.getEntries());
+	const entries = manager.getEntries();
+	const marker = lastSessionTransfer(entries);
 	if (marker?.kind !== "departed") return manager;
 	const source = manager.getSessionFile();
 	if (!source) return manager;
@@ -689,7 +716,13 @@ export async function forkIfMovedAway(manager: SessionManager, sessionDir?: stri
 		trigger: "transfer",
 		repairInterruptedTail: true,
 	});
-	await appendTransferNotice(fork, { kind: "forked", source, to: marker.to });
+	await appendTransferNotice(fork, {
+		kind: "forked",
+		source,
+		to: marker.to,
+		// One scheduled between packing and the marker exists only in this stale copy, which never sends.
+		scheduledPrompts: readScheduledPrompts(entries).prompts.length || undefined,
+	});
 	logger.info("Resumed a session that moved away; continuing in a fork", {
 		source,
 		movedTo: marker.to,

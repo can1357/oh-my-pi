@@ -1556,6 +1556,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planDecisionAwaitsUser = false;
 	readonly #todo: TodoTracker;
 	readonly #scheduledPrompts: PromptScheduler;
+	/** Prompts the user was told another process holds; each is looked at again and again. */
+	readonly #heldPromptsNoticed = new WeakSet<ScheduledPrompt>();
 	/** Set while a collab guest mirrors this session ({@link setCollabReplica}). */
 	#collabReplica = false;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
@@ -5361,11 +5363,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Send a due scheduled prompt as the user's turn, queued behind a running one. A prompt the
-	 * session refuses before taking it goes back to the host like any dropped prompt.
+	 * session refuses before taking it goes back to the host like any dropped prompt; one another
+	 * omp process holds waits, and one it settled is dropped.
 	 */
 	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
-		if (this.#isDisposed || this.#collabReplica) return "busy";
-		if (this.isCompacting) return "busy";
+		if (this.#isDisposed || this.#collabReplica || this.isCompacting) return "busy";
+		const pending = this.#scheduledPrompts.prompts;
+		const elsewhere = await this.sessionManager.scheduledPromptElsewhere(scheduled);
+		// The session can close, compact, switch or lose the prompt during that read: look again.
+		if (
+			this.#isDisposed ||
+			this.#collabReplica ||
+			this.isCompacting ||
+			this.isSessionTransitioning ||
+			this.#scheduledPrompts.prompts !== pending
+		) {
+			return "busy";
+		}
+		if (elsewhere === "held") {
+			if (!this.#heldPromptsNoticed.has(scheduled)) {
+				this.#heldPromptsNoticed.add(scheduled);
+				this.emitNotice(
+					"info",
+					`Scheduled prompt #${scheduled.id} is left to the other omp process that has this session open. It is sent here if that process closes first.`,
+					"schedule",
+				);
+			}
+			return "held";
+		}
+		if (elsewhere === "settled") {
+			this.emitNotice(
+				"info",
+				`Scheduled prompt #${scheduled.id} was sent or cancelled by the other omp process that opened this session.`,
+				"schedule",
+			);
+			return "done";
+		}
 		const admitted = Promise.withResolvers<void>();
 		let taken = false;
 		const run = this.prompt(scheduled.text, {

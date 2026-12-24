@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Copies made with `omp --fork` or `/tan`, sessions moved between machines, and two omp processes with one session open no longer send the same scheduled prompt twice ([#24136](https://github.com/can1357/oh-my-pi/pull/24136) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

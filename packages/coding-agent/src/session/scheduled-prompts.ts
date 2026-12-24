@@ -6,13 +6,18 @@
  * State lives in `scheduled_prompts` custom entries, each a full snapshot; the
  * newest one in the session file wins, whatever branch it sits on, so a
  * scheduled prompt follows the session rather than one branch of it.
+ *
+ * A pending prompt should be sent by one session only. Copies made outside the
+ * running session (`omp --fork`, `/tan`, a session that moved machines) leave it
+ * with the source. While another process has the session open, a prompt both hold
+ * waits here, and is sent here only if that process closes with it still pending.
  */
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveUsedFraction, type UsageLimit } from "@oh-my-pi/pi-ai";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { singleLine, truncateToWidth } from "../utils/text-width";
 import { formatSlowModeResetClock } from "./anthropic-slow-mode";
-import type { SessionEntry } from "./session-entries";
+import type { CustomEntry, FileEntry, SessionEntry } from "./session-entries";
 
 export const SCHEDULED_PROMPTS_CUSTOM_TYPE = "scheduled_prompts";
 
@@ -20,6 +25,8 @@ export const SCHEDULED_PROMPTS_CUSTOM_TYPE = "scheduled_prompts";
 export const RESET_GRACE_MS = 30_000;
 /** How long a due prompt waits before trying again while the session cannot take it (compaction, turn setup). */
 export const BUSY_RETRY_MS = 2_000;
+/** Longest wait between looks at a prompt another process holds; each look reads that session's file. */
+const HELD_RETRY_MAX_MS = 60_000;
 /** Longest delay `setTimeout` honours; later due times re-arm on wake. */
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -43,7 +50,9 @@ export type ScheduledPromptDelivery =
 	/** The session took it (started a turn or queued it), or refused it and handed the text back. */
 	| "done"
 	/** The session cannot take a prompt right now; try again shortly. */
-	| "busy";
+	| "busy"
+	/** Another process has the session open with the prompt pending: keep it and look again later. */
+	| "held";
 
 export interface SchedulerClock {
 	now(): number;
@@ -79,13 +88,20 @@ function isScheduledPrompt(value: unknown): value is ScheduledPrompt {
 	);
 }
 
+/** The pending prompts of a snapshot entry, malformed ones dropped; undefined for any other entry. */
+export function scheduledPromptsIn(entry: FileEntry): ScheduledPrompt[] | undefined {
+	if (entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) return undefined;
+	const data = entry.data as { prompts?: unknown } | undefined;
+	return Array.isArray(data?.prompts) ? data.prompts.filter(isScheduledPrompt) : [];
+}
+
 /** The newest scheduled-prompt snapshot among `entries`; malformed prompts are dropped. */
 export function readScheduledPrompts(entries: readonly SessionEntry[]): ScheduledPromptsEntryData {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (entry.type !== "custom" || entry.customType !== SCHEDULED_PROMPTS_CUSTOM_TYPE) continue;
-		const data = entry.data as { nextId?: unknown; prompts?: unknown } | undefined;
-		const prompts = Array.isArray(data?.prompts) ? data.prompts.filter(isScheduledPrompt) : [];
+		const prompts = scheduledPromptsIn(entry);
+		if (!prompts) continue;
+		const data = (entry as CustomEntry<{ nextId?: unknown } | undefined>).data;
 		const highest = prompts.reduce((max, prompt) => Math.max(max, prompt.id), 0);
 		const nextId = Number.isSafeInteger(data?.nextId) ? Math.max(data?.nextId as number, highest + 1) : highest + 1;
 		return { nextId, prompts };
@@ -109,6 +125,8 @@ export class PromptScheduler {
 	#generation = 0;
 	/** Epoch ms before which a busy session is not offered a due prompt again. */
 	#retryAt = 0;
+	/** Prompts another process holds: when to look again, and the delay that led there. */
+	readonly #held = new WeakMap<ScheduledPrompt, { until: number; delayMs: number }>();
 	#cancelTimer: (() => void) | undefined;
 
 	constructor(host: PromptSchedulerHost) {
@@ -120,6 +138,11 @@ export class PromptScheduler {
 	/** Pending prompts, soonest first. */
 	get prompts(): readonly ScheduledPrompt[] {
 		return this.#prompts;
+	}
+
+	/** Whether due `prompt` waits for another process that has the session open. */
+	isHeld(prompt: ScheduledPrompt): boolean {
+		return this.#held.has(prompt);
 	}
 
 	/** Re-read the session's snapshot (after a resume, `/new` or a fork). */
@@ -169,7 +192,7 @@ export class PromptScheduler {
 		return count;
 	}
 
-	/** Called after every change to the pending list; returns the unsubscribe. */
+	/** Called after every change to the pending list or to {@link isHeld}; returns the unsubscribe. */
 	subscribe(listener: () => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
@@ -185,13 +208,18 @@ export class PromptScheduler {
 		for (const listener of this.#listeners) listener();
 	}
 
+	/** Epoch ms `prompt` can be offered to the session at. */
+	#readyAt(prompt: ScheduledPrompt): number {
+		return Math.max(prompt.dueAt, this.#held.get(prompt)?.until ?? 0);
+	}
+
 	#arm(): void {
 		this.#cancelTimer?.();
 		this.#cancelTimer = undefined;
-		const next = this.#prompts[0];
-		if (!this.#started || this.#firing || !next) return;
+		if (!this.#started || this.#firing || this.#prompts.length === 0) return;
+		const next = this.#prompts.reduce((at, prompt) => Math.min(at, this.#readyAt(prompt)), Number.POSITIVE_INFINITY);
 		const now = this.#clock.now();
-		const delay = Math.min(MAX_TIMER_MS, Math.max(0, next.dueAt - now, this.#retryAt - now));
+		const delay = Math.min(MAX_TIMER_MS, Math.max(0, next - now, this.#retryAt - now));
 		this.#cancelTimer = this.#clock.setTimer(() => void this.#fire(), delay);
 	}
 
@@ -202,8 +230,9 @@ export class PromptScheduler {
 		const generation = this.#generation;
 		try {
 			for (;;) {
-				const due = this.#prompts[0];
-				if (!due || due.dueAt > this.#clock.now()) break;
+				const now = this.#clock.now();
+				const due = this.#prompts.find(prompt => this.#readyAt(prompt) <= now);
+				if (!due) break;
 				const delivery = await this.#host.deliver(due);
 				if (generation !== this.#generation) return;
 				if (delivery === "busy") {
@@ -211,6 +240,13 @@ export class PromptScheduler {
 					break;
 				}
 				this.#retryAt = 0;
+				if (delivery === "held") {
+					const previous = this.#held.get(due);
+					const delayMs = previous ? Math.min(HELD_RETRY_MAX_MS, previous.delayMs * 2) : BUSY_RETRY_MS;
+					this.#held.set(due, { until: this.#clock.now() + delayMs, delayMs });
+					if (!previous) for (const listener of this.#listeners) listener();
+					continue;
+				}
 				// Cancelled while the session took it: the session already has it either way.
 				if (this.#prompts.includes(due)) {
 					this.#prompts = this.#prompts.filter(prompt => prompt !== due);
@@ -349,6 +385,8 @@ export function resolveRateLimitResetAt(input: {
 
 // ─── Display ────────────────────────────────────────────────────────────────
 
+const HELD_LABEL = "waiting for the other omp process";
+
 function countdown(ms: number): string {
 	// Whole minutes above one, whole seconds below: the status refreshes on those edges.
 	return ms >= 60_000 ? formatDuration(Math.ceil(ms / 60_000) * 60_000) : `${Math.ceil(ms / 1_000)}s`;
@@ -359,17 +397,26 @@ function clockLabel(dueAt: number, nowMs: number): string {
 }
 
 /** One status-line row for the pending prompts, or undefined when there are none. */
-export function formatScheduledStatus(prompts: readonly ScheduledPrompt[], nowMs: number): string | undefined {
-	const next = prompts[0];
-	if (!next) return undefined;
+export function formatScheduledStatus(
+	prompts: readonly ScheduledPrompt[],
+	nowMs: number,
+	isHeld: (prompt: ScheduledPrompt) => boolean,
+): string | undefined {
+	if (prompts.length === 0) return undefined;
+	const next = prompts.find(prompt => !isHeld(prompt));
+	if (!next) return `${prompts.length === 1 ? "" : `${prompts.length} `}scheduled · ${HELD_LABEL}`;
 	const remaining = next.dueAt - nowMs;
 	const when = remaining > 0 ? `${clockLabel(next.dueAt, nowMs)} (in ${countdown(remaining)})` : "sending";
 	return prompts.length === 1 ? `scheduled ${when}` : `${prompts.length} scheduled · next ${when}`;
 }
 
 /** Delay until {@link formatScheduledStatus} reads differently. */
-export function scheduledStatusRefreshMs(prompts: readonly ScheduledPrompt[], nowMs: number): number | undefined {
-	const next = prompts[0];
+export function scheduledStatusRefreshMs(
+	prompts: readonly ScheduledPrompt[],
+	nowMs: number,
+	isHeld: (prompt: ScheduledPrompt) => boolean,
+): number | undefined {
+	const next = prompts.find(prompt => !isHeld(prompt));
 	if (!next) return undefined;
 	const remaining = next.dueAt - nowMs;
 	if (remaining <= 0) return undefined;
@@ -378,13 +425,18 @@ export function scheduledStatusRefreshMs(prompts: readonly ScheduledPrompt[], no
 }
 
 /** `/schedule`'s listing. */
-export function formatScheduledList(prompts: readonly ScheduledPrompt[], nowMs: number): string {
+export function formatScheduledList(
+	prompts: readonly ScheduledPrompt[],
+	nowMs: number,
+	isHeld: (prompt: ScheduledPrompt) => boolean,
+): string {
 	if (prompts.length === 0) {
 		return "No scheduled prompts. Schedule one with /schedule <2h30m|14:05|reset> <prompt>.";
 	}
 	const rows = prompts.map(prompt => {
 		const remaining = prompt.dueAt - nowMs;
-		const when = remaining > 0 ? `${clockLabel(prompt.dueAt, nowMs)} (in ${countdown(remaining)})` : "sending";
+		const overdue = isHeld(prompt) ? HELD_LABEL : "sending";
+		const when = remaining > 0 ? `${clockLabel(prompt.dueAt, nowMs)} (in ${countdown(remaining)})` : overdue;
 		const preview = truncateToWidth(singleLine(sanitizeText(prompt.text)).trim(), TRUNCATE_LENGTHS.CONTENT);
 		return `#${prompt.id}  ${when}  ${preview}`;
 	});
