@@ -1,10 +1,8 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
-import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { formatCostLeg, formatMetric, formatNumber, prompt } from "@oh-my-pi/pi-utils";
+import { prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { kNoAuth, type ModelRegistry } from "../config/model-registry";
 import {
@@ -96,23 +94,6 @@ export interface ListModelsRole {
 	configured: boolean;
 }
 
-/** Catalog facts for one listed model; a fact the catalog lacks is absent. */
-export interface ListModelsModelFacts {
-	/** Catalog intelligence score. */
-	intelligence?: number;
-	/** Catalog output speed, in tokens per second. */
-	tps?: number;
-	/** USD per million input and output tokens, at the rates in force now. */
-	cost?: { input: number; output: number };
-	/** Context window, in tokens. */
-	contextWindow?: number;
-}
-
-/** One fact of a `Model facts:` line, its numbers formatted for the template. */
-type ModelFactText =
-	| { kind: "intelligence" | "tps" | "context"; value: string }
-	| { kind: "price"; input: string; output: string };
-
 export interface ListModelsToolDetails {
 	/** The caller's model. */
 	activeModel?: string;
@@ -140,16 +121,11 @@ export interface ListModelsToolDetails {
 	notes: Record<string, string>;
 	/** `task.perCallModelAllow` entries every approved model must also match. */
 	allowlist: string[];
-	/**
-	 * Catalog facts for each model the output names (the caller's, agents', roles', and approved
-	 * selectors'), keyed by `provider/model-id[@upstream]`; only models with at least one fact.
-	 */
-	models: Record<string, ListModelsModelFacts>;
 	meta?: OutputMeta;
 }
 
 /**
- * The catalog model a per-call `selector` names, and why a spawn would refuse it now, checked in the
+ * Why a spawn would refuse a per-call `selector` now, checked in the
  * order spawn preflight (exact resolution, available chat model, approval of the resolved model's
  * canonical identity under `grants`) and then the executor (`models.offline`, the task effort ceiling)
  * check it; `reason` is `undefined` when it would run. `note` names an explicit `:level` the effort
@@ -161,7 +137,7 @@ function perCallSelectorStatus(
 	registry: ModelRegistry,
 	allowedProvider: string | null | undefined,
 	effortCeiling: ThinkingLevelCeiling,
-): { model?: Model; reason?: string; note?: string } {
+): { reason?: string; note?: string } {
 	const { settings } = grants;
 	const available = registry.getAvailable("all");
 	const resolved = resolveModelOverride([selector], { getAvailable: () => available }, settings, {
@@ -169,12 +145,7 @@ function perCallSelectorStatus(
 	});
 	const { model } = resolved;
 	if (!model) {
-		const catalog = registry.getAll();
-		// The catalog model the selector names, for its facts; the reason is the spawn's own.
-		const known = resolveModelOverride([selector], { getAvailable: () => catalog }, settings, {
-			exactOnly: true,
-		}).model;
-		return { model: known, reason: unmatchedPerCallModelReason(selector, available, catalog, settings) };
+		return { reason: unmatchedPerCallModelReason(selector, available, registry.getAll(), settings) };
 	}
 	const chat = registry.getAvailable("chat");
 	if (
@@ -182,19 +153,19 @@ function perCallSelectorStatus(
 		(!chat.some(candidate => candidate.provider === model.provider && candidate.id === model.id) &&
 			!findOpenRouterRouteVariant(formatModelString(model), chat))
 	) {
-		return { model, reason: perCallModelUnavailableReason(model, settings) };
+		return { reason: perCallModelUnavailableReason(model, settings) };
 	}
 	// A selector is approved as the model it resolves to: a literal `mock/fast:low` id is not `mock/fast`.
 	if (!isPerCallModelApproved(model, grants, registry)) {
-		return { model, reason: unapprovedPerCallModelReason(formatModelStringWithRouting(model), settings) };
+		return { reason: unapprovedPerCallModelReason(formatModelStringWithRouting(model), settings) };
 	}
 	if (allowedProvider !== undefined && model.provider !== allowedProvider) {
-		return { model, reason: offlinePerCallModelReason(allowedProvider) };
+		return { reason: offlinePerCallModelReason(allowedProvider) };
 	}
 	try {
 		assertModelFitsTaskEffortCeiling(model, effortCeiling);
 	} catch (error) {
-		if (error instanceof RangeError) return { model, reason: error.message };
+		if (error instanceof RangeError) return { reason: error.message };
 		throw error;
 	}
 	const level = resolved.thinkingLevel;
@@ -204,46 +175,10 @@ function perCallSelectorStatus(
 		if (capped !== level) {
 			const setting =
 				maxEffort === effortCeilingFor(effortCeiling, undefined) ? "task.maxEffort" : "task.maxEffortByModel";
-			return { model, note: `effort capped at ${capped} by ${setting}` };
+			return { note: `effort capped at ${capped} by ${setting}` };
 		}
 	}
-	return { model };
-}
-
-/** The catalog facts of `model`; zero rates (free, or a non-rate pricing state) are no price. */
-function catalogFacts(model: Model): ListModelsModelFacts {
-	const facts: ListModelsModelFacts = {};
-	const metrics = catalogMetricsOf(model);
-	if (metrics?.int !== undefined) facts.intelligence = metrics.int;
-	if (metrics?.tps !== undefined) facts.tps = metrics.tps;
-	// Dated rate cards applied, as the model browser prices it.
-	const { input, output } = getEffectiveTokenCost(model.cost);
-	if (Number.isFinite(input) && Number.isFinite(output) && input >= 0 && output >= 0 && input + output > 0) {
-		facts.cost = { input, output };
-	}
-	const { contextWindow } = model;
-	if (contextWindow != null && Number.isFinite(contextWindow) && contextWindow > 0) {
-		facts.contextWindow = contextWindow;
-	}
-	return facts;
-}
-
-/** `facts` formatted as the model browser shows them: whole scores, speed with one decimal below 10. */
-function factTexts(facts: ListModelsModelFacts): ModelFactText[] {
-	const texts: ModelFactText[] = [];
-	if (facts.intelligence !== undefined) {
-		texts.push({ kind: "intelligence", value: String(Math.round(facts.intelligence)) });
-	}
-	if (facts.tps !== undefined) {
-		texts.push({ kind: "tps", value: formatMetric(facts.tps) });
-	}
-	if (facts.cost) {
-		texts.push({ kind: "price", input: formatCostLeg(facts.cost.input), output: formatCostLeg(facts.cost.output) });
-	}
-	if (facts.contextWindow !== undefined) {
-		texts.push({ kind: "context", value: formatNumber(facts.contextWindow).toLowerCase() });
-	}
-	return texts;
+	return {};
 }
 
 /**
@@ -356,10 +291,8 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 		// per-call `model`. Divergence: a spawn that resolves no model retries its patterns once the
 		// child session starts, listed as falling back to the caller's model; a user-tagged (pinned)
 		// agent and offline mode with no model on the caller's provider fail the spawn instead.
-		// The model each listed agent runs on, by index, for the catalog facts.
-		const agentModels: (Model | undefined)[] = [];
 		const agents = await Promise.all(
-			spawnable.map(async (agent, index): Promise<ListModelsAgent> => {
+			spawnable.map(async (agent): Promise<ListModelsAgent> => {
 				const { models, modelRole } = configuredAgentModels(
 					agent,
 					Object.hasOwn(agentModelOverrides, agent.name) ? agentModelOverrides[agent.name] : undefined,
@@ -400,7 +333,6 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 					const reason = pinnedModelUnavailableReason(resolved.model, registry, session, allowedProvider);
 					if (reason === undefined && resolved.model) {
 						entry.model = formatModelStringWithRouting(resolved.model);
-						agentModels[index] = resolved.model;
 					} else {
 						entry.unavailable = true;
 						entry.unavailableReason = reason;
@@ -409,7 +341,6 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 				}
 				if (resolved.model && !resolved.authFallbackUsed) {
 					entry.model = formatModelStringWithRouting(resolved.model);
-					agentModels[index] = resolved.model;
 				} else {
 					entry.unavailable = true;
 					// Offline, a spawn resolving neither its models nor the caller's on that provider fails.
@@ -429,12 +360,10 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 		}
 		// The providers a spawn may use, as resolveModelOverrideWithAuthFallback confines them.
 		const usable = subagentModelFilter(settings, allowedProvider);
-		const roleModels: Model[] = [];
 		const roles = roleIds.map((role): ListModelsRole => {
 			const pool = roleCandidatePool(role, settings, registry);
 			const [first] = resolveRoleChain(role, settings, usable ? pool.filter(usable) : pool);
 			if (!first) return { role, configured: false };
-			roleModels.push(first.model);
 			// The level a role's selector sets explicitly (`mock/fast:high`), as approved selectors print it.
 			const model = formatModelSelectorValue(formatModelStringWithRouting(first.model), first.thinkingLevel);
 			return { role, model, configured: first.explicit };
@@ -489,39 +418,13 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 		const effortCeiling = taskEffortCeiling(settings);
 		const unavailable: Record<string, string> = {};
 		const notes: Record<string, string> = {};
-		const selectorModels: Model[] = [];
 		const checked = new Set<string>();
 		for (const [selector, grants] of selectorGrants) {
 			if (checked.has(selector)) continue;
 			checked.add(selector);
-			const { model, reason, note } = perCallSelectorStatus(
-				selector,
-				grants,
-				registry,
-				allowedProvider,
-				effortCeiling,
-			);
-			if (model) selectorModels.push(model);
+			const { reason, note } = perCallSelectorStatus(selector, grants, registry, allowedProvider, effortCeiling);
 			if (reason) unavailable[selector] = reason;
 			if (note) notes[selector] = note;
-		}
-
-		// Each distinct model the output names, once, in the order it first appears; approved
-		// selectors are listed only while a per-call surface is on.
-		const models: Record<string, ListModelsModelFacts> = {};
-		const modelFacts: { identity: string; facts: ModelFactText[] }[] = [];
-		const seen = new Set<string>();
-		const listedSelectorModels = perCallModel.task || perCallModel.eval ? selectorModels : [];
-		for (const model of [activeModel, ...agentModels, ...roleModels, ...listedSelectorModels]) {
-			if (!model) continue;
-			const identity = formatModelStringWithRouting(model);
-			if (seen.has(identity)) continue;
-			seen.add(identity);
-			const facts = catalogFacts(model);
-			const texts = factTexts(facts);
-			if (texts.length === 0) continue;
-			models[identity] = facts;
-			modelFacts.push({ identity, facts: texts });
 		}
 
 		const details: ListModelsToolDetails = {
@@ -533,7 +436,6 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			unavailable,
 			notes,
 			allowlist: advertisement.allowlist,
-			models,
 		};
 		if (activeModel) details.activeModel = formatModelStringWithRouting(activeModel);
 		if (parentModel) details.parentModel = parentModel;
@@ -543,7 +445,6 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 					...details,
 					followRoles: roles.filter(role => role.model === undefined).map(role => role.role),
 					noPerCallAgents: perCallCandidates.length === 0,
-					modelFacts,
 				}),
 			)
 			.done();

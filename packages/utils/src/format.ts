@@ -194,19 +194,6 @@ export function romanNumeral(oneBasedIndex: number): string {
 	return out;
 }
 
-/** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
-export function formatCostLeg(n: number): string {
-	if (!Number.isFinite(n) || n < 0) return "?";
-	if (n > 0 && n < 0.01) return n.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 20 });
-	const s = n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(1) : n.toFixed(2);
-	return s.includes(".") ? s.replace(/\.?0+$/, "") : s;
-}
-
-/** A speed or latency figure: `118`, `9.5` — whole from 10 up, one decimal below. */
-export function formatMetric(n: number): string {
-	return n >= 10 ? String(Math.round(n)) : n.toFixed(1);
-}
-
 /**
  * Format a ratio as a percentage.
  */

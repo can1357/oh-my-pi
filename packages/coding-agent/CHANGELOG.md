@@ -4,7 +4,7 @@
 
 ### Added
 
-- The `list_models` tool shows the model each subagent and model role runs on, the exact models a per-call `model` may name, and each listed model's catalog intelligence, speed, price and context window. It is offered only when `task.perCallModel` is `on` or `eval` ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose)).
+- The `list_models` tool shows the model each subagent and model role runs on, and the exact models a per-call `model` may name. It is offered only when `task.perCallModel` is `on` or `eval` ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose)).
 
 ### Changed
 
