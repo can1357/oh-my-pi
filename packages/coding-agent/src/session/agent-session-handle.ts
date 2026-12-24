@@ -53,7 +53,7 @@ import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { PendingColdCompaction } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
@@ -148,6 +148,8 @@ export interface AgentSessionHandle {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
 	readonly servingModel: ServingModel | undefined;
+	/** The model a usage fallback stands in for; local sessions only. */
+	readonly preferredModel?: PreferredModel;
 	/** Session-local extension roots for post-startup rediscovery. */
 	readonly effectiveExtensionRoots: EffectiveExtensionRoots;
 	/** Whether the hindsight memory backend is active for the session. */

@@ -38,6 +38,7 @@ import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "t
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { modelMentionSelector } from "../session/model-mention-syntax";
+import { describePreferredModel } from "../session/retry-fallback-reason";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
@@ -122,7 +123,10 @@ function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): Res
 
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
 	const model = runtime.session.model;
-	await runtime.output(model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected.");
+	if (!model) return runtime.output("No model is currently selected.");
+	const preferred = runtime.session.preferredModel;
+	const standIn = preferred ? `\n${describePreferredModel(preferred, Date.now())}.` : "";
+	await runtime.output(`Current model: ${model.provider}/${model.id}${standIn}`);
 }
 
 /** Apply a model change, report it, and notify the host; failures are reported as `<failure>: <error>`. */
