@@ -16226,8 +16226,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Lists all selectable effort selectors for the active model. */
-	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
-		return this.#models.getAvailableEffortSelectors();
+	getAvailableEffortSelectors(capped?: Effort[]): ConfiguredThinkingLevel[] {
+		return this.#models.getAvailableEffortSelectors(capped);
 	}
 
 	/** Reports whether the active model family has selected Fast or Ultrafast. */

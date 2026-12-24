@@ -707,18 +707,19 @@ export class ModelControls {
 		);
 	}
 
-	/** All selectable effort selectors for the active model, in cycle order. */
-	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
+	/** Selectors in cycle order, optionally collecting model-supported levels excluded by the cap. */
+	getAvailableEffortSelectors(capped?: Effort[]): ConfiguredThinkingLevel[] {
 		if (!this.#model?.reasoning) return [];
-		const efforts = this.getAvailableThinkingLevels();
 		const ceiling = this.thinkingLevelCeilingFor(this.#model);
-		const selectable =
-			ceiling === undefined
-				? efforts
-				: efforts.filter(level => THINKING_EFFORTS.indexOf(level) <= THINKING_EFFORTS.indexOf(ceiling));
-		return canTurnThinkingOff(this.#model)
-			? [ThinkingLevel.Off, AUTO_THINKING, ...selectable]
-			: [AUTO_THINKING, ...selectable];
+		const limit = ceiling === undefined ? undefined : THINKING_EFFORTS.indexOf(ceiling);
+		const choices: ConfiguredThinkingLevel[] = canTurnThinkingOff(this.#model)
+			? [ThinkingLevel.Off, AUTO_THINKING]
+			: [AUTO_THINKING];
+		for (const level of this.getAvailableThinkingLevels()) {
+			if (limit === undefined || THINKING_EFFORTS.indexOf(level) <= limit) choices.push(level);
+			else capped?.push(level);
+		}
+		return choices;
 	}
 
 	/**

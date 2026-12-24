@@ -13,11 +13,13 @@ import { SelectSheet } from "./select-sheet";
 export interface ThinkingSelectorProps {
 	readonly current: ConfiguredThinkingLevel | undefined;
 	readonly levels: readonly ConfiguredThinkingLevel[];
+	readonly cappedEfforts: readonly Effort[];
 	onSelect(level: ConfiguredThinkingLevel): void;
 	onCancel(): void;
 }
 
 export function ThinkingSelector(props: ThinkingSelectorProps): JSXNode {
+	const hint = props.cappedEfforts.length ? `Session cap blocks: ${props.cappedEfforts.join(", ")}` : undefined;
 	const items: TspPickerItem[] = props.levels.map(level => {
 		const meta = getConfiguredThinkingLevelMetadata(level);
 		const item: TspPickerItem = { id: meta.value, label: meta.label, detail: meta.description };
@@ -29,12 +31,13 @@ export function ThinkingSelector(props: ThinkingSelectorProps): JSXNode {
 	return (
 		<SelectSheet
 			title="Thinking level"
+			subtitle={hint}
 			icon="brain"
 			noun="levels"
 			items={items}
 			current={props.current ? [props.current] : []}
 			columns={[{ id: "depth", format: "bar" }]}
-			term={{ title: "Thinking Level", hint: null }}
+			term={{ title: "Thinking Level", hint: hint ?? null, hintWrap: true }}
 			onPick={id => props.onSelect(id as ConfiguredThinkingLevel)}
 			onCancel={props.onCancel}
 		/>

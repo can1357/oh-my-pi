@@ -53,7 +53,7 @@
  * sees it as a fresh, restorable entry.
  */
 import type { AgentMessage, AgentTool, QueuedMessageGate } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
@@ -668,6 +668,8 @@ export class SessionPublisher {
 					);
 		const steering = session.agent.peekSteeringQueue().filter(isUserAuthoredQueuedMessage);
 		const followUp = session.agent.peekFollowUpQueue().filter(isUserAuthoredQueuedMessage);
+		const cappedEfforts: Effort[] = [];
+		const availableEffortSelectors = session.getAvailableEffortSelectors(cappedEfforts);
 		return {
 			providerSessionId: session.sessionId,
 			sessionName: manager.getSessionName(),
@@ -699,7 +701,8 @@ export class SessionPublisher {
 			hasInterruptibleInput: session.hasInterruptibleInput,
 			autoResolvedThinkingLevel: session.autoResolvedThinkingLevel(),
 			configuredThinkingLevel: session.configuredThinkingLevel(),
-			availableEffortSelectors: session.getAvailableEffortSelectors(),
+			availableEffortSelectors,
+			cappedEfforts,
 			serviceTierByFamily: toWireData(session.serviceTierByFamily),
 			fastModeActive: session.isFastModeActive(),
 			anthropicSlowModeLabel: session.getAnthropicSlowModeLabel(),

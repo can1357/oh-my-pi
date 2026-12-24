@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { resolveThinkingArgument } from "../../src/slash-commands/helpers/effort";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { InputController } from "../../src/modes/controllers/input-controller";
@@ -297,6 +298,29 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(refocus?.kind).toBe("append");
 		const shipped = refocus?.entries.flatMap(entry => (entry.type === "message" ? [textOf(entry.message)] : []));
 		expect(shipped).toEqual(["second question", "ok"]);
+	});
+
+	it("explains a worker's effort cap only once its focused view arrives", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {}, ThinkingLevel.Low);
+		const remote = mirrorOf("W1");
+		expect(resolveThinkingArgument(remote, "high")).toEqual({ error: expect.stringContaining("Unknown") });
+		await focusHarness().controller.focusAgent("W1");
+		expect(resolveThinkingArgument(remote, "high")).toEqual({
+			error: expect.stringContaining("Session effort cap blocks high"),
+		});
+		expect(resolveThinkingArgument(remote, "low")).toEqual({ level: ThinkingLevel.Low });
+
+		const model = remote.model!;
+		await remote.setModelTemporary({
+			...model,
+			id: "low-only",
+			thinking: { ...model.thinking!, efforts: [ThinkingLevel.Low] },
+		});
+		expect(resolveThinkingArgument(remote, "high")).toEqual({
+			error: expect.stringContaining("Unknown thinking level: high"),
+		});
+		expect(resolveThinkingArgument(remote, "low")).toEqual({ level: ThinkingLevel.Low });
 	});
 
 	it("cycles the thinking level on both sides and redraws the status line from the mirror", async () => {
