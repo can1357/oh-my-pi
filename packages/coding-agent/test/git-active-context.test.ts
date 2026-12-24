@@ -67,12 +67,12 @@ describe("resolveActiveRepoContext", () => {
 		},
 	);
 
-	it.skipIf(process.platform === "win32")("recognizes a temporary root through a symlink", async () => {
+	it.skipIf(process.platform === "win32")("recognizes a temporary root reached through a symlink", async () => {
 		const alias = path.join(tempRoot, "tmp-link");
 		fs.symlinkSync(cwd, alias, "dir");
-		vi.spyOn(os, "tmpdir").mockReturnValue(alias);
+		vi.spyOn(os, "tmpdir").mockReturnValue(cwd);
 		createGitDirectory(path.join(cwd, "incidental"));
-		await expectResolvers(cwd, null);
+		await expectResolvers(alias, null);
 	});
 
 	it("returns null when cwd is already inside a repository", async () => {
