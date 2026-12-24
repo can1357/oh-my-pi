@@ -484,6 +484,8 @@ END;
 	}
 
 	#close(): void {
+		// A paused search would fail the writes and the checkpoint below.
+		this.#endScans();
 		// Blocks, for at most the time limit once the worker is writing: also process.on("exit") ends here.
 		const settled = this.#settle(performance.now() + CLOSE_TIMEOUT_MS);
 		if (!settled) logger.warn("Prompt history was still being saved; closed without it");
@@ -500,12 +502,17 @@ END;
 		this.#closeConnection();
 	}
 
+	/** Finalizes the search scans; a paused one releases its read snapshot. */
+	#endScans(): void {
+		for (const stmt of this.#scanStmts.values()) stmt.finalize();
+		this.#scanStmts.clear();
+	}
+
 	/** Finalizes the prepared statements and closes the connection, if one is open. */
 	#closeConnection(): void {
 		if (!this.#connected) return;
 		this.#connected = false;
-		for (const stmt of this.#scanStmts.values()) stmt.finalize();
-		this.#scanStmts.clear();
+		this.#endScans();
 		this.#stmts.recent.finalize();
 		this.#stmts.search.finalize();
 		this.#stmts.sessionMatches.finalize();
@@ -698,7 +705,16 @@ END;
 	/** The error writing `batch` failed with, or undefined once it is stored. */
 	#tryInsertBatch({ rows, cell }: PromptBatch): unknown {
 		try {
-			insertPrompts(this.#db, rows, cell);
+			try {
+				insertPrompts(this.#db, rows, cell);
+			} catch (error) {
+				if (!(error instanceof Error && "code" in error && error.code === "SQLITE_BUSY_SNAPSHOT")) throw error;
+				// A paused search holds #db to the store as it was before a later save, where SQLite refuses to write.
+				using db = new Database(this.#dbPath, { readwrite: true, create: false });
+				db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+				db.run("PRAGMA synchronous = NORMAL");
+				insertPrompts(db, rows, cell);
+			}
 			return undefined;
 		} catch (error) {
 			return error;

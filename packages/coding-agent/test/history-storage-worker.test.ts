@@ -98,6 +98,15 @@ function firstBatchBegun(script?: string): Promise<Int32Array> {
 	return begun.promise;
 }
 
+/** Stores enough prompts that a search pauses before it has read them all. */
+function storeFillers(): void {
+	using db = new Database(dbPath);
+	const insert = db.query("INSERT INTO history (prompt, created_at) VALUES (?, 1)");
+	db.transaction(() => {
+		for (let i = 0; i < 1_000; i++) insert.run(`filler ${i}`);
+	})();
+}
+
 const recent = () => storage.getRecent(10).map(entry => [entry.prompt, entry.useCount]);
 const stored = () => {
 	using db = new Database(dbPath);
@@ -234,19 +243,54 @@ it("counts a submission once while its commit is visible and the worker has not 
 });
 
 it("keeps listing a prompt stored while a search reads the store as it was before", async () => {
-	{
-		using db = new Database(dbPath);
-		const insert = db.query("INSERT INTO history (prompt, created_at) VALUES (?, 1)");
-		db.transaction(() => {
-			for (let i = 0; i < 1_000; i++) insert.run(`filler ${i}`);
-		})();
-	}
+	storeFillers();
 	const search = storage.searchSteps("needle", 10);
 	expect(search.next().done).toBe(false);
 	await storage.add("needle");
 	expect(storage.getRecent(1)).toMatchObject([{ prompt: "needle", useCount: 1 }]);
 	search.return([]);
 	expect(storage.getRecent(1)).toMatchObject([{ prompt: "needle", useCount: 1 }]);
+});
+
+it("stores what waits before a close returns while a search is paused behind an earlier save", async () => {
+	storeFillers();
+	const failed = vi.fn();
+	storage.setErrorListener(failed);
+	const [newest] = storage.getRecent(1);
+	expect(storage.searchSteps("needle", 10).next().done).toBe(false);
+	await storage.add("one");
+	void storage.add("two");
+	void storage.delete(newest!.id);
+	HistoryStorage.close();
+	expect(failed).not.toHaveBeenCalled();
+	expect(stored().slice(-3)).toEqual([
+		["filler 998", 1],
+		["one", 1],
+		["two", 1],
+	]);
+});
+
+it("stores a prompt on this thread while a search is paused behind an earlier save", async () => {
+	storeFillers();
+	const failed = vi.fn();
+	storage.setErrorListener(failed);
+	const search = storage.searchSteps("filler 700", 1);
+	expect(search.next().done).toBe(false);
+	await storage.add("one");
+	globalThis.Worker = class {
+		constructor() {
+			throw new TypeError("Failed to spawn worker thread");
+		}
+	} as unknown as typeof Worker;
+	await storage.add("two");
+	expect(failed).not.toHaveBeenCalled();
+	expect(stored().slice(-2)).toEqual([
+		["one", 1],
+		["two", 1],
+	]);
+	let step = search.next();
+	while (!step.done) step = search.next();
+	expect(step.value).toMatchObject([{ prompt: "filler 700" }]);
 });
 
 it("recalls a prompt whose store another process replaced before the worker opened it", async () => {
