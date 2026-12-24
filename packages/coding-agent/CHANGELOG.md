@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in idle expiry for retained Python kernels: `python.kernelIdleTtlMs` shuts down a session kernel after that many idle milliseconds, erasing its state and reporting the loss on the next call; 0 (the default) disables expiry ([#17538](https://github.com/can1357/oh-my-pi/issues/17538)).
+
+### Fixed
+
+- Fixed idle-expiry races for retained Python kernels: a stale cleanup can no longer delete a newer kernel's idle timer, owner cleanup now sees a kernel whose expiry shutdown is in flight (one shutdown, no restore), and enabling the TTL no longer terminates an in-flight `@tool` call ([#17538](https://github.com/can1357/oh-my-pi/issues/17538)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
