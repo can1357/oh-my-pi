@@ -40,7 +40,7 @@ export function hasVideoClipMetadata(block: UserContentBlock): boolean {
 	);
 }
 
-/** What one request may carry natively. */
+/** What one request may carry natively; {@link wireMediaSupport} reads it from a model. */
 export interface MediaSupport {
 	image: boolean;
 	audio: boolean;
@@ -58,7 +58,7 @@ export interface OmittedMediaFlags {
 	omittedVideo?: boolean;
 }
 
-export type MediaOmission = keyof OmittedMediaFlags;
+type MediaOmission = keyof OmittedMediaFlags;
 
 /** The text standing in for each kind of omitted media, in the order requests list them. */
 export const MEDIA_OMISSION_PLACEHOLDERS: Record<MediaOmission, string> = {
@@ -100,12 +100,6 @@ export function degradeMediaBlock(
 	}
 }
 
-export interface PartitionedMediaContent {
-	textBlocks: TextContent[];
-	mediaBlocks: MediaContent[];
-	omitted: OmittedMediaFlags;
-}
-
 const IMAGES_ONLY = { image: true, audio: false, video: false } as const;
 
 /**
@@ -137,7 +131,7 @@ export function flattenFallbackMediaBlocks(
 export function partitionMediaContent(
 	content: ReadonlyArray<UserContentBlock>,
 	support: MediaSupport,
-): PartitionedMediaContent {
+): { textBlocks: TextContent[]; mediaBlocks: MediaContent[]; omitted: OmittedMediaFlags } {
 	const textBlocks: TextContent[] = [];
 	const mediaBlocks: MediaContent[] = [];
 	const omitted: OmittedMediaFlags = {};
@@ -171,6 +165,24 @@ export function partitionVisionContent(
 	};
 }
 
+/** `content` as one string for a wire whose field is plain text, each media block named like `[image/png image]`. */
+export function describeContentAsText(content: ReadonlyArray<UserContentBlock>): string {
+	return content
+		.map(block =>
+			block.type === "text"
+				? block.text
+				: `[${block.mimeType} ${block.type === "video_data" ? "video" : block.type}]`,
+		)
+		.join("\n");
+}
+
+/** Text of a tool result that holds only `media` (never empty), which its request carries elsewhere. */
+export function attachedMediaSummary(media: ReadonlyArray<MediaContent>): string {
+	const type = media[0]!.type;
+	if (media.some(item => item.type !== type)) return "(see attached media)";
+	return `(see attached ${type === "video_data" ? "video" : type})`;
+}
+
 export function mediaOmissionPlaceholders(omitted: OmittedMediaFlags): string[] {
 	const placeholders: string[] = [];
 	for (const kind in MEDIA_OMISSION_PLACEHOLDERS) {
@@ -188,21 +200,17 @@ export function joinTextWithMediaPlaceholders(text: string, omitted: OmittedMedi
 	return parts.join("\n");
 }
 
-/** Strip flags a request may add on top of the catalog's (e.g. `whenThinking` overlays in the effective compat). */
-export interface OpenAICompletionsMediaStripFlags {
-	stripImageInput?: boolean;
-}
-
 /**
  * Evaluates whether an OpenAI-compatible Chat Completions model genuinely
  * supports multimodal image inputs on the wire. Defensive guards override
  * misconfigured provider descriptors or user model entries (e.g. text-only
  * DashScope Qwen SKUs, DeepSeek models) whose endpoints reject `image_url`.
- * The catalog's flags on `model.compat` always apply; `effective` can only strip more.
+ * The catalog's flags on `model.compat` always apply; `effective`, a request's compat
+ * with its overlays (e.g. `whenThinking`), can only strip more.
  */
 export function isOpenAICompletionsVisionSupported(
 	model: Model<"openai-completions" | "openrouter">,
-	effective?: OpenAICompletionsMediaStripFlags,
+	effective?: { stripImageInput?: boolean },
 ): boolean {
 	if (!model.input.includes("image")) return false;
 	return !(model.compat?.stripImageInput || effective?.stripImageInput);
@@ -264,6 +272,16 @@ export function sendsVideoInputOnWire(model: Model<Api>): boolean {
 			return getCustomApi(model.api) !== undefined;
 	}
 }
+
+/** The inline media the transport carrying `model` sends on the wire. */
+export function wireMediaSupport(model: Model<Api>): MediaSupport {
+	return {
+		image: sendsImageInputOnWire(model),
+		audio: sendsAudioInputOnWire(model),
+		video: sendsVideoInputOnWire(model),
+	};
+}
+
 /** True for the transports that encode through the Chat Completions guard. */
 function isGuardedCompletionsTransport(model: Model<Api>): model is Model<"openai-completions" | "openrouter"> {
 	if (model.api === "openai-completions") return true;

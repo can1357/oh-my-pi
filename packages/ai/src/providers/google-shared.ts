@@ -56,14 +56,12 @@ import type {
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
 import {
-	hasVideoClipMetadata,
+	attachedMediaSummary,
 	degradeMediaBlock,
+	hasVideoClipMetadata,
 	mediaOmissionPlaceholders,
-	type MediaSupport,
 	type OmittedMediaFlags,
-	sendsAudioInputOnWire,
-	sendsImageInputOnWire,
-	sendsVideoInputOnWire,
+	wireMediaSupport,
 } from "./vision-guard";
 import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
 
@@ -93,7 +91,7 @@ export function isUnresolvedGoogleMediaRef(item: MediaContent): boolean {
 	return lacksInlineBytes(item.data) && !googleMediaUri(item);
 }
 
-function convertGoogleMediaPart(item: MediaContent, includeVideoMetadata = true): Part {
+function convertGoogleMediaPart(item: MediaContent): Part {
 	if (isUnresolvedGoogleMediaRef(item)) {
 		return { text: unresolvedBlobPlaceholder(item.type) };
 	}
@@ -101,7 +99,7 @@ function convertGoogleMediaPart(item: MediaContent, includeVideoMetadata = true)
 	const basePart: Part = fileUri
 		? { fileData: { fileUri, mimeType: item.mimeType } }
 		: { inlineData: { mimeType: item.mimeType, data: item.data } };
-	if (includeVideoMetadata && item.type === "video_data" && hasVideoClipMetadata(item)) {
+	if (item.type === "video_data" && hasVideoClipMetadata(item)) {
 		basePart.videoMetadata = {
 			...(item.startOffsetSec !== undefined ? { startOffset: formatGoogleOffsetSeconds(item.startOffsetSec) } : {}),
 			...(item.endOffsetSec !== undefined ? { endOffset: formatGoogleOffsetSeconds(item.endOffsetSec) } : {}),
@@ -109,16 +107,6 @@ function convertGoogleMediaPart(item: MediaContent, includeVideoMetadata = true)
 		};
 	}
 	return basePart;
-}
-
-function attachedMediaSummary(items: readonly MediaContent[]): string {
-	const first = items[0]?.type;
-	if (items.every(item => item.type === first)) {
-		if (first === "audio") return "(see attached audio)";
-		if (first === "video_data") return "(see attached video)";
-		return "(see attached image)";
-	}
-	return "(see attached media)";
 }
 
 /**
@@ -268,11 +256,14 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 	const contents: Content[] = [];
 	const emittedToolCallNames = new Map<string, string>();
 	const callOrder = new FunctionCallOrder();
-	const support: MediaSupport = {
-		image: sendsImageInputOnWire(model),
-		audio: sendsAudioInputOnWire(model),
-		video: sendsVideoInputOnWire(model),
-	};
+	const support = wireMediaSupport(model);
+	// Gemini 3+ nests images in functionResponse.parts; audio and video require
+	// Gemini 4+ (`multimodal-function-response-media`) and no videoMetadata.
+	const nestsImages = model.compat.multimodalFunctionResponse;
+	const nestsAudioVideo = nestsImages && resolveCatalogPolicy(model).multimodalFunctionResponseMedia === true;
+	const nestsInFunctionResponse = (item: MediaContent): boolean =>
+		item.type === "image" ? nestsImages : nestsAudioVideo && !hasVideoClipMetadata(item);
+
 	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
 	// Gemini < 3 image tool results go in a separate user turn, but parallel tool results must
 	// stay a single contiguous functionResponse turn ("number of function response parts is not
@@ -390,11 +381,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 			// Extract text and media content
 			const textParts: string[] = [];
 			const mediaContent: MediaContent[] = [];
-			const unresolvedPlaceholders: string[] = [];
-			const addUnresolvedPlaceholder = (type: MediaContent["type"]) => {
-				const placeholder = unresolvedBlobPlaceholder(type);
-				if (!unresolvedPlaceholders.includes(placeholder)) unresolvedPlaceholders.push(placeholder);
-			};
+			const unresolvedPlaceholders = new Set<string>();
 			const omitted: OmittedMediaFlags = {};
 			for (const item of msg.content) {
 				if (item.type === "text") {
@@ -403,43 +390,21 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				}
 				const sent = degradeMediaBlock(item, support);
 				if (typeof sent === "string") omitted[sent] = true;
-				else if (isUnresolvedGoogleMediaRef(sent)) addUnresolvedPlaceholder(sent.type);
+				else if (isUnresolvedGoogleMediaRef(sent)) unresolvedPlaceholders.add(unresolvedBlobPlaceholder(sent.type));
 				else mediaContent.push(sent);
 			}
-			const textResult = textParts.join("\n").toWellFormed();
-			const hasText = textResult.length > 0;
-			const hasMedia = mediaContent.length > 0;
-
-			// Gemini 3+ nests images in functionResponse.parts; audio and video require
-			// Gemini 4+ (`multimodal-function-response-media`) without videoMetadata.
-			const modelSupportsMultimodalFunctionResponse = model.compat.multimodalFunctionResponse;
-			const supportsFunctionResponseMedia =
-				modelSupportsMultimodalFunctionResponse &&
-				resolveCatalogPolicy(model).multimodalFunctionResponseMedia === true;
-			const nestedMedia: MediaContent[] = [];
-			const followUpMedia: MediaContent[] = [];
-			for (const item of mediaContent) {
-				const hasVideoMeta = hasVideoClipMetadata(item);
-				const canNest =
-					modelSupportsMultimodalFunctionResponse &&
-					(item.type === "image" || (supportsFunctionResponseMedia && !hasVideoMeta));
-				if (canNest) nestedMedia.push(item);
-				else followUpMedia.push(item);
-			}
-
-			const placeholderList = [...mediaOmissionPlaceholders(omitted), ...unresolvedPlaceholders];
+			const text = [
+				textParts.join("\n").toWellFormed(),
+				...mediaOmissionPlaceholders(omitted),
+				...unresolvedPlaceholders,
+			]
+				.filter(Boolean)
+				.join("\n");
 			// Use "output" key for success, "error" key for errors as per SDK documentation
-			const responseValue =
-				placeholderList.length > 0
-					? [hasText ? textResult : "", ...placeholderList].filter(Boolean).join("\n")
-					: hasText
-						? textResult
-						: hasMedia
-							? attachedMediaSummary(mediaContent)
-							: "";
+			const responseValue = text || (mediaContent.length > 0 ? attachedMediaSummary(mediaContent) : "");
 
-			const nestedMediaParts = nestedMedia.map(item => convertGoogleMediaPart(item, false));
-			const followUpMediaParts = followUpMedia.map(item => convertGoogleMediaPart(item, true));
+			const nestedMediaParts = mediaContent.filter(nestsInFunctionResponse).map(convertGoogleMediaPart);
+			const followUpMedia = mediaContent.filter(item => !nestsInFunctionResponse(item));
 			const includeId = model.compat.supportsFunctionPartId;
 			const emittedName = emittedToolCallNames.get(msg.toolCallId);
 			const functionResponsePart: Part = {
@@ -466,11 +431,14 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 
 			// Buffer un-nested tool media (Gemini < 3, Gemini 3 audio/video, or clips carrying videoMetadata)
 			// into a follow-up user message after the functionResponse turn.
-			if (followUpMediaParts.length > 0) {
+			if (followUpMedia.length > 0) {
 				const allImages = followUpMedia.every(item => item.type === "image");
 				pendingToolImages.push({
 					ordinal: callOrder.ordinal(msg.toolCallId),
-					parts: [{ text: allImages ? "Tool result image:" : "Tool result media:" }, ...followUpMediaParts],
+					parts: [
+						{ text: allImages ? "Tool result image:" : "Tool result media:" },
+						...followUpMedia.map(convertGoogleMediaPart),
+					],
 				});
 			}
 		}

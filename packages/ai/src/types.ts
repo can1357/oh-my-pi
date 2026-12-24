@@ -2121,17 +2121,6 @@ export function* messageImageBlocks(messages: readonly Message[]): Generator<Ima
 	}
 }
 
-/** Yield every media block (`image`, `audio`, `video_data`) of user, developer, and toolResult messages, in order. */
-export function* messageMediaBlocks(messages: readonly Message[]): Generator<MediaContent> {
-	for (const message of messages) {
-		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-		if (!Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			if (block.type === "image" || block.type === "audio" || block.type === "video_data") yield block;
-		}
-	}
-}
-
 export type CursorExecHandlerResult<T> = { result: T; toolResult?: ToolResultMessage } | T | ToolResultMessage;
 
 /**

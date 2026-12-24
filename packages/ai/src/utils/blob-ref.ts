@@ -23,14 +23,12 @@ export const BLOB_PREFIX = "blob:sha256:";
 const BLOB_WRAPPED_RE = /^data:[^;,]+;base64,(blob:sha256:[a-f0-9]{64})$/;
 
 export const UNRESOLVED_BLOB_IMAGE_PLACEHOLDER = "[image omitted: unresolved blob reference]";
-export const UNRESOLVED_BLOB_AUDIO_PLACEHOLDER = "[audio omitted: unresolved blob reference]";
-export const UNRESOLVED_BLOB_VIDEO_PLACEHOLDER = "[video omitted: unresolved blob reference]";
 
 /** Unresolved-blob placeholder text for any media block type. */
-export function unresolvedBlobPlaceholder(type: "image" | "audio" | "video" | "video_data"): string {
-	if (type === "audio") return UNRESOLVED_BLOB_AUDIO_PLACEHOLDER;
-	if (type === "video" || type === "video_data") return UNRESOLVED_BLOB_VIDEO_PLACEHOLDER;
-	return UNRESOLVED_BLOB_IMAGE_PLACEHOLDER;
+export function unresolvedBlobPlaceholder(type: "image" | "audio" | "video_data"): string {
+	return type === "image"
+		? UNRESOLVED_BLOB_IMAGE_PLACEHOLDER
+		: `[${type === "video_data" ? "video" : type} omitted: unresolved blob reference]`;
 }
 
 /** True when `data` starts with the `blob:sha256:` prefix. */

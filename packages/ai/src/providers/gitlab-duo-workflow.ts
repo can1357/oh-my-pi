@@ -26,6 +26,7 @@ import { toolWireSchema } from "../utils/schema/wire";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
 import { createInitialAssistantMessage } from "./assistant-stream";
+import { describeContentAsText } from "./vision-guard";
 
 export const GITLAB_DUO_WORKFLOW_PROVIDER_ID = "gitlab-duo-agent";
 export const GITLAB_DUO_WORKFLOW_API = "gitlab-duo-agent";
@@ -688,7 +689,7 @@ export function selectGitLabDuoWorkflowModelRef(
 }
 
 export function buildGitLabPlainTextFromToolResult(toolResult: ToolResultMessage): GitLabPlainTextResponse {
-	const text = gitLabToolResultToText(toolResult);
+	const text = describeContentAsText(toolResult.content);
 	return toolResult.isError ? { error: text } : { response: text };
 }
 function findGitLabDuoWorkflowToolResultById(
@@ -2260,24 +2261,6 @@ function buildGitLabDuoWorkflowActionResponse(
 	return { actionResponse: { requestID, plainTextResponse: response } };
 }
 
-function gitLabToolResultToText(toolResult: ToolResultMessage): string {
-	return toolResult.content
-		.map(item => {
-			switch (item.type) {
-				case "text":
-					return item.text;
-				case "image":
-					return `[${item.mimeType} image]`;
-				case "audio":
-					return `[${item.mimeType} audio]`;
-				case "video":
-				case "video_data":
-					return `[${item.mimeType} video]`;
-			}
-		})
-		.join("\n");
-}
-
 function buildGitLabMcpToolDefinition(tool: Tool): GitLabMcpToolDefinition {
 	const schema = toolWireSchema(tool);
 	// Register the tool under its BARE name (no `mcp__omp__` prefix). The server does
@@ -2780,21 +2763,7 @@ function gitLabDuoWorkflowMessageContentToText(message: Message): string {
 
 function gitLabDuoWorkflowUserContentToText(message: Exclude<Message, AssistantMessage>): string {
 	if (typeof message.content === "string") return message.content;
-	return message.content
-		.map(item => {
-			switch (item.type) {
-				case "text":
-					return item.text;
-				case "image":
-					return `[${item.mimeType} image]`;
-				case "audio":
-					return `[${item.mimeType} audio]`;
-				case "video":
-				case "video_data":
-					return `[${item.mimeType} video]`;
-			}
-		})
-		.join("\n");
+	return describeContentAsText(message.content);
 }
 
 export function describeGitLabDuoWorkflowSocketEvent(event: unknown): string {

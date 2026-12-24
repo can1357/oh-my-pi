@@ -174,6 +174,7 @@ import {
 	transformMessages,
 } from "./transform-messages";
 import {
+	attachedMediaSummary,
 	degradeMediaBlock,
 	isOpenAICompletionsVisionSupported,
 	joinTextWithMediaPlaceholders,
@@ -2800,8 +2801,7 @@ function convertOpenAIMediaPart(item: MediaContent, compat: ResolvedOpenAICompat
 	if (!item.url && lacksInlineBytes(item.data)) {
 		return { type: "text", text: unresolvedBlobPlaceholder("video_data") };
 	}
-	const videoFormat = compat.openaiVideoInputFormat ?? "video-url";
-	if (videoFormat === "input-video-raw") {
+	if (compat.openaiVideoInputFormat === "input-video-raw") {
 		return {
 			type: "input_video",
 			input_video: item.url ? { url: item.url } : { data: item.data },
@@ -2813,7 +2813,7 @@ function convertOpenAIMediaPart(item: MediaContent, compat: ResolvedOpenAICompat
 	} satisfies ChatCompletionContentPartVideoUrl;
 }
 
-export interface OpenAICompletionsEncodedMediaStats {
+interface OpenAICompletionsEncodedMediaStats {
 	hasVideoWithAudio: boolean;
 	hasStandaloneAudio: boolean;
 }
@@ -3280,7 +3280,7 @@ export function convertMessages(
 		} else if (msg.role === "toolResult") {
 			// Batch consecutive tool results and collect all media
 			const mediaBlocks: ChatCompletionContentPart[] = [];
-			const hoistedTypes: Array<"image" | "audio" | "video_data"> = [];
+			let allImages = true;
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
@@ -3291,29 +3291,13 @@ export function convertMessages(
 					mediaBlocks: supportedToolMedia,
 					omitted,
 				} = partitionMediaContent(toolMsg.content, support);
-				const textResult = textBlocks.map(c => c.text).join("\n");
-
-				// Always send tool result with text (or placeholder if only media)
-				const hasText = textResult.length > 0;
-				const hasMedia = supportedToolMedia.length > 0;
-				const hasOmissions = mediaOmissionPlaceholders(omitted).length > 0;
 				const remappedToolCallId = consumeToolCallId(toolMsg.toolCallId);
 				const resolvedToolCallId =
 					remappedToolCallId ?? ensureToolCallId(toolMsg.toolCallId, `${j}:${toolMsg.toolName ?? "tool"}`);
-				const attachedLabel = supportedToolMedia.every(item => item.type === "image")
-					? "(see attached image)"
-					: supportedToolMedia.every(item => item.type === "audio")
-						? "(see attached audio)"
-						: supportedToolMedia.every(item => item.type === "video_data")
-							? "(see attached video)"
-							: "(see attached media)";
-				const toolResultContent = hasOmissions
-					? joinTextWithMediaPlaceholders(textResult, omitted)
-					: hasText
-						? textResult
-						: hasMedia
-							? attachedLabel
-							: "";
+				// Always send tool result with text (or placeholder if only media)
+				const toolResultContent =
+					joinTextWithMediaPlaceholders(textBlocks.map(c => c.text).join("\n"), omitted) ||
+					(supportedToolMedia.length > 0 ? attachedMediaSummary(supportedToolMedia) : "");
 				const rawToolContent = toolResultContent.toWellFormed();
 				const toolResultMsg: OpenAICompletionsToolMessageParam = {
 					role: "tool",
@@ -3329,7 +3313,7 @@ export function convertMessages(
 
 				for (const block of supportedToolMedia) {
 					mediaBlocks.push(encodeMedia(block));
-					hoistedTypes.push(block.type);
+					allImages &&= block.type === "image";
 				}
 			}
 
@@ -3344,7 +3328,6 @@ export function convertMessages(
 					});
 				}
 
-				const allImages = hoistedTypes.every(kind => kind === "image");
 				params.push({
 					role: "user",
 					content: [

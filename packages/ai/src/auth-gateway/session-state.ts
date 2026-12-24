@@ -228,7 +228,6 @@ function hashMessage(message: Message, seed: bigint): bigint {
 				hash = Bun.hash(JSON.stringify(rest), Bun.hash(data, hash));
 				break;
 			}
-			case "video":
 			default:
 				hash = Bun.hash(JSON.stringify(part), hash);
 		}

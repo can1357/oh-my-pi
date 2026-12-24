@@ -64,12 +64,12 @@ import {
 	type MediaSupport,
 	mediaOmissionPlaceholders,
 	degradeMediaBlock,
+	joinTextWithMediaPlaceholders,
 	type OmittedMediaFlags,
 	partitionMediaContent,
-	sendsAudioInputOnWire,
-	sendsImageInputOnWire,
-	sendsVideoInputOnWire,
+	wireMediaSupport,
 } from "./vision-guard";
+
 /** Default base URL; the model row's `baseUrl` (which includes the API version) wins. */
 export const GOOGLE_INTERACTIONS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 /**
@@ -205,20 +205,16 @@ function convertInteractionMediaPart(item: MediaContent): InteractionContent {
 	if (item.type !== "video_data") {
 		return { type: item.type, mime_type: item.mimeType, ...source };
 	}
-	if (!hasVideoClipMetadata(item)) {
-		return { type: "video", mime_type: item.mimeType, ...source };
-	}
-	return {
-		type: "video",
-		mime_type: item.mimeType,
-		...source,
-		processing: {
+	const video: InteractionVideo = { type: "video", mime_type: item.mimeType, ...source };
+	if (hasVideoClipMetadata(item)) {
+		video.processing = {
 			type: "static",
 			...(item.startOffsetSec !== undefined ? { start_offset: formatGoogleOffsetSeconds(item.startOffsetSec) } : {}),
 			...(item.endOffsetSec !== undefined ? { end_offset: formatGoogleOffsetSeconds(item.endOffsetSec) } : {}),
 			...(item.fps !== undefined ? { fps: item.fps } : {}),
-		},
-	};
+		};
+	}
+	return video;
 }
 
 function userContent(content: string | readonly UserContentBlock[], support: MediaSupport): InteractionContent[] {
@@ -248,28 +244,24 @@ function toolResultValue(
 	supportsFunctionResponseMedia: boolean,
 ): { result: string | InteractionContent[]; followUpParts: InteractionContent[] } {
 	const { textBlocks, mediaBlocks, omitted } = partitionMediaContent(content, support);
-	const nestedMedia = mediaBlocks.filter(
-		item => item.type === "image" || (supportsFunctionResponseMedia && !hasVideoClipMetadata(item)),
-	);
-	const followUpMedia = mediaBlocks.filter(
-		item => item.type !== "image" && (!supportsFunctionResponseMedia || hasVideoClipMetadata(item)),
-	);
+	const nested: InteractionContent[] = [];
+	const followUpParts: InteractionContent[] = [];
+	for (const item of mediaBlocks) {
+		const nests = item.type === "image" || (supportsFunctionResponseMedia && !hasVideoClipMetadata(item));
+		(nests ? nested : followUpParts).push(convertInteractionMediaPart(item));
+	}
 	const text = textBlocks
 		.map(item => item.text)
 		.join("\n")
 		.toWellFormed();
-	const placeholders = mediaOmissionPlaceholders(omitted);
-	const followUpParts = followUpMedia.map(convertInteractionMediaPart);
-	if (nestedMedia.length === 0) {
-		const fallback = followUpParts.length > 0 ? "(see attached media)" : "";
-		const summary = placeholders.length > 0 ? [text, ...placeholders].filter(Boolean).join("\n") : text;
-		return { result: summary || fallback, followUpParts };
+	if (nested.length === 0) {
+		const summary = joinTextWithMediaPlaceholders(text, omitted);
+		return { result: summary || (followUpParts.length > 0 ? "(see attached media)" : ""), followUpParts };
 	}
 	const parts: InteractionContent[] = [];
 	if (text) parts.push({ type: "text", text });
-	for (const placeholder of placeholders) parts.push({ type: "text", text: placeholder });
-	for (const media of nestedMedia) parts.push(convertInteractionMediaPart(media));
-	return { result: parts, followUpParts };
+	for (const placeholder of mediaOmissionPlaceholders(omitted)) parts.push({ type: "text", text: placeholder });
+	return { result: [...parts, ...nested], followUpParts };
 }
 
 /**
@@ -282,11 +274,7 @@ function toolResultValue(
  * sentinel: Gemini rejects an unsigned call outright.
  */
 export function convertInteractionSteps(model: Model<"google-interactions">, context: Context): InteractionStep[] {
-	const support: MediaSupport = {
-		image: sendsImageInputOnWire(model),
-		audio: sendsAudioInputOnWire(model),
-		video: sendsVideoInputOnWire(model),
-	};
+	const support = wireMediaSupport(model);
 	const supportsFunctionResponseMedia = resolveCatalogPolicy(model).multimodalFunctionResponseMedia === true;
 	const steps: InteractionStep[] = [];
 	let pendingToolMedia: InteractionContent[] = [];
@@ -314,7 +302,7 @@ export function convertInteractionSteps(model: Model<"google-interactions">, con
 				result,
 				is_error: msg.isError,
 			});
-			if (followUpParts.length > 0) pendingToolMedia.push(...followUpParts);
+			pendingToolMedia.push(...followUpParts);
 			continue;
 		}
 		flushPendingToolMedia();

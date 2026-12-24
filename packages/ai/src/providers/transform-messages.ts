@@ -590,14 +590,7 @@ export function isReplayTurnBoundary(msg: Message): boolean {
 	if (msg.role === "assistant" || msg.role === "toolResult") return false;
 	if (hasAnthropicMessageControls(msg)) return true;
 	if (typeof msg.content === "string") return msg.content.trim().length > 0;
-	return msg.content.some(
-		block =>
-			(block.type === "text" && block.text.trim().length > 0) ||
-			block.type === "image" ||
-			block.type === "audio" ||
-			block.type === "video" ||
-			block.type === "video_data",
-	);
+	return msg.content.some(block => block.type !== "text" || block.text.trim().length > 0);
 }
 
 function getLatestSurvivingAssistantIndex(
