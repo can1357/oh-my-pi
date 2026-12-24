@@ -7,6 +7,10 @@
 - An opt-in tool guard (`tools.guard.enabled`) asks the judge model about risky tool calls and refuses those the user did not ask for ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
 - TTSR rules can gate tool calls before they run: a `question` rule with `gate: before` is judged on each in-scope tool call and a yes refuses it; `onJudgeError` covers judge failures, and judged-rule requests count toward the cost cap ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
+### Changed
+
+- `lsp` no longer applies edits a language server sends outside a running command or raw request ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - TTSR rules now match the full text of files the edit tool creates, including `*** Add File:` in `apply_patch` mode ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
