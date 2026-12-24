@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
@@ -25,6 +27,8 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 import {
 	assistantText,
 	executorOptions,
@@ -40,7 +44,8 @@ import {
  * instead of killing scouts into an unreachable state:
  *
  * 1. Crossing 1.5x the budget stops the free-running turn and drives ONE
- *    forced final `yield`, so the run finishes as a normal completion.
+ *    forced final `yield`, so the run finishes as a normal completion. The
+ *    reply that crossed it stays in the subagent's session file.
  * 2. If the agent still refuses to yield (grace exhausted → hard abort), a
  *    kept-alive agent stays adopted (`idle`), so `irc` can message/resume it
  *    with the same RPC lifecycle/progress frames as the original run.
@@ -539,6 +544,88 @@ describe("runSubprocess soft request budget", () => {
 		expect((await relay)?.body).toMatch(/Soft request budget exceeded \(3 requests; budget 2\)/);
 		expect(lifecycleFrames.at(-1)?.status).toBe("aborted");
 	});
+});
+
+describe("runSubprocess soft request budget on a live session", () => {
+	const AGENT_ID = "BudgetedReader";
+	const workspace = useMockWorkspace("omp-soft-budget-live-", "test/executor-soft-budget");
+
+	// Failure mode: the budget stop aborts from the reply's own message_end. If that drops the reply's save, the reply
+	// stays in the subagent's context but not in its session file, and a revived subagent resumes without it.
+	it("saves the reply that crosses the stop threshold in the subagent's session file", async () => {
+		const cwd = workspace.join("home", "work");
+		await Bun.write(path.join(cwd, "notes.txt"), "notes");
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		let requests = 0;
+		const mock = createMockModel({
+			handler: context => {
+				// Side requests (a spawn's tiny-model label) carry no tools.
+				if (!(context.tools ?? []).some(tool => tool.name === "yield")) return { content: ["label"] };
+				requests++;
+				// Budget 2 stops the free-running turn at its third request; the forced final report yields.
+				if (requests > 3) {
+					return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] };
+				}
+				return {
+					content: [`request ${requests}`, { type: "toolCall", name: "read", arguments: { path: "notes.txt" } }],
+				};
+			},
+		});
+		const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+
+		try {
+			const result = await runSubprocess({
+				outputSchema: {},
+				cwd,
+				artifactsDir: workspace.join("artifacts"),
+				agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+				task: "read the notes",
+				index: 0,
+				id: AGENT_ID,
+				modelOverride: "mock/mock-model",
+				authStorage,
+				modelRegistry,
+				settings: quietWorkerSettings({
+					"todo.enabled": false,
+					"task.softRequestBudget": 2,
+					modelRoles: { default: "mock/mock-model" },
+				}),
+				enableLsp: false,
+				enableMCP: false,
+				enableIrc: false,
+			});
+			expect(result.exitCode).toBe(0);
+
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			const sessionFile = AgentRegistry.global().get(AGENT_ID)?.sessionFile;
+			if (!sessionFile) throw new Error("Missing subagent session file");
+			const saved = await SessionManager.open(sessionFile);
+			try {
+				const messages = saved.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+				// The stop cancelled the third read before it ran.
+				expect(
+					messages.flatMap(message =>
+						message.role === "toolResult" && message.toolName === "read" ? [message.isError] : [],
+					),
+				).toEqual([false, false, true]);
+				expect(
+					messages.flatMap(message =>
+						message.role === "assistant"
+							? message.content.flatMap(block => (block.type === "text" ? [block.text] : []))
+							: [],
+					),
+				).toEqual(["request 1", "request 2", "request 3"]);
+			} finally {
+				await saved.close();
+			}
+		} finally {
+			mock.reset();
+			authStorage.close();
+		}
+	}, 20_000);
 });
 
 describe("resolveSoftRequestBudget", () => {

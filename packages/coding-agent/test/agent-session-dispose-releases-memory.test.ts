@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { trackUnhandled } from "./helpers/rejection";
 import {
 	createExtensionSession,
 	createTestSession,
@@ -34,6 +39,24 @@ function expectReleased(session: AgentSession): void {
 
 function messageTexts(manager: SessionManager): string[] {
 	return manager.getEntries().flatMap(entry => (entry.type === "message" ? [JSON.stringify(entry.message)] : []));
+}
+
+/** A classifier refusal: the session records and reports it instead of saving it as a message. */
+function classifierRefusal(): AssistantMessage {
+	return {
+		...createAssistantMessage(""),
+		stopReason: "error",
+		stopDetails: { type: "refusal", category: "reasoning_extraction", explanation: "Blocked." },
+		errorMessage: "Refusal (reasoning_extraction): Blocked.",
+	};
+}
+
+/** A persisted manager whose file already holds a `seed` user message. */
+async function seededSessionManager(): Promise<SessionManager> {
+	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
+	sessionManager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
+	await sessionManager.ensureOnDisk();
+	return sessionManager;
 }
 
 /** Resolves on the `n`th `releaseRetainedEntries` call (dispose's, then the late drain's). */
@@ -217,6 +240,79 @@ describe("AgentSession dispose releases retained memory", () => {
 		expect(serialized).not.toContain("late-title");
 		expect(serialized).not.toContain("late-custom");
 		await reread.close();
+	});
+
+	it("saves the records queued behind a refusal report write that outlives the drain deadline", async () => {
+		const sessionManager = await seededSessionManager();
+		const sessionFile = sessionManager.getSessionFile()!;
+		const reportStarted = Promise.withResolvers<void>();
+		const reportGate = Promise.withResolvers<void>();
+		const reportWritten = Promise.withResolvers<void>();
+		onDispose(() => reportGate.resolve());
+		const writeArtifact = artifacts.writeArtifact;
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+			reportStarted.resolve();
+			await reportGate.promise;
+			try {
+				return await writeArtifact(file, content);
+			} finally {
+				reportWritten.resolve();
+			}
+		});
+		const { session } = createTestSession({ sessionManager, config: { agentId: "Main" } });
+		session.agent.emitExternalEvent({ type: "message_end", message: classifierRefusal() });
+		await reportStarted.promise;
+		session.agent.emitExternalEvent({
+			type: "message_end",
+			message: createAssistantMessage("answered before disposal"),
+		});
+
+		await session.dispose({ drainTimeoutMs: 20 });
+		const bytesAfterDispose = await Bun.file(sessionFile).text();
+		reportGate.resolve();
+		await reportWritten.promise;
+		await session.settleInFlightMessagePersistence();
+
+		expect(await Bun.file(sessionFile).text()).toBe(bytesAfterDispose);
+		const revived = await SessionManager.open(sessionFile, harnessDir().path());
+		const refusalRecords = revived
+			.getEntries()
+			.filter(entry => entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE);
+		expect(refusalRecords).toHaveLength(1);
+		expect(messageTexts(revived)).toEqual([
+			expect.stringContaining("seed"),
+			expect.stringContaining("answered before disposal"),
+		]);
+		await revived.close();
+	});
+
+	it("logs a refusal report write that fails and still saves the records after it", async () => {
+		const sessionManager = await seededSessionManager();
+		const sessionFile = sessionManager.getSessionFile()!;
+		vi.spyOn(artifacts, "writeArtifact").mockRejectedValue(new Error("ENOSPC: no space left on device"));
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const unhandled = trackUnhandled();
+		onDispose(() => unhandled.release());
+		const { session } = createTestSession({ sessionManager, config: { agentId: "Main" } });
+		session.agent.emitExternalEvent({ type: "message_end", message: classifierRefusal() });
+		session.agent.emitExternalEvent({
+			type: "message_end",
+			message: createAssistantMessage("answered after the failed report"),
+		});
+
+		await session.dispose();
+
+		expect(warn).toHaveBeenCalledWith(
+			"Failed to save refusal diagnostics",
+			expect.objectContaining({ error: "ENOSPC: no space left on device" }),
+		);
+		const revived = await SessionManager.open(sessionFile, harnessDir().path());
+		expect(messageTexts(revived)).toEqual([
+			expect.stringContaining("seed"),
+			expect.stringContaining("answered after the failed report"),
+		]);
+		expect(unhandled.release()).toEqual([]);
+		await revived.close();
 	});
 
 	it("skips the authoritative repair rewrite once sealed so a failed batch cannot truncate the file", async () => {

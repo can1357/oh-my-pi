@@ -87,7 +87,7 @@ ACP sessions forward automatic maintenance as JSON-RPC extension notifications:
 | `_omp/compaction/start` | `sessionId`, `reason`, `action` |
 | `_omp/compaction/end` | `sessionId`, `action`, `aborted`, `willRetry`, optional `skipped`, `errorMessage`, `tokensBefore` |
 
-Clients that do not implement them can ignore them.
+Clients that do not implement them can ignore them. A `_omp/compaction/end` whose `errorMessage` ends with "preparing the compaction again." is not the last notification of that compaction: another `_omp/compaction/end` always follows. It comes after a new `_omp/compaction/start` when the compaction prepares again; at once, with `aborted: true`, when it is cancelled first; and at once, with an `errorMessage`, when it cannot start again (compaction was turned off, experimental context management was turned on, or no configured method from the one that just ran onward can run).
 
 ### Compaction shape (visual)
 
