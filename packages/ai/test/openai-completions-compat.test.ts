@@ -1255,6 +1255,44 @@ describe("grammar tool-schema normalization (issue #5914)", () => {
 	});
 });
 
+// Extension and MCP tools built from a discriminated union carry only a root `anyOf`.
+describe("root union tool schemas (issue #24278)", () => {
+	const variant = (op: string) => ({
+		type: "object",
+		properties: { i: { type: "string" }, op: { const: op } },
+		required: ["op", "i"],
+		additionalProperties: false,
+	});
+	const union = { anyOf: [variant("state"), variant("summary")] };
+	const unionTool: Tool = { name: "agency_driver", description: "drive", parameters: union };
+	const plainTool: Tool = { name: "plain", description: "plain", parameters: variant("state") };
+	const wireTools = async (model: Model<"openai-completions">) => {
+		const payload = await capturePayload(model, userContext("go", { tools: [unionTool, plainTool] }));
+		return payload.tools?.map(tool => tool.function);
+	};
+
+	// Bundled rows carry baked compat, so a rule change reaches them only once models.json is regenerated.
+	it.each([
+		["stencil", "deepseek/deepseek-v4.1-flash", undefined],
+		["deepseek", "deepseek-v4-pro", true],
+	])("types the root and keeps every variant for bundled DeepSeek on %s", async (provider, id, plainStrict) => {
+		const [unionWire, plainWire] = (await wireTools(getBundledModel<"openai-completions">(provider, id))) ?? [];
+		expect(unionWire?.parameters).toEqual({ type: "object", ...union });
+		// Strict mode has no form for the typed union; sibling tools keep theirs.
+		expect(unionWire).not.toHaveProperty("strict");
+		expect(plainWire?.strict).toBe(plainStrict);
+	});
+
+	it.each([
+		["xai", "https://api.x.ai/v1", "grok-4"],
+		["stencil", "https://cloud.stencil.so/v1", "google/gemini-4-neon"],
+	])("leaves the root untyped for non-DeepSeek models on %s", async (provider, baseUrl, id) => {
+		const [unionWire] = (await wireTools(fromGpt4oMini({ provider, baseUrl, id, name: id }))) ?? [];
+		expect(unionWire?.name).toBe("agency_driver");
+		expect(unionWire?.parameters).not.toHaveProperty("type");
+	});
+});
+
 describe("mistral prompt_cache_key regression (#15079)", () => {
 	it("sends the session-stable prompt_cache_key unless cache retention is disabled", async () => {
 		expect(mistralSmallLatest.compat.supportsPromptCacheKey).toBe(true);
