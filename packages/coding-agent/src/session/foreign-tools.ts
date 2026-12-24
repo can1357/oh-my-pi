@@ -631,13 +631,15 @@ function codexPatchFile(file: string, raw: unknown): EditToolPerFileResult | und
  * The details of a Codex patch, from its `patch_apply_end` changes, bounded as the shared file-change
  * budget (`file-change-limits`) bounds a loaded result: files are built one at a time and stop being
  * built at {@link MAX_CHANGE_CARDS} cards or when cumulative diff UTF-8 bytes (plus the newline joining
- * non-empty diffs in {@link editDetails}) would pass {@link MAX_CHANGE_TEXT_BYTES}; the rest are counted
- * with {@link codexPatchOmitted} without building them. `EditToolDetails` has no omitted-count field, so
- * truncation is marked with its existing `diffOmitted` boolean.
+ * non-empty diffs in {@link editDetails}) would pass {@link MAX_CHANGE_TEXT_BYTES}; the rest get no preview.
+ * Truncation sets `diffOmitted`, and `changesOmitted` counts the changed files left without a card (a move
+ * once). `editedPaths` still names every changed file, omitted ones included, for compaction file lists.
  */
 function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 	if (!isRecord(changes)) return undefined;
 	const files: EditToolPerFileResult[] = [];
+	const editedPaths: string[] = [];
+	let cardable = 0;
 	let bytes = 0;
 	let omitted = 0;
 	let budgetFull = false;
@@ -645,10 +647,10 @@ function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 	let oversizedFirst: EditToolPerFileResult | undefined;
 	for (const file in changes) {
 		const raw = changes[file];
-		if (budgetFull) {
-			omitted += codexPatchOmitted(raw);
-			continue;
-		}
+		const paths = codexPatchPaths(file, raw);
+		editedPaths.push(...paths);
+		if (paths.length > 0) cardable++;
+		if (budgetFull) continue;
 		const entry = codexPatchFile(file, raw);
 		if (!entry) continue;
 		const separator = entry.diff && hasDiff ? 1 : 0;
@@ -666,9 +668,12 @@ function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 		files.push(entry);
 	}
 	const details = editDetails(files);
-	if (omitted === 0) return details;
-	if (details) return { ...details, diffOmitted: true };
-	return oversizedFirst ? { ...oversizedFirst, diff: "", diffOmitted: true } : undefined;
+	if (!budgetFull) return details && { ...details, editedPaths };
+	const shown = details ? details : oversizedFirst && { ...oversizedFirst, diff: "" };
+	if (!shown) return undefined;
+	// Without `details` the oversized first file is the one card.
+	const changesOmitted = cardable - (details ? files.length : 1);
+	return { ...shown, diffOmitted: true, ...(changesOmitted > 0 ? { changesOmitted } : {}), editedPaths };
 }
 
 /**

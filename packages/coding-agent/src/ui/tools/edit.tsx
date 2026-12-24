@@ -19,6 +19,7 @@ import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { splitMagicSections } from "../../edit/magic-sections";
 import { normalizeEditMode } from "../../edit/settings";
+import { formatChangesOmitted } from "../../tools/details/bash";
 import {
 	diffStats,
 	type EditMode,
@@ -132,9 +133,10 @@ export interface EditCard {
 	readonly phase: "pending" | "partial" | "success" | "error";
 }
 
-/** `term.edit`: the cards, files still pending, and whether spinners turn. */
+/** `term.edit`: the cards, what a cut-short result left out, and files still pending. */
 export interface EditTerm {
 	readonly cards: readonly EditCard[];
+	readonly notes?: readonly string[];
 	readonly pending?: number;
 }
 
@@ -616,6 +618,17 @@ interface FileParts {
 	readonly card: EditCard;
 }
 
+/** What a cut-short result says it left out: files without a card, then a preview over the limit. */
+function omissionNotes(details: FileDetails | undefined): string[] {
+	if (!details) return [];
+	const count = "changesOmitted" in details ? details.changesOmitted : undefined;
+	const notes = count ? [formatChangesOmitted(count)] : [];
+	// Sessions saved without the count have only the flag, which may sit beside a shown diff.
+	if ("diffOmitted" in details && details.diffOmitted && (!details.diff || count === undefined))
+		notes.push("Diff preview omitted: change exceeds the preview limit.");
+	return notes;
+}
+
 /** One file's result: head facts, native body and terminal card. */
 function fileParts(
 	result: { readonly content: ToolResult["content"]; readonly details?: FileDetails; readonly isError?: boolean },
@@ -663,10 +676,8 @@ function fileParts(
 
 	const body: JSXNode[] = [];
 	const checkoutNotice = details?.checkoutNotice && sanitizeText(details.checkoutNotice);
-	const diffNotice =
-		details && "diffOmitted" in details && details.diffOmitted
-			? "Diff preview omitted: change exceeds the preview limit."
-			: undefined;
+	const diffOmitted = Boolean(details && "diffOmitted" in details && details.diffOmitted);
+	const notes = failed ? [] : omissionNotes(details);
 	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
 	if (failed) {
@@ -676,10 +687,12 @@ function fileParts(
 		);
 		if (errorText) body.push(<ErrorText message={errorText} />);
 	} else if (diffText) body.push(<DiffNode diff={diffText} path={detailPath ?? rawPath} />);
-	else if (diffNotice) body.push(<NoteText message={diffNotice} />);
-	else if (previewError) body.push(<ErrorText message={previewError} />);
+	else if (diffOmitted) {
+		// The notes below say why there is no diff.
+	} else if (previewError) body.push(<ErrorText message={previewError} />);
 	else if (details && op !== "delete" && op !== "create" && !rename)
 		body.push(<NoteText message={`No changes were made${shown ? ` to ${shown}` : ""}.`} />);
+	for (const note of notes) body.push(<NoteText message={note} />);
 	if (rejected) body.push(<ErrorText message={rejected} />);
 	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
 	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
@@ -688,7 +701,8 @@ function fileParts(
 		!isError &&
 		!checkoutNotice &&
 		!details?.diff &&
-		!diffNotice &&
+		!diffOmitted &&
+		notes.length === 0 &&
 		!details?.diagnostics &&
 		(op === "delete" || rename !== undefined);
 	let card: EditCard;
@@ -710,16 +724,16 @@ function fileParts(
 		if (failed) {
 			if (errorText) parts.push({ k: "error", text: errorText });
 		} else if (details?.diff) parts.push({ k: "diff", diff: details.diff, path: rawPath });
-		else if (diffNotice) parts.push({ k: "note", text: diffNotice });
-		else if (details) {
+		else if (details && !diffOmitted) {
 			if (op !== "delete" && op !== "create" && !rename) {
 				const noChange = detailPath ? displayPath(detailPath) : rawPath ? displayPath(sanitizeText(rawPath)) : "";
 				parts.push({ k: "note", text: `No changes were made${noChange ? ` to ${noChange}` : ""}.` });
 			}
-		} else if (preview) {
+		} else if (!details && preview) {
 			if (previewError) parts.push({ k: "error", text: previewError });
 			else if (preview.diff) parts.push({ k: "diff", diff: preview.diff, path: rawPath });
 		}
+		for (const note of notes) parts.push({ k: "note", text: note });
 		if (rejected) parts.push({ k: "error", text: rejected });
 		if (diagnostics) parts.push({ k: "diagnostics", diagnostics });
 		card = {
@@ -786,6 +800,9 @@ function resultView(
 				</FileSection>
 			);
 		});
+		// The omission facts sit on the whole result, not on its files.
+		const notes = result.isError && !result.details?.rejected ? [] : omissionNotes(result.details);
+		for (const note of notes) body.push(<NoteText message={note} />);
 		if (pending > 0)
 			body.push(<spinner label={[{ s: "muted", t: `${pending} more file${pending > 1 ? "s" : ""} pending…` }]} />);
 		return {
@@ -798,7 +815,7 @@ function resultView(
 			body,
 			tone: failed ? "error" : undefined,
 			// Stacked cards: the transcript sets them off by no margin rows.
-			term: { look: "edit", spinning: false, margin: false, edit: { cards, pending } satisfies EditTerm },
+			term: { look: "edit", spinning: false, margin: false, edit: { cards, notes, pending } satisfies EditTerm },
 		};
 	}
 	const file = fileParts(result, state, context, args);
