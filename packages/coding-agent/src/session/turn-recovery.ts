@@ -1440,6 +1440,8 @@ export class TurnRecovery {
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
+		// An empty answer consumes an early probe: a later refusal is not the one it was waiting for.
+		this.#earlyResetWait = undefined;
 
 		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
 			this.#acceptTerminalEmptyStopForPrompt = false;

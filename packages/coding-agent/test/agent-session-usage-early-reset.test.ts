@@ -22,6 +22,8 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const QUOTA_ERROR = "429 quota exceeded for this account";
 const OTHER_KEY = "opencode-go-second-key";
+/** A request listed with this is answered by a successful turn without output. */
+const EMPTY_STOP = "empty-stop";
 
 interface Window {
 	limited: boolean;
@@ -58,7 +60,7 @@ describe("usage-limit wait with several exhausted windows", () => {
 	/**
 	 * One OpenCode Go key whose usage endpoint reports `report(now - start)`; the
 	 * first provider requests are refused: `refusals` of them with a hintless usage
-	 * limit, or one per listed error message.
+	 * limit, or one per listed error message or `EMPTY_STOP`.
 	 */
 	async function run(
 		report: (start: number) => { rolling: Window; weekly: Window },
@@ -127,7 +129,12 @@ describe("usage-limit wait with several exhausted windows", () => {
 				keys.push(keyOf(streamOptions));
 				blockedUntil.push(storage.limits.credentialBlocks(PROVIDER, SESSION, model.id)[0]?.blockedUntilMs);
 				const error = errors[times.length - 1];
-				const reply: MockResponse = error === undefined ? { content: ["resumed"] } : { throw: error };
+				const reply: MockResponse =
+					error === undefined
+						? { content: ["resumed"] }
+						: error === EMPTY_STOP
+							? { content: [] }
+							: { throw: error };
 				mock.push(reply);
 				return mock.stream(target, context, streamOptions);
 			},
@@ -273,6 +280,19 @@ describe("usage-limit wait with several exhausted windows", () => {
 			}),
 			[QUOTA_ERROR, "503 service unavailable", QUOTA_ERROR],
 			{ maxRetries: 2 },
+		);
+
+		expect(result.times).toHaveLength(3);
+		expect(result.events("auto_retry_end")).toEqual([expect.objectContaining({ success: false })]);
+	});
+
+	it("does not refund a refusal that follows a probe answered by an empty stop", async () => {
+		const result = await run(
+			start => ({
+				rolling: { limited: true, resetsAtMs: start + HOUR },
+				weekly: { limited: true, resetsAtMs: start + 3 * DAY },
+			}),
+			[QUOTA_ERROR, EMPTY_STOP, QUOTA_ERROR],
 		);
 
 		expect(result.times).toHaveLength(3);
