@@ -17,7 +17,7 @@
 
 ### Fixed
 
-- In Tern, the file link on a running `read` with a `?q=` query opens the file
+- In Tern, the file link on a running `read` with a `?q=` query opens the file ([#24263](https://github.com/can1357/oh-my-pi/pull/24263) by [@bowe0145](https://github.com/bowe0145))
 
 ## [19.8.14] - 2026-12-24
 
