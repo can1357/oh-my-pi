@@ -376,6 +376,8 @@ export class LiveTransport implements LiveCall {
 	#sendTail: Promise<void> = Promise.resolve();
 	#muted = false;
 	#unexpectedFailureReported = false;
+	/** Server events received while connecting, flushed once the transport is connected. */
+	#pendingEvents: LiveServerEvent[] = [];
 	/** Ends the open turns on Stencil Cloud once both transcripts go quiet. */
 	#turnQuiet: Timer | undefined;
 	readonly #abortListener: () => void;
@@ -446,6 +448,7 @@ export class LiveTransport implements LiveCall {
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		if (!signaling) {
 			this.#state = "connected";
+			this.#flushPendingEvents();
 			return;
 		}
 		await this.#connectSideband(signaling.sideband);
@@ -459,6 +462,7 @@ export class LiveTransport implements LiveCall {
 			this.#sideband?.send(JSON.stringify(update));
 		}
 		this.#state = "connected";
+		this.#flushPendingEvents();
 	}
 
 	#createPeer(): LiveWebRtcPeer {
@@ -853,9 +857,24 @@ export class LiveTransport implements LiveCall {
 			if (event.type === "error") this.#finishUsageWait?.();
 			return;
 		}
+		if (this.#state === "connecting" && event.type !== "error") {
+			this.#pendingEvents.push(event);
+			return;
+		}
 		try {
 			this.#options.callbacks.onEvent(event);
 		} catch {}
+	}
+
+	#flushPendingEvents(): void {
+		if (this.#pendingEvents.length === 0) return;
+		const pending = this.#pendingEvents.splice(0);
+		for (const event of pending) {
+			if (this.#state !== "connected") return;
+			try {
+				this.#options.callbacks.onEvent(event);
+			} catch {}
+		}
 	}
 
 	#handleLevels(input: number, output: number): void {
@@ -942,6 +961,7 @@ export class LiveTransport implements LiveCall {
 			clearTimeout(this.#turnQuiet);
 			this.#turnQuiet = undefined;
 			this.#options.signal?.removeEventListener("abort", this.#abortListener);
+			this.#pendingEvents.length = 0;
 			this.#sideband = undefined;
 			this.#peer = undefined;
 			this.#state = "closed";
