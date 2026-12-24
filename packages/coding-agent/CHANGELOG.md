@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Typing no longer freezes while the judge answer cache waits for a slow disk or for another omp process.
+- Typing no longer freezes while the judge answer cache waits for a slow disk or for another omp process. ([#24184](https://github.com/can1357/oh-my-pi/pull/24184) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
