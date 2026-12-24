@@ -419,6 +419,24 @@ describe("openai-completions compatibility", () => {
 		expect(sameModel.resultIds).toEqual(toolCallIds);
 	});
 
+	it("keeps a signed tool-call ID over 64 characters verbatim for a LiteLLM Gemini target", async () => {
+		// A regression hashes the id and drops the `__sig_` thought signature the next Gemini model needs.
+		const model = completionsModel({
+			id: "gemini-3-pro-preview",
+			provider: "litellm",
+			baseUrl: "http://localhost:4000/v1",
+		});
+		const id = `call_read__sig_${"QUJD".repeat(30)}`;
+		const assistant = assistantMessage([{ type: "toolCall", id, name: "read", arguments: { path: "file.md" } }], {
+			provider: "litellm",
+			model: "gemini-2.5-pro",
+		});
+		const payload = await capturePayload(model, {
+			messages: [user("Read"), assistant, toolResult(id, "done", { toolName: "read" })],
+		});
+		expect(payload.messages.slice(1)).toMatchObject([{ tool_calls: [{ id }] }, { role: "tool", tool_call_id: id }]);
+	});
+
 	it("reuses a >64-character tool ID across a foreign turn and a same-model turn without losing either result (#15056)", async () => {
 		// A Codex review scenario: a custom gateway hands the same over-64-char id to a foreign
 		// turn and then to a same-model turn. The foreign occurrence is shortened on replay, so
