@@ -202,7 +202,7 @@ export interface InitialRetryFallbackState {
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;
-	/** Only for quota fallbacks: earliest reported reset in epoch ms, or null to check at the next prompt. */
+	/** Only for usage fallbacks: earliest reported reset in epoch ms, shown to the user, or null when none was reported. */
 	usageResetAt?: number | null;
 }
 

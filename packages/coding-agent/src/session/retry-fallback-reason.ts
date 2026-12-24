@@ -57,8 +57,8 @@ export function describePreferredModel(preferred: PreferredModel, now: number): 
 	const subject = `Standing in for ${preferred.selector} while its usage is low`;
 	if (!preferred.returns) return `${subject}; pick it to switch back`;
 	const reset =
-		preferred.checkAfter !== undefined && preferred.checkAfter > now
-			? ` (reset in ${formatDuration(preferred.checkAfter - now)})`
+		preferred.resetsAt !== undefined && preferred.resetsAt > now
+			? ` (reset in ${formatDuration(preferred.resetsAt - now)})`
 			: "";
 	return `${subject}; switches back once it recovers${reset}`;
 }

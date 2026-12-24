@@ -2451,6 +2451,11 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = undefined;
 	}
 
+	/** Ends a usage fallback when a new session starts; a rate-limit fallback still returns after its cooldown. */
+	clearActiveUsageFallback(): void {
+		if (this.#activeRetryFallback?.usageResetAt !== undefined) this.clearActiveRetryFallback();
+	}
+
 	/**
 	 * The primary model an active retry fallback stands in for: the model the
 	 * session normally goes back to (on resume, which starts on the role's own
@@ -3241,7 +3246,6 @@ export class TurnRecovery {
 	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		const active = this.#activeRetryFallback;
 		if (!active || !this.#canRestorePrimary(active)) return false;
-		if (active.usageResetAt != null && active.usageResetAt > Date.now()) return false;
 
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
@@ -3275,7 +3279,8 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		// A reset makes the primary worth checking, not necessarily usable: another window may still be spent.
+		// Quota can return before its reported reset (a redeemed reset, a new account) or stay spent after it
+		// (another window), so only a healthy reading decides. The reading comes from cached usage reports.
 		if (active.usageResetAt !== undefined) {
 			let health: ModelUsageHealth;
 			try {
@@ -3337,7 +3342,7 @@ export class TurnRecovery {
 		return {
 			selector: formatRetryFallbackBaseSelector(selector),
 			returns: this.#canRestorePrimary(active),
-			checkAfter: active.usageResetAt ?? undefined,
+			resetsAt: active.usageResetAt ?? undefined,
 		};
 	}
 

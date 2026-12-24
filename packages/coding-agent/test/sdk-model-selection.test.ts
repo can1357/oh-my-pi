@@ -838,10 +838,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		);
 		const { session } = await deferred("task", { settings, hasUI: false });
 		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
-		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, checkAfter: undefined });
+		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: undefined });
 	});
 
-	test("holds a skipped role primary until its own reset after an earlier selector also ran out", async () => {
+	test("returns to a skipped role primary, with its own reset, after an earlier selector also ran out", async () => {
 		const reset = Date.UTC(2100, 0, 1);
 		mockUsage("depleted").mockImplementation(async (_provider, options) => {
 			if (options.modelId === "runtime-fallback-model") return usage("healthy");
@@ -867,7 +867,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			extensions: [providerExtension, earlier],
 		});
 		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
-		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, checkAfter: reset });
+		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: reset });
 		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} ->`);
 	});
 

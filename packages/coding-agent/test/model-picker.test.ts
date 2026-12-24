@@ -130,7 +130,7 @@ describe("ModelPicker", () => {
 			scoped: true,
 			picker: {
 				currentSelector: "test/fallback-model",
-				preferred: { selector: "test/left-model", returns: true, checkAfter: undefined },
+				preferred: { selector: "test/left-model", returns: true, resetsAt: undefined },
 			},
 		});
 		const standIn = "Standing in for test/left-model while its usage is low; switches back once it recovers";

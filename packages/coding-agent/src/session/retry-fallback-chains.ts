@@ -72,7 +72,7 @@ export interface PreferredModel {
 	/** Whether the session returns to it by itself (the revert policy allows it). */
 	returns: boolean;
 	/** Earliest reported reset of its usage (epoch ms), when one was reported. */
-	checkAfter: number | undefined;
+	resetsAt: number | undefined;
 }
 
 /** Model a session's produced work is attributed to. */
