@@ -99,7 +99,7 @@ function getPrunedToolResultContent(message: ToolResultMessage): UserContentBloc
 		return message.content;
 	}
 	const textBlocks = message.content.filter((content): content is TextContent => content.type === "text");
-	const text = textBlocks.map(block => block.text).join("") || "[Output truncated]";
+	const text = textBlocks.map(block => block.text).join("\n") || "[Output truncated]";
 	const firstTextIndex = message.content.findIndex(content => content.type === "text");
 	if (firstTextIndex < 0) return [{ type: "text", text }, ...message.content];
 

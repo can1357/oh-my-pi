@@ -9,6 +9,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -384,6 +385,15 @@ describe("omp gc subagent output", () => {
 		await writeFamily({ "Sub.jsonl": finished(call("a", toolName), result("a", undefined, { toolName })) });
 		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0 });
 		expect(toolResultOf(await readMessages("Sub.jsonl"), "a").content).toEqual(texts(BIG));
+	});
+
+	test("a resumed model reads the marker on its own line, then the kept end", async () => {
+		const content = [...texts(BIG), image];
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a", 1, { content })) });
+		await expireGc();
+		const [marker, end] = expired(BIG, 1);
+		const sent = convertToLlm(await reopen("Sub.jsonl"));
+		expect(toolResultOf(sent, "a").content).toEqual([...texts(`${marker!.text}\n${end!.text}`), image]);
 	});
 
 	test("expires the output of a run that yielded its result and then replied to a message", async () => {
