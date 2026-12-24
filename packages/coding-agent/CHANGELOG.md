@@ -4,11 +4,11 @@
 
 ### Added
 
-- Added a `saga` number to the `auto_retry_start` and `auto_retry_end` session and RPC events, so a client can match a retry's end to its start when a newer retry starts first
+- Added a `saga` number to the `auto_retry_start` and `auto_retry_end` session and RPC events, so a client can match a retry's end to its start when a newer retry starts first ([#24064](https://github.com/can1357/oh-my-pi/pull/24064) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
-- Fixed automatic retries that could end twice, end or swallow the retry of another prompt, a background job, or a request that failed right after a recovered retry, or leave the session waiting for a retry that never runs
+- Fixed automatic retries that could end twice, end or swallow the retry of another prompt, a background job, or a request that failed right after a recovered retry, or leave the session waiting for a retry that never runs ([#24064](https://github.com/can1357/oh-my-pi/pull/24064) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.11] - 2026-12-23
 
