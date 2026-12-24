@@ -31,6 +31,11 @@ function isUrlSelectorToken(token: string): boolean {
 	return readSelectorRangeStart(token) !== undefined;
 }
 
+/** Whether `candidate` is a `host:port` authority's port in `remainder`, not a line selector. */
+function isAuthorityPort(remainder: string, candidate: string): boolean {
+	return /^\d+$/.test(candidate) && /^(?:https?:\/\/)?[^/?#]+$/i.test(remainder) && !/:\d+$/.test(remainder);
+}
+
 /**
  * Peel one or more selector tokens off the right of a URL string. Walks back through
  * trailing `:tok` segments while each token (a) looks like a selector and (b) leaves
@@ -48,6 +53,7 @@ export function tryExtractEmbeddedUrlSelector(readPath: string): { path: string;
 		const remainder = basePath.slice(0, lastColonIndex);
 		if (!isReadableUrlPath(remainder)) break;
 		if (!isUrlSelectorToken(candidate)) break;
+		if (isAuthorityPort(remainder, candidate)) break;
 
 		try {
 			new URL(

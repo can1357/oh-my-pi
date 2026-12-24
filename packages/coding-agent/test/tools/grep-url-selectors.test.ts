@@ -57,6 +57,29 @@ describe("GrepTool external URL selectors", () => {
 		expect(getResultText(rendered)).toContain("No matches found");
 	});
 
+	it("searches a host:port URL that has no path", async () => {
+		server?.stop(true);
+		server = Bun.serve({
+			port: 0,
+			fetch: () => new Response("needle at the origin\n", { headers: { "content-type": "text/plain" } }),
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		const result = await new GrepTool(createSession()).execute("origin", { pattern: "needle", path: origin });
+		expect(getResultText(result)).toContain("needle at the origin");
+	});
+
+	it("searches a collapsed-scheme host:port URL that has no path", async () => {
+		server?.stop(true);
+		server = Bun.serve({
+			port: 0,
+			fetch: () => new Response("needle at the origin\n", { headers: { "content-type": "text/plain" } }),
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		const collapsed = `http:/${origin.slice("http://".length)}`;
+		const result = await new GrepTool(createSession()).execute("collapsed", { pattern: "needle", path: collapsed });
+		expect(getResultText(result)).toContain("needle at the origin");
+	});
+
 	it("uses grep body line numbers for URL read ranges", async () => {
 		server?.stop(true);
 		const body = `${Array.from({ length: 20 }, (_, i) =>

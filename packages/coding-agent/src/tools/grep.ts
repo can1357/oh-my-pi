@@ -159,9 +159,6 @@ function isReadSelectorGrammar(sel: string): boolean {
 function parseExternalUrlSpec(entry: string): { clean: string; ranges?: [LineRange, ...LineRange[]] } | null {
 	const split = splitPathAndSel(entry);
 	if (split.sel === undefined) return null;
-	// A plain line range needs no special handling — the caller filters matches
-	// by line number, exactly like it does for a filesystem path.
-	if (parseLineRanges(split.sel) !== null) return null;
 	if (!isReadableUrlPath(split.path)) return null;
 	// `:conflicts` is display-only: drop it, then read whatever selectors precede it
 	// (`…:10-20:conflicts` keeps its range, `…:-5:conflicts` is still rejected).
@@ -173,8 +170,8 @@ function parseExternalUrlSpec(entry: string): { clean: string; ranges?: [LineRan
 			`path entry "${entry}" has an invalid selector ":-${target.sel.count}" — use ":N-M" line ranges, ":raw"/":conflicts", a range plus ":raw", or percent-encode a literal ":" as %3A`,
 		);
 	}
-	// No URL selector left: only `:conflicts` names the whole resource; anything else (`:img`) is not URL grammar.
-	if (target.sel.kind === "none") return conflicts ? { clean: target.path } : null;
+	// No URL selector left: `:conflicts` and the port of a bare `host:port` name the whole resource; anything else (`:img`) is not URL grammar.
+	if (target.sel.kind === "none") return conflicts || /^\d+$/.test(split.sel) ? { clean: target.path } : null;
 	if (target.sel.kind === "raw") {
 		// Forward the selector verbatim — the fetch path reads it back.
 		return { clean: `${target.path}:raw` };

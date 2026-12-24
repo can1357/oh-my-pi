@@ -156,9 +156,9 @@ function binaryResult(base: ResultBase, mime: string, method: string, content: s
 }
 
 // URL line selectors mirror the file form: `:50`, `:50-100`, `:50+150`, `:5-10,20-30`, `:-60`,
-// `:raw`, or `:raw:N-M` / `:N-M:raw` to combine raw mode with a range. If a URL would otherwise
-// look like `host:port`, add a trailing slash before the selector (e.g. `https://example.com/:80`
-// to read line 80 of the document at `https://example.com/`).
+// `:raw`, or `:raw:N-M` / `:N-M:raw` to combine raw mode with a range. An explicit port is kept
+// and a selector may follow it (`https://host:8443:10-20`); a port-less URL without a path needs
+// a trailing slash before the selector (`https://example.com/:80` for line 80 of `https://example.com/`).
 
 /** A readable external URL split from its trailing read selector. */
 export interface ParsedReadUrlTarget {
