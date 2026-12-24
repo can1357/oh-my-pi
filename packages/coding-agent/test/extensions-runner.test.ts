@@ -21,7 +21,11 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
-import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import {
+	ExtensionRuntime,
+	loadExtensionFromFactory,
+	loadExtensions,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	emitSessionShutdownEvent,
@@ -64,6 +68,7 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
@@ -1244,6 +1249,37 @@ describe("ExtensionRunner", () => {
 			const sourcePath = (name: string) => path.join(tempDir.path(), "source", name);
 			const linkPath = (name: string) => path.join(tempDir.path(), "linked", name);
 
+			/**
+			 * Follows a command that writes its pid to `fifo` and holds it open until it dies. Create it before
+			 * `vi.useFakeTimers()`: its deadline needs the real clock. Dispose ends a command and a FIFO open that a
+			 * failed test left behind.
+			 */
+			const watchCommand = (fifo: string) => {
+				expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+				const output = fs.createReadStream(fifo, "utf8")[Symbol.asyncIterator]();
+				const expired = Promise.withResolvers<never>();
+				expired.promise.catch(() => {});
+				const deadline = setTimeout(() => expired.reject(new Error(`nothing happened on ${fifo}`)), 20_000);
+				const next = () => Promise.race([output.next(), expired.promise]);
+				let pid: number | undefined;
+				return {
+					started: async () => {
+						pid = Number((await next()).value);
+						expect(pid).toBeGreaterThan(0);
+					},
+					gone: async () => {
+						expect((await next()).done).toBe(true);
+						pid = undefined;
+					},
+					[Symbol.dispose]: () => {
+						clearTimeout(deadline);
+						if (pid) process.kill(pid, "SIGKILL");
+						// A writer that comes and goes lets a reader still waiting in open() finish.
+						fs.closeSync(fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK));
+					},
+				};
+			};
+
 			/** An extension loaded through a symlink; its `./gate.ts` is `gate`, and the link has a decoy beside it. */
 			const setupIsolated = async (gate: string) => {
 				fs.mkdirSync(sourcePath(""));
@@ -1259,28 +1295,26 @@ describe("ExtensionRunner", () => {
 				const runner = await setupIsolated(
 					`import { spawnSync } from "node:child_process";
 					export default ({ toolName, input }) => {
-						if (toolName === "hang") spawnSync("sh", ["-c", 'exec 3>"$0"; echo started >&3; exec sleep 600', input.fifo]);
+						if (toolName === "hang") spawnSync("sh", ["-c", 'exec 3>"$0"; echo $$ >&3; exec sleep 600', input.fifo]);
 						return { block: true, reason: "pid " + process.pid };
 					};`,
 				);
 				const fifo = path.join(tempDir.path(), "fifo");
-				expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
 				try {
+					using command = watchCommand(fifo);
 					const before = await runner.emitToolCall(toolCall("ask"));
 					expect(before?.reason).toMatch(/^pid \d+$/);
 
 					vi.useFakeTimers();
 					const hung = runner.emitToolCall(toolCall("hang", { fifo }));
-					const command = fs.createReadStream(fifo, "utf8")[Symbol.asyncIterator]();
-					expect((await command.next()).value).toBe("started\n");
+					await command.started();
 					vi.advanceTimersByTime(EXTENSION_HANDLER_TIMEOUT_MS);
 					expect(await hung).toEqual({
 						block: true,
 						reason: `Extension ${linkPath("extension.ts")} timed out after ${EXTENSION_HANDLER_TIMEOUT_MS}ms`,
 					});
 					vi.useRealTimers();
-					// The command holds the FIFO open, so the stream ends when the command is gone.
-					expect((await command.next()).done).toBe(true);
+					await command.gone();
 
 					const after = await runner.emitToolCall(toolCall("ask"));
 					expect(after?.reason).toMatch(/^pid \d+$/);
@@ -1296,8 +1330,7 @@ describe("ExtensionRunner", () => {
 					export default async ({ toolName, input }, ctx) => {
 						if (toolName === "throw") throw new Error("not in " + ctx.cwd);
 						if (toolName === "exit") {
-							spawnSync("sh", ["-c", 'exec 3>"$0"; sleep 600 >/dev/null 2>&1 &', input.fifo]);
-							console.error("private detail");
+							spawnSync("sh", ["-c", 'exec 3>"$0"; sleep 600 >/dev/null 2>&1 & echo $! >&3', input.fifo]);
 							process.exit(0);
 						}
 						if (toolName === "slow") await Promise.withResolvers().promise;
@@ -1309,16 +1342,13 @@ describe("ExtensionRunner", () => {
 						`failed: not in ${runner.createContext().cwd}`,
 					);
 					const fifo = path.join(tempDir.path(), "fifo");
-					expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-					// The command the handler left running holds the FIFO open, so this ends when the command does.
-					const commandGone = fs.promises.readFile(fifo, "utf8");
-					// What the handler wrote to stderr goes to the log, not to the model.
+					using leftRunning = watchCommand(fifo);
 					expect(await runner.emitToolCall(toolCall("exit", { fifo }))).toEqual({
 						block: true,
-						reason: `Extension ${linkPath("extension.ts")} failed: the handler process exited; its output is in the omp log`,
+						reason: `Extension ${linkPath("extension.ts")} failed: the handler process exited`,
 					});
-
-					expect(await commandGone).toBe("");
+					await leftRunning.started();
+					await leftRunning.gone();
 
 					const cancel = new AbortController();
 					const cancelled = runner.emitToolCall(toolCall("slow"), cancel.signal);
@@ -1331,6 +1361,102 @@ describe("ExtensionRunner", () => {
 				} finally {
 					await emitSessionShutdownEvent(runner);
 				}
+			}, 60_000);
+
+			it("keeps a session's handler running when another session cancels a call or ends", async () => {
+				const first = await setupIsolated(
+					`let calls = 0;
+					const release = Promise.withResolvers();
+					export default async ({ toolName }) => {
+						calls++;
+						if (toolName === "release") release.resolve();
+						if (toolName === "slow") await release.promise;
+						return { block: true, reason: "call " + calls };
+					};`,
+				);
+				const second = makeRunner(await loadTestExtensions([linkPath("extension.ts")]));
+				try {
+					const waiting = first.emitToolCall(toolCall("slow"));
+					expect((await first.emitToolCall(toolCall("ask")))?.reason).toBe("call 2");
+
+					const cancel = new AbortController();
+					const cancelled = second.emitToolCall(toolCall("slow"), cancel.signal);
+					expect((await second.emitToolCall(toolCall("ask")))?.reason).toBe("call 2");
+					cancel.abort();
+					await cancelled;
+					await emitSessionShutdownEvent(second);
+
+					expect((await first.emitToolCall(toolCall("release")))?.reason).toBe("call 3");
+					expect((await waiting)?.reason).toBe("call 3");
+				} finally {
+					await emitSessionShutdownEvent(second);
+					await emitSessionShutdownEvent(first);
+				}
+			}, 60_000);
+
+			it("blocks the call when the handler returns something other than a tool_call result", async () => {
+				const runner = await setupIsolated(`export default ({ input }) => input.result;`);
+				const reasonFor = async (result: unknown) =>
+					(await runner.emitToolCall(toolCall("ask", { result })))?.reason;
+				try {
+					expect(await reasonFor({ block: true, reason: "no" })).toBe("no");
+					expect(
+						await runner.emitToolCall(toolCall("ask", { result: { block: false, reason: undefined } })),
+					).toEqual({
+						block: false,
+						reason: undefined,
+					});
+					for (const result of ["deny", false, null, []]) {
+						expect(await reasonFor(result)).toEndWith("must return an object or nothing");
+					}
+					expect(await reasonFor({ blocked: true })).toContain("invalid result: blocked");
+					expect(await reasonFor({ block: "yes" })).toContain("invalid result: block");
+					expect(await reasonFor({ input: ["a"] })).toContain("invalid result: input");
+				} finally {
+					await emitSessionShutdownEvent(runner);
+				}
+			}, 60_000);
+
+			it("finds an inline extension's module in the working directory, whatever the extension's name", async () => {
+				fs.writeFileSync(
+					path.join(tempDir.path(), "gate.ts"),
+					`export default () => ({ block: true, reason: "cwd" });`,
+				);
+				const loaded = await loadTestExtensions();
+				loaded.extensions.push(
+					await loadExtensionFromFactory(
+						pi => pi.onIsolated("tool_call", "./gate.ts"),
+						tempDir.path(),
+						new EventBus(),
+						loaded.runtime,
+						"/not/a/file.ts",
+					),
+				);
+				const runner = makeRunner(loaded);
+				try {
+					expect((await runner.emitToolCall(toolCall("ask")))?.reason).toBe("cwd");
+				} finally {
+					await emitSessionShutdownEvent(runner);
+				}
+			}, 60_000);
+
+			it("stops a blocked handler when its session ends", async () => {
+				const runner = await setupIsolated(
+					`import { spawnSync } from "node:child_process";
+					export default ({ input }) => {
+						spawnSync("sh", ["-c", 'exec 3>"$0"; echo $$ >&3; exec sleep 600', input.fifo]);
+					};`,
+				);
+				const fifo = path.join(tempDir.path(), "fifo");
+				using command = watchCommand(fifo);
+				const blocked = runner.emitToolCall(toolCall("ask", { fifo }));
+				try {
+					await command.started();
+				} finally {
+					await emitSessionShutdownEvent(runner);
+				}
+				await command.gone();
+				expect((await blocked)?.reason).toEndWith("failed: the session has ended");
 			}, 60_000);
 
 			it("runs the edited module after a session that suspended the extension ends", async () => {

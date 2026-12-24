@@ -230,6 +230,8 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		private readonly runtime: IExtensionRuntime,
 		private readonly cwd: string,
 		public readonly events: EventBus,
+		/** The file the extension was loaded from; an inline factory has none, whatever its name looks like. */
+		private readonly sourceFile?: string,
 	) {
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
@@ -250,9 +252,8 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	onIsolated(event: "tool_call", modulePath: string): void {
-		// Beside the real file, as its imports resolve. An inline factory has no file: use the session's directory.
-		const source = this.extension.resolvedPath;
-		const directory = path.isAbsolute(source) ? path.dirname(fs1.realpathSync(source)) : this.cwd;
+		// Beside the real file, as its imports resolve.
+		const directory = this.sourceFile === undefined ? this.cwd : path.dirname(fs1.realpathSync(this.sourceFile));
 		const module = path.resolve(directory, modulePath);
 		const entry: HandlerFn = async () => {
 			throw new Error(`${module} only runs in its own process`);
@@ -585,7 +586,7 @@ async function bindExtension(
 	}
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, imported.resolvedPath);
 		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
 
 		return { extension, error: null };

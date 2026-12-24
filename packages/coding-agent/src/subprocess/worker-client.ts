@@ -301,6 +301,8 @@ export function createWorkerSubprocess<Outbound>(options: {
 	reportCleanExit?: boolean;
 	/** Whether an idle worker should stop keeping the parent event loop alive. */
 	unref?: boolean;
+	/** Drop stderr: the capture file grows until the worker exits, too long for one that runs user code all session. */
+	discardStderr?: boolean;
 }): SpawnedSubprocess<Outbound> {
 	const inbound = new Set<(message: Outbound) => void>();
 	const errors = new Set<(error: Error) => void>();
@@ -308,7 +310,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 	const stderrTail = new StderrTail(STDERR_TAIL_LIMIT_BYTES);
 	const stderrDrained = Promise.withResolvers<void>();
 	const disconnected = Promise.withResolvers<void>();
-	const stderrCapture = createStderrCapture(options.exitLabel);
+	const stderrCapture = options.discardStderr ? noStderrCapture() : createStderrCapture(options.exitLabel);
 	let stderrDrainStarted = false;
 	// Reassigned once the worker IPC fault handler is registered (after spawn);
 	// invoked from onExit to drop the registration.
@@ -437,6 +439,10 @@ interface StderrCapture {
 	cleanupOnExit: (() => void) | null;
 }
 
+function noStderrCapture(): StderrCapture {
+	return { target: "ignore", fd: null, dir: null, cleanupOnExit: null };
+}
+
 /** Create a file-backed stderr target that does not pin Bun's event loop. */
 function createStderrCapture(exitLabel: string): StderrCapture {
 	try {
@@ -452,7 +458,7 @@ function createStderrCapture(exitLabel: string): StderrCapture {
 		logger.debug(`${exitLabel} stderr capture unavailable`, {
 			error: error instanceof Error ? error.message : String(error),
 		});
-		return { target: "ignore", fd: null, dir: null, cleanupOnExit: null };
+		return noStderrCapture();
 	}
 }
 

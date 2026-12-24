@@ -56,7 +56,7 @@ import { startExtensionAgent } from "./agent-run";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
-import { type IsolatedHandlerProcess, isolatedHandlerProcess } from "./isolated-handler";
+import { IsolatedHandlerProcess } from "./isolated-handler";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import { sanitizeDisplayLine } from "../inventory/display-text";
@@ -580,7 +580,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
-		extensionRunner.retireIsolatedHandlers();
+		extensionRunner.stopIsolatedHandlers();
 		await extensionRunner.closeExtensionAgents();
 	}
 }
@@ -755,7 +755,7 @@ export class ExtensionRunner {
 	#reportedTodoBackend: string | undefined;
 	/** Selected todo backend ids whose shadowed registrations were already reported. */
 	#shadowedTodoBackends = new Set<string>();
-	/** The handler process this session last used for each `onIsolated` module; undefined once the session has ended. */
+	/** This session's handler process for each `onIsolated` module; undefined once the session has ended. */
 	#isolatedProcesses: Map<string, IsolatedHandlerProcess> | undefined = new Map();
 	/** Notified after {@link setSuspendedExtensions} suspends or resumes any extension. */
 	#suspensionListeners = new Set<() => void>();
@@ -2329,9 +2329,10 @@ export class ExtensionRunner {
 		this.#managedTimers.clearAll();
 	}
 
-	/** Let go of the processes behind this session's `onIsolated` handlers, suspended extensions' included. */
-	retireIsolatedHandlers(): void {
-		for (const handlerProcess of this.#isolatedProcesses?.values() ?? []) handlerProcess.retire();
+	/** Stop the processes behind this session's `onIsolated` handlers, suspended extensions' included. */
+	stopIsolatedHandlers(): void {
+		for (const handlerProcess of this.#isolatedProcesses?.values() ?? [])
+			handlerProcess.stop("the session has ended");
 		this.#isolatedProcesses = undefined;
 	}
 
@@ -2340,8 +2341,11 @@ export class ExtensionRunner {
 		if (!signal) throw new Error(`${module} was called outside a handler dispatch`);
 		// A tool call still in an earlier handler when the session ended would start a process nobody stops.
 		if (!this.#isolatedProcesses) throw new Error("the session has ended");
-		const handlerProcess = isolatedHandlerProcess(module);
-		this.#isolatedProcesses.set(module, handlerProcess);
+		let handlerProcess = this.#isolatedProcesses.get(module);
+		if (!handlerProcess || handlerProcess.stopped) {
+			handlerProcess = new IsolatedHandlerProcess(module);
+			this.#isolatedProcesses.set(module, handlerProcess);
+		}
 		return handlerProcess.call(event, cwd, signal);
 	}
 

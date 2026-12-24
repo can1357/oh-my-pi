@@ -36,7 +36,6 @@ export class IsolatedHandlerProcess {
 	readonly #proc: SpawnedSubprocess<IsolatedHandlerResponse>["proc"];
 	readonly #worker: WorkerHandle<IsolatedHandlerRequest, IsolatedHandlerResponse>;
 	#nextId = 0;
-	#retired = false;
 	#killed = false;
 
 	constructor(module: string) {
@@ -48,6 +47,7 @@ export class IsolatedHandlerProcess {
 			// Without the terminal, a handler cannot take keystrokes from the composer while it waits.
 			detached: shouldDetachKernel(process.platform),
 			reportCleanExit: true,
+			discardStderr: true,
 		});
 		this.#proc = spawned.proc;
 		this.#worker = createWorkerHandle<IsolatedHandlerRequest, IsolatedHandlerResponse>(spawned, request => {
@@ -62,13 +62,16 @@ export class IsolatedHandlerProcess {
 			this.#pending.delete(response.id);
 			if (response.ok) call.resolve(response.result);
 			else call.reject(new Error(response.error));
-			if (this.#retired && this.#pending.size === 0) this.#kill();
 		});
 		this.#worker.onError(error => {
-			// `error` quotes what the handler wrote to stderr: for the log, not for the model.
 			logger.warn("Isolated extension handler process stopped", { module, error: error.message });
-			this.#stop("the handler process exited; its output is in the omp log");
+			this.stop("the handler process exited");
 		});
+	}
+
+	/** Whether the process is gone; the next call needs a new one. */
+	get stopped(): boolean {
+		return this.#killed;
 	}
 
 	/** Run the handler for `event`. Aborting `signal` kills the process, whatever it is blocked in. */
@@ -79,7 +82,7 @@ export class IsolatedHandlerProcess {
 		this.#pending.set(id, call);
 		// Calls that share the process fail too: their handlers may already have run, so they are not
 		// sent again.
-		const onAbort = () => this.#stop("the handler process was stopped while another call was blocked");
+		const onAbort = () => this.stop("the handler process was stopped while another call was blocked");
 		signal.addEventListener("abort", onAbort, { once: true });
 		try {
 			this.#worker.send({ id, module: this.#module, event, cwd });
@@ -90,15 +93,8 @@ export class IsolatedHandlerProcess {
 		}
 	}
 
-	/** Stop once the calls already sent are answered; new calls get a new process. */
-	retire(): void {
-		this.#retired = true;
-		if (processes.get(this.#module) === this) processes.delete(this.#module);
-		if (this.#pending.size === 0) this.#kill();
-	}
-
-	#stop(reason: string): void {
-		if (processes.get(this.#module) === this) processes.delete(this.#module);
+	/** Kill the process and fail the calls it has not answered with `reason`. */
+	stop(reason: string): void {
 		this.#kill();
 		for (const call of this.#pending.values()) call.reject(new Error(reason));
 		this.#pending.clear();
@@ -114,25 +110,12 @@ export class IsolatedHandlerProcess {
 	}
 }
 
-/** Live handler processes by module path, shared by every session on this thread. */
-const processes = new Map<string, IsolatedHandlerProcess>();
-
-/** The process that runs `module`'s handler, started if there is none. */
-export function isolatedHandlerProcess(module: string): IsolatedHandlerProcess {
-	let handlerProcess = processes.get(module);
-	if (!handlerProcess) {
-		handlerProcess = new IsolatedHandlerProcess(module);
-		processes.set(module, handlerProcess);
-	}
-	return handlerProcess;
-}
-
 /** `omp --smoke-test` probe: this build can start a handler process, import a module and get its answer. */
 export async function smokeTestIsolatedHandler(): Promise<void> {
 	const dir = TempDir.createSync("omp-isolated-handler-smoke-");
 	const module = path.join(dir.path(), "gate.ts");
 	await Bun.write(module, 'export default event => ({ block: true, reason: "smoke " + event.toolName });\n');
-	const handlerProcess = isolatedHandlerProcess(module);
+	const handlerProcess = new IsolatedHandlerProcess(module);
 	// A referenced timer, unlike `AbortSignal.timeout`: the idle child does not keep this process alive.
 	const deadline = new AbortController();
 	const timer = setTimeout(() => deadline.abort(), 30_000);
@@ -142,7 +125,7 @@ export async function smokeTestIsolatedHandler(): Promise<void> {
 		if (result?.reason !== "smoke probe") throw new Error(`Isolated handler smoke: got ${JSON.stringify(result)}`);
 	} finally {
 		clearTimeout(timer);
-		handlerProcess.retire();
+		handlerProcess.stop("the smoke test is over");
 		dir.removeSync();
 	}
 }

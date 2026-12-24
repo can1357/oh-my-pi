@@ -828,16 +828,16 @@ export default function (pi) {
 
 // my-extension/gate.ts
 export default function (event, ctx) {
-	if (event.toolName === "bash" && /rm -rf/.test(event.input.command)) return { block: true, reason: "rm -rf" };
+	if (event.toolName === "computer") return { block: true, reason: "Desktop control is off in this project" };
 }
 ```
 
-- The result is the same as for `pi.on("tool_call")`. An error, a timeout or the process exiting blocks the tool call.
+- The result is the same as for `pi.on("tool_call")`: an object with `block`, `reason`, `input` or `additionalContext`, or nothing to allow the call. Any other return value blocks the tool call, and so does an error, a timeout or the process exiting.
 - `ctx` holds only `cwd`. The event is a copy, so return `input` to revise it; there is no `ctx.ui` and no `pi`.
 - A relative path starts at the extension file's real directory, or at the session's working directory for an inline extension.
-- The process starts at the first tool call and stays up, so module state carries over between calls until a session using it ends or a handler is stopped. Sessions on the same thread share it; a subagent on its own thread has its own.
-- At the timeout (`extensionHandlers.toolCallTimeoutMs`), or when the user cancels the tool call, the process is killed, along with any command the handler started (on Windows, such a command can outlive it). Other calls waiting on the same process are blocked too, and the next call starts a new process.
-- The process has no terminal: standard input is empty and standard output is discarded. What it wrote to standard error is added to the omp log if it exits by itself.
+- The process starts at the first tool call and stays up, so module state carries over between calls until the session ends or a handler is stopped. Like the state of a `pi.on` handler, it carries over `/new` and resume. Each session, subagents included, has its own process.
+- At the timeout (`extensionHandlers.toolCallTimeoutMs`), or when the user cancels the tool call, the process is killed, along with the commands the handler started that are still in its process group. A command that moved to its own group (`detached: true`, `setsid`) can outlive it, and on Windows any command can. Other calls waiting on the same process are blocked too, and the next call starts a new process.
+- The process has no terminal: standard input is empty, and standard output and standard error are discarded. Write to a file of your own to log from a handler.
 - A handler registered with `pi.on` is not isolated and can still freeze the session.
 
 ### Answering tool approvals
