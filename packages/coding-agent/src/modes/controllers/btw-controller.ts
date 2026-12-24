@@ -32,7 +32,9 @@ import {
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { capturePage } from "../../tools/browser/page-shot";
 import { actionKey } from "../../ui/keys/hints";
+import type { SideFigureOptions } from "../../ui/overlays/panels/btw-figures";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
@@ -271,7 +273,12 @@ export class BtwController {
 		private readonly now: () => number = Date.now,
 	) {}
 
-	readonly #showImages = () => this.ctx.assistantImagesVisible;
+	readonly #showImages = () => this.ctx.figureDisplay.showImages();
+
+	/** How figures of answers from `manager`'s session draw: relative paths resolve in its directory. */
+	#figures(manager: AgentViewSessionManager): SideFigureOptions {
+		return { display: this.ctx.figureDisplay, host: { cwd: () => manager.getCwd(), capturePage } };
+	}
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #viewSession(): AgentViewSession {
@@ -930,6 +937,7 @@ export class BtwController {
 			record: card.record,
 			turnMeta: card.turnMeta,
 			showImages: this.#showImages,
+			figures: this.#figures(card.session.sessionManager),
 			folded: card.folded,
 			foldKey: () => {
 				if (!card.folded() && this.#tabTarget() === card) {
@@ -1796,6 +1804,7 @@ export class BtwController {
 			records: this.#historyRecords(store),
 			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
 			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
+			figures: this.ctx.shell.native() ? this.#figures(this.#sessionManager) : undefined,
 			obfuscator: () => session && localObfuscator(session),
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
@@ -1906,6 +1915,7 @@ export class BtwController {
 				question: btwQuestionText(request),
 				images: request.images,
 				showImages: this.#showImages,
+				figures: this.#figures(request.sessionManager),
 				obfuscator: () => localObfuscator(request.session),
 				state: panel,
 				canFollowUp: () => this.canFollowUp(),
