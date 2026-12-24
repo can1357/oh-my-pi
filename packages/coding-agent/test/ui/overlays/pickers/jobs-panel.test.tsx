@@ -180,6 +180,56 @@ test("asks which job to stop and keeps it running on Escape, a tab switch or onc
 	});
 });
 
+test("asks again, on Keep running, before stopping a later run of a job that settled while asked about", () => {
+	createRoot(dispose => {
+		try {
+			const run = (startTime: number): JobsPanelSnapshot => ({
+				running: [{ id: "Scout", type: "task", status: "running", label: "scan", startTime, ownerId: "root" }],
+				recent: [],
+				rootId: "root",
+			});
+			const jobs = signal(run(NOW - 9_000));
+			const cancelled: string[] = [];
+			const source: JobsPanelSource = {
+				load: () => jobs(),
+				inspect: () => undefined,
+				cancel: id => void cancelled.push(id),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const env = staticEnvironment(currentTheme());
+			const heading = () => stripEscapes(paintNode(env, root, 80).rows[0]!);
+			const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+			const DOWN = "\x1b[B";
+
+			// The job settles and its row goes before the answer; the same id then runs again.
+			type("x", DOWN);
+			expect(heading()).toContain("Stop “scan”?");
+			jobs.set({ running: [], recent: [], rootId: "root" });
+			expect(heading()).not.toContain("Stop “");
+			jobs.set(run(NOW - 5_000));
+			expect(heading()).not.toContain("Stop “");
+			type("\r");
+			expect(cancelled).toEqual([]);
+
+			// The next run replaces the asked one between two reads of the session.
+			type("x", DOWN);
+			jobs.set(run(NOW - 1_000));
+			expect(heading()).not.toContain("Stop “");
+			type("\r");
+			expect(cancelled).toEqual([]);
+
+			type("x");
+			expect(heading()).toMatch(/\[\S+ keep running\]/);
+			type(DOWN, "\r");
+			expect(cancelled).toEqual(["Scout"]);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("names no home path in the stop question, the tab or its tooltip", () => {
 	createRoot(dispose => {
 		try {

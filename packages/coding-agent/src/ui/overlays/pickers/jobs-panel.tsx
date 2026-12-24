@@ -217,8 +217,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	let held: JobsPanelJob | undefined;
 	const pin = signal<OutputPin | undefined>(undefined);
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
-	/** The job whose stop waits for an answer. */
-	const asked = signal<string | undefined>(undefined);
+	/** The job whose stop waits for an answer, as listed when asked: a later run under its id is another job. */
+	const asked = signal<JobsPanelJob | undefined>(undefined);
 	/** The question's highlighted answer, which Enter picks. */
 	const answer = signal<StopAnswer>("keep");
 
@@ -277,25 +277,26 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		select(next?.id);
 	};
 
-	/** Whether the sheet can stop job `id`: it runs and belongs to the sheet's agent, not to a subagent. */
-	const stoppable = (id: string | undefined): boolean => {
+	/** Job `id` when the sheet can stop it: it runs and belongs to the sheet's agent, not to a subagent. */
+	const stoppable = (id: string | undefined): JobsPanelJob | undefined => {
+		if (!source.cancel) return undefined;
 		const { running, rootId } = snapshot().jobs;
-		return source.cancel !== undefined && running.some(job => job.id === id && (!rootId || job.ownerId === rootId));
+		return running.find(job => job.id === id && (!rootId || job.ownerId === rootId));
 	};
 
 	const question = (id: string): StopQuestion | undefined =>
 		stopQuestion(askedTitle(id), props.columns?.() ?? Number.POSITIVE_INFINITY, answer());
 
-	/** {@link asked} while that job can still be stopped and the question shows which one it is. */
+	/** Id of the {@link asked} job while that run can still be stopped and the question shows which one it is. */
 	const asking = computed(() => {
-		const id = asked();
-		return id !== undefined && stoppable(id) && question(id) ? id : undefined;
+		const job = asked();
+		return job && stoppable(job.id)?.startTime === job.startTime && question(job.id) ? job.id : undefined;
 	});
 
 	const askStop = (id: string | undefined): void => {
 		batch(() => {
 			answer.set("keep");
-			asked.set(stoppable(id) ? id : undefined);
+			asked.set(stoppable(id));
 		});
 	};
 
@@ -375,7 +376,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
-			stoppable: selected !== undefined && stoppable(selected.id) && question(selected.id) !== undefined,
+			stoppable:
+				selected !== undefined && stoppable(selected.id) !== undefined && question(selected.id) !== undefined,
 			confirm: stopping === undefined ? undefined : question(stopping),
 			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
 		};
@@ -383,7 +385,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 
 	const items = computed(() => {
 		const { jobs, now } = snapshot();
-		return view().jobs.map(job => jobTab(job, now, jobs.rootId, stoppable(job.id)));
+		return view().jobs.map(job => jobTab(job, now, jobs.rootId, stoppable(job.id) !== undefined));
 	});
 
 	const shown = computed((): ShownOutput | undefined => {
