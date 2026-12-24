@@ -1,3 +1,4 @@
+import type { ToolFileTargets } from "@oh-my-pi/pi-agent-core";
 import { editInspect } from "@oh-my-pi/pi-natives";
 import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import type { FileDiagnosticsResult } from "./lsp";
@@ -63,7 +64,7 @@ export interface EditToolPerFileResult {
 }
 
 /** Diff, diagnostics, and snapshots returned by an edit. */
-export interface EditToolDetails {
+export interface EditToolDetails extends Pick<ToolFileTargets, "editedPaths"> {
 	/** Unified diff of the changes made, if available. */
 	diff: string;
 	/** The file changed, but its diff would exceed the transcript preview budget. */
