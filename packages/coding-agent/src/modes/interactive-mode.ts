@@ -997,13 +997,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (rate && title) return `${rate}  ${title}`;
 		return rate ?? title;
 	}
-	/** The interrupt key id, or undefined while Esc would not cancel a maintenance run (a focused subagent). */
+	/** The interrupt key id, or undefined while Esc would not cancel the run shown (a focused subagent's: Esc leaves the view). */
 	maintenanceInterruptKey(): KeyId | undefined {
 		if (this.focusedAgentId) return undefined;
 		return appInterruptKeys(this.keybindings)[0] ?? "escape";
 	}
 	interruptFromPointer(): void {
-		this.#inputController.handleInterrupt({ confirmed: true });
+		this.#inputController.handleStop();
 	}
 
 	/** Feed the native HUD pills: running agents and background jobs (the jobs a running agent owns count as its). */
@@ -1253,9 +1253,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		const ref = AgentRegistry.global().get(id);
-		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends it: a kill.
+		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends the agent. omp
+		// offers only Kill for it; a host that still draws Stop turn must not end the agent with it.
 		if (ref?.runsElsewhere) {
-			this.#killTrayAgent(id);
+			this.showWarning(`Agent ${id} runs outside this session, so its turn cannot be stopped. Use Kill to end it.`);
 			return;
 		}
 		const handle = ref?.session;
@@ -1862,7 +1863,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#working = new WorkingRows({
 			status: this.hud.status,
-			interruptKey: () => appInterruptKeys(this.keybindings)[0] ?? "escape",
+			interruptKey: () => this.maintenanceInterruptKey(),
 			// Read through the status facts so a rename or accent toggle recolors a running row.
 			accentTitle: () => {
 				this.statusLine.facts();
@@ -2075,6 +2076,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
 			act: (act, ref) => this.#tray.act(act, ref),
 			isTangent: id => this.#tangents.knows(id),
+			runsElsewhere: id => AgentRegistry.global().get(id)?.runsElsewhere === true,
 			now: () => Date.now(),
 		});
 		this.#eventBusUnsubscribers.push(() => this.#fleet.dispose());
@@ -4227,7 +4229,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			void probe.then(() => this.syncComposerState());
 		}
 		this.composer.setState({
-			running: this.#working.kind !== undefined || this.session.isStreaming,
+			// Stop acts on the viewed session, so a streaming main shows none over an idle subagent.
+			running: this.#working.kind !== undefined || (this.focusedAgentId === undefined && this.session.isStreaming),
 			...(this.isBashMode
 				? { shell: { kind: "bash", excluded: draft.startsWith("!!") } }
 				: this.isPythonMode

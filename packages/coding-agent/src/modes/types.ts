@@ -908,7 +908,7 @@ export interface InteractiveModeContext {
 	clearWorking(kind?: WorkingKind): boolean;
 	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
 	maintenanceInterruptKey(): KeyId | undefined;
-	/** A click on a working row's stop control: the interrupt key's handler. */
+	/** A click on a working row's stop control: stops the viewed session's run. */
 	interruptFromPointer(): void;
 	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */
 	syncRetryHintRow(): void;

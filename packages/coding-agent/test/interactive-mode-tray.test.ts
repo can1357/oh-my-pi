@@ -14,6 +14,7 @@ import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/reg
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { asyncJobSnapshot, asyncJobTree } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -530,6 +531,50 @@ describe("InteractiveMode tray", () => {
 		await unfocus.mock.results[0]?.value;
 		expect(mode.focusedAgentId).toBeUndefined();
 		expect(dockNode("omp.composer.focus")).toBeUndefined();
+	});
+
+	it("stops the viewed subagent's turn once from the composer's Stop, and leaves main's turn and the draft alone", async () => {
+		const mode = await open();
+		const agent = childSession(new ModelRegistry(authStorage));
+		Object.defineProperty(agent, "isStreaming", { configurable: true, get: () => true });
+		sub("TrayNext", { session: agent, status: "running" });
+		const stopped = spyOn(agent, "abort").mockResolvedValue(undefined);
+		const mainStopped = spyOn(session, "abort");
+
+		await mode.focusAgentSession("TrayNext");
+		mode.composer.setText("half a thought");
+		expect(dockNode("omp.composer.stop")?.p).toMatchObject({ title: "Stop TrayNext" });
+		// Esc is no key for it here: the working row, whose control names one, shows none.
+		expect(dockNode("omp.working.stop")).toBeUndefined();
+		hostAction(mode.composer.node, "interrupt");
+
+		expect(stopped.mock.calls).toEqual([[{ reason: USER_INTERRUPT_LABEL }]]);
+		expect(mainStopped).not.toHaveBeenCalled();
+		expect(mode.composer.text()).toBe("half a thought");
+		expect(mode.focusedAgentId).toBe("TrayNext");
+	});
+
+	it("shows no Stop over an idle subagent while the main session works", async () => {
+		const mode = await open();
+		sub("TrayOld", { session: childSession(new ModelRegistry(authStorage)) });
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		await mode.focusAgentSession("TrayOld");
+		expect(mode.focusedAgentId).toBe("TrayOld");
+		expect(dockNode("omp.composer.stop")).toBeUndefined();
+		expect(dockNode("omp.composer.send")).toBeDefined();
+	});
+
+	it("never kills an agent that runs elsewhere when a host asks to stop its turn, and says why", async () => {
+		const mode = await open();
+		sub("TrayOther", { status: "running", runsElsewhere: true });
+		eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("TrayOther", 0, "started", "Remote work"));
+		manager.register("task", "remote", hold, { id: "TrayOther", agentId: "TrayOther" });
+		await traySynced();
+		const warned = spyOn(mode, "showWarning");
+
+		trayAction("tray.stop", "TrayOther");
+		expect(warned.mock.calls[0]?.[0]).toContain("Use Kill to end it");
+		expect(manager.getJob("TrayOther")?.status).toBe("running");
 	});
 
 	it("lists the main session's live background jobs as job lines, never a job that runs an agent, until they settle", async () => {

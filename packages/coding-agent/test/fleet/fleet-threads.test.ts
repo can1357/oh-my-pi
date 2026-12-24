@@ -26,7 +26,7 @@ import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "..
 import { draftAddress } from "../../src/ui/composer/address";
 import { Composer } from "../../src/ui/composer/composer";
 import type { TrayAgentItem, TrayItem, TrayJob } from "../../src/ui/dock/tray";
-import { FleetReceipt } from "../../src/ui/fleet/thread";
+import { agentThreadButtons, FleetReceipt } from "../../src/ui/fleet/thread";
 import type { FleetView, Receipt } from "../../src/ui/fleet/types";
 import "../../src/ui/tools/task";
 import "../../src/ui/tools/wait";
@@ -156,6 +156,7 @@ function fleet(overrides: Partial<FleetThreadsHost<ToolCall>> & { sessions?: Map
 		openableMentions: refs => new Set(refs),
 		act: (act, ref) => acts.push([act, ref]),
 		isTangent: () => false,
+		runsElsewhere: () => false,
 		now: () => 10_000,
 		...overrides,
 	});
@@ -220,6 +221,21 @@ describe("unfolded agents", () => {
 			expect(byRole(rowOf("UxPhone"), "omp.agent.acts")).toEqual([]);
 			dispose();
 		});
+	});
+
+	it("offer no Stop turn for an agent that runs elsewhere", () => {
+		const card = taskCall("call-1", ["Remote", "Local"]);
+		const { threads, items } = fleet({ transcript: () => [card], runsElsewhere: id => id === "Remote" });
+		items.set([agentItem("Remote", "running"), agentItem("Local", "running")]);
+		threads.open("Remote");
+		threads.open("Local");
+		expect(threads.thread("Remote")?.stoppable).toBe(false);
+		expect(threads.thread("Local")?.stoppable).toBe(true);
+		expect(agentThreadButtons("Remote", false).map(button => button.act)).toEqual([
+			"tray.open=Remote",
+			"tray.kill=Remote",
+			"agent.fold=Remote",
+		]);
 	});
 
 	it("find nothing to unfold when no card here spawned the agent", () => {
