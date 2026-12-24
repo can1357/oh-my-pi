@@ -9,14 +9,14 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { formatKeyHint } from "../ui/keys/hints";
 import { Settings } from "../config/settings";
 import { ModelRegistry } from "../config/model-registry";
-import { resolveRoleChain } from "../config/model-resolver";
+import { resolveConfiguredModelPatterns, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { downloadSttModel, isSttModelCached } from "../stt/downloader";
-import { isSttModelKey, STT_MODEL_OPTIONS } from "../stt/models";
-import { downloadTtsModel, isTtsLocalModelKey, isTtsModelCached, TTS_LOCAL_MODELS } from "../tts";
-import { selectStandaloneItem } from "../ui/apps/standalone-picker";
+import { STT_MODEL_OPTIONS } from "../stt/models";
+import { downloadTtsModel, isTtsModelCached, TTS_LOCAL_MODELS } from "../tts";
+import { selectStandaloneItem, type StandaloneItem } from "../ui/apps/standalone-picker";
 
 import { cfgPythonInterpreter } from "../eval/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -126,7 +126,9 @@ interface SpeechComponent {
 	ensure(onProgress: (progress: { stage: string; percent?: number }) => void): Promise<void>;
 }
 
-function resolveLocalSpeechModelId(role: "speech" | "dictation", settings: Settings, registry: ModelRegistry): string {
+type SpeechRole = "speech" | "dictation";
+
+function resolveLocalSpeechModelId(role: SpeechRole, settings: Settings, registry: ModelRegistry): string {
 	const candidate = resolveRoleChain(role, settings, roleCandidatePool(role, settings, registry)).find(
 		entry => entry.model.provider === "local",
 	);
@@ -134,8 +136,25 @@ function resolveLocalSpeechModelId(role: "speech" | "dictation", settings: Setti
 	return candidate.model.id;
 }
 
+/**
+ * The `role` model that stays first when the user picks local model `id`: a configured model that is
+ * not local, with `id` among its configured fallbacks. Undefined when `id` becomes the role's model.
+ */
+function primaryKeptFor(id: string, role: SpeechRole, settings: Settings, registry: ModelRegistry): string | undefined {
+	// Its first choice decides: without credentials for a cloud model, a list resolves to a later entry.
+	const primary = resolveConfiguredModelPatterns(settings.getModelRole(role), settings)?.[0];
+	if (!primary) return undefined;
+	const pool = roleCandidatePool(role, settings, registry);
+	const model = resolveModelRoleValue(primary, pool, { settings }).model;
+	if (model ? model.provider === "local" : primary.startsWith("local/")) return undefined;
+	const fallback = resolveRoleChain(role, settings, pool).some(
+		({ model, explicit }) => explicit && model.provider === "local" && model.id === id,
+	);
+	return fallback ? primary : undefined;
+}
+
 function buildSpeechComponents(settings: Settings, registry: ModelRegistry): SpeechComponent[] {
-	const localRoleModelIds = (role: "speech" | "dictation") =>
+	const localRoleModelIds = (role: SpeechRole) =>
 		new Set(
 			roleCandidatePool(role, settings, registry)
 				.filter(model => model.provider === "local")
@@ -145,55 +164,47 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 	const ttsOptions = TTS_LOCAL_MODELS.filter(model => localRoleModelIds("speech").has(model.key)).map(
 		({ key, label, description }) => ({ value: key, label, description }),
 	);
+	/** Models picked in this run; one that stays a fallback need not be the role's first local model. */
+	const picked: Partial<Record<SpeechRole, string>> = {};
+	const target = (role: SpeechRole): string => picked[role] ?? resolveLocalSpeechModelId(role, settings, registry);
+	const pick = async (role: SpeechRole, title: string, options: readonly StandaloneItem[]): Promise<boolean> => {
+		const chosen = await selectStandaloneItem(title, options, { currentValue: target(role), noun: "models" });
+		if (chosen === null) return false;
+		picked[role] = chosen;
+		const kept = primaryKeptFor(chosen, role, settings, registry);
+		if (kept) {
+			console.log(chalk.dim(`${kept} stays the ${role} model; local/${chosen} is its fallback`));
+			return true;
+		}
+		settings.setModelRole(role, `local/${chosen}`);
+		await settings.flush();
+		return true;
+	};
 
 	return [
 		{
 			name: "Speech-to-Text model",
-			isReady: () => isSttModelCached(resolveLocalSpeechModelId("dictation", settings, registry)),
+			isReady: () => isSttModelCached(target("dictation")),
 			status: async () => {
-				const key = resolveLocalSpeechModelId("dictation", settings, registry);
+				const key = target("dictation");
 				return (await isSttModelCached(key)) ? key : `${key} — not downloaded`;
 			},
-			pick: async () => {
-				const current = resolveLocalSpeechModelId("dictation", settings, registry);
-				const chosen = await selectStandaloneItem("Speech-to-Text model", sttOptions, {
-					currentValue: current,
-					noun: "models",
-				});
-				if (chosen === null) return false;
-				if (isSttModelKey(chosen)) {
-					settings.setModelRole("dictation", `local/${chosen}`);
-					await settings.flush();
-				}
-				return true;
-			},
+			pick: () => pick("dictation", "Speech-to-Text model", sttOptions),
 			ensure: onProgress =>
-				downloadSttModel(resolveLocalSpeechModelId("dictation", settings, registry), progress =>
+				downloadSttModel(target("dictation"), progress =>
 					onProgress({ stage: `Downloading ${progress.label} model`, percent: progress.percent }),
 				),
 		},
 		{
 			name: "Text-to-Speech model",
-			isReady: () => isTtsModelCached(resolveLocalSpeechModelId("speech", settings, registry)),
+			isReady: () => isTtsModelCached(target("speech")),
 			status: async () => {
-				const key = resolveLocalSpeechModelId("speech", settings, registry);
+				const key = target("speech");
 				return (await isTtsModelCached(key)) ? key : `${key} — not downloaded`;
 			},
-			pick: async () => {
-				const current = resolveLocalSpeechModelId("speech", settings, registry);
-				const chosen = await selectStandaloneItem("Text-to-Speech model", ttsOptions, {
-					currentValue: current,
-					noun: "models",
-				});
-				if (chosen === null) return false;
-				if (isTtsLocalModelKey(chosen)) {
-					settings.setModelRole("speech", `local/${chosen}`);
-					await settings.flush();
-				}
-				return true;
-			},
+			pick: () => pick("speech", "Text-to-Speech model", ttsOptions),
 			ensure: async onProgress => {
-				const ok = await downloadTtsModel(resolveLocalSpeechModelId("speech", settings, registry), progress =>
+				const ok = await downloadTtsModel(target("speech"), progress =>
 					onProgress({ stage: progress.stage, percent: progress.percent }),
 				);
 				if (!ok) throw new Error("Failed to download the local text-to-speech model.");

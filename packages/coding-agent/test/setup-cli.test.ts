@@ -1,10 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { checkPythonSetup } from "../src/cli/setup-cli";
+import { getTinyModelsCacheDir, setAgentDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { checkPythonSetup, runSetupCommand } from "../src/cli/setup-cli";
 import { Settings } from "../src/config/settings";
-import { restoreEnvValue } from "./helpers/settings-test-state";
+import { sttClient } from "../src/stt/asr-client";
+import { SILERO_VAD_FILE, SILERO_VAD_REPO } from "../src/stt/model-files";
+import { getSttModelSpec, sttModelCacheDir } from "../src/stt/models";
+import { ttsClient } from "../src/tts/tts-client";
+import * as standalonePicker from "../src/ui/apps/standalone-picker";
+import { initTheme } from "../src/ui/theme/service";
+import {
+	beginSettingsTest,
+	restoreEnvValue,
+	restoreSettingsTestState,
+	type SettingsTestState,
+} from "./helpers/settings-test-state";
 
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 
@@ -136,6 +147,91 @@ describe("omp setup", () => {
 		} finally {
 			restoreEnvValue("PI_PYTHON_SKIP_CHECK", previousSkipCheck);
 		}
+	});
+
+	describe("speech in a terminal", () => {
+		const isTty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+		let state: SettingsTestState;
+
+		beforeEach(() => {
+			state = beginSettingsTest();
+			setAgentDir(path.join(cwd, "agent"));
+			setProjectDir(cwd);
+			initTheme();
+			Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+			vi.spyOn(console, "log").mockImplementation(() => {});
+			vi.spyOn(process.stdout, "write").mockReturnValue(true);
+		});
+
+		afterEach(() => {
+			if (isTty) Object.defineProperty(process.stdout, "isTTY", isTty);
+			else Reflect.deleteProperty(process.stdout, "isTTY");
+			restoreSettingsTestState(state);
+		});
+
+		/** Run the setup with `role` set to `primary` and `fallbacks`; `choice` is picked for that role only. */
+		async function pickFor(role: "speech" | "dictation", primary: string, fallbacks: string[], choice: string) {
+			const configPath = path.join(cwd, "agent", "config.yml");
+			await Bun.write(
+				configPath,
+				Bun.YAML.stringify({ modelRoles: { [role]: primary }, retry: { fallbackChains: { [role]: fallbacks } } }),
+			);
+			const downloaded: string[] = [];
+			vi.spyOn(ttsClient, "downloadModel").mockImplementation(async modelKey => {
+				downloaded.push(modelKey);
+				return true;
+			});
+			vi.spyOn(sttClient, "downloadModel").mockImplementation(async modelKey => {
+				downloaded.push(modelKey);
+				const spec = getSttModelSpec(modelKey);
+				if (spec?.engine !== "sherpa") return { ok: false };
+				const dir = sttModelCacheDir(spec);
+				for (const file of [...Object.values(spec.files), ...spec.externalData]) {
+					await Bun.write(path.join(dir, file), "x");
+				}
+				await Bun.write(path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO, SILERO_VAD_FILE), "x");
+				return { ok: true };
+			});
+			const picking = role === "speech" ? "Text-to-Speech model" : "Speech-to-Text model";
+			vi.spyOn(standalonePicker, "selectStandaloneItem").mockImplementation(async title =>
+				title === picking ? choice : null,
+			);
+			await runSetupCommand({ component: "speech", flags: {} });
+			const config = Bun.YAML.parse(await Bun.file(configPath).text()) as { modelRoles: Record<string, string> };
+			return { downloaded, primary: config.modelRoles[role] };
+		}
+
+		it("downloads the local fallback without replacing the configured cloud voice", async () => {
+			expect(await pickFor("speech", "xai/grok-tts", ["local/phonon-31m"], "phonon-31m")).toEqual({
+				downloaded: ["phonon-31m"],
+				primary: "xai/grok-tts",
+			});
+		});
+
+		it("keeps a list of voices whose local entry was picked", async () => {
+			const voices = "xai/grok-tts,local/phonon-31m";
+			expect(await pickFor("speech", voices, [], "phonon-31m")).toEqual({
+				downloaded: ["phonon-31m"],
+				primary: voices,
+			});
+		});
+
+		it("downloads the picked fallback, not the first one, and keeps the cloud dictation model", async () => {
+			const primary = "xai-oauth/grok-voice-transcribe-2.0";
+			const fallbacks = ["local/whisper-base", "local/parakeet-tdt-0.6b-v2"];
+			expect(await pickFor("dictation", primary, fallbacks, "parakeet-tdt-0.6b-v2")).toEqual({
+				downloaded: ["parakeet-tdt-0.6b-v2"],
+				primary,
+			});
+		});
+
+		it("switches from one local dictation model to another, even to its fallback", async () => {
+			const fallbacks = ["local/parakeet-tdt-0.6b-v2"];
+			expect(await pickFor("dictation", "local/whisper-base", fallbacks, "parakeet-tdt-0.6b-v2")).toEqual({
+				downloaded: ["parakeet-tdt-0.6b-v2"],
+				primary: "local/parakeet-tdt-0.6b-v2",
+			});
+		});
 	});
 
 	// Regression: `setup --check --json` with no COMPONENT printed USAGE to stdout and exited 0,

@@ -209,7 +209,7 @@ fallback still ignores lines of 10 characters or fewer, so a short fact such as
 
 ## Local speech and dictation models
 
-The `speech` role accepts TTS catalog models and the `dictation` role accepts STT catalog models. `omp setup speech` offers the local entries accepted by those roles, persists the selected `modelRoles.speech` and `modelRoles.dictation` values, and downloads their model/runtime files.
+The `speech` role accepts TTS catalog models and the `dictation` role accepts STT catalog models. `omp setup speech` offers the local entries accepted by those roles, persists the selected `modelRoles.speech` and `modelRoles.dictation` values, and downloads their model/runtime files. When a role names a cloud model and you pick one of its configured local fallbacks, the command only downloads the fallback and leaves the role unchanged.
 
 ### Text to speech
 
