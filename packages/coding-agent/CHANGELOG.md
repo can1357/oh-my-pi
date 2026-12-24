@@ -50,11 +50,19 @@
 
 ### Changed
 
+- Reverted the default `steeringTarget` setting to `steer`, so messages sent while the agent works go straight into the running task again; set `steeringTarget: aside` to keep side answers.
+- With `steeringTarget: aside`, messages you send in the first 20 seconds of a run now steer the agent directly, so you can quickly follow up on a prompt; later ones are answered as asides. Change the delay with `aside.armDelayMs` (`0` turns it off).
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
+- Automatic compaction now prefers a handoff over snapcompact when server compaction is unavailable. The handoff reuses the warm prompt cache and is prepared in the background, so the session keeps running. To keep the old order, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- `/dose` changes how Muse Glimmer 1.5 on Stencil Cloud behaves by pushing single neurons: pick a preset (`/dose cheese`), scale or mix them (`/dose french*0.5 caps`), or name neurons yourself (`/dose L43N1087+0.2 L46N9231-0.2`). `/dose off` stops.
+
+### Fixed
+
+- A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
 
 ## [19.8.12] - 2026-12-23
 
