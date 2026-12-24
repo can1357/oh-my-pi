@@ -3540,6 +3540,7 @@ export class TurnRecovery {
 					usageLimitWaitMs = Math.max(0, recordedUsageLimitOutcome.reportResetAtMs - Date.now());
 				}
 				if (
+					parsedRetryAfterMs === undefined &&
 					recordedUsageLimitOutcome.priorBlockedUntilMs !== undefined &&
 					recordedUsageLimitOutcome.priorBlockedUntilTimed === true
 				) {
@@ -3555,7 +3556,7 @@ export class TurnRecovery {
 					const priorRemainingMs = Math.max(0, recordedUsageLimitOutcome.priorBlockedUntilMs - Date.now());
 					if (priorRemainingMs > usageLimitWaitMs) usageLimitWaitMs = priorRemainingMs;
 				}
-				if (recordedUsageLimitOutcome.blockedUntilMs !== undefined) {
+				if (parsedRetryAfterMs === undefined && recordedUsageLimitOutcome.blockedUntilMs !== undefined) {
 					// The stored deadline merges every mark call for this
 					// credential (longest-wins). Only a deadline past what
 					// THIS call requested — a longer report window, or a
