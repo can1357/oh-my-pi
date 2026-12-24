@@ -9,9 +9,13 @@ import { relayOverlay } from "./overlay-host";
 import type { RelayLink } from "./relay";
 import { allowAutomaticDownloads, downloadForTab, nameDownload, setDownloadNaming } from "./relay-events";
 import { navigateTab, removeTab, selectTab, snapshot } from "./tabs";
+import { isYielded } from "./yielded-tabs";
 
 /** Run one relay RPC; `origin` is the link epoch it came in on, which alone can carry its answer. */
 export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): Promise<unknown> {
+	if ("tabId" in request && isYielded(request.tabId)) {
+		throw new Error("another extension asked omp to stay out of this tab");
+	}
 	switch (request.op) {
 		case "attach": {
 			const attach = () => chrome.debugger.attach({ tabId: request.tabId }, "1.3");

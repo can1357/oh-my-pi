@@ -34,6 +34,7 @@ import {
 import { RelayCalls } from "./calls";
 import { ensureBrowserSession, ensureInstanceId } from "./identity";
 import { snapshot } from "./tabs";
+import { isYielded } from "./yielded-tabs";
 
 /**
  * The omp version that installed this script, declared by the line the installer puts above it
@@ -159,7 +160,7 @@ async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 	const snapshots: TabSnapshot[] = [];
 	for (const tab of tabs) {
 		const snap = snapshot(tab);
-		if (snap) snapshots.push(snap);
+		if (snap && !isYielded(snap.tabId)) snapshots.push(snap);
 	}
 	// `attached` is true for DevTools or another extension too; only our own attachment answers a command.
 	const owned = await ownedDebuggerTabs(targets, (tabId) =>
@@ -238,8 +239,10 @@ function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRe
 
 const chatLinks = new Set<(message: ExtToRelayMessage) => void>();
 
-/** Forward browser lifecycle events to each bridge tracking this Chrome profile. */
+/** Forward browser lifecycle events to each bridge tracking this Chrome profile, except those of yielded tabs. */
 export function broadcastRelayEvent(message: ExtToRelayMessage): void {
+	const tabId = "tab" in message ? message.tab.tabId : "tabId" in message ? message.tabId : undefined;
+	if (tabId !== undefined && isYielded(tabId)) return;
 	post(message);
 	for (const send of chatLinks) send(message);
 }
