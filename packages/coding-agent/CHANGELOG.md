@@ -4,8 +4,8 @@
 
 ### Added
 
-- When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 - RPC dictation frames now tell when each word was spoken: `dictation_transcript` and `dictation_end` carry `words` and `elapsed` with local speech models other than Whisper ([#24122](https://github.com/can1357/oh-my-pi/pull/24122) by [@tn-17](https://github.com/tn-17)).
+- When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
 ## [19.8.12] - 2026-12-23
 
