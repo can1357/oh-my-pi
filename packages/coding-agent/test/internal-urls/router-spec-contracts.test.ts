@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { logger } from "@oh-my-pi/pi-utils";
 import { RuleProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/rule-protocol";
+import { SessionProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/session-protocol";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -71,17 +72,20 @@ describe("InternalUrlRouter.register invariants", () => {
 		expect(router.isBuiltin("LOCAL")).toBe(true);
 	});
 
-	it("refuses a built-in scheme that does not say which file its URLs open", () => {
-		// The constructor registers the built-in schemes through the same check.
-		const naming = Object.getOwnPropertyDescriptor(RuleProtocolHandler.prototype, "openedNames");
-		if (!naming) throw new Error("rule:// names no file");
-		Object.defineProperty(RuleProtocolHandler.prototype, "openedNames", { ...naming, value: undefined });
-		try {
-			expect(() => new InternalUrlRouter()).toThrow("does not say which file a URL opens");
-		} finally {
-			Object.defineProperty(RuleProtocolHandler.prototype, "openedNames", naming);
-		}
-	});
+	it.each([RuleProtocolHandler, SessionProtocolHandler])(
+		"refuses a built-in scheme that does not say which file its URLs open (%p)",
+		handler => {
+			// The constructor registers the built-in schemes through the same check.
+			const naming = Object.getOwnPropertyDescriptor(handler.prototype, "openedNames");
+			if (!naming) throw new Error("the handler names no file");
+			Object.defineProperty(handler.prototype, "openedNames", { ...naming, value: undefined });
+			try {
+				expect(() => new InternalUrlRouter()).toThrow("does not say which file a URL opens");
+			} finally {
+				Object.defineProperty(handler.prototype, "openedNames", naming);
+			}
+		},
+	);
 
 	it("accepts an outside handler written before openedNames existed, and reports it once", () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});

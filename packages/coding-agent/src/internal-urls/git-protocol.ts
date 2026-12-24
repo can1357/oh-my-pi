@@ -33,7 +33,7 @@ import { decodeUtf8Text } from "../tools/read-format";
 import { saveOutputArtifact } from "../tools/streaming-output";
 import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
 import gitReferenceDoc from "../prompts/internal-urls/git-reference.md" with { type: "text" };
-import { contentTypeForPath, formatDirectoryListing } from "./filesystem-resource";
+import { contentTypeForPath, formatDirectoryListing, relativePathName } from "./filesystem-resource";
 import { resolveCwd } from "./forge-diff";
 import type {
 	InternalResource,
@@ -264,6 +264,24 @@ function parseGitUrl(url: InternalUrl): ParsedGitUrl {
 	}
 	const rev = host ? (targetPath ? `${host}/${targetPath}` : host) : targetPath;
 	return { kind: "rev", rev };
+}
+
+/** The names of what `url` shows; a revision stays as written, since only the repository knows what it leads to. */
+function gitNames(url: InternalUrl): string[] {
+	const parsed = parseGitUrl(url);
+	if (parsed.kind === "show") {
+		const file = relativePathName(parsed.path);
+		return [`git://show/${parsed.rev}${file && `:${file}`}`];
+	}
+	if (parsed.kind === "commit" || parsed.kind === "rev") {
+		const names = [`git://commit/${parsed.rev}`];
+		// `git://<rev>` shows the commit too, unless its first segment is a view's name.
+		if (!/^(?:status|log|commit|branch|tag|diff|show|tree)(?:\/|$)/i.test(parsed.rev))
+			names.push(`git://${parsed.rev}`);
+		return names;
+	}
+	const target = decodeTargetPath(url);
+	return [`git://${(url.rawHost || url.hostname).toLowerCase()}${target && `/${target}`}`];
 }
 
 function shortSha(sha: string): string {
@@ -1112,6 +1130,7 @@ async function resolveShow(
 export class GitProtocolHandler implements ProtocolHandler {
 	readonly scheme = "git";
 	readonly spec: SchemeSpec = { backing: "virtual", selectors: "lines", immutable: false };
+	readonly openedNames = gitNames;
 
 	promptDoc(): string {
 		return gitDoc.trim();

@@ -330,6 +330,8 @@ export interface ResolveContext {
 	sessionId?: string;
 	/** Registry that owns the calling session; defaults to the process-wide registry. */
 	agentRegistry?: AgentRegistryApi;
+	/** The calling agent's id in {@link agentRegistry}, for the names that depend on the caller (`agent://parent`). */
+	agentId?: string;
 	/** Settings of the calling session (used by `issue://`/`pr://` for cache TTLs). */
 	settings?: Settings;
 	/** Caller's abort signal. */
@@ -501,9 +503,9 @@ export interface ProtocolHandler {
 	 * The file `url` opens, as rules name it: parsed by the function {@link locate}, {@link resolve} or {@link write}
 	 * parses it with, every spelling of one file (percent-encoding, `//`, `/./`, a default file left out) reduced to
 	 * the same names. `context` holds what the names depend on (skills, agents, settings), when the caller has it.
-	 * Throws where the handler would refuse the URL. `null` states that the scheme opens no file of its own; a handler
-	 * with {@link locate}, {@link write} or {@link edit} must say one or the other: the router refuses a
-	 * built-in one that does not, and matches the URLs of any other as they are written.
+	 * Throws where the handler would refuse the URL. `null` states that rules match the scheme's URLs as they are
+	 * written. Every handler must say one or the other: the router refuses a built-in one that does not, and matches
+	 * the URLs of any other as they are written.
 	 */
 	openedNames?: ((url: InternalUrl, context?: ResolveContext) => string[]) | null;
 	/**

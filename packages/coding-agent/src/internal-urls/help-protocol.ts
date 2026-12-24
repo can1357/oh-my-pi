@@ -27,6 +27,11 @@ export class HelpProtocolHandler implements ProtocolHandler {
 		return helpReferenceDoc.trim();
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		const target = parseHelpUrl(url.href);
+		return target ? [`help://${[target.tool, target.topic].filter(Boolean).join("/")}`] : [];
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const session = context?.session;
 		if (!session) throw new ToolError("help:// requires a tool session.");

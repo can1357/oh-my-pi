@@ -1036,24 +1036,29 @@ describe("TTSR gate rules", () => {
 			"ssh://host/src/./a.ts",
 			"ssh://host/.//src/%2E/a%2Ets:raw",
 			"ssh://host/%2Fsrc%2Fa.ts",
+			"ssh://host:22/src/a.ts",
+			"ssh://HOST:22/src//a%2Ets:raw",
 		];
 		/** Each names another file than the glob beside it, though some spellings of it look alike. */
 		const others = [
 			["ssh://host/src/*.ts", "ssh://other/src/a.ts"],
 			["ssh://host/src/*.ts", "ssh://root@host/src/a.ts"],
 			["ssh://host/src/*.ts", "ssh://host:2222/src/a.ts"],
+			["ssh://host:2222/src/*.ts", "ssh://host/src/a.ts"],
 			["ssh://host/src/*.ts", "ssh://host/src//sub/a.ts"],
 			["ssh://host/src/*.ts", "ssh://host/SRC/a.ts"],
 			["ssh://host/src/*.ts", "ssh://host/src/.a/./b.ts"],
 			["ssh://host/~/*.ts", "ssh://host/%7E/a.ts"],
 			["ssh://host/~/*.ts", "ssh://host//~/a.ts"],
-			["ssh://root@host/src/*.ts", "ssh://root%40host/src/a.ts"],
+			["ssh://root@host/src/*.ts", "ssh://admin%40host/src/a.ts"],
 		];
 
 		it.each(Object.keys(calls).flatMap(kind => spellings.map(url => [kind, url] as const)))(
 			"[gate-87] scopes a %s of %s by the file it writes",
 			async (kind, url) => {
-				expect((await gate(kind, url, { globs: ["ssh://host/src/*.ts"] })).refusal).toContain("no-remote guidance");
+				for (const glob of ["ssh://host/src/*.ts", "ssh://host:22/src/*.ts"]) {
+					expect((await gate(kind, url, { globs: [glob] })).refusal).toContain("no-remote guidance");
+				}
 				expect(await gate(kind, url, { globs: ["**/*.md"] })).toEqual({ covered: false });
 			},
 		);

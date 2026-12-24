@@ -118,6 +118,10 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 		this.#enabled = enabled;
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		return [`security://${splitSecurityPath(url).join("/")}`];
+	}
+
 	/** Advertised only when `security.enabled` is on for the session. */
 	promptDoc(host: SchemeHost): string | undefined {
 		return host.securityEnabled ? securityDoc.trim() : undefined;

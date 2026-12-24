@@ -50,6 +50,24 @@ export function splitInternalUrlSegments(url: InternalUrl, scheme: string): stri
 	return parts;
 }
 
+/** What a forge URL shows: an item, its diff (`mode`, one file at `index`), or without a number the list of items. */
+export interface ForgeTarget {
+	number?: number;
+	mode?: "list" | "all" | "slice";
+	index?: number;
+}
+
+/**
+ * The names of `target` in one repository, by each spelling in `repos` (empty for the default one) and its lower case:
+ * forges ignore the case of a repository.
+ */
+export function forgeNames(scheme: string, repos: readonly string[], { number, mode, index }: ForgeTarget): string[] {
+	const diff = mode && ["diff", ...(mode === "all" ? ["all"] : mode === "slice" ? [String(index)] : [])];
+	const item = number === undefined ? [] : [String(number), ...(diff ?? [])];
+	const spellings = new Set(repos.flatMap(repo => [decodeURIComponent(repo), decodeURIComponent(repo).toLowerCase()]));
+	return Array.from(spellings, repo => `${scheme}://${[...(repo ? [repo] : []), ...item].join("/")}`);
+}
+
 export interface DiffFamilyLabels {
 	/** URL prefix without `/diff`, e.g. `pr://owner/repo/7`. */
 	baseUrl: string;

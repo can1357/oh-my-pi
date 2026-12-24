@@ -574,8 +574,21 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			agentId,
 		);
 		const current = currentRoute(url);
-		if (current === "full" || (current && !ref)) return ["history://current", "history://current/full"];
-		return [`history://${ref?.id ?? agentId}`];
+		const own = context?.agentId;
+		if (current === "full" || (current && !ref)) {
+			return ["history://current", "history://current/full", ...(own ? [`history://${own}`] : [])];
+		}
+		const id = ref?.id ?? agentId;
+		return id && id === own ? [`history://${id}`, "history://current"] : [`history://${id}`];
+	}
+
+	/** The id of a retained transcript that no registered agent has, whatever case the URL writes it in. */
+	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+		const agentId = url.rawHost || url.hostname;
+		if (!agentId || currentRoute(url)) return [];
+		const { ref, root, storage } = await this.#lookup(agentId, context);
+		const id = ref?.id ?? (await this.#findTranscript(agentId, root, storage))?.id;
+		return id ? [`history://${id}`] : [];
 	}
 
 	/**

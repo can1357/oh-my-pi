@@ -342,8 +342,10 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 		return host.memoryBackend === "local" ? memoryDoc.trim() : undefined;
 	}
 
-	/** `memory://root` and the summary file it reads share both names; a memory id opens no file. */
+	/** `memory://root` and the summary file it reads share both names; a path after a memory id is ignored. */
 	openedNames(url: InternalUrl): string[] {
+		const namespace = url.rawHost || url.hostname;
+		if (namespace && namespace !== MEMORY_NAMESPACE) return [`memory://${namespace}`];
 		const name = relativePathName(memoryRelativePath(url));
 		const base = `memory://${MEMORY_NAMESPACE}`;
 		return name === DEFAULT_MEMORY_FILE ? [base, `${base}/${name}`] : [`${base}/${name}`];

@@ -379,7 +379,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			.trim();
 	}
 
-	/** A URL with a JSON path also has the name of the whole output it is read from. */
+	/**
+	 * A URL with a JSON path also has the name of the whole output it is read from. A local id also names the agent a
+	 * message to it reaches ({@link resolveRecipient}).
+	 */
 	openedNames(url: InternalUrl, context?: ResolveContext): string[] {
 		const pid = crossInstanceEnabled(context) ? pidTarget(url) : undefined;
 		const id = pid
@@ -388,7 +391,17 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				: formatPeerAddress(pid.address)
 			: url.rawHost || url.hostname;
 		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
-		return Array.from(new Set([`agent://${[id, ...segments].join("/")}`, `agent://${id}`]));
+		const ids = new Set([id]);
+		if (!pid || pid.local) {
+			const registry = context?.agentRegistry ?? AgentRegistry.global();
+			const senderId = context?.agentId ?? MAIN_AGENT_ID;
+			const recipient = resolveRecipient(registry, senderId, id).trim();
+			ids.add(recipient);
+			if (resolveRecipient(registry, senderId, "parent") === recipient) ids.add("parent");
+		}
+		return Array.from(
+			new Set([...ids].flatMap(name => [`agent://${[name, ...segments].join("/")}`, `agent://${name}`])),
+		);
 	}
 
 	/**

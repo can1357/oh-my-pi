@@ -27,7 +27,13 @@ import {
 } from "../tools/glab-mr";
 import { formatFreshnessNote } from "../tools/github-cache";
 import { GITLAB_HOST_PATTERN, gitlab, isGitlabHostSegment } from "../utils/gitlab";
-import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
+import {
+	type ForgeTarget,
+	forgeNames,
+	renderDiffFamilyResource,
+	resolveCwd,
+	splitInternalUrlSegments,
+} from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
 export interface ParsedMrListUrl {
@@ -205,6 +211,10 @@ function formatMrListItem(project: string, item: GlMrApi): string {
 	return `- [${state}${draftSuffix}] !${iid}${branchInfo}  ${author}  ${updated}\n    ${title}${labelSuffix}\n    ${itemUrl}`;
 }
 
+function forgeTarget(parsed: ParsedMrUrl): ForgeTarget {
+	return parsed.kind === "list" ? {} : { ...parsed, number: parsed.iid };
+}
+
 async function resolveMrProject(
 	parsedProject: string | undefined,
 	cwd: string,
@@ -266,6 +276,25 @@ async function fetchAndRenderMrList(
 export class MrProtocolHandler implements ProtocolHandler {
 	readonly scheme = "mr";
 	readonly spec: SchemeSpec = { backing: "remote", selectors: "lines", immutable: true };
+
+	openedNames(url: InternalUrl): string[] {
+		const parsed = parseMrUrl(url);
+		return forgeNames("mr", [parsed.project ?? ""], forgeTarget(parsed));
+	}
+
+	/** The names with the default project spelled out, or left out when the URL names that one. */
+	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+		const parsed = parseMrUrl(url);
+		let project: string;
+		try {
+			project = await resolveDefaultGitlabProjectMemoized(resolveCwd(context), context?.signal);
+		} catch {
+			// Without a default project a URL that names none opens nothing.
+			return [];
+		}
+		if (parsed.project && parsed.project.toLowerCase() !== project.toLowerCase()) return [];
+		return forgeNames("mr", [parsed.project ? "" : project], forgeTarget(parsed));
+	}
 
 	promptDoc(): string | undefined {
 		return gitlab.available() ? mrDoc.trim() : undefined;

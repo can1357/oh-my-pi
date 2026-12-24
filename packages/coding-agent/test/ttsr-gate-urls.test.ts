@@ -12,24 +12,50 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import * as capability from "@oh-my-pi/pi-coding-agent/capability";
 import { resetActiveSkillsForTests, setActiveSkills, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InternalUrlRouter, VaultProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import * as vaultProtocol from "@oh-my-pi/pi-coding-agent/internal-urls/vault-protocol";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import type { GatedCall } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
+import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
+import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 import { toolSession } from "./helpers/ucodingagen7";
 
 let cwd: string;
+let agentRegistry: AgentRegistry;
+let agentDir: string;
+
+const SESSION = "0199aaaa-1111-7000-8000-abcdefabcdef";
+const OTHER_SESSION = "0199bbbb-2222-7000-8000-abcdefabcdef";
+
+/** Writes the one-message session `id` of the project `project`. */
+const writeSession = (id: string, project: string) => {
+	const timestamp = new Date().toISOString();
+	const lines = [
+		{ type: "session", version: 3, id, timestamp, cwd: project },
+		{ type: "message", id: "m1", parentId: null, timestamp, message: { role: "user", content: "hi", timestamp: 1 } },
+	];
+	const file = path.join(sessionDirForCwd(project), `2026-01-01_${id}.jsonl`);
+	return Bun.write(file, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
+};
 
 beforeEach(async () => {
 	cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-urls-")));
 	await Bun.write(path.join(cwd, "src/a.ts"), "GUARDED\n");
+	agentDir = getAgentDir();
+	setAgentDir(path.join(cwd, "agent"));
+	agentRegistry = new AgentRegistry();
+	agentRegistry.register({ id: "AuthLoader", displayName: "AuthLoader", kind: "sub", session: null });
+	agentRegistry.register({ id: "Scout", displayName: "Scout", kind: "sub", parentId: "AuthLoader", session: null });
 	InternalUrlRouter.resetForTests();
 	VaultProtocolHandler.resetForTests();
 });
@@ -37,6 +63,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	setSystemTime();
 	vi.restoreAllMocks();
+	setAgentDir(agentDir);
 	resetActiveSkillsForTests();
 	VaultProtocolHandler.resetForTests();
 	InternalUrlRouter.resetForTests();
@@ -55,7 +82,12 @@ const gate = (fields: Partial<Rule>, call: Partial<GatedCall>, timeoutMs = 10_00
 		onJudgeError: "block",
 		...fields,
 	});
-	const { coordinator } = setup([rule], undefined, settings, [], cwd);
+	const { coordinator } = setup([rule], undefined, settings, [], cwd, () => ({
+		cwd,
+		settings,
+		agentRegistry,
+		agentId: "Scout",
+	}));
 	return coordinator.gateToolCall({ tool: readTool(), args: {}, toolCallId: "call-1", ...call }, signal);
 };
 
@@ -111,10 +143,104 @@ describe("a gate on the file an internal URL opens", () => {
 			same: ["agent://Worker", "agent://Worker/", "agent://W%6Frker", "agent://Worker/a/b", "agent://Worker//a"],
 			other: ["agent://Worker2"],
 		},
+		"agent recipient": {
+			globs: ["agent://AuthLoader", "agent://parent"],
+			same: [
+				"agent://AuthLoader",
+				"agent://authloader",
+				"agent://AUTHL%6Fader/",
+				"agent://parent",
+				"agent://Parent",
+			],
+			other: ["agent://AuthLoader2", "agent://Scout"],
+		},
 		history: {
 			globs: ["history://Worker"],
 			same: ["history://Worker", "history://Worker/", "history://W%6Frker"],
 			other: ["history://Worker2"],
+		},
+		"history caller": {
+			globs: ["history://Scout", "history://current"],
+			same: ["history://Scout", "history://scout", "history://current", "history://current/full"],
+			other: ["history://AuthLoader"],
+		},
+		session: {
+			globs: [`session://${SESSION}`],
+			same: [
+				`session://${SESSION}`,
+				`session://${SESSION.toUpperCase()}`,
+				"session://0199",
+				"session://0199aaaa",
+				"session://0199AAAA-11?turns=1",
+				"session://0199%61aaa/",
+			],
+			other: ["session://", "session://0198", `session://${OTHER_SESSION}`, "session://0199cccc"],
+		},
+		"session elsewhere": {
+			globs: [`session://${OTHER_SESSION}`],
+			same: [`session://${OTHER_SESSION}`, "session://0199BBBB"],
+			other: ["session://0199aaaa"],
+		},
+		security: {
+			globs: ["security://scans/s1/findings"],
+			same: ["security://scans/s1/findings", "security://scans//s1/findings/", "security://sc%61ns/s%31/findings"],
+			other: ["security://scans/s2/findings", "security://scans/s1"],
+		},
+		help: {
+			globs: ["help://read/urls"],
+			same: ["help://read/urls", "help://read/urls/", "HELP://read/urls"],
+			other: ["help://read", "help://read/sources"],
+		},
+		git: {
+			globs: ["git://show/HEAD:src/a.ts"],
+			same: [
+				"git://show/HEAD:src/a.ts",
+				"git://SHOW/HEAD:src/a.ts",
+				"git://show/HEAD:src/./a.ts",
+				"git://show/HEAD%3Asrc%2Fa.ts",
+			],
+			other: ["git://show/HEAD:src/b.ts", "git://show/main:src/a.ts"],
+		},
+		"git commit": {
+			globs: ["git://commit/v1", "git://v1"],
+			same: ["git://commit/v1", "git://COMMIT/v1/", "git://v1", "git://v%31", "git://v1?stat=1"],
+			other: ["git://commit/v2", "git://tag/v1"],
+		},
+		issue: {
+			globs: ["issue://acme/widget/7", "issue://github.com/acme/widget/7", "issue://7"],
+			same: [
+				"issue://acme/widget/7",
+				"issue://ACME/Widget/007",
+				"issue://github.com/acme/widget/7?comments=0",
+				"issue://7",
+				"issue://07",
+			],
+			other: ["issue://acme/widget/8", "issue://8", "issue://acme/other/7", "issue://ghe.example.com/acme/widget/7"],
+		},
+		pr: {
+			globs: ["pr://acme/widget/7/diff/2", "pr://7/diff/2"],
+			same: ["pr://acme/widget/7/diff/2", "pr://Acme/widget/7/diff/02", "pr://7/diff/2?at=5"],
+			other: ["pr://acme/widget/7", "pr://7/diff", "pr://7/diff/all", "pr://acme/other/7/diff/2"],
+		},
+		mr: {
+			globs: ["mr://gitlab.com/acme/widget/7", "mr://7"],
+			same: ["mr://gitlab.com/acme/widget/7", "mr://GITLAB.com/Acme/widget/07", "mr://7", "mr://7?comments=0"],
+			other: ["mr://8", "mr://7/diff", "mr://gitlab.com/acme/other/7"],
+		},
+		mcp: {
+			globs: ["mcp://catalog://root/a", "catalog://root/a"],
+			same: ["mcp://catalog://root/a", "catalog://root/a"],
+			other: ["mcp://catalog://root/b", "catalog://root/b"],
+		},
+		"mcp opaque": {
+			globs: ["mcp://urn:thing"],
+			same: ["mcp://urn:thing", "urn:thing"],
+			other: ["urn:thing2"],
+		},
+		"memory id": {
+			globs: ["memory://m1"],
+			same: ["memory://m1", "memory://m1/", "memory://m1/x"],
+			other: ["memory://m2", "memory://root"],
 		},
 		rule: {
 			globs: ["rule://style"],
@@ -167,9 +293,43 @@ describe("a gate on the file an internal URL opens", () => {
 			same: ["ssh://host/etc/a.ts", "ssh://host//etc/a.ts", "ssh://host/./etc/a.ts", "ssh://HOST/%65tc/a%2Ets"],
 			other: ["ssh://host/etc/b.ts"],
 		},
+		"ssh directory": {
+			globs: ["ssh://host/etc/app", "ssh://host/etc/app/"],
+			same: [
+				"ssh://host/etc/app",
+				"ssh://host/etc/app/",
+				"ssh://host/etc/app/.",
+				"ssh://host/etc/app/%2E",
+				"ssh://host/etc//app/./",
+			],
+			other: ["ssh://host/etc", "ssh://host/etc/app2", "ssh://host/etc/app/a", "ssh://host/etc/app/.."],
+		},
+		"ssh root": {
+			globs: ["ssh://host/"],
+			same: ["ssh://host/", "ssh://host/.", "ssh://host//"],
+			other: ["ssh://host/etc", "ssh://host/~/"],
+		},
+		"ssh user": {
+			globs: ["ssh://root@host/etc/a.ts"],
+			same: ["ssh://root@host/etc/a.ts", "ssh://r%6Fot@h%6fst/etc/a.ts", "ssh://root%40host/etc/a.ts"],
+			other: ["ssh://host/etc/a.ts", "ssh://Root@host/etc/a.ts", "ssh://root2%40host/etc/a.ts"],
+		},
+		"ssh reserved": {
+			globs: ["ssh://a%3Ab@prod%3Aeu/etc/a.ts"],
+			same: [
+				"ssh://a%3Ab@prod%3Aeu/etc/a.ts",
+				"ssh://a%3ab@prod%3aeu/etc/a.ts",
+				"ssh://%61%3Ab@pr%6Fd%3Aeu/etc/a.ts",
+			],
+			other: ["ssh://a@prod%3Aeu/etc/a.ts", "ssh://a%3Ab@prod/etc/a.ts"],
+		},
 	};
 
-	beforeEach(() => {
+	beforeEach(async () => {
+		vi.spyOn(github, "text").mockResolvedValue("https://github.com/acme/widget");
+		vi.spyOn(gitlab, "json").mockResolvedValue({ web_url: "https://gitlab.com/acme/widget" });
+		await writeSession(SESSION, cwd);
+		await writeSession(OTHER_SESSION, path.join(cwd, "elsewhere"));
 		vi.spyOn(vaultProtocol, "isVaultEnabled").mockReturnValue(true);
 		VaultProtocolHandler.setObsidianBinaryForTests(null);
 		const baseDir = path.join(cwd, "skills/demo");
@@ -215,6 +375,25 @@ describe("a gate on the file an internal URL opens", () => {
 		}
 		// `//` right after the name spells an absolute path, which opens nothing.
 		await expect(router.locate("skill://demo//SKILL.md")).rejects.toThrow("Absolute paths are not allowed");
+	});
+
+	it("[gate-104] keeps a configured host named like a user and host apart from them", async () => {
+		const items = [{ name: "root@host", host: "10.0.0.9" }];
+		vi.spyOn(capability, "loadCapability").mockResolvedValue({ items } as never);
+		const call = { args: { path: "ssh://root%40host/etc/a.ts" } };
+		expect((await gate({ globs: ["ssh://root@host/etc/a.ts"] }, call)).refusal).toBeUndefined();
+		expect((await gate({ globs: ["ssh://root%40host/etc/a.ts"] }, call)).refusal).toBeDefined();
+	});
+
+	it("[gate-105] lets a forge URL pass when no default repository is found", async () => {
+		vi.spyOn(github, "text").mockRejectedValue(new Error("no repository"));
+		vi.spyOn(gitlab, "json").mockRejectedValue(new Error("no project"));
+		for (const [path, glob] of [
+			["issue://7", "issue://acme/widget/7"],
+			["mr://7", "mr://gitlab.com/acme/widget/7"],
+		]) {
+			expect((await gate({ globs: [glob] }, { args: { path } })).refusal).toBeUndefined();
+		}
 	});
 
 	it("[gate-103] names an agent by its registered id in any case", async () => {

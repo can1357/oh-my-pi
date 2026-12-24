@@ -187,7 +187,7 @@ export class InternalUrlRouter {
 		if (spec.write?.scope === "sandbox" && (!spec.linkable || !handler.locateSync)) {
 			throw new Error(`${scheme}:// spec.write.scope "sandbox" requires spec.linkable and a locateSync() hook`);
 		}
-		if ((handler.locate || handler.write || handler.edit) && handler.openedNames === undefined) {
+		if (handler.openedNames === undefined) {
 			const problem = `${scheme}:// handler does not say which file a URL opens: openedNames is missing`;
 			if (!this.#builtinSchemes) throw new Error(problem);
 			// A handler from outside OMP may predate the hook: rules match its URLs as they are written.
@@ -440,17 +440,29 @@ export class InternalUrlRouter {
 		}
 	}
 
-	/** The lookups of further names of the files the URLs among `inputs` open ({@link ProtocolHandler.otherNames}), none started yet. */
-	nameLookups(inputs: readonly string[], signal: AbortSignal): NameLookup[] {
+	/**
+	 * The lookups of further names of the files the URLs among `inputs` open ({@link ProtocolHandler.otherNames}), one
+	 * per file and none started yet.
+	 */
+	nameLookups(inputs: readonly string[], context: ResolveContext): NameLookup[] {
 		const lookups: NameLookup[] = [];
+		const seen = new Set<string>();
 		for (const input of inputs) {
 			const registered = this.#registered(input);
+			const custom = registered ? null : extractUriScheme(input);
+			if (custom && this.#isResourceFallbackScheme(custom)) {
+				// Read as the MCP resource that `mcp://<uri>` names too.
+				const prefix = `${this.#resourceFallbackScheme}://`;
+				lookups.push({ prefix, load: async () => [prefix + input] });
+			}
 			if (!registered?.handler.otherNames) continue;
 			const { handler, scheme, url: named } = registered;
 			try {
 				const url = parseInternalUrl(this.split(named).path);
-				handler.openedNames?.(url);
-				lookups.push({ prefix: `${scheme}://`, load: async () => handler.otherNames?.(url, { signal }) });
+				const [name = named] = handler.openedNames?.(url, context) ?? [];
+				if (seen.has(name)) continue;
+				seen.add(name);
+				lookups.push({ prefix: `${scheme}://`, load: async () => handler.otherNames?.(url, context) });
 			} catch {
 				// The tool refuses the URL with this error: no file is opened.
 			}
