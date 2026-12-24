@@ -808,23 +808,41 @@ export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnl
  */
 function formatQuietSummary(previous: TodoPhase[], updated: TodoPhase[]): string {
 	const key = (phase: string, content: string) => `${phase}\u0000${content}`;
-	const before = new Map<string, TodoStatus>();
+	// Statuses of every not-yet-matched previous copy: identical tasks in one phase share a key.
+	const before = new Map<string, TodoStatus[]>();
 	for (const phase of previous) {
-		for (const task of phase.tasks) before.set(key(phase.name, task.content), task.status);
+		for (const task of phase.tasks) {
+			const taskKey = key(phase.name, task.content);
+			const statuses = before.get(taskKey);
+			if (statuses) statuses.push(task.status);
+			else before.set(taskKey, [task.status]);
+		}
 	}
-	const lines: string[] = [];
-	const after = new Set<string>();
+	const consume = (taskKey: string, status: TodoStatus): boolean => {
+		const statuses = before.get(taskKey);
+		const index = statuses?.indexOf(status) ?? -1;
+		if (index !== -1) statuses?.splice(index, 1);
+		return index !== -1;
+	};
+	// Unchanged copies claim their previous status first, so a changed copy cannot take it.
+	const changed: [taskKey: string, line: string][] = [];
 	for (const phase of updated) {
 		for (const task of phase.tasks) {
 			const taskKey = key(phase.name, task.content);
-			after.add(taskKey);
-			if (before.get(taskKey) === task.status) continue;
-			lines.push(`  - ${task.content} [${task.status}] (${phase.name})`);
+			if (!consume(taskKey, task.status))
+				changed.push([taskKey, `  - ${task.content} [${task.status}] (${phase.name})`]);
 		}
+	}
+	const lines: string[] = [];
+	for (const [taskKey, line] of changed) {
+		lines.push(line);
+		before.get(taskKey)?.shift();
 	}
 	for (const phase of previous) {
 		for (const task of phase.tasks) {
-			if (!after.has(key(phase.name, task.content))) lines.push(`  - removed: ${task.content} (${phase.name})`);
+			if (consume(key(phase.name, task.content), task.status)) {
+				lines.push(`  - removed: ${task.content} (${phase.name})`);
+			}
 		}
 	}
 	const tasks = updated.flatMap(phase => phase.tasks);
