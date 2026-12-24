@@ -729,10 +729,12 @@ The subagent-output phase is opt-in: `--subagent-output` or `gc.subagentOutput` 
 
 It trusts what each tool recorded about its result. A result recorded as failed, timed out or incomplete stays whole. A failure that a tool recorded as a success expires like any other output: an `eval` cell whose `%%bash` body fails is recorded as complete, and versions before 19.8.10 recorded some failed URL fetches as successes. An error at the end of the output survives, but **an error in the middle of long output can be lost for good**.
 
+`omp stats` measures a result by the text in its transcript. After its next sync, the result sizes it shows for past calls with expired output are smaller.
+
 Transcripts from before omp 19.4.5 never qualify, because their headers do not say that a Task wrote them. With the default age, nothing can expire before 2027-01-04.
 
 - **Expires:** the text of successful `read`, `bash`, `grep`, `glob`, `find`, `eval`, `lsp`, `ast_grep`, `web_search` and MCP results longer than 2,000 characters, and the `details` that can repeat it. An `[Output expired: …]` marker and the last 2,000 characters take its place. The marker names every spill log the result referred to, so output saved there can still be read. The transcript still loads and resumes.
-- **Stays:** the root transcript, every message and tool call, `yield` and `<id>.md` answers, images, results of other tools (also when run as a command inside `bash`), `proc://` reads, `bash` service starts, advisor transcripts, `/tan` clones, and subagents that were killed or did not finish. A transcript this version cannot read is skipped; if it is the root of an active session, so is its family.
+- **Stays:** the root transcript, every message and tool call, `yield` and `<id>.md` answers, images, results of other tools (also when run as a command inside `bash`), `proc://` reads, `bash` service starts, results that shake already shortened in the model's context, advisor transcripts, `/tan` clones, and subagents that were killed, gave up with an error or did not finish. A transcript this version cannot read is skipped; if it is the root of an active session, so is its family.
 
 Leases, the changed-file and hard-link checks, and the atomic replacement are those of the strip phase. A rewrite that fails or is skipped leaves that transcript as it was and does not affect the others.
 
