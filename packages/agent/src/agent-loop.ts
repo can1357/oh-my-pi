@@ -2283,16 +2283,13 @@ function openLiveSteering(
 	const { getSteeringMessages, waitForSteeringMessages } = config;
 	if (!getSteeringMessages || !waitForSteeringMessages || prepared.ownedDialect) return undefined;
 	const bound = (signal: AbortSignal): AbortSignal => (loopSignal ? AbortSignal.any([signal, loopSignal]) : signal);
-	// Each batch's provenance, from its take until the provider accepts or defers that batch. A host
-	// may hand the same array to several takes in flight, so each array queues its takes in order.
-	const pending = new Map<readonly AgentMessage[], (readonly InputOccurrence[])[]>();
+	// Each take's provenance, keyed by the array that take returned, until the provider accepts or defers it.
+	const pending = new Map<readonly AgentMessage[], readonly InputOccurrence[]>();
 	const accepted: InputOccurrence[] = [];
 	const deferred: InputOccurrence[] = [];
-	const settle = (messages: readonly AgentMessage[], into: InputOccurrence[]): void => {
-		const takes = pending.get(messages);
-		const occurrences = takes?.shift();
-		if (occurrences) into.push(...occurrences);
-		if (takes?.length === 0) pending.delete(messages);
+	const settle = (batch: readonly AgentMessage[], into: InputOccurrence[]): void => {
+		into.push(...(pending.get(batch) ?? []));
+		pending.delete(batch);
 	};
 	const queue: LiveSteeringQueue = {
 		wait: signal => waitForSteeringMessages(bound(signal)),
@@ -2300,12 +2297,13 @@ function openLiveSteering(
 			const messages = await getSteeringMessages(bound(signal));
 			if (messages.length === 0) return messages;
 			config.onLiveSteeringTaken?.(messages);
-			// Provenance leaves the batch array before host code (`toProvider`) can keep that array.
+			// Taken after onLiveSteeringTaken reads it: the host's array hands its provenance over once.
 			const occurrences = takeInputOccurrences(messages);
-			const takes = pending.get(messages);
-			if (takes) takes.push(occurrences);
-			else pending.set(messages, [occurrences]);
-			return messages;
+			// A host may return one array to several takes and refill it between them, so each take
+			// gets an array of its own: settlement finds that take's provenance in any order.
+			const batch = [...messages];
+			pending.set(batch, occurrences);
+			return batch;
 		},
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
