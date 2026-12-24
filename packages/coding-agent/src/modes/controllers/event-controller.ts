@@ -3654,14 +3654,6 @@ export class EventController {
 				? AIError.is(event.errorId, AIError.Flag.UsageLimit)
 				: AIError.isUsageLimit(event.errorMessage);
 		const startedAt = Date.now();
-		// A usage limit's reset counts down with the row instead of freezing at its first reading.
-		const resetMs = usageLimit
-			? extractProviderRetryHint(
-					provider,
-					event.errorMessage,
-					model?.provider === provider ? model?.baseUrl : undefined,
-				)
-			: undefined;
 		const reason = previewLine(
 			sanitizeText(usageLimit ? usageLimitSubject(provider) : event.errorMessage),
 			TRUNCATE_LENGTHS.CONTENT,
@@ -3676,7 +3668,9 @@ export class EventController {
 				max: event.maxAttempts,
 				delayMs: event.delayMs,
 				reason: reason || undefined,
-				...(resetMs !== undefined && resetMs > 0 ? { resetAt: startedAt + resetMs } : {}),
+				// A usage limit's reset counts down to the scheduled retry, which can differ from the
+				// reset the error text names, so the row shows one deadline.
+				...(usageLimit && event.delayMs > 0 ? { resetAt: startedAt + event.delayMs } : {}),
 			},
 			interruptKey: this.ctx.maintenanceInterruptKey(),
 		});
