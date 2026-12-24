@@ -1,8 +1,15 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, CursorExecHandlers, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type {
+	Context,
+	CursorExecFrameContext,
+	CursorExecHandlers,
+	ToolCall,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { getStreamingPartialJson, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { applyGlyphCodec, decodeGlyphText, encodeGlyphText } from "@oh-my-pi/pi-ai/utils/glyph-codec";
@@ -20,6 +27,7 @@ function glyphStream(glyph: string) {
 
 afterEach(() => {
 	clearCustomApis();
+	setProviderHooks("cursor", undefined);
 });
 
 describe("glyph text codec", () => {
@@ -308,6 +316,80 @@ describe("streamSimple glyph boundary", () => {
 		}
 		expect(stored.content[0].text).toBe(`icon: ${glyph}`);
 	});
+	it("hands every Cursor handler of a Claude model the frame it was called with", async () => {
+		const model = buildModel({
+			id: "claude-4.6-opus-high",
+			name: "Claude on Cursor",
+			api: "cursor-agent",
+			provider: "cursor",
+			baseUrl: "https://cursor.example.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 16_000,
+			maxTokens: 1_000,
+		});
+		let sent: CursorExecHandlers | undefined;
+		setProviderHooks("cursor", {
+			stream(_model, _context, options) {
+				sent = (options as { execHandlers?: CursorExecHandlers }).execHandlers;
+				const stream = new AssistantMessageEventStream();
+				stream.end(assistant([]));
+				return stream;
+			},
+		});
+		const names = [
+			"read",
+			"ls",
+			"grep",
+			"write",
+			"delete",
+			"shell",
+			"shellStream",
+			"diagnostics",
+			"mcp",
+			"piRead",
+			"piBash",
+			"piEdit",
+			"piWrite",
+			"piGrep",
+			"piFind",
+			"piLs",
+			"readMcpResource",
+		] as const satisfies readonly (keyof CursorExecHandlers)[];
+		type Handler = (...args: unknown[]) => Promise<unknown>;
+		const received: Record<string, unknown> = {};
+		const handlers = Object.fromEntries(
+			names.map((name): [string, Handler] => [
+				name,
+				async (...args) => {
+					received[name] = args.at(-1);
+					return {};
+				},
+			]),
+		);
+
+		await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "Push it.", timestamp: 1 }] },
+			{ apiKey: "test", cursorExecHandlers: handlers as CursorExecHandlers },
+		).result();
+		const wrapped = sent as Record<string, Handler> | undefined;
+		if (!wrapped) throw new Error("expected the provider to get the handlers");
+		// The codec was applied: the wrapped handlers are not the ones passed in.
+		expect(wrapped.piBash).not.toBe(handlers.piBash);
+		const frame: CursorExecFrameContext = {
+			signal: new AbortController().signal,
+			earlierSettled: () => Promise.resolve(),
+		};
+		for (const name of names) {
+			const call = { toolCallId: "call-1", args: {} };
+			await (name === "shellStream" ? wrapped[name]!(call, {}, frame) : wrapped[name]!(call, frame));
+		}
+
+		expect(names.filter(name => received[name] !== frame)).toEqual([]);
+	});
+
 	it("encodes Anthropic-compatible requests", async () => {
 		const glyph = "\ue0a0";
 		const model = buildModel({
