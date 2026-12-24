@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Magic keywords such as `ultrathink` and `chillax` now apply when a message sent while the agent works is passed on by the side conversation ([#24073](https://github.com/can1357/oh-my-pi/issues/24073)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

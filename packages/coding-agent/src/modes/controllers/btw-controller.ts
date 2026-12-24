@@ -956,7 +956,8 @@ export class BtwController {
 				this.#settleAsideOnceFinal(aside);
 			},
 			undefined,
-			aside ? { images: options?.images, aside } : undefined,
+			// The question asked, not the block: the side model rewrites it and may drop its magic keywords.
+			{ images: options?.images, aside, keywordSource: getBtwLatestTurn(record).question },
 		);
 	}
 
@@ -1049,10 +1050,11 @@ export class BtwController {
 		/** The user's own submission (a verbatim send): its images and rich text go with it. */
 		submission?: { images?: ImageContent[]; richText?: readonly RichTextPart[] },
 		/**
-		 * A `btw → main` request's images (its question's), and the aside card already showing it: while that card
-		 * is on screen, main's transcript draws no `btw → main` block for it (one after a rebuild drops the card).
+		 * A `btw → main` request's images (its question's), the question whose magic keywords apply to it, and the
+		 * aside card already showing it: while that card is on screen, main's transcript draws no `btw → main` block
+		 * for it (one after a rebuild drops the card).
 		 */
-		inject?: { images?: ImageContent[]; aside?: BtwAsideView },
+		inject?: { images?: ImageContent[]; keywordSource: string; aside?: BtwAsideView },
 	): Promise<void> {
 		const session = this.ctx.session;
 		if (session.hasPendingDeferredExtensions) {
@@ -1126,7 +1128,7 @@ export class BtwController {
 						display: true,
 						attribution: "user",
 					},
-					{ ...delivery, queueChipText: text },
+					{ ...delivery, queueChipText: text, keywordSource: inject?.keywordSource },
 				);
 			}
 			// A drop while queueing resolves without admission: nothing was sent.
