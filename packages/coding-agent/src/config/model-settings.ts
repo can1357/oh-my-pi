@@ -186,7 +186,9 @@ export const cfgUnauthenticatedModelDiscoveryProviders = register({
 	default: EMPTY_STRING_ARRAY,
 });
 /** Only operator layers can opt in to additional outbound discovery. */
-export const cfgOperatorUnauthenticatedModelDiscoveryProviders = operatorValue(cfgUnauthenticatedModelDiscoveryProviders);
+export const cfgOperatorUnauthenticatedModelDiscoveryProviders = operatorValue(
+	cfgUnauthenticatedModelDiscoveryProviders,
+);
 
 export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
