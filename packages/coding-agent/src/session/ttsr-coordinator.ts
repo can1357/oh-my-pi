@@ -799,8 +799,10 @@ export class TtsrCoordinator {
 			type: "toolCall",
 			id: call.toolCallId,
 			name: call.name ?? call.tool.name,
-			arguments: isRecord(call.args) ? call.args : {},
+			// A lenient tool also takes a bare string, which holds the call's files and text like an object.
+			arguments: isRecord(call.args) || typeof call.args === "string" ? (call.args as ToolCall["arguments"]) : {},
 		};
+		const judgmentArgs = typeof call.args === "string" ? call.sanitizeText?.(call.args) : call.judgmentArgs;
 		// The tool waits for these calls itself, so waiting here first delays nothing.
 		const matches = waitsForCalls(tool) ? tool.waitsFor(call.args) : undefined;
 		const earlier = matches && call.earlier?.(matches);
@@ -814,7 +816,7 @@ export class TtsrCoordinator {
 		const recovered = inspector.nameLookups(tool, toolCall.arguments, deadline);
 		const verdicts = await Promise.all(
 			inspector
-				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
+				.gateOutputs(toolCall, call.tool, judgmentArgs)
 				.flatMap(output => inspector.withTargets(output, targets, call.sanitizeText))
 				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases, urlContext, recovered)),
 		);

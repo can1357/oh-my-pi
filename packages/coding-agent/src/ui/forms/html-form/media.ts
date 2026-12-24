@@ -14,6 +14,7 @@ import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
+import { pictureFile } from "../../../tools/html-form/pictures";
 import { decodePixels, type RgbaPixels, readImageHeaderDimensions } from "../../../utils/image-resize";
 import {
 	DEFAULT_FIGURE_CELL,
@@ -69,7 +70,8 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
 };
 
 async function loadImage(src: string, cwd: string): Promise<{ bytes: Uint8Array; mime: string }> {
-	if (/^https?:/i.test(src) || src.startsWith("data:")) {
+	const file = pictureFile(src, cwd);
+	if (file === undefined) {
 		const response = await fetch(src);
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
 		return {
@@ -77,7 +79,6 @@ async function loadImage(src: string, cwd: string): Promise<{ bytes: Uint8Array;
 			mime: response.headers.get("content-type") ?? "image/png",
 		};
 	}
-	const file = src.startsWith("file:") ? new URL(src).pathname : path.resolve(cwd, src);
 	const bytes = new Uint8Array(await fs.readFile(file));
 	return { bytes, mime: MIME_BY_EXT[path.extname(file).toLowerCase()] ?? "image/png" };
 }

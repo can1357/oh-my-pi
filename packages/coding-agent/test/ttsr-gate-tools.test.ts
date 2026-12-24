@@ -30,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { BUILTIN_TOOLS, createTools, HIDDEN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -350,6 +351,43 @@ describe("a gate on the files a built-in tool names", () => {
 		});
 		expect(await refuses(debug as unknown as AgentTool, args("secret/b.ts"))).toBe(true);
 		expect(await refuses(debug as unknown as AgentTool, args("open/b.ts"))).toBe(false);
+	});
+
+	it("[gate-186] covers an ask by the local pictures its form opens", async () => {
+		await fs.symlink("src/secret", path.join(cwd, "shots"));
+		const ask = new AskTool(session()) as unknown as AgentTool;
+		const form = (content: string) => `<form>${content}<input name="a"></form>`;
+		const deck = (src: string) =>
+			`<form><booldeck><card name="a"><p>?</p><img src="${src}"></card></booldeck></form>`;
+		for (const [html, covered] of [
+			[form(`<img src="shots/x.png" alt="a">`), true],
+			[form(`<fieldset><legend>b</legend><img src="src/secret/x.png"></fieldset>`), true],
+			// Windows does not open the path of a `file:` URL as the form reads it.
+			[form(`<img src="${fileToUri(cwd)}/src/secret/x.png">`), process.platform !== "win32"],
+			[deck("shots/x.png"), true],
+			[form(`<img src="src/open/x.png">`), false],
+			[form(`<img src="https://example.com/src/secret/x.png"><img src="data:image/png;base64,AAAA">`), false],
+			[form("<p>src/secret/x.png</p>"), false],
+			[form(`<img src="file://[/src/secret/x.png">`), false],
+		] as const) {
+			expect([html, await refuses(ask, { html })]).toEqual([html, covered]);
+			// An eval cell can hand over the form itself, which `ask` takes too.
+			expect([html, await refuses(ask, html as never)]).toEqual([html, covered]);
+		}
+	});
+
+	it("[gate-187] shows the judge a bare string argument with its secrets masked", async () => {
+		const { judge, requests } = fakeJudge({});
+		const args = "<form><p>hunter2</p><input name='a'></form>";
+		await guardSecret({ globs: undefined, condition: ["hunter2"] }, judge).gateToolCall({
+			tool: new AskTool(session()) as unknown as AgentTool,
+			args,
+			sanitizeText: text => text.replaceAll("hunter2", "[masked]"),
+			toolCallId: "call-1",
+		});
+		expect(requests).toHaveLength(1);
+		expect(JSON.stringify(requests[0].state)).toContain("[masked]");
+		expect(JSON.stringify(requests[0].state)).not.toContain("hunter2");
 	});
 
 	it("[gate-176] does not follow a local link for a file of a remote repository", async () => {

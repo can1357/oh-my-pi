@@ -253,7 +253,7 @@ export function payloadPaths(payload: unknown, directories: readonly string[]): 
  * the calls it makes in turn are matched by.
  */
 const TOOLS_WITHOUT_FILES: ReadonlySet<string> = new Set(
-	`bash eval task web_search ask todo wait checkpoint rewind context_notes new_context
+	`bash eval task web_search todo wait checkpoint rewind context_notes new_context
 	memory_edit retain recall reflect think yield goal video_read vibe_spawn vibe_send vibe_wait
 	vibe_kill vibe_list resolve reject propose report_issue`.split(/\s+/),
 );

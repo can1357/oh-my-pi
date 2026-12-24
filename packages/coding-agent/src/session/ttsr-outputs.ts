@@ -244,10 +244,10 @@ export class TtsrToolInspector {
 	 */
 	gateOutputs(toolCall: ToolCall, tool: TtsrTool, judgmentArgs: unknown = toolCall.arguments): GateOutput[] {
 		const outputs = this.#gateOutputs(toolCall, tool);
-		if (judgmentArgs === toolCall.arguments || !isRecord(judgmentArgs)) {
+		if (judgmentArgs === toolCall.arguments || !(isRecord(judgmentArgs) || typeof judgmentArgs === "string")) {
 			return outputs.map(output => ({ output, judged: output }));
 		}
-		const masked = this.#gateOutputs({ ...toolCall, arguments: judgmentArgs }, tool);
+		const masked = this.#gateOutputs({ ...toolCall, arguments: judgmentArgs as ToolCall["arguments"] }, tool);
 		if (masked.length === outputs.length) {
 			return outputs.map((output, index) => ({ output, judged: masked[index] }));
 		}
