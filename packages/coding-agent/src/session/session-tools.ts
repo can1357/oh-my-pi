@@ -573,13 +573,16 @@ export interface PersistedHeadData {
 	readonly withdraws?: string;
 }
 
+/** What a `committed-head` entry holds instead when the head it withdraws was the model's first: no head was sent. */
+export type HeadWithdrawal = Required<Pick<PersistedHeadData, "withdraws">>;
+
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
 export interface PersistedHead extends PersistedHeadData {
 	readonly promptHash: string;
 	readonly toolsHash: string;
 }
 
-/** The head a `committed-head` session entry carries, or undefined when its data is malformed. */
+/** The head a `committed-head` session entry carries, or undefined when it only withdraws one or its data is malformed. */
 export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 	if (!isRecord(data) || typeof data.modelKey !== "string" || !Array.isArray(data.systemPrompt)) return undefined;
 	const systemPrompt = data.systemPrompt.filter((block): block is string => typeof block === "string");

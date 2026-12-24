@@ -57,7 +57,13 @@ class HeldBackend implements SessionStorageBackend {
 	async readFull(path: string): Promise<string | null> {
 		return this.files.get(path) ?? null;
 	}
-	readSlices = unused;
+	async readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+		const content = Buffer.from(this.files.get(path) ?? "");
+		return [
+			content.subarray(0, prefixBytes).toString(),
+			suffixBytes > 0 ? content.subarray(-suffixBytes).toString() : "",
+		];
+	}
 	async append(path: string, line: string): Promise<void> {
 		await this.#hold(line);
 		this.files.set(path, (this.files.get(path) ?? "") + line);
@@ -265,6 +271,88 @@ describe("saving before going on", () => {
 		expect(mock.calls[1]!.context.systemPrompt).toEqual(["tools:read,bash"]);
 		expect(newestHead()).toMatchObject({ systemPrompt: ["tools:read,bash"] });
 	});
+
+	it.each(["a fresh session", "a session switched to another model", "a session without recorded heads"])(
+		"does not adopt the head of a stopped first request when reopening %s",
+		async kind => {
+			const backend = new HeldBackend();
+			const held = new IndexedSessionStorage(backend);
+			await held.initialize();
+			const sessionManager = SessionManager.create("/cwd", "/sessions/proj", held);
+			await sessionManager.ensureOnDisk();
+			await held.drain();
+			const opus = buildModel({ ...sonnet(), id: "claude-opus-4-5", name: "Opus" });
+			const model = kind === "a session switched to another model" ? opus : sonnet();
+			const open = (manager: SessionManager, names: string[], startModel = model) => {
+				const tools = ["read", "bash"].map(name => stubTool(name, async () => ({ content: [] })));
+				const rebuildSystemPrompt = async (active: string[]) => ({ systemPrompt: [`tools:${active.join(",")}`] });
+				return createTestSession({
+					sessionManager: manager,
+					model: startModel,
+					tools: tools.filter(tool => names.includes(tool.name)),
+					responses: ["one", "two"].map(text => ({ content: [text], usage: { cacheWrite: 5_000 } })),
+					mock: { provider: "anthropic", id: startModel.id },
+					config: {
+						toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+						builtInToolNames: ["read", "bash"],
+						rebuildSystemPrompt,
+					},
+				});
+			};
+			if (kind === "a session without recorded heads") {
+				// Its last reply keeps the model's cache warm, so an adopted head would be sent as it is.
+				sessionManager.appendMessage({ role: "user", content: "earlier", timestamp: Date.now() });
+				const { usage } = await createMockModel({ responses: [{ content: ["x"], usage: { cacheWrite: 5_000 } }] })
+					.stream(model, { messages: [] })
+					.result();
+				sessionManager.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text: "earlier reply" }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage,
+					stopReason: "stop",
+					timestamp: Date.now(),
+				});
+			}
+			const first = open(
+				sessionManager,
+				["read"],
+				kind === "a session switched to another model" ? sonnet() : model,
+			);
+			onDispose(() => backend.release());
+			await first.session.setActiveToolPresentation(["read"], []);
+			if (kind === "a session switched to another model") {
+				await first.session.prompt("on the first model");
+				first.session.agent.setModel(opus);
+			}
+			const sent = first.mock.calls.length;
+			backend.needle = COMMITTED_HEAD_CUSTOM_TYPE;
+			const stopped = first.session.prompt("stopped");
+			await backend.held.promise;
+			await settle();
+			await first.session.abort();
+			await stopped;
+			backend.release();
+			await held.drain();
+			expect(first.mock.calls).toHaveLength(sent);
+			await first.session.dispose();
+
+			const file = sessionManager.getSessionFile()!;
+			const reopenedManager = await SessionManager.open(file, "/sessions/proj", held);
+			const reopened = open(reopenedManager, ["read", "bash"]);
+			expect(reopened.session.agent.state.systemPrompt).toEqual(["Test"]);
+			await reopened.session.setActiveToolPresentation(["read", "bash"], []);
+			await reopened.session.prompt("again");
+			expect(reopened.mock.calls.map(call => call.context.systemPrompt)).toEqual([["tools:read,bash"]]);
+
+			// A new session file that ends at the unsent head leaves the entry withdrawing it behind.
+			const unsent = reopenedManager.getEntries().find(entry => reopenedManager.isWithdrawnHead(entry.id))!;
+			reopenedManager.createBranchedSession(unsent.id);
+			expect(newestHeadOf(reopenedManager)).toBeUndefined();
+		},
+	);
 
 	it.each(["/new", "a session switch"])(
 		"keeps the last sent head as the newest of the session %s leaves while a new one is saved",

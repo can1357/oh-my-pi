@@ -699,6 +699,7 @@ import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cach
 import {
 	samePromptBlocks,
 	type HeadFold,
+	type HeadWithdrawal,
 	type PersistedHead,
 	type PersistedHeadData,
 	persistedHeadOf,
@@ -8272,6 +8273,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The run stopped between writing a head and sending it: the provider still caches the head sent
 	 * before, so that one becomes the branch's newest again, and the next request writes its own.
+	 * Without one before it, the entry only withdraws the unsent head.
 	 * A head the stopped request has not written yet is not written any more.
 	 */
 	#withdrawUnsentHead(): void {
@@ -8281,6 +8283,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsentHead = undefined;
 		this.#unpersistedHead ??= unsent.fold;
 		if (unsent.lastSent) this.#appendHeadEntry(unsent.lastSent, unsent.lastSent.version, unsent.entryId);
+		else {
+			const withdrawal: HeadWithdrawal = { withdraws: unsent.entryId };
+			this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, withdrawal);
+		}
 	}
 
 	#appendHeadEntry(head: HeadFold | PersistedHead, version: string | undefined, withdraws?: string): string {
