@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `glob` patterns that start with `./` matching only the top level of the search root: `./*.json` now finds the same files as `*.json` ([#20380](https://github.com/can1357/oh-my-pi/pull/20380) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
@@ -149,7 +153,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Fixed `glob` patterns that start with `./` matching only the top level of the search root: `./*.json` now finds the same files as `*.json` ([#20380](https://github.com/can1357/oh-my-pi/pull/20380) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
