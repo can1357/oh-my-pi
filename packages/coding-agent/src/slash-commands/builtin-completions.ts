@@ -85,7 +85,7 @@ export function buildDoseArgumentCompletions(
 	runtime: TuiSlashCommandRuntime,
 ): (argumentPrefix: string) => AutocompleteItem[] | null {
 	return argumentPrefix => {
-		const start = argumentPrefix.lastIndexOf(" ") + 1;
+		const start = Math.max(argumentPrefix.lastIndexOf(" "), argumentPrefix.lastIndexOf(",")) + 1;
 		const typed = argumentPrefix.slice(start).toLowerCase();
 		const matches: AutocompleteItem[] = [];
 		const offer = (name: string, description: string) => {

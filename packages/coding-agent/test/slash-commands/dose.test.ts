@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { buildDoseArgumentCompletions } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-completions";
 import { formatDoses, parseDoses } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/dose";
+import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 
 const PRESETS = { cheese: "L43N1087+1", duo: "L33N12180-1 L46N9231-0.15" };
 
@@ -8,6 +10,18 @@ function doses(text: string): string {
 	if ("error" in parsed) throw new Error(parsed.error);
 	return formatDoses(parsed.neurons);
 }
+
+describe("/dose completion", () => {
+	it("completes the last preset typed after a space or a comma", () => {
+		const complete = buildDoseArgumentCompletions({
+			ctx: { viewSession: { model: { compat: { dosePresets: PRESETS } } } },
+		} as unknown as TuiSlashCommandRuntime);
+		const values = (typed: string) => complete(typed)?.map(item => item.value);
+		expect(values("ch")).toEqual(["cheese "]);
+		expect(values("cheese*0.5 d")).toEqual(["cheese*0.5 duo "]);
+		expect(values("cheese,D")).toEqual(["cheese,duo "]);
+	});
+});
 
 describe("/dose text format", () => {
 	it("reads recipes as people post them", () => {
