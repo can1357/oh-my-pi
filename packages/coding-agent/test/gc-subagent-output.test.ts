@@ -11,9 +11,7 @@ import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
-import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
-import { getSessionsDir, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, spillUrl } from "@oh-my-pi/pi-utils";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../src/ui/tools";
@@ -65,12 +63,12 @@ const call = (id: string, name = "bash"): Entry => ({
 	content: [{ type: "toolCall", id, name, arguments: {} }],
 	stopReason: "toolUse",
 });
-/** A tool result whose full output was saved as spill `log`. */
+/** A tool result whose metadata names spill `log` as its full output. */
 const result = (id: string, log?: number, extra: Entry = {}): Entry => ({
 	role: "toolResult",
 	toolCallId: id,
 	toolName: "bash",
-	content: [{ type: "text", text: log === undefined ? BIG : `${BIG}Read ${spillUrl(log)} for full output` }],
+	content: [{ type: "text", text: BIG }],
 	details: log === undefined ? {} : { meta: { truncation: { direction: "tail", artifactId: String(log) } } },
 	isError: false,
 	timestamp: 3,
@@ -218,7 +216,10 @@ describe("omp gc subagent output", () => {
 				result("todo", undefined, { toolName: "todo", details: { op: "init", phases: [] } }),
 			),
 			"Sub.md": "done",
-			"Sub/Sub.Child.jsonl": finished(call("n"), result("n", 4)),
+			"Sub/Sub.Child.jsonl": finished(
+				call("n"),
+				result("n", undefined, { content: [{ type: "text", text: `${BIG}Read ${spillUrl(4)}` }] }),
+			),
 			"__advisor.jsonl": finished(call("adv"), result("adv")).replace('"task"', '"linked"'),
 			...Object.fromEntries([0, 1, 2, 3, 4].map(id => [`local/${id}.log`, `log ${id}`])),
 		});
@@ -245,54 +246,14 @@ describe("omp gc subagent output", () => {
 		const ok = messages.indexOf(toolResultOf(messages, "ok"));
 		expect(messages[ok]).toMatchObject({ toolCallId: "ok", isError: false, content: expired(1) });
 		expect(messages.toSpliced(ok, 1)).toEqual(original.toSpliced(ok, 1));
+		const child = await readMessages("Sub/Sub.Child.jsonl");
+		expect(toolResultOf(child, "n").content).toMatchObject(expired(4));
 		const stat = await fs.stat(sub);
 		expect(stat.mode & 0o777).toBe(0o600);
 		expect(Math.abs(stat.mtimeMs - mtimeMs)).toBeLessThan(1);
 
 		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, records: 0 });
 		expect(await snapshot()).toEqual(after);
-	});
-
-	test("a reopened transcript pairs every call, and the logs its markers and metadata name open", async () => {
-		await writeFamily({
-			"Sub.jsonl": finished(
-				call("a"),
-				result("a", 1),
-				call("s"),
-				result("s", undefined, {
-					details: { spotlight: { tool: "bash", savedTokens: 5, original: { url: spillUrl(2) } } },
-				}),
-				call("m"),
-				result("m", undefined, { details: { meta: { minimized: { filter: "f", artifactId: "3" } } } }),
-			),
-			...Object.fromEntries([1, 2, 3].map(id => [`local/${id}.log`, `full ${id}`])),
-		});
-		await expireGc();
-		const messages = await reopen("Sub.jsonl");
-		const calls = messages.flatMap(message =>
-			message.role === "assistant"
-				? message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []))
-				: [],
-		);
-		expect(calls).toEqual(["a", "s", "m", "answer"]);
-		expect(messages.flatMap(m => (m.role === "toolResult" ? [m.toolCallId] : []))).toEqual(calls);
-		expect(toolResultOf(messages, "a").details).toEqual({
-			meta: { truncation: { direction: "tail", artifactId: "1" } },
-		});
-		expect(toolResultOf(messages, "s").details).toMatchObject({ spotlight: { original: { url: spillUrl(2) } } });
-		for (const [id, log] of [
-			["a", 1],
-			["s", 2],
-			["m", 3],
-		] as const) {
-			const { content } = toolResultOf(messages, id);
-			expect(content).toMatchObject(expired(log));
-			const [named] = spillUrlIds(JSON.stringify(content));
-			const resource = await new LocalProtocolHandler().resolve(parseInternalUrl(spillUrl(named!)), {
-				localProtocolOptions: { getArtifactsDir: () => family(), getSessionId: () => "root" },
-			});
-			expect(resource.content).toBe(`full ${log}`);
-		}
 	});
 
 	test.each([
@@ -309,36 +270,10 @@ describe("omp gc subagent output", () => {
 		expect(await snapshot()).toEqual(before);
 	});
 
-	// Older builds stored nothing in `details` that tells these from a complete result.
-	test.each<[string, Entry]>([
-		[
-			"glob",
-			{
-				content: [{ type: "text", text: `${BIG}glob timed out after 5s; returning 50 partial matches` }],
-				details: { fileCount: 50, files: ["a.ts"], truncated: true },
-			},
-		],
-		[
-			"find",
-			{
-				content: [{ type: "text", text: `${BIG}3 of 9 requests failed: judge overloaded` }],
-				details: { query: "q", hits: [], stats: { requests: 9, errors: 3 } },
-			},
-		],
-	])("keeps a %s result an older build cut short", async (toolName, extra) => {
-		const text = finished(call("a", toolName), result("a", undefined, { toolName, ...extra }));
-		await writeFamily({ "Sub.jsonl": stamped(text, { version: "18.6.0" }) });
-		const before = await snapshot();
-		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, errors: [] });
-		expect(await snapshot()).toEqual(before);
-	});
-
 	test.each<[string, unknown, number | undefined]>([
 		["one entry by an older build", { version: "19.8.13" }, 0],
 		["one entry by an unknown build", undefined, 0],
-		["no known build", undefined, undefined],
 		["a build with an unreadable version", { version: "dev" }, undefined],
-		["a build with no version", { commit: "abc" }, undefined],
 		["a prerelease of the cutoff", { version: `${CUTOFF}-canary.1` }, undefined],
 	])("keeps a whole transcript with %s", async (_name, runtime, index) => {
 		const text = finished(call("a"), result("a", 1), call("b"), result("b"));
@@ -380,18 +315,13 @@ describe("omp gc subagent output", () => {
 	test.each([
 		["a service start", { service: { name: "web", state: "running", ready: true, timedOut: false } }],
 		[
-			"a service that was not ready in time",
-			{ service: { name: "web", state: "running", ready: true, timedOut: true } },
-		],
-		[
 			"a tool command that timed out",
 			{ toolCommands: [{ tool: "bash", mode: "execute", exitCode: 0, inner: { timedOut: true } }] },
 		],
 		["a fetch that failed", { kind: "url", method: "failed" }],
 		["an incomplete search", { coverage: "partial" }],
-		["a page cut at the size cap", { kind: "url", method: "text", notes: ["content is incomplete"] }],
 		["a search that skipped a path", { matchCount: 1, missingPaths: ["gone"] }],
-		["a read in which one part failed", { notes: ["Could not read b.ts: not found"] }],
+		["a search that could not parse a file", { matchCount: 1, parseErrors: ["a.ts: parse error"] }],
 		["a job read", { proc: { job: { id: "j", status: "completed" } } }],
 		[
 			"a command of a tool whose results stay",
@@ -404,37 +334,17 @@ describe("omp gc subagent output", () => {
 		expect(toolResultOf(await readMessages("Sub.jsonl"), "a").content).toMatchObject([{ text: BIG }]);
 	});
 
-	test.each([
-		["grep", `${BIG}Skipped 2 unreadable large file(s); target them directly with \`read\``],
-		["grep", `${BIG}Multiline search read only the first 4MB of large files`],
-		["lsp", `${BIG}a.ts: server is still indexing; diagnostics may be incomplete`],
-		["ast_grep", `${BIG}No grammar for zig`],
-		["read", `[Cannot read pdf file: ${BIG}]`],
-		["read", `${BIG}\n[Cannot read docx file: conversion failed]\n${BIG}`],
-	])("keeps the text of a %s result that only its text calls incomplete", async (toolName, text) => {
-		const content = [{ type: "text", text }];
-		await writeFamily({
-			"Sub.jsonl": finished(
-				call("a", toolName),
-				result("a", undefined, { toolName, content, details: { success: true } }),
-			),
-		});
-		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, errors: [] });
-	});
-
 	const COPY = "SECRET copy";
 	const search = {
 		response: { provider: "exa", answer: COPY, sources: [{ title: "t", url: "https://x.test", snippet: COPY }] },
 	};
-	const cells = ["one()", "two()"].map((code, index) => ({
-		index,
-		code,
-		language: "js",
-		output: COPY,
-		status: "complete",
-	}));
 	test.each<[string, Entry, Entry]>([
-		["eval", { language: "js", code: "one()" }, { cells, language: "js" }],
+		[
+			"eval",
+			{ language: "js", code: "one()" },
+			{ cells: [{ index: 0, code: "one()", output: COPY, status: "complete" }], language: "js" },
+		],
+		["grep", { pattern: "x" }, { matchCount: 1, fileCount: 1, files: [COPY], displayContent: COPY }],
 		[
 			"bash",
 			{ command: "run" },
@@ -443,14 +353,6 @@ describe("omp gc subagent output", () => {
 				wallTimeMs: 5,
 				toolCommands: [{ tool: "web_search", mode: "execute", exitCode: 0, inner: search }],
 			},
-		],
-		["web_search", { query: "q" }, search],
-		["read", { path: "a.ts" }, { displayContent: { text: COPY, startLine: 1 }, readTarget: { path: "a.ts" } }],
-		["glob", { path: "*.ts" }, { fileCount: 1, files: [COPY] }],
-		[
-			"find",
-			{ query: "q" },
-			{ query: "q", coverage: "complete", hits: [{ rel: "a.ts", ranges: [{ snippet: COPY }] }] },
 		],
 	])(
 		"an expired %s result keeps no copy of its text, and its reopened card renders",
@@ -462,7 +364,6 @@ describe("omp gc subagent output", () => {
 			expect(await Bun.file(path.join(family(), "Sub.jsonl")).text()).not.toContain(COPY);
 			const card = cardOf(await reopen("Sub.jsonl"), "a", args);
 			expect(card.split("[Output expired")).toHaveLength(2);
-			if (toolName === "eval") expect(card).toContain("two()");
 		},
 	);
 

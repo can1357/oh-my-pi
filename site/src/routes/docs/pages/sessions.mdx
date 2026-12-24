@@ -146,7 +146,7 @@ By default, `omp gc --apply` sweeps unreferenced blobs (`--blobs`), archives col
 - `--stale`: prunes dangling session markers and old debug reports or collab replicas.
 - `--compress`: applies transparent filesystem compression (APFS, NTFS) to idle session files.
 - `--strip`: strips provider replay data (signatures, encrypted reasoning, cached responses) from old idle sessions.
-- `--subagent-output`: replaces tool output in finished subagents' transcripts with a marker once the session has been idle for 90 days. Saved logs stay on disk, and transcripts with entries from before omp 19.8.14 are never touched.
+- `--subagent-output`: replaces tool output in finished subagents' transcripts with a marker once the session has been idle for 90 days. Saved logs stay on disk, and so do results recorded as failed or incomplete, but a failure a tool recorded as a success can be lost for good. Transcripts with entries from before omp 19.8.14 are never touched.
 
 | Setting | Default | What it does |
 | --- | --- | --- |

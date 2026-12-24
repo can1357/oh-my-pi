@@ -7,9 +7,9 @@
  * marker names every spill log (`local://<N>.log`) the result referred to, so
  * a full output saved there can still be read.
  *
- * What must stay is told by what the tools record about a failed or incomplete
- * result, which older builds did not all do. A transcript is therefore left
- * alone unless builds from {@link OLDEST_WRITER} on wrote every entry of it.
+ * What a tool recorded about its result is trusted: a failure recorded as a
+ * success expires. Older builds recorded less, so a transcript is left alone
+ * unless builds from {@link OLDEST_WRITER} on wrote every entry of it.
  */
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -23,22 +23,24 @@ import { normalizeToolName } from "../tools/builtin-names";
 import { formatExpiredOutputNotice } from "../tools/output-meta-format";
 import { parseRecord, rewriteTranscript, transcriptLines } from "./gc-strip";
 
-/** The oldest build whose results {@link mustStay} can judge; checked against every tool in {@link OUTPUT_TOOLS}. */
+/** The oldest build whose recorded results {@link mustStay} relies on. */
 const OLDEST_WRITER = "19.8.14";
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
 
 /**
  * Built-in tools whose results are only output. Results that carry state,
  * answers or change records (`yield`, `task`, `todo`, `ask`, `edit`, ...) stay,
- * as do those of tools this list does not know. So do those of `grep`, `lsp`
- * and `ast_grep`, which can say only in their text that they are incomplete.
+ * as do those of tools this list does not know.
  */
 const OUTPUT_TOOLS: Record<string, true> = {
 	read: true,
 	bash: true,
+	grep: true,
 	glob: true,
 	find: true,
 	eval: true,
+	lsp: true,
+	ast_grep: true,
 	web_search: true,
 };
 /**
@@ -57,8 +59,6 @@ const KEPT_DETAILS: Record<string, true> = {
 };
 /** Where result metadata names the log that holds the full output. */
 const ARTIFACT_ID_RE = /"artifactId":"(\d+)"/g;
-/** The line `read` gives for a file, or one part of a list, that it could not decode. */
-const UNREAD_RE = /^\[Cannot read /m;
 const BLOB_REF_RE = /\bblob:sha256:[a-f0-9]{64}\b/gi;
 
 type JsonRecord = Record<string, unknown>;
@@ -106,9 +106,9 @@ function mustStay(details: JsonRecord): boolean {
 		details.method === "failed" ||
 		details.method === "blocked" ||
 		(details.coverage !== undefined && details.coverage !== "complete") ||
-		// Parts a read could not get or cut short, and paths a glob skipped.
-		(Array.isArray(details.notes) && details.notes.length > 0) ||
+		// Paths a search skipped, and files it could not parse.
 		(Array.isArray(details.missingPaths) && details.missingPaths.length > 0) ||
+		(Array.isArray(details.parseErrors) && details.parseErrors.length > 0) ||
 		// A `proc://` read reports jobs, whose states a resumed session reads back.
 		details.proc !== undefined ||
 		// A service outlives the call that started it; its result is a start or readiness report.
@@ -136,30 +136,8 @@ function expirableResult(message: JsonRecord): ExpirableResult | undefined {
 	if (message.prunedAt !== undefined || message.providerMetadata !== undefined) return undefined;
 	if (!Array.isArray(content) || !content.some(block => isRecord(block) && block.type === "text")) return undefined;
 	if (details !== undefined && (!isRecord(details) || mustStay(details))) return undefined;
-	if (content.some(block => isRecord(block) && typeof block.text === "string" && UNREAD_RE.test(block.text))) {
-		return undefined;
-	}
 	if (!isOutputTool(toolName, details)) return undefined;
 	return { message, content, details };
-}
-
-function expireDetails(details: JsonRecord, marker: string): void {
-	for (const [key, value] of Object.entries(details)) {
-		if (key === "toolCommands" && Array.isArray(value)) {
-			for (const command of value) {
-				if (isRecord(command)) delete command.inner;
-			}
-		} else if (key === "cells" && Array.isArray(value)) {
-			// An eval card shows its cells, with their code, instead of the content.
-			for (const [i, cell] of value.entries()) {
-				if (!isRecord(cell)) continue;
-				for (const field of Object.keys(cell)) if (typeof cell[field] === "object") delete cell[field];
-				cell.output = i === value.length - 1 ? marker : "";
-			}
-		} else if (key === "displayContent" || (typeof value === "object" && KEPT_DETAILS[key] !== true)) {
-			delete details[key];
-		}
-	}
 }
 
 /**
@@ -173,7 +151,9 @@ function expireResult({ message, content, details }: ExpirableResult, marker: st
 		...content.filter(block => !isRecord(block) || block.type !== "text"),
 	];
 	message.prunedAt = expiredAt;
-	if (details) expireDetails(details, marker);
+	for (const [key, value] of Object.entries(details ?? {})) {
+		if (key === "displayContent" || (typeof value === "object" && KEPT_DETAILS[key] !== true)) delete details![key];
+	}
 }
 
 /** Whether a run whose last message is `message` ended by itself: a plain final answer or a terminal `yield`. */

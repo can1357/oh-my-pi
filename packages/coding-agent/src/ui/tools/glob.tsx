@@ -11,7 +11,6 @@ import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "@oh-my-pi/pi-utils";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { globSearchPath } from "../../tools/details/glob";
-import { isExpiredOutputNotice } from "../../tools/output-meta-format";
 import { shortenPath, splitTopLevelDelimitedPath, toPathList } from "../../utils/render-utils";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -259,10 +258,7 @@ export const globPresenter: ToolPresenter<GlobArgs, GlobDetails> = {
 				} satisfies GlobTerm,
 			};
 		}
-		const text = resultText(result);
-		const expired = isExpiredOutputNotice(text);
-		const files = expired ? [text] : (details.files ?? []);
-		const cwd = expired ? undefined : details.cwd;
+		const files = details.files ?? [];
 		const missing = details.missingPaths ?? [];
 		const notes = [
 			truncationNote(details),
@@ -293,14 +289,14 @@ export const globPresenter: ToolPresenter<GlobArgs, GlobDetails> = {
 		return {
 			head: head(meta, extra),
 			preview: { lines: PREVIEW_LINES },
-			body: [fileList(files, cwd), <StatsFoot notes={notes} />],
+			body: [fileList(files, details.cwd), <StatsFoot notes={notes} />],
 			term: {
 				look: "glob",
 				result: true,
 				target: scoped,
 				files,
 				notes: rowNotes,
-				...(cwd ? { cwd } : {}),
+				...(details.cwd ? { cwd: details.cwd } : {}),
 			} satisfies GlobTerm,
 		};
 	},

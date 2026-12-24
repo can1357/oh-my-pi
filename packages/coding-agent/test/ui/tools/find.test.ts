@@ -67,19 +67,6 @@ test.each(["partial", "unavailable"])("find's %s fallback sends selectable sourc
 	});
 });
 
-test("a file list from when glob was named find stays out of the card", () => {
-	const files = Array.from({ length: 300 }, (_, i) => `src/file${i}.ts`);
-	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
-	const call = new ToolCall({ id: "old-find", name: "find", presenter: findPresenter, args: { pattern: "*.ts" } });
-	call.updateResult(
-		{ content: [{ type: "text", text: files.join("\n") }], details: { fileCount: 300, files } },
-		false,
-	);
-	const rows = plainToolRows(call, env).filter(row => row.trim() !== "");
-	expect(rows).toHaveLength(1);
-	expect(rows[0]).toContain("Find");
-});
-
 test("find failures use one error prefix", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
 	const call = new ToolCall({ id: "find-1", name: "find", presenter: findPresenter, args: { query: "network" } });

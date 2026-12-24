@@ -58,6 +58,7 @@ import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState }
 import { defaultPresenter } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
+import { isExpiredOutputNotice } from "../../tools/output-meta-format";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
@@ -372,8 +373,10 @@ export class ToolCall {
 		const state = this.state();
 		const args = this.#displayArgs();
 		const result = this.#result();
-		// A call skipped to service steering input never ran: the generic card says so.
-		const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
+		// A call skipped to service steering input never ran, and `omp gc` expires old output: the generic card says so.
+		const generic =
+			result && !this.#partial() && (isInterruptSkip(result) || isExpiredOutputNotice(resultTextOnly(result)));
+		const presenter = generic ? defaultPresenter : this.presenter;
 		const present = (by: ToolPresenter): ToolView | undefined => {
 			const call = by.call?.(args, state);
 			let view = call;
