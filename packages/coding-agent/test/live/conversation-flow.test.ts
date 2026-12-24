@@ -87,12 +87,15 @@ async function startCall(
 	transportSpy.mockImplementation(function (options: LiveTransportOptions) {
 		transportOptions = options;
 		onEvent = options.callbacks.onEvent;
+		let connected = false;
 		return {
 			connect: async () => {
 				await connectGate?.();
+				connected = true;
 			},
 			setMuted: async () => {},
 			send: async (message: SentMessage) => {
+				if (!connected) throw new Error("Live transport is not connected");
 				sent.push(message);
 				for (const waiter of awaitedSends) if (sent.length >= waiter.count) waiter.resolve();
 			},
@@ -419,6 +422,47 @@ describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in
 		const [promptText] = call.backendSees();
 		expect(promptText).toContain("I found two failing tests [interrupted]");
 		expect(promptText).not.toContain("in auth and billing");
+	});
+
+	test("tells the server of a call moved to another route the current state, changed or not", async () => {
+		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1", route: "host" });
+		const state = { type: "session.state.update", state: "agent: idle" };
+		call.server({ type: "session.started", session: { id: "rtc_first" } });
+		await call.sends(1);
+		await call.controller.switchRoute({ kind: "host", inputDevice: "usb-mic" });
+		call.server({ type: "session.started", session: { id: "rtc_second" } });
+		await call.sends(2);
+		expect(call.sent).toEqual([state, state]);
+		await call.controller.stop();
+	});
+
+	test("defers live-state pushes while the initial transport is still connecting", async () => {
+		const gate = Promise.withResolvers<void>();
+		const call = await startCall([], {
+			endpoint: "http://127.0.0.1:8765/v1",
+			connect: () => gate.promise,
+		});
+		// Wait until start() has subscribed and entered transport.connect().
+		for (let tick = 0; tick < 10; tick++) await Promise.resolve();
+
+		call.emit({
+			type: "tool_execution_start",
+			toolCallId: "t1",
+			toolName: "bash",
+			args: { command: "bun test" },
+			intent: "run tests",
+		});
+		call.server({ type: "session.started", session: { id: "rtc_custom" } });
+		expect(call.sent).toEqual([]);
+
+		gate.resolve();
+		await call.started;
+		await call.sends(1);
+		expect(call.sent).toEqual([
+			{ type: "session.state.update", state: "agent: idle\nrunning_tools: bash(run tests)" },
+		]);
+		await call.controller.stop();
+		expect(await call.ended).toBeUndefined();
 	});
 });
 
