@@ -298,55 +298,64 @@ export async function runEvalWait(
 		const progress = emitProgress(handle, options.emitStatus, emittedProgress.get(handle.ref.id));
 		if (progress) emittedProgress.set(handle.ref.id, progress);
 	};
-	return await withBridgeTimeoutPause(
-		options.emitStatus,
-		async () => {
-			for (const handle of liveHandles) emitLatestProgress(handle);
-			const interval = setInterval(() => {
+	// Watching the awaited agent jobs holds back their async delivery and their row's
+	// eviction while this wait is open; unwatching re-enqueues what it did not consume.
+	const manager = options.session.asyncJobManager;
+	const watchedAgentIds = liveHandles.flatMap(handle => ("job" in handle ? [handle.ref.id] : []));
+	if (manager && watchedAgentIds.length > 0) manager.watchJobs(watchedAgentIds);
+	try {
+		return await withBridgeTimeoutPause(
+			options.emitStatus,
+			async () => {
 				for (const handle of liveHandles) emitLatestProgress(handle);
-			}, 1_000);
-			interval.unref?.();
-			let outcome: "settled" | "timeout" | "aborted";
-			// An untimed wait keeps the eval call open until every awaited agent
-			// finishes: no message to the caller lands before then.
-			const awaits = (options.session.agentRegistry ?? AgentRegistry.global()).awaits;
-			const releaseHolds =
-				timeoutMs === undefined
-					? liveHandles.flatMap(handle =>
-							"job" in handle && handle.job.agentId
-								? [awaits.hold(ownerId, [handle.job.agentId], { interruptible: false })]
-								: [],
-						)
-					: [];
-			try {
-				outcome = await waitForSettlement(liveHandles, timeoutMs, options.signal);
-			} finally {
-				clearInterval(interval);
-				for (const release of releaseHolds) release();
-			}
-			for (const handle of liveHandles) {
-				refresh(handle);
-				emitLatestProgress(handle);
-			}
-			if (outcome === "aborted") {
-				for (const handle of liveHandles) cancelResolved(handle, options.signal?.reason);
-				await Promise.allSettled(liveHandles.map(handlePromise));
-				throw new ToolAbortError(undefined, { cause: options.signal?.reason });
-			}
-			const snapshots = resolved.map((handle, index) =>
-				handle ? snapshot(handle) : unresolvedSnapshots.get(index)!,
-			);
-			const settledAgentIds = liveHandles
-				.filter(
-					handle => "job" in handle && (handle.job.status !== "running" || handle.evictedSnapshot !== undefined),
-				)
-				.map(handle => handle.ref.id);
-			const manager = options.session.asyncJobManager;
-			if (manager && settledAgentIds.length > 0) manager.consumeJobResults(settledAgentIds);
-			return { items: snapshots };
-		},
-		liveHandles.some(handle => "job" in handle) ? { deferExternalAbort: true } : undefined,
-	);
+				const interval = setInterval(() => {
+					for (const handle of liveHandles) emitLatestProgress(handle);
+				}, 1_000);
+				interval.unref?.();
+				let outcome: "settled" | "timeout" | "aborted";
+				// An untimed wait keeps the eval call open until every awaited agent
+				// finishes: no message to the caller lands before then.
+				const awaits = (options.session.agentRegistry ?? AgentRegistry.global()).awaits;
+				const releaseHolds =
+					timeoutMs === undefined
+						? liveHandles.flatMap(handle =>
+								"job" in handle && handle.job.agentId
+									? [awaits.hold(ownerId, [handle.job.agentId], { interruptible: false })]
+									: [],
+							)
+						: [];
+				try {
+					outcome = await waitForSettlement(liveHandles, timeoutMs, options.signal);
+				} finally {
+					clearInterval(interval);
+					for (const release of releaseHolds) release();
+				}
+				for (const handle of liveHandles) {
+					refresh(handle);
+					emitLatestProgress(handle);
+				}
+				if (outcome === "aborted") {
+					for (const handle of liveHandles) cancelResolved(handle, options.signal?.reason);
+					await Promise.allSettled(liveHandles.map(handlePromise));
+					throw new ToolAbortError(undefined, { cause: options.signal?.reason });
+				}
+				const snapshots = resolved.map((handle, index) =>
+					handle ? snapshot(handle) : unresolvedSnapshots.get(index)!,
+				);
+				const settledAgentIds = liveHandles
+					.filter(
+						handle =>
+							"job" in handle && (handle.job.status !== "running" || handle.evictedSnapshot !== undefined),
+					)
+					.map(handle => handle.ref.id);
+				if (manager && settledAgentIds.length > 0) manager.consumeJobResults(settledAgentIds);
+				return { items: snapshots };
+			},
+			liveHandles.some(handle => "job" in handle) ? { deferExternalAbort: true } : undefined,
+		);
+	} finally {
+		if (manager && watchedAgentIds.length > 0) manager.unwatchJobs(watchedAgentIds);
+	}
 }
 
 /** Return one handle's current state without waiting or consuming it. */

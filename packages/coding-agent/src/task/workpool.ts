@@ -1,4 +1,5 @@
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import type { AsyncJob } from "../async";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import workpoolBatchTemplate from "../prompts/tools/workpool-batch.md" with { type: "text" };
 import workpoolTurnResultTemplate from "../prompts/tools/workpool-turn-result.md" with { type: "text" };
@@ -131,6 +132,7 @@ export class WorkPool {
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
+	readonly #batchJobRefs = new Map<WorkPoolBatch, { id: string; generation: number }>();
 	readonly #freshQueue: WorkPoolItem[] = [];
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
@@ -184,21 +186,27 @@ export class WorkPool {
 			async ({ signal }) => {
 				const onAbort = (): void => {
 					this.close();
-					for (const batch of this.batches) manager.cancel(batch.jobId, { ownerId: this.ownerId });
+					for (const batch of this.batches) {
+						const job = this.#liveBatchJob(batch);
+						if (job) manager.cancel(job.id, { ownerId: this.ownerId });
+					}
 				};
 				if (signal.aborted) onAbort();
 				else signal.addEventListener("abort", onAbort, { once: true });
 				try {
 					await this.#waitForDrain();
-					const batchIds = this.batches.map(batch => batch.jobId);
 					await Promise.allSettled(
-						batchIds.flatMap(batchId => {
-							const job = manager.getJob(batchId);
+						this.batches.flatMap(batch => {
+							const job = this.#liveBatchJob(batch);
 							return job ? [job.promise] : [];
 						}),
 					);
-					manager.consumeJobResults(batchIds);
-					manager.unwatchJobs(batchIds);
+					const liveBatchIds = this.batches.flatMap(batch => {
+						const job = this.#liveBatchJob(batch);
+						return job ? [job.id] : [];
+					});
+					manager.consumeJobResults(liveBatchIds);
+					manager.unwatchJobs(liveBatchIds, { holdEviction: false });
 					this.closed = true;
 					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
 					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
@@ -433,7 +441,26 @@ export class WorkPool {
 		);
 		batch.jobId = jobId;
 		agent.jobId = jobId;
-		manager.watchJobs([jobId]);
+		const job = manager.getJob(jobId);
+		if (job) this.#batchJobRefs.set(batch, { id: job.id, generation: job.generation });
+		// The pool keeps each batch's result for its aggregate summary, so these
+		// watches only silence per-batch deliveries; they must not pin finished rows.
+		manager.watchJobs([jobId], { holdEviction: false });
+	}
+
+	/**
+	 * Return this batch's job row only while it is still registered under its id.
+	 * Unpinned batch rows expire before the pool drains; another job or pool may
+	 * later claim the same id and must never be cancelled, awaited, or consumed
+	 * on this batch's behalf. Identity is the id plus the manager-unique
+	 * generation: worker-thread managers rebuild row objects on every lookup,
+	 * so comparing object references would never match over a worker link.
+	 */
+	#liveBatchJob(batch: WorkPoolBatch): AsyncJob | undefined {
+		const ref = this.#batchJobRefs.get(batch);
+		if (!ref) return undefined;
+		const job = this.session.asyncJobManager?.getJob(ref.id);
+		return job?.generation === ref.generation ? job : undefined;
 	}
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
