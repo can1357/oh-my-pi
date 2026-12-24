@@ -407,7 +407,8 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 		increase_grid_size_for_path(graph, &path);
 		routing::determine_label_line(graph, edge);
 	}
-	for sg in 0..graph.subgraphs.len() {
+	// Inner subgraphs first: their width counts toward the outer ones.
+	for sg in (0..graph.subgraphs.len()).rev() {
 		routing::widen_for_title(graph, sg);
 	}
 
