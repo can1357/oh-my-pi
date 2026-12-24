@@ -881,8 +881,11 @@ END;
 		const scan = {};
 		this.#scan = scan;
 		try {
-			const queued = this.#queuedChanges().filter(change => promptMatchesTerms(change.prompt, terms, words));
-			// Each matching queued prompt can displace its own stored row, so read that many more.
+			// The full-text index folds more letters than the matcher here, so a deletion always hides its stored row.
+			const queued = this.#queuedChanges().filter(
+				change => !change.entry || promptMatchesTerms(change.prompt, terms, words),
+			);
+			// Each of these changes can displace its own stored row, so read that many more.
 			const ids = yield* this.#scanMatches(terms, words, safeLimit + queued.length, filter);
 			// The scan read only ids: whole prompts (some megabytes) are fetched for the winners alone.
 			const rows: HistoryRow[] = [];
@@ -939,8 +942,9 @@ END;
 	searchWords(words: WordQuery, limit: number, filter: HistoryFilter = {}): HistoryEntry[] {
 		const safeLimit = this.#normalizeLimit(limit);
 		if (safeLimit === 0) return [];
-		const queued = this.#queuedChanges().filter(change => words.test(change.prompt));
-		// Each matching queued prompt can displace its own stored row, so read that many more.
+		// As in searchSteps(), a deletion always hides its stored row.
+		const queued = this.#queuedChanges().filter(change => !change.entry || words.test(change.prompt));
+		// Each of these changes can displace its own stored row, so read that many more.
 		const rows = this.#ftsRows(words, safeLimit + queued.length, filter);
 		return this.#withQueued(queued, rows, filter, safeLimit);
 	}
