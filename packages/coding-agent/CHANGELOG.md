@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `ask` tool no longer tells the model that preselected answers are submitted when the user is slow to answer. By default it waits, and only `ask.timeout` submits them. ([#24185](https://github.com/can1357/oh-my-pi/pull/24185) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
