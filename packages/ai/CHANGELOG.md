@@ -70,7 +70,7 @@
 
 ### Fixed
 
-- Cursor's native StrReplace edits refuse a Spotlight-shortened read instead of writing its markers back into the file ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Cursor's native StrReplace edits refuse a Spotlight-shortened read instead of writing its markers back into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.9] - 2026-12-22
 
