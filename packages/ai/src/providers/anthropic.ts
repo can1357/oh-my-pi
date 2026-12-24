@@ -5384,6 +5384,14 @@ function normalizeAnthropicStrictSchemaNode(
 
 /** Keywords outside the strict grammar subset (checked on the raw schema: the normalizer spills them). */
 const ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS = ["oneOf", "allOf", "$ref", "patternProperties", "propertyNames"];
+/** Keywords whose object value is keyed by names, which are not keywords. */
+const ANTHROPIC_SCHEMA_NAME_MAP_KEYS = new Set([
+	...SCHEMA_DEFS_KEYS,
+	"properties",
+	"patternProperties",
+	"dependentSchemas",
+	"dependencies",
+]);
 
 function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<object>()): boolean {
 	if (!Array.isArray(schema) && !isRecord(schema)) return false;
@@ -5391,7 +5399,11 @@ function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<o
 	seen.add(schema);
 	if (Array.isArray(schema)) return schema.some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
 	if (ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS.some(keyword => schema[keyword] !== undefined)) return true;
-	return Object.values(schema).some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
+	return Object.entries(schema).some(([key, value]) =>
+		ANTHROPIC_SCHEMA_NAME_MAP_KEYS.has(key) && isRecord(value)
+			? Object.values(value).some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen))
+			: hasAnthropicStrictIncompatibleKeyword(value, seen),
+	);
 }
 
 function convertTools(
