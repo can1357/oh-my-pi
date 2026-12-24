@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced the local embedding worker's memory by about 280 MB at the same speed.
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed

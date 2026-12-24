@@ -169,9 +169,12 @@ function extraSection(value: unknown): Record<string, unknown> | undefined {
 
 /**
  * Session options for one embedding session: a bounded intra-op pool, a single
- * inter-op thread, and no thread spinning. Every value the caller set wins,
- * including inside `extra.session`, so a consumer that tunes onnxruntime itself
- * keeps its own numbers.
+ * inter-op thread, no thread spinning, and no memory patterns. Texts run one at
+ * a time at their own length (`unpadded`), so a pattern planned for one shape is
+ * rarely reused, while its extra block stays allocated: a bge-base session held
+ * about 890 MB with patterns and 610 MB without, at the same speed. Every value
+ * the caller set wins, including inside `extra.session`, so a consumer that
+ * tunes onnxruntime itself keeps its own numbers.
  */
 export function embedSessionOptions(base: OrtSessionOptions, parallelism: number): OrtSessionOptions {
 	const extra = extraSection(base.extra);
@@ -180,6 +183,7 @@ export function embedSessionOptions(base: OrtSessionOptions, parallelism: number
 		...base,
 		intraOpNumThreads: base.intraOpNumThreads ?? Math.max(1, Math.min(EMBED_INTRA_OP_THREAD_CAP, parallelism)),
 		interOpNumThreads: base.interOpNumThreads ?? 1,
+		enableMemPattern: base.enableMemPattern ?? false,
 		extra: {
 			...extra,
 			session: {
