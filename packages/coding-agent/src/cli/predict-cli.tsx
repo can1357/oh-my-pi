@@ -283,11 +283,12 @@ function PredictPage(props: {
 
 /** Run the fullscreen engine comparison until the user quits. */
 export async function runPredictCompare(): Promise<void> {
-	const hint = signal<string | undefined>(undefined);
-	const unsubscribe = onMissingLocalModel(message => hint.set(message));
 	try {
 		await runStandalone({ title: "omp predict" }, screen => {
 			const page = new PredictCompare();
+			const hint = signal<string | undefined>(undefined);
+			// Subscribed after the standalone shell, whose own listener holds hints back until exit.
+			const unsubscribe = onMissingLocalModel(message => hint.set(message));
 			let input: UiNode | undefined;
 			return {
 				view: () => (
@@ -295,10 +296,10 @@ export async function runPredictCompare(): Promise<void> {
 				),
 				focus: root => input ?? root,
 				done: page.done,
+				dispose: unsubscribe,
 			};
 		});
 	} finally {
-		unsubscribe();
 		// The daemon socket and the global broker lease would keep the process alive.
 		closeTextPrediction();
 		await closeDaemonClient();

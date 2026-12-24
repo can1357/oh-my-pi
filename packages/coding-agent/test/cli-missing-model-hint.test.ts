@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { logger, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { aiStage } from "../src/cli/git-tui/ai-stage";
+import { runPredictCompare } from "../src/cli/predict-cli";
+import * as daemonClientModule from "../src/daemon/client";
 import {
 	holdMissingLocalModels,
 	printMissingLocalModels,
@@ -10,6 +13,7 @@ import {
 	resetMissingLocalModelsForTests,
 } from "../src/downloads/missing-model";
 import { tinyModelClient } from "../src/tiny/title-client";
+import { Shell } from "../src/ui/shell/shell";
 import { isolatedCliEnv } from "./helpers/Ucodingagen29";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -84,6 +88,32 @@ it("names no download command in AI staging for a local judge the ONNX backend c
 	expect(error).toContain("qwen3-1.7b");
 	expect(error).not.toContain("omp tiny-models download");
 }, 60_000);
+
+it("shows the download command on the `omp predict` page while it is open", async () => {
+	setAgentDir(path.join(dir, "agent"));
+	spyOn(daemonClientModule, "daemonClient").mockRejectedValue(new Error("no daemon in this test"));
+	const opened = Promise.withResolvers<Shell>();
+	const reported = Promise.withResolvers<void>();
+	spyOn(logger, "warn").mockImplementation(message => {
+		if (message === "Selected local model is not downloaded") reported.resolve();
+	});
+	const term = memoryTerminal({ columns: 160, rows: 40 });
+	const start = Shell.prototype.start;
+	spyOn(Shell.prototype, "start").mockImplementation(async function (this: Shell, options) {
+		await start.call(this, { ...options, native: false, driver: term.options });
+		opened.resolve(this);
+	});
+	const running = runPredictCompare();
+	const shell = await opened.promise;
+	await shell.nextFrame();
+	term.feed("say hel");
+	await reported.promise;
+	await shell.nextFrame();
+	const whileOpen = Bun.stripANSI(term.output.join(""));
+	term.feed("\x03");
+	await running;
+	expect(whileOpen).toContain("omp tiny-models download smollm");
+}, 20_000);
 
 it("keeps hints off the screen while a terminal app owns it", () => {
 	const written: string[] = [];
