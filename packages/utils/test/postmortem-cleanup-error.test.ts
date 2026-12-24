@@ -233,6 +233,14 @@ describe("postmortem expected cleanup errors", () => {
 		["while the UI runs", `logger.info("buffered");`],
 		["after the UI stopped", `logger.info("buffered"); logger.setBackgroundWrites(false);`],
 		["the first one logged, after the UI stopped", `logger.setBackgroundWrites(false); logger.info("buffered");`],
+		[
+			"after the UI stopped, with a cleanup that outlasts the flush timer",
+			`logger.info("buffered"); logger.setBackgroundWrites(false); await Bun.sleep(1_500);`,
+		],
+		[
+			"after the UI stopped, with a full buffer",
+			`logger.setBackgroundWrites(false); for (let i = 0; i < 70; i++) logger.info("x".repeat(1_000));`,
+		],
 	])(
 		"exits although the log cannot take a buffered record, %s",
 		async (_name, source) => {

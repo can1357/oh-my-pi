@@ -3,7 +3,7 @@
  * staging sidebar, and generated or manual commit composer.
  */
 
-import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, postmortem } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { gitHelp as commandHelp } from "../cli/command-help";
 import { runGitTui } from "../cli/git-tui";
@@ -39,5 +39,7 @@ export default class Git extends Command {
 		await Settings.init({ cwd: getProjectDir() });
 		initTheme(themePreferences(settings));
 		await runGitTui({ cwd: flags.dir, revision: args.revision });
+		// A log write that a stuck disk holds up would keep the process alive.
+		await postmortem.quit(Number(process.exitCode ?? 0));
 	}
 }

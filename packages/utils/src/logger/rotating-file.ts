@@ -221,7 +221,7 @@ export class RotatingFileSink {
 		this.#queuedBytes += bytes;
 		const batch = this.#batch;
 		if (flushNow || !batch || this.#queuedBytes >= batch.maxBytes) {
-			this.#writeOut();
+			this.#writeOut(flushNow || !batch);
 		} else if (!this.#writing && this.#flushTimer === undefined) {
 			this.#flushTimer = setTimeout(this.#flushFromTimer, batch.intervalMs);
 			this.#flushTimer.unref();
@@ -230,9 +230,13 @@ export class RotatingFileSink {
 		if (this.#writing && this.#queuedBytes > MAX_WAITING_BYTES / 2) this.#relieve(this.#writing);
 	}
 
-	/** Start writing the queued records, or do it before returning unless in {@link background} mode. */
-	#writeOut(): void {
-		if (!this.#background) {
+	/**
+	 * Start writing the queued records. Outside {@link background} mode it is done before returning, except that a
+	 * sink that was ever in that mode only waits for a record that must be on disk (`now`): a stuck disk must not
+	 * keep the process from its exit.
+	 */
+	#writeOut(now = false): void {
+		if (!this.#background && (now || !this.#boundedFlush)) {
 			this.#flushBlocking();
 			return;
 		}

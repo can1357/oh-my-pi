@@ -2,6 +2,7 @@
  * Inspect and control the omp daemon's units from outside the harness.
  */
 
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { psHelp as commandHelp } from "../cli/command-help";
 import { type PsAction, type PsCommandArgs, runPsCommand } from "../cli/ps-cli";
@@ -72,5 +73,7 @@ export default class Ps extends Command {
 			},
 		};
 		await runPsCommand(cmd);
+		// A log write that a stuck disk holds up would keep the process alive.
+		await postmortem.quit(Number(process.exitCode ?? 0));
 	}
 }

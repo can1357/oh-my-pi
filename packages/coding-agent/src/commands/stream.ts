@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { postmortem } from "@oh-my-pi/pi-utils";
 import { STREAM_TITLE_MAX } from "@oh-my-pi/pi-wire";
 import { CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { streamHelp as commandHelp } from "../cli/command-help";
@@ -58,5 +59,7 @@ export default class Stream extends Command {
 		} finally {
 			credential.close();
 		}
+		// A log write that a stuck disk holds up would keep the process alive.
+		await postmortem.quit(Number(process.exitCode ?? 0));
 	}
 }
