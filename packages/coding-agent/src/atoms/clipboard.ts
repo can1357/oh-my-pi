@@ -3,6 +3,7 @@ import { escapeXmlAttribute, escapeXmlText } from "@oh-my-pi/pi-utils";
 import { parseHtmlFragment, type TurndownNode } from "@oh-my-pi/pi-utils/turndown";
 import { flattenRichText, type RichText, type RichTextNode, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "./format";
+import { ternChatSessionUrl } from "./parse";
 import { stripAtomRefs } from "./transform";
 
 export const OMP_RICHTEXT_MIME = "application/x-omp-richtext";
@@ -50,6 +51,11 @@ function optional<T>(value: unknown, guard: (value: unknown) => value is T): val
 
 function boolean(value: unknown): value is boolean {
 	return typeof value === "boolean";
+}
+
+/** The `session://` URL a `tern://omp` chat link stands for. */
+function ternChatSession(value: unknown): string | undefined {
+	return matches(value, TERN_CHAT_LINK_RE) ? ternChatSessionUrl(value) : undefined;
 }
 
 function matches(value: unknown, re: RegExp): value is string {
@@ -107,12 +113,12 @@ function isNode(value: unknown, depth: number): value is RichTextNode {
 		case "mention":
 			return (
 				keys(value, "type", "url", "category", "label", "fallbackLabel", "agent", "link") &&
-				matches(value.url, MENTION_RE) &&
+				(matches(value.url, MENTION_RE) || ternChatSession(value.url) !== undefined) &&
 				token(value.category) &&
 				inline(value.label) &&
 				optional(value.fallbackLabel, inline) &&
 				(value.agent === undefined || (matches(value.agent, AGENT_RE) && value.url === `agent://${value.agent}`)) &&
-				(value.link === undefined || matches(value.link, TERN_CHAT_LINK_RE))
+				(value.link === undefined || ternChatSession(value.link) === value.url)
 			);
 		default:
 			return false;

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { escapeXmlAttribute } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom } from "@oh-my-pi/pi-wire";
 import {
@@ -24,6 +25,7 @@ import {
 } from "../src/atoms";
 import { buildAtomHovercard } from "../src/ui/transcript/atom-hovercard";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
+import { paintRichTextChips } from "../src/ui/styles/messages/user";
 import { htmlToPaste } from "../src/utils/html-paste";
 
 const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" } as const;
@@ -156,9 +158,23 @@ describe("parser and secret projections", () => {
 			]);
 		});
 
-		it("use the pasted title for a session this machine has no title for", () => {
-			expect(parseTypedRichText(`[ Pasted [WIP] (x)](${link})`)).toEqual([chip("Pasted [WIP] (x)")]);
-			expect(parseTypedRichText(link)).toEqual([chip(id.slice(0, 8))]);
+		it("keep the whole link for the agent, under the pasted title, when this machine has no title for the session", () => {
+			const titled = parseTypedRichText(`[ Pasted [WIP] \\] (x)](${link})`);
+			expect(titled).toMatchObject([{ type: "mention", url: link, label: "Pasted [WIP] ] (x)" }]);
+			expect(richTextToLlmText(titled)).toBe(link);
+			expect(decodeRichTextJson(encodeRichTextClipboard(titled).richtextJson)).toEqual(titled);
+			expect(parseTypedRichText(link)).toMatchObject([{ url: link, label: id.slice(0, 8) }]);
+		});
+
+		it("read the session id from a Windows path", () => {
+			const windows = `tern://omp?session=${encodeURIComponent(`C:\\s\\2026-12-24T07-53-39-622Z_${id}.jsonl`)}`;
+			expect(parseTypedRichText(windows, { mentionHost: known })).toMatchObject([{ url: `session://${id}` }]);
+		});
+
+		it("are refused from the clipboard on a mention of anything but their own session", () => {
+			const mention = { type: "mention", category: "chat", label: "x", link } as const;
+			for (const url of ["session://other", "git://status"])
+				expect(decodeRichTextJson(encodeRichTextClipboard([{ ...mention, url }]).richtextJson)).toBeUndefined();
 		});
 
 		it("stay text when the file name records no session id", () => {
@@ -169,6 +185,10 @@ describe("parser and secret projections", () => {
 		it("open the link on click, copy as session://, and survive a rich copy", () => {
 			const rich = parseTypedRichText(link, { mentionHost: known });
 			expect(richTextToSpans(rich)[0]?.href).toBe(link);
+			const { text, termChips } = richTextToMarkdownView(rich);
+			const theme = loadThemeSync("dark");
+			expect(paintRichTextChips(theme, text, termChips, true)).toContain(`;${link}`);
+			expect(paintRichTextChips(theme, text, termChips, false)).not.toContain(link);
 			expect(richTextToLlmText(rich)).toBe(`session://${id}`);
 			expect(decodeRichTextJson(encodeRichTextClipboard(rich).richtextJson)).toEqual(rich);
 		});

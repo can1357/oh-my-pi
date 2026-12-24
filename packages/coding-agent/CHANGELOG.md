@@ -4,11 +4,12 @@
 
 ### Added
 
-- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title, and the agent gets a `session://` reference it can read.
+- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title. The agent gets a `session://` reference it can read, or the original link when the session isn't on this machine.
 
 ### Fixed
 
 - `session://<id>?turns=…` mentions show the session's title instead of the start of its id.
+- Word completion no longer continues the label of a chip right before the caret.
 
 ## [19.8.14] - 2026-12-24
 

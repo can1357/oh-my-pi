@@ -53,7 +53,7 @@ function mentionAppearance(atom: Extract<RichTextAtom, { type: "mention" }>): { 
 	const color = style?.color ?? "accent";
 	const prelude = mentionedPrelude(atom.url);
 	if (prelude) return { glyph: prelude.symbol, color };
-	if (atom.url.startsWith("session://") && splitCardTitle(atom.label)) return { glyph: "", color };
+	if (/^(?:session|tern):/.test(atom.url) && splitCardTitle(atom.label)) return { glyph: "", color };
 	const kind = /^(?:git:\/\/(diff|branch|commit|tag)(?:\/|$)|(pr|issue):\/\/)/.exec(atom.url);
 	const subkind = kind?.[1] ?? kind?.[2];
 	return { glyph: subkind ? `mention.${subkind}` : (style?.symbol ?? ""), color };
@@ -211,6 +211,8 @@ export interface RichTextTermChip {
 	readonly color: string;
 	readonly pill?: boolean;
 	readonly link?: FileLink;
+	/** The `tern://` chat the chip opens. */
+	readonly uri?: string;
 }
 
 export function richTextToMarkdownView(
@@ -250,6 +252,7 @@ export function richTextToMarkdownView(
 			color: chip.fg ?? chip.style,
 			pill: !chip.fg,
 			link: typeof chip.link === "object" ? chip.link : undefined,
+			uri: typeof chip.link === "string" && chip.link.startsWith("tern:") ? chip.link : undefined,
 		});
 	}
 	return { text, marks, termChips };

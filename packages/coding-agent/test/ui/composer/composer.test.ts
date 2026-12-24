@@ -521,6 +521,24 @@ test("a pasted Tern chat link is a chip at once, with nothing typed after it, an
 	expect(sent).toEqual(["session://01a2a70a-9a26"]);
 });
 
+test("a Tern chat link typed by hand stays text until it ends; the same link pasted is a chip", () => {
+	const link = `tern://omp?session=${encodeURIComponent("/s/2026-12-24T07-53-39-622Z_01a2a70a-9a26.jsonl")}`;
+	const { composer, type } = make({});
+	composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	for (const key of `[Old](${link}&pane=3`) type(key);
+	expect(composer.richText()).toEqual([`[Old](${link}&pane=3`]);
+	type(")");
+	expect(composer.richText()).toMatchObject([{ type: "mention", link: `${link}&pane=3` }]);
+
+	const pasted = make({});
+	pasted.composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	pasted.composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "s", wordCompletionFeedback() {} });
+	sendPaste(pasted.composer.node, pasted.composer.field, link);
+	expect(pasted.composer.richText()).toMatchObject([{ type: "mention", link }]);
+	pasted.type("\t");
+	expect(pasted.composer.richText()).toMatchObject([{ type: "mention", link }]);
+});
+
 describe("the completion popup's items", () => {
 	const items: AutocompleteItem[] = [
 		{
