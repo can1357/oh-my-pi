@@ -21,6 +21,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
+import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { scrollbar } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -125,7 +126,7 @@ function windowColumns(theme: Theme, rows: readonly (ModelRowView | null)[], wid
 	for (const row of rows) {
 		if (!row) continue;
 		ctx = Math.max(ctx, visibleWidth(contextCell(theme, row)));
-		cost = Math.max(cost, visibleWidth(row.cost));
+		cost = Math.max(cost, visibleWidth(styledText(theme, row.cost)));
 		if (mode !== "off") {
 			intelligence = Math.max(intelligence, visibleWidth(intelligenceCell(theme, row)));
 			perf = Math.max(perf, visibleWidth(mode === "full" ? row.perf.full : row.perf.tps));
@@ -166,7 +167,7 @@ function modelRow(
 	if (columns.perf > 0)
 		cells.push(theme.style("dim", padLeft(columns.mode === "full" ? row.perf.full : row.perf.tps, columns.perf)));
 	if (columns.ctx > 0) cells.push(theme.style("dim", padLeft(contextCell(theme, row), columns.ctx)));
-	if (columns.cost > 0) cells.push(theme.style("dim", padLeft(row.cost, columns.cost)));
+	if (columns.cost > 0) cells.push(theme.style("dim", padLeft(styledText(theme, row.cost), columns.cost)));
 	const used = columnsWidth([columns.intelligence, columns.perf, columns.ctx, columns.cost]);
 	const available = Math.max(1, width - used - (cells.length > 0 ? 1 : 0));
 	let title = name;
@@ -183,9 +184,11 @@ function modelRow(
 	let line = cells.length > 0 ? `${left}${gap} ${cells.join("  ")}` : `${left}${gap}`;
 	if (row.overContext) {
 		// Dim the whole row past the cursor: over-context models stay selectable.
-		const plain = Bun.stripANSI(line);
+		// The price ends the line, dim already: left as painted, it keeps its strike.
+		const price = columns.cost > 0 ? cells.at(-1)! : "";
+		const plain = Bun.stripANSI(line.slice(0, line.length - price.length));
 		const lead = Bun.stripANSI(prefix).length;
-		line = `${prefix}${theme.style("dim", plain.slice(lead))}`;
+		line = `${prefix}${theme.style("dim", plain.slice(lead))}${price}`;
 	}
 	return state.hovered ? theme.bg("selectedBg", line) : line;
 }
@@ -194,7 +197,8 @@ function modelRow(
 function detailRows(theme: Theme, detail: DetailView | undefined, width: number): string[] {
 	if (!detail) return ["", ""];
 	const symbols = theme.symbols;
-	const facts = truncate(theme.style("muted", `  ${detail.facts.join(" · ")}`), width, symbols.ellipsis);
+	const line = detail.facts.map(fact => styledText(theme, fact)).join(" · ");
+	const facts = truncate(theme.style("muted", `  ${line}`), width, symbols.ellipsis);
 	if (detail.overContext) {
 		const [session, window] = detail.overContext;
 		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts before the next turn`;
