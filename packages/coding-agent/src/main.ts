@@ -119,6 +119,7 @@ import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
+import { resolveDisabledRoleStartupFallback } from "./session/retry-fallback-chains";
 import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
@@ -1491,8 +1492,10 @@ function applyStartupScopedModels(
 			if (options.model) options.modelFromSettings = true;
 		} else if (cliScope) {
 			// A CLI scope that matched nothing yet names extension/discovery models: defer the choice to
-			// the SDK's post-extension `modelPattern` resolution (#6694, #9220).
+			// the SDK's post-extension `modelPattern` resolution (#6694, #9220). The scope stays closed: a role
+			// in it whose models are all on a disabled provider does not start on the role's fallback chain.
 			options.modelPattern = parsed.models;
+			options.modelPatternDisabledRoleChain = false;
 		}
 	}
 
@@ -1638,11 +1641,20 @@ export async function buildSessionOptions(
 				preferences: modelMatchPreferences,
 			});
 		if (resolved.warning) warn(resolved.warning);
-		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
+		// Deferring a disabled pin to post-extension resolution would let it through (#13079). A role whose every model
+		// is on a disabled provider is deferred only when its fallback chain has an entry on a provider that is not
+		// disabled (it may not be registered yet): the session's deferred selection starts on the first one it can start
+		// and names the disabled provider, or starts with no model and the refusal. Nothing is sent to the disabled
+		// provider.
 		if (resolved.disabledProvider !== undefined) {
-			exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
-		}
-		if ((resolved.configuredPatternIndex ?? 0) > 0) {
+			const fallback = resolved.disabledRole
+				? resolveDisabledRoleStartupFallback(activeSettings, modelRegistry, resolved.disabledRole)
+				: undefined;
+			if (!fallback?.candidates.length) {
+				exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+			}
+			options.modelPattern = selector;
+		} else if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = selector;
 		} else if (resolved.error) {

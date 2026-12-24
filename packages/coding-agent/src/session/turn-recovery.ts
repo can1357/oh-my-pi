@@ -38,7 +38,7 @@ import {
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import { disabledProviderIds, formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -3255,6 +3255,11 @@ export class TurnRecovery {
 			return false;
 		}
 		if (this.isRetryFallbackSelectorSuppressed(originalSelector)) return false;
+		// A primary on a provider the session's settings disable is never restored, checked on the recorded primary's
+		// provider before resolving a replacement model: that resolution could rebind it to another provider's flat id
+		// spelled the same way (`myrouter`'s `litprov/lit-router`). Nothing is sent to that provider until the user
+		// enables it again.
+		if (disabledProviderIds(this.#host.settings).has(originalSelector.provider)) return false;
 
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],

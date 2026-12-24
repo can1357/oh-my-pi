@@ -2427,6 +2427,13 @@ export interface ResolveCliModelResult {
 	 * instead of deferring it to a later resolution pass.
 	 */
 	disabledProvider?: string;
+	/**
+	 * With `disabledProvider`, when the selector is a role: the role, the disabled model it resolves to and the effort
+	 * the matching role pattern asks for, so a caller may serve the role's fallback chain in place of its disabled
+	 * models and record that model as the primary. Kept apart from `configuredPatterns`, which callers read as a reason
+	 * to defer the selector.
+	 */
+	disabledRole?: { role: string; model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel };
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2514,9 +2521,10 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	// Nothing enabled matched. An explicit `--provider` names its target
 	// directly; otherwise re-resolve unfiltered to see what the selector was
 	// aiming at, so the refusal names the provider instead of reading as a typo.
+	const unfiltered = cliProvider ? undefined : resolveCliModelInScope(scoped, scope);
 	const blocked = cliProvider
 		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
-		: resolveCliModelInScope(scoped, scope).model?.provider;
+		: unfiltered?.model?.provider;
 	if (blocked === undefined || !disabled.has(blocked)) return enabled;
 	return {
 		model: undefined,
@@ -2525,6 +2533,28 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		warning: enabled.warning,
 		error: `Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
 		disabledProvider: blocked,
+		...(unfiltered?.configuredRole && unfiltered.model && unfiltered.configuredPatterns?.length
+			? {
+					disabledRole: {
+						role: unfiltered.configuredRole,
+						model: unfiltered.model,
+						// The matched pattern's own effort. The literal-id lookup reads every model, disabled ones
+						// included, so a model id that ends in `:max` stays an id rather than an effort.
+						thinkingLevel: extractExplicitThinkingSelector(
+							unfiltered.configuredPatterns[unfiltered.configuredPatternIndex ?? 0],
+							settings,
+							{
+								isLiteralModelId: (provider, id) =>
+									scope.all.some(
+										model =>
+											model.id === id &&
+											(provider === undefined || model.provider.toLowerCase() === provider.toLowerCase()),
+									),
+							},
+						),
+					},
+				}
+			: {}),
 	};
 }
 

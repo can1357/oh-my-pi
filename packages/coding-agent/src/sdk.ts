@@ -294,6 +294,8 @@ import {
 	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
+	resolveDisabledRoleStartupFallback,
+	resolveRoleStartupFallback,
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
@@ -802,6 +804,12 @@ export interface CreateAgentSessionOptions {
 	modelPatternFallbackRole?: string;
 	/** Validated inherited retry chain for a deferred singleton pattern; empty explicitly disables fallbacks. */
 	modelPatternDefaultFallbackChain?: string[];
+	/**
+	 * Whether a `modelPattern` that names a role whose every model is on a disabled provider may start on that role's
+	 * own fallback chain. On unless `false`: `--models` scope deferral passes `false`, so the scope stays closed, and so
+	 * do task spawns and their revives, which then do not start on the role's chain.
+	 */
+	modelPatternDisabledRoleChain?: boolean;
 	/**
 	 * Called with the model of every main-loop request before it is sent; throw to
 	 * refuse it. Per-call `model` subagents use it so no switch reaches a model the
@@ -3862,8 +3870,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
-			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
+			/** The refusal of a selector every model of which is on a disabled provider, as `resolveCliModel` words it. */
+			let disabledRefusal: string | undefined;
+			type DeferredPattern = {
+				pattern: string;
+				retryFallback: InitialRetryFallbackState | undefined;
+				/** The refusal of the role whose models are all on a disabled provider, which this chain entry serves. */
+				servesDisabled?: string;
+				/**
+				 * The registry's id for the provider a chain entry names: the entry matches only that provider's models,
+				 * so another provider's flat id spelled the same way (`myrouter`'s `litprov/lit-other`) never stands in.
+				 */
+				provider?: string;
+			};
+			const matchDeferredPattern = (entry: DeferredPattern, models: typeof allEnabledModels) =>
+				parseModelPattern(
+					entry.pattern,
+					entry.provider === undefined ? models : models.filter(model => model.provider === entry.provider),
+					matchPreferences,
+				);
+			const expandedModelPatterns = deferredModelPatterns.flatMap<DeferredPattern>(pattern =>
+				pattern.split(",").flatMap<DeferredPattern>(selector => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
@@ -3872,52 +3899,59 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						settings,
 						preferences: matchPreferences,
 					});
+					// Every model the selector names is on a disabled provider. main.ts refuses such a selector at launch
+					// unless it is a role whose chain has an entry on a provider that is not disabled, but one reaches this
+					// point unrefused when its provider registers after the launch (an extension), or when no launch
+					// resolved it (an SDK caller's `modelPattern`, models.yml providers included). `resolveCliModel` has
+					// already tried every match on a provider that is not disabled, so the selector itself names nothing
+					// more to try: read as a plain pattern, a role's bare name would substring-match another provider's id
+					// (`review` in a `…-preview-…` id). For an explicit role selection (`--model <role>`, or an SDK
+					// caller's role), the role's own chain serves in its place: entries on a disabled provider are dropped,
+					// and each entry matches only its own provider's models, so nothing is sent to a disabled provider.
+					// `--models` scope deferral, task spawns and their revives opt out (`modelPatternDisabledRoleChain:
+					// false`), as does a role with no usable entry: the notice below names the provider, and a task falls
+					// back to its parent's model when it has one (`modelPatternParentFallback`).
+					if (resolved.disabledProvider !== undefined) {
+						const refusal = resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
+						disabledRefusal ??= refusal;
+						const fallback =
+							resolved.disabledRole && options.modelPatternDisabledRoleChain !== false
+								? resolveDisabledRoleStartupFallback(settings, modelRegistry, resolved.disabledRole)
+								: undefined;
+						return (
+							fallback?.candidates.map(candidate => ({
+								pattern: candidate.raw,
+								retryFallback: fallback.retryFallback,
+								servesDisabled: refusal,
+								provider: candidate.provider,
+							})) ?? []
+						);
+					}
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-						}> = resolved.configuredPatterns.map(pattern => ({
+						const primaryPatterns: DeferredPattern[] = resolved.configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
 						}));
-						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
-							return primaryPatterns;
-						}
-						const fallbackContext: RetryFallbackResolutionContext = {
-							chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
-								...Object.keys(settings.getModelRoles()),
-								resolved.configuredRole,
-							]),
-							getModelRole: role => settings.getModelRole(role),
-							modelLookup: modelRegistry,
-						};
+						if (!resolved.configuredRole) return primaryPatterns;
 						const originalSelector = resolved.configuredPatterns[0];
 						const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
 						const originalModel =
 							availableOriginal.model ??
 							parseModelPattern(originalSelector, allEnabledModels, matchPreferences).model;
-						const chainKey = resolveRetryFallbackChainKey(
-							fallbackContext,
+						const fallback = resolveRoleStartupFallback(
+							settings,
+							modelRegistry,
+							resolved.configuredRole,
 							originalSelector,
 							originalModel,
-							resolved.configuredRole,
 						);
-						if (!chainKey) return primaryPatterns;
-						const parsedOriginal = parseModelString(originalSelector, {
-							allowMaxSuffix: true,
-							allowAutoAlias: true,
-							isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
-						});
-						const retryFallback: InitialRetryFallbackState = {
-							role: chainKey,
-							originalSelector,
-							originalThinkingLevel: parsedOriginal?.thinkingLevel,
-						};
+						if (!fallback) return primaryPatterns;
 						return [
 							...primaryPatterns,
-							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
-								allowMissingPrimary: true,
-							}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
+							...fallback.candidates.map(candidate => ({
+								pattern: candidate.raw,
+								retryFallback: fallback.retryFallback,
+							})),
 						];
 					}
 					if (resolved.model) {
@@ -3938,15 +3972,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}),
 			);
 			const resolutionModels = expandedModelPatterns.some(
-				({ pattern }) => parseModelPattern(pattern, availableModels, matchPreferences).model,
+				entry => matchDeferredPattern(entry, availableModels).model,
 			)
 				? availableModels
 				: allEnabledModels;
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
-				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
+				const entry = expandedModelPatterns[patternIndex];
+				const { retryFallback, servesDisabled } = entry;
+				const primary = matchDeferredPattern(entry, resolutionModels);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
 				for (
@@ -3954,11 +3989,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					candidateIndex < expandedModelPatterns.length;
 					candidateIndex += 1
 				) {
-					const candidate = parseModelPattern(
-						expandedModelPatterns[candidateIndex].pattern,
-						resolutionModels,
-						matchPreferences,
-					);
+					const candidate = matchDeferredPattern(expandedModelPatterns[candidateIndex], resolutionModels);
 					if (candidate.model && hasModelAuth(candidate.model)) {
 						hasUsageFallbackCandidate = true;
 						break;
@@ -4063,7 +4094,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const seenSelectors = new Set<string>([primarySelector]);
 					const fallbackSelectors: string[] = [];
 					for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
-						const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
+						const fallback = matchDeferredPattern(fallbackEntry, resolutionModels);
 						if (!fallback.model) continue;
 						const fallbackSelector = formatModelSelectorValue(
 							formatModelStringWithRouting(fallback.model),
@@ -4096,12 +4127,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoredSessionThinkingLevel = selectedThinkingLevel;
 				}
 				adoptThinkingForModel(selectedModel);
-				if (usageFallbackReason) {
-					const target = formatModelSelectorValue(
+				const usageFallbackNotice =
+					usageFallbackReason &&
+					`Fallback: ${usageFallbackReason.from} -> ${formatModelSelectorValue(
 						formatModelStringWithRouting(selectedModel),
 						effectiveThinkingLevel,
-					);
-					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
+					)}\n${usageFallbackReason.reason}`;
+				if (servesDisabled && retryFallback) {
+					// The switch is never silent: name the disabled provider first, then the model that started: the
+					// chain entry, under the key `retry.fallbackChains` is written under (a role with none takes
+					// `default`'s), or the parent model when the entry's key could not be read. The usage preflight's
+					// reason follows when it skipped an earlier entry.
+					const started = formatModelStringWithRouting(selectedModel);
+					const configuredKey =
+						cfgRetryFallbackChains.get(settings)[retryFallback.role] === undefined
+							? "default"
+							: retryFallback.role;
+					modelFallbackMessage = authFallbackUsed
+						? `${servesDisabled.replace(/\.$/, "")}. Using parent model ${started}`
+						: `${servesDisabled} Using its fallback "${started}" from retry.fallbackChains["${configuredKey}"].`;
+					if (usageFallbackNotice) modelFallbackMessage = `${modelFallbackMessage}\n${usageFallbackNotice}`;
+				} else if (usageFallbackNotice) {
+					modelFallbackMessage = usageFallbackNotice;
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
@@ -4115,7 +4162,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// hint `resolveCliModel` gives before the selector was deferred here.
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
-				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				// A selector whose models are all on disabled providers names the provider, as main.ts does at launch.
+				modelFallbackMessage = disabledRefusal ?? `Model ${requested} not found${hint ? `.${hint}` : ""}`;
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
 				const parentFallback = options.modelPatternParentFallback
@@ -4126,7 +4174,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
 					void prewarmModelConnection(parentFallback.model);
-					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
+					// The disabled-provider refusal ends its sentence; the not-found message does not.
+					modelFallbackMessage = `${modelFallbackMessage.replace(/\.$/, "")}. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
 				}
 			}
 		}

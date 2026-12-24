@@ -6170,6 +6170,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						model || modelOverride === undefined ? undefined : subagentRetryFallbackRole(id),
 					modelPatternDefaultFallbackChain:
 						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
+					// A role the task names (`review` or `@review`) whose models are all on a disabled provider does not start
+					// on the role's chain, which serves only an explicit role selection; the task runs on its parent's model,
+					// as on main. Also as on main, a bare name this executor already resolved to another model by substring
+					// runs on that model. A warm revive inherits this with the rest of the spawn's options.
+					modelPatternDisabledRoleChain: false,
 					thinkingLevel: effectiveThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
