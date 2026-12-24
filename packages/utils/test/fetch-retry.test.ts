@@ -111,6 +111,9 @@ const offset = { naiveResetTimezoneOffset: "+08:00" };
 
 it.each([
 	["Your limit will reset in 13 minutes", 13 * minute],
+	["Your limit will reset in 20 seconds (at 04:45 UTC)", 20_000],
+	["try again in 1 second", 1_000],
+	["try again in 20 seconds", 20_000],
 	["429 5-hour usage limit reached. Resets in 45min.", 45 * minute],
 	["429 5-hour usage limit reached. Resets in 2hr 15min.", 2 * hour + 15 * minute],
 	["429 usage limit reached. Resets in 2h15m.", 2 * hour + 15 * minute],

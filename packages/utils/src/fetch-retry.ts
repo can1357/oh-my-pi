@@ -12,12 +12,12 @@ const RETRY_DELAY_FIELD_PATTERN = /"retryDelay":\s*"([0-9.]+)(ms|s)"/i;
 // "try again in 250ms" / "try again in 12s" / "try again in 12sec" /
 // "try again in 5 min" / "try again in ~158 min." / "try again in 2h" /
 // "try again in 90 minutes" / "try again in 1 hour"
-const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h)\b/i;
+const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|sec(?:onds?)?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i;
 // "Your limit will reset in 13 minutes" / "reset in 13 minutes" / "will reset in 2h"
 // OpenCode Go quota errors use "Resets in …" with day units and compound
 // remainders ("Resets in 3 days", "Resets in 2hr 15min", "Resets in 45min").
 const WILL_RESET_IN_PATTERN =
-	/(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i;
+	/(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|sec(?:onds?)?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i;
 // Compound hours-and-minutes remainder: OpenCode Go "Resets in 2hr 15min",
 // Devin "Your limit will reset in 9 hours 45 minutes" / "1 hour 1 minute".
 const RESET_IN_HR_MIN_PATTERN =
@@ -319,6 +319,8 @@ function unitToMs(unit: string): number | undefined {
 			return 1;
 		case "s":
 		case "sec":
+		case "second":
+		case "seconds":
 			return 1000;
 		case "m":
 		case "min":
