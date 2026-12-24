@@ -37,6 +37,8 @@
 	);
 	background-size: calc(200% + 2 * var(--wl-pad)) 100%;
 	background-clip: text;
+	/* The glyphs show the gradient under them; `color` stays the icons' resting color. */
+	-webkit-text-fill-color: transparent;
 	animation: omp-working-sweep 2s linear infinite;
 }
 .omp-working-label.kitt > .line {
