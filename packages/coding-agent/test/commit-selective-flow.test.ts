@@ -941,10 +941,32 @@ describe("selective commit flow", () => {
 		const draft = await repo.draft();
 		expect(draft.unreviewedRewrites()).toEqual(["lib.rs"]);
 		await expect(repo.commit(draft, "feat: a")).rejects.toThrow(
-			/Refusing to commit: lib\.rs hold rewrites of in-scope lines.*show\("lib\.rs"\).*allowReview/,
+			/Refusing to commit: lib\.rs \(rewritten by .*\) hold rewrites of in-scope lines.*show\("lib\.rs"\).*allowReview/,
 		);
 		// An explicitly allowed partial commit goes through, leaving the rewrites unrecorded.
 		await repo.commit(draft, { subject: "feat: partial", allowReview: true });
+		expect(await repo.git("show", "HEAD:own.ts")).toBe("export const own = true;\n");
+		expect(await repo.git("status", "--porcelain")).toBe(" M lib.rs\n");
+	});
+
+	it("commits an explicitly excluded path's rewrite refusal away via only()", async () => {
+		const repo = await emptyRepo();
+		const head = "fn a() {}\n\nfn keep() {}\n\nfn user() {}\n";
+		await repo.seed({ "lib.rs": head });
+		await repo.write("Main", undefined, "own.ts", "export const own = true;\n");
+		const edited = head.replace("fn a() {}", "fn a() { let  x=1; }");
+		await repo.write("Main", undefined, "lib.rs", edited);
+		const formatted = edited.replace("fn a() { let  x=1; }", "fn a() {\n    let x = 1;\n}");
+		await Bun.write(repo.at("lib.rs"), formatted);
+		await repo.journal.flush();
+
+		const draft = await repo.draft();
+		expect(draft.unreviewedRewrites()).toEqual(["lib.rs"]);
+		// The documented split workflow: keep own.ts, leave lib.rs (and its held rewrites) out on purpose.
+		draft.take({ path: "own.ts" });
+		draft.only(["own.ts"]);
+		expect(draft.unreviewedRewrites()).toEqual([]);
+		await repo.commit(draft, "feat: own");
 		expect(await repo.git("show", "HEAD:own.ts")).toBe("export const own = true;\n");
 		expect(await repo.git("status", "--porcelain")).toBe(" M lib.rs\n");
 	});
