@@ -865,6 +865,17 @@ export class InputController {
 			this.handleCopyPrompt();
 			return true;
 		}
+		if (
+			km.matches(key, "app.message.hardSteer") &&
+			this.ctx.session.isStreaming &&
+			cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+			!this.ctx.focusedAgentId &&
+			!this.ctx.isBtwFocused &&
+			this.ctx.tangentFocus === undefined
+		) {
+			this.ctx.composer.submit("steer");
+			return true;
+		}
 		// Custom bindings keep precedence over retry so the default Alt+R does not steal them.
 		const custom = this.#customKeyHandler(key);
 		if (custom) {
@@ -1635,7 +1646,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+		const submit = async (raw: string, document: readonly RichTextPart[], target?: "steer") => {
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			const submittedAudios = [...this.ctx.composer.pendingAudios];
@@ -1745,7 +1756,7 @@ export class InputController {
 			// abort the active turn and let the post-unwind drain deliver the
 			// agent-core queue.
 			if (!text && !hasPendingImages && !richText?.length && this.ctx.session.isStreaming) {
-				if (this.ctx.session.hasInterruptibleInput) {
+				if (!target && this.ctx.session.hasInterruptibleInput) {
 					const aborting = this.ctx.session.abort({
 						reason: USER_INTERRUPT_LABEL,
 						deliverQueuedMessages: true,
@@ -2011,6 +2022,7 @@ export class InputController {
 				// still being set up has no start time yet.
 				const now = Date.now();
 				if (
+					!target &&
 					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
 					!this.ctx.approvalOwnsComposer &&
 					!this.ctx.isAskWaiting &&
@@ -2098,10 +2110,21 @@ export class InputController {
 			}
 			this.ctx.composer.addToHistory(text, richText);
 		};
-		// A queued `/compact` waits for Enter input taken before it to reach the session (skill
-		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
-		// settles when this submission's dispatch ends.
-		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
+		// A queued `/compact` waits for earlier composer input to finish dispatching.
+		this.ctx.composer.onSubmit = async (text, richText, target) => {
+			const done = Promise.withResolvers<void>();
+			this.#submissionDispatches.add(done.promise);
+			try {
+				await submit(text, richText, target);
+			} catch (error) {
+				logger.error("Interactive submission failed", { err: error });
+				this.#restoreResetSubmission(richText);
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			} finally {
+				this.#submissionDispatches.delete(done.promise);
+				done.resolve();
+			}
+		};
 	}
 
 	/**
@@ -3116,27 +3139,6 @@ export class InputController {
 	 */
 	async waitForSubmissionDispatches(): Promise<void> {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
-	}
-
-	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
-	async #trackSubmission(
-		text: string,
-		richText: readonly RichTextPart[],
-		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
-	): Promise<void> {
-		const done = Promise.withResolvers<void>();
-		this.#submissionDispatches.add(done.promise);
-		try {
-			await dispatch(text, richText);
-		} catch (error) {
-			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
-			logger.error("Interactive submission failed", { err: error });
-			this.#restoreResetSubmission(richText ?? text);
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
-		} finally {
-			this.#submissionDispatches.delete(done.promise);
-			done.resolve();
-		}
 	}
 
 	/**
