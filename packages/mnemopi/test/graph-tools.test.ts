@@ -118,6 +118,16 @@ describe("EpisodicGraph gist participants", () => {
 		expect(graph.findGistsByParticipant("Bob")).toHaveLength(1);
 	});
 
+	it("openers after line-start markers do not crowd out a later name", () => {
+		using db = openDatabase(":memory:");
+		const graph = new EpisodicGraph({ db });
+		const gist = graph.extractGist(
+			"[role: user] The build\n- It passed\n## To verify\n> We shipped\nGot it, Dana ok",
+			"mem_markers",
+		);
+		expect(gist.participants).toContain("Dana");
+	});
+
 	it.each([
 		"Wait… The one I met was Bob.",
 		'He said "Stop." The one I met was Bob.',
