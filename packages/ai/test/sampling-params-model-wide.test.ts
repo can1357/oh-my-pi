@@ -64,27 +64,25 @@ describe("sampling params are gated by model, on every provider", () => {
 		expect(inference.topP).toBe(0.9);
 	});
 
-	test("Copilot mai-code-2-flash side requests omit sampling but keep reasoning effort", async () => {
-		const payload = await captureSimple(bundled("github-copilot", "mai-code-2-flash"), context, {
-			...sampling,
-			disableReasoning: true,
-			maxTokens: 1024,
-		}).then(wire);
-		expect(payload).toMatchObject({ reasoning: { effort: "low" }, max_output_tokens: 1024 });
-		expect(payload).not.toHaveProperty("temperature");
-		expect(payload).not.toHaveProperty("top_p");
-	});
-
-	test("Copilot mai-code-2 side requests omit sampling but keep reasoning effort", async () => {
-		const payload = await captureSimple(bundled("github-copilot", "mai-code-2"), context, {
-			...sampling,
-			disableReasoning: true,
-			maxTokens: 1024,
-		}).then(wire);
-		expect(payload).toMatchObject({ reasoning: { effort: "low" }, max_output_tokens: 1024 });
-		expect(payload).not.toHaveProperty("temperature");
-		expect(payload).not.toHaveProperty("top_p");
-	});
+	// testModel() runs buildModel(), so these exercise the compat rule itself rather than
+	// prebuilt bundled metadata that could silently stop matching discovered Copilot models.
+	test.each(["mai-code-2", "mai-code-2-flash"])(
+		"Copilot %s side requests omit sampling but keep reasoning effort",
+		async id => {
+			const payload = await captureSimple(
+				testModel({ id, api: "openai-responses", provider: "github-copilot", reasoning: true }),
+				context,
+				{
+					...sampling,
+					disableReasoning: true,
+					maxTokens: 1024,
+				},
+			).then(wire);
+			expect(payload).toMatchObject({ reasoning: { effort: "low" }, max_output_tokens: 1024 });
+			expect(payload).not.toHaveProperty("temperature");
+			expect(payload).not.toHaveProperty("top_p");
+		},
+	);
 
 	test("OpenRouter Claude Opus 5.5 omits all sampling overrides", async () => {
 		const payload = await simplePayload(bundled("openrouter", "anthropic/claude-opus-5.5"));
