@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgProvidersTinyModelDtype, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import { resetMissingLocalModelsForTests } from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
@@ -19,6 +20,7 @@ const ONLINE = "nemotron-streaming-en-0.6b";
 const DICTATION_MODELS = (["whisper-base", "whisper-large-v3-turbo", ONLINE] as const).map(id =>
 	getBundledModel("local", id),
 );
+const CLOUD = getBundledModel("openai", "whisper-1");
 const registry: STTControllerDependencies["registry"] = {
 	getError: () => undefined,
 	getAvailable: () => DICTATION_MODELS,
@@ -276,8 +278,8 @@ describe("STTController preflight", () => {
 	});
 
 	it("re-runs preflight only when the role model changes", async () => {
-		const cached = vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		warmup();
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		const { load } = warmup();
 		const { target, toggle } = setup();
 		await toggle();
 		expect(target.state).toBe("recording");
@@ -288,8 +290,72 @@ describe("STTController preflight", () => {
 			await toggle();
 			expect(target.state).toBe("recording");
 		}
-		expect(cached.mock.calls.map(([model]) => model)).toEqual(["whisper-base", "whisper-large-v3-turbo"]);
+		expect(load.mock.calls.map(([model]) => model)).toEqual(["whisper-base", "whisper-large-v3-turbo"]);
 		expect(asrClient.sttClient.startStream).toHaveBeenLastCalledWith("whisper-large-v3-turbo", expect.anything());
+	});
+
+	describe("after a first dictation with the model on disk", () => {
+		let tmp = "";
+
+		beforeEach(async () => {
+			resetMissingLocalModelsForTests();
+			tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stt-session-"));
+			setAgentDir(tmp);
+			const cache = getTinyModelsCacheDir();
+			for (const file of WHISPER_BASE_FILES) await touch(path.join(cache, WHISPER_BASE_REPO, file));
+			await touch(path.join(cache, "istupakov/silero-vad-onnx/silero_vad.onnx"));
+			vi.spyOn(downloader, "loadSttModel").mockResolvedValue();
+		});
+
+		afterEach(() => removeWithRetries(tmp));
+
+		const losses = [
+			{ loss: "the precision setting changes", lose: async () => cfgProvidersTinyModelDtype.set(settings, "fp16") },
+			{ loss: "the model cache is cleared", lose: () => removeWithRetries(getTinyModelsCacheDir()) },
+		];
+
+		it.each(losses)("records with the configured fallback once $loss", async ({ lose }) => {
+			cfgRetryFallbackChains.set(settings, { dictation: [`${CLOUD.provider}/${CLOUD.id}`] });
+			const models = [...DICTATION_MODELS, CLOUD];
+			const { target, toggle, capture } = setup({ ...registry, getAvailable: () => models, getAll: () => models });
+			await toggle();
+			await toggle();
+			expect(asrClient.sttClient.startStream).toHaveBeenCalledTimes(1);
+
+			await lose();
+			await toggle();
+			expect(target.state).toBe("recording");
+			expect(capture).toHaveBeenCalledTimes(2);
+			// The local worker would refuse the model and lose the recording.
+			expect(asrClient.sttClient.startStream).toHaveBeenCalledTimes(1);
+		});
+
+		it.each(losses)("keeps the microphone closed without a fallback once $loss", async ({ lose }) => {
+			const { target, toggle, capture, notifications } = setup();
+			await toggle();
+			await toggle();
+
+			await lose();
+			await toggle();
+			expect(target.state).toBe("idle");
+			expect(capture).toHaveBeenCalledTimes(1);
+			expect(notifications.showWarning).toHaveBeenCalledWith(expect.stringContaining("omp setup speech"));
+		});
+
+		it("loads the model again after the worker refused it during a recording", async () => {
+			const { target, toggle, notifications } = setup();
+			vi.spyOn(asrClient.sttClient, "startStream").mockReturnValueOnce({
+				pushAudio: vi.fn(),
+				stop: vi.fn().mockRejectedValue(new Error("Fast is not downloaded.")),
+				cancel: vi.fn(),
+			});
+			await toggle();
+			await toggle();
+			expect(notifications.showWarning).toHaveBeenCalledWith("Fast is not downloaded.");
+			await toggle();
+			expect(target.state).toBe("recording");
+			expect(downloader.loadSttModel).toHaveBeenCalledTimes(2);
+		});
 	});
 
 	it("falls back to the built-in default when the dictation chain is empty", async () => {

@@ -85,8 +85,8 @@ const DEFAULT_SERVICES: ShellSpeechServices = {
 };
 
 type SpeechBackend =
-	| { kind: "local"; modelKey: string }
 	/** `explicit`: the user configured this model, it is not a built-in default of the speech role. */
+	| { kind: "local"; modelKey: string; explicit: boolean }
 	| { kind: "cloud"; model: Model; registry: ModelRegistry; explicit: boolean };
 
 interface PcmChunk {
@@ -163,7 +163,7 @@ export class ShellSpeechHost {
 			for (const { model, explicit } of resolveSpeechCandidates(settings, modelRegistry, false)) {
 				if (offline && model.provider !== sessionProvider) continue;
 				if (model.api === "local-inference") {
-					if (isTtsLocalModelKey(model.id)) backends.push({ kind: "local", modelKey: model.id });
+					if (isTtsLocalModelKey(model.id)) backends.push({ kind: "local", modelKey: model.id, explicit });
 				} else if (isSpeechApi(model.api) && speechModelSupportsFormat(model, "wav")) {
 					backends.push({ kind: "cloud", model, registry: modelRegistry, explicit });
 				}
@@ -171,7 +171,7 @@ export class ShellSpeechHost {
 		}
 		// Like the vocalizer: the bundled local model when the role resolves nothing.
 		if (backends.length === 0 && (!offline || sessionProvider === "local")) {
-			backends.push({ kind: "local", modelKey: TTS_LOCAL_MODELS[0].key });
+			backends.push({ kind: "local", modelKey: TTS_LOCAL_MODELS[0].key, explicit: false });
 		}
 		return backends;
 	}
@@ -185,8 +185,8 @@ export class ShellSpeechHost {
 	/**
 	 * `candidates` without local models that are not downloaded: the next configured candidate, or the
 	 * system synthesizer, speaks instead. A missing local model never hands the text to a cloud default
-	 * the user did not configure. A user who chose speech is told how to download the model; a `required`
-	 * request with nothing left gets that text as its error.
+	 * the user did not configure. A user who chose speech is told how to download the model, unless it is
+	 * a default behind a usable one; a `required` request with nothing left gets that text as its error.
 	 */
 	async #installed(candidates: SpeechBackend[], required: boolean): Promise<SpeechBackend[]> {
 		const installed: SpeechBackend[] = [];
@@ -198,7 +198,8 @@ export class ShellSpeechHost {
 			}
 			localMissing = true;
 			const spec = getTtsLocalModelSpec(backend.modelKey);
-			if (spec && !required && this.#userSetUp()) reportMissingLocalModel(missingTtsModel(spec));
+			const wanted = backend.explicit || installed.length === 0;
+			if (spec && wanted && !required && this.#userSetUp()) reportMissingLocalModel(missingTtsModel(spec));
 		}
 		return localMissing ? installed.filter(backend => backend.kind === "local" || backend.explicit) : installed;
 	}

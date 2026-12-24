@@ -223,12 +223,13 @@ export class STTController {
 		modelKey: SttModelKey,
 		signal: AbortSignal,
 	): Promise<SttModelKey | null | undefined> {
-		// Keyed on the resolved role model rather than a one-shot flag: changing
-		// modelRoles.dictation mid-session re-runs preflight for the new model.
-		if (this.#resolvedModelKey === modelKey) return modelKey;
 		try {
 			const spec = resolveSttModelSpec(modelKey);
+			// Checked on every start: files can go, and a precision change needs other ones.
 			if (!(await isSttModelCached(modelKey))) return undefined;
+			// Keyed on the resolved role model rather than a one-shot flag: changing
+			// modelRoles.dictation mid-session loads the new model.
+			if (this.#resolvedModelKey === modelKey) return modelKey;
 			// Native streaming needs a ready recognizer before the microphone opens;
 			// otherwise the first words queue behind a cold model load. Buffered
 			// models can still warm in the background while recording.
@@ -641,7 +642,12 @@ export class STTController {
 		await this.#settleTranscript(
 			options,
 			"live",
-			() => stream.stop(),
+			() =>
+				stream.stop().catch(error => {
+					// The worker may have refused the model: the next start loads it again.
+					this.#resolvedModelKey = null;
+					throw error;
+				}),
 			() => this.#cleanupStream(),
 		);
 	}

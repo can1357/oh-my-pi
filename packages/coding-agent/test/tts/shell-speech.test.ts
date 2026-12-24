@@ -120,9 +120,13 @@ function createHost(session: ShellSpeechSession): { host: ShellSpeechHost; servi
 }
 
 /** A host over settings pinning the speech role to `role` then `chain`, with `provider`'s key stored. */
-async function cloudHost(provider: string, role: string, chain: string[] = []) {
+/** `chain` null leaves the fallback chain unset, so the built-in speech defaults follow `role`. */
+async function cloudHost(provider: string, role: string, chain: string[] | null = []) {
 	await authStorage.credentials.set(provider, [{ type: "api_key", key: `${provider}-test-key` }]);
-	const settings = Settings.isolated({ modelRoles: { speech: role }, "retry.fallbackChains": { speech: chain } });
+	const settings = Settings.isolated({
+		modelRoles: { speech: role },
+		...(chain && { "retry.fallbackChains": { speech: chain } }),
+	});
 	return createHost({
 		settings,
 		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
@@ -208,6 +212,40 @@ describe("say through the session's speech setup", () => {
 
 		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: true });
 		expect(services.cloud.map(call => call.model.id)).toEqual([xai.id]);
+	});
+
+	test.each<{ order: string; role: string; chain: string[] | null; hinted: boolean }>([
+		{ order: "a working cloud model and no fallback", role: `${xai.provider}/${xai.id}`, chain: null, hinted: false },
+		{
+			order: "a cloud model and a local fallback the user configured",
+			role: `${xai.provider}/${xai.id}`,
+			chain: ["local/phonon-31m"],
+			hinted: true,
+		},
+		{
+			order: "a missing local model and a cloud fallback",
+			role: "local/phonon-31m",
+			chain: [`${xai.provider}/${xai.id}`],
+			hinted: true,
+		},
+	])("names a missing local model only if the user chose or needs it: $order", async ({ role, chain, hinted }) => {
+		resetMissingLocalModelsForTests();
+		const hints: string[] = [];
+		const unsubscribe = onMissingLocalModel(message => hints.push(message));
+		try {
+			const { host, services } = await cloudHost("xai", role, chain);
+			services.cached = false;
+			services.cloudAnswer = () => ({
+				audio: encodeWav(new Float32Array([0, 0.5]), 16_000),
+				mimeType: "audio/wav",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } as SpeechResult["usage"],
+			});
+			expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: true });
+			expect(services.cloud.map(call => call.model.id)).toEqual([xai.id]);
+			expect(hints).toEqual(hinted ? [expect.stringContaining("omp setup speech")] : []);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	test("maps the say voice and words-per-minute rate onto the local model", async () => {
