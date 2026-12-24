@@ -4,13 +4,13 @@ import {
 	type AgentToolUpdateCallback,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
-import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { type ImageContent, type ToolCall, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
 import { parseMCPProgress } from "../../tools/mcp-progress";
-import { ToolError } from "../../tools/tool-errors";
+import { ToolAbortError, ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 import { type EvalPreludeCallInfo, findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
@@ -365,15 +365,19 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	if (name === EVAL_MCP_BRIDGE_NAME) {
 		return await runEvalMcpCall(args, options);
 	}
-	const call = await runSessionTool(getTool(options.session, name), args, options);
+	const call = await runSessionTool(resolveSessionTool(options, name, args), args, options);
 	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
 }
 
 /** An MCP eval namespace method (`github.search(…)`): the tool's own call, mapped by `mcpNamespaceValue`. */
 async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promise<MCPNamespaceValue> {
 	const request = parseMCPNamespaceCall(args);
-	const tool = getTool(options.session, request.tool);
-	if (!isEvalNamespaceTool(tool)) throw new ToolError(`${request.label} is not an MCP namespace method`);
+	const tool = resolveSessionTool(options, request.tool, request.args);
+	if (!isEvalNamespaceTool(tool)) {
+		const message = `${request.label} is not an MCP namespace method`;
+		recordRefusedCall(options, request.tool, request.args, message, false);
+		throw new ToolError(message);
+	}
 	const { result } = await runSessionTool(tool, request.args, options);
 	try {
 		const value = await mcpNamespaceValue(request.label, result, options.session.localProtocolOptions ?? {});
@@ -381,6 +385,88 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
 		return value;
 	} catch (error) {
 		options.emitStatus?.({ op: request.label, error: error instanceof Error ? error.message : String(error) });
+		throw error;
+	}
+}
+
+/**
+ * Counts a call a cell made through the bridge in the session's tool-call loop guard, as the model's own call would
+ * count. The guard reads the JSON a model sends, so the script's values go in as that JSON.
+ */
+export function recordCellToolCall(
+	options: ToolBridgeOptions,
+	id: string,
+	name: string,
+	args: unknown,
+	result: AgentToolResult | undefined,
+	unresolved = false,
+): void {
+	options.session.recordCellToolCall?.(
+		{ type: "toolCall", id, name, arguments: wireArguments(args) },
+		result,
+		options.parentToolCallId !== undefined,
+		unresolved,
+	);
+}
+
+/**
+ * The arguments as the model's JSON would carry them: a BigInt becomes its decimal string. An object seen again (a
+ * cycle, or one shared between keys) is marked where it recurs rather than walked, so the other keys still fingerprint
+ * the call. Recording runs after the
+ * call succeeded and must not turn that success into an error, so any value that still fails to serialize is recorded
+ * as its type tag.
+ */
+function wireArguments(args: unknown): ToolCall["arguments"] {
+	const seen = new WeakSet<object>();
+	try {
+		return JSON.parse(
+			JSON.stringify(args ?? null, (_key, value: unknown) => {
+				if (typeof value === "bigint") return value.toString();
+				if (typeof value === "object" && value !== null) {
+					if (seen.has(value)) return "[Circular]";
+					seen.add(value);
+				}
+				return value;
+			}),
+		);
+	} catch {
+		// `Object.prototype.toString` runs no user code and works on an object with no prototype, where `String` throws.
+		return { value: Object.prototype.toString.call(args) };
+	}
+}
+
+/** The result the loop guard sees for a call that threw. */
+function failedCallResult(message: string): AgentToolResult {
+	return { content: [{ type: "text", text: message }], isError: true };
+}
+
+/**
+ * The returned result as the loop guard sees it: a failure only when the tool reports one and it is not a shell
+ * command's exit status, which is data (`test -f`, `grep -q`). The cell's own result is left as is.
+ */
+function loopGuardResult(result: AgentToolResult): AgentToolResult {
+	const isError =
+		toolResultHasError(result) && !(isRecord(result.details) && typeof result.details.exitCode === "number");
+	return isError === (result.isError === true) ? result : { ...result, isError };
+}
+
+/** Records a call that never reached its tool: the name resolved to nothing, or the tool refused the bridge. */
+function recordRefusedCall(
+	options: ToolBridgeOptions,
+	name: string,
+	args: unknown,
+	message: string,
+	unresolved: boolean,
+): void {
+	recordCellToolCall(options, `js-${name}-${crypto.randomUUID()}`, name, args, failedCallResult(message), unresolved);
+}
+
+/** The session tool a cell named; a name that resolves to nothing is still a call the loop guard counts. */
+function resolveSessionTool(options: ToolBridgeOptions, name: string, args: unknown): AgentTool {
+	try {
+		return getTool(options.session, name);
+	} catch (error) {
+		recordRefusedCall(options, name, args, error instanceof Error ? error.message : String(error), true);
 		throw error;
 	}
 }
@@ -398,7 +484,9 @@ async function runSessionTool(
 	// Wire aliases share every guard, status and bookkeeping path with the canonical tool.
 	const name = tool.name;
 	if (!isEvalBridgeToolCallable(tool)) {
-		throw new ToolError(`\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`);
+		const message = `\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`;
+		recordRefusedCall(options, name, args, message, false);
+		throw new ToolError(message);
 	}
 	// FREEFORM tools (e.g. `edit`) take their raw text as `{ input }`, as providers deliver it.
 	if (typeof args === "string" && tool.customFormat) args = { input: args };
@@ -419,10 +507,11 @@ async function runSessionTool(
 			"payload",
 		);
 	} catch (error) {
-		options.emitStatus?.({
-			op: name,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		const message = error instanceof Error ? error.message : String(error);
+		// The echoed arguments would make every varying id a different failure.
+		const failure = failedCallResult(message.split("\n\nReceived arguments:", 1)[0]!);
+		recordCellToolCall(options, toolCallId, name, validationArgs, failure);
+		options.emitStatus?.({ op: name, error: message });
 		throw error;
 	}
 	let settled = false;
@@ -435,12 +524,13 @@ async function runSessionTool(
 					if (progress) options.emitStatus?.({ op: "mcp_progress", id: toolCallId, tool: name, ...progress });
 				}
 			: undefined;
+	let result: AgentToolResult;
 	try {
 		// An omp session tool bounds its own work (bash/task/wait carry timeouts), so it pauses the cell's
 		// runtime-work watchdog instead of letting a slow call kill the VM; an external MCP server may never
 		// answer, so its calls stay charged to the cell. The turn's signal reaches both. Without a status
 		// sink the pause wrapper is a no-op.
-		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
+		result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
 				const context = options.session.getToolContext?.();
@@ -462,12 +552,16 @@ async function runSessionTool(
 			const phases = committedTodoPhases(result);
 			if (phases) options.session.commitTodoPhases?.(phases);
 		}
-		return { name, args: validatedArgs, result };
 	} catch (error) {
-		options.emitStatus?.({
-			op: name,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		const message = error instanceof Error ? error.message : String(error);
+		// An interrupted call is no failure of the call: an aborted parallel cell must not look like a loop.
+		if (!options.signal?.aborted && !(error instanceof ToolAbortError)) {
+			recordCellToolCall(options, toolCallId, name, validatedArgs, failedCallResult(message));
+		}
+		options.emitStatus?.({ op: name, error: message });
 		throw error;
 	}
+	// Recorded once, outside the try: a failure to record must not record the same call again as a failure.
+	recordCellToolCall(options, toolCallId, name, validatedArgs, loopGuardResult(result));
+	return { name, args: validatedArgs, result };
 }

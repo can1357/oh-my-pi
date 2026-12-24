@@ -2,9 +2,11 @@ import {
 	type Agent,
 	type AgentEvent,
 	type AgentMessage,
+	type AgentToolResult,
 	type AgentTurnEndContext,
 	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
+import type { ToolCall } from "@oh-my-pi/pi-ai";
 import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
@@ -187,42 +189,158 @@ export class StreamingEditGuard {
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
 	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
+	/**
+	 * The calls the cells made, across turns: a loop of cell calls spread over several turns is one loop.
+	 * Its settings are read at each call, so a change made mid-turn applies to the next call.
+	 */
+	readonly #cellCallLoopGuard = new SettingsToolCallLoopGuard();
+	/** Whether a model turn is running, between `startTurn` and `recordTurn`. */
+	#turnActive = false;
+	/** A cell-call repetition found while a turn runs; redirected when that turn ends. */
+	#cellCallDetection: RepeatedToolCallDetection | undefined;
+	/** A redirect built between turns of a live run, not yet delivered to it nor persisted. */
+	#pendingCellRedirect: CustomMessage | undefined;
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
 	}
 
+	/** Marks a model turn as running; a repetition left queued by an earlier turn that never recorded is dropped. */
+	startTurn(): void {
+		this.#turnActive = true;
+		this.#cellCallDetection = undefined;
+	}
+
+	/**
+	 * Marks the turn as over. Called on `turn_end`, which an aborted or errored turn reaches without `recordTurn`.
+	 */
+	endTurn(): void {
+		this.#turnActive = false;
+	}
+
 	/** Records a completed turn and injects a redirect when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
-		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
+		this.#turnActive = false;
+		const cellDetection = this.#cellCallDetection;
+		this.#cellCallDetection = undefined;
+		// A final answer ends the run, and with it the streak of its cells' calls.
+		const message = context?.message;
+		if (message?.role === "assistant" && !message.content.some(part => part.type === "toolCall")) {
+			this.resetCellCalls();
+		}
+		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context) ?? cellDetection;
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
+	/** Starts the streak of cell calls afresh, for a new run or a new user message. */
+	resetCellCalls(): void {
+		this.#cellCallLoopGuard.reset();
+	}
+
+	/** Drops everything the cells' calls left behind, so none of it reaches another session. */
+	dropCellCalls(): void {
+		this.#cellCallDetection = undefined;
+		this.#pendingCellRedirect = undefined;
+		this.resetCellCalls();
+	}
+
+	/** Hands the pending redirect to the running request, whose `message_end` persists it. */
+	takePendingCellRedirect(): CustomMessage | null {
+		const redirectMessage = this.#pendingCellRedirect ?? null;
+		this.#pendingCellRedirect = undefined;
+		return redirectMessage;
+	}
+
+	/** Records a redirect the run ended without taking. */
+	flushPendingCellRedirect(): void {
+		const redirectMessage = this.takePendingCellRedirect();
+		if (!redirectMessage) return;
+		this.#host.agent.appendMessage(redirectMessage);
+		this.#persistRedirect(redirectMessage);
+	}
+
+	/**
+	 * Counts a tool call a cell made through the eval bridge, as the model's own call would count. Only a cell the model
+	 * started is counted, even when it makes calls after its turn ended; a user `$` command is not, including one run
+	 * while a turn streams. A repetition found during a turn is redirected when the turn ends; one found between turns of
+	 * a live run is delivered to its next request, and one found while idle is recorded at once. The redirect carries
+	 * none of the call's data, which the cell may never have printed. `unresolved`: the call named no tool.
+	 */
+	recordCellCall(
+		call: ToolCall,
+		result: AgentToolResult | undefined,
+		modelStarted: boolean,
+		unresolved: boolean,
+	): void {
+		if (!modelStarted) return;
+		const found = this.#cellCallLoopGuard.recordCall(
+			this.#host.settings,
+			call,
+			result && {
+				toolCallId: call.id,
+				content: result.content,
+				isError: result.isError === true,
+				useless: result.useless,
+				noop: result.noop,
+			},
+			unresolved,
+		);
+		if (!found) return;
+		// An unresolved name is one the cell chose, so it is cell data too.
+		const detection: RepeatedToolCallDetection = {
+			...found,
+			toolName: found.kind === "unresolved_tool_call" ? "unknown tool" : found.toolName,
+			argumentsSummary: "",
+			resultSummary: "",
+		};
+		if (this.#turnActive) {
+			this.#cellCallDetection ??= detection;
+			return;
+		}
+		// Reset so the streak must build to the threshold again: one redirect per streak, not one per call past it.
+		this.#cellCallLoopGuard.reset();
+		const redirectMessage = this.#toolCallLoopRedirectMessage(detection);
+		// The running request holds its own transcript, which an append here would not reach.
+		if (this.#host.agent.state.isStreaming) {
+			this.#pendingCellRedirect ??= redirectMessage;
+			return;
+		}
+		this.#host.agent.appendMessage(redirectMessage);
+		this.#persistRedirect(redirectMessage);
+	}
+
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
+		const redirectMessage = this.#toolCallLoopRedirectMessage(detection);
+		this.#persistRedirect(redirectMessage);
+		messages.push(redirectMessage);
+		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
+	}
+
+	/** Builds the redirect for a repetition. */
+	#toolCallLoopRedirectMessage(detection: RepeatedToolCallDetection): CustomMessage {
 		logger.warn("cross-turn tool-call loop detected", {
 			kind: detection.kind,
 			toolName: detection.toolName,
 			count: detection.count,
 		});
-		const content = renderToolCallLoopRedirect(detection);
-		const details = toolCallLoopRedirectDetails(detection);
-		const redirectMessage: CustomMessage = {
+		return {
 			role: "custom",
 			customType: TOOL_CALL_LOOP_REDIRECT_TYPE,
-			content,
+			content: renderToolCallLoopRedirect(detection),
 			display: false,
-			details,
+			details: toolCallLoopRedirectDetails(detection),
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
-		messages.push(redirectMessage);
-		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
+	}
+
+	#persistRedirect(message: CustomMessage): void {
 		this.#host.sessionManager.appendCustomMessageEntry(
-			TOOL_CALL_LOOP_REDIRECT_TYPE,
-			content,
-			false,
-			details,
-			"agent",
+			message.customType,
+			message.content,
+			message.display,
+			message.details,
+			message.attribution,
 		);
 	}
 }
