@@ -105,12 +105,12 @@ async function answer(message: LeaseRequest): Promise<LeaseReply> {
 // One request at a time: they share the connection and listener the first of them sets up, and
 // the host matches replies to requests by order.
 let queue: Promise<void> = Promise.resolve();
-async function serve(message: LeaseRequest, posted: boolean): Promise<void> {
+async function serve(message: Extract<LeaseWorkerInput, { type: "request" }>): Promise<void> {
 	Atomics.store(state, 2, 0);
 	replies.postMessage(await answer(message));
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);
-	if (posted) host.postMessage({ type: "replied" } satisfies LeaseWorkerEvent);
+	if (message.posted) host.postMessage({ type: "replied" } satisfies LeaseWorkerEvent);
 }
 
 function receive(data: unknown): void {
@@ -124,7 +124,7 @@ function receive(data: unknown): void {
 			else delete process.env[DAEMON_TCP_ENV];
 			return;
 		case "request":
-			queue = queue.then(() => serve(message, message.posted));
+			queue = queue.then(() => serve(message));
 			return;
 		case "ack":
 			if (!lost) {

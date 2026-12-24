@@ -219,6 +219,28 @@ describe("session lease bridge", () => {
 		}
 	}, 30_000);
 
+	it("asks again on a new connection when a daemon never answers an idle session's enrollment", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		const lease = tryAcquireSessionLease(Bun.randomUUIDv7());
+		expect(lease).not.toBeNull();
+		try {
+			const silent = await exitingDaemon("hold");
+			const output = silent.stdout.getReader();
+			const next = async () => new TextDecoder().decode((await output.read()).value);
+			try {
+				expect(await next()).toBe("asked");
+				// Nothing else in this realm asks the daemon anything: only the enrollment's own deadline can move on.
+				expect(await next()).toBe("asked");
+				lease!.assertHeld();
+			} finally {
+				silent.kill("SIGKILL");
+				await silent.exited;
+			}
+		} finally {
+			lease!.release();
+		}
+	}, 30_000);
+
 	it("gives back an enrollment released on its way before the session is claimed again", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-lease-retake-");

@@ -172,14 +172,14 @@ class LeaseBridge {
 	}
 
 	/** Hold the oldest posted request to the deadline a synchronous one gets. */
-	#watch(timeoutMs: number, extended = false): void {
+	#watch(timeoutMs: number, { extended = false } = {}): void {
 		clearTimeout(this.#watchdog);
 		this.#watchdog = setTimeout(() => {
 			const taken = this.#taken;
 			this.#drain();
 			if (this.#closed || this.#taken !== taken) return; // Answered behind a busy event loop.
 			const handoff = Atomics.load(this.#state, 2);
-			if (handoff && !extended) this.#watch(handoff, true);
+			if (handoff && !extended) this.#watch(handoff, { extended: true });
 			else this.#stallPosted();
 		}, timeoutMs).unref();
 	}
