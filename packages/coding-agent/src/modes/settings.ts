@@ -32,7 +32,6 @@ const EMPTY_UNKNOWN_RECORD: Record<string, unknown> = {};
 // General settings (no UI)
 // ────────────────────────────────────────────────────────────────────────
 export const cfgSetupVersion = register({ id: "setupVersion", type: "number", default: 0 });
-export const cfgSeenDefaults = register({ id: "seenDefaults", type: "record", default: EMPTY_UNKNOWN_RECORD });
 
 export const cfgAutoResume = register({
 	id: "autoResume",
@@ -1269,13 +1268,13 @@ export const cfgSteeringTarget = register({
 	id: "steeringTarget",
 	type: "enum",
 	values: ["steer", "aside"] as const,
-	default: "aside",
+	default: "steer",
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "Steering Target",
 		description:
-			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on (press Enter twice quickly to send straight to the agent)",
 	},
 });
 

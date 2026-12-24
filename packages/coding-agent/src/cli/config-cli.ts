@@ -191,10 +191,8 @@ async function writeSetting(write: () => void): Promise<void> {
 
 async function handleSet(key: string | undefined, value: string | undefined, json: boolean | undefined): Promise<void> {
 	const setting = requireSetting(value === undefined ? undefined : key, "set <key> <value>");
-	await writeSetting(() => {
-		setting.set(settings, setting.parse(value ?? ""));
-		acknowledgeDefaultIfTracked(settings, setting);
-	});
+	await writeSetting(() => setting.set(settings, setting.parse(value ?? "")));
+	await acknowledgeDefaultIfTracked(settings, setting);
 
 	// Report the value written to config.yml. When another layer or an environment variable still
 	// supplies the effective value, say which instead of echoing its value as if it had been set.
