@@ -105,6 +105,35 @@ describe("change journal", () => {
 		expect(records.slice(1).every(record => record.base === undefined)).toBe(true);
 	});
 
+	it("does not lose a path's history when another path was written between its records", async () => {
+		const dir = await artifactsDir();
+		const write = (journal: ChangeJournal, file: string, before: string | null, after: string | null) =>
+			journal.recordChange({ agent: "Main", tool: "edit", path: file, before, after });
+		const main = new ChangeJournal(dir);
+		const worker = new ChangeJournal(dir);
+		const A = "/repo/src/a.ts";
+		const B = "/repo/src/b.ts";
+		write(main, A, null, "a1\n");
+		write(main, B, null, "b1\n");
+		await main.flush();
+		// Another context appends a record for B; the main instance's next write of A
+		// marks the whole journal as seen without touching B's cached tip.
+		write(worker, B, "b1\n", "b2\n");
+		await worker.flush();
+		write(main, A, "a1\n", "a2\n");
+		write(main, B, "b2\n", "b3\n");
+		await main.flush();
+
+		const bRecords = (await main.read()).filter(
+			(entry): entry is ChangeRecord => entry.type === "change" && entry.path === B,
+		);
+		expect((await main.snapshots(bRecords))?.map(w => [w.before, w.after])).toEqual([
+			[null, "b1\n"],
+			["b1\n", "b2\n"],
+			["b2\n", "b3\n"],
+		]);
+	});
+
 	it("continues a path after a restart and keeps history written by other contexts", async () => {
 		const dir = await artifactsDir();
 		const first = new ChangeJournal(dir);

@@ -324,6 +324,12 @@ export class ChangeJournal {
 		);
 		const writes = await this.snapshots(records);
 		const last = writes?.at(-1);
+		// The journal may also have grown with records for other paths (another context or
+		// thread). Those paths' cached tips no longer describe their current chain, so drop
+		// them: their next write stores a base instead of changes against stale content.
+		for (const other of this.#tips.keys()) {
+			if (other !== file) this.#takeTip(other);
+		}
 		this.#takeTip(file);
 		if (last) this.#setTip(file, last.after);
 		this.#journalSize = size;
