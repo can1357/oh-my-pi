@@ -15,6 +15,10 @@
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- `history://` and `session://` now accept a turn range written with a dash, such as `?turns=3-5`, as well as `?turns=3,5` ([#24187](https://github.com/can1357/oh-my-pi/pull/24187) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
