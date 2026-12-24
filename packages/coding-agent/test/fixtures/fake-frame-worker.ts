@@ -10,7 +10,8 @@
  * - `synthesize` -> `audio`
  * - `transcribe` with a PCM payload -> `transcription` echoing the payload byte for byte
  *
- * Every received header is appended as one JSON line to `FAKE_FRAME_LOG`.
+ * Every received header is appended as one JSON line to `FAKE_FRAME_LOG`, with
+ * the `agentDir` this worker was started under.
  * Exits when stdin closes.
  */
 import * as fs from "node:fs";
@@ -24,7 +25,9 @@ function send(header: Record<string, unknown>, payload?: Uint8Array): void {
 }
 
 function handle({ header, payload }: SpeechFrame): void {
-	if (logPath) fs.appendFileSync(logPath, `${JSON.stringify(header)}\n`);
+	if (logPath) {
+		fs.appendFileSync(logPath, `${JSON.stringify({ ...header, agentDir: process.env.PI_CODING_AGENT_DIR })}\n`);
+	}
 	const id = header.id as string;
 	switch (header.type) {
 		case "ping":

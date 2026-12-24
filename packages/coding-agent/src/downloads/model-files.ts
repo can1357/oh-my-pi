@@ -8,6 +8,14 @@ import * as path from "node:path";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import type { TinyModelDtype } from "../tiny/dtype";
 
+/**
+ * Identity of a model cache directory in daemon unit keys. Every profile shares the daemon, but a
+ * worker reads and downloads only in the cache of the profile that started it.
+ */
+export function modelCacheKey(cacheDir: string): string {
+	return Bun.hash.crc32(path.resolve(cacheDir)).toString(16).padStart(8, "0");
+}
+
 /** Whether every one of `files` exists under `dir` and is not empty. */
 export async function modelFilesPresent(dir: string, files: readonly string[]): Promise<boolean> {
 	const present = await Promise.all(

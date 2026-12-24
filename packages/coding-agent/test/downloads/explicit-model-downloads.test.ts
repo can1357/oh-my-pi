@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as daemonClientModule from "../../src/daemon/client";
 import type { InferParams } from "../../src/daemon/modules/infer";
-import type { DaemonClient, DaemonTunnel, OpenResult } from "../../src/daemon/protocol";
+import type { DaemonClient, DaemonTunnel, OpenResult, UnitRef } from "../../src/daemon/protocol";
 import { allowModelDownloads } from "../../src/downloads/consent";
 import {
 	LocalModelMissingError,
@@ -238,6 +238,62 @@ it("runs the ONNX files a download fell back to when the MLX runtime could not b
 	expect(workers.at(-1)).toBe(`tiny mlx ${TINY}`);
 	expect(await client.isDownloaded(TINY)).toBe(false);
 	await client.terminate();
+});
+
+it("downloads a tiny model into the profile that asked while another profile's worker is running", async () => {
+	process.env.PI_TINY_DEVICE = "cpu";
+	const repo = getTinyLocalModelSpec(TINY)!.repo;
+	const install = async (agentDir: string): Promise<void> => {
+		for (const file of [
+			"config.json",
+			"generation_config.json",
+			"tokenizer.json",
+			"tokenizer_config.json",
+			"onnx/model_q4.onnx",
+		]) {
+			await Bun.write(path.join(agentDir, "cache", "tiny-models", repo, file), "{}");
+		}
+	};
+	// Like the daemon: a unit keeps the environment of the client that started it, and one key is one unit.
+	const units = new Map<string, string>();
+	const attach = async (unit: UnitRef): Promise<DaemonTunnel> => {
+		const agentDir = units.get(String(unit))!;
+		let reply: (chunk: Uint8Array) => void = () => {};
+		const tunnel: Partial<DaemonTunnel> = {
+			start: onData => {
+				reply = onData;
+			},
+			send: data => {
+				const { id } = JSON.parse(String(data)) as { id: string };
+				void install(agentDir).then(() =>
+					reply(new TextEncoder().encode(`${JSON.stringify({ type: "loaded", id })}\n`)),
+				);
+				return true;
+			},
+			unref: () => {},
+			close: () => {},
+		};
+		return tunnel as DaemonTunnel;
+	};
+	const daemon: Partial<DaemonClient> = {
+		open: async ({ key, params }) => {
+			if (!units.has(key)) units.set(key, (params as InferParams).env.PI_CODING_AGENT_DIR!);
+			return { unit: { id: key }, lease: "lease" } as OpenResult;
+		},
+		attach,
+		release: async () => {},
+		onReconnect: () => () => {},
+	};
+	spyOn(daemonClientModule, "daemonClient").mockResolvedValue(daemon as DaemonClient);
+
+	for (const profile of ["a", "b"]) {
+		setAgentDir(path.join(dir, profile));
+		const client = new TinyTitleClient();
+		expect(await client.isDownloaded(TINY)).toBe(false);
+		expect(await client.downloadModel(TINY)).toEqual({ ok: true });
+		expect(await client.isDownloaded(TINY)).toBe(true);
+		await client.terminate();
+	}
 });
 
 it("lets transformers.js read only the cache unless a download was requested", async () => {

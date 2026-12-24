@@ -1,8 +1,15 @@
 import { describe, expect, it, test } from "bun:test";
-import { nativeLibraryPathOverlay, workerEnvFromParent } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import * as path from "node:path";
+import {
+	inferenceWorkerEnv,
+	nativeLibraryPathOverlay,
+	workerEnvFromParent,
+} from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgProvidersTinyModelDevice } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { tinyWorkerEnvOverlay } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
+import { setAgentDir } from "@oh-my-pi/pi-utils";
+import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 
 describe("workerEnvFromParent", () => {
 	it("drops inherited git repo-location overrides but keeps an explicit overlay", () => {
@@ -19,6 +26,16 @@ describe("workerEnvFromParent", () => {
 			else process.env.GIT_DIR = previous;
 		}
 	});
+});
+
+test("inferenceWorkerEnv points a worker in another directory at the parent's relative agent directory", () => {
+	const state = beginSettingsTest();
+	try {
+		setAgentDir("relative-agent");
+		expect(inferenceWorkerEnv().PI_CODING_AGENT_DIR).toBe(path.resolve("relative-agent"));
+	} finally {
+		restoreSettingsTestState(state);
+	}
 });
 
 test.each([

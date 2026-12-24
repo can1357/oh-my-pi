@@ -6,7 +6,6 @@
  * shares the unit with every omp process, reaps a wedged child (120 s embed
  * bound), and stops it once idle.
  */
-import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
 import { $env, formatDuration, getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
 import {
@@ -18,6 +17,7 @@ import {
 } from "../daemon/modules/infer";
 import { trackDownload } from "../downloads/activity";
 import { reportMissingLocalModel } from "../downloads/missing-model";
+import { modelCacheKey } from "../downloads/model-files";
 import { inferenceWorkerEnv, resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
 import { missingEmbeddingModel } from "./embedding-models";
 import {
@@ -39,7 +39,7 @@ type PendingRequest =
  * download only on an explicit request; a worker an older omp started must not be reused.
  */
 export function mnemopiEmbedUnitKey(model: MnemopiEmbedModelId, cacheDir: string): string {
-	return `embed:v2:${model}:${Bun.hash.crc32(path.resolve(cacheDir)).toString(16).padStart(8, "0")}`;
+	return `embed:v2:${model}:${modelCacheKey(cacheDir)}`;
 }
 
 /** Daemon open spec for the embedding worker serving (model, cacheDir). */

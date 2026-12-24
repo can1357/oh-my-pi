@@ -1,8 +1,8 @@
 /**
  * Client for the per-model tiny-model workers.
  *
- * Each (model, backend, device, dtype) is one `infer` unit in the omp daemon
- * (`daemon/modules/infer.ts`), backed by the ONNX worker (`worker.ts`) or,
+ * Each (model, backend, device, dtype, model cache) is one `infer` unit in the omp
+ * daemon (`daemon/modules/infer.ts`), backed by the ONNX worker (`worker.ts`) or,
  * with `PI_TINY_DEVICE=mlx`, the MLX worker (`mlx-server.py`). This client
  * opens the unit, attaches a tunnel, and speaks the worker protocol over it;
  * the daemon shares the worker machine-wide and stops it once idle. Prompt
@@ -18,7 +18,12 @@ import { isSettingsInitialized, settings } from "../config/settings";
 import { stageRunnerScript } from "../eval/runner-cache";
 import { reportMissingLocalModel } from "../downloads/missing-model";
 import { ModelDownloadActivity } from "../downloads/model-downloads";
-import { mlxModelPresent, TEXT_GENERATION_LAYOUT, transformersModelPresent } from "../downloads/model-files";
+import {
+	mlxModelPresent,
+	modelCacheKey,
+	TEXT_GENERATION_LAYOUT,
+	transformersModelPresent,
+} from "../downloads/model-files";
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
 import {
 	INFER_CONNECTION_CLOSED,
@@ -186,15 +191,16 @@ function tinyIdleMs(): number | undefined {
 }
 
 /**
- * Unit key of one (model, backend, device, dtype) worker. `v2` workers download
- * only on a `load` request; a worker an older omp started must not be reused.
+ * Unit key of one (model, backend, device, dtype, model cache) worker. `v2` workers
+ * download only on a `load` request; a worker an older omp started must not be reused.
  */
 function tinyUnitKey(
 	modelKey: TinyLocalModelKey,
 	backend: TinyWorkerBackend,
 	modelEnv: Record<string, string>,
 ): string {
-	return `tiny:v2:${modelKey}:${backend}:${modelEnv.PI_TINY_DEVICE ?? "auto"}:${modelEnv.PI_TINY_DTYPE ?? "auto"}`;
+	const { PI_TINY_DEVICE: device = "auto", PI_TINY_DTYPE: dtype = "auto" } = modelEnv;
+	return `tiny:v2:${modelKey}:${backend}:${device}:${dtype}:${modelCacheKey(getTinyModelsCacheDir())}`;
 }
 
 /** Daemon open spec for the ONNX worker serving `modelKey` with the resolved device/dtype env. */

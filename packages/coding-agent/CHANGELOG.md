@@ -16,6 +16,7 @@
 
 - Leaving a model picker in `omp setup speech` without a choice no longer downloads the current model ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 - A local model download that ends with a required file missing or cut off now fails instead of reporting success ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- Downloading a speech or tiny model in one profile no longer puts it in another profile's cache while that profile's model worker is running ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 - `omp tiny-models download` now fetches the model files that `providers.tinyModelDevice` and `providers.tinyModelDtype` select ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.14] - 2026-12-24

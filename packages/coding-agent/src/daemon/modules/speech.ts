@@ -1,7 +1,7 @@
 /**
  * Daemon `speech` module: one warm STT or TTS worker process per
- * `stt:<device>:<dtype>` / `tts:<device>:<dtype>` key, shared by every omp
- * session. The worker speaks the frame protocol of `speech-frames.ts` on
+ * {@link speechUnitKey}, shared by every omp session with the same model cache.
+ * The worker speaks the frame protocol of `speech-frames.ts` on
  * stdin/stdout; this module multiplexes client tunnels onto it by namespacing
  * request and stream ids per tunnel, routes replies and audio back to the
  * originating tunnel, and cancels a tunnel's streams when it closes.

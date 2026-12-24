@@ -43,7 +43,8 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
 - **One text worker per model/backend, keep-alive not persistent**: each tiny text model/backend
   pair is served by one machine-wide worker owning
   `~/.omp/run/tiny/<model>-<backend>.sock` (Windows: a named pipe).
-  ONNX and MLX workers for the same model can coexist. The first omp process that needs
+  ONNX and MLX workers for the same model can coexist, and profiles with separate model caches
+  get separate workers. The first omp process that needs
   the pair spawns it detached (log next to the socket, `<model>-<backend>.log`);
   other omp processes connect, so weights are not duplicated per omp instance.
   Nothing supervises it: the worker exits on its own

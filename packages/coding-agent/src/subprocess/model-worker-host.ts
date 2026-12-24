@@ -1,5 +1,5 @@
 import * as os from "node:os";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../daemon/client";
 import {
 	decodeMessage,
@@ -20,8 +20,8 @@ import { resolveWorkerSpawnCmd } from "./worker-client";
 /**
  * Client-side plumbing for the warm model workers (speech-to-text and
  * text-to-speech). The worker process lives in the omp daemon's `speech`
- * module, keyed on the tiny-model device/dtype env and shared by every
- * session; this host opens (find-or-start) that unit, attaches a tunnel, and
+ * module, keyed on the tiny-model device/dtype env and the model cache, and
+ * shared by every session; this host opens (find-or-start) that unit, attaches a tunnel, and
  * speaks the binary frame protocol over it. It owns pending-request
  * bookkeeping, progress fan-out, model downloads, and teardown; each client
  * keeps its own request kinds, streaming, and message semantics.
@@ -269,7 +269,7 @@ export class ModelWorkerHost<
 
 	#connect(): Promise<Connection> {
 		const env = tinyWorkerEnv();
-		const baseKey = speechUnitKey(this.#options.name, env);
+		const baseKey = speechUnitKey(this.#options.name, env, getTinyModelsCacheDir());
 		const key = this.#options.smoke ? `${baseKey}:smoke` : baseKey;
 		if (this.#connection) {
 			if (this.#connectionKey === key || this.pending.size > 0 || this.#options.hasStreams?.()) {

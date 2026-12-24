@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:te
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setAgentDir } from "@oh-my-pi/pi-utils";
 import * as daemonClientModule from "../../src/daemon/client";
 import { daemonClient } from "../../src/daemon/client";
 import { encodeFrame, FrameDecoder, type SpeechFrame } from "../../src/daemon/modules/speech-frames";
@@ -13,6 +14,7 @@ import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../../src/da
 import { SttClient } from "../../src/stt/asr-client";
 import * as workerClient from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 const WORKER = path.join(FIXTURES, "fake-frame-worker.ts");
@@ -196,6 +198,24 @@ describe("daemon speech module", () => {
 			expect(await client.loadModel(MODEL)).toEqual({ ok: true });
 			const broken: string = "broken";
 			expect(await client.loadModel(broken as typeof MODEL)).toEqual({ ok: false, error: "broken model" });
+		}, 60_000);
+
+		it("downloads into the profile that asked while another profile's worker is running", async () => {
+			const state = beginSettingsTest();
+			const other = new SttClient();
+			const profiles = [path.join(tempDir, "a"), path.join(tempDir, "b")];
+			process.env.FAKE_FRAME_LOG = logPath;
+			try {
+				setAgentDir(profiles[0]!);
+				expect(await client.downloadModel(MODEL)).toEqual({ ok: true });
+				setAgentDir(profiles[1]!);
+				expect(await other.downloadModel(MODEL)).toEqual({ ok: true });
+				const downloads = (await workerLog()).filter(header => header.type === "download");
+				expect(downloads.map(header => header.agentDir)).toEqual(profiles);
+			} finally {
+				await other.terminate();
+				restoreSettingsTestState(state);
+			}
 		}, 60_000);
 
 		it("does not wait for an older daemon that drops the request", async () => {
