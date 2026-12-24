@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Scoped auth-gateway clients can no longer use a caller-supplied service tier to select a different credential ([#24196](https://github.com/can1357/oh-my-pi/pull/24196) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.13] - 2026-12-24
 
