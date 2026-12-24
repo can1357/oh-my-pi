@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
+
+### Changed
+
+- `/refresh` is now `/reload`; `/refresh` still works as an alias.
+- Collab web guests now receive a bounded recent transcript tail at join and load older history on demand when scrolling back, so large sessions open quickly on mobile without transferring or serializing the full history up front ([#23118](https://github.com/can1357/oh-my-pi/pull/23118) by [@joesphan](https://github.com/joesphan)).
+
 ### Added
 
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))

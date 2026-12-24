@@ -263,6 +263,39 @@ it("surfaces notices for live errors and failed retries before ending on bye", (
 	expect(snap()).toMatchObject({ phase: "ended", endedReason: "host left" });
 });
 
+it("asks the host for a bounded recent tail snapshot when sending hello", () => {
+	const { sent } = captureSent();
+	const { apply } = guest(false);
+	apply(REJOIN);
+	const hello = sent.find(frame => frame.t === "hello");
+	expect(hello).toMatchObject({ t: "hello", snapshot: { mode: "tail" } });
+	if (hello?.t !== "hello") throw new Error("expected hello frame");
+	expect(hello.snapshot?.limit).toBeGreaterThan(0);
+	expect(hello.snapshot?.maxBytes).toBeGreaterThan(0);
+});
+
+it("fetches older history pages on demand and prepends them", async () => {
+	const { client, apply, snap } = guest(false);
+	const sent: GuestFrame[] = [];
+	vi.spyOn(CollabSocket.prototype, "send").mockImplementation(function (_frame: GuestFrame) {
+		sent.push(_frame);
+	});
+	apply({ ...WELCOME, entryCount: 1, hasEarlier: true });
+	apply({ t: "snapshot-chunk", entries: [SECOND], final: true });
+	expect(snap()).toMatchObject({ entries: [SECOND], hasEarlier: true, loadingEarlier: false });
+
+	const loading = client.loadEarlier();
+	const request = sent.find(frame => frame.t === "history");
+	if (request?.t !== "history") throw new Error("expected history request");
+	expect(request).toMatchObject({ before: "second", limit: 100, maxBytes: 128 * 1024 });
+	expect(snap()).toMatchObject({ loadingEarlier: true });
+
+	apply({ t: "history-page", reqId: request.reqId, entries: [FIRST], hasMore: false });
+	expect(await loading).toBe(true);
+	expect(snap()).toMatchObject({ entries: [FIRST, SECOND], hasEarlier: false, loadingEarlier: false });
+	expect(await client.loadEarlier()).toBe(false);
+});
+
 it("rejoins at most three times, ignoring repeats while awaiting a welcome", () => {
 	const { hellos } = captureSent();
 	const { apply, snap, welcome } = guest();

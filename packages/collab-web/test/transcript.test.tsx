@@ -141,3 +141,13 @@ it("mounts only the newest 100 entries and offers the rest", () => {
 	expect(html).not.toContain("message-1-end");
 	expect(html).toContain("show 2 earlier");
 });
+
+it("offers host history only after locally held rows are exhausted", () => {
+	const entries = [userEntry("only")];
+	expect(render({ entries, hasEarlier: true })).toContain("load earlier history");
+	expect(render({ entries, hasEarlier: true, loadingEarlier: true })).toContain("loading earlier…");
+	const many = Array.from({ length: 102 }, (_, i) => userEntry(`message-${i}-end`));
+	const html = render({ entries: many, hasEarlier: true });
+	expect(html).toContain("show 2 earlier");
+	expect(html).not.toContain("load earlier history");
+});

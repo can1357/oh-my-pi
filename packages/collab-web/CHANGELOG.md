@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Web guests request a bounded recent transcript tail, load older history on scrollback, and load KaTeX on demand, so large sessions open much faster on mobile ([#23118](https://github.com/can1357/oh-my-pi/pull/23118) by [@joesphan](https://github.com/joesphan)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
