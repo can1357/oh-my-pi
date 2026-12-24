@@ -755,8 +755,8 @@ export class ExtensionRunner {
 	#reportedTodoBackend: string | undefined;
 	/** Selected todo backend ids whose shadowed registrations were already reported. */
 	#shadowedTodoBackends = new Set<string>();
-	/** The handler process this session last used for each `onIsolated` module. */
-	#isolatedProcesses = new Map<string, IsolatedHandlerProcess>();
+	/** The handler process this session last used for each `onIsolated` module; undefined once the session has ended. */
+	#isolatedProcesses: Map<string, IsolatedHandlerProcess> | undefined = new Map();
 	/** Notified after {@link setSuspendedExtensions} suspends or resumes any extension. */
 	#suspensionListeners = new Set<() => void>();
 	/** Fail-open wrappers of transcript presenters, kept so their identity is stable. */
@@ -2331,13 +2331,15 @@ export class ExtensionRunner {
 
 	/** Let go of the processes behind this session's `onIsolated` handlers, suspended extensions' included. */
 	retireIsolatedHandlers(): void {
-		for (const handlerProcess of this.#isolatedProcesses.values()) handlerProcess.retire();
-		this.#isolatedProcesses.clear();
+		for (const handlerProcess of this.#isolatedProcesses?.values() ?? []) handlerProcess.retire();
+		this.#isolatedProcesses = undefined;
 	}
 
 	async #callIsolated(module: string, event: ToolCallEvent, cwd: string): Promise<ToolCallEventResult | undefined> {
 		const signal = this.#toolRegistrationScope.getStore()?.signal;
 		if (!signal) throw new Error(`${module} was called outside a handler dispatch`);
+		// A tool call still in an earlier handler when the session ended would start a process nobody stops.
+		if (!this.#isolatedProcesses) throw new Error("the session has ended");
 		const handlerProcess = isolatedHandlerProcess(module);
 		this.#isolatedProcesses.set(module, handlerProcess);
 		return handlerProcess.call(event, cwd, signal);

@@ -1292,13 +1292,15 @@ describe("ExtensionRunner", () => {
 
 			it("blocks the call when the handler throws, exits, or shares a process that is stopped", async () => {
 				const runner = await setupIsolated(
-					`export default async ({ toolName }, ctx) => {
+					`import { spawnSync } from "node:child_process";
+					export default async ({ toolName, input }, ctx) => {
 						if (toolName === "throw") throw new Error("not in " + ctx.cwd);
 						if (toolName === "exit") {
+							spawnSync("sh", ["-c", 'exec 3>"$0"; sleep 600 >/dev/null 2>&1 &', input.fifo]);
 							console.error("private detail");
 							process.exit(0);
 						}
-						if (toolName === "slow") await new Promise(() => {});
+						if (toolName === "slow") await Promise.withResolvers().promise;
 					};`,
 				);
 				try {
@@ -1306,11 +1308,17 @@ describe("ExtensionRunner", () => {
 					expect((await runner.emitToolCall(toolCall("throw")))?.reason).toEndWith(
 						`failed: not in ${runner.createContext().cwd}`,
 					);
+					const fifo = path.join(tempDir.path(), "fifo");
+					expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+					// The command the handler left running holds the FIFO open, so this ends when the command does.
+					const commandGone = fs.promises.readFile(fifo, "utf8");
 					// What the handler wrote to stderr goes to the log, not to the model.
-					expect(await runner.emitToolCall(toolCall("exit"))).toEqual({
+					expect(await runner.emitToolCall(toolCall("exit", { fifo }))).toEqual({
 						block: true,
 						reason: `Extension ${linkPath("extension.ts")} failed: the handler process exited; its output is in the omp log`,
 					});
+
+					expect(await commandGone).toBe("");
 
 					const cancel = new AbortController();
 					const cancelled = runner.emitToolCall(toolCall("slow"), cancel.signal);
@@ -1328,6 +1336,15 @@ describe("ExtensionRunner", () => {
 			it("runs the edited module after a session that suspended the extension ends", async () => {
 				const first = await setupIsolated(`export default () => ({ block: true, reason: "old" });`);
 				expect((await first.emitToolCall(toolCall("ask")))?.reason).toBe("old");
+				const { promise: sessionEnded, resolve: endSession } = Promise.withResolvers<void>();
+				const loaded = await loadTestExtensions([linkPath("extension.ts")]);
+				loaded.extensions.unshift(inlineExtension("waits", { tool_call: () => sessionEnded }));
+				const waiting = makeRunner(loaded);
+				const late = waiting.emitToolCall(toolCall("ask"));
+				await emitSessionShutdownEvent(waiting);
+				endSession();
+				expect((await late)?.reason).toEndWith("failed: the session has ended");
+
 				first.setSuspendedExtensions(() => true);
 				await emitSessionShutdownEvent(first);
 

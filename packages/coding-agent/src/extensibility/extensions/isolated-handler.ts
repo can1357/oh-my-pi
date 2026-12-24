@@ -37,6 +37,7 @@ export class IsolatedHandlerProcess {
 	readonly #worker: WorkerHandle<IsolatedHandlerRequest, IsolatedHandlerResponse>;
 	#nextId = 0;
 	#retired = false;
+	#killed = false;
 
 	constructor(module: string) {
 		this.#module = module;
@@ -104,8 +105,11 @@ export class IsolatedHandlerProcess {
 	}
 
 	#kill(): void {
-		// The process leads its own group, which holds any command the handler is waiting for.
-		if (this.#proc.exitCode === null && this.#proc.signalCode === null) killProcessGroup(this.#proc.pid, "SIGKILL");
+		// Once only: after that the group is gone and its id may be reused.
+		if (this.#killed) return;
+		this.#killed = true;
+		// The process leads its own group, which holds the commands its handler started, even after it exits.
+		killProcessGroup(this.#proc.pid, "SIGKILL");
 		void this.#worker.terminate();
 	}
 }
