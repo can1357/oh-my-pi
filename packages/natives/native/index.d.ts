@@ -6040,10 +6040,7 @@ export interface SnapcompactRenderOptions {
    * floor.
    */
   size: number
-  /**
-   * Process-local face returned by `resolveSnapcompactFont`, which must have
-   * been asked for every character of the text.
-   */
+  /** Process-local face returned by `resolveSnapcompactFont`. */
   fontId: number
   /** Fixed cell advance and pitch in pixels. */
   cellWidth: number
