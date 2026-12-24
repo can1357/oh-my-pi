@@ -97,6 +97,7 @@ export interface InternalUrlSelectorSpec {
 	readonly selectors: "lines" | "none" | "opaque";
 	/** A trailing `:N` with no path after the authority is a port, not a selector (ssh://host:2222). */
 	readonly portAuthority?: boolean;
+	readonly selectorStart?: (rest: string) => number;
 }
 
 /**
@@ -116,18 +117,17 @@ export function splitInternalUrlSel(
 	// (ssh://host:2222), not a read selector.
 	if (spec.portAuthority && !url.rest.includes("/")) return { path: rawPath };
 
-	const schemeEnd = rawPath.length - url.rest.length;
-	rawPath = hoistChunkRaw(rawPath);
-	let path = rawPath;
+	const suffix = url.rest.slice(spec.selectorStart?.(url.rest));
+	const prefixLength = rawPath.length - suffix.length;
+	let path = hoistChunkRaw(suffix);
 	const chunks: string[] = [];
 	while (true) {
 		const colon = path.lastIndexOf(":");
-		// Stop before crossing into the scheme separator `://`.
-		if (colon < schemeEnd) break;
+		if (colon < 0) break;
 		// `local://7.log:1-30,:-30`, `local://7.log:20:40,85:100`: chunks split off
 		// by a colon inside one list join the list peeled after them.
 		if (chunks.length > 0 && FILE_LINE_RANGE_ONLY_RE.test(chunks[0])) {
-			const folded = foldListColons(path, chunks[0], schemeEnd);
+			const folded = foldListColons(path, chunks[0], 0);
 			if (folded.basePath !== path) {
 				chunks[0] = folded.list;
 				path = folded.basePath;
@@ -140,7 +140,7 @@ export function splitInternalUrlSel(
 		path = path.slice(0, colon);
 	}
 	if (chunks.length === 0) return { path: rawPath };
-	return { path, sel: chunks.join(":") };
+	return { path: rawPath.slice(0, prefixLength) + path, sel: chunks.join(":") };
 }
 
 /**
