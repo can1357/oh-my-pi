@@ -272,7 +272,7 @@ export class LoopGuards {
 			result && {
 				toolCallId: call.id,
 				content: result.content,
-				isError: result.isError,
+				isError: result.isError === true,
 				useless: result.useless,
 				noop: result.noop,
 			},

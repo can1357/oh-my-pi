@@ -458,14 +458,7 @@ function recordRefusedCall(
 	message: string,
 	unresolved: boolean,
 ): void {
-	recordCellToolCall(
-		options,
-		`js-${name}-${crypto.randomUUID()}`,
-		name,
-		args,
-		failedCallResult(message),
-		unresolved,
-	);
+	recordCellToolCall(options, `js-${name}-${crypto.randomUUID()}`, name, args, failedCallResult(message), unresolved);
 }
 
 /** The session tool a cell named; a name that resolves to nothing is still a call the loop guard counts. */

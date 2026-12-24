@@ -263,9 +263,7 @@ export class ToolCallLoopGuard {
 		const turnHash = JSON.stringify(canonicalCalls);
 		const normalizedHash =
 			normalizedFingerprint ??
-			JSON.stringify(
-				toolCalls.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)])).sort(),
-			);
+			JSON.stringify(toolCalls.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)])).sort());
 		// The normalized fingerprint only continues the run when the assistant's
 		// own text repeats too, which keeps narration-varying iteration out of
 		// the detector. Argument keys that name paths, files or URLs, and keys
