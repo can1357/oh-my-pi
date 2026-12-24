@@ -651,7 +651,6 @@ import {
 	type SamplingParameter,
 	type SessionEntry,
 	type SessionForkTrigger,
-	type SessionMessageEntry,
 } from "./session-entries";
 import {
 	type CompactionMethod,
@@ -2868,7 +2867,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.sessionManager = config.sessionManager;
 		// Only a recorded approval may turn a draft file into an execution reference.
-		for (const entry of this.sessionManager.getBranch().reverse()) {
+		for (const entry of this.sessionManager.iterateBranch("mode_change", { newestFirst: true })) {
 			if (entry.type !== "mode_change") continue;
 			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
 			if (typeof entry.data?.approvedPlanFilePath === "string") {
@@ -6181,7 +6180,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// JSON-compared every entry per turn message, which on long sessions
 		// turned each `onTurnEnd` into a seconds-long sync block (the
 		// `ui.loop-blocked` warnings tagged `subagent:*` in the bug report).
-		const branchKeys = this.#branchMessagesByKey();
+		const branchKeys = this.#indexPersistedMessageKeys();
 		const turnKeys = turnMessages.map(sessionMessagePersistenceKey);
 		const persistedKeys = new Set<string>();
 		for (let index = 0; index < turnMessages.length; index++) {
@@ -9359,8 +9358,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.rawSseDebugBuffer.clear();
 		this.requests.dispose();
 		this.sessionManager.releaseRetainedEntries();
-		// Holds the released branch view and its entries.
-		this.#branchMessageIndex = undefined;
+		// Holds the released branch memo.
+		this.#persistedMessageKeys = undefined;
 		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
 		// Closed, and created closed when no call made one yet, so a call still in
@@ -11337,7 +11336,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#syncBranchRegistries(): void {
 		this.#modelMentions.syncFromBranch();
-		this.#atomRefs.syncFromBranch(this.sessionManager.getBranch());
+		this.#atomRefs.syncFromBranch(this.sessionManager.iterateBranch("message"));
 	}
 
 	async #ensureKeptVideoFiles(images: readonly ImageContent[] | undefined): Promise<ImageContent[] | undefined> {

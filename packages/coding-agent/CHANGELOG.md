@@ -2,15 +2,11 @@
 
 ## [Unreleased]
 
-## [19.8.14] - 2026-12-24
-### Breaking Changes
-
-- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
-
 ### Changed
 
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
-- Per-turn tool-output pruning now reads only the history kept by the latest compaction and resolves pre-boundary tool calls lazily on demand ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa) and [@AdamDureyAtWillship](https://github.com/AdamDureyAtWillship))
+- Resuming long compacted sessions keeps only the active context in memory while leaving older history on disk for navigation, exports, retained prompts, and edits; startup preset, init, and approved-plan lookups and per-turn pruning read only matching entry types or kept history instead of materializing the whole branch or journal ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa) and [@AdamDureyAtWillship](https://github.com/AdamDureyAtWillship)).
+
+## [19.8.14] - 2026-12-24
 
 ### Added
 
@@ -578,9 +574,6 @@
 - Composer predictions, `/btw`, recaps, handoff, and auto-learn now reuse the conversation's prompt cache in Persistent mode without inheriting its deadline, even when extensions rewrite context. Side requests honor the conversation's thinking budgets, Kimi API format, and sampling settings. Handoff keeps the active system prompt and reasoning effort, and auto-learn preserves mid-session reasoning effort changes on GPT-6 Codex. With External Thinking enabled, side requests and native compaction keep native reasoning disabled; native compaction also respects conversation reasoning effort and configured thinking budgets ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)).
 - In Persistent mode, `/fork`, cut forks, and `/tan` clones preserve the conversation's request settings so their first request can reuse its prompt cache.
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
-- `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
-- `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
-- Resuming long compacted sessions now keeps only the active context in memory while leaving older history available on disk for navigation, exports, retained prompts, and edits; long-running sessions also avoid retaining discarded history or scanning the whole branch per turn, saving ~1 GB on multi-hundred-megabyte sessions ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa) and [@AdamDureyAtWillship](https://github.com/AdamDureyAtWillship))
 
 ## [19.7.0] - 2026-12-15
 

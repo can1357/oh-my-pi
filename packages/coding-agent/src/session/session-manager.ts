@@ -5486,10 +5486,13 @@ export class SessionManager {
 	 * entries are skipped, malformed role selectors and thinking levels dropped.
 	 */
 	getModelPreset(): SessionModelPreset | null | undefined {
-		const entry = this.getBranch().findLast(
-			candidate =>
-				candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string"),
-		);
+		let entry: SessionEntry | undefined;
+		for (const candidate of this.iterateBranch("model_preset", { newestFirst: true })) {
+			if (candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string")) {
+				entry = candidate;
+				break;
+			}
+		}
 		if (entry?.type !== "model_preset") return undefined;
 		const preset: SessionModelPreset = entry.preset === null ? {} : { preset: entry.preset };
 		if (isRecord(entry.roles)) {
@@ -7065,7 +7068,7 @@ export function hasConversationalHistory(entries: Iterable<FileEntry>): boolean 
  * Latest persisted `session_init` contract among already-loaded entries, or
  * null when the transcript carries none.
  */
-export function extractSessionInit(entries: readonly FileEntry[]): PersistedSessionInit | null {
+export function extractSessionInit(entries: Iterable<FileEntry>): PersistedSessionInit | null {
 	let init: PersistedSessionInit | null = null;
 	for (const entry of entries) {
 		if (entry.type !== "session_init") continue;

@@ -75,7 +75,7 @@ export class SessionAtomRefs {
 	#nextAttachment = 0;
 
 	/** Seed counters from persisted branch history so reloaded/rewound sessions never reuse wire IDs. */
-	syncFromBranch(entries: readonly SessionEntry[]): void {
+	syncFromBranch(entries: Iterable<SessionEntry>): void {
 		this.#nextImage = 0;
 		this.#nextVideo = 0;
 		this.#nextAudio = 0;

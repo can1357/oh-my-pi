@@ -269,6 +269,10 @@ function findUnfinishedTurn(
 				customPrompt = true;
 			}
 		} else if (entry.type === "message") {
+			if (entry.message.role === "bashExecution" || entry.message.role === "pythonExecution") {
+				index++;
+				continue;
+			}
 			if (isEvalStateContext(entry.message)) {
 				if (!newestFirst || (!tail && !snapshot)) {
 					snapshotIndex = index;

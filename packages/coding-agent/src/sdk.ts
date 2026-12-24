@@ -3224,7 +3224,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			workPoolWorker:
-				options.workPoolWorker ?? extractSessionInit(sessionManager.getEntries())?.workPoolYieldItems !== undefined,
+				options.workPoolWorker ??
+				extractSessionInit(sessionManager.iterateEntries("session_init"))?.workPoolYieldItems !== undefined,
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];

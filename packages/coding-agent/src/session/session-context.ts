@@ -745,6 +745,16 @@ export function buildSessionContextFromLeafPath(
 	path: SessionEntry[],
 	options?: BuildSessionContextOptions,
 ): SessionContext {
+	if (path.length === 0) {
+		return {
+			messages: [],
+			thinkingLevel: "off",
+			serviceTier: undefined,
+			models: {},
+			injectedTtsrRules: [],
+			mode: "none",
+		};
+	}
 	path.reverse();
 	return buildBranchContext(options?.transcript ? path : projectShakeBranch(path), options);
 }
