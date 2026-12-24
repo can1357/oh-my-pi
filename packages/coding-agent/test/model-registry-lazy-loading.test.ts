@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as catalogBuild from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -13,6 +13,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
+const { buildModel } = catalogBuild;
 const probePath = path.join(import.meta.dir, "fixtures", "model-registry-construction-build-probe.ts");
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const textModel = {
@@ -107,6 +108,36 @@ describe("ModelRegistry lazy bundled composition", () => {
 		]);
 		expect(exitCode, stderr).toBe(0);
 		expect(JSON.parse(stdout)).toEqual({ buildCalls: 0 });
+	});
+
+	test("a background pass leaves cached rows of providers without a credential unbuilt until they are read", async () => {
+		const { registry, authStorage, cacheDbPath } = await startupJudgeFixture();
+		authStorage.keys.setRuntime("groq", "test-key");
+		const cachedRow = (provider: string) =>
+			buildModel({
+				...textModel,
+				id: `cached-only-${provider}`,
+				name: `Cached Only ${provider}`,
+				provider,
+				api: "openai-completions",
+				baseUrl: "https://example.invalid/v1",
+			});
+		for (const provider of ["groq", "cerebras"]) {
+			writeModelCache(provider, Date.now(), [cachedRow(provider)], true, "", cacheDbPath);
+		}
+		const build = track(spyOn(catalogBuild, "buildModel"));
+		const built = () =>
+			new Set(build.mock.calls.map(([spec]) => spec.id).filter(id => id.startsWith("cached-only-")));
+
+		await registry.refresh("offline");
+		expect(built()).toEqual(new Set(["cached-only-groq"]));
+
+		authStorage.keys.setRuntime("cerebras", "test-key");
+		expect(registry.getAvailable().map(model => model.id)).toContain("cached-only-cerebras");
+		expect(registry.find("cerebras", "cached-only-cerebras")?.name).toBe("Cached Only cerebras");
+		expect(registry.find("groq", "cached-only-groq")?.name).toBe("Cached Only groq");
+		const ids = registry.getAll().map(model => model.id);
+		expect(ids).toEqual(expect.arrayContaining(["cached-only-cerebras", "cached-only-groq"]));
 	});
 
 	test("rules out native judges unless an available provider has an uninspected compatible cache", async () => {
