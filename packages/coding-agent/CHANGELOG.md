@@ -5,6 +5,20 @@
 ### Fixed
 
 - Model fallback and primary-model restoration after cooldown (including for advisors) now account for Antigravity CLI's 150 KB conversation replay limit instead of switching to an Antigravity CLI model whose replay would fail ([#23802](https://github.com/can1357/oh-my-pi/pull/23802) by [@eggpeat](https://github.com/eggpeat))
+### Added
+
+- `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
+- Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
+- The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+
+### Changed
+
+- A usage-aware fallback returns to the model it left once that model's usage recovers; while it stands in, the `/switch` picker and bare `/switch` or `/model` name that model ([#23395](https://github.com/can1357/oh-my-pi/pull/23395) by [@will-bogusz](https://github.com/will-bogusz))
+- A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

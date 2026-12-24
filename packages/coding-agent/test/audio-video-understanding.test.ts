@@ -228,7 +228,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		});
 	});
 
-	test("prepares native WAV audio verbatim and transcodes FLAC audio to audio/mp4", async () => {
+	test("prepares native WAV audio verbatim and transcodes FLAC audio to MP3", async () => {
 		const native = await prepareAudioContent(wavAudioPath, { sourcePath: wavAudioPath });
 		expect(native.transcoded).toBe(false);
 		expect(native.audio.mimeType).toBe("audio/wav");
@@ -238,7 +238,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 
 		const transcoded = await prepareAudioContent(flacAudioPath, { sourcePath: flacAudioPath });
 		expect(transcoded.transcoded).toBe(true);
-		expect(transcoded.audio.mimeType).toBe("audio/mp4");
+		expect(transcoded.audio.mimeType).toBe("audio/mpeg");
 		expect(transcoded.audio.data.length).toBeGreaterThan(0);
 		expect(transcoded.waveform).toHaveLength(AUDIO_WAVEFORM_BINS);
 		expect(Math.max(...(transcoded.waveform ?? []))).toBe(1);
