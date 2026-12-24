@@ -4069,32 +4069,17 @@ export function recordResponsesInputTransformations(
 	}
 	if (transformations.length === 0) return;
 	output.inputTransformations = transformations;
-	// The server reports the same removals on every replay. Compare with the last reply
-	// in this branch, including after a restart, without retaining a session-wide ID set.
+	// The server repeats its removals on every replay; warn only about those the
+	// previous reply from this model did not already report.
 	const previous = history?.findLast(message => message.role === "assistant");
-	const prior =
-		previous?.api === output.api && previous.provider === output.provider && previous.model === output.model
-			? previous.inputTransformations
-			: undefined;
-	let reported: Set<string> | undefined;
-	let removed: ProviderInputTransformation[] | undefined;
-	for (let index = 0; index < transformations.length; index++) {
-		const change = transformations[index];
-		if (change.reason !== "prefix_mismatch") continue;
-		if (prior?.length && typeof change.id === "string" && change.id) {
-			// Identical lists need no lookup table.
-			if (prior[index]?.reason === change.reason && prior[index].id === change.id) continue;
-			if (!reported) {
-				reported = new Set();
-				for (const old of prior) {
-					if (old.reason === "prefix_mismatch" && typeof old.id === "string") reported.add(old.id);
-				}
-			}
-			if (reported.has(change.id)) continue;
+	const reported = new Set<unknown>();
+	if (previous?.api === output.api && previous.provider === output.provider && previous.model === output.model) {
+		for (const old of previous.inputTransformations ?? []) {
+			if (old.reason === "prefix_mismatch" && typeof old.id === "string" && old.id) reported.add(old.id);
 		}
-		(removed ??= []).push(change);
 	}
-	if (!removed) return;
+	const removed = transformations.filter(change => change.reason === "prefix_mismatch" && !reported.has(change.id));
+	if (removed.length === 0) return;
 	logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
 		model: output.model,
 		count: removed.length,
