@@ -1,12 +1,12 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import { parseServiceTier, type ServiceTier } from "@oh-my-pi/pi-ai/types";
 import {
 	checkpointWal,
-	getDbBusyTimeoutMs,
 	initializeSqliteSchema,
 	logger,
 	openSqliteDatabaseSync,
+	openSqliteReader,
 	type SqliteFileIdentity,
 	sqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
@@ -324,7 +324,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT N
 	#move(): void {
 		if (this.#marked(MOVED_KEY)) return;
 		if (fs.existsSync(this.#agentDbPath)) {
-			using agentDb = openLiveReader(this.#agentDbPath);
+			using agentDb = openSqliteReader(this.#agentDbPath, { heldOpen: true });
 			if (agentDb.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_perf'").get()) {
 				this.#put(readLegacyModelPerf(agentDb));
 				const imported = agentDb
@@ -356,21 +356,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT N
 	}
 }
 
-/**
- * Opens a database that another thread of this process may hold open. `openSqliteReader` reads the
- * header through a descriptor of its own first, and closing that releases this process's POSIX locks on
- * the file. Not `readonly`: macOS cannot open a WAL database read-only once its sidecars are gone.
- */
-function openLiveReader(dbPath: string): Database {
-	const db = new Database(dbPath, { readwrite: true, create: false });
-	db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-	db.run("PRAGMA query_only = ON");
-	return db;
-}
-
 /** Per-model sums over the measurable rows of a stats.db; see {@link ModelPerfStore.backfill}. */
 async function sumStatsHistory(statsDbPath: string): Promise<{ sums: Map<string, ModelPerfRow>; imported: number }> {
-	using statsDb = openLiveReader(statsDbPath);
+	using statsDb = openSqliteReader(statsDbPath, { heldOpen: true });
 	// Stats databases written before the served-tier column existed cannot
 	// separate a fast serving path's samples from standard ones; those rows
 	// import as standard-tier history.

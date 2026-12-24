@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `heldOpen` option to `openSqliteReader` for reading a database that the same process may already have open, without releasing its locks on the file ([#24216](https://github.com/can1357/oh-my-pi/pull/24216) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
