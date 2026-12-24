@@ -34,7 +34,7 @@
  */
 import { buildModel } from "../build";
 import { Effort, STANDARD_EFFORTS } from "../effort";
-import type { Api, Model, ModelSpec, Provider, ThinkingConfig } from "../types";
+import { type Api, INPUT_MODALITIES, type Model, type ModelSpec, type Provider, type ThinkingConfig } from "../types";
 import { resolveModelPolicy } from "./resolve";
 import { parseRevision, parseRevisionConstraint, type RevisionTerm, revisionSatisfies } from "./revision";
 import { collapseVariantId, collapseVocabulary, stripThinkingVariantSuffix } from "./taxonomy";
@@ -948,10 +948,10 @@ function collapseWithTable<TSpec extends VariantSpecLike>(
 			if (family.suppressWhenOff) thinking.suppressWhenOff = true;
 		}
 
-		const input: ("text" | "image" | "audio")[] = [];
-		if (memberSpecs.some(spec => spec.input.includes("text"))) input.push("text");
-		if (memberSpecs.some(spec => spec.input.includes("image"))) input.push("image");
-		if (memberSpecs.some(spec => spec.input.includes("audio"))) input.push("audio");
+		const input: ModelSpec["input"] = [];
+		for (const modality of INPUT_MODALITIES) {
+			if (memberSpecs.some(spec => spec.input.includes(modality))) input.push(modality);
+		}
 
 		// `cursorMaxMode` gates the `max_mode` request flag. The collapsed row
 		// otherwise inherits `memberSpecs[0]`, so a family whose max-mode member
