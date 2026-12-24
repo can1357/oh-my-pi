@@ -36,6 +36,15 @@ export const cfgGcStrip = register({ id: "gc.strip", type: "boolean", default: f
 
 export const cfgGcStripAfterDays = register({ id: "gc.stripAfterDays", type: "number", default: 30 });
 
+// Opt-in: permanently deletes the tool output of old finished subagents.
+export const cfgGcSubagentOutput = register({ id: "gc.subagentOutput", type: "boolean", default: false });
+
+export const cfgGcSubagentOutputAfterDays = register({
+	id: "gc.subagentOutputAfterDays",
+	type: "number",
+	default: 90,
+});
+
 // Opt-in: an interactive launch starts a detached `omp gc --compress --apply`
 // at most once a day, so idle sessions get compressed without anyone asking.
 export const cfgGcAutoCompress = register({ id: "gc.autoCompress", type: "boolean", default: false });

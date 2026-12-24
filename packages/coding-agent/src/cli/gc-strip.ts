@@ -55,9 +55,7 @@ const LINE_INDEX = Symbol("lineIndex");
 type TaggedMessage = AgentMessage & { [LINE_INDEX]?: number };
 
 /** What stripping one transcript removes, planned against the file as it was at `stat`. */
-export interface StripPlan {
-	file: string;
-	stat: BigIntStats;
+export interface StripPlan extends PlannedTranscript {
 	/** Line indices whose replay data is removed. */
 	strip: ReadonlySet<number>;
 	/** Records that lose replay data. */
@@ -150,7 +148,7 @@ function stripRecord(record: unknown): boolean {
 	return changed;
 }
 
-function parseRecord(text: string): unknown {
+export function parseRecord(text: string): unknown {
 	try {
 		return JSON.parse(text);
 	} catch {
@@ -221,7 +219,7 @@ function protectedTurnLines(entries: SessionEntry[]): Set<number> | undefined {
 }
 
 /** Decoded lines of a transcript, gunzipped for an archived `.jsonl.gz`. */
-async function* transcriptLines(file: string): AsyncGenerator<{ bytes: Uint8Array; text: string }> {
+export async function* transcriptLines(file: string): AsyncGenerator<{ bytes: Uint8Array; text: string }> {
 	const decoder = new TextDecoder();
 	const source = Bun.file(file).stream();
 	const stream = file.endsWith(GZIP_SUFFIX) ? source.pipeThrough(new DecompressionStream("gzip")) : source;
@@ -267,15 +265,24 @@ export async function planStrip(file: string, idleBeforeMs: number): Promise<Str
 	return plan.records > 0 ? plan : undefined;
 }
 
-/** The planned file's lines, stripped, batched into write-sized chunks. */
-async function* strippedChunks(plan: StripPlan): AsyncGenerator<Buffer> {
+/** Replacement text for the transcript line at `index`, or undefined to keep its bytes. */
+export type RewriteLine = (text: string, index: number) => string | undefined;
+
+/** A transcript as it was when its rewrite was planned. */
+export interface PlannedTranscript {
+	file: string;
+	stat: BigIntStats;
+}
+
+/** The planned file's lines, rewritten, batched into write-sized chunks. */
+async function* rewrittenChunks(file: string, rewriteLine: RewriteLine): AsyncGenerator<Buffer> {
 	const parts: Uint8Array[] = [];
 	let size = 0;
 	let index = -1;
-	for await (const { bytes, text } of transcriptLines(plan.file)) {
+	for await (const { bytes, text } of transcriptLines(file)) {
 		index += 1;
-		const record = plan.strip.has(index) ? parseRecord(text) : undefined;
-		const line = stripRecord(record) ? Buffer.from(JSON.stringify(record)) : bytes;
+		const rewritten = rewriteLine(text, index);
+		const line = rewritten === undefined ? bytes : Buffer.from(rewritten);
 		parts.push(line, NEWLINE);
 		size += line.length + 1;
 		if (size < WRITE_CHUNK_BYTES) continue;
@@ -287,7 +294,7 @@ async function* strippedChunks(plan: StripPlan): AsyncGenerator<Buffer> {
 }
 
 /** The planned file is still the one scanned: same inode, size, and mtime, and still its only link. */
-function unchangedSincePlan(plan: StripPlan): boolean {
+export function unchangedSincePlan(plan: PlannedTranscript): boolean {
 	const current = fsSync.lstatSync(plan.file, { bigint: true });
 	return (
 		current.ino === plan.stat.ino &&
@@ -304,14 +311,18 @@ function utimeSeconds(ns: bigint): number {
 }
 
 /**
- * Replace the planned transcript with its stripped copy, staged beside it with
+ * Replace the planned transcript with its rewritten copy, staged beside it with
  * the original's timestamps. A `.jsonl` transcript is swapped under the session
  * publish lock that serializes appends. Returns false, replacing nothing, when
  * the file changed since it was planned.
  *
  * @throws When the copy cannot be written or a writer holds the publish lock.
  */
-export async function applyStrip(plan: StripPlan, storage: FileSessionStorage): Promise<boolean> {
+export async function rewriteTranscript(
+	plan: PlannedTranscript,
+	rewriteLine: RewriteLine,
+	storage: FileSessionStorage,
+): Promise<boolean> {
 	const staged = sessionStagingPath(plan.file);
 	const mode = Number(plan.stat.mode & FILE_PERMISSION_MASK);
 	try {
@@ -323,8 +334,9 @@ export async function applyStrip(plan: StripPlan, storage: FileSessionStorage): 
 			throw error;
 		}
 		const sink = handle.createWriteStream();
-		if (plan.file.endsWith(GZIP_SUFFIX)) await pipeline(strippedChunks(plan), createGzip({ level: 9 }), sink);
-		else await pipeline(strippedChunks(plan), sink);
+		if (plan.file.endsWith(GZIP_SUFFIX))
+			await pipeline(rewrittenChunks(plan.file, rewriteLine), createGzip({ level: 9 }), sink);
+		else await pipeline(rewrittenChunks(plan.file, rewriteLine), sink);
 		await fs.utimes(staged, utimeSeconds(plan.stat.atimeNs), utimeSeconds(plan.stat.mtimeNs));
 		if (!plan.file.endsWith(GZIP_SUFFIX)) {
 			return storage.replaceSessionFileSync(plan.file, staged, () => unchangedSincePlan(plan));
@@ -337,4 +349,17 @@ export async function applyStrip(plan: StripPlan, storage: FileSessionStorage): 
 		// Gone after a publish; otherwise the unpublished copy.
 		await fs.rm(staged, { force: true });
 	}
+}
+
+/** Replace the planned transcript with its stripped copy; see {@link rewriteTranscript}. */
+export function applyStrip(plan: StripPlan, storage: FileSessionStorage): Promise<boolean> {
+	return rewriteTranscript(
+		plan,
+		(text, index) => {
+			if (!plan.strip.has(index)) return undefined;
+			const record = parseRecord(text);
+			return stripRecord(record) ? JSON.stringify(record) : undefined;
+		},
+		storage,
+	);
 }

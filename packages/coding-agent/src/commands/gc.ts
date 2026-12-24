@@ -25,6 +25,9 @@ export default class Gc extends Command {
 			description:
 				"Strip provider replay data (signatures, encrypted reasoning, cached responses) from idle sessions",
 		}),
+		"subagent-output": Flags.boolean({
+			description: "Permanently delete tool output of finished subagents in long-idle sessions",
+		}),
 		"cold-archive-after-days": Flags.integer({ description: "Minimum session age before archiving" }),
 		"retain-newest-global": Flags.integer({ description: "Always keep this many newest sessions active" }),
 		"retain-newest-per-cwd": Flags.integer({ description: "Always keep this many newest sessions per cwd active" }),
@@ -34,6 +37,9 @@ export default class Gc extends Command {
 		"stale-retain-days": Flags.integer({ description: "Minimum debug report/collab replica age before pruning" }),
 		"compress-after-days": Flags.integer({ description: "Minimum idle days before compressing a session" }),
 		"strip-after-days": Flags.integer({ description: "Minimum idle days before stripping a session" }),
+		"subagent-output-after-days": Flags.integer({
+			description: "Minimum idle days of a session and all its subagents before deleting subagent output",
+		}),
 	};
 
 	async run(): Promise<void> {
@@ -49,6 +55,7 @@ export default class Gc extends Command {
 				stale: flags.stale,
 				compress: flags.compress,
 				strip: flags.strip,
+				subagentOutput: flags["subagent-output"],
 				coldArchiveAfterDays: flags["cold-archive-after-days"],
 				retainNewestGlobal: flags["retain-newest-global"],
 				retainNewestPerCwd: flags["retain-newest-per-cwd"],
@@ -56,6 +63,7 @@ export default class Gc extends Command {
 				staleRetainDays: flags["stale-retain-days"],
 				compressAfterDays: flags["compress-after-days"],
 				stripAfterDays: flags["strip-after-days"],
+				subagentOutputAfterDays: flags["subagent-output-after-days"],
 			},
 			progress: process.stderr,
 		};
