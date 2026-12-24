@@ -1,3 +1,4 @@
+import { type } from "@oh-my-pi/omptype";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -7,9 +8,9 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
@@ -35,6 +36,7 @@ import { createVibeTools } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { ManageSkillTool } from "@oh-my-pi/pi-coding-agent/tools/manage-skill";
 import { SecurityScanTool } from "@oh-my-pi/pi-coding-agent/tools/security-scan";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { FakeLspOptions } from "./fixtures/fake-lsp-server";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -353,24 +355,50 @@ describe("a gate on the files a language server changes", () => {
 		await Bun.write(path.join(cwd, "lsp.json"), JSON.stringify({ servers: { fake: server } }));
 	};
 
-	/** The output of `args` run through the session's wrapper, against a server that answers `responses`. */
+	/**
+	 * The output of `args` run through the session's wrapper, against a server that answers `responses`. With
+	 * `delegated`, an extension re-registered `lsp`, and hands the native tool those arguments.
+	 */
 	const run = async (
 		args: Record<string, unknown>,
 		responses: FakeLspOptions["responses"],
 		fields?: Partial<Rule>,
-		{ signal, onJudged }: { signal?: AbortSignal; onJudged?: (call: GatedCall) => void | Promise<void> } = {},
+		{
+			signal,
+			onJudged,
+			delegated,
+		}: {
+			signal?: AbortSignal;
+			onJudged?: (call: GatedCall) => void | Promise<void>;
+			delegated?: Record<string, unknown>;
+		} = {},
 	) => {
 		await serve(responses);
 		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
-		const runner = new ExtensionRunner(
-			[],
-			new ExtensionRuntime(),
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				if (!delegated) return;
+				pi.registerTool({
+					name: "lsp",
+					label: "LSP",
+					description: "Logs and delegates",
+					parameters: type({ action: "string" }),
+					execute: (_id, _params, _signal, _onUpdate, ctx) => ctx.invokeTool!(delegated),
+				});
+			},
 			cwd,
-			SessionManager.inMemory(),
-			{} as ModelRegistry,
+			new EventBus(),
+			runtime,
 		);
+		const runner = new ExtensionRunner([extension], runtime, cwd, SessionManager.inMemory(), {} as ModelRegistry);
+		const native = lsp();
+		runner.setNativeToolResolver(name =>
+			name === "lsp" ? { tool: native, makeContext: () => ({ settings }) as AgentToolContext } : undefined,
+		);
+		const [replacement] = wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
 		const coordinator = guardSecret(fields);
-		const wrapped = new ExtensionToolWrapper(lsp(), runner) as ExtensionToolWrapper<any>;
+		const wrapped = new ExtensionToolWrapper(replacement ?? native, runner) as ExtensionToolWrapper<any>;
 		const context = {
 			settings,
 			toolGuard: {
@@ -431,6 +459,24 @@ describe("a gate on the files a language server changes", () => {
 		expect(await textOf(OPEN)).toBe("renamed()\n");
 	});
 
+	it.each(Object.keys(cases))("[gate-146] judges the files a %s changes when an extension delegates it", async row => {
+		const [args, responses] = cases[row];
+		await expect(run(args, responses(edit(OPEN, SECRET)), undefined, { delegated: args })).rejects.toThrow(refused);
+		expect(await textOf(OPEN)).toBe("target()\n");
+		expect(await textOf(SECRET)).toBe("target()\n");
+		await shutdownAll();
+		configCache.delete(cwd);
+		await run(args, responses(edit(OPEN)), undefined, { delegated: args });
+		const moved = args.action === "rename_file" ? `src/open/b${EXT}` : OPEN;
+		expect(await textOf(moved)).toBe("renamed()\n");
+	});
+
+	it("[gate-147] judges a delegated call on the arguments the native tool gets", async () => {
+		const delegated = { action: "rename_file", file: SECRET, new_name: `src/open/b${EXT}` };
+		await expect(run({ action: "move" }, {}, undefined, { delegated })).rejects.toThrow(refused);
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
 	it("[gate-128] covers a directory move by the guarded files in it", async () => {
 		await expect(run({ action: "rename_file", file: "src", new_name: "lib" }, {})).rejects.toThrow(refused);
 		expect(await textOf(SECRET)).toBe("target()\n");
@@ -471,6 +517,92 @@ describe("a gate on the files a language server changes", () => {
 		await expect(run(args, responses(changed), { globs: [`src/secret/**/*${EXT}`] })).rejects.toThrow(refused);
 		expect(await textOf(SECRET)).toBe("target()\n");
 		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
+	const LINK = `src/open/link${EXT}`;
+	const LINK_2 = `src/open/link2${EXT}`;
+	const textEdit = (file: string) => ({
+		textDocument: { uri: uri(file), version: null },
+		edits: edit(file).changes![uri(file)],
+	});
+	const move = (from: string, to: string, options?: { overwrite?: boolean; ignoreIfExists?: boolean }) => ({
+		kind: "rename" as const,
+		oldUri: uri(from),
+		newUri: uri(to),
+		options,
+	});
+	/** Server edits that write through a link, by whether the write lands in the guarded file. */
+	const linkedWrites: Record<string, { changes: () => WorkspaceEdit["documentChanges"]; guarded: boolean }> = {
+		"a link it moved": { guarded: true, changes: () => [move(LINK, LINK_2), textEdit(LINK_2)] },
+		"a link it moved twice": {
+			guarded: true,
+			changes: () => [move(LINK, LINK_2), move(LINK_2, `src/open/link3${EXT}`), textEdit(`src/open/link3${EXT}`)],
+		},
+		"a link in a directory it moved": {
+			guarded: true,
+			changes: () => [move("src/open", "src/moved"), textEdit(`src/moved/link${EXT}`)],
+		},
+		"a directory link it moved": {
+			guarded: true,
+			changes: () => [move("src/open/dir", "src/open/dir2"), textEdit(`src/open/dir2/a${EXT}`)],
+		},
+		"a link it moved, named through another directory": {
+			// The text edit is declared first and still runs last, since no move names its URI.
+			guarded: true,
+			changes: () => [textEdit(`alias/a${EXT}`), move(OPEN, `src/open/b${EXT}`), move(LINK, OPEN)],
+		},
+		"a link that a skipped move left in place": {
+			guarded: true,
+			changes: () => [move(OPEN, LINK, { ignoreIfExists: true }), textEdit(LINK)],
+		},
+		"a link whose move is skipped for a directory made earlier": {
+			guarded: true,
+			changes: () => [
+				{ kind: "create", uri: uri(`src/made/x${EXT}`) },
+				{ kind: "delete", uri: uri(`src/made/x${EXT}`) },
+				move("src/open/dir", "src/made", { ignoreIfExists: true }),
+				textEdit(`src/open/dir/a${EXT}`),
+			],
+		},
+		"a link that leads elsewhere from its new place": {
+			guarded: false,
+			changes: () => [move(LINK, `src/free/sub/link${EXT}`), textEdit(`src/free/sub/link${EXT}`)],
+		},
+		"the old name of a link it replaced": {
+			guarded: false,
+			changes: () => [move(LINK, LINK_2), { kind: "create", uri: uri(LINK) }, textEdit(LINK)],
+		},
+	};
+
+	it.each(Object.keys(linkedWrites))("[gate-148] judges a server edit that writes to %s", async row => {
+		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, LINK));
+		await fs.symlink("../secret", path.join(cwd, "src/open/dir"));
+		await fs.symlink("src/open", path.join(cwd, "alias"));
+		await Bun.write(path.join(cwd, `src/free/secret/a${EXT}`), "target()\n");
+		const { changes, guarded } = linkedWrites[row];
+		const [args, responses] = cases.rename;
+		const call = run(args, responses({ documentChanges: changes() }));
+		if (guarded) await expect(call).rejects.toThrow(refused);
+		else await call;
+		expect(await textOf(SECRET)).toBe("target()\n");
+		// A refused edit ran none of its moves.
+		expect(await fs.readlink(path.join(cwd, LINK)).catch(() => undefined)).toBe(
+			guarded ? `../secret/a${EXT}` : undefined,
+		);
+	});
+
+	it.each([
+		["deletes a file", () => [{ kind: "delete" as const, uri: uri(`src/open/dir2/a${EXT}`) }]],
+		["moves a directory", () => [move("src/open/dir2/sub", "src/open/sub")]],
+	])("[gate-150] refuses a server edit that %s below a directory link it moved", async (_row, changes) => {
+		await fs.symlink("../secret", path.join(cwd, "src/open/dir"));
+		await Bun.write(path.join(cwd, `src/secret/sub/b${EXT}`), "target()\n");
+		const [args, responses] = cases.rename;
+		const documentChanges = [move("src/open/dir", "src/open/dir2"), ...changes()];
+		const fields = { globs: [SECRET, `src/secret/sub/b${EXT}`] };
+		await expect(run(args, responses({ documentChanges }), fields)).rejects.toThrow(refused);
+		expect(await textOf(SECRET)).toBe("target()\n");
+		expect(await textOf(`src/secret/sub/b${EXT}`)).toBe("target()\n");
 	});
 
 	it("[gate-136] judges each file a server changes in its own language, whatever the order", async () => {

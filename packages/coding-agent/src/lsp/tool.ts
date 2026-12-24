@@ -75,6 +75,7 @@ import {
 	type RenameReferenceEdit,
 	rangesOverlap,
 	sortAndValidateTextEdits,
+	type WorkspaceEditOp,
 } from "./edits";
 import { detectLspmux } from "./lspmux";
 import {
@@ -1193,14 +1194,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// the reference edits back so the source, destination, and every
 			// reference file are left unchanged.
 			// The gate judged the two paths the call names, not the references or what a directory holds.
-			const documentChanges: WorkspaceEdit["documentChanges"] = referenceEdits.map(({ filePath, edits }) => ({
-				textDocument: { uri: fileToUri(filePath), version: null },
+			const ops: WorkspaceEditOp[] = referenceEdits.map(({ filePath, edits }) => ({
+				kind: "text",
+				uri: fileToUri(filePath),
 				edits,
 			}));
 			if (sourceStat.isDirectory()) {
-				documentChanges.push({ kind: "rename", oldUri: fileToUri(source), newUri: fileToUri(dest) });
+				ops.push({ kind: "rename", oldUri: fileToUri(source), newUri: fileToUri(dest) });
 			}
-			await judgeWorkspaceEdit({ documentChanges }, judgeFiles, signal);
+			await judgeWorkspaceEdit(ops, judgeFiles, signal);
 			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 

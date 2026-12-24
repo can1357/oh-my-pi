@@ -1,9 +1,10 @@
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, isEnotdir, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import type { ChangedFile, JudgeFiles } from "../tools/earlier-calls";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, removalDestination, writeDestination } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError, throwIfAborted } from "../tools/tool-errors";
 import type {
@@ -221,7 +222,7 @@ export async function applyEditsThenRename(
 // Workspace Edit Application
 // =============================================================================
 
-type WorkspaceEditOp =
+export type WorkspaceEditOp =
 	| { kind: "text"; uri: string; edits: TextEdit[] }
 	| { kind: "create"; uri: string; options?: CreateFileOptions }
 	| { kind: "rename"; oldUri: string; newUri: string; options?: RenameFileOptions }
@@ -303,67 +304,167 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 	return ops;
 }
 
+/** The operations of `edit` in the order {@link applyWorkspaceEdit} runs them. */
+export function workspaceEditOps(edit: WorkspaceEdit): WorkspaceEditOp[] {
+	if (edit.documentChanges) return planDocumentChanges(edit.documentChanges);
+	return Object.entries(edit.changes ?? {}).map(([uri, edits]) => ({ kind: "text", uri, edits }));
+}
+
 /**
- * Has `judgeFiles` judge every file `edit` changes, and rejects when it refuses one or `signal` aborted meanwhile. Every
- * edit a language server decides on passes here before its first write, whatever applies it.
+ * Has `judgeFiles` judge every file `ops` change, and rejects when it refuses one or `signal` aborted meanwhile. Every
+ * edit a language server decides on passes here before its first write, whatever applies it, with its operations in the
+ * order they will run.
  */
 export async function judgeWorkspaceEdit(
-	edit: WorkspaceEdit,
+	ops: readonly WorkspaceEditOp[],
 	judgeFiles: JudgeFiles | undefined,
 	signal?: AbortSignal,
 ): Promise<void> {
-	if (judgeFiles) await judgeFiles(await workspaceEditFiles(edit));
+	if (judgeFiles) await judgeFiles(await changedFiles(ops));
 	throwIfAborted(signal);
 }
 
 /**
- * The files `edit` changes, creates, moves or deletes, with the text it writes to each. A directory it moves or deletes
- * counts with every file in it, a moved one at both ends, and so does a directory that a move overwrites.
+ * The files `ops` change, create, move or delete, with the text they write to each. A directory they move or delete
+ * counts with every file in it, a moved one at both ends, and so does a directory that a move overwrites. Each operation
+ * is followed through the links as the ones before it leave them: a write to a link they moved changes the file it leads
+ * to from there.
  */
-async function workspaceEditFiles(edit: WorkspaceEdit): Promise<ChangedFile[]> {
-	const files: ChangedFile[] = Object.entries(edit.changes ?? {}).map(([uri, edits]) => ({
-		path: uriToFile(uri),
-		text: edits.map(({ newText }) => newText),
-	}));
-	const moved = new Set<string>();
-	/** What earlier operations of the edit create or move somewhere, which the disk does not show yet. */
-	const placed = new Set<string>();
-	const contents = async (root: string) => {
-		const below = [...placed].filter(file => file !== root && pathIsWithinLexical(root, file));
-		if (await isDirectory(root)) for await (const entry of entriesBelow(root)) below.push(entry.path);
-		return below;
+async function changedFiles(ops: readonly WorkspaceEditOp[]): Promise<ChangedFile[]> {
+	const planned = new PlannedFiles();
+	const written: ChangedFile[] = [];
+	const moved = new Map<string, ChangedFile>();
+	/** Adds what is `inside` the directory `root`, or `root` itself for `""`; `entry` is where `root` really is. */
+	const addMoved = (root: string, entry: string | undefined, inside: readonly string[]) => {
+		for (const name of inside) {
+			const file = path.join(root, name);
+			const destination = entry === undefined ? undefined : path.join(entry, name);
+			moved.set(`${file}\0${destination}`, { path: file, moved: true, destination });
+		}
 	};
-	for (const change of edit.documentChanges ?? []) {
-		if (!("kind" in change)) {
-			const text = change.edits.map(textEdit => ("newText" in textEdit ? textEdit.newText : ""));
-			files.push({ path: uriToFile(change.textDocument.uri), text });
-		} else if (change.kind === "create") {
-			const file = uriToFile(change.uri);
-			files.push({ path: file });
-			placed.add(file);
-		} else if (change.kind === "delete") {
-			const root = uriToFile(change.uri);
-			for (const file of [root, ...(await contents(root))]) moved.add(file);
+	const contents = async (entry: string | undefined) => ["", ...(entry ? await planned.below(entry) : [])];
+	for (const op of ops) {
+		if (op.kind === "text") {
+			const file = uriToFile(op.uri);
+			const destination = await writeDestination(file, planned.diskPath);
+			written.push({ path: file, text: op.edits.map(({ newText }) => newText), destination });
+		} else if (op.kind === "create") {
+			const file = uriToFile(op.uri);
+			const destination = await writeDestination(file, planned.diskPath);
+			written.push({ path: file, destination });
+			if (destination !== undefined && !(await planned.exists(destination))) await planned.create(destination);
+		} else if (op.kind === "delete") {
+			const root = uriToFile(op.uri);
+			const entry = await removalDestination(root, planned.diskPath);
+			addMoved(root, entry, await contents(entry));
+			if (entry !== undefined) planned.remove(entry);
 		} else {
-			const source = uriToFile(change.oldUri);
-			const dest = uriToFile(change.newUri);
-			for (const file of [dest, ...(await contents(dest))]) moved.add(file);
-			for (const file of [source, ...(await contents(source))]) {
-				const target = path.join(dest, path.relative(source, file));
-				moved.add(file).add(target);
-				placed.add(target);
-			}
+			const source = uriToFile(op.oldUri);
+			const dest = uriToFile(op.newUri);
+			const from = await removalDestination(source, planned.diskPath);
+			const to = await removalDestination(dest, planned.diskPath);
+			addMoved(dest, to, await contents(to));
+			const carried = await contents(from);
+			addMoved(source, from, carried);
+			addMoved(dest, to, carried);
+			if (from === undefined || to === undefined) continue;
+			// Without `overwrite`, a move to an existing entry is skipped or fails.
+			if (op.options?.overwrite || !(await planned.exists(to))) await planned.move(from, to);
 		}
 	}
-	return [...files, ...Array.from(moved, file => ({ path: file, moved: true }))];
+	return [...written, ...moved.values()];
 }
 
-/** Whether `file` is a directory itself, not a link to one; a missing one is not. */
-async function isDirectory(file: string): Promise<boolean> {
+/** What is at an entry: what the disk has at `disk` now, a file or directory an operation created, or nothing. */
+type HeldEntry = { disk: string } | "file" | "directory" | undefined;
+
+/**
+ * The files as operations that have not run yet will leave them. An entry is an absolute path with the links of its
+ * directory followed.
+ */
+class PlannedFiles {
+	/** What the operations moved, created or removed, by entry; everything else stays as it is on disk. */
+	readonly #entries = new Map<string, HeldEntry>();
+
+	#heldAt(entry: string): HeldEntry {
+		for (let at = entry; ; at = path.dirname(at)) {
+			if (this.#entries.has(at)) {
+				const held = this.#entries.get(at);
+				if (at === entry) return held;
+				return typeof held === "object" ? { disk: path.join(held.disk, path.relative(at, entry)) } : undefined;
+			}
+			if (at === path.dirname(at)) return { disk: entry };
+		}
+	}
+
+	/** Where the disk has now what will be at `entry`; undefined when nothing on disk will be there. */
+	readonly diskPath = (entry: string): string | undefined => {
+		const held = this.#heldAt(entry);
+		return typeof held === "object" ? held.disk : undefined;
+	};
+
+	async exists(entry: string): Promise<boolean> {
+		const held = this.#heldAt(entry);
+		return typeof held === "object" ? (await entryStat(held.disk)) !== undefined : held !== undefined;
+	}
+
+	/** The paths, relative to `root`, of the files and links in it and the directories below it; no link is entered. */
+	async below(root: string): Promise<string[]> {
+		const names: string[] = [];
+		const inside = [...this.#entries].filter(([entry]) => entry !== root && pathIsWithinLexical(root, entry));
+		for (const [entry, held] of [[root, this.#heldAt(root)] as const, ...inside]) {
+			const name = path.relative(root, entry);
+			if (held === "file") names.push(name);
+			if (typeof held !== "object") continue;
+			const stat = await entryStat(held.disk);
+			if (!stat?.isDirectory()) {
+				if (stat) names.push(name);
+				continue;
+			}
+			for await (const { path: file } of entriesBelow(held.disk)) {
+				const below = path.relative(held.disk, file);
+				// Skips what an operation moved away, removed or replaced.
+				if (this.diskPath(path.join(entry, below)) === file) names.push(path.join(name, below));
+			}
+		}
+		return names.filter(name => name !== "");
+	}
+
+	/** Creates the missing directories above `entry`, as each operation that puts something there does. */
+	async #createParents(entry: string): Promise<void> {
+		for (let at = path.dirname(entry); !(await this.exists(at)); at = path.dirname(at)) {
+			this.#entries.set(at, "directory");
+		}
+	}
+
+	async create(entry: string): Promise<void> {
+		await this.#createParents(entry);
+		this.#entries.set(entry, "file");
+	}
+
+	remove(entry: string): void {
+		for (const inner of this.#entries.keys()) if (pathIsWithinLexical(entry, inner)) this.#entries.delete(inner);
+		this.#entries.set(entry, undefined);
+	}
+
+	async move(from: string, to: string): Promise<void> {
+		if (from === to) return;
+		await this.#createParents(to);
+		const held = this.#heldAt(from);
+		const inside = [...this.#entries].filter(([entry]) => entry !== from && pathIsWithinLexical(from, entry));
+		this.remove(to);
+		this.remove(from);
+		this.#entries.set(to, held);
+		for (const [entry, inner] of inside) this.#entries.set(path.join(to, path.relative(from, entry)), inner);
+	}
+}
+
+/** What `file` itself is, a link not followed; undefined when it is missing. */
+async function entryStat(file: string): Promise<Stats | undefined> {
 	try {
-		return (await fs.lstat(file)).isDirectory();
+		return await fs.lstat(file);
 	} catch (error) {
-		if (isEnoent(error) || isEnotdir(error)) return false;
+		if (isEnoent(error) || isEnotdir(error)) return undefined;
 		throw error;
 	}
 }

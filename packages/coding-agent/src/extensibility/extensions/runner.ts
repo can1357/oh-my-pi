@@ -46,7 +46,7 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker } from "../../tools/approval";
+import { ApprovalBroker, resolveToolTier } from "../../tools/approval";
 import { nestedCallOrigin } from "../../tools/context";
 import { earlierCalls, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
@@ -60,6 +60,7 @@ import { readonlySkillCopy, type Skill } from "../skills";
 import { startExtensionAgent } from "./agent-run";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
+import { foundFilesJudge, judgesFoundFiles } from "./found-files";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
@@ -980,10 +981,11 @@ export class ExtensionRunner {
 	 * Run the native built-in of `name` with `params` and return its result — the delegation target
 	 * of a same-tool `ctx.invokeTool`. Calls the unwrapped native `execute` directly with the loop's
 	 * ordinary tool context, so it inherits the caller's already-granted approval (the caller is the
-	 * same tool) rather than re-running the approval gate. A native tool that finds its files on disk
-	 * is still judged by the rule gates, on `params`, which the caller's own call need not show. `depth` guards a wrapper that recurses into itself;
-	 * it is per call chain (threaded from the caller), not session-global, so concurrent independent
-	 * delegations do not interfere.
+	 * same tool) rather than re-running the approval gate. A native tool that finds its files on disk or
+	 * while it runs is still judged by the rule gates, on `params`, which the caller's own call need not
+	 * show, and on the files it finds. `depth` guards a wrapper that recurses into itself; it is per call
+	 * chain (threaded from the caller), not session-global, so concurrent independent delegations do not
+	 * interfere.
 	 */
 	async invokeNativeTool<TDetails = unknown>(
 		name: string,
@@ -1015,29 +1017,31 @@ export class ExtensionRunner {
 		if (options?.callerId !== undefined) {
 			context = { ...context, origin: nestedCallOrigin(context, options.callerId) };
 		}
-		if (findsTargets(resolved.tool)) {
+		const findsFiles = judgesFoundFiles(resolved.tool);
+		if (findsFiles || findsTargets(resolved.tool)) {
 			const { origin, toolCall, toolSecrets: secrets, toolGuard } = context;
-			const refusal = await (toolGuard ?? { check: this.runToolGuard.bind(this) }).check(
-				{
-					toolCallId,
-					tool: resolved.tool,
-					args: params,
-					judgmentArgs: secrets?.sanitizeArguments(params, name),
-					sanitizeText: secrets?.sanitizeText,
-					batchId: origin?.batchId ?? toolCall?.batchId,
-					// When this call is refused, the caller passing the gates ended no row of refusals.
-					callers: origin?.callers,
-					tier: "write",
-					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
-					prompted: true,
-					earlier: matches => earlierCalls(context, options?.signal, matches),
-					onTargets: judgedTargets => {
-						context = { ...context, judgedTargets };
-					},
+			const check = (guarded: ToolGuardCall) =>
+				toolGuard ? toolGuard.check(guarded, options?.signal) : this.runToolGuard(guarded, options?.signal);
+			const call: ToolGuardCall = {
+				toolCallId,
+				tool: resolved.tool,
+				args: params,
+				judgmentArgs: secrets?.sanitizeArguments(params, name),
+				sanitizeText: secrets?.sanitizeText,
+				batchId: origin?.batchId ?? toolCall?.batchId,
+				// When this call is refused, the caller passing the gates ended no row of refusals.
+				callers: origin?.callers,
+				tier: resolveToolTier(resolved.tool, params, context),
+				// Approval and the harm guard decided on the caller's call; only rule gates judge again.
+				prompted: true,
+				earlier: matches => earlierCalls(context, options?.signal, matches),
+				onTargets: judgedTargets => {
+					context = { ...context, judgedTargets };
 				},
-				options?.signal,
-			);
+			};
+			const refusal = await check(call);
 			if (refusal !== undefined) throw new Error(refusal);
+			if (findsFiles) context = { ...context, judgeFiles: foundFilesJudge(call, context, check) };
 		}
 		return (await resolved.tool.execute(
 			toolCallId,

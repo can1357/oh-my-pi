@@ -22,6 +22,7 @@ import type { JudgeFiles } from "../tools/earlier-calls";
 import {
 	applyWorkspaceEdit,
 	judgeWorkspaceEdit,
+	workspaceEditOps,
 	type ExecutedWorkspaceChange,
 	flattenWorkspaceTextEdits,
 	type RecordFileChange,
@@ -1270,8 +1271,9 @@ async function handleApplyEditRequest(
 				}),
 			);
 		};
+		const ops = workspaceEditOps(edit);
 		try {
-			await judgeWorkspaceEdit(edit, judgeAll);
+			await judgeWorkspaceEdit(ops, judgeAll);
 		} catch (err) {
 			for (const command of commands) command.refusal ??= err;
 			throw err;
@@ -1371,7 +1373,7 @@ export async function applyWorkspaceEditWithLsp(
 	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange; judgeFiles?: JudgeFiles } = {},
 ): Promise<string[]> {
 	const { signal, recordFileChange } = options;
-	await judgeWorkspaceEdit(edit, options.judgeFiles, signal);
+	await judgeWorkspaceEdit(workspaceEditOps(edit), options.judgeFiles, signal);
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {

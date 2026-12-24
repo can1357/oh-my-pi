@@ -445,8 +445,14 @@ const MAX_LINKS = 40;
  * Where a write to the absolute `filePath` lands: symlinks followed as the kernel follows them (a `..` after a link
  * leaves the link's destination), also ones whose destination does not exist yet. `undefined` when it cannot be told
  * (a link loop, an unreadable entry).
+ *
+ * To look ahead of moves that have not run yet, `diskPath` tells where the disk has now what will be at an entry then
+ * (its directory's links followed); `undefined` when nothing on disk will be there.
  */
-export async function writeDestination(filePath: string): Promise<string | undefined> {
+export async function writeDestination(
+	filePath: string,
+	diskPath: (entry: string) => string | undefined = entry => entry,
+): Promise<string | undefined> {
 	const separator = process.platform === "win32" ? /[\\/]/ : "/";
 	let { root: reached } = path.parse(filePath);
 	const ahead = filePath.slice(reached.length).split(separator).reverse();
@@ -458,13 +464,14 @@ export async function writeDestination(filePath: string): Promise<string | undef
 			continue;
 		}
 		const entry = path.join(reached, name);
+		const held = diskPath(entry);
 		let link: string;
 		try {
-			if (!(await fs.promises.lstat(entry)).isSymbolicLink()) {
+			if (held === undefined || !(await fs.promises.lstat(held)).isSymbolicLink()) {
 				reached = entry;
 				continue;
 			}
-			link = await fs.promises.readlink(entry);
+			link = await fs.promises.readlink(held);
 		} catch (error) {
 			if (!isEnoent(error)) return undefined;
 			reached = entry;
@@ -475,18 +482,23 @@ export async function writeDestination(filePath: string): Promise<string | undef
 		if (root) reached = path.resolve(reached, root);
 		ahead.push(...link.slice(root.length).split(separator).reverse());
 	}
-	// No link is left: this only settles the spelling (letter case, Windows short names).
-	return resolveEquivalentPath(reached, { throughMissing: true });
+	// No link is left: this only settles the spelling (letter case, Windows short names), of what is there already.
+	return diskPath(reached) === reached ? resolveEquivalentPath(reached, { throughMissing: true }) : reached;
 }
 
 /**
  * The entry a removal of the absolute `filePath` removes: the links of its directory followed, a link it names itself
- * not. `undefined` when it cannot be told, as for {@link writeDestination}.
+ * not. `undefined` when it cannot be told, and `diskPath` looks ahead, as for {@link writeDestination}.
  */
-export async function removalDestination(filePath: string): Promise<string | undefined> {
-	if (!(await isSymlink(filePath))) return writeDestination(filePath);
-	const directory = await writeDestination(path.dirname(filePath));
-	return directory === undefined ? undefined : path.join(directory, path.basename(filePath));
+export async function removalDestination(
+	filePath: string,
+	diskPath: (entry: string) => string | undefined = entry => entry,
+): Promise<string | undefined> {
+	const directory = await writeDestination(path.dirname(filePath), diskPath);
+	if (directory === undefined) return undefined;
+	const entry = path.join(directory, path.basename(filePath));
+	const held = diskPath(entry);
+	return held !== undefined && (await isSymlink(held)) ? entry : writeDestination(entry, diskPath);
 }
 
 /** Whether the path itself is a symlink, without following it. */

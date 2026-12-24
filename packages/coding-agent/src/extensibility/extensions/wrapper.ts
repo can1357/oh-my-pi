@@ -1,7 +1,6 @@
 /**
  * Tool wrappers for extensions.
  */
-import * as path from "node:path";
 import {
 	type AgentTool,
 	type AgentToolContext,
@@ -28,12 +27,9 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { nestedCallOrigin } from "../../tools/context";
-import { resolveSyscallTarget, writeDestination } from "../../tools/path-utils";
-import { type ChangedFile, earlierCalls, type JudgeFiles, type TargetFindingTool } from "../../tools/earlier-calls";
+import { earlierCalls } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
-import { ToolError } from "../../tools/tool-errors";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -41,6 +37,7 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../../tools
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
+import { foundFilesJudge, judgesFoundFiles } from "./found-files";
 import type { ExtensionRunner, ToolGuardCall } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, SourceInfo, ToolCallEventResult } from "./types";
 
@@ -227,41 +224,6 @@ function safetyCheckLines(checks: readonly ComputerSafetyCheck[], redact?: (text
 		const value = check.message || check.code || check.id;
 		return `${index + 1}. ${approvalData(redact?.(value) ?? value)}`;
 	});
-}
-
-/** Describes `files`, which a running call of `tool` is about to change, to the rule gates; it never executes. */
-function changedFilesTool(tool: AgentTool<any, any>, files: readonly ChangedFile[]): AgentTool & TargetFindingTool {
-	const paths = files.map(file => file.path);
-	// One section per file type: an `astCondition` reads a section in the language of its first file.
-	const types = [...Map.groupBy(files.keys(), index => path.extname(paths[index]).toLowerCase()).values()];
-	return {
-		name: tool.name,
-		customWireName: tool.customWireName,
-		label: tool.label,
-		description: tool.description,
-		parameters: tool.parameters,
-		touchedFiles: () => paths,
-		// The arguments hold no text an edit removes or a move carries, so no prefilter can rule a file out.
-		// The files come from `args`: the judge is shown this for arguments with secrets masked.
-		matcherSections: args => {
-			const call = args as { changes: readonly ChangedFile[] };
-			return types.map(indices => {
-				const changes = indices.map(index => call.changes[index]);
-				const names = changes.map(file => file.path);
-				return { path: names[0], paths: names, text: JSON.stringify({ ...call, changes }), partial: true };
-			});
-		},
-		findTargets: () =>
-			Promise.all(
-				files.map(async ({ path: file, moved }) => {
-					const canonical = moved ? await resolveSyscallTarget(file, false) : await writeDestination(file);
-					return { path: file, file, location: file, canonical: canonical ?? undefined };
-				}),
-			),
-		execute: async () => {
-			throw new Error(`The changes of "${tool.name}" are applied by the call that found them.`);
-		},
-	};
 }
 
 /**
@@ -762,26 +724,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					? await context.toolGuard.check(call, signal)
 					: await this.runner.runToolGuard?.(call, signal);
 			refusal = await check(guarded);
-			if (refusal === undefined && "judgesFoundFiles" in this.tool) {
-				const judgeFiles: JudgeFiles = async files => {
-					if (files.length === 0) return;
-					const args = { ...(resolvedArgs as Record<string, unknown>), changes: files };
-					const found = await check({
-						...guarded,
-						tool: changedFilesTool(this.tool, files),
-						args,
-						judgmentArgs: secrets?.sanitizeArguments(args, toolName) ?? args,
-						batchId: guarded.batchId ?? toolCallId,
-						callers: nestedCallOrigin(context, toolCallId).callers,
-						// Approval and the harm guard decided on the call itself; only rule gates judge its files.
-						prompted: true,
-						earlier: undefined,
-						onTargets: undefined,
-					});
-					// The tool passes a `ToolError` on instead of reporting it as a failure of the server.
-					if (found !== undefined) throw new ToolError(found);
-				};
-				runContext = { ...runContext, judgeFiles } as AgentToolContext;
+			if (refusal === undefined && judgesFoundFiles(this.tool)) {
+				runContext = { ...runContext, judgeFiles: foundFilesJudge(guarded, context, check) } as AgentToolContext;
 			}
 		} catch (err) {
 			cancelPreflight();

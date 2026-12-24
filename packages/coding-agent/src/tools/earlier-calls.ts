@@ -73,6 +73,8 @@ export interface ChangedFile {
 	text?: readonly string[];
 	/** The entry itself is moved, replaced or deleted: a link then stands for itself, not for the file it leads to. */
 	moved?: boolean;
+	/** The file or entry that changes, links followed as they lead when it does; unset when that cannot be told. */
+	destination?: string;
 }
 
 /** Has the rule gates judge the running call on `files`; rejects with the refusal when one refuses. */
