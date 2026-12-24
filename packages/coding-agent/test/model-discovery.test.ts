@@ -3103,9 +3103,8 @@ describe("ModelRegistry runtime discovery", () => {
 			{ mode: "embedding", api: "openai-embeddings", kind: "embedding" },
 			{ mode: "image_generation", api: "openai-images", kind: "image" },
 			{ mode: "rerank", api: "openrouter-rerank", kind: "rerank" },
-			{ mode: "video_generation", api: "openrouter-video", kind: "video" },
 		] satisfies { mode: string; api: Api; kind: ModelKind }[];
-		const modes = ["chat", "moderation", "search", ...runners.map(({ mode }) => mode)];
+		const modes = ["chat", "moderation", "search", "video_generation", ...runners.map(({ mode }) => mode)];
 		const data = modes.map(mode =>
 			source === "rich"
 				? { model_group: mode, model_info: { mode } }
@@ -3126,6 +3125,20 @@ describe("ModelRegistry runtime discovery", () => {
 			const available = registry.getAvailable(kind).filter(model => model.provider === providerId);
 			expect(available.map(model => [model.id, model.api])).toEqual([[mode, api]]);
 		}
+	});
+
+	test("configured LiteLLM fallback discovery keeps a rerank row's token price", async () => {
+		writeRawModelsJson({ "litellm-test": provider(`${GW}/v1`, "litellm") });
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: {
+					data: [{ id: "reranker", mode: "rerank", pricing: { prompt: "0.000002" } }],
+				},
+			}),
+		);
+		await registry.refresh();
+
+		expect(registry.find("litellm-test", "reranker")).toMatchObject({ kind: "rerank", cost: { input: 2 } });
 	});
 
 	test.each(["configured", "built-in"] as const)(

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { decodeGatewayJobId, encodeGatewayJobId } from "@oh-my-pi/pi-ai/providers/video-server";
+import { pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { type Gateway, startGateway, type UpstreamCall } from "./helpers/tai7";
 
@@ -137,14 +138,14 @@ describe("auth-gateway asynchronous video generation", () => {
 		expect(harness.calls.at(-1)).toMatchObject({ url: `${UPSTREAM_JOB}/content`, auth: "Bearer openrouter-secret" });
 	});
 
-	it.each(["completed", "failed"])("handles a %s LiteLLM video job", async status => {
-		const baseUrl = "https://litellm.example.com/v1";
+	it.each(["completed", "failed"])("handles a %s OpenAI-compatible gateway video job", async status => {
+		const baseUrl = "https://gateway.example.com/v1";
 		const upstreamId = "video_opaque";
 		const upstreamJob = `${baseUrl}/videos/${upstreamId}`;
 		const failure = { code: "generation_failed", message: "The video could not be generated" };
 		await using harness = await startGateway({
-			keys: { litellm: "litellm-secret" },
-			models: [{ ...videoModel("movie", "openrouter-video", "video"), provider: "litellm", baseUrl }],
+			keys: { "compat-gateway": "gateway-secret" },
+			models: [{ ...videoModel("movie", "openrouter-video", "video"), provider: "compat-gateway", baseUrl }],
 			upstream: ({ url, method, json }) => {
 				if (url === `${baseUrl}/videos` && method === "POST") {
 					expect(json).toEqual({ model: "movie", prompt: "A lighthouse in a storm" });
@@ -165,7 +166,10 @@ describe("auth-gateway asynchronous video generation", () => {
 				return new Response(null, { status: 404 });
 			},
 		});
-		const response = await harness.post("/v1/videos", { model: "litellm/movie", prompt: "A lighthouse in a storm" });
+		const response = await harness.post("/v1/videos", {
+			model: "compat-gateway/movie",
+			prompt: "A lighthouse in a storm",
+		});
 		expect(response.status).toBe(202);
 		const submitted = await response.json();
 		if (!isRecord(submitted) || typeof submitted.id !== "string") throw new Error("Missing gateway video job id");
@@ -195,5 +199,25 @@ describe("auth-gateway asynchronous video generation", () => {
 			error: { message: expect.stringContaining("does not support video") },
 		});
 		expect(harness.calls).toHaveLength(0);
+	});
+});
+
+describe("video request headers", () => {
+	it("sends one Authorization and one Content-Type when the model configures them in lowercase", async () => {
+		const sent: Headers[] = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			sent.push(new Headers(init?.headers));
+			return Response.json({ id: "job-1", status: "queued" });
+		};
+		const model: Model<Api> = {
+			...videoModel("movie", "openrouter-video", "video"),
+			headers: { authorization: "Bearer configured", "content-type": "application/json" },
+		};
+		const options = { apiKey: "k", fetch: fetchImpl };
+		await submitVideo(model, { prompt: "A lighthouse" }, options);
+		await pollVideo(model, "job-1", options);
+
+		expect(sent.map(headers => headers.get("authorization"))).toEqual(["Bearer configured", "Bearer configured"]);
+		expect(sent[0]?.get("content-type")).toBe("application/json");
 	});
 });

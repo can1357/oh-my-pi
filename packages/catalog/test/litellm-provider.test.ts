@@ -633,7 +633,16 @@ describe("LiteLLM provider discovery", () => {
 		expect(calls).toContain(`${V2}?page=2`);
 	});
 
-	const droppedModes = ["batch", "guardrail", "image_edit", "moderation", "ocr", "search", "vector_store"];
+	const droppedModes = [
+		"batch",
+		"guardrail",
+		"image_edit",
+		"moderation",
+		"ocr",
+		"search",
+		"vector_store",
+		"video_generation",
+	];
 	const runnerModes = [
 		{ mode: "audio_speech", api: "openai-speech", kind: "tts" },
 		{ mode: "audio_transcription", api: "openai-transcriptions", kind: "stt" },
@@ -641,7 +650,6 @@ describe("LiteLLM provider discovery", () => {
 		{ mode: "embedding", api: "openai-embeddings", kind: "embedding" },
 		{ mode: "image_generation", api: "openai-images", kind: "image" },
 		{ mode: "rerank", api: "openrouter-rerank", kind: "rerank" },
-		{ mode: "video_generation", api: "openrouter-video", kind: "video" },
 	] satisfies { mode: string; api: Api; kind: ModelKind }[];
 	const keptModes: Record<string, unknown> = {
 		chat: "chat",
@@ -678,6 +686,17 @@ describe("LiteLLM provider discovery", () => {
 			[MODELS]: rows(...modeRows.map(({ name, mode }) => ({ id: name, mode }))),
 		});
 		expect(routesOf(models)).toEqual(expectedModes);
+	});
+
+	test("keeps advertised embedding and rerank prices from the /v1/models fallback", async () => {
+		const { byId } = await discover({
+			[MODELS]: rows(
+				{ id: "my-embed", mode: "embedding", pricing: { prompt: "0.000002" } },
+				{ id: "my-rerank", mode: "rerank", pricing: { prompt: "0.000002" } },
+			),
+		});
+		expect(byId("my-embed")?.cost.input).toBe(2);
+		expect(byId("my-rerank")?.cost.input).toBe(2);
 	});
 
 	test("keeps the scoped roster's runner route when rich metadata omits the mode", async () => {
