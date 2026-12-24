@@ -201,7 +201,7 @@ import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-con
 import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
-import { cfgDisabledProviders } from "./model-settings";
+import { cfgDisabledProviders, cfgOperatorUnauthenticatedModelDiscoveryProviders } from "./model-settings";
 import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
@@ -324,10 +324,13 @@ function startupModelCacheFresh(state: ProviderDiscoveryState, options: ModelMan
 	return age >= 0 && age <= (options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
 }
 
+/** Registry-only policy for a manager that should replay its bundled/cached catalog without networking. */
+type BuiltInModelManagerOptions = ModelManagerOptions<Api> & { offlineOnly?: boolean };
+
 /** A built-in provider's model manager; its options are absent when the provider has no usable credential. */
 interface BuiltInDiscoverySource {
 	providerId: string;
-	options: ModelManagerOptions<Api> | Promise<ModelManagerOptions<Api> | undefined>;
+	options: BuiltInModelManagerOptions | Promise<BuiltInModelManagerOptions | undefined>;
 }
 
 /** What a discovery pass lands against the current configuration. */
@@ -489,6 +492,14 @@ function tagModel<T>(row: Model<Api>, key: symbol, state: T): T {
  * the fully composed catalog and returns the list the host should serve.
  */
 type ModifyModelsHook = (models: Model<Api>[], credentials: OAuthCredentials) => Model<Api>[];
+
+function getUnauthenticatedModelDiscoveryProviders(settingsInstance?: Settings): ReadonlySet<string> {
+	try {
+		return new Set(cfgOperatorUnauthenticatedModelDiscoveryProviders.get(settingsInstance ?? settings));
+	} catch {
+		return new Set();
+	}
+}
 
 function getDisabledProviderIdsFromSettings(settingsInstance?: Settings): Set<string> {
 	try {
@@ -3511,7 +3522,13 @@ export class ModelRegistry {
 					return result;
 				}),
 			),
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, partial),
+			this.#discoverBuiltInProviderModels(
+				strategy,
+				providerFilter,
+				credentialScoped,
+				partial,
+				forceLocalProbe && providerFilter?.size === 1,
+			),
 		]);
 		const landing = partial?.close();
 		if (landing) await landing;
@@ -4156,6 +4173,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		partial: PartialDiscoveryLandings | undefined,
+		explicitProviderRefresh: boolean,
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
@@ -4164,6 +4182,7 @@ export class ModelRegistry {
 			providerFilter,
 			configuredDiscoveryProviders,
 			credentialScoped,
+			explicitProviderRefresh,
 		);
 		const writesBefore = getModelCacheWriteStats();
 		// Online, each provider fetches as soon as its own key resolves: an OAuth
@@ -4239,7 +4258,7 @@ export class ModelRegistry {
 
 	/** Reads every manager's cached rows, reusing the launch's hits where nothing changed since. */
 	#discoverBuiltInSourcesOffline(
-		managerOptions: readonly ModelManagerOptions<Api>[],
+		managerOptions: readonly BuiltInModelManagerOptions[],
 		strategy: ModelRefreshStrategy,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 	): Promise<BuiltInDiscoveryResult[]> {
@@ -4363,7 +4382,8 @@ export class ModelRegistry {
 	#createDescriptorModelManagerOptions(
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
-	): ModelManagerOptions<Api> {
+		explicitProviderRefresh = false,
+	): BuiltInModelManagerOptions {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
@@ -4377,7 +4397,23 @@ export class ModelRegistry {
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
-		return modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
+		const options = modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
+		const { providerId } = descriptor;
+		// A public endpoint accepting anonymous requests is not consent to contact it.
+		// Keep its offline manager (including prior cache rows) rather than dropping
+		// discovery metadata or writing a shared-catalog-only freshness marker.
+		if (
+			options.fetchDynamicModels &&
+			!isAuthenticated(apiKey) &&
+			!this.#hasStartupDiscoveryAuth(providerId) &&
+			!this.#runtimeProviderOverrides.has(providerId) &&
+			!this.#providerOverrides.has(providerId) &&
+			!explicitProviderRefresh &&
+			!getUnauthenticatedModelDiscoveryProviders(this.#settings).has(providerId)
+		) {
+			return { ...options, offlineOnly: true };
+		}
+		return options;
 	}
 
 	/** The model managers a discovery pass asks, each resolving its own credential. */
@@ -4386,6 +4422,7 @@ export class ModelRegistry {
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
+		explicitProviderRefresh: boolean,
 	): BuiltInDiscoverySource[] {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
@@ -4474,7 +4511,7 @@ export class ModelRegistry {
 				descriptor.dynamicModelsAuthoritative ?? false,
 			);
 			return isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)
-				? this.#createDescriptorModelManagerOptions(descriptor, apiKey)
+				? this.#createDescriptorModelManagerOptions(descriptor, apiKey, explicitProviderRefresh)
 				: undefined;
 		};
 		const specialOptions = async (descriptor: (typeof specialProviderDescriptors)[number]) => {
@@ -4600,11 +4637,13 @@ export class ModelRegistry {
 	}
 
 	async #discoverWithModelManager(
-		options: ModelManagerOptions<Api>,
+		options: BuiltInModelManagerOptions,
 		strategy: ModelRefreshStrategy,
 		snapshots: ReadonlyMap<string, CacheEntry<Api>> | undefined,
 		startup: StartupModelCachePass | undefined,
 	): Promise<BuiltInDiscoveryResult> {
+		// Enforce the policy for startup, background, scoped and full refreshes alike.
+		if (options.offlineOnly) strategy = "offline";
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
 		let failure: string | undefined;
 		try {

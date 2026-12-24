@@ -38,7 +38,7 @@ import {
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
-import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -239,8 +239,8 @@ describe("ModelRegistry runtime discovery", () => {
 		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
 	});
 
-	function newRegistry(fetch?: FetchImpl) {
-		return new ModelRegistry(authStorage, modelsJsonPath, fetch && { fetch });
+	function newRegistry(fetch?: FetchImpl, settings?: Settings) {
+		return new ModelRegistry(authStorage, modelsJsonPath, { fetch, settings });
 	}
 
 	function writeRawModelsJson(providers: Record<string, unknown>) {
@@ -903,7 +903,41 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.getApiKey(model!)).toBe(kNoAuth);
 	});
 
-	test("auto-updates zenmux models keylessly and caches to models.db", async () => {
+	test("does not contact an unconfigured remote catalog from a background or global refresh", async () => {
+		const url = "https://zenmux.ai/api/v1/models";
+		const fetch = routes({ [url]: { data: [] }, ...ollamaRoutes(["local-coder"]) });
+		const registry = newRegistry(fetch);
+		registry.refreshInBackground();
+		await registry.awaitBackgroundRefresh();
+		await registry.refresh("online", { refreshCommandCredentials: true });
+		await registry.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(fetch.to(url)).toHaveLength(0);
+		expect(registry.find("ollama", "local-coder")).toBeDefined();
+		expect(registry.getProviderDiscoveryState("zenmux")?.status).not.toBe("unavailable");
+	});
+
+	test("refreshes a remote catalog when the provider has credentials", async () => {
+		const url = "https://zenmux.ai/api/v1/models";
+		const fetch = routes({ [url]: { data: [] } });
+		authStorage.keys.setRuntime("zenmux", "test-key");
+		await newRegistry(fetch).refreshDiscoverableProviders(["zenmux"], "online");
+		expect(auth(fetch.to(url))).toEqual(["Bearer test-key"]);
+	});
+
+	test("allows explicit per-provider refresh but not a disabled provider", async () => {
+		const url = "https://zenmux.ai/api/v1/models";
+		const fetch = routes({ [url]: { data: [] } });
+		await newRegistry(fetch).refreshProvider("zenmux", "online", { refreshCommandCredentials: true });
+		expect(fetch.to(url)).toHaveLength(1);
+		const disabled = Settings.isolated({
+			"modelDiscovery.unauthenticatedProviders": ["zenmux"],
+			disabledProviders: ["zenmux"],
+		});
+		await newRegistry(fetch, disabled).refreshProvider("zenmux", "online", { refreshCommandCredentials: true });
+		expect(fetch.to(url)).toHaveLength(1);
+	});
+
+	test("auto-updates explicitly opted-in zenmux models keylessly and caches to models.db", async () => {
 		const fable = "anthropic/claude-fable-5-free";
 		const fetch = routes({
 			"https://zenmux.ai/api/v1/models*": {
@@ -918,10 +952,15 @@ describe("ModelRegistry runtime discovery", () => {
 				],
 			},
 		});
-		const online = newRegistry(fetch);
-		await online.refreshProvider("zenmux", "online");
-		const cached = newRegistry(offline);
-		await cached.refreshProvider("zenmux", "offline");
+		const optIn = Settings.isolated({ "modelDiscovery.unauthenticatedProviders": ["zenmux"] });
+		const online = newRegistry(fetch, optIn);
+		await online.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(fetch.to("https://zenmux.ai/api/v1/models")).toHaveLength(1);
+		const cachedFetch = routes({ "https://zenmux.ai/api/v1/models": { data: [] } });
+		const cached = newRegistry(cachedFetch);
+		// A later ordinary refresh with opt-in removed keeps the previous rows without fetching.
+		await cached.refreshDiscoverableProviders(["zenmux"], "online");
+		expect(cachedFetch.to("https://zenmux.ai/api/v1/models")).toHaveLength(0);
 
 		expect(fetch.calls.some(call => call.headers.has("authorization"))).toBe(false);
 		for (const registry of [online, cached]) {
@@ -973,7 +1012,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry(fetch);
 		await registry.refresh("online");
 
-		// The built-in openrouter provider reads the same roster; no request may carry the gateway key.
+		// The configured gateway reads the public roster; no request may carry the gateway key.
 		const roster = fetch.to(rosterUrl);
 		expect(roster.length).toBeGreaterThan(0);
 		expect(roster.some(call => [...call.headers.values()].some(value => value.includes("gateway-secret")))).toBe(
