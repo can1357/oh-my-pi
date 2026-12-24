@@ -475,18 +475,16 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const content = stringArg(args, "content");
 		const rawPath = stringArg(args, "path");
 		if (content === undefined || rawPath === undefined) return content;
-		let target: string;
-		let url: WriteUrlTarget | undefined;
 		try {
-			target = recoverWriteTarget(rawPath).path;
-			url = InternalUrlRouter.instance().writeTarget(target);
+			const target = recoverWriteTarget(rawPath).path;
+			const url = InternalUrlRouter.instance().writeTarget(target);
+			// A conflict:// handler takes its content verbatim and strips every copied prefix itself.
+			if (url?.url.protocol === "conflict:") return stripWriteContent(this.session, content).text;
+			return this.#cleanContent(target, url, content).text;
 		} catch {
 			// Nothing is written: `execute` refuses the path.
 			return content;
 		}
-		// A conflict:// handler takes its content verbatim and strips every copied prefix itself.
-		if (url?.url.protocol === "conflict:") return stripWriteContent(this.session, content).text;
-		return this.#cleanContent(target, url, content).text;
 	}
 
 	/**

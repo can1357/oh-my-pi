@@ -103,6 +103,25 @@ function parseRemotePath(url: InternalUrl): { homeRelative: boolean; decoded: st
 	return { homeRelative, decoded };
 }
 
+/**
+ * The names of the remote file `url` opens. Its `..` segments stay, since the remote resolves them after symlinks. As in
+ * {@link canonicalSshUrl}, only a literal `/~` is HOME; an encoded `@` or `:` stays so too, as it belongs to a host's
+ * name where a literal one splits off a user or port.
+ */
+function openedNames(url: InternalUrl): string[] {
+	const { homeRelative, decoded } = parseRemotePath(url);
+	let path = decoded.replace(/\/(?:\.?\/)+/g, "/");
+	if (!homeRelative && path.startsWith("/~")) path = `/%7E${path.slice(2)}`;
+	const plain = (part: string) => {
+		const text = decodeURIComponent(part);
+		return /[@:/%]/.test(text) && part.includes("%") ? part : text;
+	};
+	const user = url.username ? `${plain(url.username)}@` : "";
+	const host = plain(url.hostname);
+	const rest = `${url.port ? `:${url.port}` : ""}${path}`;
+	return Array.from(new Set([host, host.toLowerCase()]), name => `ssh://${user}${name}${rest}`);
+}
+
 /** The HOME-relative `decoded` path (`/~/x`) below `home`. */
 function joinRemoteHome(home: string, decoded: string): string {
 	// Concatenate rather than normalize: remote .. and symlink semantics
@@ -410,6 +429,8 @@ export class SshProtocolHandler implements ProtocolHandler {
 			}
 		},
 	};
+
+	readonly openedNames = openedNames;
 
 	/** Advertised only when an `ssh` client is on PATH. */
 	promptDoc(): string | undefined {

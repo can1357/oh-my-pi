@@ -642,6 +642,12 @@ export class VaultProtocolHandler implements ProtocolHandler {
 		return hasObsidian() ? vaultDoc.trim() : undefined;
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		const { relativePath } = decodeVaultPath(url);
+		const { display } = makeVaultReference(url.rawHost || url.hostname);
+		return [`vault://${display}/${path.posix.normalize(relativePath)}`];
+	}
+
 	/**
 	 * Vault file or directory backing a plain filesystem URL; null for listings,
 	 * vault info, `?op=` queries, and missing entries without `create`. `create`

@@ -11,6 +11,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
+import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createToolCommandHandler } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
@@ -991,7 +992,7 @@ describe("TTSR gate rules", () => {
 			write: writeCall,
 			replace: url => ({
 				tool: editTool("replace", "/work"),
-				args: { path: url, edits: [{ old_text: "keep();", new_text: TEXT }] },
+				args: { path: url, old_string: "keep();", new_string: TEXT },
 			}),
 			patch: url => ({
 				tool: editTool("patch", "/work"),
@@ -1025,6 +1026,25 @@ describe("TTSR gate rules", () => {
 			"[ssh://host/src/a.ts:raw#1A2B]",
 			"SSH://host/src/a.ts",
 			"ssh://h%6Fst/src/a.ts",
+			"ssh://HOST/src/a.ts",
+			"@ssh://host/src/a.ts",
+			"ssh://host/src//a.ts",
+			"ssh://host//src/a.ts",
+			"ssh://host/src/./a.ts",
+			"ssh://host/.//src/%2E/a%2Ets:raw",
+			"ssh://host/%2Fsrc%2Fa.ts",
+		];
+		/** Each names another file than the glob beside it, though some spellings of it look alike. */
+		const others = [
+			["ssh://host/src/*.ts", "ssh://other/src/a.ts"],
+			["ssh://host/src/*.ts", "ssh://root@host/src/a.ts"],
+			["ssh://host/src/*.ts", "ssh://host:2222/src/a.ts"],
+			["ssh://host/src/*.ts", "ssh://host/src//sub/a.ts"],
+			["ssh://host/src/*.ts", "ssh://host/SRC/a.ts"],
+			["ssh://host/src/*.ts", "ssh://host/src/.a/./b.ts"],
+			["ssh://host/~/*.ts", "ssh://host/%7E/a.ts"],
+			["ssh://host/~/*.ts", "ssh://host//~/a.ts"],
+			["ssh://root@host/src/*.ts", "ssh://root%40host/src/a.ts"],
 		];
 
 		it.each(Object.keys(calls).flatMap(kind => spellings.map(url => [kind, url] as const)))(
@@ -1035,13 +1055,34 @@ describe("TTSR gate rules", () => {
 			},
 		);
 
-		// A replace call is matched as its serialized arguments, which are no source text.
-		it.each(
-			["write", "patch", "apply_patch", "hashline"].flatMap(kind => spellings.map(url => [kind, url] as const)),
-		)("[gate-88] matches the text a %s puts in %s in the file's language", async (kind, url) => {
-			expect((await gate(kind, url, { astCondition: ["dropAll()"] })).refusal).toContain("no-remote guidance");
-			expect(await gate(kind, url, { astCondition: ["other()"] })).toEqual({ covered: false });
+		it.each(Object.keys(calls).flatMap(kind => others.map(([glob, url]) => [kind, url, glob] as const)))(
+			"[gate-90] lets a %s of %s pass a gate on %s",
+			async (kind, url, glob) => {
+				expect(await gate(kind, url, { globs: [glob] })).toEqual({ covered: false });
+			},
+		);
+
+		it.each([
+			{
+				glob: "local://plans/*.ts",
+				urls: ["local://plans//a%2Ets", "local://plans/./a.ts", "local:/plans/a.ts:raw"],
+			},
+			{ glob: "vault://Work/notes/*.ts", urls: ["vault://Work/notes//a%2Ets", "VAULT://Work/notes/./a.ts:raw"] },
+		])("[gate-91] scopes a write below $glob by the file it opens", async ({ glob, urls }) => {
+			for (const url of urls) {
+				expect((await gate("write", url, { globs: [glob] })).refusal).toContain("no-remote guidance");
+				expect((await gate("write", url, { astCondition: ["dropAll()"] })).refusal).toContain("no-remote guidance");
+				expect(await gate("write", url, { globs: [glob.replace("/*", "/sub/*")] })).toEqual({ covered: false });
+			}
 		});
+
+		it.each(Object.keys(calls).flatMap(kind => spellings.map(url => [kind, url] as const)))(
+			"[gate-88] matches the text a %s puts in %s in the file's language",
+			async (kind, url) => {
+				expect((await gate(kind, url, { astCondition: ["dropAll()"] })).refusal).toContain("no-remote guidance");
+				expect(await gate(kind, url, { astCondition: ["other()"] })).toEqual({ covered: false });
+			},
+		);
 
 		it("[gate-89] matches each file of a patch in its own language", async () => {
 			const tool = applyPatchTool();
@@ -1061,6 +1102,86 @@ describe("TTSR gate rules", () => {
 			const { refusal } = await coordinator.gateToolCall({ tool, args: { input }, toolCallId: "call-1" });
 
 			expect(refusal).toContain("no-drop guidance");
+		});
+	});
+
+	describe.skipIf(process.platform === "win32")("on a local file named by a file:// URL", () => {
+		const BEFORE = "keep();\n";
+		const AFTER = "dropAll();\n";
+		let cwd: string;
+
+		beforeEach(async () => {
+			cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-file-url-")));
+		});
+
+		afterEach(() => fs.rm(cwd, { recursive: true, force: true }));
+
+		const args: Record<string, (url: string, tag: string) => Record<string, unknown>> = {
+			replace: url => ({ path: url, old_string: "keep();", new_string: "dropAll();" }),
+			patch: url => ({ path: url, edits: [{ op: "update", diff: "@@\n-keep();\n+dropAll();" }] }),
+			apply_patch: url => ({
+				input: `*** Begin Patch\n*** Update File: ${url}\n@@\n-keep();\n+dropAll();\n*** End Patch`,
+			}),
+			hashline: (url, tag) => ({ input: `[${url}#${tag}]\nPUT 1.=1:\n+dropAll();` }),
+			sloppy: url => ({ input: `@@:open ${url}\n@@:find\nkeep();\n@@:rep\ndropAll();` }),
+		};
+		const spellings = [
+			["a.test.ts", "/src/a.test%2Ets"],
+			["b.c++", "/src/b.c%2B%2B"],
+			["a.ts", "/src//./a%2Ets"],
+			["a.ts", "/src%2Fa.ts"],
+			["a.ts", "/src%2Fa%2Ets"],
+			["b.rs", "/src/b.%72s"],
+		];
+
+		it.each(
+			Object.keys(args).flatMap(mode =>
+				spellings
+					// Its `@@` rows keep C++ from parsing, whatever the spelling.
+					.filter(([file]) => mode !== "sloppy" || file !== "b.c++")
+					.map(([file, spelling]) => [mode, spelling, file] as const),
+			),
+		)("[gate-92] judges a %s edit of file://…%s on src/%s, the file it writes", async (mode, spelling, file) => {
+			const target = path.join(cwd, "src", file);
+			await Bun.write(target, BEFORE);
+			const session = toolSession(cwd, { enableLsp: false, settings: Settings.isolated() });
+			const tag = getEditStore(session).recordSnapshot(target, BEFORE, []);
+			const edit = new EditTool(session, mode as "replace");
+			const call = args[mode](`file://${cwd}${spelling}`, tag);
+			const gate = async (fields: Partial<Rule>) => {
+				const rule = gateRule("no-drop", { scope: ["tool:edit"], onJudgeError: "block", ...fields });
+				const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [edit as AgentTool], cwd);
+				return coordinator.gateToolCall({ tool: edit as AgentTool, args: call, toolCallId: "call-1" });
+			};
+
+			expect((await gate({ astCondition: ["dropAll()"] })).refusal).toContain("no-drop guidance");
+			expect((await gate({ globs: [`src/${file}`] })).refusal).toContain("no-drop guidance");
+			expect(await gate({ astCondition: ["other()"] })).toEqual({ covered: false });
+			expect(await gate({ globs: [`src/sub/${file}`] })).toEqual({ covered: false });
+			await edit.execute("call-1", call as never);
+			expect(await Bun.file(target).text()).toBe(AFTER);
+		});
+
+		it("[gate-93] judges a magic edit of a percent-encoded file:// URL in its language", async () => {
+			await Bun.write(path.join(cwd, "src/a.test.ts"), BEFORE);
+			const settings = Settings.isolated({ "edit.mode": "magic" });
+			const edit = new EditTool(toolSession(cwd, { settings })) as AgentTool;
+			const rule = gateRule("no-drop", { scope: ["tool:edit"], astCondition: ["dropAll()"], onJudgeError: "block" });
+			const { coordinator } = setup([rule], failingJudge, settings, [edit], cwd);
+			const input = `# file://${cwd}/src/a.test%2Ets\nCall dropAll() instead.\n`;
+
+			const { refusal } = await coordinator.gateToolCall({ tool: edit, args: { input }, toolCallId: "call-1" });
+
+			expect(refusal).toContain("no-drop guidance");
+		});
+
+		it("[gate-94] judges a path that only holds an internal URL without failing", async () => {
+			const tool = new WriteTool(toolSession(cwd)) as AgentTool;
+			const rule = gateRule("no-write", { scope: ["tool:write"], globs: ["src/*.ts"], onJudgeError: "block" });
+			const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [tool], cwd);
+			const call = { path: `file://${cwd}/local://a.ts`, content: AFTER };
+
+			expect(await coordinator.gateToolCall({ tool, args: call, toolCallId: "call-1" })).toEqual({ covered: false });
 		});
 	});
 
