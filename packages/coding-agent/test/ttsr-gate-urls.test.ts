@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -228,7 +228,7 @@ describe("a gate on the file an internal URL opens", () => {
 describe("a gate on a vault:// URL", () => {
 	const args = { path: "vault://_/notes/a.md" };
 	const globs = ["vault://Work/notes/*.md"];
-	let spawn: ReturnType<typeof vi.spyOn>;
+	let spawn: Mock<typeof vaultProtocol.spawnObsidian>;
 	const answers = async (_bin: string, command: string[]) => ({
 		stdout: command[0] === "vaults" ? `Work\t${cwd}\n` : `path\t${cwd}\n`,
 		stderr: "",

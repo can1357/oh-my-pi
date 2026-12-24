@@ -188,7 +188,7 @@ export class InternalUrlRouter {
 			throw new Error(`${scheme}:// spec.write.scope "sandbox" requires spec.linkable and a locateSync() hook`);
 		}
 		if ((handler.locate || handler.write || handler.edit) && handler.openedNames === undefined) {
-			const problem = `${scheme}:// handler has locate(), write() or edit() but does not say which file a URL opens: define openedNames(), or set it to null if the scheme opens none`;
+			const problem = `${scheme}:// handler does not say which file a URL opens: openedNames is missing`;
 			if (!this.#builtinSchemes) throw new Error(problem);
 			// A handler from outside OMP may predate the hook: rules match its URLs as they are written.
 			if (!this.#unnamedSchemes.has(scheme)) logger.warn(problem);
