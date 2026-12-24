@@ -474,7 +474,11 @@ describe("daemon client", () => {
 		const log = path.join(harness.dir, "hang-pids.log");
 		await fs.writeFile(
 			preload,
-			`import { appendFile } from "node:fs/promises";\nawait appendFile(process.env.HANG_DAEMON_LOG!, String(process.pid) + "\n");\nawait new Promise(() => {});\n`,
+			[
+				'import { appendFile } from "node:fs/promises";',
+				'await appendFile(process.env.HANG_DAEMON_LOG!, String(process.pid) + "\n");',
+				"await new Promise(() => {});",
+			].join("\n"),
 		);
 		const previousOptions = process.env.BUN_OPTIONS;
 		const previousLog = process.env.HANG_DAEMON_LOG;

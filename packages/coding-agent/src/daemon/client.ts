@@ -53,7 +53,7 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "./protocol";
-import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
+import { daemonAddress, readStartFailure, recordStartFailure, startBackoffError, startRetryAt } from "./start-failure";
 
 export { canonicalProjectDir };
 
@@ -756,9 +756,9 @@ class DaemonConnection implements DaemonClient {
 	async #establish(token: string, mode: DialMode): Promise<Link> {
 		const deadline = Date.now() + START_TIMEOUT_MS;
 		let launchCheckedAt: number | undefined;
-		// A daemon that hangs before its hello is still a live start attempt. Do not
-		// create another detached process every RESPAWN_MS while waiting for it.
-		let spawned = false;
+		// Set when this connection spawned a candidate; a candidate that never
+		// answers within its start window is hung, and one failed start is enough.
+		let lastSpawnAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
 			let conn: IpcConnection | undefined;
@@ -777,11 +777,16 @@ class DaemonConnection implements DaemonClient {
 					}
 					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					// A silent candidate must not be joined by another detached daemon from this
-					// connection; one failed start is enough to reach the existing backoff path.
-					if (!spawned && !(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) {
-						spawned = true;
-						spawnDaemon();
+					// A spawned candidate gets one full start window before this connection
+					// spawns another: a candidate that hangs before its hello is silent for the
+					// whole window (and piling detached daemons on every RESPAWN_MS would only
+					// stack silent processes), while a candidate that lost the lock exits at
+					// once — its replacement comes with the next window, not this one.
+					if (lastSpawnAt === undefined || Date.now() - lastSpawnAt >= START_TIMEOUT_MS) {
+						if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) {
+							lastSpawnAt = Date.now();
+							spawnDaemon();
+						}
 					}
 				}
 			}
@@ -795,7 +800,18 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			if (Date.now() >= deadline) {
+				// A candidate spawned by this connection that never answered within
+				// the start window dies too early to record its own failure (a hang
+				// never runs at all): record one here so the shared backoff engages
+				// for this and every later caller, instead of a fresh spawn per dial.
+				if (lastSpawnAt !== undefined) {
+					await recordStartFailure(
+						lastError ?? new Error("the spawned omp daemon did not answer before its start timeout"),
+					).catch(() => undefined);
+				}
+				throw unreachableError(lastError);
+			}
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
