@@ -266,22 +266,36 @@ export function recordPredictionAcceptance(offerId: number): void {
 	}
 }
 
-/** Count logged alternatives and accepted offer IDs across the current profile, without creating a history store. */
-export function readPredictionCounts(): { offered: number; accepted: number } {
+interface PredictionCounts {
+	offeredTurns: number;
+	acceptedTurns: number;
+	offered: number;
+	accepted: number;
+}
+
+/** Count turns and alternatives with logged offers and insertions without creating a history store. */
+export function readPredictionCounts(): PredictionCounts {
 	const dbPath = getHistoryDbPath();
 	if (fs.statSync(dbPath, { throwIfNoEntry: false })) {
 		using db = new Database(dbPath, { readonly: true });
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
 		if (db.query("SELECT 1 FROM sqlite_master WHERE name = 'composer_prediction_offers'").get()) {
 			return db
-				.query<{ offered: number; accepted: number }, []>(`
-SELECT (SELECT count(*) FROM composer_prediction_offers) AS offered,
-       (SELECT count(*) FROM composer_prediction_accepts) AS accepted
+				.query<PredictionCounts, []>(`
+SELECT count(*) AS offeredTurns,
+       count(*) FILTER (WHERE accepted > 0) AS acceptedTurns,
+       coalesce(sum(offered), 0) AS offered,
+       coalesce(sum(accepted), 0) AS accepted
+FROM (
+	SELECT count(*) AS offered, count(a.offer_id) AS accepted
+	FROM composer_prediction_offers o LEFT JOIN composer_prediction_accepts a ON a.offer_id = o.id
+	GROUP BY o.session_id, o.turn_id
+)
 			`)
 				.get()!;
 		}
 	}
-	return { offered: 0, accepted: 0 };
+	return { offeredTurns: 0, acceptedTurns: 0, offered: 0, accepted: 0 };
 }
 
 /** One journaled idle recap. */
