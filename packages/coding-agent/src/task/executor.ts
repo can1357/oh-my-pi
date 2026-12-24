@@ -5653,7 +5653,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		settings,
 		structured,
 		atMaxDepth,
-		restrictToolNames: options.restrictToolNames === true,
+		restrictToolNames,
 	});
 	// Inbound steering works without messaging; outbound peer coordination requires write.
 	const ircEnabled =

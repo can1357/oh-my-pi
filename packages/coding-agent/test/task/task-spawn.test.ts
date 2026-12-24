@@ -312,6 +312,312 @@ describe("task spawn routing", () => {
 		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["word_count"]);
 	});
 
+	it("passes default-off built-in recall as an eval tool when the agent has no tools list", async () => {
+		const { tools: _tools, ...unrestrictedTaskAgent } = taskAgent;
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [unrestrictedTaskAgent],
+			projectAgentsDir: null,
+		});
+		const describeSpy = vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{
+				name: "recall",
+				description: "Eval recall.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(createSession({ settings: { "eval.tools.enabled": true } }));
+
+		const result = await tool.execute("default-off-recall", {
+			agent: "task",
+			task: "Recall facts.",
+			tools: ["recall"],
+		} as TaskParams);
+
+		expect(describeSpy).toHaveBeenCalled();
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["recall"]);
+		expect(getFirstText(result)).not.toContain("was removed from `tools`");
+	});
+
+	it("passes recall as an eval tool when agent disables memory despite an enabled memory backend", async () => {
+		const { tools: _tools, ...memoryOffAgent } = taskAgent;
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...memoryOffAgent, memory: false }],
+			projectAgentsDir: null,
+		});
+		vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{
+				name: "recall",
+				description: "Eval recall.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(
+			createSession({ settings: { "eval.tools.enabled": true, "memory.backend": "hindsight" } }),
+		);
+
+		const result = await tool.execute("memory-off-recall", {
+			agent: "task",
+			task: "Recall facts.",
+			tools: ["recall"],
+		} as TaskParams);
+
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["recall"]);
+		expect(getFirstText(result)).not.toContain("was removed from `tools`");
+	});
+
+	it("drops recall as a built-in when the memory backend enables it for the child", async () => {
+		const { tools: _tools, ...unrestrictedTaskAgent } = taskAgent;
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [unrestrictedTaskAgent],
+			projectAgentsDir: null,
+		});
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(
+			createSession({ settings: { "eval.tools.enabled": true, "memory.backend": "hindsight" } }),
+		);
+
+		const result = await tool.execute("memory-on-recall", {
+			agent: "task",
+			task: "Recall facts.",
+			tools: ["recall"],
+		} as TaskParams);
+
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools).toBeUndefined();
+		expect(getFirstText(result)).toContain("`recall` is a built-in tool provided by agent `task`");
+	});
+
+	it("treats settings-disabled built-in web_search as unavailable for stripping", async () => {
+		const { tools: _tools, ...unrestrictedTaskAgent } = taskAgent;
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [unrestrictedTaskAgent],
+			projectAgentsDir: null,
+		});
+		const describeSpy = vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{
+				name: "web_search",
+				description: "Eval search.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(
+			createSession({ settings: { "eval.tools.enabled": true, "web_search.enabled": false } }),
+		);
+
+		const result = await tool.execute("disabled-web-search", {
+			agent: "task",
+			task: "Search.",
+			tools: ["web_search"],
+		} as TaskParams);
+
+		expect(describeSpy).toHaveBeenCalled();
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["web_search"]);
+		expect(getFirstText(result)).not.toContain("was removed from `tools`");
+	});
+
+	it("drops hidden runtime tool yield when structured output enables it", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...taskAgent, tools: ["read"] }],
+			projectAgentsDir: null,
+		});
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(createSession({ settings: { "task.structured": true } }));
+
+		const result = await tool.execute("structured-yield", {
+			agent: "task",
+			task: "Report result.",
+			outputSchema: { type: "object", properties: { answer: { type: "string" } } },
+			tools: ["yield"],
+		} as TaskParams);
+
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools).toBeUndefined();
+		expect(getFirstText(result)).toContain("`yield` is a built-in tool provided by agent `task`");
+	});
+
+	it("preserves yield for eval lookup when no output schema enables it for the child", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...taskAgent, tools: ["read"] }],
+			projectAgentsDir: null,
+		});
+		const describeSpy = vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{
+				name: "yield",
+				description: "Custom eval yield.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(
+			createSession({ settings: { "eval.tools.enabled": true, "task.structured": false } }),
+		);
+
+		const result = await tool.execute("unstructured-yield", {
+			agent: "task",
+			task: "Use eval yield.",
+			tools: ["yield"],
+		} as TaskParams);
+
+		expect(describeSpy.mock.calls[0]?.[1]).toEqual(["yield"]);
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["yield"]);
+		expect(getFirstText(result)).not.toContain("was removed from `tools`");
+	});
+
+	it("preserves eval tool search instead of aliasing it to grep when grep is available", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...taskAgent, tools: ["grep"] }],
+			projectAgentsDir: null,
+		});
+		vi.spyOn(evalToolsModule, "listEvalTools").mockResolvedValue([
+			{
+				name: "search",
+				description: "Custom eval search.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const describeSpy = vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{
+				name: "search",
+				description: "Custom eval search.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(createSession({ settings: { "eval.tools.enabled": true } }));
+
+		const result = await tool.execute("eval-search-shadow", {
+			agent: "task",
+			task: "Search via eval.",
+			tools: ["search"],
+		} as TaskParams);
+
+		expect(describeSpy.mock.calls[0]?.[1]).toEqual(["search"]);
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["search"]);
+		expect(getFirstText(result)).not.toContain("was removed from `tools`");
+	});
+
+	it("preserves eval tool Read instead of dropping it when read is available", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...taskAgent, tools: ["read"] }],
+			projectAgentsDir: null,
+		});
+		vi.spyOn(evalToolsModule, "listEvalTools").mockResolvedValue([
+			{
+				name: "Read",
+				description: "Custom eval Read.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const describeSpy = vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{
+				name: "Read",
+				description: "Custom eval Read.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(createSession({ settings: { "eval.tools.enabled": true } }));
+
+		const result = await tool.execute("eval-read-shadow", {
+			agent: "task",
+			task: "Read via eval.",
+			tools: ["Read"],
+		} as TaskParams);
+
+		expect(describeSpy.mock.calls[0]?.[1]).toEqual(["Read"]);
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["Read"]);
+		expect(getFirstText(result)).not.toContain("was removed from `tools`");
+	});
+
+	it("preserves original spelling search and Read when falling back to eval lookup", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...taskAgent, tools: ["bash"] }],
+			projectAgentsDir: null,
+		});
+		const describeSpy = vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{
+				name: "search",
+				description: "Custom search.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+			{
+				name: "Read",
+				description: "Custom Read.",
+				parameters: { type: "object", properties: {} },
+				language: "js",
+			},
+		]);
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(createSession({ settings: { "eval.tools.enabled": true } }));
+
+		await tool.execute("preserve-spelling-fallback", {
+			agent: "task",
+			task: "Use custom search and Read.",
+			tools: ["search", "Read"],
+		} as TaskParams);
+
+		expect(describeSpy.mock.calls[0]?.[1]).toEqual(["search", "Read"]);
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools?.map(customTool => customTool.name)).toEqual(["search", "Read"]);
+	});
+
+	it("keeps original spelling in the correction notice when dropping Read as built-in", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [{ ...taskAgent, tools: ["read"] }],
+			projectAgentsDir: null,
+		});
+		const runSpy = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id ?? "?"));
+		const tool = await TaskTool.create(createSession({ settings: { "eval.tools.enabled": false } }));
+
+		const result = await tool.execute("notice-original-spelling", {
+			agent: "task",
+			task: "Read the file.",
+			tools: ["Read"],
+		} as TaskParams);
+
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		expect(runSpy.mock.calls[0]?.[0].customTools).toBeUndefined();
+		expect(getFirstText(result)).toContain("`Read` is a built-in tool provided by agent `task`");
+	});
+
 	it("drops built-in names from batch Task.tools and reports the correction after pre-execute planning", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [{ ...taskAgent, tools: ["read"] }],

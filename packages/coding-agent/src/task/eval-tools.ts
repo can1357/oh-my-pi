@@ -12,8 +12,10 @@ import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 
+import type { Settings } from "../config/settings";
 import { cfgEvalToolsEnabled } from "../eval/settings";
-import { BUILTIN_TOOL_NAMES, normalizeToolName } from "../tools/builtin-names";
+import { normalizeToolName } from "../tools/builtin-names";
+import { resolveBuiltinToolPlan } from "../tools/registry";
 import type { AgentDefinition } from "./types";
 import { cfgTaskMaxRecursionDepth } from "./settings";
 import { resolveSubagentToolNames } from "./tool-plan";
@@ -111,51 +113,81 @@ export async function describeEvalTools(
 	});
 }
 
-const BUILTIN_TOOL_NAME_LOOKUP: Record<string, true> = Object.fromEntries(
-	BUILTIN_TOOL_NAMES.map(name => [normalizeToolName(name), true]),
-);
+export interface ChildToolPlanContext {
+	agent: AgentDefinition;
+	structured: boolean;
+	settings: Settings;
+}
 
-/** Whether a requested name is a built-in tool (canonical spelling). */
-export function isBuiltinToolName(name: string): boolean {
-	return BUILTIN_TOOL_NAME_LOOKUP[normalizeToolName(name)] === true;
+export interface SplitTaskToolsResult {
+	/** Requested built-in names (original spelling) supplied by the child's effective tool plan. */
+	builtinNames: string[];
+	/** Remaining requested tool names (original spelling) to resolve as eval-defined tools. */
+	evalNames: string[];
 }
 
 /**
- * Whether the selected agent's effective tool plan supplies a built-in tool
- * name. Uses the executor's plan (auto-added `task`/`wait`, `exec` expansion,
- * recursion limit), not the raw `tools` frontmatter.
+ * Exact set of canonical built-in and hidden tool names `createTools` will
+ * construct for a child subagent under `context.settings`.
  */
-export function isBuiltinToolAvailable(name: string, agent: AgentDefinition, session: ToolSession): boolean {
-	const canonical = normalizeToolName(name);
-	if (BUILTIN_TOOL_NAME_LOOKUP[canonical] !== true) return false;
-	const maxRecursionDepth = cfgTaskMaxRecursionDepth.get(session.settings);
+export async function resolveChildBuiltinToolNames(
+	session: ToolSession,
+	context: ChildToolPlanContext,
+): Promise<ReadonlySet<string>> {
+	const maxRecursionDepth = cfgTaskMaxRecursionDepth.get(context.settings);
 	const childDepth = (session.taskDepth ?? 0) + 1;
-	const plan = resolveSubagentToolNames(agent, {
-		settings: session.settings,
-		structured: true,
-		atMaxDepth: maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth,
+	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
+	const planned = resolveSubagentToolNames(context.agent, {
+		settings: context.settings,
+		structured: context.structured,
+		atMaxDepth,
 		restrictToolNames: false,
 	});
-	return (plan ?? BUILTIN_TOOL_NAMES).map(normalizeToolName).includes(canonical);
+	// Mirror the child session fields `buildBuiltinToolPlan` reads without
+	// probing external Python binaries or leaking parent-only goal/model state.
+	const childSession: ToolSession = {
+		cwd: session.cwd,
+		hasUI: false,
+		settings: context.settings,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		taskDepth: childDepth,
+		restrictToolNames: false,
+		requireYieldTool: context.structured,
+		enableLsp: session.enableLsp,
+		skipPythonPreflight: true,
+	};
+	const plan = await resolveBuiltinToolPlan(childSession, planned);
+	return new Set(plan.names.map(normalizeToolName));
 }
 
 /**
- * Remove built-in names from a spawn item's `tools` before eval validation,
- * recording them for a post-policy correction notice. `task.tools` accepts
- * eval-defined tools only; built-ins come from the selected agent's profile.
+ * Partition requested `task.tools` names into built-in/hidden tools the child
+ * session will actually receive and eval-tool names to look up.
+ *
+ * Canonicalization is used only to match against `childBuiltins`; original
+ * spelling is preserved for notices and eval lookup so names like `search` or
+ * `Read` are never rewritten to `grep` or `read`. When `registeredEvalNames`
+ * contains an exact match for a non-canonical spelling (for example, an eval
+ * tool named `search` or `Read`), the eval tool is kept instead of dropped.
  */
-export function stripBuiltinToolNames(item: { tools?: string[] }, record: WeakMap<object, string[]>): void {
-	if (item.tools === undefined) return;
-	const kept: string[] = [];
-	const stripped: string[] = [];
-	for (const name of item.tools) {
-		// Malformed entries are left for the tool-shape validation to reject.
-		if (typeof name === "string" && isBuiltinToolName(name)) stripped.push(normalizeToolName(name));
-		else kept.push(name);
+export function splitRequestedTools(
+	names: readonly string[],
+	childBuiltins: ReadonlySet<string>,
+	registeredEvalNames?: ReadonlySet<string>,
+): SplitTaskToolsResult {
+	const builtinNames: string[] = [];
+	const evalNames: string[] = [];
+	for (const name of names) {
+		const canonical = normalizeToolName(name);
+		const isEvalShadow = name !== canonical && registeredEvalNames?.has(name) === true;
+		if (childBuiltins.has(canonical) && !isEvalShadow) {
+			builtinNames.push(name);
+		} else {
+			evalNames.push(name);
+		}
 	}
-	if (stripped.length === 0) return;
-	item.tools = kept;
-	record.set(item, stripped);
+	return { builtinNames, evalNames };
 }
 
 /** List every tool currently defined across retained eval kernels. */

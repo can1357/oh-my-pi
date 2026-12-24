@@ -1,5 +1,4 @@
 import type { Settings } from "../config/settings";
-import type { ToolSession } from "../tools";
 import { resolveEvalBackends } from "../tools/eval-backends";
 import type { AgentDefinition } from "./types";
 
@@ -37,7 +36,7 @@ export function resolveSubagentToolNames(
 		toolNames = toolNames.filter(name => name !== "task");
 	}
 	if (toolNames?.includes("exec")) {
-		const backends = resolveEvalBackends({ settings } as ToolSession);
+		const backends = resolveEvalBackends({ settings });
 		const expanded = toolNames.filter(name => name !== "exec");
 		if (backends.python || backends.js) expanded.push("eval");
 		expanded.push("bash");
