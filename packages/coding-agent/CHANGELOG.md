@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `@` file mentions now attach files whose path contains another `@`, such as `@src/@types/api.d.ts` or `@logo@2x.png` ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

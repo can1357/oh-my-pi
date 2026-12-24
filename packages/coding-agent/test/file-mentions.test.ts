@@ -96,6 +96,23 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(extractFileMentions("Read @./s:unknown as a path.")).toEqual(["./s:unknown"]);
 	});
 
+	test("reads the named file when its path contains an @", async () => {
+		const cwd = await createTempDir();
+		await Bun.write(path.join(cwd, "src", "@types", "api.d.ts"), "export interface Api {}");
+		await Bun.write(path.join(cwd, "@types", "root.d.ts"), "export interface Root {}");
+		await Bun.write(path.join(cwd, "logo@2x.txt"), "retina");
+
+		const mentions = extractFileMentions("Compare @src/@types/api.d.ts, @@types/root.d.ts and @logo@2x.txt.");
+		const files = await mentionedFiles(mentions, cwd);
+		expect(files.map(file => file.path)).toEqual(["src/@types/api.d.ts", "@types/root.d.ts", "logo@2x.txt"]);
+	});
+
+	test("keeps wrapped mentions that touch another @ separate", () => {
+		expect(extractFileMentions('Read "@a.ts"@b.ts')).toEqual(["a.ts", "b.ts"]);
+		expect(extractFileMentions("Read [@a.ts](@a.ts)")).toContain("a.ts");
+		expect(extractFileMentions("Read @a.ts,@b.ts")).toContain("a.ts");
+	});
+
 	test("resolves quoted paths containing spaces", async () => {
 		const cwd = await createTempDir();
 		await fs.mkdir(path.join(cwd, "My Folder"), { recursive: true });
