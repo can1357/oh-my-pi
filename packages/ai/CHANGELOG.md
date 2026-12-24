@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The auth gateway now keeps encrypted reasoning when a client sends back an answered tool call to an OpenAI Responses model ([#24160](https://github.com/can1357/oh-my-pi/pull/24160) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
