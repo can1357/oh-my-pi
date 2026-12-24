@@ -1254,6 +1254,41 @@ describe("ACP agent", () => {
 		expect(text).not.toMatch(/Plan mode stays on/);
 	});
 
+	it("does not open a plan review after switching to Default during the plan read", async () => {
+		const elicit = vi.fn(async (): Promise<CreateElicitationResponse> => ({ action: "cancel" }));
+		const { harness, sessionId, session, writePlan } = await openPlanSession({ elicitationHandler: elicit });
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		await pending;
+		expect(elicit).not.toHaveBeenCalled();
+		expect(session.planModeState).toBeUndefined();
+	});
+
+	it.each(["accept", "cancel"] as const)("ignores a late %s after leaving and re-entering plan mode", async action => {
+		const opened = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<CreateElicitationResponse>();
+		const { harness, sessionId, session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => {
+				opened.resolve();
+				return answer.promise;
+			},
+		});
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		await opened.promise;
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		const newPath = session.planModeState!.planFilePath;
+		answer.resolve(action === "accept" ? { action, content: { value: "Approve and execute" } } : { action });
+
+		const result = (await pending) as PlanResult;
+		expect(result.content[0]?.text).not.toMatch(/Plan approved|Plan refinement requested/);
+		expect(session.planModeState?.planFilePath).toBe(newPath);
+		expect(session.planReferencePath).toBeUndefined();
+		expect(session.sessionManager.buildSessionContext().modeData?.planFilePath).toBe(newPath);
+	});
+
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
 		const { harness, session, writePlan } = await openPlanSession(
 			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },

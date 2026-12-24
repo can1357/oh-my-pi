@@ -2989,29 +2989,26 @@ export class AcpAgent implements Agent {
 			readPlan: url => readPlanFile(url, planFileOptions),
 			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		// Leaving and re-entering plan mode replaces the state, even when the plan path is unchanged.
+		// Don't open a stale review after the read or apply an old answer to the new plan.
+		const approved =
+			session.getPlanModeState() === state &&
+			(await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent));
+		const stale = session.getPlanModeState() !== state;
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
 			planExists: true,
 		};
-		if (!approved) {
-			// Rejection keeps plan mode active for another planning turn. Promote the
-			// reviewed path into plan-mode state so the next `#buildPlanModeMessage()`
-			// targets the plan just reviewed, not the stale state path.
-			// Re-read the state: a Default switch during the awaited plan read clears it, and
-			// writing back the stale snapshot would re-enable plan mode.
-			const current = session.getPlanModeState();
-			if (current?.enabled && current.planFilePath !== planFilePath) {
-				session.setPlanModeState({ ...current, planFilePath });
-				// Like the TUI, journal the promoted path so a resumed session plans against it.
+		if (!approved || stale) {
+			// A refinement continues on the reviewed file, including after a resume.
+			if (!stale && state.planFilePath !== planFilePath) {
+				session.setPlanModeState({ ...state, planFilePath });
 				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			}
-			// Without elicitation.form a retried propose hits the same refusal; a Default mode switch
-			// (#applyModeChange) is the way out, and it may already have cleared plan mode.
 			const text = prompt.render(acpPlanNotApprovedPrompt, {
+				stale,
 				noForm: this.#clientCapabilities?.elicitation?.form == null,
-				stillPlanning: current?.enabled === true,
 				title: normalizePlanTitle(resolvedTitle).title,
 			});
 			return { content: [{ type: "text" as const, text }], details };
