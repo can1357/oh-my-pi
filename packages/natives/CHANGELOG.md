@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed compacting a session into images keeping every glyph of the chosen font in memory until exit: about 230 MB per process with a large CJK font such as WenQuanYi Zen Hei.
+- Fixed compacting a session into images keeping every glyph of the chosen font in memory until exit: about 230 MB per process with a large CJK font such as WenQuanYi Zen Hei ([#24208](https://github.com/can1357/oh-my-pi/pull/24208) by [@betive37](https://github.com/betive37)).
 
 ## [19.8.13] - 2026-12-24
 
