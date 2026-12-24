@@ -92,9 +92,9 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
-	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
+	perCallModelSetting,
 } from "./settings";
 import {
 	assertPerCallModelApproved,
@@ -371,15 +371,11 @@ function perCallModelDisabledReason(
 	selector: unknown,
 ): string | undefined {
 	if (perCallModelEnabled(settings, invocationKind)) return undefined;
-	const mode = cfgTaskPerCallModel.get(settings);
-	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
-	// Project settings can turn the gate off but never on, so name both values when they differ.
-	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
 	const lookup =
 		perCallModelEnabled(settings, "task") || perCallModelEnabled(settings, "eval")
 			? "call list_models for an agent or model role that runs it"
 			: "pick an agent from the task tool description whose model runs it";
-	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). The requested model ${JSON.stringify(selector)} cannot be passed as \`model\`: ${lookup}; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`;
+	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${perCallModelSetting(settings)}). The requested model ${JSON.stringify(selector)} cannot be passed as \`model\`: ${lookup}; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`;
 }
 
 /**

@@ -409,6 +409,13 @@ export function perCallModelEnabled(settings: Settings, invocationKind: "task" |
 	});
 }
 
+/** `task.perCallModel` as shown to a caller, naming both values when a project setting differs from the operator's. */
+export function perCallModelSetting(settings: Settings): string {
+	const mode = cfgTaskPerCallModel.get(settings);
+	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
+	return mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
+}
+
 /**
  * Validates `task.perCallModelAllow`: a list of exact `provider/model-id` strings. A non-string
  * entry fails load and writes instead of reaching approval as an entry that matches nothing.

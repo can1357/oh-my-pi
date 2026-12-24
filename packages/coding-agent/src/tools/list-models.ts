@@ -33,8 +33,8 @@ import {
 import {
 	cfgTaskAgentModelOverrides,
 	cfgTaskDisabledAgents,
-	cfgTaskPerCallModel,
 	perCallModelEnabled,
+	perCallModelSetting,
 	taskEffortCeiling,
 } from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
@@ -360,13 +360,10 @@ export class ListModelsTool implements AgentTool<typeof listModelsSchema, ListMo
 			return { role, model, configured: first.explicit };
 		});
 
-		const mode = cfgTaskPerCallModel.get(settings);
-		const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
 		const perCallModel = {
 			task: perCallModelEnabled(settings, "task"),
 			eval: perCallModelEnabled(settings, "eval"),
-			// Project settings can turn the gate off but never on, so name both values when they differ.
-			setting: mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`,
+			setting: perCallModelSetting(settings),
 		};
 		// As resolveEffectiveSubagentPolicy does, preflight refuses every per-call `model` for an agent with a
 		// task.agentModelOverrides entry or a session agent pinned by the user's `^model:level` tag.

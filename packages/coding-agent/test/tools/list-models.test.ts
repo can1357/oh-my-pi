@@ -19,7 +19,6 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { assertModelFitsTaskEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ListModelsTool, type ListModelsToolDetails } from "@oh-my-pi/pi-coding-agent/tools/list-models";
-import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const fast = createMockModel({ id: "fast" });
@@ -591,7 +590,7 @@ describe("list_models", () => {
 		} finally {
 			persisted.cancelPendingSaves();
 			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
-			AgentStorage.closePath(getAgentDbPath(agentDir));
+			AgentStorage.close();
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
@@ -613,7 +612,7 @@ describe("list_models", () => {
 		} finally {
 			settings.cancelPendingSaves();
 			// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
-			AgentStorage.closePath(getAgentDbPath(agentDir));
+			AgentStorage.close();
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
