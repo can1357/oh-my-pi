@@ -9,9 +9,14 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 import { createSessionDefaults } from "./helpers/session-defaults";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 import { headlessArgs } from "./helpers/Ucodingagen29";
 
+const originalNoPty = Bun.env.PI_NO_PTY;
+
 afterEach(() => {
+	// ACP startup sets it process-wide, which would skip PTY tests in later files.
+	restoreEnvValue("PI_NO_PTY", originalNoPty);
 	clearOmpExtensionCliRoots();
 	logger.endTiming();
 });
