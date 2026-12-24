@@ -1368,6 +1368,8 @@ That means:
 
 If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
 
+While the agent works, `streamingBehavior: "aside"` delivers the message to the main agent at its next step boundary. It does not open a side conversation, unlike the interactive setting `steeringTarget: aside`. For a side conversation, use [`btw`](#side-questions-btw); with `inject: true`, it can also draft a message for the main agent, which the host sends itself.
+
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.
 `follow_up` waits until the agent would otherwise stop.
