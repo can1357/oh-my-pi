@@ -223,7 +223,7 @@ function timedWords(events: SttWorkerOutbound[], type: "partial" | "segment") {
 }
 
 /** A chunk of `seconds` that starts with `samples`; the rest is silence. */
-function chunk(seconds: number, ...samples: number[]) {
+function timedChunk(seconds: number, ...samples: number[]) {
 	const audio = new Float32Array(seconds * 16_000);
 	audio.set(samples);
 	return audio;
@@ -418,7 +418,7 @@ describe("word times", () => {
 		const h = harness();
 		h.start("times", offlineKey);
 		const speech = new Float32Array(16_000).fill(0.1);
-		h.send({ type: "stream_audio", id: "times", audio: chunk(3) });
+		h.send({ type: "stream_audio", id: "times", audio: timedChunk(3) });
 		h.send({ type: "stream_audio", id: "times", audio: speech });
 		await h.waitFor("partial", "times");
 		// A preview's audio begins 500 ms before the detector reported speech, here at 4 s.
@@ -428,7 +428,7 @@ describe("word times", () => {
 				{ text: "world", from: 4300 },
 			],
 		]);
-		h.send({ type: "stream_audio", id: "times", audio: chunk(3) });
+		h.send({ type: "stream_audio", id: "times", audio: timedChunk(3) });
 		h.send({ type: "stream_audio", id: "times", audio: speech });
 		h.stop("times");
 		expect(await h.done("times")).toBe("hello world hello world");
@@ -463,10 +463,10 @@ describe("word times", () => {
 	});
 
 	it("times the words of every window when audio is longer than the model's input limit", async () => {
-		// GigaAM marks a word with a token of its own, timed before the word's first letters.
+		// GigaAM marks a word with a token of its own, a space, timed before the word's first letters.
 		spyOn(offlineRecognizer, "decodeAsync")
-			.mockResolvedValueOnce({ text: "hello", tokens: ["▁", "hel", "lo"], timestamps: [0.2, 0.24, 0.4] })
-			.mockResolvedValueOnce({ text: "tail", tokens: ["▁", "tail"], timestamps: [0.4, 0.48] });
+			.mockResolvedValueOnce({ text: "hello", tokens: [" ", "hel", "lo"], timestamps: [0.2, 0.24, 0.4] })
+			.mockResolvedValueOnce({ text: "tail", tokens: [" ", "tail"], timestamps: [0.4, 0.48] });
 		const h = harness();
 		h.start("long", limitedKey);
 		h.send({ type: "stream_audio", id: "long", audio: new Float32Array(31 * 16_000).fill(0.1) });
@@ -488,7 +488,7 @@ describe("word times", () => {
 		await h.waitFor("partial", "online");
 		const stream = OnlineRecognizer.instances[0]!.streams[0]!;
 		stream.times = { tokens: [" hello", " world"], timestamps: [0.32, 0.64], start_time: 0 };
-		h.send({ type: "stream_audio", id: "online", audio: chunk(2.5, 2, -1) });
+		h.send({ type: "stream_audio", id: "online", audio: timedChunk(2.5, 2, -1) });
 		await h.waitFor("segment", "online");
 		const first = [
 			{ text: "hello", from: 320 },
@@ -497,7 +497,7 @@ describe("word times", () => {
 		// The preview of "hello" came before the recognizer had times for it.
 		expect(timedWords(h.events, "partial")).toEqual([undefined, first]);
 		stream.times = { tokens: [" wor", "ld", " tail"], timestamps: [0.16, 0.24, 0.8], start_time: 2.5 };
-		h.send({ type: "stream_audio", id: "online", audio: chunk(1.5, 2, 3) });
+		h.send({ type: "stream_audio", id: "online", audio: timedChunk(1.5, 2, 3) });
 		h.stop("online");
 		expect(await h.done("online")).toBe("hello world world tail");
 		expect(timedWords(h.events, "segment")).toEqual([
@@ -512,7 +512,7 @@ describe("word times", () => {
 	it("times no word after the end of the recording", async () => {
 		const h = harness();
 		h.start("padded");
-		h.send({ type: "stream_audio", id: "padded", audio: chunk(0.5, 1) });
+		h.send({ type: "stream_audio", id: "padded", audio: timedChunk(0.5, 1) });
 		await h.waitFor("partial", "padded");
 		// Stopped at 1 s, in the middle of "tail": it is only recognized in the silence added after Stop.
 		OnlineRecognizer.instances[0]!.streams[0]!.times = {
@@ -520,7 +520,7 @@ describe("word times", () => {
 			timestamps: [0.32, 1.28],
 			start_time: 0,
 		};
-		h.send({ type: "stream_audio", id: "padded", audio: chunk(0.5, 3) });
+		h.send({ type: "stream_audio", id: "padded", audio: timedChunk(0.5, 3) });
 		h.stop("padded");
 		expect(await h.done("padded")).toBe("hello tail");
 		expect(timedWords(h.events, "segment")).toEqual([

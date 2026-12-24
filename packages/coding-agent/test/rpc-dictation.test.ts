@@ -133,7 +133,11 @@ const end = (captureId: string, text: string, error?: string) => ({
 	...(error ? { error } : {}),
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(async () => {
+	vi.restoreAllMocks();
+	// Drops a connection to `fakeSpeechWorker`, also when its test failed.
+	await asr.sttClient.terminate();
+});
 
 describe("RpcDictationBridge", () => {
 	test("throttles microphone levels per capture and sends none after recording ends", async () => {
@@ -339,7 +343,6 @@ describe("RpcDictationBridge", () => {
 		reply({ type: "partial", id, text: "untimed" });
 		reply({ type: "partial", id, text: "wide", words: [{ text: "white", from: 210 }] });
 		await bridge.stop();
-		await asr.sttClient.terminate();
 		expect(frames.filter(frame => frame.type === "dictation_transcript" || frame.type === "dictation_end")).toEqual([
 			{ ...transcript("timed", "hell"), words: [{ text: "hell", from: 50 }], elapsed: 350 },
 			{ ...transcript("timed", "hello"), words: [{ text: "hello", from: 40 }], elapsed: 350 },
