@@ -35,7 +35,7 @@ import { cfgFindTimeoutMs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
 import * as natives from "@oh-my-pi/pi-natives";
-import { formatDuration, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { formatDuration, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { rejectionOf } from "../helpers/rejection";
 
@@ -135,6 +135,123 @@ describe("jfind passages", () => {
 });
 
 describe("jfind tree", () => {
+	it("stops collecting an oversized tree and reports partial coverage", async () => {
+		await using dir = await TempDir.create("jfind-scan-cap-");
+		for (let i = 0; i < 128; i++) {
+			await Bun.write(dir.join(`file-${String(i).padStart(3, "0")}.ts`), "export const needle = true;\n");
+		}
+		let hitLimit = false;
+		const entries = await jfindTree.listFiles(
+			{ path: dir.path(), type: "directory" },
+			{
+				includeHidden: false,
+				filesystem: urlFs(dir.path()).shellFilesystem(),
+				maxScanEntries: 32,
+				maxScanBytes: 1024 * 1024,
+				onScanLimit: () => {
+					hitLimit = true;
+				},
+			},
+		);
+		expect(hitLimit).toBe(true);
+		expect(entries.length).toBeGreaterThan(0);
+		expect(entries.length).toBeLessThanOrEqual(32);
+	});
+
+	it("cancels an active bounded listing through the real native filesystem bridge", async () => {
+		await using dir = await TempDir.create("jfind-native-cancel-");
+		const entered = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const controller = new AbortController();
+		const started = performance.now();
+		try {
+			const listing = jfindTree.listFiles(
+				{ path: "skill://bounded-scan", type: "directory" },
+				{
+					includeHidden: false,
+					filesystem: {
+						nativeLocalPaths: true,
+						handler: async () => {
+							entered.resolve();
+							await released.promise;
+							return { local: dir.path() };
+						},
+					},
+					maxScanEntries: 32,
+					maxScanBytes: 1024,
+					timeoutMs: 2_000,
+					signal: controller.signal,
+				},
+			);
+			const outcome = listing.catch(error => error);
+			await entered.promise;
+			controller.abort();
+			expect(await outcome).toMatchObject({ name: "AbortError" });
+			expect(performance.now() - started).toBeLessThan(2_000);
+		} finally {
+			released.resolve();
+		}
+	});
+
+	it("does not spend the scan budget on files jfind never searches", async () => {
+		await using dir = await TempDir.create("jfind-scan-ineligible-");
+		// Ineligible weight: far more entries than the cap and more bytes than the byte cap.
+		for (let i = 0; i < 64; i++) await Bun.write(dir.join(`asset-${i}.png`), "x");
+		await Bun.write(dir.join("model.safetensors"), "x".repeat(2 * 1024 * 1024));
+		await Bun.write(dir.join("keep.ts"), "export const needle = true;\n");
+		let hitLimit = false;
+		const entries = await jfindTree.listFiles(
+			{ path: dir.path(), type: "directory" },
+			{
+				includeHidden: false,
+				filesystem: urlFs(dir.path()).shellFilesystem(),
+				maxScanEntries: 8,
+				maxScanBytes: 1024 * 1024,
+				onScanLimit: () => {
+					hitLimit = true;
+				},
+			},
+		);
+		expect(hitLimit).toBe(false);
+		expect(entries.map(entry => entry.rel)).toEqual(["keep.ts"]);
+		const index = await grepIndex(dir.path(), ["needle"], {
+			includeHidden: false,
+			filesystem: urlFs(dir.path()).shellFilesystem(),
+			maxScanFiles: 2,
+			maxScanBytes: 1024 * 1024,
+			exclude: jfindTree.INELIGIBLE_DIR_GLOBS,
+			excludeFiles: jfindTree.INELIGIBLE_FILE_GLOBS,
+		});
+		expect(index.partial).toBeUndefined();
+		expect([...index.perFileKw.keys()]).toEqual(["keep.ts"]);
+	});
+
+	it("keeps directories matching binary extensions searchable", async () => {
+		await using dir = await TempDir.create("jfind-dir-ext-");
+		await Bun.write(dir.join("fixtures/archive.zip"), "needle\n");
+		await Bun.write(dir.join("fixtures/unpacked.zip/main.ts"), "export const needle = true;\n");
+		const filesystem = urlFs(dir.path()).shellFilesystem();
+		const entries = await jfindTree.listFiles(
+			{ path: dir.path(), type: "directory" },
+			{
+				includeHidden: false,
+				filesystem,
+				maxScanEntries: 16,
+				maxScanBytes: 1024 * 1024,
+			},
+		);
+		expect(entries.map(entry => entry.rel)).toEqual(["fixtures/unpacked.zip/main.ts"]);
+		const index = await grepIndex(dir.path(), ["needle"], {
+			includeHidden: false,
+			filesystem,
+			maxScanFiles: 16,
+			maxScanBytes: 1024 * 1024,
+			exclude: jfindTree.INELIGIBLE_DIR_GLOBS,
+			excludeFiles: jfindTree.INELIGIBLE_FILE_GLOBS,
+		});
+		expect([...index.perFileKw.keys()]).toEqual(["fixtures/unpacked.zip/main.ts"]);
+	});
+
 	it("never lists credential material but keeps committed env templates", () => {
 		for (const [rel, size, hidden, eligible] of [
 			[".env", 10, true, false],
@@ -305,6 +422,124 @@ const firstText = (result: { content: Array<{ type: string; text?: string }> }) 
 describe("jfind cascade", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	it("degrades to partial coverage when the native listing or grep hits a scan cap", async () => {
+		await using dir = await TempDir.create("jfind-partial-");
+		await Bun.write(dir.join("alpha.ts"), "export const needle = 1;\n");
+		const globSpy = vi.spyOn(natives, "glob").mockResolvedValue({
+			matches: [{ path: "alpha.ts", fileType: natives.FileType.File, size: 25 }],
+			totalMatches: 1,
+			scanLimitReached: true,
+		});
+		const grepSpy = vi.spyOn(natives, "grep").mockImplementation(async options => {
+			options.onMatches?.([{ path: "alpha.ts", lineNumber: 1, line: "export const needle = 1;" }]);
+			return {
+				matches: [],
+				totalMatches: 1,
+				filesWithMatches: 1,
+				filesSearched: 1,
+				scanLimitReached: true,
+			};
+		});
+		try {
+			const result = await runCascade({
+				root: { path: dir.path(), type: "directory" },
+				filesystem: urlFs(dir.path()),
+				query: "needle",
+				extraKeywords: [],
+				judge: new FakeJudge(() => 0.9),
+				includeHidden: false,
+			});
+			expect(result.stats.listed).toBe(1);
+			expect(result.stats.failures.some(msg => msg.startsWith("lexical scan:"))).toBe(true);
+		} finally {
+			globSpy.mockRestore();
+			grepSpy.mockRestore();
+		}
+	});
+
+	it("runs listing and grep in parallel and aborts the sibling on fatal error", async () => {
+		const failure = new Error("listing failed");
+		const grepStarted = Promise.withResolvers<void>();
+		let grepAborted = false;
+		const grepSpy = vi.spyOn(natives, "grep").mockImplementation(options => {
+			grepStarted.resolve();
+			const scan = Promise.withResolvers<never>();
+			const signal = options.signal instanceof AbortSignal ? options.signal : undefined;
+			if (signal?.aborted) {
+				grepAborted = true;
+				scan.reject(signal.reason);
+			} else if (signal) {
+				signal.addEventListener(
+					"abort",
+					() => {
+						grepAborted = true;
+						scan.reject(signal.reason);
+					},
+					{ once: true },
+				);
+			}
+			return scan.promise;
+		});
+		const globSpy = vi.spyOn(natives, "glob").mockImplementation(async () => {
+			await grepStarted.promise;
+			throw failure;
+		});
+		try {
+			await expect(
+				runCascade({
+					root: { path: "/unused", type: "directory" },
+					filesystem: urlFs("/unused"),
+					query: "find the target",
+					extraKeywords: [],
+					judge: new FakeJudge(() => 0.5),
+					includeHidden: false,
+				}),
+			).rejects.toBe(failure);
+			expect(grepAborted).toBe(true);
+		} finally {
+			globSpy.mockRestore();
+			grepSpy.mockRestore();
+		}
+	});
+
+	it("propagates parent cancellation to both parallel native scans", async () => {
+		const parent = new AbortController();
+		const reason = new Error("parent cancelled");
+		const globStarted = Promise.withResolvers<void>();
+		const grepStarted = Promise.withResolvers<void>();
+		const waitForAbort = (started: PromiseWithResolvers<void>, rawSignal: unknown) => {
+			started.resolve();
+			const scan = Promise.withResolvers<never>();
+			const signal = rawSignal instanceof AbortSignal ? rawSignal : undefined;
+			if (signal?.aborted) scan.reject(signal.reason);
+			else signal?.addEventListener("abort", () => scan.reject(signal.reason), { once: true });
+			return scan.promise;
+		};
+		const globSpy = vi
+			.spyOn(natives, "glob")
+			.mockImplementation(options => waitForAbort(globStarted, options.signal));
+		const grepSpy = vi
+			.spyOn(natives, "grep")
+			.mockImplementation(options => waitForAbort(grepStarted, options.signal));
+		try {
+			const search = runCascade({
+				root: { path: "/unused", type: "directory" },
+				filesystem: urlFs("/unused"),
+				query: "find the target",
+				extraKeywords: [],
+				judge: new FakeJudge(() => 0.5),
+				includeHidden: false,
+				signal: parent.signal,
+			});
+			await Promise.all([globStarted.promise, grepStarted.promise]);
+			parent.abort(reason);
+			expect(await search.catch(error => error)).toBe(reason);
+		} finally {
+			globSpy.mockRestore();
+			grepSpy.mockRestore();
+		}
 	});
 
 	it("verifies only sketched passages, reports merged ranges, and runs waves in parallel", async () => {

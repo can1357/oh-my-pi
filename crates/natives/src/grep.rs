@@ -120,6 +120,16 @@ pub struct GrepOptions<'env> {
 	/// from exhausting the global `max_count` budget before other files are
 	/// reached.
 	pub max_count_per_file: Option<u32>,
+	/// Stop the directory walk after this many candidate files and set
+	/// `scanLimitReached`.
+	pub max_scan_files:     Option<u32>,
+	/// Stop before reading candidate files beyond this aggregate byte budget
+	/// and set `scanLimitReached`.
+	pub max_scan_bytes:     Option<u32>,
+	/// Walk-relative glob patterns applied only to regular files: matching
+	/// files are neither searched nor counted toward `maxScanFiles` /
+	/// `maxScanBytes`, while matching directories are still traversed.
+	pub exclude_files:      Option<Vec<String>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:             Option<Unknown<'env>>,
 	/// Timeout in milliseconds for the operation.
@@ -217,6 +227,8 @@ pub struct GrepResult {
 	pub files_searched:     u32,
 	/// Whether the limit/offset stopped the search early.
 	pub limit_reached:      Option<bool>,
+	/// Whether `maxScanFiles` or `maxScanBytes` stopped the walk early.
+	pub scan_limit_reached: Option<bool>,
 	/// Number of files skipped because they exceed the size limit.
 	pub skipped_oversized:  Option<u32>,
 	/// Paths, relative to the search root, of files skipped as binary although
@@ -328,6 +340,7 @@ struct GrepRequest {
 	multiline:          bool,
 	glob:               Option<String>,
 	exclude:            Vec<String>,
+	exclude_files:      Vec<String>,
 	recursive:          bool,
 	file_type:          Option<String>,
 	mode:               omp_xfs::grep::Mode,
@@ -337,6 +350,8 @@ struct GrepRequest {
 	offset:             u64,
 	max_count:          Option<u64>,
 	max_count_per_file: Option<u64>,
+	max_scan_files:     Option<u64>,
+	max_scan_bytes:     Option<u64>,
 	hidden:             bool,
 	gitignore:          bool,
 	follow_links:       bool,
@@ -388,6 +403,7 @@ async fn grep_async(
 		glob: request.glob,
 		recursive: request.recursive,
 		exclude: request.exclude,
+		exclude_files: request.exclude_files,
 		file_type: request.file_type,
 		mode: request.mode,
 		before: request.before,
@@ -396,6 +412,8 @@ async fn grep_async(
 		offset: request.offset,
 		max_count: request.max_count,
 		max_count_per_file: request.max_count_per_file,
+		max_scan_files: request.max_scan_files,
+		max_scan_bytes: request.max_scan_bytes,
 		walk: omp_xfs::walk::Options {
 			hidden: request.hidden,
 			gitignore: request.gitignore,
@@ -437,6 +455,7 @@ async fn grep_async(
 		files_with_matches: clamp_u32(result.files_with_matches),
 		files_searched: clamp_u32(result.files_searched),
 		limit_reached: result.limit_reached.then_some(true),
+		scan_limit_reached: result.scan_limit_reached.then_some(true),
 		skipped_oversized: (result.skipped_oversized > 0)
 			.then(|| clamp_u32(result.skipped_oversized)),
 		binary_matches: (!result.binary_matches.is_empty()).then_some(result.binary_matches),
@@ -555,6 +574,9 @@ pub fn grep<'env>(
 		max_columns,
 		mode,
 		max_count_per_file,
+		max_scan_files,
+		max_scan_bytes,
+		exclude_files,
 		timeout_ms,
 		signal,
 		filesystem,
@@ -578,6 +600,7 @@ pub fn grep<'env>(
 			.filter(|value| !value.is_empty())
 			.map(str::to_owned),
 		exclude: exclude.unwrap_or_default(),
+		exclude_files: exclude_files.unwrap_or_default(),
 		recursive: recursive.unwrap_or(true),
 		file_type: r#type,
 		mode,
@@ -587,6 +610,8 @@ pub fn grep<'env>(
 		offset: offset.map_or(0, u64::from),
 		max_count: max_count.map(u64::from),
 		max_count_per_file: max_count_per_file.map(u64::from),
+		max_scan_files: max_scan_files.map(u64::from),
+		max_scan_bytes: max_scan_bytes.map(u64::from),
 		hidden: hidden.unwrap_or(true),
 		gitignore: gitignore.unwrap_or(true),
 		follow_links: follow_links.unwrap_or(false),

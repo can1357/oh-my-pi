@@ -23,12 +23,12 @@
 //! }).await?;
 //! ```
 
-use std::{borrow::Cow, cmp::Ordering, fmt, path::Path};
+use std::{borrow::Cow, cmp::Ordering, fmt, path::Path, sync::Arc};
 
 use crate::{
 	fs::{Detail, FileType, Fs},
 	pattern::{Glob, PatternError},
-	walk::{self, Action, Entry, WalkError},
+	walk::{self, Action, Entry, ScanBudget, WalkError},
 };
 
 /// A compiled path glob in pi's dialect.
@@ -235,9 +235,21 @@ pub struct GlobOptions {
 	pub sort_by_mtime:        bool,
 	/// Descend into `node_modules`; `None` does so when the pattern names it.
 	pub include_node_modules: Option<bool>,
-	/// [`Selector::exclude`] patterns: matching entries are not reported and
-	/// matching directories are not entered.
+	/// Stop collecting and set [`GlobResult::scan_limit_reached`] instead of
+	/// inspecting more than this many entries (every entry the walk visits,
+	/// matching or not).
+	pub max_scan_entries:     Option<u64>,
+	/// Stop collecting and set [`GlobResult::scan_limit_reached`] once the
+	/// visited regular files would add up to more than this many bytes.
+	pub max_scan_bytes:       Option<u64>,
+	/// [`Selector::exclude`] patterns: matching entries are neither returned
+	/// nor counted toward the scan caps, and a matched directory is not
+	/// entered.
 	pub exclude:              Vec<String>,
+	/// [`Selector::exclude`] patterns applied only to regular files: matching
+	/// files are neither returned nor counted toward the scan caps, while
+	/// directories matching the pattern are still traversed.
+	pub exclude_files:        Vec<String>,
 	/// Traversal: `hidden`, `gitignore`, `follow_links`, `cache`, `workers`
 	/// are honoured; `.git` is pruned unless a pattern segment is `.git`, and
 	/// detail, depth, and `node_modules` pruning follow the pattern and the
@@ -257,6 +269,16 @@ pub struct GlobMatch {
 	/// Modification time in Unix nanoseconds, under `sort_by_mtime` or
 	/// symlink resolution.
 	pub mtime:     Option<i64>,
+}
+
+/// Outcome of a [`glob`] search.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobResult {
+	/// Matched entries.
+	pub matches:            Vec<GlobMatch>,
+	/// The walk stopped early because `max_scan_entries` or `max_scan_bytes`
+	/// was reached.
+	pub scan_limit_reached: bool,
 }
 
 /// Why a [`glob`] failed.
@@ -284,27 +306,29 @@ impl std::error::Error for GlobError {}
 ///
 /// # Errors
 /// A malformed pattern or an unreadable root.
-pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMatch>, GlobError> {
+pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<GlobResult, GlobError> {
 	let pattern = match opts.pattern.trim() {
 		"" => "*",
 		pattern => pattern,
 	};
 	let selector = Selector::new(pattern, opts.recursive).map_err(GlobError::Pattern)?;
 	let exclude = Selector::exclude(&opts.exclude).map_err(GlobError::Pattern)?;
+	let exclude_files = Selector::exclude(&opts.exclude_files).map_err(GlobError::Pattern)?;
 	if opts.max_results == Some(0) {
-		return Ok(Vec::new());
+		return Ok(GlobResult::default());
 	}
-	if let Some(found) = crate::ovnfs::glob(fs, root, pattern, &selector, opts).await {
-		return Ok(found);
+	if let Some(matches) = crate::ovnfs::glob(fs, root, pattern, &selector, opts).await {
+		return Ok(GlobResult { matches, scan_limit_reached: false });
 	}
 	let depth = match (selector.max_depth(), opts.walk.max_depth) {
 		(Some(a), Some(b)) => Some(a.min(b)),
 		(a, b) => a.or(b),
 	};
+	let budget = ScanBudget::new(opts.max_scan_entries, opts.max_scan_bytes).map(Arc::new);
 	let wopts = walk::Options {
 		skip_git: !selector.git,
 		skip_node_modules: !opts.include_node_modules.unwrap_or(selector.node_modules),
-		detail: if opts.sort_by_mtime {
+		detail: if opts.sort_by_mtime || budget.as_ref().is_some_and(|b| b.counts_bytes()) {
 			Detail::Full
 		} else {
 			Detail::Minimal
@@ -313,13 +337,25 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 		..opts.walk.clone()
 	};
 	let file_type = opts.file_type;
+	let counted = budget.clone();
 	let entries = walk::collect(fs, root, &wopts, !opts.sort_by_mtime, move |_, entry| {
-		if exclude.as_ref().is_some_and(|ex| ex.matches(entry.path)) {
-			return if entry.file_type == FileType::Dir {
-				Action::SkipDir
-			} else {
-				Action::Skip
-			};
+		if entry.file_type == FileType::Dir {
+			if exclude.as_ref().is_some_and(|ex| ex.matches(entry.path)) {
+				return Action::SkipDir;
+			}
+		} else if exclude.as_ref().is_some_and(|ex| ex.matches(entry.path))
+			|| (entry.file_type == FileType::File
+				&& exclude_files
+					.as_ref()
+					.is_some_and(|ex| ex.matches(entry.path)))
+		{
+			return Action::Skip;
+		}
+		if counted
+			.as_ref()
+			.is_some_and(|budget| !budget.admit(entry.size.unwrap_or(0)))
+		{
+			return Action::Stop;
 		}
 		if selector.matches(entry.path) && wanted(file_type, entry) {
 			return Action::Continue;
@@ -332,6 +368,7 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 	})
 	.await
 	.map_err(GlobError::Walk)?;
+	let scan_limit_reached = budget.is_some_and(|budget| budget.exceeded());
 
 	let mut order: Vec<Entry<'_>> = entries.iter().collect();
 	if let Some(filter) = file_type.filter(|&filter| filter != FileType::Symlink) {
@@ -348,7 +385,7 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 		order.truncate(limit);
 	}
 	let resolved = file_type.is_some();
-	Ok(order
+	let matches = order
 		.into_iter()
 		.map(|entry| {
 			let detailed = opts.sort_by_mtime || resolved;
@@ -361,7 +398,8 @@ pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMa
 				mtime:     entry.mtime.filter(|_| detailed),
 			}
 		})
-		.collect())
+		.collect();
+	Ok(GlobResult { matches, scan_limit_reached })
 }
 
 /// Whether a matching entry can pass the type filter: an entry of that type,
@@ -475,6 +513,7 @@ mod tests {
 		glob(&Fs::native(), root, opts)
 			.await
 			.expect("glob succeeds")
+			.matches
 	}
 
 	fn paths(found: &[GlobMatch]) -> Vec<&str> {
@@ -699,6 +738,90 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
+	async fn bounded_glob_returns_partial_results_when_scan_cap_is_hit() {
+		let dir = TempDir::new();
+		for index in 0..128 {
+			dir.write(&format!("{index:03}.txt"));
+		}
+		let mut opts = GlobOptions {
+			max_results: Some(10),
+			max_scan_entries: Some(32),
+			max_scan_bytes: Some(1024),
+			..options("*.txt")
+		};
+		opts.walk.cache = true;
+		let partial = glob(&Fs::native(), dir.path(), &opts)
+			.await
+			.expect("capped glob returns partial matches");
+		assert!(partial.scan_limit_reached, "expected scan_limit_reached on oversized tree");
+		assert!(partial.matches.len() <= 10);
+		assert!(!partial.matches.is_empty(), "expected collected matches before cap");
+		// Without a byte cap the walk stays minimal and may list from the cache;
+		// a cached listing must not evade the entry cap.
+		let entries_only = GlobOptions { max_scan_bytes: None, max_results: None, ..opts };
+		for _ in 0..2 {
+			let found = glob(&Fs::native(), dir.path(), &entries_only)
+				.await
+				.expect("capped cached glob returns partial matches");
+			assert!(found.scan_limit_reached, "cached listing must still hit the entry cap");
+			assert!(found.matches.len() <= 32, "got {} matches", found.matches.len());
+		}
+
+		let small = TempDir::new();
+		for name in ["a.txt", "b.txt", "c.txt"] {
+			small.write(name);
+		}
+		let capped =
+			GlobOptions { max_scan_entries: Some(8), max_scan_bytes: Some(8 * 6), ..options("*") };
+		let result = glob(&Fs::native(), small.path(), &capped)
+			.await
+			.expect("small tree succeeds");
+		assert!(!result.scan_limit_reached);
+		assert_eq!(paths(&result.matches), ["a.txt", "b.txt", "c.txt"]);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn excluded_entries_do_not_spend_the_scan_budget() {
+		let dir = TempDir::new();
+		for index in 0..64 {
+			dir.write(&format!("blob{index:02}.bin"));
+		}
+		for name in ["a.txt", "b.txt", "c.txt"] {
+			dir.write(name);
+		}
+		let capped = |exclude_files: Vec<String>| GlobOptions {
+			file_type: Some(FileType::File),
+			max_scan_entries: Some(8),
+			max_scan_bytes: Some(1024),
+			exclude_files,
+			..options("*")
+		};
+		let unfiltered = glob(&Fs::native(), dir.path(), &capped(Vec::new()))
+			.await
+			.expect("unfiltered glob returns partial matches");
+		assert!(unfiltered.scan_limit_reached, "unfiltered scan must cross the entry cap");
+		let found = glob(&Fs::native(), dir.path(), &capped(vec!["**/*.bin".to_owned()]))
+			.await
+			.expect("filtered glob succeeds");
+		assert!(!found.scan_limit_reached);
+		assert_eq!(paths(&found.matches), ["a.txt", "b.txt", "c.txt"]);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn exclude_files_never_prunes_matching_directories() {
+		let dir = TempDir::new();
+		dir.write("fixtures/archive.zip");
+		dir.write("fixtures/unpacked.zip/main.ts");
+		dir.write("fixtures/unpacked.zip/nested.zip");
+		let opts = GlobOptions {
+			file_type: Some(FileType::File),
+			exclude_files: vec!["**/*.zip".to_owned()],
+			..options("*")
+		};
+		assert_eq!(paths(&run(dir.path(), &opts).await), ["fixtures/unpacked.zip/main.ts"]);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
 	async fn zero_max_results_does_not_walk() {
 		let opts = GlobOptions { max_results: Some(0), ..options("*") };
 		let missing = Path::new("/definitely/not/here/pi-walker");
@@ -706,6 +829,7 @@ mod tests {
 			glob(&Fs::native(), missing, &opts)
 				.await
 				.expect("no walk")
+				.matches
 				.is_empty()
 		);
 		let bad = GlobOptions { max_results: Some(0), ..options("[") };
@@ -728,6 +852,7 @@ mod tests {
 			glob(&fs, root, opts)
 				.await
 				.expect("glob")
+				.matches
 				.into_iter()
 				.map(|m| m.path)
 				.collect()

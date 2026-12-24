@@ -48,10 +48,13 @@ pub(crate) async fn glob(
 ) -> Option<Vec<GlobMatch>> {
 	// The daemon never follows links, cannot see a caller's stop flag,
 	// descends into `node_modules` whenever the pattern names it, and always
-	// prunes `.git`; a zero depth is unlimited to it. Its glob takes no
-	// exclusions.
-	if opts.walk.follow_links
+	// prunes `.git`; a zero depth is unlimited to it. It also cannot enforce
+	// scan caps or the caller's exclusions.
+	if opts.max_scan_entries.is_some()
+		|| opts.max_scan_bytes.is_some()
 		|| !opts.exclude.is_empty()
+		|| !opts.exclude_files.is_empty()
+		|| opts.walk.follow_links
 		|| opts.walk.stop.is_some()
 		|| selector.mentions_git()
 		|| opts.walk.max_depth == Some(0)
@@ -103,8 +106,12 @@ async fn glob_at(
 /// [`GrepOptions::compile`].
 pub(crate) async fn grep(fs: &Fs, root: &Path, opts: &GrepOptions) -> Option<GrepResult> {
 	// Streaming and type filters stay native, as do a stop flag the daemon
-	// cannot see and zero limits, which mean "unlimited" to it.
+	// cannot see and zero limits, which mean "unlimited" to it; nor can it
+	// enforce scan caps.
 	if opts.source.is_none()
+		|| opts.max_scan_files.is_some()
+		|| opts.max_scan_bytes.is_some()
+		|| !opts.exclude_files.is_empty()
 		|| opts.sink.is_some()
 		|| opts.file_type.is_some()
 		|| opts.walk.stop.is_some()
@@ -174,6 +181,7 @@ async fn grep_at(socket: &Path, dir: &Path, opts: &GrepOptions) -> Option<GrepRe
 		files_with_matches: reply.files_with_matches,
 		files_searched:     reply.files_searched,
 		limit_reached:      reply.limit_reached,
+		scan_limit_reached: false,
 		skipped_oversized:  reply.skipped_oversized,
 		binary_matches:     Vec::new(),
 	})
@@ -641,8 +649,11 @@ mod tests {
 			file_type:            Some(FileType::File),
 			max_results:          Some(5),
 			sort_by_mtime:        true,
+			max_scan_entries:     None,
+			max_scan_bytes:       None,
 			include_node_modules: Some(true),
 			exclude:              Vec::new(),
+			exclude_files:        Vec::new(),
 			walk:                 walk::Options {
 				hidden: true,
 				gitignore: false,
@@ -751,6 +762,7 @@ mod tests {
 				files_with_matches: 2,
 				files_searched:     9,
 				limit_reached:      true,
+				scan_limit_reached: false,
 				skipped_oversized:  1,
 				binary_matches:     Vec::new(),
 			})
