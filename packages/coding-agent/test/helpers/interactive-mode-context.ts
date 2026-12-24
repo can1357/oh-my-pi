@@ -56,6 +56,7 @@ import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import {
 	cfgDisplayRequestStatusDelaySeconds,
+	cfgDisplayShowRequestWarnings,
 	cfgTerminalShowImages,
 	type ToolActivityMode,
 	usageItems,
@@ -526,6 +527,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				readPreview: signal(false),
 				usageItems: signal(usageItems(contextSettings)),
 				requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.get(contextSettings) * 1000),
+				showRequestWarnings: signal(cfgDisplayShowRequestWarnings.get(contextSettings)),
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),

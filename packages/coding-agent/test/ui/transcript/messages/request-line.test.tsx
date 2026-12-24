@@ -6,11 +6,12 @@ import { signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { RequestTrace } from "../../../../src/session/request-trace";
+import { RequestMonitor, RequestTrace } from "../../../../src/session/request-trace";
 import {
 	AssistantMessageBlock,
 	type AssistantMessageModel,
 } from "../../../../src/ui/transcript/messages/assistant-message";
+import { requestDiagnostics } from "../../../../src/ui/transcript/messages/request-line";
 import { single } from "./harness";
 
 const T = 1_800_000_000_000;
@@ -160,6 +161,71 @@ describe("the live connection line", () => {
 });
 
 describe("the settled request note", () => {
+	test("hiding warnings leaves the reply and live status intact", () => {
+		const message = reply([{ type: "text", text: "done" }], {
+			ttft: 70_000,
+			longestSilenceMs: 95_000,
+			providerRetries: [{ at: T, attempt: 1, maxAttempts: 11, status: 529, delayMs: 8_000 }],
+		});
+		const showRequestWarnings = signal(true);
+		const block = {
+			message: signal(message),
+			finalized: true,
+			showRequestWarnings,
+			servedModelMismatch: { requested: model.id, served: "claude-haiku-4-5", provider: model.provider },
+		};
+		expect(rows(block)).toContain("claude-haiku-4-5");
+		expect(rows(block)).toContain("first token after 1m10s");
+		showRequestWarnings.set(false);
+		const hidden = rows(block);
+		expect(hidden).toContain("done");
+		expect(hidden).not.toMatch(/provider retry|stream silent|first token|claude-haiku-4-5/);
+		const { trace: request, at } = trace();
+		at(65_000);
+		expect(rows({ message: signal(undefined), request: signal(request), showRequestWarnings })).toContain(
+			"waiting for a response",
+		);
+	});
+
+	test("hiding the retry note keeps the final error visible", () => {
+		const message = reply([], {
+			stopReason: "error",
+			errorMessage: "Service unavailable",
+			providerRetries: [{ at: T, attempt: 1, maxAttempts: 2, status: 503, delayMs: 1_000 }],
+		});
+		const block = { message: signal(message), finalized: true };
+		expect(rows(block)).toContain("1 provider retry (503)");
+
+		const hidden = rows({ ...block, showRequestWarnings: false });
+		expect(hidden).toContain("Service unavailable");
+		expect(hidden).not.toContain("provider retry");
+	});
+
+	test("debug retains served identity and first-token time on the matching request and its mirror", () => {
+		setSystemTime(new Date(T));
+		const monitor = new RequestMonitor();
+		const mirror = new RequestMonitor();
+		const request = monitor.begin(model);
+		request.subscribe(() => mirror.mirror(request.capture(), () => {}));
+		request.instrument({}).onSseEvent?.({ event: "start", data: "{}", raw: [] });
+		expect(mirror.live?.id).toBe(request.id);
+		setSystemTime(new Date(T + 95_000));
+		monitor.finish(reply([], { upstreamModel: "claude-haiku-4-5", upstreamProvider: "gateway", ttft: 70_000 }));
+		expect(mirror.live).toBeUndefined();
+		for (const trace of [monitor.last, mirror.last]) {
+			const report = requestDiagnostics(trace!);
+			expect(report).toContain(model.id);
+			expect(report).toContain("claude-haiku-4-5");
+			expect(report).toContain("gateway");
+			expect(report).toContain("first token 1m10s");
+			expect(report).toContain("stream silent 1m35s");
+		}
+
+		monitor.begin(model);
+		monitor.finish(reply([]));
+		expect(requestDiagnostics(monitor.last!)).not.toMatch(/claude-haiku-4-5|gateway|first token 1m10s/);
+	});
+
 	test("a reply whose request retried or went silent keeps a note; a healthy one keeps none", () => {
 		const retried = reply([{ type: "text", text: "done" }], {
 			providerRetries: [{ at: T, attempt: 1, maxAttempts: 11, status: 529, delayMs: 8_000 }],

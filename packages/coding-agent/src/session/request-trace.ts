@@ -60,6 +60,9 @@ export interface RequestTraceIdentity {
  * request runs on to a mirror of it (see {@link RequestMonitor.mirror}).
  */
 export interface RequestTraceState extends RequestTraceIdentity {
+	readonly upstreamModel?: string;
+	readonly upstreamProvider?: string;
+	readonly ttft?: number;
 	readonly startedAt: number;
 	readonly retries: readonly ProviderRetry[];
 	readonly response: RequestResponse | undefined;
@@ -98,6 +101,9 @@ export class RequestTrace {
 	readonly startedAt: number;
 	/** Retries the provider made on its own, oldest first. */
 	readonly retries: ProviderRetry[] = [];
+	upstreamModel?: string;
+	upstreamProvider?: string;
+	ttft?: number;
 	#response: RequestResponse | undefined;
 	#firstFrameAt: number | undefined;
 	#lastFrameAt: number | undefined;
@@ -286,6 +292,9 @@ export class RequestTrace {
 			id: this.id,
 			provider: this.provider,
 			model: this.model,
+			upstreamModel: this.upstreamModel,
+			upstreamProvider: this.upstreamProvider,
+			ttft: this.ttft,
 			host: this.host,
 			startedAt: this.startedAt,
 			retries: [...this.retries],
@@ -308,6 +317,9 @@ export class RequestTrace {
 	/** Replace every fact with a state captured on the request's own thread (mirrors only). */
 	sync(state: RequestTraceState): void {
 		this.#response = state.response;
+		this.upstreamModel = state.upstreamModel;
+		this.upstreamProvider = state.upstreamProvider;
+		this.ttft = state.ttft;
 		this.#firstFrameAt = state.firstFrameAt;
 		this.#lastFrameAt = state.lastFrameAt;
 		this.#lastPingAt = state.lastPingAt;
@@ -446,6 +458,9 @@ export class RequestMonitor {
 		const trace = this.#live;
 		if (!trace) return;
 		this.#live = undefined;
+		trace.upstreamModel = message.upstreamModel;
+		trace.upstreamProvider = message.upstreamProvider;
+		trace.ttft = message.ttft;
 		trace.end();
 		if (trace.retries.length > 0) message.providerRetries = [...trace.retries];
 		const silence = trace.longestSilence();

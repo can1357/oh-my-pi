@@ -1116,6 +1116,19 @@ export const cfgDisplayCacheMissMarker = register({
 	},
 });
 
+export const cfgDisplayShowRequestWarnings = register({
+	id: "display.showRequestWarnings",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Request Warnings",
+		description:
+			"Show retries, slow first tokens, stream pauses and model substitutions after replies. Check /debug request for the latest request.",
+	},
+});
+
 export const cfgDisplayRequestStatusDelaySeconds = register({
 	id: "display.requestStatusDelaySeconds",
 	type: "number",

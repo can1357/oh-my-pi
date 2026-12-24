@@ -158,6 +158,7 @@ export interface AssistantMessageModel {
 	readonly requestExpanded?: Reactive<boolean>;
 	/** Wait (ms) before the connection line shows (`display.requestStatusDelaySeconds`); undefined: a minute. */
 	readonly requestDelayMs?: Reactive<number>;
+	readonly showRequestWarnings?: Reactive<boolean>;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -689,7 +690,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const note = computed(() => {
 		const message = reply()?.raw;
 		if (!message || !flag(model.finalized, false) || (model.contentOffset ?? 0) > 0) return undefined;
-		return requestNote(message);
+		return flag(model.showRequestWarnings, true) ? requestNote(message) : undefined;
 	});
 	const rewound = (): boolean => flag(model.rewound, false);
 	const actions = (): boolean => flag(model.actions, false);
@@ -787,7 +788,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				delayMs={() => read(model.requestDelayMs)}
 			/>
 			{() => {
-				const info = read(model.servedModelMismatch);
+				const info = flag(model.showRequestWarnings, true) && read(model.servedModelMismatch);
 				return info && <ServedModelMarker info={info} />;
 			}}
 			{() => {
