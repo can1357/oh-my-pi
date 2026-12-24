@@ -397,8 +397,9 @@ impl Session {
 					if let Some(dest) = &dest_canonical {
 						self.store.relocate(&canonical, dest);
 					}
-					let recorded = recorded_view(&file, &response.written);
-					if recorded != file.after {
+					if let Some(recorded) = recorded_view(&file, &response.written)
+						&& recorded.as_ref() != file.after
+					{
 						// The host reformatted the write (LSP format-on-write,
 						// editor format-on-save): render the result from what
 						// landed so the rows match the file on disk (and the tag
@@ -428,7 +429,7 @@ impl Session {
 							file.diff = diff.diff;
 							file.first_changed_line = diff.first_changed_line;
 						}
-						file.after = recorded;
+						file.after = recorded.into_owned();
 					}
 					if file.record_snapshot {
 						let key = dest_canonical.unwrap_or_else(|| canonical.clone());
@@ -514,19 +515,19 @@ impl Session {
 	}
 }
 
-/// The editable (view-space) text that actually landed on disk: `after`
-/// when the host persisted exactly what was sent, otherwise re-derived from
-/// the reported bytes (notebook JSON decoded back to cell text; a broken
-/// notebook falls back to `after`).
-fn recorded_view(file: &StagedFile, written: &str) -> String {
+/// The editable (view-space) text that actually landed on disk, or `None`
+/// when the host persisted exactly what was sent (or a notebook could not be
+/// decoded back to cell text).
+fn recorded_view<'a>(file: &StagedFile, written: &'a str) -> Option<std::borrow::Cow<'a, str>> {
 	if file.persisted.as_deref() == Some(written) {
-		return file.after.clone();
+		return None;
 	}
 	if file.location.is_notebook() {
 		return notebook::notebook_to_editable_text(written, &file.display)
-			.map_or_else(|_| file.after.clone(), |text| normalize_to_lf(&text).into_owned());
+			.ok()
+			.map(|text| std::borrow::Cow::Owned(normalize_to_lf(&text).into_owned()));
 	}
-	normalize_to_lf(strip_bom(written).1).into_owned()
+	Some(normalize_to_lf(strip_bom(written).1))
 }
 
 /// Model-facing text for one file (`formatEditResultText`).
@@ -608,21 +609,19 @@ pub fn source_parses(code: &str, path: &str) -> bool {
 }
 
 /// The persisted bytes differ from what was sent (LSP format-on-write or an
-/// editor's format-on-save); the result rows reflect the real file.
+/// editor's format-on-save); the refreshed diff rows (and tag, when present)
+/// reflect the real file.
 pub fn write_drift_warning(path: &str, path_header: bool) -> String {
-	if path_header {
-		format!(
-			"{path}: the file on disk after this write differs from what was sent — it was \
-			 reformatted on write (LSP format-on-write, or the client editor's format-on-save). The \
-			 lines above reflect the file as written; anchor further edits on them."
-		)
+	let subject = if path_header {
+		"numbered diff rows"
 	} else {
-		format!(
-			"{path}: the file on disk after this write differs from what was sent — it was \
-			 reformatted on write (LSP format-on-write, or the client editor's format-on-save). The \
-			 lines and tag above reflect the file as written; anchor further edits on them."
-		)
-	}
+		"numbered diff rows and tag"
+	};
+	format!(
+		"{path}: the file on disk after this write differs from what was sent — it was reformatted \
+		 on write (LSP format-on-write, or the client editor's format-on-save). The {subject} above \
+		 reflect the file as written; anchor further edits on them."
+	)
 }
 
 /// Drop trailing removal / hunk-header rows that precede their matching
