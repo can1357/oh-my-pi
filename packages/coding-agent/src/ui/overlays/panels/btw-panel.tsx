@@ -147,7 +147,13 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 		}
 		const inject = props.canInject ? (state.injected() ? "sent" : "pending") : undefined;
 		return (
-			<BtwAnswerBody answer={answer} inject={inject} stream={status === "streaming"} obfuscator={props.obfuscator} />
+			<BtwAnswerBody
+				answer={answer}
+				fallbackInjectText={props.question}
+				inject={inject}
+				stream={status === "streaming"}
+				obfuscator={props.obfuscator}
+			/>
 		);
 	};
 	return (
