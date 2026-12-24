@@ -1,6 +1,8 @@
+import { getProjectDir } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { tinyModelsHelp as commandHelp } from "../cli/command-help";
 import { runTinyModelsCommand, type TinyModelsAction, type TinyModelsCommandArgs } from "../cli/tiny-models-cli";
+import { Settings } from "../config/settings";
 
 const ACTIONS: TinyModelsAction[] = ["download", "list"];
 
@@ -31,6 +33,8 @@ export default class TinyModels extends Command {
 				json: flags.json,
 			},
 		};
+		// The device and precision settings decide which files a model needs.
+		await Settings.init({ cwd: getProjectDir() });
 		await runTinyModelsCommand(command);
 	}
 }
