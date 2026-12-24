@@ -9,6 +9,7 @@
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- Use `/steer <message>` to redirect the running main agent directly, even when `steeringTarget` is set to `aside`.
 
 ## [19.8.12] - 2026-12-23
 
