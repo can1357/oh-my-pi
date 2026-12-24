@@ -360,3 +360,19 @@ class "gemini" {
 class "gemini" {
 	drop-unparsed-tool-calls #true
 }
+
+// Gemini chat models natively accept text, image, audio, and video across Gemini transports.
+// OpenRouter is left out: its `architecture.input_modalities` reports each Gemini row
+// accurately (e.g. no video on gemini-2.5-pro-preview), so discovery owns it there.
+class "gemini" {
+	on-api "google-generative-ai" "google-vertex" "google-interactions" {
+		input-modalities "text" "image" "audio" "video"
+		models "*image*" "*banana*" "*computer-use*" {
+			input-modalities "text" "image"
+		}
+		// Speech output and Live API SKUs take no chat media.
+		models "*tts*" "*native-audio*" "*-live-*" {
+			input-modalities "text"
+		}
+	}
+}
