@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,7 +16,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import type { FakeTern } from "../../tui/test/native/fake-tern";
 import { AppFrame } from "../src/modes/interactive/frame";
-import { initTheme } from "../src/ui/theme/service";
+import { initTheme, setTerminalSymbolPreset } from "../src/ui/theme/service";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, type NativeSurface, nativeShell } from "./helpers/native-shell";
 
@@ -52,6 +52,8 @@ describe("chat topics in the transcript", () => {
 		vi.restoreAllMocks();
 		mode.stop();
 		await tern[Symbol.asyncDispose]();
+		// The native frame switched the icons, for the whole process.
+		await setTerminalSymbolPreset(undefined);
 		await session.dispose();
 		authStorage.close();
 		resetSettingsForTest();
@@ -69,7 +71,11 @@ describe("chat topics in the transcript", () => {
 	}
 
 	/** Opens the chat in a Tern whose `hello` lists `features`. */
-	async function open(sessionManager: SessionManager, features: readonly string[] = ["topics"]): Promise<void> {
+	async function open(
+		sessionManager: SessionManager,
+		features: readonly string[] = ["topics"],
+		reply: MockHandler = { content: ["done"] },
+	): Promise<void> {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 		session = new AgentSession({
@@ -81,7 +87,7 @@ describe("chat topics in the transcript", () => {
 					tools: [],
 					messages: sessionManager.buildSessionContext().messages,
 				},
-				streamFn: createMockModel({ responses: [{ content: ["done"] }] }).stream,
+				streamFn: createMockModel({ handler: reply }).stream,
 			}),
 			sessionManager,
 			settings: Settings.isolated({
@@ -149,6 +155,33 @@ describe("chat topics in the transcript", () => {
 		});
 		await grouped.promise;
 		expect(JSON.stringify(request.mock.calls[0]?.[1].messages)).toContain("[8] from the guest");
+		expect(await received()).toEqual([...run(3, "Alpha"), ...run(5, "Beta")]);
+	});
+
+	it("asks nothing when the transcript is replayed while a turn runs", async () => {
+		const request = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("1-3 Alpha\n4-8 Beta"));
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		await open(chat(TIMES.slice(0, 7)), ["topics"], async () => {
+			started.resolve();
+			await finish.promise;
+			return { content: ["done"] };
+		});
+		const grouped = Promise.withResolvers<void>();
+		session.topics.subscribe(grouped.resolve);
+
+		const turn = session.prompt("prompt 8");
+		await started.promise;
+		await session.settleInFlightMessagePersistence();
+		// What opening or leaving a subagent's view does.
+		await mode.renderInitialMessages();
+		// Settles once a request the replay started is answered.
+		await session.topics.update();
+		const askedMidTurn = request.mock.calls.length;
+		finish.resolve();
+		await turn;
+		await grouped.promise;
+		expect(askedMidTurn).toBe(0);
 		expect(await received()).toEqual([...run(3, "Alpha"), ...run(5, "Beta")]);
 	});
 

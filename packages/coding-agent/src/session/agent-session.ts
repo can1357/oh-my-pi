@@ -3037,6 +3037,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disposers.push(() => this.#scheduledPrompts.stop());
 		this.topics = new SessionTopics({
 			sessionManager: () => this.sessionManager,
+			// A run paused for background work has settled. Outside a run only a streaming turn counts:
+			// #checkRun, which asks again, runs only for an open run.
+			settled: () => (this.#runActive ? this.#isQuiet() : !this.isStreaming),
 			generate: (input, signal, first) => generateTopics(this, input, signal, first),
 			redact: text => {
 				const clean = sanitizeText(text);
@@ -7590,9 +7593,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Decide the open run's fate once the session is quiet — no loop or prompt in
-	 * flight, no post-prompt work (routing, scheduled continuations, idle flushes),
-	 * no abort unwinding, no admitted submission: continue it once with the
+	 * No loop or prompt in flight, no post-prompt work (routing, scheduled
+	 * continuations, idle flushes), no abort unwinding, no admitted submission.
+	 */
+	#isQuiet(): boolean {
+		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return false;
+		if (this.#admittedSubmissionCount > 0 || this.#settleCallbackFlushes > 0) return false;
+		// Transitions and `/compact` detach the agent while they abort and rebuild; the
+		// reconnect re-checks.
+		return this.#unsubscribeAgent !== undefined;
+	}
+
+	/**
+	 * Decide the open run's fate once the session is quiet ({@link #isQuiet}): continue it once with the
 	 * stall guard's notice while agents stay blocked on this one with nothing to
 	 * wake it ({@link #continueForStalledWaiters}), pause it while
 	 * {@link wakeSources} can resume it, otherwise end it.
@@ -7606,12 +7619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * it here.
 	 */
 	#checkRun(): void {
-		if (!this.#runActive || this.#isDisposed) return;
-		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return;
-		if (this.#admittedSubmissionCount > 0 || this.#settleCallbackFlushes > 0) return;
-		// Transitions and `/compact` detach the agent while they abort and rebuild; the
-		// reconnect re-checks.
-		if (this.#unsubscribeAgent === undefined) return;
+		if (!this.#runActive || this.#isDisposed || !this.#isQuiet()) return;
 		// The live loop ended while the agent was detached, so its `agent_end` never routed.
 		this.#loopEnd ??= {
 			event: { type: "agent_end", messages: [] },

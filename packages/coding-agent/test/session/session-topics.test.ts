@@ -32,10 +32,11 @@ function chat(manager: SessionManager, from: number, count: number): string[] {
 type Reply = string | undefined | (() => Promise<string | undefined>);
 
 /** Topics over `manager` whose model gives `replies` in turn; `inputs` are the requests it got. */
-function topicsOver(manager: SessionManager, replies: Reply[], redact = (text: string) => text) {
+function topicsOver(manager: SessionManager, replies: Reply[], redact = (text: string) => text, settled = () => true) {
 	const inputs: string[] = [];
 	const topics = new SessionTopics({
 		sessionManager: () => manager,
+		settled,
 		generate: async input => {
 			inputs.push(input);
 			if (inputs.length > replies.length) throw new Error("Unexpected topic request");
@@ -204,6 +205,32 @@ describe("session topics", () => {
 			...run(60, "Gamma"),
 			...run(8, "Delta"),
 		]);
+	});
+
+	it("sends no further request of a long chat while a turn runs", async () => {
+		const manager = SessionManager.inMemory();
+		let settled = true;
+		const { topics, inputs } = topicsOver(
+			manager,
+			[
+				async () => {
+					settled = false;
+					return "1-60 Alpha";
+				},
+				"1-32 Alpha\n33-40 Beta",
+			],
+			undefined,
+			() => settled,
+		);
+		chat(manager, 1, 68);
+		topics.setWanted(true);
+		await topics.update();
+		expect(inputs).toHaveLength(1);
+		expect(shown(manager, topics)).toEqual([...run(60, "Alpha"), ...run(8, "-")]);
+
+		settled = true;
+		await topics.update();
+		expect(shown(manager, topics)).toEqual([...run(60, "Alpha"), ...run(8, "Beta")]);
 	});
 
 	it.each([

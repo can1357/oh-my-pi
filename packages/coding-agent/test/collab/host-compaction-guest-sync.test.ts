@@ -169,6 +169,7 @@ describe("collab host → guest: chat topics", () => {
 		}
 		const topics = new SessionTopics({
 			sessionManager: () => manager,
+			settled: () => true,
 			generate: async () => reply,
 			redact: text => text,
 		});

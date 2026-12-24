@@ -62,6 +62,8 @@ interface Section {
 
 export interface SessionTopicsHost {
 	sessionManager(): Pick<SessionManager, "getBranchView" | "getEntriesView" | "getEntry" | "appendTopics">;
+	/** Whether no turn is running. The host calls {@link SessionTopics.update} when one settles. */
+	settled(): boolean;
 	/** The model's reply to `input`, whose first prompt is the entry `first`, or `undefined` when no model answers. */
 	generate(input: string, signal: AbortSignal, first: string): Promise<string | undefined>;
 	/** `text` with its secrets replaced: applied to what is sent before it is cut, and to the names that come back. */
@@ -323,8 +325,8 @@ export class SessionTopics {
 	}
 
 	/**
-	 * Groups the prompts sent since the last request once there are enough. Requests run in the background,
-	 * one at a time; the promise settles when none is left and never rejects.
+	 * Groups the prompts sent since the last request once there are enough and no turn is running. Requests run
+	 * in the background, one at a time; the promise settles when none is left and never rejects.
 	 */
 	update(): Promise<void> {
 		if (!this.#wanted || this.#abort.signal.aborted) return Promise.resolve();
@@ -345,7 +347,7 @@ export class SessionTopics {
 
 	async #run(): Promise<void> {
 		const { signal } = this.#abort;
-		while (this.#wanted && !signal.aborted) {
+		while (this.#wanted && !signal.aborted && this.#host.settled()) {
 			const read = this.#read();
 			const { prompts, grouping } = read;
 			if (prompts.length - grouping.covered < STEP) return;
