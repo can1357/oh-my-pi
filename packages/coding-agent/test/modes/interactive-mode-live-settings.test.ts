@@ -12,12 +12,15 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import * as themeService from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
+import { renderTranscript } from "../helpers/interactive-mode-context";
+import { assistantMessage } from "../helpers/ucodingagen12";
 
 import {
 	cfgGitChildRepoDiscovery,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
 	cfgSymbolPreset,
+	cfgTuiReactions,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgHideThinkingBlock } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -94,6 +97,23 @@ describe("InteractiveMode live settings", () => {
 		expect(effective.leftSegments).toEqual(["time", "model"]);
 		expect(effective.contextLine).toBe("off");
 		expect(mode.hideThinkingBlock).toBe(true);
+	});
+
+	it("moves a shown reply's opening emoji between prose and prompt badge when tui.reactions changes", async () => {
+		mode.presentMessage({ role: "user", content: "ship it?", timestamp: 0 });
+		mode.presentAssistant(assistantMessage([{ type: "text", text: "🚀 Shipping now." }], { model: "m" }));
+		const rows = () => renderTranscript(mode, 60);
+		const badged = () => rows().some(row => row.trimEnd().endsWith("🚀"));
+		const inProse = () => rows().some(row => row.includes("🚀 Shipping now."));
+		expect([badged(), inProse()]).toEqual([true, false]);
+
+		cfgTuiReactions.set(session.settings, false);
+		await Promise.resolve();
+		expect([badged(), inProse()]).toEqual([false, true]);
+
+		cfgTuiReactions.set(session.settings, true);
+		await Promise.resolve();
+		expect([badged(), inProse()]).toEqual([true, false]);
 	});
 
 	it("invalidates the idle checkout on both child discovery transitions", async () => {

@@ -18,14 +18,14 @@ const msg = (text: string) => assistantMessage([{ type: "text", text }], { model
 const user = (text: string) => ({ role: "user", content: text, timestamp: 0 }) as AgentMessage;
 
 /** A transcript over a fixture context: messages drawn by the real presenter. */
-function transcript(): {
+function transcript(settings = Settings.isolated()): {
 	ctx: InteractiveModeContext;
 	rows(): string[];
 	/** The user bubble's top padding row (where the badge lands). */
 	bubbleTop(): string;
 	reply(view: AssistantView): string;
 } {
-	const ctx = createInteractiveModeContext({ settings: Settings.isolated() });
+	const ctx = createInteractiveModeContext({ settings });
 	const rows = () => renderTranscript(ctx, W);
 	return {
 		ctx,
@@ -117,5 +117,30 @@ describe("agent reactions in the transcript", () => {
 		const continuation = t.ctx.presentAssistant(msg("🎉 All green."));
 		expect(t.bubbleTop()).not.toContain("🎉");
 		expect(t.reply(continuation)).toBe("🎉 All green.");
+	});
+
+	it("keeps the opening emoji in the reply while it streams and after, when tui.reactions is off", () => {
+		const t = transcript(Settings.isolated({ "tui.reactions": false }));
+		t.ctx.presentMessage(user("ship it?"));
+		const reply = t.ctx.presentAssistant();
+		reply.transient.set(true);
+
+		reply.message.set(msg("🚀"));
+		expect(t.reply(reply)).toBe("🚀");
+		expect(t.bubbleTop()).not.toContain("🚀");
+
+		reply.message.set(msg("🚀 Shipping now."));
+		reply.transient.set(false);
+		reply.finalized.set(true);
+		expect(t.reply(reply)).toBe("🚀 Shipping now.");
+		expect(t.bubbleTop()).not.toContain("🚀");
+	});
+
+	it("rebuilds a persisted reply with its opening emoji and no badge when tui.reactions is off", () => {
+		const t = transcript(Settings.isolated({ "tui.reactions": false }));
+		t.ctx.presentMessage(user("see @file"));
+		const reply = t.ctx.presentAssistant(msg("✅ Done."));
+		expect(t.reply(reply)).toBe("✅ Done.");
+		expect(t.bubbleTop()).not.toContain("✅");
 	});
 });
