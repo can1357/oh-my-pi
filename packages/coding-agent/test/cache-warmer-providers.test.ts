@@ -9,6 +9,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai/types";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { withEnv } from "../../ai/test/helpers";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -243,6 +244,31 @@ function makeUsage(cacheRead: number, cacheWrite: number): Usage {
 	};
 }
 
+/** Arms the warmer on a bundled Copilot Claude model and returns the request headers its refresh sent, if any. */
+async function prewarmCopilot(apiKey: SimpleStreamOptions["apiKey"]) {
+	const bundled = getBundledModel("github-copilot", "claude-sonnet-4.6") as Model<"anthropic-messages">;
+	const model = { ...bundled, promptCache: { ...bundled.promptCache, short: 10.001 } };
+	const sent: Request[] = [];
+	const h = startWarmer(model, streamSimple, {
+		apiKey,
+		fetch: async (input, init) => {
+			sent.push((await readWireRequest(input, init)).request);
+			return Response.json({
+				id: "msg_prewarm",
+				type: "message",
+				role: "assistant",
+				model: model.id,
+				content: [],
+				stop_reason: "max_tokens",
+				usage: { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: PROMPT_TOKENS },
+			});
+		},
+	});
+	await advanceWarmTimer();
+	const refresh = await h.refreshEnded;
+	return { sent, refresh };
+}
+
 beforeEach(() => vi.useFakeTimers());
 
 afterEach(async () => {
@@ -253,6 +279,31 @@ afterEach(async () => {
 });
 
 describe("cache warmer provider replay behavior", () => {
+	test("a Copilot pre-warm of a transcript ending in a user message is sent as agent-initiated", async () => {
+		const { sent, refresh } = await prewarmCopilot("ghu_test");
+		expect(sent.map(request => request.headers.get("x-initiator"))).toEqual(["agent"]);
+		expect(refresh.outcome).toBe("hit");
+	});
+
+	for (const plan of ["individual", "business", "enterprise"]) {
+		test(`a Copilot ${plan} plan endpoint is pre-warmed`, async () => {
+			const apiEndpoint = `https://api.${plan}.githubcopilot.com`;
+			const { sent } = await prewarmCopilot(JSON.stringify({ token: "ghu_test", apiEndpoint }));
+			expect(sent.map(request => new URL(request.url).origin)).toEqual([apiEndpoint]);
+		});
+	}
+
+	for (const [source, credential] of [
+		["apiEndpoint", { apiEndpoint: "https://copilot-api.acme.ghe.com" }],
+		["enterpriseUrl", { enterpriseUrl: "acme.ghe.com" }],
+	] as const) {
+		test(`no Copilot pre-warm leaves for a tenant host named by the token's ${source}`, async () => {
+			const key = JSON.stringify({ token: "ghu_test", ...credential });
+			const { sent } = await prewarmCopilot(async () => key);
+			expect(sent.map(request => request.url)).toEqual([]);
+		});
+	}
+
 	for (const api of ["anthropic-messages", "openai-responses", "azure-openai-responses"] as const) {
 		test(`${api} replays at the wire minimum without changing the prompt or effort`, async () => {
 			const provider = `replay-test-${api}`;

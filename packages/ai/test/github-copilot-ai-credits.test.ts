@@ -186,6 +186,38 @@ describe("Messages: copilot_usage on message_delta", () => {
 	});
 });
 
+describe("Messages: copilot_usage on a prompt-cache pre-warm response", () => {
+	it.each([
+		["records the charge for github-copilot", "github-copilot", { copilot_usage: COPILOT_USAGE }, 436_590_000, undefined],
+		["marks a frameless reply as missing one", "github-copilot", {}, undefined, true],
+		["ignores the field on other providers", "openai", { copilot_usage: COPILOT_USAGE }, undefined, undefined],
+	] as const)("%s", async (_name, provider, billing, nano, missing) => {
+		const result = await streamAnthropic(
+			copilotModel({ api: "anthropic-messages", id: "claude-sonnet-5.5", provider }),
+			context,
+			{
+				apiKey: "ghu_credits_test_token",
+				prewarm: true,
+				fetch: respond(() =>
+					jsonResponse(200, {
+						id: "msg_prewarm",
+						type: "message",
+						role: "assistant",
+						content: [],
+						stop_reason: "max_tokens",
+						usage: { input_tokens: 2, output_tokens: 0, cache_read_input_tokens: 27_694 },
+						...billing,
+					}),
+				),
+			},
+		).result();
+		expect(result.stopReason).toBe("length");
+		expect(result.usage.cacheRead).toBe(27_694);
+		expect(result.usage.aiu?.nano).toBe(nano);
+		expect(result.usage.aiuMissing).toBe(missing);
+	});
+});
+
 describe("premium-request estimate follows the account's billing mode", () => {
 	it.each([
 		["drops it on a token-billed account even when the frame is missing", true, false, undefined],
