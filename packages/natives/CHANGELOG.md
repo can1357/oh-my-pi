@@ -2,8 +2,6 @@
 
 ## [Unreleased]
 
-## [19.8.13] - 2026-12-24
-
 ### Fixed
 
 - A backgrounded `timeout` keeps running its operand in the embedded shell, so builtins, shell functions, and `scheme://` paths work as they do in the foreground ([#23455](https://github.com/can1357/oh-my-pi/pull/23455) by [@eggpeat](https://github.com/eggpeat))
@@ -11,6 +9,11 @@
 - The built-in `perl` no longer garbles other non-ASCII text in a file when it inserts an environment variable ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
 - The built-in `awk` accepts a slash inside a bracket expression, as in `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed Computer Use screenshots failing to negotiate a video format on Wayland compositors that require a linear DMA-BUF modifier, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
 - Fixed slow Bash command launches and UI freezes in Linux sessions with high memory usage ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
 - Fixed the built-in `perl` corrupting existing non-ASCII text when inserting an environment variable’s value into a file ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed the built-in `awk` rejecting slashes inside regular expression bracket expressions, such as `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
