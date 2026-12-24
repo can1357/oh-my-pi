@@ -172,7 +172,7 @@ describe("Fireworks MiniMax M2 / GPT-OSS reasoning_effort tiers", () => {
 describe("llama.cpp Qwen4 thinking switch", () => {
 	// `streamSimple`, not `capturePayload`: the mandatory-effort clamp that turned
 	// `off` into `low` runs above the provider.
-	const send = async (options: SimpleStreamOptions) => {
+	const send = async (options: SimpleStreamOptions, compat?: ModelSpec<"openai-completions">["compat"]) => {
 		const fetch = recordingFetch([
 			{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
 			"[DONE]",
@@ -182,6 +182,7 @@ describe("llama.cpp Qwen4 thinking switch", () => {
 			provider: "llama.cpp",
 			baseUrl: "http://llama.invalid/v1",
 			reasoning: true,
+			compat,
 		});
 		await streamSimple(model, userContext(), { apiKey: "test-key", fetch, ...options }).result();
 		return fetch.bodies[0];
@@ -199,5 +200,15 @@ describe("llama.cpp Qwen4 thinking switch", () => {
 			reasoning_effort: "high",
 			chat_template_kwargs: { preserve_thinking: true, reasoning_effort: "high" },
 		});
+	});
+
+	it("leaves a user-pinned template switch on the template when thinking is on", async () => {
+		const body = await send({ reasoning: Effort.High }, { reasoningDisableMode: "qwen-template-false" });
+		expect(body.chat_template_kwargs).toEqual({
+			preserve_thinking: true,
+			enable_thinking: true,
+			reasoning_effort: "high",
+		});
+		expect(body.enable_thinking).toBeUndefined();
 	});
 });
