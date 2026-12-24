@@ -5,12 +5,12 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
 
 /**
- * An editor wired for Enter while main streams, `ranMs` into its run (null: still being set up), with
- * `overrides` on `steeringTarget: aside` and the /btw side taking `takes`.
+ * An editor wired for Enter while main streams, with `overrides` on `steeringTarget: aside` and the /btw side
+ * taking `takes`.
  */
 function streaming(
 	overrides: Parameters<typeof Settings.isolated>[0] = {},
-	{ takes = true, ranMs = 60_000 }: { takes?: boolean; ranMs?: number | null } = {},
+	{ takes = true }: { takes?: boolean } = {},
 ) {
 	const askBtwWhileWorking = vi.fn(async (_message: BtwSpanMessage) => takes);
 	const t = createInputContext({
@@ -18,7 +18,7 @@ function streaming(
 			settings: Settings.isolated({ steeringTarget: "aside", ...overrides }),
 			askBtwWhileWorking,
 		},
-		session: { isStreaming: true, runStartedAt: ranMs === null ? undefined : Date.now() - ranMs },
+		session: { isStreaming: true },
 	});
 	new InputController(t.ctx).setupEditorSubmitHandler();
 	const submit = async (text: string) => {
@@ -52,27 +52,38 @@ describe("Enter while main works", () => {
 		}
 	});
 
-	it("steers a follow-up sent before asides arm, without asking the side conversation", async () => {
-		for (const t of [
-			streaming({}, { ranMs: 15_000 }),
-			streaming({}, { ranMs: null }),
-			streaming({ "aside.armDelayMs": 120_000 }),
-		]) {
-			await t.submit("also add new arrivals");
-			expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
-			expect(t.session.prompt.mock.calls[0]![1]).toMatchObject({ streamingBehavior: "steer" });
-		}
+	it("steers once, without asking the side conversation, on a quick second Enter", async () => {
+		const t = streaming();
+		const first = t.submit("also add new arrivals");
+		await t.submit("");
+		await first;
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt.mock.calls[0]![0]).toBe("also add new arrivals");
+		expect(t.session.prompt.mock.calls[0]![1]).toMatchObject({ streamingBehavior: "steer" });
 	});
 
-	it("takes messages as asides once the configured delay passed, from the start with 0", async () => {
-		for (const t of [
-			streaming({}, { ranMs: 25_000 }),
-			streaming({ "aside.armDelayMs": 5_000 }, { ranMs: 10_000 }),
-			streaming({ "aside.armDelayMs": 0 }, { ranMs: null }),
-		]) {
-			await t.submit("also add new arrivals");
-			expect(t.askBtwWhileWorking).toHaveBeenCalledTimes(1);
-			expect(t.session.prompt).not.toHaveBeenCalled();
-		}
+	it("keeps the aside when the second Enter comes late", async () => {
+		const t = streaming();
+		await t.submit("also add new arrivals");
+		await t.submit("");
+		expect(t.askBtwWhileWorking).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("keeps two messages sent in quick succession as two asides, in order", async () => {
+		const t = streaming();
+		await Promise.all([t.submit("first"), t.submit("second")]);
+		expect(t.askBtwWhileWorking.mock.calls.map(([message]) => message.question)).toEqual(["first", "second"]);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("prompts main when the run ends while the message is held", async () => {
+		const t = streaming();
+		const sent = t.submit("also add new arrivals");
+		t.session.isStreaming = false;
+		await sent;
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
 	});
 });
