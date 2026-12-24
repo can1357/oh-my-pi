@@ -7,11 +7,84 @@
 import { describe, expect, it } from "bun:test";
 import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import { effectiveStatusSettings, segmentView } from "@oh-my-pi/pi-coding-agent/ui/status/segments";
+import { createRoot } from "@oh-my-pi/pi-tui";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { composerShape } from "@oh-my-pi/pi-coding-agent/ui/styles/composer/shapes";
+import { composerShapePreviewRows } from "@oh-my-pi/pi-coding-agent/ui/styles/overlays/composer-shape-preview";
+import { createStatusLine } from "../src/ui/status/status-line";
+import type { StatusFacts } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { segmentText, statusFacts, statusText } from "./helpers/session-status-line";
 import { useInMemorySettings } from "./helpers/ucodingagen13";
 
 useInMemorySettings();
+
+/** The bar in the box composer's top border at `width` cells, plain. */
+function borderRows(settings: StatusLineSettings, facts: StatusFacts, width: number): string[] {
+	return createRoot(dispose => {
+		try {
+			const { preview } = createStatusLine({
+				settings: () => settings,
+				facts: () => facts,
+				placement: () => ({ bar: "none", gap: false, autocomplete: false }),
+			});
+			return paintNode(staticEnvironment(currentTheme()), preview("top-border"), width).rows.map(Bun.stripANSI);
+		} finally {
+			dispose();
+		}
+	});
+}
+
+describe("status line two-line overflow", () => {
+	const modelName = `MODEL_KEPT_ON_LINE2_${"x".repeat(20)}`;
+	const facts = statusFacts({
+		model: { id: modelName, name: modelName, thinking: false },
+		cwd: "/tmp/root/cwdxyz",
+		home: "/home/user",
+		sessionName: "Right session",
+	});
+	const base: StatusLineSettings = {
+		preset: "custom",
+		separator: "none",
+		sessionAccent: false,
+		transparent: true,
+		segmentOptions: {
+			model: { showThinkingLevel: false },
+			path: { abbreviate: false, maxLength: 32, stripWorkPrefix: false },
+		},
+	};
+	const left: StatusLineSettings = { ...base, leftSegments: ["pi", "model", "path"], rightSegments: [] };
+
+	it("moves the dropped left segment to a second line and stays single-line when wide", () => {
+		expect(borderRows(left, facts, 160)).toHaveLength(1);
+		const rows = borderRows(left, facts, 50);
+		expect(rows).toHaveLength(2);
+		expect(rows[0]).toContain("xyz");
+		expect(rows[0]).not.toContain(modelName);
+		expect(rows[1]).toContain(modelName);
+	});
+
+	it("moves popped right segments to a second line, clamped to the requested width", () => {
+		const rows = borderRows({ ...base, leftSegments: ["pi"], rightSegments: ["model", "session_name"] }, facts, 30);
+		expect(rows).toHaveLength(2);
+		expect(rows[0]).not.toContain("MODEL_");
+		expect(rows[1]).toContain("MODEL_KEPT");
+		expect(rows[1]!.endsWith("…")).toBe(true);
+		expect(visibleWidth(rows[1]!)).toBeLessThanOrEqual(30);
+	});
+
+	it("frames the second line inside the box and leaves the other shapes alone", () => {
+		const status = {
+			top: () => ({ content: "line one", width: 8, overflow: "line two" }),
+			bottom: () => "",
+		};
+		const rows = composerShapePreviewRows(currentTheme(), "box", 40, status).map(Bun.stripANSI);
+		expect(rows.map(visibleWidth)).toEqual(rows.map(() => 40));
+		expect(rows[1]).toMatch(/^│ {2}line two +│$/);
+		expect(composerShape("band").overflow).toBeUndefined();
+	});
+});
 
 describe("status line segments under pressure", () => {
 	it("paints the session name with the session accent only when enabled", () => {
