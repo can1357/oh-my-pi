@@ -18,7 +18,7 @@ import {
 	startConsoleInputReader,
 } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
-import { isDarkBackground } from "../caps/color";
+import { isDarkBackground, type Rgb } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
@@ -356,6 +356,11 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** Native appearance watcher for macOS terminals without Mode 2031 notifications (Terminal.app). */
 	#macAppearance: MacAppearanceWatcher | undefined;
 	#appearanceReprobes: Array<() => void> = [];
+	/**
+	 * The re-query burst after an Orca CSI ?997: an OSC 11 answer that contradicts the reported mode may
+	 * predate the switch, so the latest such answer is held, and published only if the burst ends on it.
+	 */
+	#schemeBurst: { readonly dark: boolean; held: Rgb | null; final: boolean } | null = null;
 	// OSC 99 capability query id while it is pending.
 	#notifyProbe: string | null = null;
 	// Graphics.
@@ -554,7 +559,9 @@ export class ProcessTerminalInput implements TerminalInput {
 	/**
 	 * Leave echo off and keep consuming bytes after the last frame and surface close.
 	 * Only TSP has asynchronous frame acks: fence it with DA1, behind all older
-	 * probe sentinels. A plain terminal needs no new query (or reply) on exit.
+	 * probe sentinels. A plain terminal needs no new query (or reply) on exit, but
+	 * an Orca pane's appearance query still in flight (it is polled) is waited out:
+	 * its replies would land in the next program as text.
 	 */
 	drainInput(flush: () => Promise<void>): Promise<void> {
 		if (this.#drain) return this.#drain.promise;
@@ -563,8 +570,9 @@ export class ProcessTerminalInput implements TerminalInput {
 			return flush();
 		}
 		const fence = this.#capabilities.tsp || this.tspExpected;
-		// Wait out unanswered DA1s too (an appearance poll's): their replies would land in the next program as text.
-		let pending = fence ? this.#unansweredDa1 + 1 : this.#unansweredDa1;
+		const appearanceQuery = this.#orcaPane ? this.#backgroundQuery : null;
+		let pending = appearanceQuery ? this.#sentinels.indexOf(appearanceQuery) + 1 : 0;
+		if (fence) pending = this.#unansweredDa1 + 1;
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let flushed = false;
 		let finished = false;
@@ -1273,6 +1281,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	#cancelAppearanceReprobes(): void {
 		for (const cancel of this.#appearanceReprobes) cancel();
 		this.#appearanceReprobes = [];
+		this.#schemeBurst = null;
 	}
 
 	#reprobeAppearance(): void {
@@ -1283,6 +1292,8 @@ export class ProcessTerminalInput implements TerminalInput {
 			const cancel = this.#schedule(delay, () => {
 				const index = this.#appearanceReprobes.indexOf(cancel);
 				if (index >= 0) this.#appearanceReprobes.splice(index, 1);
+				// The answer to the last re-query ends a scheme burst.
+				if (this.#appearanceReprobes.length === 0 && this.#schemeBurst) this.#schemeBurst.final = true;
 				if (this.#started) this.refreshAppearance();
 			});
 			this.#appearanceReprobes.push(cancel);
@@ -1300,6 +1311,10 @@ export class ProcessTerminalInput implements TerminalInput {
 			if (this.#backgroundQueued) {
 				this.#backgroundQueued = false;
 				void this.#queryBackground();
+			} else if (this.#schemeBurst?.final) {
+				const { held } = this.#schemeBurst;
+				this.#schemeBurst = null;
+				if (held) this.#update({ background: held, dark: isDarkBackground(held) });
 			}
 		});
 		this.#backgroundQuery = this.#sentinels.at(-1) ?? null;
@@ -1391,7 +1406,13 @@ export class ProcessTerminalInput implements TerminalInput {
 			case "color": {
 				if (reply.index !== 11 || !reply.rgb || !this.#backgroundTrusted) return;
 				// A multiplexer's own CSI ?997 report outranks the host background's luminance.
-				this.#update({ background: reply.rgb, dark: this.#reportedDark ?? isDarkBackground(reply.rgb) });
+				const dark = this.#reportedDark ?? isDarkBackground(reply.rgb);
+				const burst = this.#schemeBurst;
+				if (burst) {
+					burst.held = dark === burst.dark ? null : reply.rgb;
+					if (burst.held) return;
+				}
+				this.#update({ background: reply.rgb, dark });
 				return;
 			}
 			case "colorScheme": {
@@ -1399,6 +1420,7 @@ export class ProcessTerminalInput implements TerminalInput {
 				this.#update({ dark: reply.dark });
 				if (this.#orcaPane) {
 					this.#reprobeAppearance();
+					this.#schemeBurst = { dark: reply.dark, held: null, final: false };
 					return;
 				}
 				this.#schemeDebounce?.();

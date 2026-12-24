@@ -631,28 +631,58 @@ describe("ProcessTerminalInput probe replies", () => {
 		expect(other.backgroundQueries()).toBe(otherBefore);
 	});
 
-	it("follows an Orca Mode 2031 notification with a bounded burst of background re-queries", async () => {
-		const h = await started(ORCA);
-		h.feed(DA1); // Settle the startup emoji-width probe sentinel.
-		const before = h.backgroundQueries();
-		h.feed("\x1b[?997;2n");
-		expect(h.input.capabilities.dark).toBe(false);
-		let queries = before + 1;
-		expect(h.backgroundQueries()).toBe(queries);
-		// Orca's PTY owner can still answer with the old background before the viewer's colors reach it.
-		h.feed("\x1b]11;rgb:0000/0000/0000\x07", DA1);
-		expect(h.input.capabilities.dark).toBe(true);
-		for (const delay of [25, 50, 100, 250, 500, 1000]) {
-			h.clock.advance(delay);
-			queries++;
-			expect(h.backgroundQueries()).toBe(queries);
-			h.feed(DA1);
+	describe("after an Orca Mode 2031 notification", () => {
+		const DARK = "\x1b]11;rgb:0000/0000/0000\x07";
+		const LIGHT = "\x1b]11;rgb:ffff/ffff/ffff\x07";
+		const BURST_DELAYS = [25, 50, 100, 250, 500, 1000];
+
+		/** Started in an Orca pane on a dark background; `darks()` lists the published appearances since. */
+		async function orcaPane() {
+			const h = await started(ORCA);
+			h.feed(DA1); // Settle the startup emoji-width probe sentinel.
+			h.feed(DARK);
+			const from = h.capabilities.length;
+			const darks = () => {
+				const published: boolean[] = [];
+				for (const { dark } of h.capabilities.slice(from)) if (published.at(-1) !== dark) published.push(dark);
+				return published;
+			};
+			return { ...h, darks };
 		}
-		h.feed("\x1b]11;rgb:ffff/ffff/ffff\x07");
-		expect(h.input.capabilities.dark).toBe(false);
-		// Bounded: nothing more until the regular poll (12 s after start).
-		h.clock.advance(10_000);
-		expect(h.backgroundQueries()).toBe(queries);
+
+		it("re-queries the background in a bounded burst and never republishes the stale appearance", async () => {
+			const h = await orcaPane();
+			const before = h.backgroundQueries();
+			h.feed("\x1b[?997;2n");
+			let queries = before + 1;
+			expect(h.backgroundQueries()).toBe(queries);
+			// Orca's PTY owner can still answer with the old background before the viewer's colors reach it.
+			h.feed(DARK, DA1);
+			for (const [i, delay] of BURST_DELAYS.entries()) {
+				h.clock.advance(delay);
+				queries++;
+				expect(h.backgroundQueries()).toBe(queries);
+				h.feed(i < 2 ? DARK : LIGHT, DA1);
+			}
+			expect(h.darks()).toEqual([false]);
+			expect(h.input.capabilities.background).toEqual({ r: 255, g: 255, b: 255 });
+			// Bounded: nothing more until the regular poll (12 s after start).
+			h.clock.advance(10_000);
+			expect(h.backgroundQueries()).toBe(queries);
+		});
+
+		it("settles on the background once every answer of the burst contradicts the notification", async () => {
+			const h = await orcaPane();
+			h.feed("\x1b[?997;2n", DARK, DA1);
+			for (const [i, delay] of BURST_DELAYS.entries()) {
+				h.clock.advance(delay);
+				h.feed(DARK);
+				expect(h.input.capabilities.dark).toBe(false);
+				h.feed(DA1);
+				expect(h.input.capabilities.dark).toBe(i === BURST_DELAYS.length - 1);
+			}
+			expect(h.darks()).toEqual([false, true]);
+		});
 	});
 
 	it("waits at handoff for the DA1 reply of an appearance poll still in flight", async () => {
@@ -675,6 +705,22 @@ describe("ProcessTerminalInput probe replies", () => {
 		h.clock.advance(50);
 		await draining;
 		expect(h.received).toEqual([]);
+	});
+
+	it("drains a plain terminal that ignores DA1 after the quiet window, appearance query or not", async () => {
+		const h = begin({ platform: "linux" });
+		h.clock.advance(250); // Start gives up on the unanswered probes.
+		h.input.refreshAppearance();
+		let drained = false;
+		void h.input
+			.drainInput(async () => {})
+			.then(() => {
+				drained = true;
+			});
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		h.clock.advance(50);
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(drained).toBe(true);
 	});
 
 	it("applies DEC 2048 in-band resize reports and the cell size they imply", () => {
