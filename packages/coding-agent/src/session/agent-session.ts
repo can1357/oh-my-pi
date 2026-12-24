@@ -1977,8 +1977,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
-	/** Hash of the prefix each side reply's thinking was signed after, keyed by the returned message a follow-up replays. */
-	readonly #sideReplyPrefixes = new WeakMap<Message, number | bigint>();
+	/**
+	 * Hash of the prefix each side reply's thinking was signed after, keyed by the returned message a follow-up replays.
+	 * `undefined` for a turn without a `conversationKey`: not hashed, so a replay of it counts as stale.
+	 */
+	readonly #sideReplyPrefixes = new WeakMap<Message, number | bigint | undefined>();
 	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
@@ -17689,14 +17692,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// thinking no longer matches its prefix (a 400). Mark it for transform-messages to drop, and
 		// only then: an unmarked request keeps the prompt cache warm.
 		const boundary = llmMessages.findIndex(isSideRequestStart);
-		const prefix = Bun.hash(
-			JSON.stringify(llmMessages.slice(0, boundary + 1).map(message => [message.role, message.content])),
-		);
+		// Hashing the whole transcript is only worth it for a keyed series; one-shot turns skip it.
+		const prefix = args.conversationKey
+			? Bun.hash(JSON.stringify(llmMessages.slice(0, boundary + 1).map(message => [message.role, message.content])))
+			: undefined;
 		let staleAt: number | undefined;
 		for (const message of args.history ?? []) {
-			if (message.role !== "assistant") continue;
-			const signedAfter = this.#sideReplyPrefixes.get(message);
-			if (signedAfter !== undefined && signedAfter !== prefix) {
+			if (message.role !== "assistant" || !this.#sideReplyPrefixes.has(message)) continue;
+			if (prefix === undefined || this.#sideReplyPrefixes.get(message) !== prefix) {
 				staleAt = Math.max(staleAt ?? message.timestamp, message.timestamp);
 			}
 		}
