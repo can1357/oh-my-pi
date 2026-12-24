@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Starting omp in your home directory or a temp root no longer selects a lone checkout there for `git://` and the status line; you can still pick it explicitly ([#24142](https://github.com/can1357/oh-my-pi/pull/24142) by [@jorgoose](https://github.com/jorgoose)).
+- Starting omp in your home directory or a temp root no longer selects a lone checkout there for `git://` and the status line; `/review` still lists it, or `/cd` into it ([#24142](https://github.com/can1357/oh-my-pi/pull/24142) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.14] - 2026-12-24
 
