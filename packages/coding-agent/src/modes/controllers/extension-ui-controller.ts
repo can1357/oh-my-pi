@@ -689,7 +689,7 @@ export class ExtensionUiController {
 							pageRows: this.ctx.shell.size().rows,
 						});
 					this.ctx.closeLinkBrowser();
-					this.ctx.retireHeldAside?.();
+					this.ctx.foldAnsweredAside?.();
 					// Right over the composer, which stays and takes the typing the dialog hands it.
 					const slot = this.ctx.shell.dock.slot("approval");
 					let node: UiNode | undefined;
@@ -934,7 +934,7 @@ export class ExtensionUiController {
 		keyHints?: () => string,
 	): () => void {
 		this.ctx.closeLinkBrowser();
-		this.ctx.retireHeldAside?.();
+		this.ctx.foldAnsweredAside?.();
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
