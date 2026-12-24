@@ -3351,10 +3351,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!options.parentTaskPrefix && asyncJobManager && !AsyncJobManager.instance()) {
 			AsyncJobManager.setInstance(asyncJobManager);
 		}
-		const localProtocolOptions = options.localProtocolOptions ?? {
-			getArtifactsDir,
-			getSessionId: () => sessionManager.getSessionId?.() ?? null,
-		};
+		const localProtocolOptions = options.localProtocolOptions ?? sessionManager.getLocalProtocolOptions();
 		if (options.localProtocolOptions && !options.parentTaskPrefix) {
 			LocalProtocolHandler.setOverride(options.localProtocolOptions);
 		}

@@ -35,7 +35,7 @@ import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-role
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
-import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
+import { InternalUrlRouter, readyLocalRoot, sessionLocalProtocolOptions } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
@@ -3383,13 +3383,12 @@ export class InputController {
 		const extension = blobExtensionForImageMimeType(image.mimeType) ?? "png";
 		const url = `local://pasted-image-${Bun.hash(bytes).toString(16)}.${extension}`;
 		try {
-			const filePath = InternalUrlRouter.instance().locateSync(url, {
-				localProtocolOptions: {
-					getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
-					getSessionId: () => this.ctx.sessionManager.getSessionId(),
-				},
-			});
-			if (filePath === undefined) throw new Error(`No local file backs ${url}`);
+			const filePath = await InternalUrlRouter.instance().locate(
+				url,
+				{ localProtocolOptions: sessionLocalProtocolOptions(this.ctx.sessionManager) },
+				{ create: true },
+			);
+			if (!filePath) throw new Error(`No local file backs ${url}`);
 			await Bun.write(filePath, bytes);
 			return url;
 		} catch (error) {
@@ -4072,12 +4071,9 @@ export class InputController {
 	 */
 	async #attachPasteAsFile(text: string, lineCount: number): Promise<void> {
 		try {
-			// Mirror the exact mapping the read tool's local:// resolver uses so a later
-			// `read local://paste-N.md` lands on the file written here.
-			const localRoot = resolveLocalRoot({
-				getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
-				getSessionId: () => this.ctx.sessionManager.getSessionId(),
-			});
+			// Wait for any in-flight artifact copy before probing `paste-N.md` so a new
+			// paste never claims a name that an older message's copied file still needs.
+			const localRoot = await readyLocalRoot(sessionLocalProtocolOptions(this.ctx.sessionManager));
 			let name: string;
 			let filePath: string;
 			do {

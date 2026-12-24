@@ -24,7 +24,7 @@ import type {
 	UrlCompletion,
 } from "./types";
 import { formatByteSize } from "../utils/video";
-import { type LocalProtocolOptions, resolveLocalRoot } from "./local-root";
+import { type LocalProtocolOptions, readyLocalRoot, resolveLocalRoot } from "./local-root";
 
 export * from "./local-root";
 
@@ -236,7 +236,7 @@ export interface LocalFileEntry {
  * symlinks, so each entry is a real file inside the root.
  */
 export async function listLocalFiles(options: LocalProtocolOptions): Promise<LocalFileEntry[]> {
-	const root = path.resolve(resolveLocalRoot(options));
+	const root = await readyLocalRoot(options);
 	let names: string[];
 	try {
 		names = await listFilesRecursively(root);
@@ -349,7 +349,7 @@ type ResolvedLocalTarget =
  * consume the resolved path.
  */
 async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
-	const localRoot = path.resolve(resolveLocalRoot(opts));
+	const localRoot = await readyLocalRoot(opts);
 	await fs.mkdir(localRoot, { recursive: true });
 
 	let resolvedRoot: string;
@@ -398,7 +398,7 @@ async function locateLocalTarget(
 	opts: LocalProtocolOptions,
 	create: boolean,
 ): Promise<string | null> {
-	const localRoot = path.resolve(resolveLocalRoot(opts));
+	const localRoot = await readyLocalRoot(opts);
 	const relativePath = extractRelativePath(url);
 	const targetPath = relativePath ? path.resolve(localRoot, relativePath) : localRoot;
 	ensureWithinRoot(targetPath, localRoot, "local", url.href);
@@ -481,7 +481,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	 *    by code paths that do not have a calling session, e.g. TUI hyperlink
 	 *    resolution).
 	 * 3. The first `main`-kind session in `AgentRegistry.global()`. Its
-	 *    `SessionManager` supplies both `getArtifactsDir` and `getSessionId`.
+	 *    `SessionManager` supplies the mapping (artifacts dir, session id, and pending artifact copy).
 	 *    Last-resort fallback — every caller that has a session reference
 	 *    SHOULD thread it through `context` so this branch is never taken in
 	 *    multi-session setups.
@@ -496,10 +496,12 @@ export class LocalProtocolHandler implements ProtocolHandler {
 			.find(ref => ref.kind === "main");
 		const sessionManager = main?.session?.sessionManager;
 		if (!sessionManager) return undefined;
-		return {
-			getArtifactsDir: () => sessionManager.getArtifactsDir(),
-			getSessionId: () => sessionManager.getSessionId(),
-		};
+		return (
+			sessionManager.getLocalProtocolOptions?.() ?? {
+				getArtifactsDir: () => sessionManager.getArtifactsDir(),
+				getSessionId: () => sessionManager.getSessionId(),
+			}
+		);
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
@@ -544,7 +546,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const opts = LocalProtocolHandler.resolveOptions(context);
 		if (!opts) return [];
-		const localRoot = path.resolve(resolveLocalRoot(opts));
+		const localRoot = await readyLocalRoot(opts);
 		try {
 			const files = await listCompletionFiles(localRoot);
 			return files.map(value => ({ value }));

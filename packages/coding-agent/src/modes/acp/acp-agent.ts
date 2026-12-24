@@ -2973,10 +2973,7 @@ export class AcpAgent implements Agent {
 			throw new ToolError("Plan mode is not active.");
 		}
 		const planFileOptions = {
-			localProtocolOptions: {
-				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
-				getSessionId: () => session.sessionManager.getSessionId(),
-			},
+			localProtocolOptions: session.sessionManager.getLocalProtocolOptions(),
 			cwd: session.sessionManager.getCwd(),
 		};
 		const {

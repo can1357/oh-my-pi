@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,11 +10,16 @@ import {
 	listLocalFiles,
 	resolveLocalUrlToPath,
 } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { sessionLocalProtocolOptions } from "@oh-my-pi/pi-coding-agent/internal-urls/context";
 import {
 	resolveCanonicalMissingPath,
 	UrlContainmentError,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/filesystem-resource";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { resolveEvalUrlRoots } from "../../src/eval/backend";
+import { createHelpers } from "../../src/eval/js/shared/helpers";
+import { SessionManager } from "../../src/session/session-manager";
+import type { ToolSession } from "../../src/tools";
 
 describe("LocalProtocolHandler", () => {
 	let tmp: TempDir;
@@ -287,5 +293,152 @@ describe("LocalProtocolHandler", () => {
 		await expect(
 			router.locate("local://x.md", context(path.join(linkBase, "dangling")), { create: true }),
 		).rejects.toThrow("local:// URL goes through a dangling symlink: local://x.md");
+	});
+
+	it("waits for a branched session's background artifact copy before resolving, locating, listing, and completing", async () => {
+		const manager = SessionManager.create(tmp.path(), path.join(tmp.path(), "sessions"));
+		const leafId = manager.appendMessage({ role: "user", content: "turn before branch", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		const spillId = await manager.saveArtifact("spill body after branch");
+		if (!spillId) throw new Error("expected persisted spill");
+		const sourceArtifactsDir = manager.getArtifactsDir();
+		if (!sourceArtifactsDir) throw new Error("expected persisted artifacts dir");
+		await Bun.write(path.join(sourceArtifactsDir, "local", "owner-only.log"), "kept local note");
+
+		const copyGate = Promise.withResolvers<void>();
+		const copyStarted = Promise.withResolvers<void>();
+		const inFlightCp: Promise<void>[] = [];
+		let firstCopy = true;
+		const realCp = nodeFs.promises.cp.bind(nodeFs.promises);
+		const cpSpy = spyOn(nodeFs.promises, "cp").mockImplementation((src, dest, opts) => {
+			const run = (async () => {
+				if (firstCopy) {
+					firstCopy = false;
+					copyStarted.resolve();
+					await copyGate.promise;
+				}
+				await realCp(src, dest, opts);
+			})();
+			inFlightCp.push(
+				run.then(
+					() => undefined,
+					() => undefined,
+				),
+			);
+			return run;
+		});
+
+		try {
+			const branchFile = manager.createBranchedSession(leafId, { copyArtifacts: true });
+			if (!branchFile) throw new Error("branch was not persisted");
+			await copyStarted.promise;
+			const opts = sessionLocalProtocolOptions(manager);
+			expect(opts.getArtifactsDir?.()).toBe(branchFile.slice(0, -".jsonl".length));
+			const ctx = { localProtocolOptions: opts };
+			const handler = new LocalProtocolHandler();
+
+			let settled = 0;
+			const tasks: Promise<string>[] = [
+				router.resolve("local://owner-only.log", ctx).then(resource => String(resource.content)),
+				router.resolve(`local://${spillId}.log`, ctx).then(resource => String(resource.content)),
+				router
+					.locate("local://owner-only.log", ctx)
+					.then(async located => (located ? Bun.file(located).text() : "<null>")),
+				listLocalFiles(opts).then(entries =>
+					entries
+						.map(entry => entry.name)
+						.sort()
+						.join(","),
+				),
+				handler.complete(undefined, ctx).then(items =>
+					items
+						.map(item => item.value)
+						.sort()
+						.join(","),
+				),
+			];
+			const tracked = tasks.map(task =>
+				task.then(
+					value => {
+						settled++;
+						return value;
+					},
+					(error: unknown) => `ERROR: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
+			for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			expect(settled).toBe(0);
+
+			copyGate.resolve();
+			const names = [`${spillId}.log`, "owner-only.log"].sort().join(",");
+			expect(await Promise.all(tracked)).toEqual([
+				"kept local note",
+				"spill body after branch",
+				"kept local note",
+				names,
+				names,
+			]);
+		} finally {
+			copyGate.resolve();
+			await Promise.all(inFlightCp);
+			cpSpy.mockRestore();
+		}
+	});
+
+	it("uses an adopted in-memory parent's folder for local:// reads, eval writes, and spills alike", async () => {
+		const parent = SessionManager.inMemory(tmp.path(), undefined, { sessionId: `parent-${crypto.randomUUID()}` });
+		const child = SessionManager.inMemory(tmp.path(), undefined, { sessionId: `child-${crypto.randomUUID()}` });
+		const parentRoot = parent.getArtifactManager().dir;
+		const childFallbackRoot = path.join(os.tmpdir(), "omp-local", child.getSessionId());
+		child.adoptArtifactManager(parent.getArtifactManager());
+
+		try {
+			const toolSession = {
+				cwd: tmp.path(),
+				getArtifactsDir: () => child.getArtifactsDir(),
+				getSessionId: () => child.getSessionId(),
+				localProtocolOptions: sessionLocalProtocolOptions(child),
+			} as unknown as ToolSession;
+			expect(resolveLocalRoot(sessionLocalProtocolOptions(child))).toBe(path.resolve(parentRoot));
+			const roots = await resolveEvalUrlRoots(toolSession);
+			expect(roots.local).toBe(path.resolve(parentRoot));
+
+			const helpers = createHelpers({
+				cwd: () => tmp.path(),
+				env: new Map(),
+				localRoots: () => roots,
+				writeText: async (file, text) => {
+					await Bun.write(file, text);
+				},
+				emitStatus: () => {},
+			});
+
+			await helpers.writeFile("local://eval-note.md", "written by eval");
+			const fromEval = await router.resolve("local://eval-note.md", {
+				localProtocolOptions: sessionLocalProtocolOptions(child),
+			});
+			expect(fromEval.content).toBe("written by eval");
+			expect(await Bun.file(path.join(parentRoot, "eval-note.md")).text()).toBe("written by eval");
+
+			const located = await router.locate(
+				"local://local-note.md",
+				{ localProtocolOptions: sessionLocalProtocolOptions(child) },
+				{ create: true },
+			);
+			if (!located) throw new Error("locate with create returned null");
+			await Bun.write(located, "written via local locate");
+			expect(await helpers.read("local://local-note.md")).toBe("written via local locate");
+			expect(await Bun.file(path.join(parentRoot, "local-note.md")).text()).toBe("written via local locate");
+
+			const spillId = await child.saveArtifact("child spill in parent root");
+			if (!spillId) throw new Error("expected child spill id");
+			const spill = await router.resolve(`local://${spillId}.log`, {
+				localProtocolOptions: sessionLocalProtocolOptions(child),
+			});
+			expect(spill.content).toBe("child spill in parent root");
+		} finally {
+			await fs.rm(parentRoot, { recursive: true, force: true });
+			await fs.rm(childFallbackRoot, { recursive: true, force: true });
+		}
 	});
 });

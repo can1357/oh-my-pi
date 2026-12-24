@@ -1,4 +1,4 @@
-import { buildEvalUrlRoots, LocalProtocolHandler } from "../internal-urls";
+import { LocalProtocolHandler, readyLocalRoot } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
 import type { ToolSession } from "../tools";
 import type { BackendProbeOptions } from "./probe";
@@ -74,10 +74,11 @@ export interface ExecutorBackend {
  * schemes from {@link contextLocalProtocolOptions}, resolved the way the
  * protocol handlers do, so an eval `write("local://x")` and a later
  * `read local://x` agree on the location. `local://` maps to its root, which
- * also holds the session's spills (`local://<N>.log`).
+ * also holds the session's spills (`local://<N>.log`), and waits for any
+ * background artifact copy seeding that root so eval I/O sees copied files.
  * A scheme is absent when its root does not resolve (read would fail the same way).
  */
-export function resolveEvalUrlRoots(session: ToolSession): Record<string, string> {
+export async function resolveEvalUrlRoots(session: ToolSession): Promise<Record<string, string>> {
 	const options = LocalProtocolHandler.resolveOptions({ localProtocolOptions: contextLocalProtocolOptions(session) });
-	return options ? buildEvalUrlRoots(options) : {};
+	return options ? { local: await readyLocalRoot(options) } : {};
 }

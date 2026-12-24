@@ -64,7 +64,7 @@ export default {
 			settings: opts.session.settings,
 			sessionFile: opts.sessionFile,
 			artifactsDir: opts.session.getArtifactsDir?.() ?? undefined,
-			localRoots: resolveEvalUrlRoots(opts.session),
+			localRoots: await resolveEvalUrlRoots(opts.session),
 			kernelOwnerId: identity.kernelOwnerId,
 			reset: opts.reset,
 			onChunk: opts.onChunk,

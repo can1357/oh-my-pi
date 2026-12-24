@@ -7459,10 +7459,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#localProtocolOptions(): LocalProtocolOptions {
-		return {
-			getArtifactsDir: () => this.sessionManager.getArtifactsDir(),
-			getSessionId: () => this.sessionManager.getSessionId(),
-		};
+		return this.sessionManager.getLocalProtocolOptions();
 	}
 
 	#resetSessionStopContinuationState(): void {

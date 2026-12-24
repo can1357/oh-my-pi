@@ -8,7 +8,14 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
 import { bindPreparedExtensions, importExtensionModule } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
-import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
+import { sessionLocalProtocolOptions } from "../../src/internal-urls/context";
+import {
+	listLocalFiles,
+	LocalProtocolHandler,
+	type LocalProtocolOptions,
+	resolveLocalRoot,
+} from "../../src/internal-urls/local-protocol";
+import { parseInternalUrl } from "../../src/internal-urls/parse";
 import { IrcBus } from "../../src/irc/bus";
 import { MCPManager } from "../../src/mcp/manager";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
@@ -16,6 +23,7 @@ import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { isMainThread } from "../../src/thread/identity";
+import { SessionManager } from "../../src/session/session-manager";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
@@ -264,6 +272,255 @@ describe("integrations thread service", () => {
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
 		artifacts = path.join(dir, "artifacts-b");
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
+	}, 20_000);
+
+	/**
+	 * Persist a session, spill a file into its local root, then branch with `copyArtifacts: true` while
+	 * holding its background `fs.promises.cp` open. All paths live under `dir`, which `afterEach` removes.
+	 */
+	async function startGatedBranchCopy() {
+		const manager = SessionManager.create(dir, path.join(dir, "sessions"));
+		const leafId = manager.appendMessage({ role: "user", content: "before branch", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		const spillId = await manager.saveArtifact("spill from session A");
+		if (!spillId) throw new Error("expected persisted spill");
+		const sourceArtifactsDir = manager.getArtifactsDir();
+		if (!sourceArtifactsDir) throw new Error("expected persisted artifacts dir");
+		await Bun.write(path.join(sourceArtifactsDir, "local", "owner-only.log"), "note from session A");
+
+		const copyAGate = Promise.withResolvers<void>();
+		const copyAStarted = Promise.withResolvers<void>();
+		const inFlightCp: Promise<void>[] = [];
+		let firstCopy = true;
+		const realCp = fs.promises.cp.bind(fs.promises);
+		const cpSpy = vi.spyOn(fs.promises, "cp").mockImplementation((src, dest, opts) => {
+			const run = (async () => {
+				if (firstCopy) {
+					firstCopy = false;
+					copyAStarted.resolve();
+					await copyAGate.promise;
+				}
+				await realCp(src, dest, opts);
+			})();
+			inFlightCp.push(
+				run.then(
+					() => undefined,
+					() => undefined,
+				),
+			);
+			return run;
+		});
+
+		try {
+			const fileA = manager.createBranchedSession(leafId, { copyArtifacts: true });
+			if (!fileA) throw new Error("branch A was not persisted");
+			await copyAStarted.promise;
+			const expectedNames = [`${spillId}.log`, "owner-only.log"].sort();
+			const localRootA = resolveLocalRoot(sessionLocalProtocolOptions(manager));
+			return {
+				manager,
+				leafId,
+				localRootA,
+				expectedNames,
+				releaseCopyA: () => copyAGate.resolve(),
+				cleanup: async () => {
+					copyAGate.resolve();
+					await Promise.all(inFlightCp);
+					cpSpy.mockRestore();
+				},
+			};
+		} catch (error) {
+			copyAGate.resolve();
+			cpSpy.mockRestore();
+			throw error;
+		}
+	}
+
+	function mainLocalTasks(options: LocalProtocolOptions): Promise<string>[] {
+		const handler = new LocalProtocolHandler();
+		const ctx = { localProtocolOptions: options };
+		const url = parseInternalUrl("local://owner-only.log");
+		return [
+			handler.resolve(url, ctx).then(resource => resource.content),
+			handler.locate(url, ctx).then(async located => (located ? Bun.file(located).text() : "<null>")),
+			listLocalFiles(options).then(entries =>
+				entries
+					.map(entry => entry.name)
+					.sort()
+					.join(","),
+			),
+			handler.complete(undefined, ctx).then(items =>
+				items
+					.map(item => item.value)
+					.sort()
+					.join(","),
+			),
+		];
+	}
+
+	it("waits in a worker for main's pending artifact copy after a session switch, reading the copy's folder", async () => {
+		const branch = await startGatedBranchCopy();
+		try {
+			const execOptions: ExecutorOptions = {
+				cwd: dir,
+				agent: { name: "probe", description: "probe", systemPrompt: "", source: "bundled" },
+				task: "t",
+				index: 0,
+				id: "probe-local",
+				localProtocolOptions: sessionLocalProtocolOptions(branch.manager),
+			};
+			const start = await probe.startExecutorLocalReads(
+				"live",
+				bridgeIntegrationOptions(execOptions),
+				"owner-only.log",
+			);
+			// The worker acknowledges only after un-waited reads would have finished; none may have settled.
+			expect(start).toEqual({ settled: 0, total: 4 });
+
+			const leafB = branch.manager.getLeafId() ?? branch.leafId;
+			const fileB = branch.manager.createBranchedSession(leafB, { copyArtifacts: true });
+			if (!fileB) throw new Error("branch B was not persisted");
+			await branch.manager.waitForArtifactCopy();
+			const rootB = resolveLocalRoot(sessionLocalProtocolOptions(branch.manager));
+			expect(rootB).not.toBe(branch.localRootA);
+			await Bun.write(path.join(rootB, "owner-only.log"), "session B decoy");
+			for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			expect(await probe.localReadsSettled("live")).toBe(0);
+
+			branch.releaseCopyA();
+			const outcomes = await probe.finishLocalReads("live");
+			expect(outcomes.map(outcome => outcome.error ?? "ok")).toEqual(["ok", "ok", "ok", "ok"]);
+			const names = branch.expectedNames.join(",");
+			expect(outcomes.map(outcome => outcome.value)).toEqual([
+				"note from session A",
+				"note from session A",
+				names,
+				names,
+			]);
+		} finally {
+			await branch.cleanup();
+		}
+	}, 20_000);
+
+	it("captures worker-sent local:// options together so main reads the sent folder after switching sessions", async () => {
+		const branch = await startGatedBranchCopy();
+		try {
+			const execOptions: ExecutorOptions = {
+				cwd: dir,
+				agent: { name: "probe", description: "probe", systemPrompt: "", source: "bundled" },
+				task: "t",
+				index: 0,
+				id: "probe-local-roundtrip",
+				localProtocolOptions: sessionLocalProtocolOptions(branch.manager),
+			};
+			const fromMain = bridgeIntegrationOptions(execOptions).localProtocolOptions;
+			if (!fromMain) throw new Error("expected bridged localProtocolOptions");
+			// Options cross main -> worker -> main while session A's copy is still in flight.
+			const directRoundTrip = await probe.echoLocalOptions(fromMain);
+			const execRoundTrip = await probe.echoExecutorLocalOptions(bridgeIntegrationOptions(execOptions));
+
+			const leafB = branch.manager.getLeafId() ?? branch.leafId;
+			const fileB = branch.manager.createBranchedSession(leafB, { copyArtifacts: true });
+			if (!fileB) throw new Error("branch B was not persisted");
+			await branch.manager.waitForArtifactCopy();
+			const rootB = resolveLocalRoot(sessionLocalProtocolOptions(branch.manager));
+			await Bun.write(path.join(rootB, "owner-only.log"), "session B decoy");
+
+			let settledDirect = 0;
+			let settledExec = 0;
+			interface LocalTaskResult {
+				ok: boolean;
+				value: string;
+				error?: string;
+			}
+			const track = (tasks: Promise<string>[], onSettle: () => void): Array<Promise<LocalTaskResult>> =>
+				tasks.map(task =>
+					task.then(
+						(value): LocalTaskResult => {
+							onSettle();
+							return { ok: true, value };
+						},
+						(error: unknown): LocalTaskResult => {
+							onSettle();
+							return { ok: false, value: "", error: error instanceof Error ? error.message : String(error) };
+						},
+					),
+				);
+			const directResults = track(mainLocalTasks(directRoundTrip), () => settledDirect++);
+			const execResults = track(mainLocalTasks(execRoundTrip), () => settledExec++);
+
+			for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			expect({ settledDirect, settledExec }).toEqual({ settledDirect: 0, settledExec: 0 });
+
+			branch.releaseCopyA();
+			const names = branch.expectedNames.join(",");
+			const expected = ["note from session A", "note from session A", names, names];
+			for (const results of [await Promise.all(directResults), await Promise.all(execResults)]) {
+				expect(results.map(result => result.error ?? "ok")).toEqual(["ok", "ok", "ok", "ok"]);
+				expect(results.map(result => result.value)).toEqual(expected);
+			}
+		} finally {
+			await branch.cleanup();
+		}
+	}, 20_000);
+
+	it("keeps non-local tool calls working when local-protocol hooks throw or reject, reporting errors only on local reads", async () => {
+		let mainHookCalls = 0;
+		const mainBadLocal: LocalProtocolOptions = {
+			getArtifactsDir: () => {
+				mainHookCalls++;
+				throw new Error("main getter boom");
+			},
+			ready: () => {
+				mainHookCalls++;
+				return Promise.reject(new Error("main ready boom"));
+			},
+		};
+		const workerOutcome = await probe.runWorkerNonLocalTool(registry, mainBadLocal);
+		expect(workerOutcome.error).toBeUndefined();
+		expect(workerOutcome.text).toBe("worker non-local ok");
+		expect(mainHookCalls).toBe(0);
+
+		const seen: Array<LocalProtocolOptions | undefined> = [];
+		const mainTool: CustomTool = {
+			name: "main_non_local",
+			label: "main_non_local",
+			description: "Returns text without reading local://",
+			parameters: { type: "object", properties: {} },
+			async execute(_toolCallId, _params, _onUpdate, ctx) {
+				seen.push(ctx.localProtocolOptions);
+				return { content: [{ type: "text", text: "main non-local ok" }], details: undefined };
+			},
+		};
+		const view = toWorkerCustomTool(mainTool);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const throwOutcome = await probe.callMainToolWithWorkerLocal(registry, view, "throw-getter");
+			const rejectOutcome = await probe.callMainToolWithWorkerLocal(registry, view, "reject-ready");
+			expect(throwOutcome.error).toBeUndefined();
+			expect(throwOutcome.text).toBe("main non-local ok");
+			expect(rejectOutcome.error).toBeUndefined();
+			expect(rejectOutcome.text).toBe("main non-local ok");
+			for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+
+		const handler = new LocalProtocolHandler();
+		const first = seen[0];
+		const second = seen[1];
+		if (!first || !second) throw new Error("main tool did not receive both contexts");
+		await expect(
+			handler.resolve(parseInternalUrl("local://missing.log"), { localProtocolOptions: first }),
+		).rejects.toThrow("worker getter boom");
+		await expect(
+			handler.resolve(parseInternalUrl("local://missing.log"), { localProtocolOptions: second }),
+		).rejects.toThrow("worker ready boom");
 	}, 20_000);
 
 	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {

@@ -12,8 +12,10 @@
  * - **Tool contexts** (`"custom-tool-context"`, see `./tool-context`): main-thread tools called from a
  *   worker child receive a snapshot context instead of the worker's live objects.
  * - **`LocalProtocolOptions`** (`"local-protocol-options"`): a main-side options object reaches a
- *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously;
- *   a worker-side one reaches main as a snapshot of its current values.
+ *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously,
+ *   plus one synchronous `capture` (`rpcSync`) that returns the root and that root's copy completion
+ *   captured together on main for async `local://` reads; a worker-side one reaches main as a snapshot
+ *   of its values and that folder's copy completion, with hook errors deferred to local reads.
  * - **Prepared extensions** (`"prepared-extension"`): a module-backed `PreparedExtension` crosses as
  *   its module path; the receiver re-imports the module on first bind, so the factory runs in the
  *   receiving thread against that thread's `ExtensionAPI`. An inline factory has no module to import
@@ -25,12 +27,18 @@
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
  */
+import * as path from "node:path";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
 import { importExtensionModule } from "../../extensibility/extensions/loader";
 import type { ExtensionFactory, PreparedExtension } from "../../extensibility/extensions/types";
-import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
+import {
+	captureLocalRoot,
+	type LocalProtocolCapture,
+	type LocalProtocolOptions,
+	resolveLocalRoot,
+} from "../../internal-urls/local-root";
 import {
 	MCPManager,
 	type MCPManagerApi,
@@ -151,14 +159,31 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 // ─────────────────────────────────────────────────────────────────────────────
 
 type WireLocalProtocolOptions =
-	| { readonly mode: "live"; readonly artifactsDir?: () => string | null; readonly sessionId?: () => string | null }
-	| { readonly mode: "snapshot"; readonly artifactsDir: string | null; readonly sessionId: string | null };
+	| {
+			readonly mode: "live";
+			readonly artifactsDir?: () => string | null;
+			readonly sessionId?: () => string | null;
+			readonly localRoot?: () => string | null;
+			readonly capture: () => LocalProtocolCapture;
+	  }
+	| {
+			readonly mode: "snapshot";
+			readonly artifactsDir: string | null;
+			readonly sessionId: string | null;
+			readonly root: string;
+			readonly ready: Promise<void>;
+	  };
 
 function isLocalProtocolOptions(value: unknown): value is LocalProtocolOptions {
 	if (typeof value !== "object" || value === null || Object.getPrototypeOf(value) !== Object.prototype) return false;
 	let getters = 0;
 	for (const key in value) {
-		if (key !== "getArtifactsDir" && key !== "getSessionId") return false;
+		if (key === "capture" || key === "ready") {
+			const fn: unknown = Reflect.get(value, key);
+			if (fn !== undefined && typeof fn !== "function") return false;
+			continue;
+		}
+		if (key !== "getArtifactsDir" && key !== "getSessionId" && key !== "getLocalRoot") return false;
 		const getter: unknown = Reflect.get(value, key);
 		if (getter === undefined) continue;
 		if (typeof getter !== "function") return false;
@@ -167,17 +192,34 @@ function isLocalProtocolOptions(value: unknown): value is LocalProtocolOptions {
 	return getters > 0;
 }
 
+/** Runs on main inside one sync call: folder, session id, root, and copy completion always belong together. */
+function captureLocalProtocolForWire(options: LocalProtocolOptions): LocalProtocolCapture {
+	try {
+		return captureLocalRoot(options);
+	} catch (error) {
+		// A throwing getter rejects `done` instead, so only a local read observing `done` sees the error.
+		const done = Promise.reject<void>(error);
+		done.catch(() => {});
+		return { root: "", artifactsDir: null, sessionId: null, done };
+	}
+}
+
 function encodeLocalProtocolOptions(options: LocalProtocolOptions): WireLocalProtocolOptions {
-	const { getArtifactsDir, getSessionId } = options;
+	const { getArtifactsDir, getSessionId, getLocalRoot } = options;
 	if (isMainThread()) {
+		// Closures only: sending options or a tool call must not run folder or readiness hooks.
 		return {
 			mode: "live",
 			artifactsDir: getArtifactsDir && rpcSync(() => getArtifactsDir()),
 			sessionId: getSessionId && rpcSync(() => getSessionId()),
+			localRoot: getLocalRoot && rpcSync(() => getLocalRoot()),
+			capture: rpcSync(() => captureLocalProtocolForWire(options)),
 		};
 	}
-	// Main never blocks on a worker, so it gets the values current at send time.
-	return { mode: "snapshot", artifactsDir: getArtifactsDir?.() ?? null, sessionId: getSessionId?.() ?? null };
+	// Main never blocks on a worker, so it gets the folder and that folder's copy completion captured
+	// together at send time. A hook error is saved and reported only when a local read awaits readiness.
+	const { root, artifactsDir, sessionId, done } = captureLocalProtocolForWire(options);
+	return { mode: "snapshot", artifactsDir, sessionId, root, ready: done };
 }
 
 function optionalGetter(value: unknown): (() => string | null) | undefined {
@@ -193,11 +235,42 @@ function decodeLocalProtocolOptions(data: unknown): LocalProtocolOptions {
 	const artifactsDir: unknown = Reflect.get(data, "artifactsDir");
 	const sessionId: unknown = Reflect.get(data, "sessionId");
 	if (Reflect.get(data, "mode") === "live") {
-		return { getArtifactsDir: optionalGetter(artifactsDir), getSessionId: optionalGetter(sessionId) };
+		const remoteCapture: unknown = Reflect.get(data, "capture");
+		if (typeof remoteCapture !== "function") throw new Error("local-protocol-options: malformed wire value");
+		const remoteCall = remoteCapture as () => LocalProtocolCapture;
+		const readCapture = (): LocalProtocolCapture => {
+			const captured = remoteCall();
+			captured.done.catch(() => {});
+			return captured;
+		};
+		return {
+			getArtifactsDir: optionalGetter(artifactsDir),
+			getSessionId: optionalGetter(sessionId),
+			getLocalRoot: optionalGetter(Reflect.get(data, "localRoot")),
+			ready: async () => {
+				await readCapture().done;
+			},
+			capture: readCapture,
+		};
 	}
 	const dir = typeof artifactsDir === "string" ? artifactsDir : null;
 	const id = typeof sessionId === "string" ? sessionId : null;
-	return { getArtifactsDir: () => dir, getSessionId: () => id };
+	const rootField: unknown = Reflect.get(data, "root");
+	const root = typeof rootField === "string" && rootField ? path.resolve(rootField) : null;
+	const ready: Promise<void> = Promise.resolve(Reflect.get(data, "ready") as Promise<void> | undefined);
+	ready.catch(() => {});
+	return {
+		getArtifactsDir: () => dir,
+		getSessionId: () => id,
+		...(root ? { getLocalRoot: () => root } : {}),
+		ready: () => ready,
+		capture: () => ({
+			root: root ?? path.resolve(resolveLocalRoot({ getArtifactsDir: () => dir, getSessionId: () => id })),
+			artifactsDir: dir,
+			sessionId: id,
+			done: ready,
+		}),
+	};
 }
 
 const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {
