@@ -5,6 +5,7 @@
  */
 import { parentPort } from "node:worker_threads";
 import { type Answer, idMap, type Question } from "@oh-my-pi/pi-ai";
+import { setInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { type BilledAnswers, JudgmentCache } from "./cache";
 
@@ -12,7 +13,7 @@ import { type BilledAnswers, JudgmentCache } from "./cache";
 export type IdEntries<T> = [id: string, value: T][];
 
 export type JudgmentCacheRequest =
-	| { type: "open"; path: string; busyTimeoutMs: number }
+	| { type: "open"; path: string; interactiveHost: boolean }
 	| { type: "lookup"; id: number; stateId: string; model: string; questions: IdEntries<Question> }
 	| {
 			type: "record";
@@ -50,8 +51,10 @@ function handle(data: unknown): void {
 	const request = data as JudgmentCacheRequest;
 	switch (request.type) {
 		case "open":
+			// The flag is per thread, and it decides how long the open and the writes wait for a lock.
+			setInteractiveHost(request.interactiveHost);
 			try {
-				cache = JudgmentCache.open(request.path, request.busyTimeoutMs);
+				cache = JudgmentCache.open(request.path);
 				reply({ type: "opened" });
 			} catch (error) {
 				reply({ type: "failed", error: String(error) });

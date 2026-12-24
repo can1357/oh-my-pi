@@ -5,7 +5,7 @@
  */
 import * as path from "node:path";
 import { type Answer, idMap, type JudgmentRequest, type Questions } from "@oh-my-pi/pi-ai";
-import { getDbBusyTimeoutMs, getJudgmentCacheDbPath, isBunTestRuntime, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { getJudgmentCacheDbPath, isBunTestRuntime, isInteractiveHost, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { JUDGMENT_CACHE_STORE_WORKER_ARG } from "../cli/worker-selectors";
@@ -16,8 +16,8 @@ import type { JudgmentCacheReply, JudgmentCacheRequest } from "./cache-store-wor
 
 /** How long a judgment waits for its cached answers before it asks the provider instead. */
 const LOOKUP_TIMEOUT_MS = 1_000;
-/** How long exit waits for queued writes. */
-const CLOSE_TIMEOUT_MS = 3_000;
+/** How long exit and `/restart` wait for queued writes. */
+const WRITES_TIMEOUT_MS = 3_000;
 /** Writes waiting for the worker, by count and by UTF-16 units of state text; further ones are dropped. */
 const MAX_QUEUED_RECORDS = 256;
 const MAX_QUEUED_STATE = 32 * 1024 * 1024;
@@ -39,6 +39,8 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 	readonly #records: number[] = [];
 	#queuedState = 0;
 	#dropping = false;
+	/** Wake the {@link flush} calls waiting for the queued writes. */
+	readonly #flushes = new Set<() => void>();
 	#closed: PromiseWithResolvers<void> | undefined;
 
 	/** `onOpened` runs once the worker holds the database open. */
@@ -61,6 +63,7 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 					this.#queuedState -= this.#records.shift() ?? 0;
 					this.#dropping = false;
 					this.#holdProcess();
+					if (this.#records.length === 0) this.#wakeFlushes();
 					return;
 				case "closed":
 					this.#stop();
@@ -69,7 +72,7 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 		});
 		worker.addEventListener("error", (event: ErrorEvent) => this.#fail(event.message));
 		worker.addEventListener("close", () => this.#fail("the worker exited"));
-		this.#send({ type: "open", path: dbPath, busyTimeoutMs: getDbBusyTimeoutMs() });
+		this.#send({ type: "open", path: dbPath, interactiveHost: isInteractiveHost() });
 		worker.unref();
 	}
 
@@ -126,7 +129,21 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 		});
 	}
 
-	/** Finish the queued writes, for at most {@link CLOSE_TIMEOUT_MS}, and stop the worker. */
+	/** Wait for the queued writes, for at most {@link WRITES_TIMEOUT_MS}; the cache stays usable. */
+	async flush(): Promise<void> {
+		if (!this.#worker || this.#records.length === 0) return;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#flushes.add(resolve);
+		const timer = setTimeout(() => {
+			logger.warn("judgment cache writes still waiting; continuing without them", { queued: this.#records.length });
+			resolve();
+		}, WRITES_TIMEOUT_MS);
+		await promise;
+		clearTimeout(timer);
+		this.#flushes.delete(resolve);
+	}
+
+	/** Finish the queued writes, for at most {@link WRITES_TIMEOUT_MS}, and stop the worker. */
 	async close(): Promise<void> {
 		if (!this.#worker) return;
 		if (!this.#closed) {
@@ -134,7 +151,7 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 			this.#worker.ref();
 			this.#send({ type: "close" });
 		}
-		const timer = setTimeout(() => this.#stop(), CLOSE_TIMEOUT_MS);
+		const timer = setTimeout(() => this.#stop(), WRITES_TIMEOUT_MS);
 		await this.#closed.promise;
 		clearTimeout(timer);
 	}
@@ -149,6 +166,10 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 		else if (!this.#closed) this.#worker?.unref();
 	}
 
+	#wakeFlushes(): void {
+		for (const resolve of this.#flushes) resolve();
+	}
+
 	#fail(error: string): void {
 		if (!this.#worker) return;
 		logger.warn("judgment cache unavailable; judgments run uncached", { error });
@@ -160,6 +181,7 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 		this.#worker = undefined;
 		worker?.terminate();
 		for (const resolve of this.#lookups.values()) resolve([]);
+		this.#wakeFlushes();
 		this.#closed?.resolve();
 	}
 }
@@ -198,6 +220,14 @@ export function sharedJudgmentCache(): JudgmentAnswerCache | undefined {
 		}
 	}
 	return shared ?? undefined;
+}
+
+/**
+ * Wait for the shared cache's queued writes. Call it before `process.exit()` or an exec: neither waits for
+ * the exit cleanup {@link sharedJudgmentCache} registers, and both end the worker with its queue.
+ */
+export async function flushSharedJudgmentCache(): Promise<void> {
+	if (shared instanceof JudgmentCacheClient) await shared.flush();
 }
 
 function spawnWorker(): Worker {

@@ -137,7 +137,7 @@ function unixSeconds(): number {
 /** SQLite store of native judgment answers and the billed requests that produced them. */
 export class JudgmentCache {
 	readonly #db: Database;
-	readonly #writeBusyTimeout: string;
+	readonly #writeBusyTimeout = `PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`;
 	readonly #models: InternedIds<[string]>;
 	readonly #questions: InternedIds<QuestionKey>;
 	readonly #state: Statement<{ id: number }, [string]>;
@@ -151,9 +151,8 @@ export class JudgmentCache {
 	readonly #upsertAnswer: Statement<{ id: number }, [number, number, number, string, number]>;
 	readonly #insertUsage: Statement<unknown, [number, string, string, string, number, number, number, number]>;
 
-	private constructor(db: Database, busyTimeoutMs: number) {
+	private constructor(db: Database) {
 		this.#db = db;
-		this.#writeBusyTimeout = `PRAGMA busy_timeout = ${busyTimeoutMs}`;
 		initializeJudgmentCache(db);
 		this.#models = new InternedIds(db, "judgment_model", ["name"]);
 		this.#questions = new InternedIds(db, "judgment_question", ["name", "type", "instruction", "criteria"]);
@@ -195,9 +194,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 * Open (creating if needed) the cache at `dbPath`, quarantining a corrupt store once.
 	 * @throws when the directory or database cannot be created.
 	 */
-	static open(dbPath: string = getJudgmentCacheDbPath(), busyTimeoutMs: number = getDbBusyTimeoutMs()): JudgmentCache {
+	static open(dbPath: string = getJudgmentCacheDbPath()): JudgmentCache {
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-		return openSqliteDatabaseSync(dbPath, db => new JudgmentCache(db, busyTimeoutMs), { recoverCorruption: true });
+		return openSqliteDatabaseSync(dbPath, db => new JudgmentCache(db), { recoverCorruption: true });
 	}
 
 	/**

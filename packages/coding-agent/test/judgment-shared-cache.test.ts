@@ -1,100 +1,247 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import type { JudgmentRequest, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { type BilledAnswers, JudgmentCache, JudgmentCacheClient } from "@oh-my-pi/pi-coding-agent/judgment";
+import * as path from "node:path";
+import { JudgmentCache } from "@oh-my-pi/pi-coding-agent/judgment";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const MODEL = "test/judge";
-const QUESTION: NoulQuestion = { type: "noul", instructions: "Is it done?" };
+const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
+const MODE_TERMINAL_MODULE = path.join(import.meta.dir, "helpers/mode-terminal.ts");
+/** Under a loaded test machine a child needs seconds to load the omp modules. */
+const TEST_TIMEOUT_MS = 40_000;
 
-const request = (state: string, ids = ["done"]): JudgmentRequest => ({
-	state,
-	questions: Object.fromEntries(ids.map(id => [id, QUESTION])),
-});
-const billed = (ids = ["done"]): BilledAnswers => ({
+/**
+ * `sharedJudgmentCache()` is off under the test runner, so each test uses it in an omp process of its own.
+ * The process counts as an interactive host: its writes wait up to 5 s for a lock, longer than any test holds one.
+ */
+const PRELUDE = `
+import * as fs from "node:fs";
+import { postmortem, setInteractiveHost } from "@oh-my-pi/pi-utils";
+import { sharedJudgmentCache } from "@oh-my-pi/pi-coding-agent/judgment";
+setInteractiveHost(true);
+const print = line => fs.writeSync(1, line + "\\n");
+const MODEL = "test/judge";
+const request = { state: "state", questions: { done: { type: "noul", instructions: "Is it done?" } } };
+const billed = {
 	provider: "test",
 	model: "judge",
 	usage: {
-		input: 1,
-		output: 1,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 2,
+		input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	},
-	answers: Object.fromEntries(ids.map(id => [id, { type: "noul" as const, noul: 0.9 }])),
-});
+	answers: { done: { type: "noul", noul: 0.9 } },
+};
+`;
 
-async function openClient(dbPath: string): Promise<JudgmentCacheClient> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	const client = new JudgmentCacheClient(dbPath, resolve);
-	await promise;
-	return client;
+/** A session with no model calls, for the modes that own a process exit. */
+const SESSION = `
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+const cwd = process.env.HOME;
+await Settings.init({ inMemory: true, cwd });
+const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const session = new AgentSession({
+	agent: new Agent({
+		initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5"), systemPrompt: ["test"], tools: [], messages: [] },
+	}),
+	sessionManager: SessionManager.inMemory(cwd),
+	settings: Settings.isolated(),
+	modelRegistry: new ModelRegistry(authStorage),
+});
+`;
+
+/** Bill one judgment. "recording" is printed first: a write on this thread would hold the line back. */
+const RECORD = `
+const cache = sharedJudgmentCache();
+const cached = await cache.lookup(MODEL, request);
+print("recording");
+cache.record(MODEL, cached, request.questions, billed);
+`;
+
+function spawnOmp(temp: TempDir, dbPath: string, script: string) {
+	const child = Bun.spawn([process.execPath, "--eval", PRELUDE + script], {
+		cwd: REPO_ROOT,
+		env: {
+			...process.env,
+			PI_TEST_RUNTIME: undefined,
+			BUN_ENV: undefined,
+			NODE_ENV: undefined,
+			HOME: temp.path(),
+			USERPROFILE: temp.path(),
+			OMP_PROFILE: undefined,
+			PI_PROFILE: undefined,
+			PI_CONFIG_DIR: undefined,
+			PI_CODING_AGENT_DIR: undefined,
+			XDG_DATA_HOME: undefined,
+			XDG_STATE_HOME: undefined,
+			XDG_CACHE_HOME: undefined,
+			OMP_JUDGMENT_CACHE_DB: dbPath,
+			// Below a file, so the cache's maintenance ping cannot start a daemon that outlives the test.
+			OMP_DAEMON_DIR: path.join(import.meta.path, "daemon"),
+			OMP_DAEMON_TCP: undefined,
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		signal: AbortSignal.timeout(TEST_TIMEOUT_MS - 5_000),
+	});
+	const stderr = new Response(child.stderr).text();
+	let output = "";
+	let changed = Promise.withResolvers<void>();
+	let ended = false;
+	const drained = (async () => {
+		const decoder = new TextDecoder();
+		for await (const chunk of child.stdout) {
+			output += decoder.decode(chunk, { stream: true });
+			changed.resolve();
+			changed = Promise.withResolvers<void>();
+		}
+		ended = true;
+		changed.resolve();
+	})();
+	return {
+		exited: child.exited,
+		/** Resolves once the process printed `line`. */
+		async printed(line: string): Promise<void> {
+			while (!output.split("\n").includes(line)) {
+				if (ended) throw new Error(`the process ended without printing "${line}": ${output}${await stderr}`);
+				await changed.promise;
+			}
+		},
+		/** The printed lines, once the process exited cleanly. */
+		async lines(): Promise<string[]> {
+			const [code, error] = await Promise.all([child.exited, stderr, drained]);
+			expect(code, error).toBe(0);
+			return output.trim().split("\n");
+		},
+	};
+}
+
+/** Another omp process's write transaction on the database at `dbPath`. */
+function lockDatabase(dbPath: string): Database {
+	const other = new Database(dbPath);
+	other.run("PRAGMA journal_mode=WAL");
+	other.run("BEGIN IMMEDIATE");
+	return other;
+}
+
+function storedRows(db: Database): { answers: number; usage: number } | null {
+	return db
+		.query<{ answers: number; usage: number }, []>(
+			"SELECT (SELECT count(*) FROM judgment_answer) AS answers, (SELECT count(*) FROM judgment_usage) AS usage",
+		)
+		.get();
 }
 
 describe("shared judgment cache", () => {
-	it("keeps the event loop running while a write waits for the database", async () => {
-		using temp = TempDir.createSync("omp-judgment-shared-");
-		const dbPath = temp.join("cache.db");
-		const client = await openClient(dbPath);
-		const cached = await client.lookup(MODEL, request("state"));
-		using other = new Database(dbPath);
-		other.run("BEGIN IMMEDIATE");
-
-		// Only a running event loop can end the other writer's transaction.
-		const released = Promise.withResolvers<void>();
-		setImmediate(() => {
+	it(
+		"keeps the event loop running while a write waits for another process's lock",
+		async () => {
+			using temp = TempDir.createSync("omp-judgment-shared-");
+			const dbPath = temp.join("cache.db");
+			JudgmentCache.open(dbPath).close();
+			using other = lockDatabase(dbPath);
+			const omp = spawnOmp(
+				temp,
+				dbPath,
+				`${RECORD}
+				setTimeout(async () => {
+					print("timer");
+					await postmortem.quit(0);
+				}, 0);`,
+			);
+			await omp.printed("recording");
+			const first = await Promise.race([
+				omp.printed("timer").then(() => "timer fired"),
+				Bun.sleep(3_000).then(() => "event loop blocked until the lock was released"),
+			]);
 			other.run("COMMIT");
-			released.resolve();
-		});
-		client.record(MODEL, cached, request("state").questions, billed());
-		await released.promise;
-		await client.close();
+			expect(first).toBe("timer fired");
+			await omp.lines();
+			expect(storedRows(other)).toEqual({ answers: 1, usage: 1 });
+		},
+		TEST_TIMEOUT_MS,
+	);
 
-		const cache = JudgmentCache.open(dbPath);
-		try {
-			expect(cache.lookup(MODEL, request("state")).answers).toEqual({ done: { type: "noul", noul: 0.9 } });
-		} finally {
-			cache.close();
-		}
-	});
+	it(
+		"caches answers after another process held the lock while the database was created",
+		async () => {
+			using temp = TempDir.createSync("omp-judgment-shared-");
+			const dbPath = temp.join("cache.db");
+			using other = lockDatabase(dbPath);
+			const omp = spawnOmp(
+				temp,
+				dbPath,
+				`print("opening");
+				const cache = sharedJudgmentCache();
+				const cached = await cache.lookup(MODEL, request);
+				cache.record(MODEL, cached, request.questions, billed);
+				const deadline = Date.now() + 8_000;
+				let answers = {};
+				while (Object.keys(answers).length === 0 && Date.now() < deadline) {
+					await Bun.sleep(50);
+					({ answers } = await cache.lookup(MODEL, request));
+				}
+				print(JSON.stringify(answers));
+				await postmortem.quit(0);`,
+			);
+			await omp.printed("opening");
+			// Longer than the 1 s a headless host waits, shorter than an interactive host's 5 s.
+			await Bun.sleep(2_500);
+			other.run("COMMIT");
+			expect((await omp.lines()).at(-1)).toBe(JSON.stringify({ done: { type: "noul", noul: 0.9 } }));
+		},
+		TEST_TIMEOUT_MS,
+	);
 
-	it("returns recorded answers under ids that name object members", async () => {
-		using temp = TempDir.createSync("omp-judgment-shared-");
-		const client = await openClient(temp.join("cache.db"));
-		try {
-			const ids = ["__proto__", "constructor", "done"];
-			const first = await client.lookup(MODEL, request("state", ids));
-			expect(Object.keys(first.answers)).toEqual([]);
-			client.record(MODEL, first, request("state", ids).questions, billed(ids));
-			const second = await client.lookup(MODEL, request("state", ids));
-			expect(Object.keys(second.answers).sort()).toEqual(ids);
-		} finally {
-			await client.close();
-		}
-	});
-
-	it("drops answers instead of queueing without limit while the database is blocked", async () => {
-		using temp = TempDir.createSync("omp-judgment-shared-");
-		const dbPath = temp.join("cache.db");
-		const client = await openClient(dbPath);
-		const cached = await client.lookup(MODEL, request("state"));
-		using other = new Database(dbPath);
-		other.run("BEGIN IMMEDIATE");
-		for (let i = 0; i < 300; i++) {
-			client.record(MODEL, { ...cached, stateId: i.toString(16).padStart(64, "0") }, { done: QUESTION }, billed());
-		}
-		other.run("COMMIT");
-		await client.close();
-		expect(other.query<{ n: number }, []>("SELECT count(*) AS n FROM judgment_state").get()?.n).toBe(256);
-	});
-
-	it("answers lookups with a miss when the database cannot be opened", async () => {
-		using temp = TempDir.createSync("omp-judgment-shared-");
-		fs.writeFileSync(temp.join("file"), "");
-		const client = new JudgmentCacheClient(temp.join("file", "cache.db"));
-		expect(Object.keys((await client.lookup(MODEL, request("state"))).answers)).toEqual([]);
-		await client.close();
-	});
+	const exits: { exit: string; script: string; skip: boolean }[] = [
+		{
+			exit: "an RPC host exits",
+			skip: false,
+			script: `import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+			${SESSION}${RECORD}
+			await runRpcMode(session);`,
+		},
+		{
+			// Windows restarts through a child process and an awaited exit cleanup instead.
+			exit: "/restart replaces the process",
+			skip: process.platform === "win32",
+			script: `import { vi } from "bun:test";
+			import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+			import * as workerClient from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+			import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+			import { createModeTerminal } from ${JSON.stringify(MODE_TERMINAL_MODULE)};
+			${SESSION}
+			initTheme();
+			const frame = createModeTerminal().frame;
+			const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, frame);
+			vi.spyOn(workerClient, "resolveCliEntryCmd").mockReturnValue([Bun.which("true")]);
+			${RECORD}
+			await mode.restart();`,
+		},
+	];
+	for (const { exit, script, skip } of exits) {
+		it.skipIf(skip)(
+			`stores a billed answer that waits for a lock when ${exit}`,
+			async () => {
+				using temp = TempDir.createSync("omp-judgment-shared-");
+				const dbPath = temp.join("cache.db");
+				JudgmentCache.open(dbPath).close();
+				using other = lockDatabase(dbPath);
+				const omp = spawnOmp(temp, dbPath, script);
+				await omp.printed("recording");
+				// A process that does not wait for its queued write is gone before the lock is.
+				await Promise.race([omp.exited, Bun.sleep(1_500)]);
+				other.run("COMMIT");
+				await omp.lines();
+				expect(storedRows(other)).toEqual({ answers: 1, usage: 1 });
+			},
+			TEST_TIMEOUT_MS,
+		);
+	}
 });

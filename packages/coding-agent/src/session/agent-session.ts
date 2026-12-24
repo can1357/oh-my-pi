@@ -267,7 +267,14 @@ import {
 	resolveLocalRoot,
 	sessionLocalProtocolOptions,
 } from "../internal-urls";
-import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
+import {
+	type ChainJudge,
+	flushSharedJudgmentCache,
+	hasNativeJudge,
+	journalJudgmentUsage,
+	resolveJudge,
+	sharedJudgmentCache,
+} from "../judgment";
 import type { IrcMessage } from "../irc/irc-types";
 import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
@@ -12809,7 +12816,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// reaper and other bounded teardown complete — a fire-and-forget
 				// `void this.dispose()` raced process.exit() and could leave an
 				// OMP-owned Chromium alive (#5643).
-				void this.dispose().finally(() => process.exit(0));
+				void this.dispose()
+					.finally(() => flushSharedJudgmentCache())
+					.finally(() => process.exit(0));
 			},
 			resolvePlanReview: () => false,
 			getPendingPlanReview: () => undefined,
