@@ -203,8 +203,10 @@ const PROPER_NOUN = /(?<![\p{L}\p{N}_])(\p{Lu}\p{Ll}+(?:\s+\p{Lu}\p{Ll}+)?)(?![\
  * list markers, `1.` or `1)`, and a `[role: …]` tag. Anchored, so it reads only the run at the line start.
  */
 const SENTENCE_MARKERS = /^(?:[^\S\n]|[#>*+_-]|\d+[.)]|\[[^\]\n]*\])*/;
-/** Sentence ends: the last non-space character before a sentence opener. */
-const SENTENCE_END = ".!?:;";
+/** Sentence ends: the last non-space character before a sentence opener, closing marks aside. */
+const SENTENCE_END = ".!?:;…";
+/** Closing quotes and brackets that may follow a sentence end, as in `(Done.)`. */
+const CLOSING_MARKS = "\"'”’)]}»";
 
 /** Where the sentence markers that start the line at `lineStart` end. */
 function markerRunEnd(text: string, lineStart: number): number {
@@ -215,11 +217,14 @@ function markerRunEnd(text: string, lineStart: number): number {
  * Whether the match at `index` opens a sentence on its line. Only markers come before it exactly when it starts
  * where the marker run ends: a capital letter is no marker unless it sits inside a `[…]` tag, and a match
  * inside a tag is before the run's end. `markerEnd` is read once per line, so the cost stays linear.
+ * Elsewhere it opens one after a sentence end, looking past any closing quotes or brackets.
  */
 function opensSentence(text: string, lineStart: number, markerEnd: number, index: number): boolean {
 	if (index === markerEnd) return true;
-	const last = text.slice(lineStart, index).trimEnd().at(-1);
-	return last !== undefined && SENTENCE_END.includes(last);
+	const before = text.slice(lineStart, index).trimEnd();
+	let end = before.length - 1;
+	while (end >= 0 && CLOSING_MARKS.includes(before.charAt(end))) end--;
+	return end >= 0 && SENTENCE_END.includes(before.charAt(end));
 }
 
 /**
