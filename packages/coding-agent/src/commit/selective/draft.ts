@@ -817,6 +817,11 @@ export class Draft {
 		return this.#files.map(file => file.path);
 	}
 
+	/** Whether unselected changes may be the agent's: some await review, or nothing is attributed without a journal. */
+	get needsReview(): boolean {
+		return this.#files.some(file => !this.journaled || this.#describeFile(file).review.length > 0);
+	}
+
 	/** Exact content to commit per path with anything selected. */
 	selection(): SelectedChange[] {
 		const changes: SelectedChange[] = [];
