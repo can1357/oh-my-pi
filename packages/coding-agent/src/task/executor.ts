@@ -49,11 +49,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
-	describeExactModelIdentity,
-	type ExactModelIdentity,
-	exactModelIdentityOf,
 	formatModelStringWithRouting,
-	modelHasExactIdentity,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -73,6 +69,7 @@ import {
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { validateAgentSpotlightOverrides } from "../config/agent-spotlight";
 import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -215,6 +212,7 @@ import {
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
+	cfgTaskAgentSpotlightOverrides,
 	cfgTaskCapEffortAtParent,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
@@ -235,6 +233,7 @@ import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } fro
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getRetryFallbackRole, installRetryFallbackRole } from "../session/retry-fallback-chains";
+import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
 import {
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionThresholdPercent,
@@ -1452,8 +1451,9 @@ function inheritedSubagentServiceTiers(
 /**
  * Values of the root (non-subagent) settings a subagent chain started from.
  * Per-agent entries (`task.agentCompactionThresholdOverrides`,
- * `task.agentCacheRetentionOverrides`) apply only to the agent they name; every
- * other descendant resolves against these root values, not an ancestor's override.
+ * `task.agentCacheRetentionOverrides`, `task.agentSpotlightOverrides`) apply only
+ * to the agent they name; every other descendant resolves against these root
+ * values, not an ancestor's override.
  */
 const kChainRoot = Symbol("task.chainRoot");
 
@@ -1470,6 +1470,11 @@ export interface RootCompactionThresholds extends CompactionThresholdPair {
 interface SubagentChainRoot {
 	compactionThresholds: RootCompactionThresholds;
 	cacheRetention: CacheRetentionSettingValue;
+	/**
+	 * `spotlight.experiment.enabled`, recorded only below an agent with its own `task.agentSpotlightOverrides`
+	 * entry. Other descendants read the switch live, so turning it off mid-session still stops their requests.
+	 */
+	spotlightEnabled?: boolean;
 }
 
 /** Settings from {@link createSubagentSettings}, tagged with its chain's root values. */
@@ -1482,6 +1487,17 @@ export function cacheRetentionSettings(
 	retention: CacheRetentionSettingValue | undefined,
 ): Readonly<Record<string, unknown>> | undefined {
 	return retention === undefined ? undefined : { "providers.cacheRetention": retention };
+}
+
+/** Settings overrides applying `agentName`'s exact-name `task.agentSpotlightOverrides` entry, at spawn and cold revive. */
+export function agentSpotlightSettings(
+	settings: Settings,
+	agentName: string | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+	const overrides = validateAgentSpotlightOverrides(cfgTaskAgentSpotlightOverrides.get(settings));
+	return agentName !== undefined && Object.hasOwn(overrides, agentName)
+		? { "spotlight.experiment.enabled": overrides[agentName] }
+		: undefined;
 }
 
 /**
@@ -1531,10 +1547,10 @@ export function createSubagentSettings(
 	const subagentTiers = resolveSubagentServiceTier(cfgTierSubagent.get(baseSettings), inheritedTiers);
 	// A parent subagent's own per-agent threshold must not leak to its children: descendants
 	// of a subagent pin the root's thresholds. A root parent's children read them through live.
-	// The same holds for a parent subagent's own cache retention entry.
+	// The same holds for a parent subagent's own cache retention and Spotlight entries.
 	const inheritedRoot = baseSettings[kChainRoot];
 	const inheritedRootThresholds = inheritedRoot?.compactionThresholds;
-	const chainRoot: SubagentChainRoot = inheritedRoot ?? {
+	let chainRoot: SubagentChainRoot = inheritedRoot ?? {
 		compactionThresholds: {
 			thresholdPercent: cfgCompactionThresholdPercent.get(baseSettings),
 			thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
@@ -1542,6 +1558,9 @@ export function createSubagentSettings(
 		},
 		cacheRetention: cfgProvidersCacheRetention.get(baseSettings),
 	};
+	if (chainRoot.spotlightEnabled === undefined && overrides?.["spotlight.experiment.enabled"] !== undefined) {
+		chainRoot = { ...chainRoot, spotlightEnabled: cfgSpotlightExperimentEnabled.get(baseSettings) };
+	}
 	// Every other setting reads through to the parent live; writes on the overlay stay local.
 	const subagentSettings: SubagentChainSettings = baseSettings.overlay(
 		{
@@ -1551,6 +1570,9 @@ export function createSubagentSettings(
 				"compaction.modelThresholdsEnabled": inheritedRootThresholds.modelThresholdsEnabled,
 			}),
 			...cacheRetentionSettings(inheritedRoot?.cacheRetention),
+			...(inheritedRoot?.spotlightEnabled !== undefined && {
+				"spotlight.experiment.enabled": inheritedRoot.spotlightEnabled,
+			}),
 			// A subagent's thinking level is chosen at spawn (agent definition, `effort`, or this
 			// snapshot of the parent default); a later parent default edit must not re-steer it.
 			defaultThinkingLevel: cfgDefaultThinkingLevel.get(baseSettings),
@@ -5314,23 +5336,8 @@ interface DispatchModelGuardInputs {
 	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
 	allowedProvider: string | null | undefined;
 	perCallModelGrants: PerCallModelGrants | undefined;
-	/** The exact model a per-call child was resolved to, upstream pin included; every dispatch must use it. */
-	perCallModelIdentity: ExactModelIdentity | undefined;
 	modelRegistry: ModelRegistry;
 	effortCeiling: ThinkingLevelCeiling | undefined;
-}
-
-/**
- * Refuses a per-call worker's dispatch on any model but its requested `identity`: same provider, literal id,
- * and upstream pin. Approval alone admits the parent's and every role's model, so an in-session switch must not reroute.
- */
-export function assertPerCallDispatchIdentity(model: Model, identity: ExactModelIdentity | undefined): void {
-	if (!identity || !modelHasExactIdentity(model, identity)) {
-		const requested = identity ? describeExactModelIdentity(identity) : "(unrecorded)";
-		throw new PerCallModelError(
-			`Per-call model ${requested} cannot run as ${describeExactModelIdentity(exactModelIdentityOf(model))}: a per-call subagent runs on its requested model only. ${LIST_MODELS_POINTER}`,
-		);
-	}
 }
 
 /**
@@ -5358,13 +5365,12 @@ function offlineHidesPerCallModel(
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
  */
 function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
-	const { allowedProvider, perCallModelGrants, perCallModelIdentity, modelRegistry, effortCeiling } = inputs;
+	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
 	return model => {
 		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
 		}
 		if (perCallModelGrants) {
-			assertPerCallDispatchIdentity(model, perCallModelIdentity);
 			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
 			assertModelFitsTaskEffortCeiling(model, effortCeiling);
 		}
@@ -5643,6 +5649,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		{
 			...compactionThresholdSettings(options.compactionThresholdOverride),
 			...cacheRetentionSettings(options.cacheRetentionOverride),
+			...agentSpotlightSettings(settings, agent.name),
 			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),
@@ -6208,7 +6215,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								assertDispatchModel: createDispatchModelGuard({
 									allowedProvider,
 									perCallModelGrants,
-									perCallModelIdentity: perCallModelGrants && model ? exactModelIdentityOf(model) : undefined,
 									modelRegistry,
 									effortCeiling: taskCeiling,
 								}),
@@ -6467,14 +6473,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
 				resolvedModel: progress.resolvedModel,
-				// The model the dispatch guard holds the worker to, not one an in-session switch moved it to.
-				...(perCallModelGrants && model
+				...(perCallModelGrants
 					? {
 							perCallModel: true,
 							// Display selectors can conflate literal :level ids with effort, so revival records each separately.
-							perCallModelIdentity: formatModelStringWithRouting(model),
-							// The display identity conflates a literal `org/model@host` id with `org/model` pinned to `host`.
-							perCallModelExact: exactModelIdentityOf(model),
+							perCallModelIdentity: formatModelStringWithRouting(session.model!),
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),

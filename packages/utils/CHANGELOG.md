@@ -6,6 +6,16 @@
 
 - `formatCostLeg` formats one per-million token price (`3`, `0.25`, `12.5`, `?` when unknown) and `formatMetric` formats a speed or latency figure (whole from 10 up, one decimal below) ([#23302](https://github.com/can1357/oh-my-pi/pull/23302) by [@jorgoose](https://github.com/jorgoose)).
 
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Exported read-selector and URL-scheme utilities from `@oh-my-pi/pi-utils`: `splitPathAndSel`, `splitInternalUrlSel`, `isAlternateFormReadSelector`, `LINE_RANGE_CHUNK_SOURCE`, `splitUrlScheme`, and the `InternalUrlSelectorSpec` type ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
+### Fixed
+
+- Fixed an unhandled promise rejection in `withTimeout` when the supplied signal was already aborted and the wrapped promise rejected later ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed

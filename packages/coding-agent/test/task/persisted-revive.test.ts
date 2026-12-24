@@ -5,16 +5,10 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import {
-	createMockModel,
-	type MockResponse,
-	type MockResponseSource,
-	registerMockApi,
-} from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { getBundledModel, getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -49,6 +43,7 @@ import {
 import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { spotlightAllowed } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -538,7 +533,7 @@ describe("persisted subagent revival", () => {
 		const created = stubCreate();
 		await revivePersisted();
 
-		expect(created.options).toMatchObject({ enableLsp: true, mcpManager: hostileMcp });
+		expect(created.options).toMatchObject({ enableLsp: true, enableMCP: true, mcpManager: hostileMcp });
 		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
 		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
 	});
@@ -552,6 +547,7 @@ describe("persisted subagent revival", () => {
 		);
 		const scoped = stubCreate();
 		await revivePersisted({ mcpServers: ["alpha"] });
+		expect(scoped.options).toMatchObject({ enableMCP: true, mcpServers: ["alpha"] });
 		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
 	});
 
@@ -728,51 +724,6 @@ describe("persisted subagent revival", () => {
 		const revived = await reviver(ref);
 		expect(`${revived.model?.provider}/${revived.model?.id}`).toBe(identity);
 		expect(revived.thinkingLevel).toBe(level);
-	});
-
-	// A literal `org/model@host` id and `org/model` pinned to upstream `host` share one display selector.
-	it("revives a per-call worker on its recorded pinned base, never the literal id sharing its selector", async () => {
-		discoverAgents();
-		const selector = "openrouter/org/model@host";
-		const [base, literal] = ["org/model", "org/model@host"].map(id =>
-			buildModel({
-				id,
-				name: id,
-				api: "openai-completions",
-				provider: "openrouter",
-				reasoning: false,
-				baseUrl: "https://openrouter.ai/api/v1",
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 200000,
-				maxTokens: 8192,
-			}),
-		);
-		const created = stubCreate(options => ({ model: options?.model }));
-		const revive = (extra: InitContract) =>
-			revivePersisted(perCall(selector, Effort.Low, { agent: "task", resolvedModel: selector, ...extra }), {
-				settings: Settings.isolated({ modelRoles: { review: selector } }),
-				modelRegistry: stubRegistry([literal, base]),
-			});
-
-		const revived = await revive({
-			perCallModelExact: { provider: "openrouter", id: "org/model", upstream: "host" },
-		});
-		expect(revived.model).toMatchObject({ provider: "openrouter", id: "org/model" });
-		expect(getUpstreamPin(revived.model!)).toBe("host");
-		expect(dispatchCheck(created)(revived.model!)).toBeUndefined();
-		expect(() => dispatchCheck(created)(literal)).toThrow(
-			'Per-call model openrouter/org/model pinned to upstream "host" cannot run as openrouter/org/model@host',
-		);
-
-		// An older file recorded only the display selector, which names both models.
-		created.spy.mockClear();
-		const legacy = revive({});
-		await expect(legacy).rejects.toBeInstanceOf(PerCallModelError);
-		await expect(legacy).rejects.toThrow(
-			`its per-call model ${selector} names both an available model with that literal id and a base model pinned to that upstream`,
-		);
-		expect(created.spy).not.toHaveBeenCalled();
 	});
 
 	it("waits for pending background discovery before looking up a per-call worker's model", async () => {
@@ -976,54 +927,6 @@ describe("persisted subagent revival", () => {
 		expect(() => direct(parentModel)).toThrow(/not approved/);
 	});
 
-	it("refuses a cold-revived per-call worker switched to another approved model before that model runs", async () => {
-		discoverAgents();
-		const cwd = makeTempDir();
-		const sourceId = "persisted-revive-per-call-switch";
-		registerMockApi(sourceId);
-		const authStorage = await AuthStorage.create(":memory:");
-		cleanups.push(() => {
-			unregisterCustomApis(sourceId);
-			authStorage.close();
-		});
-		authStorage.keys.setRuntime("mock", "test-key");
-		const model = createMockModel({ id: "requested-only", handler: () => ({ content: ["Requested answer."] }) });
-		const other = createMockModel({ id: "approved-other", handler: () => ({ content: ["Other answer."] }) });
-		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
-		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model, other]);
-		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, other]);
-		const identity = `mock/${model.id}`;
-		const ref = registerAgent(
-			"persisted-restricted",
-			createRef(
-				await createPersistedSession(
-					cwd,
-					perCall(identity, Effort.Low, { agent: "task", resolvedModel: identity }),
-				),
-			),
-		);
-		// Both models are granted: the switch target is a configured role model.
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			modelRoles: { review: identity, slow: `mock/${other.id}` },
-		});
-		const reviver = await reviverFor(cwd, ref, { settings, authStorage, modelRegistry });
-		const session = localSession(await reviver(ref));
-		cleanups.unshift(() => session.dispose());
-		expect(session.model).toBe(model);
-
-		// An in-session switch (extension, hook) moves the revived worker before its next request.
-		await session.setModelTemporary(other);
-		await session.prompt("Answer the question.").catch(() => {});
-
-		expect(other.calls).toHaveLength(0);
-		expect(model.calls).toHaveLength(0);
-		expect(JSON.stringify(session.getLastAssistantMessage())).toContain(
-			`Per-call model ${identity} cannot run as mock/${other.id}: a per-call subagent runs on its requested model only. Call list_models for the models you may pass as \`model\`; do not substitute another model.`,
-		);
-	});
-
 	it("restores the persisted per-agent advisor opt-in on cold revival", async () => {
 		const created = stubCreate();
 		const advisorSettings = async (advisor?: string) => {
@@ -1121,6 +1024,18 @@ describe("persisted subagent revival", () => {
 		expect(resolveThresholdTokens(200_000, revivedCompaction)).toBe(144_000);
 		expect(shouldCompact(130_000, 200_000, revivedCompaction)).toBe(false);
 		expect(shouldCompact(144_001, 200_000, revivedCompaction)).toBe(true);
+	});
+
+	it("follows its agent's current Spotlight entry, as a resumed session follows the experiment switch", async () => {
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"task.agentSpotlightOverrides": { reviewer: false },
+		});
+		const created = stubCreate();
+		await revivePersisted({ agent: "reviewer" }, { settings });
+		expect(spotlightAllowed(revivedSettings(created))).toBe(false);
+		await revivePersisted({ agent: "worker" }, { settings });
+		expect(spotlightAllowed(revivedSettings(created))).toBe(true);
 	});
 
 	it("caps a revived subagent's cache warming at streaming, like a fresh spawn, so it never warms once settled", async () => {

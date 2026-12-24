@@ -9,13 +9,13 @@ import type {
 	ImageContent,
 	Message,
 	MessageAttribution,
+	ModelDoses,
 	ServiceTierByFamily,
 	StopReason,
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
-import type { ExactModelIdentity } from "../config/model-resolver";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -346,7 +346,7 @@ export interface ModelChangeEntry extends SessionEntryBase {
 export type SamplingParameter = "temperature" | "topP" | "topK";
 
 /** A snapshot of session sampling overrides; omitted parameters inherit settings. */
-export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>> & { doses?: ModelDoses }>;
 
 /** Session-wide sampling state, recorded without moving the conversation leaf. */
 export interface SamplingChangeEntry extends SessionEntryBase {
@@ -488,13 +488,8 @@ export interface PersistedSessionInit {
 	resolvedModel?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
 	perCallModel?: boolean;
-	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; display, and revival of older files. */
+	/** Exact canonical provider/id[@upstream] identity, without a thinking suffix; required for per-call revival. */
 	perCallModelIdentity?: string;
-	/**
-	 * Provider, literal id, and upstream pin of the per-call model, kept apart: `perCallModelIdentity` cannot tell a
-	 * literal `org/model@host` id from `org/model` pinned to `host`. Per-call revival restores this exactly; absent on older files.
-	 */
-	perCallModelExact?: ExactModelIdentity;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
 	/**

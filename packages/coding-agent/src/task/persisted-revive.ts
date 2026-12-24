@@ -8,15 +8,10 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelFitsTaskEffortCeiling, capEffortCeilingAtParent } from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
 import {
-	describeExactModelIdentity,
-	type ExactModelIdentity,
-	exactModelIdentityOf,
+	formatModelStringWithRouting,
 	getModelMatchPreferences,
-	isAmbiguousModelIdentity,
-	modelHasExactIdentity,
 	resolveAgentAdvisorRolePattern,
 	resolveExactModelIdentity,
-	resolveModelByExactIdentity,
 } from "../config/model-resolver";
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
@@ -44,7 +39,7 @@ import { extractSessionInit, hasConversationalHistory, SessionManager } from "..
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
-	assertPerCallDispatchIdentity,
+	agentSpotlightSettings,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -319,34 +314,21 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
 	let perCallModel: Model | undefined;
-	/** Provider, literal id, and upstream pin the revived per-call worker must keep. */
-	let perCallIdentity: ExactModelIdentity | undefined;
 	let assertApprovedModel: ((model: Model) => void) | undefined;
 	if (init.perCallModel) {
 		try {
-			const exact = init.perCallModelExact;
-			const saved = exact ? describeExactModelIdentity(exact) : init.perCallModelIdentity;
-			if (!saved || init.perCallThinkingLevel === undefined) {
+			if (!init.perCallModelIdentity || init.perCallThinkingLevel === undefined) {
 				throw new PerCallModelError(
 					`Cannot revive subagent "${ref.id}": its per-call model identity and thinking level were not recorded separately, so they cannot be restored exactly. The agent was not revived.`,
 				);
 			}
 			await spec.modelRegistry.awaitBackgroundRefresh();
-			// Older files hold only the display identity, which cannot tell a literal `org/model@host` id from `org/model` pinned to `host`.
-			if (!exact && isAmbiguousModelIdentity(saved, spec.modelRegistry)) {
-				throw new PerCallModelError(
-					`Cannot revive subagent "${ref.id}": its per-call model ${saved} names both an available model with that literal id and a base model pinned to that upstream, and this older session did not record which one it ran on, so it cannot be restored exactly. The agent was not revived.`,
-				);
-			}
-			perCallModel = exact
-				? resolveModelByExactIdentity(exact, spec.modelRegistry)
-				: resolveExactModelIdentity(saved, spec.modelRegistry);
+			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, spec.modelRegistry);
 			if (!perCallModel) {
 				throw new PerCallModelError(
-					`Cannot revive subagent "${ref.id}": its per-call model ${saved} is no longer available. A per-call worker revives only on its exact saved model.`,
+					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 				);
 			}
-			perCallIdentity = exactModelIdentityOf(perCallModel);
 			// File definitions follow the live parent's discovery scope; a missing parent
 			// can use current root file discovery, never unrelated root-local pseudonyms.
 			const discoverySession = parentSession ?? spec.root;
@@ -441,6 +423,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 		...cacheRetentionSettings(init.cacheRetention),
+		// Like the experiment switch itself, read live: a resumed session follows the current settings.
+		...agentSpotlightSettings(spec.settings, init.agent),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
@@ -537,7 +521,6 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
 							assertApprovedModel(model);
-							assertPerCallDispatchIdentity(model, perCallIdentity);
 							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
 						},
 					}
@@ -573,8 +556,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						// Own discovery only runs when both mcpManager and mcpServers are unset (sdk.ts: ownsMCPDiscovery);
+						// keeping enableMCP enabled lets the session expose the reused process manager to mcp:// and skill://.
+						enableMCP: mcpServers?.length !== 0,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
@@ -587,14 +571,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		throw error;
 	}
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.
-	if (perCallIdentity) {
+	if (init.perCallModel) {
 		try {
-			if (!session.model || !modelHasExactIdentity(session.model, perCallIdentity)) {
-				const found = session.model
-					? ` (resolution found ${describeExactModelIdentity(exactModelIdentityOf(session.model))})`
-					: "";
+			const saved = init.perCallModelIdentity!;
+			const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
+			if (identity !== saved) {
 				throw new PerCallModelError(
-					`Cannot revive subagent "${ref.id}": its per-call model ${describeExactModelIdentity(perCallIdentity)} is no longer available${found}. A per-call worker revives only on its exact saved model.`,
+					`Cannot revive subagent "${ref.id}": its per-call model ${saved} is no longer available${identity ? ` (resolution found ${identity})` : ""}. A per-call worker revives only on its exact saved model.`,
 				);
 			}
 			// An explicit unset selector must not inherit a new default while reviving.

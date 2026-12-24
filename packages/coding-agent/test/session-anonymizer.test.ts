@@ -229,7 +229,6 @@ describe("SessionAnonymizer", () => {
 				type: "session_init",
 				perCallModel: true,
 				perCallModelIdentity: "openrouter/anthropic/claude-sonnet-4-5@anthropic",
-				perCallModelExact: { provider: "openrouter", id: "anthropic/claude-sonnet-4-5", upstream: "anthropic" },
 				perCallThinkingLevel,
 			};
 			expect(anonymizer.entry(metadata)).toEqual(metadata);
