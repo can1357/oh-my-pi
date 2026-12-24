@@ -20,7 +20,6 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
-import { isHiddenAssistantAttempt } from "./messages";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -141,10 +140,12 @@ function forEachAdditionalUsage(
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const message = entry.message;
-		if (!message.usage || !isHiddenAssistantAttempt(message)) continue;
+		// Count a failure as soon as it leaves the active messages. Waiting for
+		// `retryRecovery` would dip the total mid-retry and charge goals twice.
+		if (!message.usage || (message.stopReason !== "error" && !message.retryRecovery)) continue;
 
 		// An attempt may still be live until retry or context rebuild. Index
-		// these only when the journal actually contains a hidden attempt.
+		// these only when the journal actually contains a failed attempt.
 		if (!liveErrors) {
 			liveErrors = new Map();
 			for (const live of activeMessages) {

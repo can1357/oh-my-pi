@@ -29,7 +29,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
-	isHiddenAssistantAttempt,
+	isEmptyErrorTurn,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -666,7 +666,13 @@ export function buildBranchContext(
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
-			if (!options?.transcript && entry.message.role === "assistant" && isHiddenAssistantAttempt(entry.message)) {
+			if (
+				!options?.transcript &&
+				entry.message.role === "assistant" &&
+				(entry.message.retryRecovery ||
+					isEmptyErrorTurn(entry.message) ||
+					(entry.message.stopReason === "error" && entry.message.errorRequiresCompaction === true))
+			) {
 				return;
 			}
 			pushMessage(entry.message);

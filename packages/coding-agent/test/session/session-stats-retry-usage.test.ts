@@ -57,6 +57,39 @@ describe("session stats auto-retry usage", () => {
 		});
 	});
 
+	it.each([
+		["empty", []],
+		["thinking-only", [{ type: "thinking" as const, thinking: "considering the request" }]],
+	])("charges a retried %s failure to the goal budget once", async (_kind, content) => {
+		let requests = 0;
+		const { session } = createTestSession({
+			settings: {
+				"retry.enabled": true,
+				"retry.baseDelayMs": 0,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			mock: {
+				handler: () => {
+					requests++;
+					return requests === 1
+						? { content, stopReason: "error", errorMessage: "503 Service Unavailable", usage: usage(100, 10) }
+						: { content: ["recovered"], usage: usage(200, 20) };
+				},
+			},
+		});
+		await session.goalRuntime.createGoal({ objective: "test goal" });
+
+		await session.prompt("hi");
+		await session.waitForIdle();
+
+		expect(requests).toBe(2);
+		expect(session.getSessionStats().tokens.total).toBe(330);
+		// Goal budgets charge input and output, not cache reads.
+		expect(session.getGoalModeState()?.goal.tokensUsed).toBe(300);
+	});
+
 	it.each(["live", "resumed"])("counts billed errors once in session and goal totals when %s", phase => {
 		const sessionManager = SessionManager.inMemory();
 		const failure = assistantMessage([], {
