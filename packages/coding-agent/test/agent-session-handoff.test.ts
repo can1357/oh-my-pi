@@ -20,6 +20,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { DEFAULT_COMPACTION_METHOD_ORDER } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../src/session/compaction/labels";
 import {
 	cfgCompactionEnabled,
@@ -667,15 +668,7 @@ describe("AgentSession handoff", () => {
 
 		session.setAutoCompactionEnabled(true);
 
-		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual([
-			"remote",
-			"snapcompact",
-			"handoff",
-			"spotlight",
-			"shake",
-			"smolscan",
-			"soft",
-		]);
+		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual(DEFAULT_COMPACTION_METHOD_ORDER);
 		expect(session.autoCompactionEnabled).toBe(true);
 	});
 

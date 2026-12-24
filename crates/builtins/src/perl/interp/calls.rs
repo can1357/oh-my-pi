@@ -883,7 +883,7 @@ impl Interp<'_> {
 						let propagated = if let Some(pkg) = r.blessed()
 							&& let Some(method) = self.find_method(&pkg, "PROPAGATE") {
 							let loc = self.location();
-							let args = vec![new_sv(prior), new_sv(Value::str(&loc.file)), new_sv(Value::Int(i64::from(loc.line)))];
+							let args = vec![new_sv(prior), new_sv(Value::native(&loc.file)), new_sv(Value::Int(i64::from(loc.line)))];
 							self.with_eval_async(Cx::Scalar, None, false, async move |this| this.call_sub_async(&method, args, Cx::Scalar).await).await?.scalar()
 						} else { prior };
 						return Err(self.die_value(propagated));
@@ -928,21 +928,21 @@ impl Interp<'_> {
 								return Ok(Ret::One(Value::Int(1)));
 							}
 							let name = self.stringify(&v)?;
-							return self.require_file(&name.to_string_lossy(), None).map(Ret::One);
+							return self.require_file(&name.native_lossy(), None).map(Ret::One);
 						}
 					}
 				} else {
 					let topic = self.topic();
 					let v = self.read_sv(&topic)?;
 					let filename = self.stringify(&v)?;
-					return self.require_file(&filename.to_string_lossy(), None).map(Ret::One);
+					return self.require_file(&filename.native_lossy(), None).map(Ret::One);
 				}
 				Value::Int(1)
 			}
 			B::Do => {
 				let v = self.scalar_or_topic(expr).await?;
 				let file = self.stringify(&v)?;
-				return self.do_file(&file.to_string_lossy(), cx);
+				return self.do_file(&file.native_lossy(), cx);
 			}
 			B::Caller => {
 				let level = if let Some(e) = expr { self.eval_scalar_async(e).await?.to_i64() } else { 0 };
@@ -1004,7 +1004,7 @@ impl Interp<'_> {
 			else { self.frames.iter().rev().nth(level).map(|f| f.snapshot(false)) };
 		let Some(frame) = frame else { return Ok(Ret::no_value(cx)); };
 		if cx != Cx::List { return Ok(Ret::One(Value::str(&frame.package))); }
-		let mut out = vec![Value::str(&frame.package), Value::str(&frame.file), Value::Int(i64::from(frame.line))];
+		let mut out = vec![Value::str(&frame.package), Value::native(&frame.file), Value::Int(i64::from(frame.line))];
 		if explicit {
 			if self.package.as_ref() == "DB" && let Some(args) = frame.args { self.av("DB::args").replace_elems(aliases(args)); }
 			let hint_bits = self.frames.iter().rev().nth(level).map_or(0, |frame| frame.env.hints.bitmask(frame.outer));
