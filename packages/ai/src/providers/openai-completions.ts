@@ -2203,11 +2203,14 @@ function createRequestSetup(
 		// headers. Kept here (not in the shared helper) because it is
 		// provider-specific request setup.
 		// ClinePass sends the mirrored Cline CLI identity; documented in wire/cline-pass.ts.
+		// Kilo Gateway uses x-kilo-session to derive sticky upstream routing (prompt_cache_key / sessionAffinity).
 		prependHeaders: isKimiCodeEndpoint(model)
 			? getKimiCommonHeaders
 			: model.provider === "cline-pass"
 				? () => clinePassClientHeaders(promptCacheSessionId)
-				: undefined,
+				: model.provider === "kilo" && (promptCacheSessionId ?? sessionId)
+					? () => ({ "x-kilo-session": (promptCacheSessionId ?? sessionId)! })
+					: undefined,
 		alibabaCodingPlanAuth: true,
 		azureChatCompletions: { apiVersion, deploymentName },
 	});
