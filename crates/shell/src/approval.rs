@@ -1238,7 +1238,8 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 }
 
 /// Classifies a command starting with `cd <path> &&` using the native shell
-/// parser so working-directory hoisting preserves list and background semantics.
+/// parser so working-directory hoisting preserves list and background
+/// semantics.
 #[must_use]
 pub fn classify_leading_cd_hoist(command: &str, dialect: ApprovalDialect) -> LeadingCdHoist {
 	let Ok(program) = parse_all(command.as_bytes(), dialect_features(dialect)) else {

@@ -198,6 +198,22 @@ pub fn get_windows_short_path(path: String) -> String {
 	}
 }
 
+/// The path under the system temp directory that the POSIX alias `/tmp/x`
+/// names, as the shell resolves it; `null` for any other path or off Windows.
+#[napi]
+#[allow(clippy::missing_const_for_fn, reason = "windows branch calls non-const path helpers")]
+pub fn msys_tmp_alias(path: String) -> Option<String> {
+	#[cfg(windows)]
+	{
+		omp_vfs::msys::tmp_alias(path.as_bytes()).map(|temp| temp.to_string_lossy().into_owned())
+	}
+	#[cfg(not(windows))]
+	{
+		drop(path);
+		None
+	}
+}
+
 /// The commands the embedded shell adds to bash's own builtins, sorted.
 ///
 /// For a session started with `sessionEnv` over this process's environment,
@@ -321,7 +337,8 @@ pub fn analyze_bash_approval(
 }
 
 /// Classifies a command starting with `cd <path> &&` using the native shell
-/// parser so working-directory hoisting preserves list and background semantics.
+/// parser so working-directory hoisting preserves list and background
+/// semantics.
 #[napi(ts_return_type = "'and-chain' | 'list' | 'do-not-hoist'")]
 pub fn classify_leading_cd_hoist(
 	command: String,
@@ -1126,7 +1143,8 @@ impl Shell {
 
 	/// Whether hoisting a leading `cd <target>` matches this shell's current
 	/// state (`OLDPWD`/`PWD` writable, `cd` not shadowed or disabled, and no
-	/// `CDPATH` lookup for a relative target). Never blocks on a running command.
+	/// `CDPATH` lookup for a relative target). Never blocks on a running
+	/// command.
 	#[napi]
 	pub fn can_hoist_cd(&self, target: String) -> bool {
 		self.inner.can_hoist_cd(&target)

@@ -17,6 +17,7 @@ import type {
 	TSchema,
 } from "@oh-my-pi/pi-ai";
 import { type KeyId } from "../../config/keybindings/key-id";
+import { isRuleDirective } from "@oh-my-pi/pi-catalog/compat/axes";
 import { hasFsCode, isEacces, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type ExtensionModule, extensionModuleCapability } from "../../capability/extension-module";
 import { type Hook, hookCapability } from "../../capability/hook";
@@ -481,6 +482,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	unregisterProvider(name: string): void {
 		this.runtime.unregisterProvider(name, this.extension.path);
 	}
+
+	supportsCatalogRule(name: string): boolean {
+		return isRuleDirective(name);
+	}
 }
 
 /**
@@ -704,17 +709,27 @@ export interface PackageExtensionModule {
  * path entries, in load order. Configured directories expand through their
  * manifest, index, or one-level scan.
  *
- * @throws When a configured path exists but cannot be stat'ed (anything but ENOENT).
+ * @throws When a configured path exists but cannot be stat'ed (anything but ENOENT) or its directory cannot be
+ * resolved, or an installed plugin's manifest is malformed, unless `skipInvalid` is set: then the path or the
+ * plugin is skipped with a warning.
  */
 export async function listPackageExtensionModules(
 	configuredPaths: readonly string[],
 	cwd: string,
-	options: { plugins: boolean; configuredLevel?: "user" | "project" },
+	options: { plugins: boolean; configuredLevel?: "user" | "project"; skipInvalid?: boolean },
 ): Promise<PackageExtensionModule[]> {
 	const modules: PackageExtensionModule[] = [];
 	if (options.plugins) {
-		for (const plugin of await getEnabledPlugins(cwd)) {
-			for (const entry of resolvePluginExtensionPaths(plugin)) {
+		for (const plugin of await getEnabledPlugins(cwd, { skipInvalid: options.skipInvalid })) {
+			let entries: string[];
+			try {
+				entries = resolvePluginExtensionPaths(plugin);
+			} catch (err) {
+				if (!options.skipInvalid) throw err;
+				logger.warn("Skipping plugin with an invalid manifest", { path: plugin.path, error: String(err) });
+				continue;
+			}
+			for (const entry of entries) {
 				modules.push({ path: entry, level: plugin.scope, toggleable: true });
 			}
 		}
@@ -724,15 +739,17 @@ export async function listPackageExtensionModules(
 	for (const configuredPath of configuredPaths) {
 		const resolved = resolvePath(configuredPath, cwd);
 
-		let stat: fs1.Stats | null = null;
+		let directoryFiles: string[] | null;
 		try {
-			stat = await fs.stat(resolved);
+			directoryFiles = await listConfiguredDirectory(resolved);
 		} catch (err) {
-			if (!isEnoent(err)) throw err;
+			if (!options.skipInvalid) throw err;
+			logger.warn("Skipping unreadable extension path", { path: resolved, error: String(err) });
+			continue;
 		}
 
-		if (stat?.isDirectory()) {
-			for (const entry of resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS).files) {
+		if (directoryFiles) {
+			for (const entry of directoryFiles) {
 				modules.push({ path: entry, level, toggleable: true });
 			}
 			continue;
@@ -741,6 +758,18 @@ export async function listPackageExtensionModules(
 		modules.push({ path: resolved, level, toggleable: false });
 	}
 	return modules;
+}
+
+/** Entry files of a configured directory; null for a file or a missing path, which load as given. */
+async function listConfiguredDirectory(resolved: string): Promise<string[] | null> {
+	let stat: fs1.Stats;
+	try {
+		stat = await fs.stat(resolved);
+	} catch (err) {
+		if (isEnoent(err)) return null;
+		throw err;
+	}
+	return stat.isDirectory() ? resolveExtensionDirectory(resolved, CONFIGURED_EXTENSION_DIRECTORY_OPTIONS).files : null;
 }
 
 /**
@@ -758,6 +787,8 @@ export interface DiscoverExtensionPathOptions {
 	ambient?: boolean;
 	/** Include ambient hook factories. Disable for read-only catalog commands. */
 	includeAmbientHooks?: boolean;
+	/** Warn and skip an unreadable configured path or a malformed plugin manifest instead of throwing. */
+	skipInvalid?: boolean;
 }
 
 export async function discoverExtensionPaths(
@@ -824,13 +855,25 @@ export async function discoverExtensionPaths(
 		}
 	} else {
 		for (const configuredPath of configuredPaths) {
-			await addPaths(await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd)));
+			const root = resolvePath(configuredPath, cwd);
+			let hooks: string[];
+			try {
+				hooks = await discoverHooksInPackageRoot(root);
+			} catch (err) {
+				if (!options.skipInvalid) throw err;
+				logger.warn("Skipping unreadable extension hooks", { path: root, error: String(err) });
+				continue;
+			}
+			await addPaths(hooks);
 		}
 	}
 
 	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
 	// paths. Configured file paths bypass the disabled-name filter.
-	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
+	for (const module of await listPackageExtensionModules(configuredPaths, cwd, {
+		plugins: ambient,
+		skipInvalid: options.skipInvalid,
+	})) {
 		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
 		await addPath(module.path);
 	}

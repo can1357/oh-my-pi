@@ -41,9 +41,13 @@ import "../../ui/styles/apps/screen/look";
 import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/btw-inject";
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
-import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	type AgentViewSessionManager,
+	localObfuscator,
+} from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
-import { cfgBtwInject } from "../settings";
+import { cfgBtwInject, cfgSteeringTarget } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
@@ -82,24 +86,36 @@ export interface BtwSpanMessage {
 	aside?: BtwAsideView;
 }
 
+/** Completed main turns after an aside settles before it counts as stale in a long run. */
+export const ASIDE_STALE_TURNS = 4;
+
+/** Minimum reading grace (ms) after an aside settles before staleness can park it. */
+export const ASIDE_STALE_MS = 2 * 60_000;
+
 /** What a span message's card shows of its turn. */
 type BtwAsideTurn = Pick<BtwHistoryTurn, "question" | "answer" | "status" | "error">;
 
+/** Shared fold state of a side-answer transcript entry (mid-turn aside or Tern `/btw` note). */
+interface FoldableSideEntry {
+	/** Folded to a single line. */
+	readonly folded: Signal<boolean>;
+	/** The user explicitly reopened this entry: auto-collapse leaves it open. */
+	userExpanded?: boolean;
+	/** Its transcript block once placed. */
+	block?: TranscriptBlock;
+}
+
 /** A span message's transcript card: what it shows, read live. */
-interface BtwAsideView {
+interface BtwAsideView extends FoldableSideEntry {
 	readonly turn: Signal<BtwAsideTurn>;
 	readonly delivery: Signal<BtwAsideDelivery | undefined>;
 	readonly handBack: Signal<BtwAsideHandBack | undefined>;
-	/** Minimized to one line (plus the request main got). */
-	readonly folded: Signal<boolean>;
-	/** The user folded or opened it: it no longer folds on its own. */
-	userFolded?: boolean;
-	/** Its transcript block once placed; undefined while it is held at the transcript's end. */
-	block?: TranscriptBlock;
+	/** Timestamp when the turn settled (left `running`), used for long-run staleness. */
+	settledAt?: number;
+	/** Completed main turns observed after `settledAt` while this card remained held. */
+	mainTurnsSinceSettled: number;
 	/** The transcript's last block when the message was sent (none: an empty transcript): placed right after it. */
 	readonly anchor: TranscriptBlock | undefined;
-	/** The `btw → main` message its request went to main as, once queued. */
-	injected?: AgentMessage;
 }
 
 /**
@@ -129,12 +145,10 @@ interface BtwSpan {
 }
 
 /** A topic's transcript note (Tern): its signals outlive the block, which a rebuild may drop. */
-interface BtwNoteView {
+interface BtwNoteView extends FoldableSideEntry {
 	readonly record: Signal<BtwHistoryRecord>;
-	readonly folded: Signal<boolean>;
 	/** Bumped when the host's answers (menu, inject states) changed. */
 	readonly revision: Signal<number>;
-	block: TranscriptBlock | undefined;
 }
 
 function assistantMessageWithReplyText(assistantMessage: AssistantMessage, replyText: string): AssistantMessage {
@@ -183,6 +197,8 @@ export class BtwController {
 	#storePromise: Promise<BtwHistoryStore> | undefined;
 	/** {@link #viewStoreKey} of the view whose store is open (or opening). */
 	#storeKey: string | undefined;
+	/** The session whose side questions the open store holds: the names of the secrets its topics mention. */
+	#storeSession: AgentViewSession | undefined;
 	#historyPanel: BtwHistoryModel | undefined;
 	#historyOverlay: OverlayHandle | undefined;
 	/** Tern's transcript notes of the store's topics on the shown branch, by topic id. */
@@ -192,6 +208,8 @@ export class BtwController {
 	readonly #noteHost: BtwNoteHost = {
 		menu: (record, folded) => this.#noteMenu(record, folded),
 		injectState: (record, turnIndex) => this.#noteInjectState(record, turnIndex),
+		canInject: record => this.#canSend(record),
+		injectKey: () => actionKey("app.btw.inject", this.ctx.keybindings),
 		canSteer: record => this.#canSteer(record),
 		run: (record, action) => this.#runNoteAction(record, action),
 	};
@@ -221,12 +239,21 @@ export class BtwController {
 	readonly #latestEntry = signal<BtwAsideView | BtwNoteView | undefined>(undefined);
 	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
 	readonly #asideBlocks = new WeakSet<TranscriptBlock>();
+	/** Cards whose request waits in main's queue, each with the session it waits in and how to stop watching it. */
+	readonly #deliveries = new Map<BtwAsideView, { readonly sessionId: string; readonly stop: () => void }>();
 
-	constructor(private readonly ctx: InteractiveModeContext) {}
+	constructor(
+		private readonly ctx: InteractiveModeContext,
+		private readonly now: () => number = Date.now,
+	) {}
 
 	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
+	get #viewSession(): AgentViewSession {
+		return this.ctx.focusedAgentId ? this.ctx.viewSession : this.ctx.session;
+	}
+
 	get #sessionManager(): AgentViewSessionManager {
 		return this.ctx.focusedAgentId ? this.ctx.viewSession.sessionManager : this.ctx.sessionManager;
 	}
@@ -406,7 +433,8 @@ export class BtwController {
 
 	canInject(): boolean {
 		const request = this.#activeRequest;
-		return this.#visible && request !== undefined && this.#isActiveRequest(request) && this.#canSend(request.record);
+		if (!request || !this.#isActiveRequest(request) || !this.#canSend(request.record)) return false;
+		return this.#visible || (this.ctx.shell.native() && this.#notes.has(request.record.id));
 	}
 
 	handleInject(): boolean {
@@ -469,7 +497,7 @@ export class BtwController {
 			};
 		}
 		const span = this.#span;
-		// A newer message minimizes the answers before it; one still streaming stays open to be read.
+		// A newer message folds the answers before it; one still streaming stays open to be read.
 		for (const view of span.asides) if (view.turn.peek().status !== "running") this.#autoFoldAside(view);
 		message.aside = this.#presentAside(message);
 		span.asides.push(message.aside);
@@ -485,7 +513,7 @@ export class BtwController {
 			return false;
 		}
 		// Messages queued while this one tried to start follow it to main, in order.
-		void this.#sendAllToMain([message, ...span.queue.splice(0)]);
+		void this.#handToMain([message, ...span.queue.splice(0)]);
 		return true;
 	}
 
@@ -496,6 +524,7 @@ export class BtwController {
 	 * already went keeps answering. The next run's messages open a new topic.
 	 */
 	endWorkingSpan(outcome: "finished" | "stopped"): void {
+		if (outcome === "finished") this.#autoFoldNotes();
 		const span = this.#span;
 		if (!span) return;
 		this.#span = undefined;
@@ -503,24 +532,52 @@ export class BtwController {
 	}
 
 	/**
+	 * Folds and parks a settled held aside at its query anchor so interactive prompts (`ask`, `approval`) or
+	 * main's reply own the bottom of the viewport.
+	 */
+	retireHeldAside(): void {
+		const view = this.#heldAside;
+		if (!view || view.turn.peek().status === "running") return;
+		this.#autoFoldAside(view);
+		this.#placeHeldAside();
+	}
+
+	/**
+	 * Main finished a turn (`turn_end`). A final reply (no tool calls, with visible text) retires a settled held
+	 * aside and folds unfocused settled `/btw` notes right away; a tool turn advances staleness so a long run
+	 * parks an old aside once both enough turns and the reading grace window have passed.
+	 */
+	noteMainTurnEnd(options: {
+		readonly hasToolCalls: boolean;
+		readonly hasText: boolean;
+		readonly aborted?: boolean;
+	}): void {
+		if (options.aborted) return;
+		if (!options.hasToolCalls && options.hasText) {
+			this.retireHeldAside();
+			this.#autoFoldNotes();
+			return;
+		}
+		const view = this.#heldAside;
+		if (!view || view.userExpanded || view.settledAt === undefined) return;
+		if (view.turn.peek().status === "running") return;
+		view.mainTurnsSinceSettled++;
+		if (view.mainTurnsSinceSettled >= ASIDE_STALE_TURNS && this.now() - view.settledAt >= ASIDE_STALE_MS) {
+			this.retireHeldAside();
+		}
+	}
+
+	/**
 	 * Ends `span`: hands back what it has not judged, stops a turn still answering (its request, if any, already
-	 * went), marks a request main never took in (withdrawn by a stop) as back in the editor, and places its held
-	 * card: where its message was sent, or nowhere when main has moved to another session.
+	 * went), and places its held card: where its message was sent, or nowhere when main has moved to another session.
 	 */
 	#closeSpan(span: BtwSpan, outcome: "finished" | "stopped"): void {
 		span.ended = outcome;
+		// Folded before anything below can settle a card.
+		for (const view of span.asides) this.#autoFoldAside(view);
 		this.#handBack(span);
 		const request = this.#activeRequest;
 		if (request?.span === span && isRunning(request.record)) this.handleCancel();
-		if (outcome === "stopped") {
-			const taken = this.ctx.session.messages;
-			for (const view of span.asides) {
-				if (!view.injected || taken.includes(view.injected)) continue;
-				view.delivery.set("failed");
-				view.handBack.set("editor");
-			}
-		}
-		for (const view of span.asides) this.#autoFoldAside(view);
 		if (span.sessionId === this.ctx.sessionManager.getSessionId()) this.#placeHeldAside();
 		else if (this.#heldAside) this.#dropAside(this.#heldAside);
 	}
@@ -533,7 +590,8 @@ export class BtwController {
 	#handBack(span: BtwSpan): void {
 		// `#askInSpan` hands back once `#start` settles, so the message it carries stays first.
 		if (span.starting || !span.ended) return;
-		const pending: BtwSpanMessage[] = [];
+		const to = span.ended === "stopped" ? "editor" : "agent";
+		const pending = span.queue.splice(0);
 		const request = this.#activeRequest;
 		if (
 			request?.span === span &&
@@ -541,27 +599,36 @@ export class BtwController {
 			isRunning(request.record) &&
 			!this.#injects.has(getBtwTurnKey(request.record))
 		) {
-			pending.push(request.spanMessage);
+			// Said on its card before the cancel ends its turn, which may settle the card.
+			if (request.spanMessage.aside) this.#markHandedBack(request.spanMessage.aside, to);
 			this.handleCancel();
+			pending.unshift(request.spanMessage);
 		}
-		pending.push(...span.queue.splice(0));
 		if (pending.length === 0) return;
-		for (const message of pending) {
-			message.aside?.handBack.set(span.ended === "stopped" ? "editor" : "agent");
-			// A queued message never got a turn: its card stops waiting.
-			const aside = message.aside;
-			if (aside && aside.turn.peek().status === "running")
-				aside.turn.set({ ...aside.turn.peek(), status: "cancelled" });
-		}
 		const what = pending.length === 1 ? "your message" : `your ${pending.length} messages`;
-		if (span.ended === "stopped") {
+		if (to === "editor") {
+			for (const { aside } of pending) if (aside) this.#endUnansweredAside(aside, to);
 			// Restored last-first: each goes in front of the draft, so the first sent ends up first.
 			for (const message of pending.toReversed()) this.#restoreDraft(message);
 			this.ctx.showStatus(`The agent stopped: ${what} went back to the editor`, feedback.hint);
 			return;
 		}
 		this.ctx.showStatus(`The agent finished: sent it ${what}`, feedback.receipt);
-		void this.#sendAllToMain(pending);
+		void this.#handToMain(pending);
+	}
+
+	/** Shows on a card where its message went instead of being answered; one sent to main stays live until main takes it. */
+	#markHandedBack(aside: BtwAsideView, to: BtwAsideHandBack): void {
+		aside.handBack.set(to);
+		if (to === "agent") aside.delivery.set("sending");
+	}
+
+	/** {@link #markHandedBack} for a card that may never have got a turn: it stops waiting for one. */
+	#endUnansweredAside(aside: BtwAsideView, to: BtwAsideHandBack): void {
+		this.#markHandedBack(aside, to);
+		const turn = aside.turn.peek();
+		if (turn.status === "running") aside.turn.set({ ...turn, status: "cancelled" });
+		this.#settleAsideOnceFinal(aside);
 	}
 
 	/**
@@ -574,6 +641,7 @@ export class BtwController {
 			delivery: signal<BtwAsideDelivery | undefined>(undefined),
 			handBack: signal<BtwAsideHandBack | undefined>(undefined),
 			folded: signal(false),
+			mainTurnsSinceSettled: 0,
 			anchor: untrack(this.ctx.shell.transcript.blocks).at(-1),
 		};
 		this.#placeHeldAside();
@@ -585,43 +653,88 @@ export class BtwController {
 
 	#asideCard(view: BtwAsideView): JSXNode {
 		return BtwAside({
+			// Asides answer main only, whichever view is on screen.
+			obfuscator: () => localObfuscator(this.ctx.session),
 			turn: view.turn,
 			delivery: view.delivery,
 			handBack: view.handBack,
 			folded: view.folded,
-			foldKey: () => (this.#latestEntry() === view ? actionKey("app.btw.fold", this.ctx.keybindings) : ""),
+			foldKey: () => {
+				if (this.#tabFolds(view)) {
+					const tab = actionKey("tui.input.tab", this.ctx.keybindings);
+					if (tab) return tab;
+				}
+				return this.#latestEntry() === view ? actionKey("app.btw.fold", this.ctx.keybindings) : "";
+			},
 			native: () => this.ctx.shell.native(),
-			toggle: () => this.#toggleAside(view),
+			toggle: () => this.#setEntryFolded(view, !view.folded.peek(), true),
 		});
 	}
 
-	#toggleAside(view: BtwAsideView): void {
-		view.userFolded = true;
-		view.folded.set(!view.folded.peek());
+	/** Applies a fold/expand change to either a mid-turn aside or a `/btw` note. */
+	#setEntryFolded(entry: BtwAsideView | BtwNoteView, fold: boolean, userDriven: boolean): void {
+		entry.folded.set(fold);
+		if (userDriven) entry.userExpanded = !fold;
+		if ("record" in entry) {
+			// A folded note no longer takes the composer's drafts.
+			if (fold && this.#focus.peek() === entry.record.peek().id) this.#focus.set(undefined);
+		} else if (userDriven && fold && entry === this.#heldAside) {
+			this.#placeHeldAside();
+		}
 	}
 
-	/** Minimizes a card unless the user folded or opened it. */
-	#autoFoldAside(view: BtwAsideView): void {
-		if (!view.userFolded) view.folded.set(true);
+	/**
+	 * Folds a side entry unless the user explicitly reopened it, or its rows are in terminal scrollback:
+	 * folding those would redraw the whole history.
+	 */
+	#autoFoldAside(entry: BtwAsideView | BtwNoteView): void {
+		if (entry.userExpanded || (entry.block && this.ctx.shell.transcript.retired(entry.block))) return;
+		this.#setEntryFolded(entry, true, false);
 	}
 
-	/** The fold key: minimizes the newest aside or /btw note on screen, or opens it again. */
+	/** Folds settled, unfocused `/btw` notes unless the user explicitly reopened them. */
+	#autoFoldNotes(): void {
+		const focused = this.#focus.peek();
+		for (const [id, note] of this.#notes) {
+			if (id === focused || note.folded.peek() || isRunning(note.record.peek())) continue;
+			this.#autoFoldAside(note);
+		}
+	}
+
+	/**
+	 * Whether Tab folds `view`: only the open card held above the composer, only while `steeringTarget` is
+	 * `aside`, and only when the composer has no use for Tab but listing files.
+	 */
+	#tabFolds(view: BtwAsideView): boolean {
+		return (
+			view === this.#heldAside &&
+			!view.folded() &&
+			cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+			this.ctx.composer.tabIdle()
+		);
+	}
+
+	/** Tab in the composer: folds the held aside, never opens it; false leaves Tab to the composer. */
+	handleTabKey(): boolean {
+		const view = this.#heldAside;
+		if (!view || !untrack(() => this.#tabFolds(view))) return false;
+		this.#setEntryFolded(view, true, true);
+		return true;
+	}
+
+	/** The fold key: folds the newest aside or /btw note on screen, or opens it again. */
 	handleFoldKey(): boolean {
 		const view = this.#latestEntry.peek();
 		if (view && "record" in view) {
-			const { id } = view.record.peek();
-			if (this.#notes.get(id) === view) {
-				const fold = !view.folded.peek();
-				view.folded.set(fold);
-				// A folded note no longer takes the composer's drafts.
-				if (fold && this.#focus.peek() === id) this.#focus.set(undefined);
+			if (this.#notes.get(view.record.peek().id) === view) {
+				this.#setEntryFolded(view, !view.folded.peek(), true);
 				return true;
 			}
 		} else if (view && this.#cardShown(view)) {
-			this.#toggleAside(view);
+			this.#setEntryFolded(view, !view.folded.peek(), true);
 			return true;
 		}
-		return this.#hint("No aside or /btw answer to minimize");
+		return this.#hint("No aside or /btw answer to fold");
 	}
 
 	/**
@@ -643,6 +756,46 @@ export class BtwController {
 		}
 		view.block = this.ctx.present(() => this.#asideCard(view), { live: true, ...(before ? { before } : {}) });
 		this.#asideBlocks.add(view.block);
+		this.#settleAsideOnceFinal(view);
+	}
+
+	/**
+	 * Watches `aside`'s request in main's queue until main takes it into its transcript, or the user takes it back
+	 * (a stop, or the queue handed back to the composer).
+	 */
+	#watchAsideDelivery(aside: BtwAsideView, message: AgentMessage): void {
+		const { session } = this.ctx;
+		const finish = (taken: boolean): void => {
+			this.#stopWatchingAside(aside);
+			if (!taken) aside.handBack.set("editor");
+			aside.delivery.set(taken ? "sent" : "failed");
+			this.#settleAsideOnceFinal(aside);
+		};
+		const stop = session.subscribe(event => {
+			if (event.type === "message_end" && event.message === message) finish(true);
+			else if (event.type === "queue_update") {
+				// The session can take a message out and put it back in one go: look once it is done.
+				queueMicrotask(() => {
+					if (!this.#deliveries.has(aside) || session.isQueuedMessage(message)) return;
+					// Recorded already: its `message_end` follows.
+					if (!session.messages.includes(message)) finish(false);
+				});
+			}
+		});
+		this.#deliveries.set(aside, { sessionId: this.ctx.sessionManager.getSessionId(), stop });
+	}
+
+	#stopWatchingAside(aside: BtwAsideView): void {
+		this.#deliveries.get(aside)?.stop();
+		this.#deliveries.delete(aside);
+	}
+
+	/** Settles a placed card once its answer and delivery are final, so the terminal may retire it to scrollback. */
+	#settleAsideOnceFinal(view: BtwAsideView): void {
+		const { block } = view;
+		if (!block || block.node.disposed) return;
+		if (view.turn.peek().status === "running" || view.delivery.peek() === "sending") return;
+		this.ctx.shell.transcript.settle(block);
 	}
 
 	/** Whether `view` is on screen: held at the transcript's end, or placed in a block the transcript still shows. */
@@ -654,6 +807,7 @@ export class BtwController {
 
 	/** Takes a card away, held or placed. */
 	#dropAside(view: BtwAsideView): void {
+		this.#stopWatchingAside(view);
 		if (view === this.#heldAside) {
 			this.#heldAside = undefined;
 			this.ctx.shell.dock.slot("btwAside").clear();
@@ -666,8 +820,12 @@ export class BtwController {
 		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, message.images, draft.imageLinks);
 	}
 
-	/** Sends messages to main as the user's own, each once the one before was admitted, so they keep their order. */
-	async #sendAllToMain(messages: readonly BtwSpanMessage[]): Promise<void> {
+	/**
+	 * Sends messages no side turn answers to main as the user's own, each once the one before was admitted, so they
+	 * keep their order.
+	 */
+	async #handToMain(messages: readonly BtwSpanMessage[]): Promise<void> {
+		for (const { aside } of messages) if (aside) this.#endUnansweredAside(aside, "agent");
 		for (const message of messages) await this.#sendVerbatim(message);
 	}
 
@@ -704,7 +862,6 @@ export class BtwController {
 			getBtwLatestTurn(request.record).status === "error" &&
 			!this.#injects.has(getBtwTurnKey(request.record))
 		) {
-			request.spanMessage.aside?.handBack.set("agent");
 			void this.#sendVerbatim(request.spanMessage);
 		}
 		void this.#pumpSpan(span);
@@ -718,61 +875,98 @@ export class BtwController {
 			const next = span.queue.shift();
 			if (!next) return;
 			if (await this.#askInSpan(span, next)) return;
-			next.aside?.handBack.set("agent");
-			if (next.aside) next.aside.turn.set({ ...next.aside.turn.peek(), status: "cancelled" });
-			await this.#sendVerbatim(next);
+			await this.#handToMain([next]);
 		}
 	}
 
 	/**
 	 * Sends the user's own message to main: a steer while it runs, a new turn when idle. Resolves once it was
-	 * admitted or refused, not when a turn it started ends; a refused one goes back to the composer.
+	 * admitted or refused, not when a turn it started ends; a refused one goes back to the composer. Its card
+	 * already says it goes to main ({@link #markHandedBack}).
 	 */
 	async #sendVerbatim(message: BtwSpanMessage): Promise<void> {
+		const { aside } = message;
 		const settled = Promise.withResolvers<void>();
+		const finish = (sent: boolean): void => {
+			if (!sent) {
+				aside?.handBack.set("editor");
+				this.#restoreDraft(message);
+			}
+			if (aside) {
+				aside.delivery.set(sent ? undefined : "failed");
+				this.#settleAsideOnceFinal(aside);
+			}
+			settled.resolve();
+		};
 		void this.#sendToMain(
 			message.draft.text,
 			`verbatim:${Snowflake.next()}`,
 			(sent, reason) => {
-				if (!sent) {
-					message.aside?.handBack.set("editor");
-					this.#restoreDraft(message);
-					this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
-				}
-				settled.resolve();
+				finish(sent);
+				if (!sent) this.#hint(`Message not sent${reason ? `: ${reason}` : ""} · back in the editor`);
 			},
-			() => {
-				this.#restoreDraft(message);
-				settled.resolve();
-			},
+			() => finish(false),
 			{ images: message.images, richText: message.draft.richText },
 		);
 		await settled.promise;
 	}
 
-	/** Steers main with the block a span turn holds, as soon as it closes; a failed send stays ready for the inject key. */
-	async #steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
-		const aside = request.spanMessage?.aside;
+	/**
+	 * Delivers an `<inject>` steer block to the main session (shared by mid-turn asides and `/btw` notes/panels).
+	 * A dropped or refused send rolls back to `"ready"` so the user can retry.
+	 */
+	async #deliverInject(
+		record: BtwHistoryRecord,
+		key: string,
+		text: string,
+		options?: { readonly images?: ImageContent[]; readonly aside?: BtwAsideView; readonly waitKey?: string },
+	): Promise<void> {
+		const aside = options?.aside;
 		this.#injects.set(key, "sending");
 		aside?.delivery.set("sending");
-		this.#injectsChanged(request.record);
+		this.#injectsChanged(record);
 		await this.#sendToMain(
 			text,
-			`held:${key}`,
+			options?.waitKey ?? key,
 			(sent, reason) => {
 				this.#injects.set(key, sent ? "sent" : "ready");
-				aside?.delivery.set(sent ? "sent" : "failed");
-				this.#injectsChanged(request.record);
-				if (!sent) this.#error(`Aside could not steer the agent: ${reason ?? "dropped"}`);
+				// Queued, not taken: the user can still take it back ({@link #watchAsideDelivery} hears which).
+				if (aside && !(sent && this.#deliveries.has(aside))) {
+					this.#stopWatchingAside(aside);
+					aside.delivery.set(sent ? "sent" : "failed");
+					this.#settleAsideOnceFinal(aside);
+				}
+				this.#injectsChanged(record);
+				if (sent) return;
+				if (aside) {
+					this.#error(`Aside could not steer the agent: ${reason ?? "dropped"}`);
+					return;
+				}
+				if (reason) {
+					this.#error(`Cannot inject /btw prompt: ${reason}`);
+					return;
+				}
+				const retry = actionKey("app.btw.inject", this.ctx.keybindings);
+				this.#hint(retry ? `/btw prompt not sent · ${retry} to retry` : "/btw prompt not sent");
 			},
 			() => {
 				this.#injects.set(key, "ready");
-				aside?.delivery.set("failed");
+				if (!aside) return;
+				aside.delivery.set("failed");
+				this.#settleAsideOnceFinal(aside);
 			},
 			undefined,
-			// The question's images reach main with the request they belong to.
-			{ images: request.images, aside },
+			aside ? { images: options?.images, aside } : undefined,
 		);
+	}
+
+	/** Steers main with the block a span turn holds, as soon as it closes; a failed send stays ready for the inject key. */
+	#steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
+		return this.#deliverInject(request.record, key, text, {
+			images: request.images,
+			aside: request.spanMessage?.aside,
+			waitKey: `held:${key}`,
+		});
 	}
 
 	/** Takes back a dropped prompt that was a /btw send in flight, so it can be retried; returns whether it was. */
@@ -791,25 +985,7 @@ export class BtwController {
 	async #inject(record: BtwHistoryRecord): Promise<void> {
 		const text = getBtwRecordInject(record);
 		if (!text) return;
-		const key = getBtwTurnKey(record);
-		const settle = (sent: boolean, reason?: string): void => {
-			this.#injects.set(key, sent ? "sent" : "ready");
-			// Only the turn that was sent: a follow-up may have taken the panel while the send waited.
-			const request = this.#activeRequest;
-			if (request && getBtwTurnKey(request.record) === key) request.panel.setInjected(sent);
-			this.#refreshHistory();
-			const note = this.#notes.get(record.id);
-			if (note) note.revision.set(note.revision.peek() + 1);
-			if (sent) return;
-			if (reason) {
-				this.#error(`Cannot inject /btw prompt: ${reason}`);
-				return;
-			}
-			const retry = actionKey("app.btw.inject", this.ctx.keybindings);
-			this.#hint(retry ? `/btw prompt not sent · ${retry} to retry` : "/btw prompt not sent");
-		};
-		this.#injects.set(key, "sending");
-		await this.#sendToMain(text, key, settle, () => this.#injects.set(key, "ready"));
+		await this.#deliverInject(record, getBtwTurnKey(record), text);
 	}
 
 	/** Whether "Steer with this" may send the topic's conversation now: answered, settled, its latest turn not sent yet. */
@@ -925,7 +1101,7 @@ export class BtwController {
 				const aside = inject?.aside;
 				const message = messages.at(-1);
 				if (!aside || !message) return;
-				aside.injected = message;
+				this.#watchAsideDelivery(aside, message);
 				showInAsideCard(message, () => this.#cardShown(aside));
 			},
 			onPromptAdmitted: () => {
@@ -979,6 +1155,10 @@ export class BtwController {
 
 	async dispose(): Promise<void> {
 		this.#generation++;
+		// Only a session move ends these: the first history open disposes too, with requests still on their way.
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		for (const [view, delivery] of this.#deliveries)
+			if (delivery.sessionId !== sessionId) this.#stopWatchingAside(view);
 		for (const cancel of this.#awaitingExtensions.values()) cancel();
 		this.#awaitingExtensions.clear();
 		this.#transitionCount++;
@@ -986,7 +1166,7 @@ export class BtwController {
 			// Main moved to another session mid-run (no `agent_end`): its span goes back to the composer, its held
 			// card goes away. The first history open disposes too, within the same session: the span stays.
 			const span = this.#span;
-			if (span && span.sessionId !== this.ctx.sessionManager.getSessionId()) {
+			if (span && span.sessionId !== sessionId) {
 				this.#span = undefined;
 				this.#closeSpan(span, "stopped");
 			}
@@ -1003,6 +1183,7 @@ export class BtwController {
 			this.#store = undefined;
 			this.#storePromise = undefined;
 			this.#storeKey = undefined;
+			this.#storeSession = undefined;
 		} finally {
 			this.#transitionCount--;
 		}
@@ -1058,6 +1239,7 @@ export class BtwController {
 			if (this.#viewStoreKey() !== key) throw new Error("The session changed while opening BTW history.");
 			this.#storeKey = key;
 		}
+		this.#storeSession = this.#viewSession;
 		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
 		const pending = this.#storePromise;
 		try {
@@ -1102,7 +1284,7 @@ export class BtwController {
 		const fail = (message: string): false => (spanTurn ? false : this.#error(message));
 		const trimmedQuestion = question.trim();
 		if (this.#busy()) return refuse("A /btw action is in progress. Please wait.");
-		const viewSession = this.ctx.focusedAgentId ? this.ctx.viewSession : this.ctx.session;
+		const viewSession = this.#viewSession;
 		const sessionId = this.#sessionManager.getSessionId();
 		const active = this.#activeRequest;
 		if (active && isRunning(active.record)) {
@@ -1223,6 +1405,8 @@ export class BtwController {
 			return this.#historyPanel;
 		}
 		this.#hideInline();
+		// Fixed here: the sheet keeps its names when the view behind it changes.
+		const session = this.#storeSession;
 		const historySessionId = this.#sessionManager.getSessionId();
 		const [injectKey] = this.ctx.keybindings.keysFor("app.btw.inject");
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
@@ -1230,6 +1414,7 @@ export class BtwController {
 			records: this.#historyRecords(store),
 			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
 			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
+			obfuscator: () => session && localObfuscator(session),
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -1332,6 +1517,7 @@ export class BtwController {
 				question: btwQuestionText(request),
 				images: request.images,
 				showImages: this.#showImages,
+				obfuscator: () => localObfuscator(request.session),
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
@@ -1376,7 +1562,12 @@ export class BtwController {
 		const aside = request.spanMessage?.aside;
 		if (aside) {
 			const { answer, status, error } = getBtwLatestTurn(request.record);
+			if (status !== "running" && aside.settledAt === undefined) aside.settledAt = this.now();
+			// The failed turn's message is about to go to main as sent (`#spanTurnSettled`).
+			if (status === "error" && !this.#injects.has(getBtwTurnKey(request.record)))
+				this.#markHandedBack(aside, "agent");
 			aside.turn.set({ question: aside.turn.peek().question, answer, status, ...(error ? { error } : {}) });
+			this.#settleAsideOnceFinal(aside);
 		}
 	}
 
@@ -1433,19 +1624,21 @@ export class BtwController {
 				),
 				...messages,
 			);
-			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
+			// A span turn's block that never closed mid-stream (the final text differs) still steers main now.
+			// Steer before the turn shows complete, so a placed card stays live while its request is on its way.
 			// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later;
 			// a span turn's block may already be on its way.
 			const key = getBtwTurnKey(request.record);
-			const held = request.injectEnabled && !this.#injects.has(key) ? getBtwRecordInject(request.record) : undefined;
-			// A span turn's block that never closed mid-stream (the final text differs) still steers main now.
+			const held = request.injectEnabled && !this.#injects.has(key) ? getBtwInject(replyText) : undefined;
 			if (held !== undefined && request.span) void this.#steerHeld(request, key, held);
 			else if (held !== undefined) this.#injects.set(key, "ready");
+			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
+			if (held !== undefined && !request.span) this.#injectsChanged(request.record);
 			if (this.#isActiveRequest(request)) {
 				request.panel.setAnswer(replyText);
 				request.panel.markComplete();
-				// Tern: an answer folded away or left only in history says it is ready.
-				if (this.ctx.shell.native() && !this.#historyOverlay) {
+				// Tern: an answer folded away or left only in history says it is ready. An aside shows in its own card.
+				if (this.ctx.shell.native() && !this.#historyOverlay && !request.span) {
 					const note = this.#notes.get(request.record.id);
 					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
 					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
@@ -1496,6 +1689,8 @@ export class BtwController {
 	/** Mounts `note` live (it changes as its topic does) before `before`, else at the transcript's end. */
 	#mountNote(note: BtwNoteView, before?: TranscriptBlock): void {
 		const id = note.record.peek().id;
+		// Fixed here: a note still answering keeps its names when the view changes.
+		const session = this.#storeSession;
 		// The note swaps its face (folded line, open column) inside the block's own stable node.
 		note.block = this.ctx.present(
 			() =>
@@ -1503,9 +1698,11 @@ export class BtwController {
 					record: note.record,
 					showImages: this.#showImages,
 					folded: note.folded,
+					foldKey: () => (this.#latestEntry() === note ? actionKey("app.btw.fold", this.ctx.keybindings) : ""),
 					active: () => this.#focus() === id,
 					revision: note.revision,
 					host: this.#noteHost,
+					obfuscator: () => session && localObfuscator(session),
 				}),
 			{ live: true, ...(before ? { before } : {}) },
 		);
@@ -1531,7 +1728,7 @@ export class BtwController {
 		entries.push(
 			{ id: "btw-history", label: "Open in BTW history", icon: "history" },
 			"-",
-			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Fold to one line" },
+			folded ? { id: "btw-expand", label: "Expand" } : { id: "btw-fold", label: "Fold" },
 		);
 		return entries;
 	}
@@ -1554,14 +1751,18 @@ export class BtwController {
 				if (focused) this.#focus.set(undefined);
 				return;
 			case "btw-expand":
-			case "btw-reply":
-				this.#notes.get(record.id)?.folded.set(false);
+			case "btw-reply": {
+				const note = this.#notes.get(record.id);
+				if (note) this.#setEntryFolded(note, false, true);
 				this.#focus.set(record.id);
 				return;
-			case "btw-fold":
-				this.#notes.get(record.id)?.folded.set(true);
-				if (focused) this.#focus.set(undefined);
+			}
+			case "btw-fold": {
+				const note = this.#notes.get(record.id);
+				if (note) this.#setEntryFolded(note, true, true);
+				else if (focused) this.#focus.set(undefined);
 				return;
+			}
 			case "btw-copy": {
 				const answer = getBtwCopyText(record);
 				if (answer !== undefined) void this.#copyAnswer(answer);
@@ -1598,6 +1799,7 @@ export class BtwController {
 	async placeNotes(): Promise<void> {
 		if (!this.ctx.shell.native()) return;
 		if (this.#store && this.#storeKey === this.#viewStoreKey()) {
+			this.#storeSession = this.#viewSession;
 			this.#placeNotes(this.#store);
 			return;
 		}

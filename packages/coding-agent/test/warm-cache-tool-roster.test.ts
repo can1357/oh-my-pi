@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -241,6 +242,22 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(requestText(harness).match(/Tool availability changed\./g)).toHaveLength(1);
 		},
 	);
+
+	it("does not charge tools twice when a held roster folds before the next request", async () => {
+		const harness = await firstTurn();
+		const { session } = harness;
+		await roster(harness);
+		expect(session.headChangeHeld).toBe(true);
+		setSystemTime(new Date(Date.now() + 60 * 60_000));
+
+		await session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(BOTH);
+		const reply = session.messages.at(-1);
+		if (reply?.role !== "assistant") throw new Error("Expected the second reply");
+		expect(reply.contextSnapshot?.toolSchemaTokens).toBe(session.getContextBreakdown()?.systemToolsTokens);
+		expect(session.getContextUsage()?.tokens).toBe(calculatePromptTokens(reply.usage));
+	});
 
 	it.each(["empty transcript", "uncached reply", "expired cache"] as const)(
 		"folds a roster change at once while the cache is cold (%s)",

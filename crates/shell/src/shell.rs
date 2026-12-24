@@ -553,11 +553,9 @@ impl Shell {
 		) {
 			return false;
 		}
-		let relative = !target.starts_with('/')
-			&& !target.starts_with('.')
-			&& !target.starts_with('~')
-			&& url_root_len(target.as_bytes()).is_none()
-			&& !(cfg!(windows) && Path::new(target).is_absolute());
+		let relative = !(target.starts_with(['/', '.', '~'])
+			|| url_root_len(target.as_bytes()).is_some()
+			|| (cfg!(windows) && Path::new(target).is_absolute()));
 		if relative
 			&& let Some(var) = image.var(b"CDPATH")
 			&& matches!(&var.value, VarValue::Str(value) if !value.is_empty())
