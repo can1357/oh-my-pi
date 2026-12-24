@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `omp usage` dropping the re-login hint for an account whose usage request was rejected (401/403) when a later probe only timed out or failed transiently ([#23723](https://github.com/can1357/oh-my-pi/issues/23723), [#24081](https://github.com/can1357/oh-my-pi/pull/24081) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
