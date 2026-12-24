@@ -141,13 +141,15 @@ function compareUsageRankedCandidateStanding(
 	return 0;
 }
 
-/** Accounts whose saved resets expire within a minute of the first, placed by their most urgent member. */
+/** Accounts whose secondary windows are cut short by saved resets within a minute, placed by their most urgent member. */
 type ResetDeadlineGroup = { firstExpiryMs: number; leader: UsageRankedCandidate<AuthCredential> };
 
 /**
  * Group equally placed accounts whose saved resets expire together. Ranked one by one they
  * would take turns as each is used, and every reset would restore a half-used account. The
  * minute runs from the earliest expiry, so no clock boundary can split near-equal ones.
+ * A reset that cuts only the primary window short forms no group: that window merely breaks
+ * ties between secondary ones, which soon end as the accounts are used.
  */
 function groupByResetDeadline(
 	candidates: readonly UsageRankedCandidate<AuthCredential>[],

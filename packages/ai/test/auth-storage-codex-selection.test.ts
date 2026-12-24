@@ -2192,7 +2192,6 @@ describe("AuthStorage ranking with saved resets", () => {
 	});
 
 	test.each<[string, () => UsageResetCredits]>([
-		["expires after the window ends", () => grant(6 * DAY_MS + HOUR_MS)],
 		["has no expiry", () => grant(undefined)],
 		["has expired", () => grant(-MIN)],
 		["is used up", () => grant(DAY_MS, { remainingCount: 0, status: "redeemed" })],
@@ -2242,9 +2241,11 @@ describe("AuthStorage ranking with saved resets", () => {
 			"acct-saved": [
 				[0.2, 4 * HOUR_MS],
 				[0.5, 2 * DAY_MS],
+				// Outlasts the reset, so the reset still gets spent.
+				[0.1, 6 * DAY_MS],
 			],
 		});
-		bank("acct-saved", grant(5 * DAY_MS));
+		bank("acct-saved", grant(5 * DAY_MS, { clears: [...FULL, "anthropic:7d:fable"] }));
 		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
 		await expectPrefers("acct-saved", ["acct-plain"], ANTHROPIC);
 	});
@@ -2397,6 +2398,21 @@ describe("AuthStorage ranking with saved resets", () => {
 		},
 	);
 
+	// A used-up cap, then the 5h window, end one after the other within the last five minutes. The weekly key governs
+	// before and after, but between the two ends the 5h window is the fullest.
+	test.each<[ResetWindow[], string, string]>([
+		[["weekly"], "acct-plain", "acct-saved"],
+		[["5h", "weekly"], "acct-saved", "acct-plain"],
+	])(
+		"checks every window that ends in the last five minutes: with consent for %p uses %s",
+		async (consent, preferred, other) => {
+			const credits = grant(4 * HOUR_MS + MIN, { clears: [...FULL, "anthropic:7d:fable"] });
+			await claudePair(credits, 0.6, [1, 4 * HOUR_MS - MIN]);
+			authStorage.setAutoSpentResetWindows({ anthropic: consent });
+			await expectPrefers(preferred, [other], ANTHROPIC);
+		},
+	);
+
 	// The reset expires within the current 5h window; a restored cap decides whether that can overtake.
 	test.each([
 		["needs only the weekly key once a restored weekly cap is used up", 1, "acct-saved", "acct-plain"],
@@ -2468,7 +2484,6 @@ describe("AuthStorage ranking with saved resets", () => {
 		});
 
 		test.each<[string, () => UsageResetCredits]>([
-			["expires after the window ends", () => codexGrant(6 * DAY_MS + HOUR_MS)],
 			["has expired", () => codexGrant(-MIN)],
 			["is used up", () => codexGrant(DAY_MS, "redeemed")],
 		])("keeps the ranking when the saved reset %s", async (_case, credits) => {

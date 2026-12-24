@@ -378,11 +378,11 @@ export interface RestoredWindow {
 /**
  * Whether a saved reset will be spent without asking when it is salvaged near its expiry.
  * The salvage planners take the key of the window that is fullest then (`fullest`), so only
- * windows still running then can decide. One may end during the last chance, so consent has
- * to hold from its start to the expiry. A 5h window fills faster than a weekly one: once it
- * is the fullest it stays so, and until then it can still overtake, so both keys must agree.
- * A weekly window that is used up cannot be overtaken, and wins a tie. Unknown usage needs
- * both chat keys, as it does for the planners.
+ * windows still running then can decide. That set changes only when a window ends, so the
+ * consent has to hold up to each end within the last chance and up to the expiry. A 5h window
+ * fills faster than a weekly one: once it is the fullest it stays so, and until then it can
+ * still overtake, so both keys must agree. A weekly window that is used up cannot be
+ * overtaken, and wins a tie. Unknown usage needs both chat keys, as it does for the planners.
  */
 export function isResetSpentWithoutAsking<T extends RestoredWindow>(
 	restored: readonly T[],
@@ -391,10 +391,13 @@ export function isResetSpentWithoutAsking<T extends RestoredWindow>(
 	expiresAtMs: number,
 	nowMs: number,
 ): boolean {
-	return [expiresAtMs - IMMINENT_RESET_EXPIRY_MS, expiresAtMs].every(spentAtMs => {
-		const running = restored.filter(
-			({ limit, window }) => windowEndsAt(limit, nowMs, (window === "5h" ? 5 : 7 * 24) * 3_600_000) >= spentAtMs,
-		);
+	const endsAtMs = restored.map(({ limit, window }) =>
+		windowEndsAt(limit, nowMs, (window === "5h" ? 5 : 7 * 24) * 3_600_000),
+	);
+	const lastChanceMs = Math.max(nowMs, expiresAtMs - IMMINENT_RESET_EXPIRY_MS);
+	const spendableUntilMs = [...endsAtMs.filter(endMs => endMs >= lastChanceMs && endMs < expiresAtMs), expiresAtMs];
+	return spendableUntilMs.every(untilMs => {
+		const running = restored.filter((_, index) => endsAtMs[index]! >= untilMs);
 		if (running.length === 0) return false;
 		const governing = fullest(running);
 		if (governing === undefined) return autoSpent.includes("5h") && autoSpent.includes("weekly");

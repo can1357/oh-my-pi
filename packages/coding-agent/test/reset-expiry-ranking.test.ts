@@ -9,10 +9,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/claude-auto-reset";
 import { planCodexResetRedemptions, resetPlanSettings } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import {
-	cfgAutoSpentResetWindows,
 	cfgClaudeResets,
 	cfgClaudeResetsAutoRedeemWeekly,
 	cfgCodexResets,
+	cfgCodexResetsExpirySalvage,
 	resetWindowModes,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { setInteractiveHost } from "@oh-my-pi/pi-utils";
@@ -192,11 +192,17 @@ describe("saved reset consent in account ranking", () => {
 		expect(await (await pool("anthropic", accounts, consent)).pick()).toBe("plain");
 	});
 
-	it("leaves Codex ranking alone when expiring resets are not salvaged", () => {
-		const consent = { "codexResets.autoRedeem5h": "yes", "codexResets.autoRedeemWeekly": "yes" };
-		expect(cfgAutoSpentResetWindows.get(Settings.isolated(consent))["openai-codex"]).toEqual(["5h", "weekly"]);
-		const exhaustionOnly = Settings.isolated({ ...consent, "codexResets.expirySalvage": false });
-		expect(cfgAutoSpentResetWindows.get(exhaustionOnly)["openai-codex"]).toEqual([]);
+	it("leaves Codex ranking alone when expiring resets are not salvaged", async () => {
+		const accounts = {
+			plain: { used: 0.5, resetsIn: 3 * DAY },
+			saved: { used: 0.3, resetsIn: 6 * DAY, expiresIn: 6 * HOUR },
+		};
+		const { settings, sync, pick } = await pool("openai-codex", accounts, { "codexResets.autoRedeemWeekly": "yes" });
+		expect(await pick()).toBe("saved");
+		cfgCodexResetsExpirySalvage.set(settings, false);
+		await Promise.resolve();
+		await sync.settled();
+		expect(await pick()).toBe("plain");
 	});
 
 	describe.each([
