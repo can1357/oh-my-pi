@@ -6,6 +6,7 @@ import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { getTerminalSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAcpConnection, type AcpSessionFactory } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -49,11 +50,16 @@ afterEach(async () => {
 
 type JsonRpcResponse = { id: number; result?: Record<string, unknown>; error?: { code: number; message: string } };
 
+type RawPeer = {
+	request: (method: string, params: Record<string, unknown>) => Promise<JsonRpcResponse>;
+	close: () => Promise<void>;
+};
+
 /**
  * A raw JSON-RPC peer over newline-delimited JSON, as an external ACP client would speak it.
  * Lines the agent sends without a matching id (notifications, agent-initiated requests) are ignored.
  */
-async function connectRawPeer(sessionFactory: AcpSessionFactory) {
+async function connectRawPeer(sessionFactory: AcpSessionFactory): Promise<RawPeer> {
 	const toAgent = new TransformStream<Uint8Array>();
 	const toClient = new TransformStream<Uint8Array>();
 	const server = createAcpConnection(ndJsonStream(toClient.writable, toAgent.readable), sessionFactory);
@@ -109,7 +115,70 @@ async function prepareAgentDir(): Promise<{ cwd: string }> {
 	return { cwd };
 }
 
+async function listedSessionIds(peer: RawPeer): Promise<string[]> {
+	const listed = await peer.request("session/list", {});
+	expect(listed.error).toBeUndefined();
+	return (listed.result!.sessions as { sessionId: string }[]).map(info => info.sessionId);
+}
+
+/** Opens a session over ACP, then replaces its durable session the way an extension's `ctx.newSession` does. */
+async function openMovedLiveSession(peer: RawPeer, session: AgentSession, cwd: string) {
+	await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+	const created = await peer.request("session/new", { cwd, mcpServers: [] });
+	expect(created.error).toBeUndefined();
+	const handle = created.result?.sessionId as string;
+	await session.sessionManager.appendMessage({ role: "user", content: "before", timestamp: Date.now() } as never);
+	await session.sessionManager.flush();
+	const originalTranscript = session.sessionManager.getSessionFile()!;
+	await session.newSession();
+	await session.sessionManager.appendMessage({ role: "user", content: "after", timestamp: Date.now() } as never);
+	await session.sessionManager.flush();
+	const currentTranscript = session.sessionManager.getSessionFile()!;
+	expect(session.sessionId).not.toBe(handle);
+	expect(fs.existsSync(currentTranscript)).toBe(true);
+	return { handle, durableId: session.sessionId, originalTranscript, currentTranscript };
+}
+
 describe("ACP session/delete (#19864)", () => {
+	it("session/delete of a live session by its durable id closes it before removing its file", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: SessionManager.create(cwd) });
+		const peer = await connectRawPeer(async () => session);
+		try {
+			const moved = await openMovedLiveSession(peer, session, cwd);
+
+			const deleted = await peer.request("session/delete", { sessionId: moved.durableId });
+			expect(deleted.error).toBeUndefined();
+			const afterDelete = await peer.request("session/set_mode", { sessionId: moved.handle, modeId: "default" });
+			expect(afterDelete.error?.code).toBe(-32002);
+			expect(fs.existsSync(moved.currentTranscript)).toBe(false);
+			// Deleting by the durable id does not delete the handle's own session.
+			expect(await listedSessionIds(peer)).toContain(moved.handle);
+		} finally {
+			await peer.close();
+		}
+	});
+
+	it("session/delete of a live moved handle does not bring back its original session", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: SessionManager.create(cwd) });
+		const peer = await connectRawPeer(async () => session);
+		try {
+			const moved = await openMovedLiveSession(peer, session, cwd);
+
+			const deleted = await peer.request("session/delete", { sessionId: moved.handle });
+			expect(deleted.error).toBeUndefined();
+			expect(fs.existsSync(moved.currentTranscript)).toBe(false);
+			expect(fs.existsSync(moved.originalTranscript)).toBe(true);
+			expect(await listedSessionIds(peer)).not.toContain(moved.handle);
+			const again = await peer.request("session/delete", { sessionId: moved.handle });
+			expect(again.error?.code).toBe(-32002);
+			expect(fs.existsSync(moved.originalTranscript)).toBe(true);
+		} finally {
+			await peer.close();
+		}
+	});
+
 	it("session/delete removes the live session's transcript file", async () => {
 		const { cwd } = await prepareAgentDir();
 		const { session } = createTestSession({ sessionManager: "persisted" });
@@ -213,7 +282,6 @@ describe("ACP session/delete (#19864)", () => {
 
 	it("session/delete of a handle an extension moved deletes the session it now maps to", async () => {
 		const { cwd } = await prepareAgentDir();
-		const { session } = createTestSession({ sessionManager: "persisted" });
 		const stale = await SessionManager.create(cwd);
 		await stale.ensureOnDisk();
 		await stale.appendMessage({ role: "user", content: "before", timestamp: Date.now() } as never);
@@ -230,13 +298,53 @@ describe("ACP session/delete (#19864)", () => {
 			path.join(getAgentDir(), "acp-session-handles.json"),
 			JSON.stringify({ [handle]: currentId }),
 		);
-		const peer = await connectRawPeer(async () => session);
+		const peer = await connectRawPeer(
+			async () => createTestSession({ sessionManager: SessionManager.create(cwd) }).session,
+		);
 		try {
 			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
 			const deleted = await peer.request("session/delete", { sessionId: handle });
 			expect(deleted.error).toBeUndefined();
 			expect(fs.existsSync(currentTranscript)).toBe(false);
 			expect(fs.existsSync(staleTranscript)).toBe(true);
+			for (const method of ["session/load", "session/resume", "session/fork"]) {
+				const reopened = await peer.request(method, { sessionId: handle, cwd, mcpServers: [] });
+				expect(reopened.error?.message).toBeDefined();
+			}
+			expect(await listedSessionIds(peer)).not.toContain(handle);
+			const again = await peer.request("session/delete", { sessionId: handle });
+			expect(again.error?.code).toBe(-32002);
+			expect(fs.existsSync(staleTranscript)).toBe(true);
+		} finally {
+			await peer.close();
+		}
+	});
+
+	it("session/delete of a moved handle closes the session it maps to when that is loaded by its own id", async () => {
+		const { cwd } = await prepareAgentDir();
+		const current = await SessionManager.create(cwd);
+		await current.ensureOnDisk();
+		await current.appendMessage({ role: "user", content: "after", timestamp: Date.now() } as never);
+		await current.flush();
+		const currentTranscript = current.getSessionFile()!;
+		const currentId = (current.getHeader() as { id: string }).id;
+		await fs.promises.writeFile(
+			path.join(getAgentDir(), "acp-session-handles.json"),
+			JSON.stringify({ "moved-handle": currentId }),
+		);
+		const peer = await connectRawPeer(
+			async () => createTestSession({ sessionManager: SessionManager.create(cwd) }).session,
+		);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const loaded = await peer.request("session/load", { sessionId: currentId, cwd, mcpServers: [] });
+			expect(loaded.error).toBeUndefined();
+
+			const deleted = await peer.request("session/delete", { sessionId: "moved-handle" });
+			expect(deleted.error).toBeUndefined();
+			const afterDelete = await peer.request("session/set_mode", { sessionId: currentId, modeId: "default" });
+			expect(afterDelete.error?.code).toBe(-32002);
+			expect(fs.existsSync(currentTranscript)).toBe(false);
 		} finally {
 			await peer.close();
 		}
