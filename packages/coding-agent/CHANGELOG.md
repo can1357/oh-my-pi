@@ -4,12 +4,12 @@
 
 ### Added
 
-- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title. The agent gets a `session://` reference it can read, or the original link when the session isn't on this machine.
+- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title. The agent gets a `session://` reference it can read, or the original link when the session isn't on this machine ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Fixed
 
-- `session://<id>?turns=…` mentions show the session's title instead of the start of its id.
-- Word completion no longer continues the label of a chip right before the caret.
+- `session://<id>?turns=…` mentions show the session's title instead of the start of its id ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
+- Word completion no longer continues the label of a chip right before the caret ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.14] - 2026-12-24
 
