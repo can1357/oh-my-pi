@@ -34,6 +34,14 @@ function seedRemoteCompaction(turns: number): SessionManager {
 	let lastId = "";
 	for (let i = 0; i < turns; i++) {
 		sessionManager.appendMessage(userMessage(`${FACT} ${i}: ${filler}`));
+		if (i === 0) {
+			sessionManager.appendMessage({
+				...gptReply("", 100),
+				content: [],
+				stopReason: "error",
+				retryRecovery: { kind: "auto-retry", status: "superseded", attempt: 1, recovery: "plain", note: "retried" },
+			});
+		}
 		lastId = sessionManager.appendMessage(gptReply(`reply ${i}: ${filler}`, 1_000 + i * 400));
 	}
 	const compactionItem = { type: "compaction", encrypted_content: NATIVE_STATE };
@@ -90,6 +98,18 @@ describe("switch after an OpenAI remote compaction", () => {
 		const toGpt = JSON.stringify(mock.calls[1]!.context.messages);
 		expect(countFacts(toGpt)).toBe(0);
 		expect(toGpt).toContain(PLACEHOLDER);
+	});
+
+	it("counts a hidden failed attempt together with the reply that a model switch brings back", async () => {
+		const { session } = startSession(2, { "compaction.enabled": false });
+		// GPT reads the native payload, so only the reply after the compaction is live.
+		expect(session.getSessionStats().tokens.input).toBe(2_000);
+
+		await session.setModel(claude);
+		expect(session.getSessionStats().tokens.input).toBe(100 + 1_000 + 1_400 + 2_000);
+
+		await session.setModel(gpt);
+		expect(session.getSessionStats().tokens.input).toBe(2_000);
 	});
 
 	it("compacts the history before the first request to a target whose window cannot hold it", async () => {

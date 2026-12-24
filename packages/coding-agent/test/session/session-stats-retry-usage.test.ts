@@ -19,7 +19,8 @@ describe("session stats auto-retry usage", () => {
 		["thinking-only", [{ type: "thinking" as const, thinking: "considering the request" }]],
 	])("counts a retried %s failure once in session and goal totals", async (_kind, content) => {
 		let requests = 0;
-		const { session } = createTestSession({
+		const { session, sessionManager } = createTestSession({
+			sessionManager: "persisted",
 			settings: {
 				"retry.enabled": true,
 				"retry.baseDelayMs": 0,
@@ -48,6 +49,12 @@ describe("session stats auto-retry usage", () => {
 		});
 		// Goal budgets charge input and output, not cache reads.
 		expect(session.getGoalModeState()?.goal.tokensUsed).toBe(300);
+
+		await sessionManager.flush();
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const reopened = createTestSession({ sessionManager: await SessionManager.open(file) });
+		expect(reopened.session.getSessionStats()).toMatchObject({ assistantMessages: 1, tokens: { total: 330 } });
 	});
 
 	it.each(["live", "resumed"])("counts billed errors once in session and goal totals when %s", phase => {

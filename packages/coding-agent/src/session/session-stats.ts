@@ -20,7 +20,8 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
-import { getLatestCompactionEntry } from "./session-context";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE, type ProviderRefusalData } from "./provider-refusal";
+import { getLatestCompactionEntry, getReadableCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
@@ -105,14 +106,18 @@ function isUsageWindowBoundary(entry: SessionEntry): boolean {
 	);
 }
 
-/** Reported usage missing from `agent.state.messages` in its transcript window: side requests and failed attempts. */
+/**
+ * Reported usage missing from `agent.state.messages` in the transcript window `model` reads:
+ * side requests, failed attempts and refused turns.
+ */
 function forEachAdditionalUsage(
 	branch: readonly SessionEntry[],
 	activeMessages: readonly AgentMessage[],
+	model: Model | undefined,
 	visit: (usage: Usage) => void,
 ): void {
-	const latestCompaction = getLatestCompactionEntry(branch);
-	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
+	const compaction = getReadableCompactionEntry(branch, model);
+	const compactionIndex = compaction ? branch.lastIndexOf(compaction) : -1;
 	let resetIndex = -1;
 	for (let index = branch.length - 1; index > compactionIndex; index--) {
 		if (branch[index].type === "reset_boundary") {
@@ -123,23 +128,28 @@ function forEachAdditionalUsage(
 	let startIndex = 0;
 	if (resetIndex > compactionIndex) {
 		startIndex = resetIndex + 1;
-	} else if (latestCompaction) {
-		const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
+	} else if (compaction) {
+		const firstKeptIndex = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
 		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
 		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
 	}
-	let live: Set<AgentMessage> | undefined;
+	let live: Set<Usage> | undefined;
 	for (let index = startIndex; index < branch.length; index++) {
 		const entry = branch[index];
+		let usage: Usage | undefined;
 		if (entry.type === "model_usage") {
 			visit(entry.usage);
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			const { usage, stopReason, retryRecovery } = entry.message;
-			if (!usage || (stopReason !== "error" && !retryRecovery)) continue;
-			// Entries hold the live message objects, so a failure counts here once it leaves them.
-			live ??= new Set(activeMessages);
-			if (!live.has(entry.message)) visit(usage);
+			continue;
 		}
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			if (entry.message.stopReason === "error" || entry.message.retryRecovery) usage = entry.message.usage;
+		} else if (entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) {
+			usage = (entry.data as Partial<ProviderRefusalData> | undefined)?.usage;
+		}
+		if (!usage) continue;
+		// Entries share the live messages' usage objects, so an attempt counts here once its message is gone.
+		live ??= new Set(activeMessages.flatMap(message => (message.role === "assistant" ? [message.usage] : [])));
+		if (!live.has(usage)) visit(usage);
 	}
 }
 
@@ -236,7 +246,12 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		forEachAdditionalUsage(this.#host.sessionManager.getBranchView(), this.#host.agent.state.messages, addUsage);
+		forEachAdditionalUsage(
+			this.#host.sessionManager.getBranchView(),
+			this.#host.agent.state.messages,
+			this.#host.model(),
+			addUsage,
+		);
 		return tokens;
 	}
 
@@ -309,7 +324,7 @@ export class SessionStatsTracker {
 				}
 			}
 		}
-		forEachAdditionalUsage(this.#host.sessionManager.getBranchView(), state.messages, addUsage);
+		forEachAdditionalUsage(this.#host.sessionManager.getBranchView(), state.messages, this.#host.model(), addUsage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionManager.getSessionId(),
