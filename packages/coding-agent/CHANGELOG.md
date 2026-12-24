@@ -20,6 +20,7 @@
 ### Fixed
 
 - The leftover-process reminder and session-end cleanup no longer report or kill daemons a tool double-forked, such as `git fsmonitor--daemon` ([#24132](https://github.com/can1357/oh-my-pi/pull/24132) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- List prices that a plan covers are now struck through properly in the model picker, `/models` and model mentions; in Tern the line sat too high and ran over the text after the price.
 - `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
 - Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch, with both the old and new path of a moved file ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight keeps changes under the right file in shortened Git diffs instead of showing a later file's changes under an earlier file's name ([#23432](https://github.com/can1357/oh-my-pi/pull/23432) by [@will-bogusz](https://github.com/will-bogusz))
@@ -73,7 +74,7 @@
 ### Changed
 
 - Reverted the default `steeringTarget` setting to `steer`, so messages sent while the agent works go straight into the running task again; set `steeringTarget: aside` to keep side answers.
-- With `steeringTarget: aside`, messages you send in the first 20 seconds of a run now steer the agent directly, so you can quickly follow up on a prompt; later ones are answered as asides. Change the delay with `aside.armDelayMs` (`0` turns it off).
+- With `steeringTarget: aside`, press Enter twice quickly to send a message straight to the agent instead of having it answered as an aside.
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
 - Automatic compaction now prefers a handoff over snapcompact when server compaction is unavailable. The handoff reuses the warm prompt cache and is prepared in the background, so the session keeps running. To keep the old order, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
