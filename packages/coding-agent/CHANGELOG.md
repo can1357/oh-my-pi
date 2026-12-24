@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `discovery.modelsUrl` and `discovery.includeHidden` for `openai-models-list` providers, so a custom provider can list models from a Codex-style native catalog (`slug` rows) while inference keeps using its `baseUrl`; cross-origin or unparseable `modelsUrl` values omit `Authorization` and provider `headers` ([#20149](https://github.com/can1357/oh-my-pi/pull/20149) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
