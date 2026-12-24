@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { JudgmentCache } from "@oh-my-pi/pi-coding-agent/judgment";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -195,6 +196,41 @@ describe("shared judgment cache", () => {
 			await Bun.sleep(2_500);
 			other.run("COMMIT");
 			expect((await omp.lines()).at(-1)).toBe(JSON.stringify({ done: { type: "noul", noul: 0.9 } }));
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"keeps using the database a relative path named first after the process changes directory",
+		async () => {
+			using temp = TempDir.createSync("omp-judgment-shared-");
+			const [before, after] = [temp.join("before"), temp.join("after")];
+			fs.mkdirSync(before);
+			fs.mkdirSync(after);
+			const omp = spawnOmp(
+				temp,
+				"cache.db",
+				`import { Database } from "bun:sqlite";
+				import { JudgmentCache } from "@oh-my-pi/pi-coding-agent/judgment";
+				process.chdir(${JSON.stringify(before)});
+				const store = JudgmentCache.open("cache.db");
+				store.record(MODEL, store.lookup(MODEL, request), request.questions, billed);
+				store.close();
+				const cache = sharedJudgmentCache();
+				const waiting = await cache.lookup(MODEL, { ...request, state: "waiting" });
+				const other = new Database("cache.db");
+				other.run("BEGIN IMMEDIATE");
+				cache.record(MODEL, waiting, request.questions, billed);
+				process.chdir(${JSON.stringify(after)});
+				let answers = {};
+				// On a loaded machine the thread that answers may need longer to start than one lookup waits.
+				for (let i = 0; i < 3 && !answers.done; i++) ({ answers } = await cache.lookup(MODEL, request));
+				print(JSON.stringify(answers));
+				other.run("COMMIT");
+				await postmortem.quit(0);`,
+			);
+			expect(await omp.lines()).toEqual([JSON.stringify({ done: { type: "noul", noul: 0.9 } })]);
+			expect(fs.readdirSync(after)).toEqual([]);
 		},
 		TEST_TIMEOUT_MS,
 	);

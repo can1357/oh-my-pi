@@ -281,13 +281,14 @@ let shared: JudgmentAnswerCache | null | undefined;
 export function sharedJudgmentCache(): JudgmentAnswerCache | undefined {
 	if (isBunTestRuntime()) return undefined;
 	if (shared === undefined) {
-		const dbPath = getJudgmentCacheDbPath();
-		const maintain = (): void => {
-			pingJudgmentDaemon(path.resolve(dbPath)).catch(error =>
-				logger.debug("judgment cache: maintenance ping failed", { error: String(error) }),
-			);
-		};
 		try {
+			// Resolved once: `/move` changes the process directory, and the client's second worker opens the path later.
+			const dbPath = path.resolve(getJudgmentCacheDbPath());
+			const maintain = (): void => {
+				pingJudgmentDaemon(dbPath).catch(error =>
+					logger.debug("judgment cache: maintenance ping failed", { error: String(error) }),
+				);
+			};
 			let cache: JudgmentCache | JudgmentCacheClient;
 			if (isMainThread()) cache = new JudgmentCacheClient(dbPath, maintain);
 			else {
