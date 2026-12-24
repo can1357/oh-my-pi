@@ -376,6 +376,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			if (stopped) return;
 			stopped = true;
 			watchdog.stop();
+			logger.setBackgroundWrites(false);
 			cancelConfirmation?.();
 			haltRenderer?.();
 		},
@@ -394,11 +395,13 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		if (event.type === "key" || event.type === "paste") early.push(event);
 	});
 	watchdog.start();
+	logger.setBackgroundWrites(true);
 	try {
 		await driver.start();
 	} catch (error) {
 		offEarly();
 		watchdog.stop();
+		logger.setBackgroundWrites(false);
 		assumed?.close();
 		throw error;
 	}
@@ -645,6 +648,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			if (stopped) return driver.stop();
 			stopped = true;
 			watchdog.stop();
+			logger.setBackgroundWrites(false);
 			cancelConfirmation?.();
 			debug?.stop();
 			try {

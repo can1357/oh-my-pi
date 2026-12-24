@@ -4,6 +4,54 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { localDay } from "../dirs";
 
+/**
+ * Longest that blocking flushes wait, in total, for one background write. A
+ * blocked thread cannot see a write fail, so one that has already failed costs a
+ * flush in the same event-loop turn this long too.
+ */
+const BACKGROUND_WAIT_MS = 2_000;
+/** Buffered bytes at which records waiting behind a stuck background write are dropped. */
+const MAX_WAITING_BYTES = 4 * 1024 * 1024;
+/** How long a background write runs before it counts as stuck: a fast burst outruns a healthy disk for a moment. */
+const STUCK_AFTER_MS = 250;
+
+/** The active file's descriptor. */
+interface OpenLogFile {
+	readonly fd: number;
+	/** Background writes that have not reported back. */
+	writes: number;
+	/** The sink is done with it; the last background write closes it. */
+	closing: boolean;
+}
+
+/** A background write that is not known to have finished. */
+interface BackgroundWrite {
+	readonly records: Buffer;
+	/** The file's size before the write. */
+	readonly startSize: number;
+	readonly startedAt: number;
+	/** File size at which `records` were last looked for, in vain. */
+	checkedSize: number;
+	/** When flushes stop waiting for it; set by the first one that waits. */
+	deadline: number | undefined;
+}
+
+/** A record not yet written. */
+interface QueuedRecord {
+	/** Ends in EOL. */
+	readonly text: string;
+	readonly bytes: number;
+	readonly day: string;
+}
+
+function closeQuietly(fd: number): void {
+	try {
+		fs.closeSync(fd);
+	} catch {
+		// Best-effort: the fd may already be invalid after rotation.
+	}
+}
+
 /** Write batching for {@link RotatingFileSink}. */
 export interface RotatingFileBatchOptions {
 	/** Longest a buffered record waits before an unref'd timer writes it. */
@@ -45,11 +93,15 @@ export interface RotatingFileOptions {
  * processes are pruned by name pattern in the logger, not by this sink.
  *
  * With {@link RotatingFileOptions.batch}, records are buffered and written in
- * one `write` per batch. Buffered bytes already count toward the active file's
- * size, and the buffer is written to its file before any rotation, so file
- * selection matches an unbatched sink record for record.
+ * one `write` per batch and file. A record's file is chosen when its batch is
+ * written, in order, so file selection matches an unbatched sink record for record.
+ *
+ * While {@link RotatingFileSink.background} is set, batches are written off the
+ * calling thread, one at a time.
  */
 export class RotatingFileSink {
+	/** Write batches without blocking the caller; {@link flush} and {@link close} still block. */
+	background = false;
 	readonly #directory: string;
 	readonly #filenamePrefix: string;
 	readonly #filenameSuffix: string;
@@ -62,17 +114,21 @@ export class RotatingFileSink {
 	#activeDay: string | undefined;
 	#activeIndex = 0;
 	#activePath: string | undefined;
-	/** Size of the active file including buffered records not yet written. */
+	/** Size of the active file including the batch being written. */
 	#activeBytes = 0;
 	#closed = false;
 	// Held append fd: one descriptor per active file instead of
 	// open+write+close per line. It is reopened on rotation and closed on
 	// close()/rotation (required for Windows delete-on-prune semantics).
-	#fd: number | undefined;
-	/** Records for the active file not yet written, each ending in EOL. */
-	#pending = "";
-	#pendingBytes = 0;
+	#file: OpenLogFile | undefined;
+	/** Records not yet handed to a write, oldest first; they may belong to several files. */
+	#queue: QueuedRecord[] = [];
+	#queuedBytes = 0;
+	/** Bytes dropped from the queue that no notice has reported yet. */
+	#droppedBytes = 0;
 	#flushTimer: NodeJS.Timeout | undefined;
+	/** The background write everything buffered waits for. */
+	#writing: BackgroundWrite | undefined;
 
 	constructor(options: RotatingFileOptions) {
 		this.#directory = options.directory;
@@ -86,12 +142,15 @@ export class RotatingFileSink {
 
 	/** The file currently open for records, including any size-rotation suffix. */
 	get currentPath(): string | undefined {
-		return this.#fd === undefined ? undefined : this.#activePath;
+		return this.#file && this.#activePath;
 	}
 
 	#openFd(filePath: string): void {
 		this.#closeFd();
-		this.#fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND);
+		const fd = fs.openSync(filePath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND);
+		this.#file = { fd, writes: 0, closing: false };
+		// A closed sink may still write out what waited for a stuck write, but its successor has the active log.
+		if (this.#closed) return;
 		try {
 			this.#onRotate?.(filePath);
 		} catch {
@@ -99,15 +158,13 @@ export class RotatingFileSink {
 		}
 	}
 
+	/** Close the active file, or leave that to its last background write: a closed number is soon another file's. */
 	#closeFd(): void {
-		if (this.#fd !== undefined) {
-			try {
-				fs.closeSync(this.#fd);
-			} catch {
-				// Best-effort: the fd may already be invalid after rotation.
-			}
-			this.#fd = undefined;
-		}
+		const file = this.#file;
+		if (!file) return;
+		this.#file = undefined;
+		file.closing = true;
+		if (file.writes === 0) closeQuietly(file.fd);
 	}
 
 	/**
@@ -119,56 +176,171 @@ export class RotatingFileSink {
 	 */
 	write(line: string, flushNow = false, day = localDay(new Date())): void {
 		if (this.#closed) return;
-		this.#selectFile(day);
-		const record = `${line}${os.EOL}`;
-		const bytes = Buffer.byteLength(record, "utf8");
-		this.#pending += record;
-		this.#pendingBytes += bytes;
-		this.#activeBytes += bytes;
+		const text = `${line}${os.EOL}`;
+		const bytes = Buffer.byteLength(text, "utf8");
+		this.#queue.push({ text, bytes, day });
+		this.#queuedBytes += bytes;
 		const batch = this.#batch;
-		if (flushNow || !batch || this.#pendingBytes >= batch.maxBytes) {
-			this.flush();
-		} else if (this.#flushTimer === undefined) {
+		if (flushNow || !batch || this.#queuedBytes >= batch.maxBytes) {
+			this.#writeOut();
+		} else if (!this.#writing && this.#flushTimer === undefined) {
 			this.#flushTimer = setTimeout(this.#flushFromTimer, batch.intervalMs);
 			this.#flushTimer.unref();
 		}
+		if (this.#writing && this.#queuedBytes > MAX_WAITING_BYTES) this.#relieve(this.#writing);
 	}
 
-	/** Write every buffered record to the active file now. */
+	/** Start writing the queued records, or do it before returning unless in {@link background} mode. */
+	#writeOut(): void {
+		if (!this.background) return this.flush();
+		while (!this.#writing && this.#queue.length > 0) {
+			try {
+				this.#writeInBackground();
+			} catch {
+				// A file that cannot be opened loses its own batch, not the ones after it.
+			}
+		}
+	}
+
+	/**
+	 * Write every queued record to its file now. Records behind a background
+	 * write that is still not done after {@link BACKGROUND_WAIT_MS} stay queued
+	 * and follow it: a blocking write to the same file could hang as long as it does.
+	 */
 	flush(): void {
+		if (!this.#awaitBackgroundWrite()) return;
+		try {
+			const buf = this.#takeBatch();
+			let off = 0;
+			while (buf && off < buf.length) {
+				const written = fs.writeSync(this.#file!.fd, buf, off);
+				if (written <= 0) break;
+				off += written;
+			}
+		} finally {
+			// What is left belongs to the next file.
+			if (this.#queue.length > 0) this.flush();
+		}
+	}
+
+	/**
+	 * The queued records up to the next rotation, removed from the queue even if
+	 * writing them fails, so a broken file cannot make it grow without bound. Their
+	 * file is open. Only called while no background write runs.
+	 */
+	#takeBatch(): Buffer | undefined {
 		if (this.#flushTimer !== undefined) {
 			clearTimeout(this.#flushTimer);
 			this.#flushTimer = undefined;
 		}
-		const activePath = this.#activePath;
-		if (this.#pendingBytes === 0 || !activePath) return;
-		const buf = Buffer.from(this.#pending, "utf8");
-		// Drop the batch even if the write below fails, so a broken file cannot
-		// make the buffer grow without bound.
-		this.#pending = "";
-		this.#pendingBytes = 0;
-		if (this.#fd === undefined) {
+		const queue = this.#queue;
+		const first = queue[0];
+		if (!first) return undefined;
+		if (this.#rotationDue(first.day)) this.#rotate(first.day);
+		let text = "";
+		let count = 0;
+		do {
+			const record = queue[count++]!;
+			text += record.text;
+			this.#activeBytes += record.bytes;
+			this.#queuedBytes -= record.bytes;
+		} while (count < queue.length && !this.#rotationDue(queue[count]!.day));
+		this.#queue = queue.slice(count);
+		if (!this.#file) {
+			const activePath = this.#activePath!;
 			this.#registerFile(activePath);
 			this.#openFd(activePath);
 		}
-		let off = 0;
-		while (off < buf.length) {
-			const written = fs.writeSync(this.#fd!, buf, off);
-			if (written <= 0) break;
-			off += written;
+		if (this.#droppedBytes > 0) {
+			const notice = `[log] dropped ${this.#droppedBytes} bytes: the disk did not keep up${os.EOL}`;
+			this.#droppedBytes = 0;
+			this.#activeBytes += Buffer.byteLength(notice, "utf8");
+			text = notice + text;
 		}
+		return Buffer.from(text, "utf8");
+	}
+
+	/** Hand the next batch to a pool thread; what is logged meanwhile follows it. */
+	#writeInBackground(): void {
+		const buf = this.#takeBatch();
+		if (!buf) return;
+		const file = this.#file!;
+		const writing: BackgroundWrite = {
+			records: buf,
+			startSize: fs.fstatSync(file.fd).size,
+			startedAt: performance.now(),
+			checkedSize: 0,
+			deadline: undefined,
+		};
+		this.#writing = writing;
+		file.writes++;
+		const writeFrom = (off: number): void => {
+			fs.write(file.fd, buf, off, buf.length - off, null, (error, written) => {
+				// Once the records were seen in the file, only the descriptor is left to settle.
+				const current = this.#writing === writing;
+				if (current && !error && written > 0 && off + written < buf.length) return writeFrom(off + written);
+				if (--file.writes === 0 && file.closing) closeQuietly(file.fd);
+				if (!current) return;
+				this.#writing = undefined;
+				this.#flushFromTimer();
+				if (this.#closed && !this.#writing) this.#closeFd();
+			});
+		};
+		writeFrom(0);
+	}
+
+	/** Whether the background write's records are in the file; its callback cannot say so before this thread is idle. */
+	#hasLanded(writing: BackgroundWrite): boolean {
+		const { startSize, records } = writing;
+		const fd = this.#file!.fd;
+		const { size } = fs.fstatSync(fd);
+		// Redirected terminal output is appended to the same file, so its size alone proves nothing.
+		if (size === writing.checkedSize || size < startSize + records.length) return false;
+		writing.checkedSize = size;
+		const added = Buffer.allocUnsafe(size - startSize);
+		return added.subarray(0, fs.readSync(fd, added, 0, added.length, startSize)).includes(records);
+	}
+
+	/** Block until no background write is running; false when it is still not done at its deadline. */
+	#awaitBackgroundWrite(): boolean {
+		const writing = this.#writing;
+		if (!writing) return true;
+		writing.deadline ??= performance.now() + BACKGROUND_WAIT_MS;
+		while (!this.#hasLanded(writing)) {
+			if (performance.now() >= writing.deadline) return false;
+			Bun.sleepSync(1);
+		}
+		this.#writing = undefined;
+		return true;
+	}
+
+	/**
+	 * Too much waits for the background write. If it is done, go on with the next
+	 * batch; if it is stuck, keep only the newest record, which says why a process ended.
+	 */
+	#relieve(writing: BackgroundWrite): void {
+		if (this.#hasLanded(writing)) {
+			this.#writing = undefined;
+			this.#flushFromTimer();
+			return;
+		}
+		const newest = this.#queue.at(-1);
+		if (!newest || this.#queue.length === 1 || performance.now() - writing.startedAt < STUCK_AFTER_MS) return;
+		this.#droppedBytes += this.#queuedBytes - newest.bytes;
+		this.#queue = [newest];
+		this.#queuedBytes = newest.bytes;
 	}
 
 	#flushFromTimer = (): void => {
 		this.#flushTimer = undefined;
 		try {
-			this.flush();
+			this.#writeOut();
 		} catch {
 			// A background flush has no caller to report to; logging never throws.
 		}
 	};
 
-	/** Write buffered records, then stop accepting records. */
+	/** Write buffered records, then stop accepting records. What waits for a stuck write follows it, then the file closes. */
 	close(): void {
 		if (this.#closed) return;
 		try {
@@ -177,17 +349,19 @@ export class RotatingFileSink {
 			// Best-effort: a failed final write must not keep the descriptor open.
 		}
 		this.#closed = true;
-		this.#closeFd();
+		if (!this.#writing) this.#closeFd();
 	}
 
-	#selectFile(day: string): void {
+	#rotationDue(day: string): boolean {
+		return day !== this.#activeDay || this.#activeBytes > this.#maxBytes;
+	}
+
+	/** Move on to the file for a record of `day`. */
+	#rotate(day: string): void {
 		const dayChanged = day !== this.#activeDay;
-		if (!dayChanged && this.#activeBytes <= this.#maxBytes) return;
-		// The buffered records belong to the current file: write them there, then
-		// close its descriptor BEFORE the next file is registered, because
+		// Close the descriptor BEFORE the next file is registered, because
 		// registration prunes beyond maxFiles — on Windows the pruned
 		// predecessor cannot be deleted while still open, which would leak it.
-		this.flush();
 		this.#closeFd();
 		if (dayChanged) {
 			this.#activeDay = day;

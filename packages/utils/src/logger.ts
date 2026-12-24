@@ -434,6 +434,7 @@ let exiting = false;
 
 function flushOnExit(): void {
 	exiting = true;
+	setBackgroundWrites(false);
 	flush();
 }
 
@@ -448,7 +449,7 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		process.on("exit", flushOnExit);
 	}
 	// The sink opens (and creates) its file on the first batch written.
-	return new RotatingFileSink({
+	const sink = new RotatingFileSink({
 		directory: logsDir,
 		filenamePrefix: "omp",
 		filenameSuffix: String(process.pid),
@@ -458,6 +459,23 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		// Keep the terminal output guard's redirected fds on the file this sink is writing.
 		onRotate: setTerminalOutputRedirectTarget,
 	});
+	sink.background = backgroundWrites;
+	return sink;
+}
+
+let backgroundWrites = false;
+
+/**
+ * While `on`, file records are written off this thread, so a slow disk cannot
+ * stop its event loop; for a process that reads keys. {@link flush} and process
+ * exit still write everything before they return, unless a write is stuck: they
+ * wait at most 2 s for it. A write that has already failed can look the same to
+ * them, because they block the thread that would hear of it.
+ */
+export function setBackgroundWrites(on: boolean): void {
+	backgroundWrites = on;
+	const file = activeTransports?.file;
+	if (file) file.background = on;
 }
 
 const LOG_LEVEL_RANK: Record<LogLevel, number> = { error: 0, warn: 1, info: 2, debug: 3 };
@@ -479,7 +497,7 @@ function resolveLevelRank(): number {
 /**
  * Write buffered file records to disk now. The file transport batches records
  * (one write per second or per 64 KiB) and writes `warn`/`error` records
- * immediately; process exit flushes on its own. Call this before handing the
+ * immediately (see {@link setBackgroundWrites}); process exit flushes on its own. Call this before handing the
  * log file to something that reads it in-process. Never throws.
  */
 export function flush(): void {

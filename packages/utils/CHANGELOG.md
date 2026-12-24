@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `logger.setBackgroundWrites(true)` writes log records off the calling thread, for processes that read keys.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
