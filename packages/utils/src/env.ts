@@ -1,7 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import {
+	captureDeveloperPluginStateRoots,
+	getAgentDir,
+	getConfigRootDir,
+	getProjectDir,
+	refreshDirsFromEnv,
+} from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -395,8 +401,11 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 // may have just arrived from the profile/agent `.env` applied above. The dirs
 // resolver cached its paths at module load — before this file ran — so rebuild
 // it now from the updated env. `getAgentDir()` already located the `.env` from
-// the profile name + home, so this re-reads only the directory vars.
+// the profile name + home, so this re-reads only the directory vars. The plugin
+// state those keys locate is the developer's too, which `bun test` processes
+// keep out of.
 refreshDirsFromEnv();
+captureDeveloperPluginStateRoots();
 
 /**
  * Intentional re-export of Bun.env.

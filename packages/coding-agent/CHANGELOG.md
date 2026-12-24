@@ -69,6 +69,7 @@
 - Printing a `commit` draft in eval shows only its summary, without the receipt of the last `take()` or `commit()` ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm)).
 - `d.commit(subject, amend=True)` in eval now rewords HEAD when nothing is selected; while changes await review it also needs `allow_empty=True` ([#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 - A bash call that runs while another is still busy now says that later calls' `wait`, `jobs` and `%N` cannot see the background jobs it leaves running ([#24101](https://github.com/can1357/oh-my-pi/pull/24101) by [@alphastorm](https://github.com/alphastorm)).
+- The git plugin update test, which runs two real `bun install`s, now has a 60-second timeout instead of 5 seconds ([#23307](https://github.com/can1357/oh-my-pi/pull/23307) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 

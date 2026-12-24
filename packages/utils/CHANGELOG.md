@@ -9,6 +9,7 @@
 ### Fixed
 
 - `withTimeout` called with an already-aborted signal no longer leaves a later rejection of the wrapped promise unhandled ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
+- Fixed `bun test` runs writing your real `~/.omp/plugins` and `~/.omp/marketplaces.json` (or their `$XDG_DATA_HOME/omp` equivalents), even from a test that timed out ([#23307](https://github.com/can1357/oh-my-pi/pull/23307) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.12] - 2026-12-23
 
