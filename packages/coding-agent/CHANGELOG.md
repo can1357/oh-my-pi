@@ -18,9 +18,9 @@
 
 ### Fixed
 
-- Gemini can read recordings longer than 20 minutes, also when pasted or `@`-mentioned; that limit now applies only to OpenAI models
-- Gemini on a Google AI Ultra login gets M4A, Ogg and WebM audio as it is, also without ffmpeg installed, where it was converted to MP3 or left out
-- Raw `.aac` files and MP3s without a length header no longer get a wrong length, which could hide the end of a recording from `path:start-end` and send GPT-6.3 Astra more audio than it takes
+- Gemini can read recordings longer than 20 minutes, also when pasted or `@`-mentioned; that limit now applies only to OpenAI models ([#24264](https://github.com/can1357/oh-my-pi/pull/24264) by [@camjac251](https://github.com/camjac251))
+- Gemini on a Google AI Ultra login gets M4A, Ogg and WebM audio as it is, also without ffmpeg installed, where it was converted to MP3 or left out ([#24264](https://github.com/can1357/oh-my-pi/pull/24264) by [@camjac251](https://github.com/camjac251))
+- Raw `.aac` files and MP3s without a length header no longer get a wrong length, which could hide the end of a recording from `path:start-end` and send GPT-6.3 Astra more audio than it takes ([#24264](https://github.com/can1357/oh-my-pi/pull/24264) by [@camjac251](https://github.com/camjac251))
 
 ## [19.8.14] - 2026-12-24
 
