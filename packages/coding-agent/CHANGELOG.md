@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A completed subagent's response in Agent Hub activity now shows the success marker instead of a running spinner ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
