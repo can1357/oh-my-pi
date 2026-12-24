@@ -157,6 +157,80 @@ describe("compressed change journal", () => {
 		]);
 	});
 
+	describe("a writer whose journal changed while it wrote another path", () => {
+		const [A, B, C] = ["/repo/a.ts", "/repo/b.ts", "/repo/c.ts"];
+		const write = async (journal: ChangeJournal, file: string, before: string, after: string) => {
+			journal.recordChange({ agent: "Main", tool: "edit", path: file, before, after });
+			await journal.flush();
+		};
+
+		/** Main writes A and B, the worker B, `between` runs, then main writes A and B; returns what B replays. */
+		async function replayB(between: (dir: string, worker: ChangeJournal, seen: number) => Promise<void>) {
+			const dir = await artifactsDir();
+			const main = new ChangeJournal(dir);
+			const worker = new ChangeJournal(dir);
+			await write(main, A, "s\n", "a\n");
+			await write(main, B, "s\n", "b\n");
+			const seen = (await fs.stat(path.join(dir, CHANGE_JOURNAL_FILE))).size;
+			await write(worker, B, "b\n", "b\nx\n");
+			await between(dir, worker, seen);
+			await write(main, A, "a\n", "a\ny\n");
+			await write(main, B, "b\nx\n", "b\nx\ny\n");
+			const journal = new ChangeJournal(dir);
+			const records = (await journal.read()).filter(entry => entry.path === B);
+			return (await journal.snapshots(records))?.map(entry => [entry.before, entry.after]);
+		}
+		const everyWrite = [
+			["s\n", "b\n"],
+			["b\n", "b\nx\n"],
+			["b\nx\n", "b\nx\ny\n"],
+		];
+
+		it("replays that path when another writer appended to it", async () => {
+			expect(await replayB(async () => {})).toEqual(everyWrite);
+		});
+
+		it("replays that path when the journal was compressed and another writer started a new one", async () => {
+			const replayed = await replayB(async (dir, worker) => {
+				await compressJournal(dir, 0o600, unchanged);
+				await write(worker, C, "s\n", "c\n");
+			});
+			expect(replayed).toEqual(everyWrite);
+		});
+
+		it("replays that path when the new journal has the size of the one it last saw", async () => {
+			const replayed = await replayB(async (dir, worker, seen) => {
+				const probe = await artifactsDir();
+				await write(new ChangeJournal(probe), C, "s\n", "c\n");
+				const padding = seen - (await fs.stat(path.join(probe, CHANGE_JOURNAL_FILE))).size;
+				await compressJournal(dir, 0o600, unchanged);
+				await write(worker, C + "c".repeat(padding), "s\n", "c\n");
+				expect((await fs.stat(path.join(dir, CHANGE_JOURNAL_FILE))).size).toBe(seen);
+			});
+			expect(replayed).toEqual(everyWrite);
+		});
+	});
+
+	it("stores one base per path while a single writer alternates between paths", async () => {
+		const journal = new ChangeJournal(await artifactsDir());
+		const files = ["/repo/a.ts", "/repo/b.ts"];
+		for (let edit = 0; edit < 5; edit++) {
+			for (const file of files) {
+				journal.recordChange({
+					agent: "Main",
+					tool: "edit",
+					path: file,
+					before: `${edit}\n`,
+					after: `${edit + 1}\n`,
+				});
+				await journal.flush();
+			}
+		}
+		const records = await journal.read();
+		expect(records).toHaveLength(10);
+		expect(records.filter(entry => entry.base !== undefined).map(entry => entry.path)).toEqual(files);
+	});
+
 	it("counts records once for a reader that read the plain file before they were appended to and archived", async () => {
 		const { dir, plain } = await twoWrites();
 		const early = await Bun.file(plain).text();

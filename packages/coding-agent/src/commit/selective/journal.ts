@@ -17,6 +17,7 @@
  *
  * `draft.ts` reads the journal to preselect an agent's own lines when committing.
  */
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ShellFileChange } from "@oh-my-pi/pi-natives";
@@ -176,8 +177,8 @@ export class ChangeJournal {
 	#queue: Promise<void> = Promise.resolve();
 	#dirReady = false;
 	#storedBlobs = new Set<string>();
-	/** Byte size of the journal after the last sync or append in this instance. */
-	#journalSize: number | undefined;
+	/** The plain journal file after the last sync or append in this instance; `undefined` when there was none. */
+	#journalStat: Stats | undefined;
 	/**
 	 * Content the latest record of each path left (`null`: absent), least recently written first.
 	 * The next write of a path is stored as changes against it; a path without one stores a `base`.
@@ -300,32 +301,27 @@ export class ChangeJournal {
 	}
 
 	async #syncTip(file: string): Promise<void> {
-		let text: string;
-		let size: number;
+		const journal = path.join(this.dir, CHANGE_JOURNAL_FILE);
+		let stat: Stats | undefined;
 		try {
-			const journal = path.join(this.dir, CHANGE_JOURNAL_FILE);
-			const stat = await fs.stat(journal);
-			size = stat.size;
-			if (size === this.#journalSize) return;
-			text = await Bun.file(journal).text();
+			stat = await fs.stat(journal);
 		} catch (error) {
-			if (isEnoent(error)) {
-				// The records may have been compressed, with later writes than these tips among them.
-				this.#tips.clear();
-				this.#tipChars = 0;
-				this.#journalSize = 0;
-				return;
-			}
-			throw error;
+			if (!isEnoent(error)) throw error;
 		}
-		const records = parseJsonlLenient<ChangeRecord | null>(text).filter(
-			(record): record is ChangeRecord => record?.type === "change" && record.path === file,
-		);
-		const writes = await this.snapshots(records);
-		const last = writes?.at(-1);
-		this.#takeTip(file);
-		if (last) this.#setTip(file, last.after);
-		this.#journalSize = size;
+		const seen = this.#journalStat;
+		// Compression can replace the file with one of the same size, or in the same inode.
+		if (stat && seen && stat.size === seen.size && stat.mtimeMs === seen.mtimeMs && stat.ino === seen.ino) return;
+		// Another writer or a compression may have changed any path, so no tip can be trusted.
+		this.#tips.clear();
+		this.#tipChars = 0;
+		if (stat) {
+			const records = parseJsonlLenient<ChangeRecord | null>(await Bun.file(journal).text()).filter(
+				(record): record is ChangeRecord => record?.type === "change" && record.path === file,
+			);
+			const last = (await this.snapshots(records))?.at(-1);
+			if (last) this.#setTip(file, last.after);
+		}
+		this.#journalStat = stat;
 	}
 
 	#enqueue(task: () => Promise<void>): void {
@@ -338,7 +334,7 @@ export class ChangeJournal {
 		await this.#ensureDir();
 		const journal = path.join(this.dir, CHANGE_JOURNAL_FILE);
 		await fs.appendFile(journal, `${JSON.stringify(record)}\n`);
-		this.#journalSize = (await fs.stat(journal)).size;
+		this.#journalStat = await fs.stat(journal);
 	}
 
 	async #ensureDir(): Promise<void> {

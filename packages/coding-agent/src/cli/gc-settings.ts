@@ -39,4 +39,5 @@ export const cfgGcStripAfterDays = register({ id: "gc.stripAfterDays", type: "nu
 
 // Opt-in: an interactive launch starts a detached `omp gc --compress --apply`
 // at most once a day, so idle sessions get compressed without anyone asking.
+// Only on APFS and NTFS: elsewhere it never runs, not even for change journals.
 export const cfgGcAutoCompress = register({ id: "gc.autoCompress", type: "boolean", default: false });
