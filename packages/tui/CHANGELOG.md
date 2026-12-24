@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `CARET_MARK` for painters that draw a caret into their own rows, so the terminal's cursor and an IME follow it.
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

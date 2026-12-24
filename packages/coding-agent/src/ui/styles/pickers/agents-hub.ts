@@ -11,7 +11,7 @@
  * the events the hub handles natively.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, CARET_MARK, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, PICKER_HOVER, type PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget, nodeState, type Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -116,7 +116,7 @@ function styled(theme: Theme, spans: readonly TspSpan[]): string {
 /** A field's text with its caret cell in reverse video. */
 function caretText(text: string, cursor: number): string {
 	const at = text.slice(cursor, cursor + 1) || " ";
-	return `${text.slice(0, cursor)}\x1b[7m${at}\x1b[27m${text.slice(cursor + 1)}`;
+	return `${text.slice(0, cursor)}${CARET_MARK}\x1b[7m${at}\x1b[27m${text.slice(cursor + 1)}`;
 }
 
 function termOf(node: UiNode): AgentsHubTerm | undefined {
@@ -199,7 +199,9 @@ function editorRows(theme: Theme, text: string, cursor: number, width: number): 
 	withCaret.split("\n").forEach((line, index) => {
 		const parts = line === "" ? [""] : wrap(replaceTabs(line), Math.max(1, width - 2));
 		parts.forEach((part, at) => {
-			const row = `${index === 0 && at === 0 ? "> " : "  "}${theme.fgResolved("text", part)}`;
+			// Marked once wrapped: a wrap may part the mark from the caret.
+			const marked = part.replace("▏", `${CARET_MARK}▏`);
+			const row = `${index === 0 && at === 0 ? "> " : "  "}${theme.fgResolved("text", marked)}`;
 			// The field fills its width.
 			out.push(row + " ".repeat(Math.max(0, width - visibleWidth(row))));
 		});

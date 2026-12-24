@@ -57,6 +57,7 @@ import type { Theme } from "../theme/contract";
 import { padTo, sliceColumns, truncate, visibleWidth } from "../text/width";
 import {
 	type Block,
+	CARET_MARK,
 	type Cell,
 	DEFAULT_SPINNER_INTERVAL_MS,
 	type Hit,
@@ -330,6 +331,17 @@ function layerAnchor(node: UiNode): string {
 	const props = node.props() as { anchor?: unknown; term?: { anchor?: unknown } };
 	if (typeof props.term?.anchor === "string") return props.term.anchor;
 	return typeof props.anchor === "string" ? props.anchor : "center";
+}
+
+/** Where the terminal's cursor goes in a block: the reported cell, else the last marked caret (see {@link CARET_MARK}). */
+function blockCursor(block: Block): Cell | undefined {
+	if (block.cursor) return block.cursor;
+	for (let row = block.rows.length - 1; row >= 0; row--) {
+		const text = block.rows[row]!;
+		const at = text.lastIndexOf(CARET_MARK);
+		if (at !== -1) return { row, col: visibleWidth(text.slice(0, at)) };
+	}
+	return undefined;
 }
 
 /** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath. */
@@ -1115,7 +1127,10 @@ export class TermBackend {
 		/** Draw a layer node over `rows` (centered, or at its `top`/`bottom` anchor). */
 		const place = (rows: string[], node: UiNode): void => {
 			// Modal sheets own the pointer everywhere, including their margins and non-interactive rows.
-			if (node.kind === "overlay" && (node.props() as { modal?: boolean }).modal) hits.length = 0;
+			if (node.kind === "overlay" && (node.props() as { modal?: boolean }).modal) {
+				hits.length = 0;
+				cursor = null;
+			}
 			const overlayCols = node.kind === "overlay" ? overlayWidth(node, width) : width;
 			const block = this.#paint(node, overlayCols);
 			const anchor = layerAnchor(node);
@@ -1142,7 +1157,8 @@ export class TermBackend {
 					: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
-			if (block.cursor) cursor = { row: top + block.cursor.row, col: left + block.cursor.col };
+			const caret = blockCursor(block);
+			if (caret) cursor = { row: top + caret.row, col: left + caret.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
 		const fullscreenAt = layer.findLastIndex(isFullscreen);
@@ -1153,7 +1169,7 @@ export class TermBackend {
 			const block = this.#paint(layer[fullscreenAt]!, width, height);
 			const rows = block.rows.slice(0, height);
 			while (rows.length < height) rows.push("");
-			cursor = block.cursor ?? null;
+			cursor = blockCursor(block) ?? null;
 			for (const hit of block.hits ?? []) hits.push({ hit, top: 0, left: 0 });
 			// Sheets opened over a fullscreen layer (a help sheet over an app) draw on top of it.
 			for (const node of layer.slice(fullscreenAt + 1)) place(rows, node);
@@ -1569,8 +1585,8 @@ export class TermBackend {
 		const dockTop = viewport.length;
 		for (const placed of dock) {
 			viewport.push(...placed.block.rows);
-			if (placed.block.cursor)
-				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
+			const caret = blockCursor(placed.block);
+			if (caret) cursor = { row: dockTop + placed.top + caret.row, col: caret.col };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
 		}
 		// Covering dock rows hide the live rows they draw over (still live: they come back when it closes).
@@ -1772,8 +1788,8 @@ export class TermBackend {
 		for (const placed of dock) {
 			for (let row = Math.max(0, -placed.top); row < placed.block.rows.length; row++)
 				rows.push(placed.block.rows[row]!);
-			if (placed.block.cursor)
-				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
+			const caret = blockCursor(placed.block);
+			if (caret) cursor = { row: dockTop + placed.top + caret.row, col: caret.col };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
 		}
 		// A dock taller than the screen keeps its bottom rows (the editor).

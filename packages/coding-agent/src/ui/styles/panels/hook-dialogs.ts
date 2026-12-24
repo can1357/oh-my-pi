@@ -8,7 +8,7 @@
  *   prompt style.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, CARET_MARK, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspEditorProps, TspInputProps } from "@oh-my-pi/pi-wire";
@@ -62,7 +62,7 @@ function editorRows(editor: UiNode | undefined, width: number, caret: boolean, v
 		rows.findIndex(row => row.includes("\u0000")),
 	);
 	const start = Math.max(0, Math.min(rows.length - visible, at));
-	return rows.slice(start, start + visible).map(row => row.replace("\u0000", caret ? "▏" : ""));
+	return rows.slice(start, start + visible).map(row => row.replace("\u0000", `${CARET_MARK}${caret ? "▏" : ""}`));
 }
 
 defineRolePainter("col", "omp.overlay.hook-editor", (node, cx): Block => {

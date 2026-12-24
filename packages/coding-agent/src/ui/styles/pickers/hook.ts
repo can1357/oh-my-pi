@@ -8,7 +8,7 @@
  * `omp.overlay.hook-confirm`, whose options the terminal lists all the same).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { defineRolePainter, type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { CARET_MARK, defineRolePainter, type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { boxBottom, boxRow, boxTop, definePickerLook, type PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -164,7 +164,7 @@ function fieldLabel(theme: Theme, field: HookLookField, selected: boolean, width
 	const placeholder = truncate(replaceTabs(field.placeholder), width, theme.symbols.ellipsis);
 	if (!selected) return theme.style("dim em", placeholder);
 	const first = placeholder.slice(0, 1) || " ";
-	return `${theme.style("inverse", first)}${theme.style("dim em", placeholder.slice(first.length))}`;
+	return `${CARET_MARK}${theme.style("inverse", first)}${theme.style("dim em", placeholder.slice(first.length))}`;
 }
 
 /** Rows a line takes in the list (wrapped inside the list's padding, or the outline keeping indents). */

@@ -130,7 +130,7 @@ A `<canvas>` receives reports over its painted rows through `onMouse(event)`. `r
 
 - The surface tracks one focused node; both backends draw the caret/focus ring there and route keys to it.
 - `ctx.ui.custom(factory)` without options shows the view in place of the composer (in Tern, right above it: the composer folds to one row under the view while the view holds the keys); `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the alternate screen. `onHandle` receives `{ closed, close(), isFocused() }`; `isFocused()` reports whether keyboard focus is on the overlay or a node inside it.
-- An `editor`/`input` node places the terminal cursor itself; rows objects have no cursor.
+- An `editor`/`input` node places the terminal cursor itself; a painter or rows object that draws its own caret puts `CARET_MARK` (`term/paint.ts`) right before it while the field has the keys.
 
 ### Built-in full-screen surfaces
 

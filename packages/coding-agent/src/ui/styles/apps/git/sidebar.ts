@@ -7,7 +7,7 @@
  * while the sidebar has the keyboard, the selection band.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { CARET_MARK, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { hslToHex } from "@oh-my-pi/pi-utils/color";
@@ -59,11 +59,11 @@ export function fieldLine(theme: Theme, line: LineState, width: number): string 
 		if (at < start) continue;
 		if (col - start > width) break;
 		if (g.start === line.cursor) {
-			out += theme.style("inverse", g.text);
+			out += CARET_MARK + theme.style("inverse", g.text);
 			caretDrawn = true;
 		} else out += g.text;
 	}
-	if (!caretDrawn && caretCol - start < width) out += theme.style("inverse", " ");
+	if (!caretDrawn && caretCol - start < width) out += CARET_MARK + theme.style("inverse", " ");
 	return padTo(out, width);
 }
 
@@ -132,10 +132,10 @@ function sectionRow(theme: Theme, row: Extract<SidebarRow, { kind: "section" }>,
 function editorLine(theme: Theme, text: string, caret: number | undefined): string {
 	const tint = (value: string): string => (value ? theme.fgResolved("text", value) : "");
 	if (caret === undefined) return tint(text);
-	if (caret >= text.length) return tint(`${text}▏`);
+	if (caret >= text.length) return tint(`${text}${CARET_MARK}▏`);
 	const chars = Array.from(text.slice(caret));
 	const under = chars.shift()!;
-	return `${tint(text.slice(0, caret))}${tint(theme.style("inverse", under))}${tint(chars.join(""))}`;
+	return `${tint(text.slice(0, caret))}${CARET_MARK}${tint(theme.style("inverse", under))}${tint(chars.join(""))}`;
 }
 
 const fieldBar = (theme: Theme, selected: boolean): string =>
@@ -215,7 +215,11 @@ function rowText(theme: Theme, row: SidebarRow, width: number): string {
 
 /** The sidebar's rows at a size. */
 export function paintSidebar(theme: Theme, layout: SidebarLayout, width: number): string[] {
-	return layout.rows.map(row => truncate(rowText(theme, row, width), width, theme.symbols.ellipsis));
+	return layout.rows.map(row => {
+		const text = truncate(rowText(theme, row, width), width, theme.symbols.ellipsis);
+		// Fields draw their caret at rest too; the terminal's cursor is for the one being edited.
+		return layout.focused && "selected" in row && row.selected ? text : text.replace(CARET_MARK, "");
+	});
 }
 
 defineRolePainter("col", "omp.app.git.side", (node: UiNode, cx) => {

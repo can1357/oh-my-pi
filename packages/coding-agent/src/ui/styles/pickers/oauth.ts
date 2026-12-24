@@ -8,7 +8,7 @@
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, CARET_MARK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
 	boxedSheet,
 	definePickerLook,
@@ -47,7 +47,7 @@ export type OAuthLookTerm = PickerTerm & {
 function caretLine(text: string, cursor: number, invert: (s: string) => string): string {
 	const at = Math.max(0, Math.min(cursor, text.length));
 	const segment = segmentGraphemes(text.slice(at)).containing(0)?.segment;
-	return `${text.slice(0, at)}${invert(segment ?? " ")}${segment ? text.slice(at + segment.length) : ""}`;
+	return `${text.slice(0, at)}${CARET_MARK}${invert(segment ?? " ")}${segment ? text.slice(at + segment.length) : ""}`;
 }
 
 function paintOAuth(node: UiNode, cx: PaintContext): Block {

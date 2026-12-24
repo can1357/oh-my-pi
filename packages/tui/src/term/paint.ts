@@ -176,6 +176,13 @@ export interface PaintImages {
 /** Paints one kind (or one role of a kind). */
 export type Painter = (node: UiNode, cx: PaintContext) => Block;
 
+/**
+ * Goes right before the caret a painter draws into its rows itself: the terminal's cursor follows it through cutting,
+ * padding and framing, so an IME composes there. Turns inverse off twice: no cell, no visible effect. The last
+ * mark of a block counts: a field opened from a search sits below it.
+ */
+export const CARET_MARK = "\x1b[27;27m";
+
 /** The empty block (hidden nodes, zero-size allocations). */
 export const EMPTY_BLOCK: Block = Object.freeze({ rows: Object.freeze([]) as readonly string[] });
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed IME text and candidates showing at the bottom left instead of at the caret in dialogs, searches, settings and the `/btw` follow-up.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -11,6 +11,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import {
 	type Block,
+	CARET_MARK,
 	defineRolePainter,
 	EMPTY_BLOCK,
 	type Hit,
@@ -113,7 +114,7 @@ function inputRows(theme: Theme, node: UiNode, width: number): string[] {
 function statusRow(theme: Theme, status: string, width: number): string {
 	const searching = /^Search: /.exec(status);
 	if (!searching) return theme.fg("muted", truncate(`  ${status}`, Math.max(1, width - 2), ""));
-	return `${theme.fg("muted", "  Search: ")}${status.slice(searching[0].length)}\x1b[7m \x1b[27m`;
+	return `${theme.fg("muted", "  Search: ")}${status.slice(searching[0].length)}${CARET_MARK}\x1b[7m \x1b[27m`;
 }
 
 /**

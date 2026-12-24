@@ -3,6 +3,7 @@
  * rounded box (optionally split by a sidebar), the scrolled body with its
  * scrollbar, note callouts, the note editor and key hints.
  */
+import { CARET_MARK } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, replaceTabs, truncate, visibleWidth, wrapChars } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -85,7 +86,7 @@ export function editorRows(
 		let line = entry.line;
 		if (first + i === caretRow) {
 			const at = Math.max(0, entry.caret);
-			line = `${line.slice(0, at)}${caret}${line.slice(at)}`;
+			line = `${line.slice(0, at)}${CARET_MARK}${caret}${line.slice(at)}`;
 		}
 		return `${first + i === 0 ? "> " : "  "}${paint(line)}`;
 	});
