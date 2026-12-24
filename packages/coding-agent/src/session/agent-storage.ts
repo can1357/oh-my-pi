@@ -19,7 +19,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import type { RawSettings as Settings } from "../config/settings";
 import { ModelPerfClient } from "./model-perf-client";
-import type { ModelPerfSample, ModelPerfStats } from "./model-perf-store";
+import { MODEL_PERF_BACKFILL_KEY, type ModelPerfSample, type ModelPerfStats } from "./model-perf-store";
 
 /** Row shape for settings table queries */
 type SettingsRow = {
@@ -388,7 +388,7 @@ CREATE TABLE settings (
 			// history is re-imported through the corrected fold.
 			db.run("DELETE FROM model_perf");
 			using clearBackfillStmt = db.prepare("DELETE FROM meta WHERE key = ?");
-			clearBackfillStmt.run("model_perf_backfill_v2");
+			clearBackfillStmt.run(MODEL_PERF_BACKFILL_KEY);
 		}
 		if (fromVersion < 7) {
 			this.#migrateUsageFrecency(db);

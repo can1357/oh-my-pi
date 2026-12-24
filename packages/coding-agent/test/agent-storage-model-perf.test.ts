@@ -375,18 +375,21 @@ for (const db of live) db.close();`,
 	);
 
 	// Windows refuses to replace a file that a connection holds open.
-	it.skipIf(process.platform === "win32")(
-		"reads and writes the new model-perf.db after a damaged one was replaced",
-		async () => {
+	it.skipIf(process.platform === "win32").each(["sqlite_schema", "model_perf", "sqlite_autoindex_model_perf_1"])(
+		"reads and writes the new model-perf.db after one with a damaged %s page was replaced",
+		async damaged => {
 			const storage = await openStorage();
 			const sample: [string, ModelPerfSample] = ["openai/gpt-5", { outputTokens: 100, durationMs: 1000 }];
 			await record(storage, sample);
+			let page = 1;
 			{
 				using db = new Database(perfPath());
 				db.query("PRAGMA wal_checkpoint(TRUNCATE)").get();
+				const root = db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_schema WHERE name = ?");
+				page = root.get(damaged)?.rootpage ?? 1;
 			}
 			const file = fs.openSync(perfPath(), "r+");
-			fs.writeSync(file, Buffer.alloc(4096, 1), 0, 4096, 0);
+			fs.writeSync(file, Buffer.alloc(4096, 1), 0, 4096, (page - 1) * 4096);
 			fs.closeSync(file);
 
 			// The worker fails on the damaged file; the next one replaces it and stores both samples.

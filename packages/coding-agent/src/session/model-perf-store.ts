@@ -72,7 +72,7 @@ export interface ModelPerfStats {
  */
 const MODEL_PERF_DECAY_AT = 256;
 /** meta-table marker set once historical stats.db rows have been imported. */
-const MODEL_PERF_BACKFILL_KEY = "model_perf_backfill_v2";
+export const MODEL_PERF_BACKFILL_KEY = "model_perf_backfill_v2";
 /**
  * Marker the v1 import wrote to agent.db. Its presence means the aggregates already hold
  * the stats history (tierless, so blended into the bare rows), so the v2 pass
@@ -203,6 +203,13 @@ CREATE TABLE IF NOT EXISTS writers (id TEXT PRIMARY KEY NOT NULL, seq INTEGER NO
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 `),
 				);
+				// Nothing above reads the tables: a damaged page there would otherwise fail every later read and write.
+				const check = db.query<{ quick_check: string }, []>("PRAGMA quick_check(1)").get()?.quick_check;
+				if (check !== "ok") {
+					throw Object.assign(new Error(`database disk image is malformed (${check})`), {
+						code: "SQLITE_CORRUPT",
+					});
+				}
 				return db;
 			},
 			{ recoverCorruption: true },

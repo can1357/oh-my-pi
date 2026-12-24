@@ -13,7 +13,6 @@ export type ModelPerfRequest =
 	| { type: "close" };
 
 export type ModelPerfReply =
-	| { type: "opened" }
 	| { type: "applied"; seq: number }
 	| { type: "failed"; error: string }
 	| { type: "backfilled"; imported: number }
@@ -33,7 +32,6 @@ async function handle(data: unknown): Promise<void> {
 		switch (request.type) {
 			case "open":
 				store = new ModelPerfStore(request.dbPath, request.agentDbPath);
-				reply({ type: "opened" });
 				return;
 			case "apply":
 				// The open failed and said so.
