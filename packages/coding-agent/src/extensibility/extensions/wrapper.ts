@@ -725,7 +725,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					: await this.runner.runToolGuard?.(call, signal);
 			refusal = await check(guarded);
 			if (refusal === undefined && judgesFoundFiles(this.tool)) {
-				runContext = { ...runContext, judgeFiles: foundFilesJudge(guarded, context, check) } as AgentToolContext;
+				runContext = {
+					...runContext,
+					judgeFiles: foundFilesJudge(guarded, context, this.runner.cwd, check),
+				} as AgentToolContext;
 			}
 		} catch (err) {
 			cancelPreflight();

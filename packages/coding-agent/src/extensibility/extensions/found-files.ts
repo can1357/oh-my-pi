@@ -4,13 +4,9 @@
  */
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { pathIsWithinLexical, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { nestedCallOrigin } from "../../tools/context";
-import {
-	type ChangedFile,
-	type JudgeFiles,
-	type TargetFindingTool,
-	UnknownFilesError,
-} from "../../tools/earlier-calls";
+import { type ChangedFile, type JudgeFiles, UnknownFilesError } from "../../tools/earlier-calls";
 import { ToolError } from "../../tools/tool-errors";
 import type { ToolGuardCall } from "./runner";
 
@@ -19,43 +15,69 @@ export function judgesFoundFiles(tool: AgentTool<any, any>): boolean {
 	return "judgesFoundFiles" in tool;
 }
 
-/** What the judge is shown of a changed file. */
-type ShownChange = Omit<ChangedFile, "destination">;
+/** What the judge is shown of a changed file: `realPath` only when a link on `path` leads elsewhere. */
+type ShownChange = Omit<ChangedFile, "destination"> & { realPath?: string };
 
-/** Describes `files`, which a running call of `tool` is about to change, to the rule gates; it never executes. */
-function changedFilesTool(tool: AgentTool<any, any>, files: readonly ChangedFile[]): AgentTool & TargetFindingTool {
-	const paths = files.map(file => file.path);
+/** What the judge is shown of a changed file, and the names rules match it by. */
+function describeChange(
+	{ destination, ...shown }: ChangedFile,
+	cwd: string,
+	realCwd: string,
+): { change: ShownChange; names: string[] } {
+	if (destination === undefined) return { change: shown, names: [shown.path] };
+	// The working directory's own path may go through a link, which leads to no other file.
+	const below = pathIsWithinLexical(realCwd, destination)
+		? path.resolve(cwd, path.relative(realCwd, destination))
+		: destination;
+	// The file the path leads to comes first: its extension tells the language of the text.
+	const names = [...new Set([destination, below, shown.path])];
+	const linked = shown.path !== destination && shown.path !== below;
+	return { change: linked ? { ...shown, realPath: destination } : shown, names };
+}
+
+/**
+ * Describes the files that a running call of `tool` is about to change to the rule gates, by the `names` of each, index
+ * for index with the `changes` of its arguments; it never executes.
+ */
+function changedFilesTool(tool: AgentTool<any, any>, names: readonly string[][]): AgentTool {
 	// One section per file type: an `astCondition` reads a section in the language of its first file.
-	const types = [...Map.groupBy(files.keys(), index => path.extname(paths[index]).toLowerCase()).values()];
+	const typeOf = (index: number) => {
+		const extension = names[index].map(name => path.extname(name)).find(ext => ext.length > 1);
+		return extension?.toLowerCase();
+	};
+	const types = [...Map.groupBy(names.keys(), typeOf).values()].map(indices => ({
+		indices,
+		paths: indices.flatMap(index => names[index]),
+	}));
 	return {
 		name: tool.name,
 		customWireName: tool.customWireName,
 		label: tool.label,
 		description: tool.description,
 		parameters: tool.parameters,
-		touchedFiles: () => paths,
 		// The arguments hold no text an edit removes or a move carries, so no prefilter can rule a file out.
 		// The files come from `args`: the judge is shown this for arguments with secrets masked.
 		matcherSections: args => {
 			const call = args as { changes: readonly ShownChange[] };
-			return types.map(indices => {
+			return types.map(({ indices, paths }) => {
 				const changes = indices.map(index => call.changes[index]);
-				const names = changes.map(file => file.path);
-				return { path: names[0], paths: names, text: JSON.stringify({ ...call, changes }), partial: true };
+				return { path: changes[0].path, paths, text: JSON.stringify({ ...call, changes }), partial: true };
 			});
 		},
-		findTargets: async () =>
-			files.map(({ path: file, destination }) => ({ path: file, file, location: file, canonical: destination })),
 		execute: async () => {
 			throw new Error(`The changes of "${tool.name}" are applied by the call that found them.`);
 		},
 	};
 }
 
-/** The `context.judgeFiles` of `call`, running under `context`: has the rule gates of `check` judge the files it finds. */
+/**
+ * The `context.judgeFiles` of `call`, running under `context` in a session at `cwd`: has the rule gates of `check` judge
+ * the files it finds.
+ */
 export function foundFilesJudge(
 	call: ToolGuardCall,
 	context: AgentToolContext | undefined,
+	cwd: string,
 	check: (call: ToolGuardCall) => Promise<string | undefined>,
 ): JudgeFiles {
 	const { tool, toolCallId } = call;
@@ -71,10 +93,12 @@ export function foundFilesJudge(
 					throw error;
 				}
 				if (files.length === 0) return undefined;
-				const changes = files.map(({ destination: _, ...shown }): ShownChange => shown);
-				const args = { ...(call.args as Record<string, unknown>), changes };
+				const realCwd = resolveEquivalentPath(cwd);
+				const described = files.map(file => describeChange(file, cwd, realCwd));
+				const args = { ...(call.args as Record<string, unknown>), changes: described.map(({ change }) => change) };
 				const judgmentArgs = context?.toolSecrets?.sanitizeArguments(args, tool.name) ?? args;
-				return { tool: changedFilesTool(tool, files), args, judgmentArgs };
+				const names = described.map(file => file.names);
+				return { tool: changedFilesTool(tool, names), args, judgmentArgs };
 			},
 			batchId: call.batchId ?? toolCallId,
 			callers: nestedCallOrigin(context, toolCallId).callers,

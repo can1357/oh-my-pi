@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
+import type { Judge } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -41,6 +42,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { FakeLspOptions } from "./fixtures/fake-lsp-server";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { fakeJudge } from "./helpers/ttsr-judged-rules";
 import { toolSession } from "./helpers/ucodingagen7";
 
 const EXT = ".gated";
@@ -69,8 +71,8 @@ afterEach(async () => {
 const session = () => toolSession(cwd, { settings: Settings.isolated() });
 const lsp = () => new LspTool(session()) as unknown as AgentTool;
 
-/** Has a rule without a judge, which blocks whatever it covers, gate calls below `src/secret`. */
-const guardSecret = (fields: Partial<Rule> = {}) => {
+/** Has a rule gate calls below `src/secret`; without a `judge` it blocks whatever it covers. */
+const guardSecret = (fields: Partial<Rule> = {}, judge?: Judge) => {
 	const manager = new TtsrManager({
 		enabled: true,
 		contextMode: "discard",
@@ -95,7 +97,7 @@ const guardSecret = (fields: Partial<Rule> = {}) => {
 		sessionManager: { getCwd: () => cwd },
 		settings: Settings.isolated(),
 		emitSessionEvent: async () => {},
-		ruleJudge: () => undefined,
+		ruleJudge: () => judge,
 	} as unknown as TtsrCoordinatorHost;
 	return new TtsrCoordinator(host, manager);
 };
@@ -381,12 +383,14 @@ describe("a gate on the files a language server changes", () => {
 			signal,
 			onJudged,
 			delegated,
+			judge,
 			guard,
 			toolCallId = "call-1",
 		}: {
 			signal?: AbortSignal;
 			onJudged?: (call: GatedCall) => void | Promise<void>;
 			delegated?: Record<string, unknown>;
+			judge?: Judge;
 			/** Checks the calls in place of a gate made for this one, and counts what it refuses. */
 			guard?: ToolGuard;
 			toolCallId?: string;
@@ -410,13 +414,13 @@ describe("a gate on the files a language server changes", () => {
 			new EventBus(),
 			runtime,
 		);
-		const runner = new ExtensionRunner([extension], runtime, cwd, SessionManager.inMemory(), {} as ModelRegistry);
+		const runner = new ExtensionRunner([extension], runtime, cwd, SessionManager.inMemory(cwd), {} as ModelRegistry);
 		const native = lsp();
 		runner.setNativeToolResolver(name =>
 			name === "lsp" ? { tool: native, makeContext: () => ({ settings }) as AgentToolContext } : undefined,
 		);
 		const [replacement] = wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
-		const coordinator = guardSecret(fields);
+		const coordinator = guardSecret(fields, judge);
 		const wrapped = new ExtensionToolWrapper(replacement ?? native, runner) as ExtensionToolWrapper<any>;
 		const context = {
 			settings,
@@ -679,6 +683,63 @@ describe("a gate on the files a language server changes", () => {
 			await expect(call).rejects.toThrow("Split the edit");
 		}
 		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+	});
+
+	/** The judge requests about the files a server edit of `documentChanges` changes, run in the directory `at`. */
+	const judgedChanges = async (documentChanges: WorkspaceEdit["documentChanges"], at = cwd) => {
+		const { judge, requests } = fakeJudge({});
+		const [args, responses] = cases.rename;
+		const real = cwd;
+		cwd = at;
+		try {
+			await run(args, responses({ documentChanges }), { globs: ["src/open/**"] }, { judge });
+		} finally {
+			await shutdownAll();
+			configCache.delete(at);
+			cwd = real;
+		}
+		return requests
+			.map(({ state }) => {
+				const { content } = state as { content: string };
+				return JSON.parse(content);
+			})
+			.filter(call => "changes" in call);
+	};
+	const siblings = ["a", "b", "c", "d"].map(name => `${name}${EXT}`);
+
+	it("[gate-160] judges files behind one link in one request per file type, and names the real files", async () => {
+		for (const name of siblings) await Bun.write(path.join(cwd, "src/open", name), "target()\n");
+		await fs.symlink("src/open", path.join(cwd, "alias"));
+		const [first, ...linked] = siblings;
+		const files = [`src/open/${first}`, ...linked.map(name => `alias/${name}`)];
+		const [judged, ...more] = await judgedChanges(files.map(textEdit));
+		expect(more).toEqual([]);
+		expect(judged.changes.map((change: { realPath?: string }) => change.realPath)).toEqual([
+			undefined,
+			...linked.map(name => path.join(cwd, "src/open", name)),
+		]);
+	});
+
+	it("[gate-161] judges the files of a directory moved below a link in one request per file type", async () => {
+		for (const name of siblings) await Bun.write(path.join(cwd, "src/open/pkg", name), "target()\n");
+		await fs.symlink("src/open", path.join(cwd, "alias"));
+		// The directory itself has no file type.
+		expect(await judgedChanges([move("alias/pkg", "alias/moved")])).toHaveLength(2);
+	});
+
+	it("[gate-162] judges files in one request when the working directory is a link", async () => {
+		for (const name of siblings) await Bun.write(path.join(cwd, "src/open", name), "target()\n");
+		const link = path.join(cwd, "linked-cwd");
+		await fs.symlink(cwd, link);
+		// The server names the real files, and the rule names them below the working directory.
+		const [judged, ...more] = await judgedChanges(
+			siblings.map(name => textEdit(`src/open/${name}`)),
+			link,
+		);
+		expect(more).toEqual([]);
+		expect(judged.changes.map((change: { path: string }) => change.path)).toEqual(
+			siblings.map(name => path.join(cwd, "src/open", name)),
+		);
 	});
 
 	/** Common server edits of several operations, by the file they write last. */

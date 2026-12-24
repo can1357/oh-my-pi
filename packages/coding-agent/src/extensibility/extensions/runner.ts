@@ -1047,7 +1047,7 @@ export class ExtensionRunner {
 			};
 			const refusal = await check(call);
 			if (refusal !== undefined) throw new Error(refusal);
-			if (findsFiles) context = { ...context, judgeFiles: foundFilesJudge(call, context, check) };
+			if (findsFiles) context = { ...context, judgeFiles: foundFilesJudge(call, context, this.cwd, check) };
 		}
 		return (await resolved.tool.execute(
 			toolCallId,
