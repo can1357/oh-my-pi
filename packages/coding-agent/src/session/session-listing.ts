@@ -28,6 +28,7 @@ import {
 	type SessionOrigin,
 	resolveSessionLeafId,
 } from "./session-entries";
+import { parseSessionFileName } from "./session-header-id";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
@@ -1340,19 +1341,6 @@ async function holdsEntry(file: string, id: string, storage: SessionStorage): Pr
 		return false;
 	}
 	return found;
-}
-
-/**
- * The creation time (epoch milliseconds) and session id a generated
- * `<file-safe timestamp>_<id>.jsonl` name records
- * (`2026-10-26T18-29-27-740Z_…`, the ISO time with `:` and `.` replaced);
- * `undefined` for any other name.
- */
-export function parseSessionFileName(file: string): { createdAt: number; id: string } | undefined {
-	const match = /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3})Z_(.+)\.jsonl$/.exec(path.basename(file));
-	if (!match) return undefined;
-	const createdAt = Date.parse(`${match[1]}:${match[2]}:${match[3]}.${match[4]}Z`);
-	return Number.isFinite(createdAt) ? { createdAt, id: match[5] } : undefined;
 }
 
 /** Options for {@link findSessionContinuation}. */
