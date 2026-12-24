@@ -471,6 +471,12 @@ status line shows `cwd ↳ child` and uses the child's branch, status, and pull
 requests. The system prompt and advisor are told about it. `git://` reads and
 completion and unqualified `issue://`, `pr://`, and `mr://` reads use the same
 checkout until the system prompt is rebuilt.
+
+`omp` skips automatic adoption in your home directory and at temporary directory
+roots (the OS temp directory and, on Unix, `/tmp` and `/var/tmp`). A checkout
+created there by another process won't become your active project. Discovery
+still works in workspace folders under those roots.
+
 Relative file paths and explicitly named targets are unchanged. Run
 `omp config set git.childRepoDiscovery false` (or turn off **Discover Child
 Repository** in `/settings`) to skip the scan: child directories are not probed
