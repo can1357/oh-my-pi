@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import { type InsertRequest, InsertState } from "@oh-my-pi/pi-coding-agent/session/history-insert";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -30,6 +31,56 @@ function lock() {
 	};
 }
 
+/**
+ * As {@link lock}, but held by another thread, which commits 300 ms after the returned call: late enough for this
+ * thread to be blocked by then.
+ */
+async function lockElsewhere(): Promise<() => void> {
+	const holder = ({ data }: MessageEvent<{ dbPath: string; cell: SharedArrayBuffer }>) => {
+		// Runs from its source text in the worker, out of reach of this file's imports.
+		const { Database: Peer } = require("bun:sqlite") as { Database: typeof Database };
+		const peer = new Peer(data.dbPath);
+		peer.run("BEGIN IMMEDIATE");
+		postMessage("locked");
+		Atomics.wait(new Int32Array(data.cell), 0, 0);
+		Bun.sleepSync(300);
+		peer.run("COMMIT");
+		peer.close();
+		process.exit();
+	};
+	const cell = new Int32Array(new SharedArrayBuffer(4));
+	const locked = Promise.withResolvers<void>();
+	const worker = new NativeWorker(`data:text/javascript,${encodeURIComponent(`onmessage = ${holder}`)}`);
+	worker.addEventListener("message", () => locked.resolve());
+	worker.addEventListener("error", (event: ErrorEvent) => locked.reject(new Error(event.message)));
+	worker.postMessage({ dbPath, cell: cell.buffer });
+	await locked.promise;
+	return () => {
+		Atomics.store(cell, 0, 1);
+		Atomics.notify(cell, 0);
+	};
+}
+
+/** Resolves with the state of the first batch once a worker has begun it; `script` replaces the worker's own. */
+function firstBatchBegun(script?: string): Promise<Int32Array> {
+	const begun = Promise.withResolvers<Int32Array>();
+	globalThis.Worker = class extends NativeWorker {
+		constructor(entry: string | URL, options?: WorkerOptions) {
+			super(script ?? entry, options);
+		}
+		override postMessage(request: InsertRequest): void {
+			super.postMessage(request);
+			const state = new Int32Array(request.cell);
+			const poll = setInterval(() => {
+				if (Atomics.load(state, 0) === InsertState.Queued) return;
+				clearInterval(poll);
+				begun.resolve(state);
+			}, 5);
+		}
+	} as unknown as typeof Worker;
+	return begun.promise;
+}
+
 const recent = () => storage.getRecent(10).map(entry => [entry.prompt, entry.useCount]);
 const stored = () => {
 	using db = new Database(dbPath);
@@ -58,10 +109,14 @@ it("keeps the event loop running and recall complete while a write waits, and st
 });
 
 it("stores what waits before a close returns, also behind a write that runs", async () => {
+	const begun = firstBatchBegun();
+	const releaseSoon = await lockElsewhere();
 	void storage.add("running");
 	void storage.flush();
-	await Bun.sleep(100);
+	const state = await begun;
 	void storage.add("queued");
+	expect(Atomics.load(state, 0)).toBe(InsertState.Running);
+	releaseSoon();
 	HistoryStorage.close();
 	expect(stored()).toEqual([
 		["running", 1],
@@ -70,29 +125,21 @@ it("stores what waits before a close returns, also behind a write that runs", as
 });
 
 it("gives up a close after its time limit while the worker's write hangs", async () => {
-	const running = Promise.withResolvers<void>();
-	globalThis.Worker = class extends NativeWorker {
-		constructor() {
-			// Takes the batch and never finishes it.
-			super("data:text/javascript,onmessage = ({ data }) => Atomics.store(new Int32Array(data.cell), 0, 1);");
-		}
-		override postMessage(request: { cell: SharedArrayBuffer }): void {
-			super.postMessage(request);
-			const state = new Int32Array(request.cell);
-			const poll = setInterval(() => {
-				if (Atomics.load(state, 0) !== 1) return;
-				clearInterval(poll);
-				running.resolve();
-			}, 5);
-		}
-	} as unknown as typeof Worker;
+	// The hanging write's own connection: with it open, closing the store's does not checkpoint.
+	const release = lock();
+	// Takes the batch and never finishes it.
+	const begun = firstBatchBegun(
+		"data:text/javascript,onmessage = ({ data }) => Atomics.store(new Int32Array(data.cell), 0, 1);",
+	);
 	void storage.add("held");
 	void storage.flush();
 	void storage.add("behind it");
-	await running.promise;
+	await begun;
 	const startedAt = performance.now();
 	HistoryStorage.close();
-	expect(performance.now() - startedAt).toBeWithin(2_900, 4_500);
+	const took = performance.now() - startedAt;
+	release();
+	expect(took).toBeWithin(2_900, 4_500);
 	expect(stored()).toEqual([]);
 }, 10_000);
 
@@ -114,11 +161,18 @@ it("stores prompts on this thread while the OS refuses a worker", async () => {
 	]);
 });
 
-it("deletes a prompt whose write still runs", async () => {
-	void storage.add("doomed");
+it("deletes a prompt whose write still runs, and writes the others of its batch only once", async () => {
+	const begun = firstBatchBegun();
+	const releaseSoon = await lockElsewhere();
+	void storage.add("kept");
+	const save = storage.add("doomed");
 	void storage.flush();
+	const state = await begun;
 	const [entry] = storage.getRecent(1);
+	expect(Atomics.load(state, 0)).toBe(InsertState.Running);
+	releaseSoon();
 	storage.delete(entry!.id);
-	expect(recent()).toEqual([]);
-	expect(stored()).toEqual([]);
+	await save;
+	expect(recent()).toEqual([["kept", 1]]);
+	expect(stored()).toEqual([["kept", 1]]);
 });
