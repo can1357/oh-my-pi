@@ -6,6 +6,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- `/commit` and `commit.draft()` defer reading the contents of changed paths no agent edited until you `show` or `take` them, listing those paths by status and size, and no longer leave a loose object in `.git` for each binary or large one ([#21660](https://github.com/can1357/oh-my-pi/issues/21660), [#21495](https://github.com/can1357/oh-my-pi/pull/21495) by [@tcoppi](https://github.com/tcoppi))
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes
@@ -76,7 +80,6 @@
 - Printing a `commit` draft in eval shows only its summary, without the receipt of the last `take()` or `commit()` ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm)).
 - `d.commit(subject, amend=True)` in eval now rewords HEAD when nothing is selected; while changes await review it also needs `allow_empty=True` ([#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 - A bash call that runs while another is still busy now says that later calls' `wait`, `jobs` and `%N` cannot see the background jobs it leaves running ([#24101](https://github.com/can1357/oh-my-pi/pull/24101) by [@alphastorm](https://github.com/alphastorm)).
-- `/commit` and `commit.draft()` defer reading the contents of changed paths no agent edited until you `show` or `take` them, listing those paths by status and size, and no longer leave a loose object in `.git` for each binary or large one ([#21660](https://github.com/can1357/oh-my-pi/issues/21660), [#21495](https://github.com/can1357/oh-my-pi/pull/21495) by [@tcoppi](https://github.com/tcoppi))
 
 ### Changed
 
