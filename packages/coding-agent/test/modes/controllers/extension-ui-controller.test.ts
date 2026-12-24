@@ -847,8 +847,8 @@ describe("ExtensionUiController tool approval", () => {
 
 	describe("a key bound to approve and to queue", () => {
 		const key = "ctrl+q";
-		/** An approval over a running turn whose composer queues through the real follow-up path. */
-		function queueing(draft?: (composer: InteractiveModeContext["composer"]) => void, settings?: Settings) {
+		/** A running turn whose composer queues through the real key and follow-up path; `ask` opens the approval. */
+		function composing(draft?: (composer: InteractiveModeContext["composer"]) => void, settings?: Settings) {
 			const h = makeHarness(settings);
 			const queued = vi.fn(
 				async (_text: string, _options?: { images?: unknown[]; streamingBehavior?: string }) => true,
@@ -856,11 +856,18 @@ describe("ExtensionUiController tool approval", () => {
 			Object.assign(h.ctx.session, { isStreaming: true, prompt: queued, prewarmModelConnection: () => {} });
 			const input = new InputController(h.ctx);
 			Object.assign(h.ctx, {
-				handleFollowUp: () => input.handleFollowUp(),
+				handleFollowUp: (key?: string) => input.handleFollowUp(key),
 				withLocalSubmission: (_text: string, submit: () => Promise<unknown>) => submit(),
 			});
+			input.setupKeyHandlers();
 			draft?.(h.composer);
-			const pending = h.controller.showCollabAwareApproval(prompt);
+			return { h, queued, ask: () => h.controller.showCollabAwareApproval(prompt) };
+		}
+
+		/** The same with the approval shown over it and its arming delay elapsed. */
+		function queueing(...args: Parameters<typeof composing>) {
+			const { h, queued, ask } = composing(...args);
+			const pending = ask();
 			now = 2_000;
 			return { h, pending, queued };
 		}
@@ -1016,6 +1023,89 @@ describe("ExtensionUiController tool approval", () => {
 				h.press(key);
 				expect(await pending).toBe("once");
 			});
+
+			/** Auto-repeats of the held key, as plain presses. */
+			const hold = (h: Harness, ms: number) => {
+				for (let held = 0; held < ms; held += 33) {
+					h.press(key);
+					pass(33);
+				}
+			};
+			it.each([
+				["before the first repeat", () => pass(100)],
+				[
+					"between repeats",
+					(h: Harness) => {
+						pass(660);
+						hold(h, 3_000);
+					},
+				],
+			])("never approves a call that appears while it is held, %s", async (_name, until) => {
+				const { h, queued, ask } = composing(composer => composer.setText("also run the tests"));
+				h.press(key);
+				await flushMicrotasks();
+				expect(queued).toHaveBeenCalledTimes(1);
+				until(h);
+				const pending = ask();
+				pass(560);
+				hold(h, 3_000);
+				expect(h.approvalSlot()).toBe(true);
+				expect(approves(h, key)).toBe(false);
+				pass(2_000);
+				h.press(key);
+				expect(await pending).toBe("once");
+				expect(queued).toHaveBeenCalledTimes(1);
+			});
+
+			it.each([
+				["keys", (h: Harness) => h.press("a", "backspace")],
+				[
+					"an edit Tern reports",
+					(h: Harness) => {
+						const edit = { type: "edit", key: "input", from: 0, cursor: 0 } as const;
+						bubbleEvent([h.composer.field], { ...edit, to: 0, text: "a", cursor: 1, len: 1 });
+						bubbleEvent([h.composer.field], { ...edit, to: 1, text: "", len: 0 });
+					},
+				],
+			])("approves a call that appears after %s in the composer", async (_name, act) => {
+				const { h, ask } = composing(composer => composer.setText("also run the tests"));
+				h.press(key);
+				await flushMicrotasks();
+				act(h);
+				expect(h.composer.text()).toBe("");
+				const pending = ask();
+				pass(500);
+				h.press(key);
+				expect(await pending).toBe("once");
+			});
+
+			it.each([
+				["lands", 1],
+				["fails", 0],
+			] as const)(
+				"does not approve with a second press made before the call appeared, once the image %s",
+				async (how, sent) => {
+					let load!: AttachmentLoad;
+					const { h, queued, ask } = composing(composer => {
+						load = composer.beginAttachment("image");
+					});
+					h.press(key);
+					pass(50);
+					h.press(key);
+					pass(50);
+					const pending = ask();
+					pass(900);
+					if (how === "lands") load.land(image, undefined, undefined);
+					else load.fail();
+					await flushMicrotasks();
+					expect(h.composer.text().trim()).toBe("");
+					expect(queued).toHaveBeenCalledTimes(sent);
+					expect(h.approvalSlot()).toBe(true);
+					pass(2_000);
+					h.press(key);
+					expect(await pending).toBe("once");
+				},
+			);
 
 			it("hints approve only for keys that approve now", async () => {
 				const { h, pending } = await afterQueueing();

@@ -65,7 +65,8 @@ describe("strict approval keys", () => {
 				hasDraft,
 				handleInput: key => void forwarded.push(key),
 				queue: () => {},
-				onClick: () => () => {},
+				resting: () => undefined,
+				endRest: () => {},
 				handlePaste: () => {},
 			},
 		});

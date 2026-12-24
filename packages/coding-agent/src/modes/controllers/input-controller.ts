@@ -720,6 +720,14 @@ export class InputController {
 			this.ctx.interceptInput(event => this.#stagePendingPaste(event)),
 			// Newest interceptor first: a tag letter typed in link-hint mode reaches nothing else.
 			this.ctx.interceptInput(event => this.#handleLinkHintInput(event)),
+			// Behind the hold: a held press counts when it is replayed, after the message it waited for.
+			this.ctx.interceptInput(event => {
+				composer.queueKeyRest.observe(
+					event,
+					event.type === "key" && this.ctx.keybindings.matches(event.key, "app.message.followUp"),
+				);
+				return false;
+			}),
 			// Input arriving while an image paste lands waits for it, ahead of every other hook.
 			this.ctx.interceptInput(this.#holdInput),
 			composer.addActionHandler(act => this.#onComposerAction(act)),
@@ -890,7 +898,7 @@ export class InputController {
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
 			["app.session.resume", () => this.ctx.showSessionSelector()],
-			["app.message.followUp", () => void this.handleFollowUp()],
+			["app.message.followUp", () => void this.handleFollowUp(key.id)],
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
 			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
@@ -1098,11 +1106,15 @@ export class InputController {
 	 * queued handover holds the composer's submissions, so a Send click waits until it is placed.
 	 */
 	#afterHeldInput(paste: () => void): void {
+		const place = (): void => {
+			this.ctx.composer.queueKeyRest.end();
+			paste();
+		};
 		const handover = (): void => {
 			const reserved = this.#handoverReservations.get(handover);
 			this.#handoverReservations.delete(handover);
 			try {
-				paste();
+				place();
 			} finally {
 				reserved?.();
 			}
@@ -1110,7 +1122,7 @@ export class InputController {
 		// Queued ahead of any submission still waiting: a Send click after it waits until it is placed.
 		const reserves = !this.ctx.composer.waitingForAttachments();
 		if (!this.#holdIfHeld(handover)) {
-			paste();
+			place();
 			return;
 		}
 		if (reserves) this.#handoverReservations.set(handover, this.ctx.composer.reserveAttachments());
@@ -2898,13 +2910,19 @@ export class InputController {
 		}
 	}
 
-	/** Send editor text as a follow-up message (queued behind current stream). */
-	async handleFollowUp(): Promise<void> {
-		// Sent with its attachments: one still loading holds the follow-up until it is in.
-		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
+	/** Send editor text as a follow-up message (queued behind current stream); `key` is the key that asked for it. */
+	async handleFollowUp(key?: string): Promise<void> {
 		const composer = this.ctx.composer;
+		// Sent with its attachments: one still loading holds the follow-up until it is in.
+		const waits = composer.afterAttachments(() => {
+			// Its presses held meanwhile come next, also when the attachment failed and left no message.
+			if (key !== undefined) composer.queueKeyRest.start(key);
+			void this.handleFollowUp(key);
+		});
+		if (waits) return;
 		// Every attachment has a chip in the text, so blank text is no message.
 		if (composer.text().trim() === "") return;
+		if (key !== undefined) composer.queueKeyRest.start(key);
 		const captured = this.#captureDraft(composer.expandedText().trim(), composer.richText());
 		let { text, richText, images, imageLinks } = captured;
 		const audios = captured.audios;

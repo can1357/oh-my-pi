@@ -8171,8 +8171,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.handleDequeue();
 	}
 
-	handleFollowUp(): Promise<void> {
-		return this.#inputController.handleFollowUp();
+	handleFollowUp(key?: string): Promise<void> {
+		return this.#inputController.handleFollowUp(key);
 	}
 
 	restoreCompactionQueueToEditor(status?: string): void {
