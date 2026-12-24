@@ -72,6 +72,12 @@ function questionKey(name: string, question: Question): QuestionKey {
 	];
 }
 
+/** Whether `a` and `b`, both asked under the id `name`, share their cached answer. */
+export function sameQuestion(name: string, a: Question, b: Question): boolean {
+	const key = questionKey(name, b);
+	return questionKey(name, a).every((part, index) => part === key[index]);
+}
+
 /** Resolve dimension IDs inside the current transaction: maintenance can remove an unused question. */
 class InternedIds<Parts extends string[]> {
 	readonly #find: Statement<{ id: number }, string[]>;

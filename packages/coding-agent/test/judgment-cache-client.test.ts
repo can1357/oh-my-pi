@@ -3,7 +3,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import type { JudgmentRequest, NoulQuestion } from "@oh-my-pi/pi-ai";
 import { type BilledAnswers, JudgmentCacheClient } from "@oh-my-pi/pi-coding-agent/judgment";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 
 const MODEL = "test/judge";
 const QUESTION: NoulQuestion = { type: "noul", instructions: "Is it done?" };
@@ -48,6 +48,34 @@ describe("judgment cache client", () => {
 			await client.close();
 		}
 	});
+
+	it("finds recorded answers while another connection holds up the writes", async () => {
+		using temp = TempDir.createSync("omp-judgment-shared-");
+		const dbPath = temp.join("cache.db");
+		// An interactive host waits up to 5 s for a lock, longer than the lookups here take.
+		const previousHost = setInteractiveHost(true);
+		const client = await openClient(dbPath);
+		using other = new Database(dbPath);
+		try {
+			client.record(MODEL, await client.lookup(MODEL, request("stored")), { done: QUESTION }, billed());
+			await client.flush();
+			const unrelated = await client.lookup(MODEL, request("waiting"));
+			other.run("BEGIN IMMEDIATE");
+			client.record(MODEL, unrelated, { done: QUESTION }, billed());
+			// On a loaded machine the thread that answers now may need longer to start than one lookup waits.
+			for (let i = 0; i < 2; i++) {
+				if ("done" in (await client.lookup(MODEL, request("stored"))).answers) break;
+			}
+			for (const state of ["stored", "stored", "waiting"]) {
+				expect((await client.lookup(MODEL, request(state))).answers, state).toEqual(billed().answers);
+			}
+			other.run("COMMIT");
+		} finally {
+			await client.close();
+			setInteractiveHost(previousHost);
+		}
+		expect(other.query<{ n: number }, []>("SELECT count(*) AS n FROM judgment_answer").get()?.n).toBe(2);
+	}, 20_000);
 
 	it("drops answers instead of queueing without limit while the database is blocked", async () => {
 		using temp = TempDir.createSync("omp-judgment-shared-");
