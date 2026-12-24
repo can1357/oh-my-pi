@@ -25,7 +25,7 @@ const VOCAB_ALL = VOCAB_APPLICATOR | VOCAB_VALIDATION | VOCAB_UNEVALUATED;
 export interface Resource {
 	/** Absolute URI without fragment. */
 	readonly uri: string;
-	readonly root: object;
+	readonly root: object | boolean;
 	readonly draft: Draft;
 	readonly vocab: number;
 	/** `$dynamicAnchor` names declared in this resource, with their subschemas. */
@@ -110,7 +110,11 @@ export class Registry {
 		}
 		const resource = this.#resource(uri);
 		if (resource === undefined) throw new OmpTypeError(`unresolved $ref: ${ref}`);
-		if (fragment === "") return { schema: resource.root, location: this.#locations.get(resource.root)! };
+		if (fragment === "") {
+			const location =
+				typeof resource.root === "object" ? this.#locations.get(resource.root)! : { base: resource.uri, resource };
+			return { schema: resource.root, location };
+		}
 		if (fragment.charCodeAt(0) === 47) return this.#pointer(resource, fragment, ref);
 		let name: string;
 		try {
@@ -132,6 +136,7 @@ export class Registry {
 	#pointer(resource: Resource, fragment: string, ref: string): Target {
 		const tokens = parseLocalRefPointer(`#${fragment}`);
 		if (tokens === undefined) throw new OmpTypeError(`invalid $ref: ${ref}`);
+		if (typeof resource.root !== "object") throw new OmpTypeError(`unresolved $ref: ${ref}`);
 		let node: unknown = resource.root;
 		let location = this.#locations.get(resource.root)!;
 		for (const token of tokens) {
@@ -156,7 +161,7 @@ export class Registry {
 		const document = this.#pending.get(uri);
 		if (document !== undefined) {
 			this.#pending.delete(uri);
-			if (typeof document === "object" && document !== null) this.#addDocument(uri, document);
+			this.#register(uri, document);
 			return this.#resources.get(uri);
 		}
 		// The URI may name a resource embedded in a document not yet indexed.
@@ -168,10 +173,14 @@ export class Registry {
 	#indexPending(): void {
 		for (const [uri, document] of this.#pending) {
 			this.#pending.delete(uri);
-			if (typeof document === "object" && document !== null && !this.#resources.has(uri)) {
-				this.#addDocument(uri, document);
-			}
+			if (!this.#resources.has(uri)) this.#register(uri, document);
 		}
+	}
+
+	#register(uri: string, document: unknown): void {
+		if (typeof document === "object" && document !== null) this.#addDocument(uri, document);
+		// Boolean documents have no identifiers or anchors to key in the location map.
+		else if (typeof document === "boolean") this.#newResource(uri, document, this.#draft);
 	}
 
 	#addDocument(retrieval: string, root: object): Target {
@@ -182,7 +191,7 @@ export class Registry {
 		return { schema: root, location: own };
 	}
 
-	#newResource(uri: string, root: object, inherited: Draft): Resource {
+	#newResource(uri: string, root: object | boolean, inherited: Draft): Resource {
 		const dialect = (root as Record<string, unknown>).$schema;
 		let draft = inherited;
 		let vocab = VOCAB_ALL;
