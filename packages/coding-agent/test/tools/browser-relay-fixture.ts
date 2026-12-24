@@ -25,7 +25,9 @@ export async function prepareRelayExtension(
 	const dir = await installRelayExtension(path.join(root, "extension"), { registryFile, relayUrl: null });
 	const id = await unpackedExtensionId(dir);
 	if (!id) throw new Error("Missing relay extension directory");
-	const [manifest] = await writeRelayNativeHost([id], {
+	const {
+		manifests: [manifest],
+	} = await writeRelayNativeHost([id], {
 		home: root,
 		configHome: root,
 		dir: path.join(root, "native-host"),

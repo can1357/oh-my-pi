@@ -11,7 +11,7 @@ import {
 import { formatBtwInjectText } from "../../../session/btw-history-model";
 import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
-import { providerDisplayText, providerTextView } from "../../transcript/provider-text";
+import { providerDisplayText, providerMarkdown } from "../../transcript/provider-text";
 import "../../styles/panels/btw";
 
 /** Names the secrets a side answer's text holds placeholders of; without it they show unnamed. */
@@ -26,9 +26,7 @@ export function sideMarkdown(
 	obfuscator?: SideAnswerSecrets,
 	growing?: boolean,
 ): Pick<TspMarkdownProps, "text" | "marks"> {
-	const clean = sanitizeDisplayText(text).trim();
-	const view = providerTextView(clean, obfuscator?.(), growing);
-	return view ? { text: view.text, marks: view.marks } : { text: clean };
+	return providerMarkdown(sanitizeDisplayText(text).trim(), obfuscator?.(), growing);
 }
 
 /** An answer split around its `<inject>` block: prose before, the card (a text per line, then its state/action), prose after. */
@@ -36,6 +34,8 @@ export function BtwInjectAnswer(props: {
 	readonly parts: BtwInjectParts;
 	readonly state: BtwInjectState;
 	readonly stream: boolean;
+	/** Fallback steer text when `parts.verbatim` is true (e.g. `<inject/>` echoing the turn's question). */
+	readonly fallbackText?: string;
 	/** The role of the prose around the card. */
 	readonly role?: string;
 	/** Click action id emitted when the user sends a pending steer directly from the card. */
@@ -49,6 +49,7 @@ export function BtwInjectAnswer(props: {
 	const after = sideMarkdown(parts.after, obfuscator, props.stream);
 	const sent = props.state === "sent";
 	const clickable = !sent && !props.stream && props.sendAction !== undefined;
+	const rawInject = parts.verbatim ? (props.fallbackText ?? "") : parts.inject;
 	const actionSpans: TspSpan[] = sent
 		? [{ s: "success", t: `➤ ${BTW_INJECTED_LABEL}` }]
 		: [
@@ -59,7 +60,7 @@ export function BtwInjectAnswer(props: {
 		<col gap="sm">
 			{before.text && <md role={props.role} {...before} stream={props.stream} />}
 			<col role="omp.btw.inject" tone={sent ? "success" : "user"} gap="xs">
-				{providerDisplayText(formatBtwInjectText(parts.inject), obfuscator?.(), props.stream && !parts.closed)
+				{providerDisplayText(formatBtwInjectText(rawInject), obfuscator?.(), props.stream && !parts.closed)
 					.split("\n")
 					.map(line => (
 						<text text={line} wrap="word" />
@@ -81,6 +82,8 @@ export function BtwAnswerBody(props: {
 	readonly answer: string;
 	readonly inject: BtwInjectState | undefined;
 	readonly stream: boolean;
+	/** Fallback steer text when the answer uses verbatim `<inject/>`. */
+	readonly fallbackInjectText?: string;
 	readonly role?: string;
 	readonly sendAction?: string;
 	readonly sendKey?: string;
@@ -94,6 +97,7 @@ export function BtwAnswerBody(props: {
 				parts={parts}
 				state={props.inject}
 				stream={props.stream}
+				fallbackText={props.fallbackInjectText}
 				sendAction={props.sendAction}
 				sendKey={props.sendKey}
 				obfuscator={props.obfuscator}
