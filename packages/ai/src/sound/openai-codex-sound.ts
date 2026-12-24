@@ -41,6 +41,18 @@ export class SoundLostReplyError extends Error {
 	override readonly name = "SoundLostReplyError";
 }
 
+/** A clip was made, but its audio could not be downloaded. */
+export class SoundDownloadError extends Error {
+	override readonly name = "SoundDownloadError";
+	constructor(
+		message: string,
+		readonly taskId: string | undefined,
+		options?: ErrorOptions,
+	) {
+		super(message, options);
+	}
+}
+
 const contentSchema = type({
 	type: "string",
 	"text?": "string | null",
@@ -64,8 +76,6 @@ const replySchema = type({
 const voiceSchema = type({ voice_id: "string", description: "string" });
 
 const voicesSchema = type({ voices: voiceSchema.array(), "next_after?": "string | null" });
-
-const createdVoiceSchema = type({ voice_id: "string" });
 
 const historySchema = type({
 	generations: type({ task_id: "string", created_at: "string", prompt_preview: "string" }).array(),
@@ -194,8 +204,7 @@ async function readClip(content: SoundContent[], options: SoundOptions, requeste
 		return { ...clip, audio: body.bytes };
 	} catch (error) {
 		if (options.signal?.aborted) throw error;
-		const recovery = taskId ? ` Task ID: ${taskId} (fetch it with result; do not generate again).` : "";
-		throw new SoundRequestError(`The clip was made but its download failed (${toError(error).message}).${recovery}`, {
+		throw new SoundDownloadError(`The clip was made but its download failed (${toError(error).message})`, taskId, {
 			cause: error,
 		});
 	}
@@ -321,12 +330,6 @@ export function createCodexSoundClient(model: Model<Api>, options: SoundOptions)
 				reason = ` (${error.message})`;
 			}
 			throw new SoundRequestError(`Voice ${voiceId} has no preview; only catalog voices do${reason}.`);
-		},
-		async createVoice(description, script) {
-			const { structured } = await call("sound.create_voice", { description, script_hint: script });
-			const voice = createdVoiceSchema(structured);
-			if (voice instanceof type.errors) throw malformed(model, voice.summary);
-			return voice.voice_id;
 		},
 		async history(after) {
 			const { structured } = await call("sound.list_generations", { limit: HISTORY_LIMIT, after });

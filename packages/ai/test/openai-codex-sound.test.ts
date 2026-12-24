@@ -250,7 +250,8 @@ describe("OpenAI Sound client", () => {
 			return reply({ content: clipContent });
 		};
 		const client = createSoundClient(model, { apiKey: codexToken("acct-1"), fetch: fetchImpl });
-		await expect(client.generate({ description: "rain", seconds: 1 })).rejects.toThrow(TASK);
+		const generated = client.generate({ description: "rain", seconds: 1 });
+		await expect(generated).rejects.toMatchObject({ name: "SoundDownloadError", taskId: TASK });
 	});
 
 	test("takes the reply to its own request and stops listening, even if the stream stays open", async () => {

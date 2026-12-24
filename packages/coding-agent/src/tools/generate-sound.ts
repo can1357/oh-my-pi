@@ -3,7 +3,13 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { createSoundClient, type SoundClip, SoundLostReplyError, type SoundVoice } from "@oh-my-pi/pi-ai/sound";
+import {
+	createSoundClient,
+	type SoundClip,
+	SoundDownloadError,
+	SoundLostReplyError,
+	type SoundVoice,
+} from "@oh-my-pi/pi-ai/sound";
 import { isEnoent, isRecord, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -46,8 +52,8 @@ const samplingSchema = type({
 });
 
 const generateSoundSchema = type({
-	op: type("'generate' | 'voices' | 'create_voice' | 'result'").describe("operation"),
-	"description?": type("string").describe("what to hear, or how the new voice sounds"),
+	op: type("'generate' | 'voices' | 'result'").describe("operation"),
+	"description?": type("string").describe("what to hear"),
 	"seconds?": type("0.1 <= number <= 180").describe("length of the new audio, in 0.1 s steps"),
 	"output_path?": type("string").describe(".wav file to write"),
 	"genres?": type("string[]").describe("up to 5"),
@@ -62,7 +68,6 @@ const generateSoundSchema = type({
 	"seed?": type("number.integer >= 0").describe("reuse for similar takes"),
 	"sampling?": samplingSchema,
 	"retry_task_id?": type("string").describe("unconfirmed task to resume with its original request"),
-	"script?": type("string").describe("sentence the new voice is made from"),
 	"query?": type("string").describe("voice search words"),
 	"source?": type("'saved' | 'catalog'").describe("limit voice search to saved or catalog voices"),
 	"limit?": type("1 <= number.integer <= 50").describe("voices to list"),
@@ -142,11 +147,16 @@ async function prepareWavPath(outputPath: string, cwd: string): Promise<string> 
 		throw new ToolError(`output_path must end in .wav: ${outputPath}`);
 	}
 	const resolved = resolveToCwd(outputPath, cwd);
+	const parent = path.dirname(resolved);
+	try {
+		await fs.mkdir(parent, { recursive: true });
+		await fs.access(parent, fs.constants.W_OK);
+	} catch (error) {
+		// A file where a folder is needed has a different error code on each platform.
+		throw new ToolError(`Cannot use the folder of output_path (${toError(error).message}): ${outputPath}`);
+	}
 	assertNotHeldOpen(resolved);
 	if ((await statIfExists(resolved))?.isDirectory()) throw new ToolError(`output_path is a directory: ${outputPath}`);
-	const parent = path.dirname(resolved);
-	await fs.mkdir(parent, { recursive: true });
-	await fs.access(parent, fs.constants.W_OK);
 	return resolved;
 }
 
@@ -234,9 +244,23 @@ function validateGenerateParams(params: GenerateSoundParams): void {
 	}
 }
 
-/** Say how to find out what happened before the model pays for, or permanently saves, the same thing twice. */
-function rethrowWithHint(error: unknown, hint: string): never {
-	if (error instanceof SoundLostReplyError) throw new ToolError(`${error.message}. ${hint}`);
+/** The call that fetches a clip this one made. Without `extend_path`, an extension would replace the clip it continues. */
+function fetchCall(params: GenerateSoundParams, taskId: string): string {
+	const join = params.extend_path === undefined ? "" : `, extend_path=${JSON.stringify(params.extend_path)}`;
+	return `op="result", task_id="${taskId}"${join}`;
+}
+
+/** Say how to get a clip that was or may have been made, before the model pays for the same one again. */
+function rethrowWithRecovery(error: unknown, params: GenerateSoundParams): never {
+	if (error instanceof SoundDownloadError && error.taskId) {
+		throw new ToolError(`${error.message}. Fetch it with ${fetchCall(params, error.taskId)}; do not generate again.`);
+	}
+	if (params.op === "generate" && (error instanceof SoundLostReplyError || error instanceof SoundDownloadError)) {
+		const join = params.extend_path === undefined ? "" : ` If it is listed, use ${fetchCall(params, "<its ID>")}.`;
+		throw new ToolError(
+			`${error.message}. The service may still make the clip: check op="result" without task_id before generating again.${join}`,
+		);
+	}
 	throw error;
 }
 
@@ -272,10 +296,6 @@ export function createGenerateSoundTool(
 		strict: false,
 		approval: args => {
 			const { op, output_path }: Record<string, unknown> = isRecord(args) ? args : {};
-			if (op === "create_voice") {
-				// The explicit policy makes even yolo mode ask.
-				return { tier: "write", override: true, policy: "prompt", reason: "A saved voice cannot be deleted." };
-			}
 			return (op === "voices" || op === "result") && !output_path ? "read" : "write";
 		},
 		approvalRestrictionPaths: args => touchedPaths(args, getCwd()),
@@ -335,7 +355,7 @@ async function runSound(
 			await writeWav(filePath, wav, signal);
 		} catch (error) {
 			const recovery = taskId
-				? ` The clip was still made (Task ID: ${taskId}): recover it with op="result"${previous ? ` and extend_path="${params.extend_path}"` : ""}; do not generate again.`
+				? ` The clip was still made: fetch it with ${fetchCall(params, taskId)}; do not generate again.`
 				: "";
 			throw new ToolError(`Could not save the clip (${toError(error).message}).${recovery}`);
 		}
@@ -377,18 +397,6 @@ async function runSound(
 		return reply(label, [`${shown.length} of ${matches.length} matching voices:`, ...rows].join("\n"));
 	}
 
-	if (params.op === "create_voice") {
-		const description = required(params, "description");
-		const script = required(params, "script");
-		const { client, label } = await connect();
-		const voiceId = await client
-			.createVoice(description, script)
-			.catch(error =>
-				rethrowWithHint(error, 'The voice may still have been saved: check op="voices" before creating it again.'),
-			);
-		return reply(label, `Saved the voice as ${voiceId}. Speak with it through voice_id.`, { voiceId });
-	}
-
 	if (params.op === "result") {
 		if (params.task_id === undefined) {
 			if (params.after !== undefined && !params.after.trim()) {
@@ -405,7 +413,8 @@ async function runSound(
 		const previous = params.extend_path !== undefined ? await loadExtendedClip(params.extend_path, cwd) : undefined;
 		if (previous?.taskId === taskId) throw new ToolError(`${params.extend_path} already ends with this clip.`);
 		const { client, label } = await connect();
-		return save(label, filePath, await client.clip(taskId), previous?.clip);
+		const fetched = await client.clip(taskId).catch(error => rethrowWithRecovery(error, params));
+		return save(label, filePath, fetched, previous?.clip);
 	}
 
 	const description = required(params, "description");
@@ -431,11 +440,6 @@ async function runSound(
 			continueTaskId: previous?.taskId,
 			retryTaskId: params.retry_task_id,
 		})
-		.catch(error =>
-			rethrowWithHint(
-				error,
-				'The service may still make the clip: check op="result" without task_id before generating again.',
-			),
-		);
+		.catch(error => rethrowWithRecovery(error, params));
 	return save(label, filePath, clip, previous?.clip);
 }

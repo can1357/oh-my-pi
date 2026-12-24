@@ -60,7 +60,6 @@ const fetchImpl: FetchImpl = async (input, init) => {
 	const structured: Record<string, unknown> = {
 		"sound.list_voices": { voices },
 		"sound.get_voice": { voice_id: args.voice_id, description: "Calm British\nnarrator" },
-		"sound.create_voice": { voice_id: "voice_new" },
 		"sound.list_generations": {
 			generations: [{ task_id: taskId(1), created_at: args.after ? "older" : "newer", prompt_preview: "rain" }],
 			next_cursor: args.after ? null : "cursor-1",
@@ -142,7 +141,7 @@ describe("generate_sound", () => {
 		const badCases: [Partial<GenerateSoundParams>, string][] = [
 			[{ output_path: "hum.mp3" }, "must end in .wav"],
 			[{ output_path: "existing-dir.wav" }, "is a directory"],
-			[{ output_path: "not-a-dir/a.wav" }, "ENOTDIR"],
+			[{ output_path: "not-a-dir/a.wav" }, "Cannot use the folder of output_path"],
 			[{ extend_path: "" }, "is not a file"],
 			[{ extend_path: "existing-dir.wav" }, "is not a file"],
 			[{ extend_path: "missing.wav" }, "not found"],
@@ -259,14 +258,34 @@ describe("generate_sound", () => {
 			};
 		ctx.fetch = loseReplyTo("sound.generate_audio");
 		await expect(run({ ...clip, output_path: "a.wav" })).rejects.toThrow('check op="result" without task_id');
-		ctx.fetch = loseReplyTo("sound.create_voice");
-		const voice = { op: "create_voice", description: "Old sailor", script: "The harbor was quiet." } as const;
-		await expect(run(voice)).rejects.toThrow('check op="voices"');
+		ctx.fetch = loseReplyTo("sound.extend_audio");
+		await expect(run({ ...clip, output_path: "hum.wav", extend_path: "hum.wav" })).rejects.toThrow(
+			/check op="result" without task_id.*task_id="<its ID>", extend_path="hum\.wav"/,
+		);
 		// Looking up the clip to extend comes before the paid request, so nothing can have been made.
 		ctx.fetch = loseReplyTo("sound.get_audio_result");
 		await expect(run({ ...clip, output_path: "a.wav", extend_path: "hum.wav" })).rejects.toThrow(
 			/could not be loaded .*Clips belong to the ChatGPT login that made them\.$/,
 		);
+	});
+
+	test("keeps the earlier clip when an extension is fetched again after its download failed", async () => {
+		await run({ ...clip, output_path: "hum.wav" });
+		const before = await fs.readFile(inCwd("hum.wav"));
+		ctx.fetch = async (input, init) =>
+			String(input).startsWith("https://files.example/")
+				? new Response("expired", { status: 410 })
+				: fetchImpl(input, init);
+		const failure = run({ ...clip, output_path: "hum.wav", extend_path: "hum.wav" });
+		await expect(failure).rejects.toThrow(/HTTP 410.*op="result", task_id="audiogen_3+", extend_path="hum\.wav"/);
+		expect(await fs.readFile(inCwd("hum.wav"))).toEqual(before);
+
+		// Following that advice into the same file adds the new part instead of replacing the clip.
+		const advice = { op: "result", task_id: taskId(3), extend_path: "hum.wav", output_path: "hum.wav" } as const;
+		await expect(run(advice)).rejects.toThrow('extend_path="hum.wav"');
+		ctx.fetch = fetchImpl;
+		await run(advice);
+		expect(decodeWav(await fs.readFile(inCwd("hum.wav"))).pcm).toHaveLength(2 * FRAMES);
 	});
 
 	test.skipIf(process.platform === "win32")("extending in place keeps an owner-only file private", async () => {
@@ -318,22 +337,7 @@ describe("generate_sound", () => {
 		expect(calls).toEqual([{ name: "sound.get_voice", args: { voice_id: "voice_b" } }]);
 	});
 
-	test("saves a voice only from a complete request", async () => {
-		await expect(run({ op: "create_voice", description: "Old sailor" })).rejects.toThrow("needs script");
-		expect(calls).toHaveLength(0);
-		const request = { op: "create_voice", description: "Old sailor", script: "The harbor was quiet." } as const;
-		expect(await run(request)).toContain("voice_new");
-		expect(calls).toEqual([
-			{ name: "sound.create_voice", args: { description: "Old sailor", script_hint: "The harbor was quiet." } },
-		]);
-	});
-
-	test("always asks before saving a voice, and lets lookups through as reads", () => {
-		for (const mode of ["always-ask", "write", "yolo"] as const) {
-			const config = { generate_sound: "allow" };
-			expect(resolveApproval(tool, { op: "create_voice" }, mode, config).policy).toBe("prompt");
-		}
-		expect(resolveApproval(tool, { op: "create_voice" }, "yolo", { generate_sound: "deny" }).policy).toBe("deny");
+	test("lets lookups through as reads and treats everything that writes a file as a write", () => {
 		for (const [args, tier] of [
 			[{ op: "voices" }, "read"],
 			[{ op: "result" }, "read"],
