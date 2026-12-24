@@ -1,6 +1,6 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -18,6 +18,9 @@ describe("AgentSession tool-call loop guard", () => {
 	let current: AgentSession | undefined;
 	const harness = useSessionHarness();
 	beforeAll(() => harness.authStorage.keys.setRuntime("openai", "openai-test-key"));
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
 
 	function mockTool(name: string, output: string): AgentTool {
 		return {
@@ -166,7 +169,8 @@ describe("AgentSession tool-call loop guard", () => {
 		exempt?: string[];
 		tools?: AgentTool[];
 		tolerant?: boolean; // a refused bridged call is recorded and the cell carries on
-		background?: boolean; // the steps run after the model turn ends
+		background?: boolean | "live"; // the steps run after the model turn ends; "live": before the run's next request
+		prompts?: number; // user prompts, each running the cell
 		idle?: boolean; // the cell runs while no model turn is running
 		models: number;
 		marker?: boolean;
@@ -175,6 +179,7 @@ describe("AgentSession tool-call loop guard", () => {
 		refusals?: number;
 		omit?: string; // no recorded refusal contains this
 		executions?: number; // runs of the cell's tool
+		absent?: string[]; // cell data neither the last request nor the session log holds
 	};
 
 	const lookupTool: AgentTool = {
@@ -221,6 +226,7 @@ describe("AgentSession tool-call loop guard", () => {
 			marker: true,
 			text: "lookup",
 			redirects: 1,
+			absent: ["no such task"],
 		},
 		{
 			scenario: "counts an empty vibe_wait poll a cell makes, though vibe_wait is exempt by default (issue #18871)",
@@ -243,11 +249,12 @@ describe("AgentSession tool-call loop guard", () => {
 		{
 			scenario: "keeps cyclic cell arguments with different other keys apart in the loop guard",
 			steps: [0, 1, 2].map(id => ["echo", { value: cyclic(id) }] as Call),
-			tools: [echoTool],
-			tolerant: true,
+			// Accepts what validation refuses, so the calls succeed and only their arguments can tell them apart.
+			tools: [{ ...echoTool, lenientArgValidation: true }],
 			threshold: 3,
 			models: 2,
 			marker: false,
+			executions: 3,
 		},
 		{
 			scenario: "redirects a cell whose calls name tools that do not exist as a streak of unresolved calls",
@@ -261,6 +268,7 @@ describe("AgentSession tool-call loop guard", () => {
 			threshold: 3,
 			models: 2,
 			text: "tools that do not exist",
+			absent: ["pach", "a.txt"],
 		},
 		{
 			scenario: "counts a cell call that names no tool",
@@ -295,6 +303,41 @@ describe("AgentSession tool-call loop guard", () => {
 			background: true,
 			models: 2,
 			redirects: 1,
+		},
+		{
+			scenario: "delivers a repeat a cell reaches after its turn ended to the live run's next request",
+			steps: times(5, lookupCall),
+			threshold: 3,
+			exempt: ["wait"],
+			background: "live",
+			models: 2,
+			marker: true,
+			redirects: 1,
+			absent: ["no such task"],
+		},
+		{
+			scenario: "redirects one failing call that a cell repeats over different item ids",
+			steps: [
+				...[1, 2, 3].map(id => ["echo", { value: `item ${id}` }] as Call),
+				...[1, 2, 3].map(id => ["lookup", { op: "done", task: `item ${id}` }] as Call),
+			],
+			tools: [lookupTool, echoTool],
+			threshold: 3,
+			exempt: ["wait"],
+			models: 2,
+			marker: true,
+			text: "`lookup` call pattern repeated",
+			redirects: 1,
+		},
+		{
+			scenario: "does not carry a cell's streak into the next prompt",
+			steps: [lookupCall],
+			prompts: 2,
+			threshold: 2,
+			exempt: ["wait"],
+			models: 4,
+			marker: false,
+			redirects: 0,
 		},
 		{
 			scenario: "reports a cyclic cell argument as the tool's refusal and still counts the repeats",
@@ -363,13 +406,25 @@ describe("AgentSession tool-call loop guard", () => {
 			},
 		};
 		const turns = row.idle ? 0 : (row.turns ?? 1);
+		const prompts = row.prompts ?? 1;
 		const mock = createMockModel({
 			provider: "openai",
-			responses: [
+			responses: Array.from({ length: prompts }, () => [
 				...Array.from({ length: turns }, () => toolCallResponse("run_cell", { code: "loop" }, "tc-cell")),
 				{ content: ["Done."] },
-			],
+			]).flat(),
 		});
+		if (row.background === "live") {
+			// The session's turn-end work has finished and the next request is not yet built.
+			const setOnTurnEnd = Agent.prototype.setOnTurnEnd;
+			vi.spyOn(Agent.prototype, "setOnTurnEnd").mockImplementation(function (this: Agent, onTurnEnd) {
+				setOnTurnEnd.call(this, async (...args) => {
+					await onTurnEnd?.(...args);
+					release();
+					await background;
+				});
+			});
+		}
 		const { session, settings } = harness.create({
 			mock,
 			model: mock,
@@ -385,8 +440,10 @@ describe("AgentSession tool-call loop guard", () => {
 		cfgModelToolCallLoopGuardThreshold.set(session.settings, row.threshold);
 		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
 		if (row.idle) await bridge();
-		await session.prompt(row.idle ? "hello" : "run the cell");
-		await session.waitForIdle();
+		for (let i = 0; i < prompts; i++) {
+			await session.prompt(row.idle ? "hello" : "run the cell");
+			await session.waitForIdle();
+		}
 		if (row.background) {
 			release();
 			await background;
@@ -395,18 +452,30 @@ describe("AgentSession tool-call loop guard", () => {
 			(message): message is CustomMessage =>
 				message.role === "custom" && message.customType === "tool-call-loop-redirect",
 		);
-		return { mock, redirects, refusals, executions };
+		const entries = session.sessionManager.getEntries();
+		return { mock, redirects, entries, refusals, executions };
 	}
 
 	it.each(cellCases)("$scenario", async row => {
-		const { mock, redirects, refusals, executions } = await runCell(row);
+		const { mock, redirects, entries, refusals, executions } = await runCell(row);
 
 		expect(mock.calls).toHaveLength(row.models);
 		const lastContext = JSON.stringify(mock.calls[row.models - 1]!.context.messages);
 		if (row.marker) expect(lastContext).toContain("tool_call_loop_detected");
 		if (row.marker === false) expect(lastContext).not.toContain("tool_call_loop_detected");
 		if (row.text) expect(lastContext).toContain(row.text);
-		if (row.redirects !== undefined) expect(redirects).toHaveLength(row.redirects);
+		if (row.redirects !== undefined) {
+			expect(redirects).toHaveLength(row.redirects);
+			const persisted = entries.filter(
+				entry => entry.type === "custom_message" && entry.customType === "tool-call-loop-redirect",
+			);
+			expect(persisted).toHaveLength(row.redirects);
+		}
+		if (row.background === "live") expect(lastContext.split("tool_call_loop_detected")).toHaveLength(2);
+		for (const data of row.absent ?? []) {
+			expect(lastContext).not.toContain(data);
+			expect(JSON.stringify(entries)).not.toContain(data);
+		}
 		if (row.refusals !== undefined) expect(refusals).toHaveLength(row.refusals);
 		if (row.omit) expect(refusals.every(message => !message.includes(row.omit!))).toBe(true);
 		if (row.executions !== undefined) expect(executions).toBe(row.executions);
