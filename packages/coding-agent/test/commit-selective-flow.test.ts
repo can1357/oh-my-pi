@@ -13,6 +13,7 @@ import { createDraft, type Draft, type DraftSource } from "@oh-my-pi/pi-coding-a
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -818,6 +819,61 @@ describe("selective commit flow", () => {
 			await expect(draft.show(target)).rejects.toThrow(/No changed path matches/);
 		}
 		expect(draft.selection()).toEqual(selected);
+	});
+
+	it("reports zero lines for a grep take or drop that changes nothing when text files are in scope", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.txt": "one\n" });
+		await repo.edit({ "a.txt": "one\ntwo\n" });
+		const draft = await repo.draft();
+
+		expect(await draft.take({ grep: "two" })).toBe("Selected 0 change line(s).");
+		expect(draft.drop({ grep: "two" })).toBe("Deselected 1 change line(s).");
+		expect(draft.drop({ grep: "two" })).toBe("Deselected 0 change line(s).");
+		expect(await draft.take({ grep: "two" })).toBe("Selected 1 change line(s).");
+		expect(await draft.take({ grep: "two" })).toBe("Selected 0 change line(s).");
+		const selected = draft.selection();
+		expect(await draft.take({ grep: "no such line" })).toBe("Selected 0 change line(s).");
+		expect(draft.selection()).toEqual(selected);
+	});
+
+	it("runs the rest of an eval cell after a repeated grep take and drop", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.txt": "one\n" });
+		await repo.edit({ "a.txt": "one\ntwo\n" });
+		const session = preludeSession(repo);
+		const prelude = createCommitPrelude(session);
+		session.getEvalPreludes = () => [prelude];
+		const code = [
+			"const d = await commit.draft({ silent: true });",
+			'await d.take({ grep: "two" });',
+			'await d.drop({ grep: "two" });',
+			'await d.drop({ grep: "two" });',
+			'print("reached the end");',
+		].join("\n");
+
+		const result = await executeJs(code, { cwd: repo.root, sessionId: crypto.randomUUID(), session });
+
+		expect(result.output).toContain("reached the end");
+		expect(result.exitCode).toBe(0);
+	});
+
+	it("refuses a grep take when the only change is a whole-file one", async () => {
+		const repo = await emptyRepo();
+		await Bun.write(repo.at("blob.bin"), new Uint8Array([0, 1, 2, 3]));
+		const draft = await repo.draft();
+
+		await expect(draft.take({ grep: "anything" })).rejects.toThrow(/No change line matches/);
+		expect(draft.selection()).toEqual([]);
+	});
+
+	it("reports zero lines for a grep drop while the only change is an unread unrecorded path", async () => {
+		const repo = await emptyRepo();
+		await Bun.write(repo.at("notes.txt"), "marker\n");
+		const draft = await repo.draft();
+
+		expect(draft.drop({ grep: "marker" })).toBe("Deselected 0 change line(s).");
+		expect(draft.selection()).toEqual([]);
 	});
 
 	it("takes an unrecorded tracked path whole, as the Unrecorded hint advises", async () => {
