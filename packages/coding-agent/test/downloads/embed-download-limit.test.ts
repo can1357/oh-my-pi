@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as daemonClientModule from "../../src/daemon/client";
-import type { ManagedChild, ModuleContext, ModuleTunnel } from "../../src/daemon/module";
+import type { ChildExit, ManagedChild, ModuleContext, ModuleTunnel } from "../../src/daemon/module";
 import { INFER_EMBED_INIT_TIMEOUT_MS, inferModule } from "../../src/daemon/modules/infer";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE, type OpenResult } from "../../src/daemon/protocol";
 import { MnemopiEmbedClient } from "../../src/mnemopi/embed-client";
@@ -37,7 +37,7 @@ describe("daemon limit on an embedding model init", () => {
 				fromChild = sink;
 			},
 			onStderr: () => {},
-			exited: new Promise(() => {}),
+			exited: Promise.withResolvers<ChildExit>().promise,
 			kill,
 			pauseOutput: async () => {},
 			resumeOutput: () => {},
