@@ -39,6 +39,7 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { BtwSpanMessage } from "./btw-controller";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -2041,29 +2042,40 @@ export class InputController {
 				// briefly first: a second Enter steers it, as does a message no side turn took.
 				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
 					const sessionId = this.ctx.sessionManager.getSessionId();
-					const direct = await Promise.race([
-						doubleEnter.pressed.then(() => true),
-						Bun.sleep(Math.max(0, doubleEnter.at + DIRECT_DOUBLE_ENTER_MS - Date.now())).then(() => false),
-					]);
+					const spanMessage: BtwSpanMessage = {
+						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						images,
+						draft: { text, richText, imageLinks: inputImageLinks },
+					};
+					// Optimistically show the aside card immediately (no dead air) while allowing a quick
+					// second Enter to cancel it without firing a side turn and steer straight to main.
+					const stage = this.ctx.stageBtwAside?.(spanMessage);
+					const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
+						doubleEnter.pressed.then(() => "direct"),
+						Bun.sleep(Math.max(0, doubleEnter.at + DIRECT_DOUBLE_ENTER_MS - Date.now())).then(() => "aside"),
+					];
+					if (stage) racers.push(stage.runEnded);
+					const outcome = await Promise.race(racers);
 					// The hold is long enough for the session to change, the run to end or compaction to start.
 					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+						stage?.cancel();
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						return;
+					}
+					if (outcome === "stopped") {
+						stage?.cancel();
 						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
 						return;
 					}
 					if (this.ctx.session.isCompacting) {
+						stage?.cancel();
 						this.ctx.queueCompactionMessage(text, "steer", images, { richText, preserveDraft: true });
 						return;
 					}
-					if (
-						!direct &&
-						this.ctx.session.isStreaming &&
-						(await this.ctx.askBtwWhileWorking({
-							question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-							images,
-							draft: { text, richText, imageLinks: inputImageLinks },
-						}))
-					)
-						return;
+					if (outcome === "aside" && this.ctx.session.isStreaming) {
+						if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(spanMessage)) return;
+					}
+					stage?.cancel();
 				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
