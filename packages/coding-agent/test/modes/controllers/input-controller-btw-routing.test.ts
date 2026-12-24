@@ -21,10 +21,7 @@ function streaming(
 		session: { isStreaming: true, runStartedAt: ranMs === null ? undefined : Date.now() - ranMs },
 	});
 	new InputController(t.ctx).setupEditorSubmitHandler();
-	const submit = async (text: string) => {
-		t.editor.setText(text);
-		await submitDraft(t.editor, text);
-	};
+	const submit = (text: string) => submitDraft(t.editor, text);
 	return { ...t, askBtwWhileWorking, submit };
 }
 
@@ -50,6 +47,36 @@ describe("Enter while main works", () => {
 			expect(t.session.prompt).toHaveBeenCalledTimes(1);
 			expect(t.session.prompt.mock.calls[0]![1]).toMatchObject({ streamingBehavior: "steer" });
 		}
+	});
+
+	it.each(["aside", "steer"] as const)("routes /steer only to main with steeringTarget %s", async target => {
+		const t = streaming({ steeringTarget: target });
+		await t.submit("/steer   also add new arrivals");
+		expect(t.session.steer).toHaveBeenCalledTimes(1);
+		expect(t.session.steer).toHaveBeenCalledWith("also add new arrivals", undefined, {
+			richText: ["also add new arrivals"],
+		});
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("shows usage instead of sending a whitespace-only /steer during a turn", async () => {
+		const t = streaming();
+		await t.submit("/steer   ");
+		expect(t.fn.showStatus).toHaveBeenCalledWith("Usage: /steer <message>");
+		expect(t.session.steer).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("keeps the idle /steer draft without sending it or starting a turn", async () => {
+		const t = streaming();
+		t.session.isStreaming = false;
+		const draft = "/steer also add new arrivals";
+		await t.submit(draft);
+		expect(t.fn.showStatus).toHaveBeenCalledWith("No active turn to steer");
+		expect(t.editor.text()).toBe(draft);
+		expect(t.session.steer).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
 	});
 
 	it("steers a follow-up sent before asides arm, without asking the side conversation", async () => {
