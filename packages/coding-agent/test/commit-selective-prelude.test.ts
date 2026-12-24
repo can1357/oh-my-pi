@@ -148,7 +148,7 @@ describe("commit JavaScript facade", () => {
 		expect(calls).toEqual([{ action: "draft", agents: "self", repo: "../ws" }]);
 
 		await expect(run(`await d.commit("fix: x", { no_verify: true })`)).rejects.toThrow(
-			'commit(): unknown option "no_verify"; expected body, fixes, amend, noVerify, allowEmpty, silent',
+			'commit(): unknown option "no_verify"; expected body, fixes, amend, noVerify, allowEmpty, allowReview, silent',
 		);
 		await expect(run(`await d.take("a.ts", { unit: ["1a"] })`)).rejects.toThrow('take(): unknown option "unit"');
 		expect(calls).toHaveLength(1);

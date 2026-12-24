@@ -121,19 +121,25 @@ export async function commitSelection(
 		signal?: AbortSignal;
 	},
 ): Promise<CommitOutcome> {
-	if (!request.allowReview) {
-		const unreviewed = draft.unreviewedRewrites();
-		if (unreviewed.length > 0) {
-			const guides = unreviewed
-				.map(path => `show(${JSON.stringify(path)}), then take(${JSON.stringify(path)}, units)`)
+	const changes = draft.selection();
+	const emptyAmend = request.amend === true && changes.length === 0;
+	if (!request.allowReview && !(changes.length === 0 && (request.allowEmpty || emptyAmend))) {
+		const details = draft.unreviewedRewriteDetails();
+		if (details.length > 0) {
+			const describe = (entry: { path: string; actors: string[] }) =>
+				entry.actors.length > 0 ? `${entry.path} (rewritten by ${entry.actors.join(", ")})` : entry.path;
+			const guides = details
+				.map(entry =>
+					entry.oneActorInScope
+						? `show(${JSON.stringify(entry.path)}), then take(${JSON.stringify(entry.path)}, units) for the lines you want`
+						: `show(${JSON.stringify(entry.path)}) and review whose lines those are; take(${JSON.stringify(entry.path)}, units) only for your own lines`,
+				)
 				.join("; ");
 			throw new Error(
-				`Refusing to commit: ${unreviewed.join(", ")} hold rewrites of in-scope lines that are not selected, so committing now would silently drop them. ${guides} — or pass allowReview: true to commit without them.`,
+				`Refusing to commit: ${details.map(describe).join(", ")} hold rewrites of in-scope lines that are not selected, so committing now would silently drop them. ${guides} — or pass allowReview: true to commit without them.`,
 			);
 		}
 	}
-	const changes = draft.selection();
-	const emptyAmend = request.amend === true && changes.length === 0;
 	if (emptyAmend && !request.allowEmpty && draft.needsReview) {
 		throw new Error(
 			"Nothing selected, but changes await review; take() what belongs in the amend, or allow an empty selection to change only the message.",
