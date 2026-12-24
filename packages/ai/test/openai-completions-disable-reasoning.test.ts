@@ -1,10 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import type { OpenAICompletionsOptions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import type { Context, Model, ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { capturePayload, completionsModel, expectFields, userContext } from "./helpers/tai8";
+import { capturePayload, completionsModel, expectFields, recordingFetch, userContext } from "./helpers/tai8";
 
 const custom = (spec: Partial<ModelSpec<"openai-completions">>) =>
 	completionsModel({
@@ -164,5 +165,39 @@ describe("Fireworks MiniMax M2 / GPT-OSS reasoning_effort tiers", () => {
 
 	it("keeps the Fireworks-wide minimal→none mapping for glm-5.1", async () => {
 		expect((await capturePayload(bundled("glm-5.1"), userContext(), disabled)).reasoning_effort).toBe("none");
+	});
+});
+
+// llama-server only reads `chat_template_kwargs` to switch Qwen4 thinking off (#23180).
+describe("llama.cpp Qwen4 thinking switch", () => {
+	// `streamSimple`, not `capturePayload`: the mandatory-effort clamp that turned
+	// `off` into `low` runs above the provider.
+	const send = async (options: SimpleStreamOptions) => {
+		const fetch = recordingFetch([
+			{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] },
+			"[DONE]",
+		]);
+		const model = completionsModel({
+			id: "qwen4-35b-a3b",
+			provider: "llama.cpp",
+			baseUrl: "http://llama.invalid/v1",
+			reasoning: true,
+		});
+		await streamSimple(model, userContext(), { apiKey: "test-key", fetch, ...options }).result();
+		return fetch.bodies[0];
+	};
+
+	it("disables through the chat template when thinking is off", async () => {
+		const body = await send({ disableReasoning: true });
+		expect(body.chat_template_kwargs).toEqual({ preserve_thinking: true, enable_thinking: false });
+		expect(body.reasoning_effort).toBeUndefined();
+	});
+
+	it("keeps the top-level switch and effort when thinking is on", async () => {
+		expectFields(await send({ reasoning: Effort.High }), {
+			enable_thinking: true,
+			reasoning_effort: "high",
+			chat_template_kwargs: { preserve_thinking: true, reasoning_effort: "high" },
+		});
 	});
 });
