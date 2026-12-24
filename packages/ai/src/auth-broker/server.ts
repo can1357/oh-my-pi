@@ -14,6 +14,7 @@ import { type Type, type } from "@oh-my-pi/omptype";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
+import { refreshesOnUseOnly } from "../registry/oauth";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
 import { AuthBrokerRefresher, type AuthBrokerRefresherSchedule } from "./refresher";
@@ -334,12 +335,14 @@ function resolveRefresherSchedule(
 }
 
 function computeRotatesInMs(
-	entry: { credential: { type: string; expires?: number } },
+	entry: { provider: string; credential: { type: string; expires?: number } },
 	schedule: RefresherSchedule,
 	nextSweepAt: number,
 	serverNowMs: number,
 ): number | null {
 	if (!schedule.enabled || entry.credential.type !== "oauth") return null;
+	// The sweep skips these logins: announcing a rotation would make clients wait for one that never comes.
+	if (refreshesOnUseOnly(entry.provider)) return null;
 	const expires = entry.credential.expires;
 	if (typeof expires !== "number" || !Number.isFinite(expires)) return null;
 	if (!Number.isFinite(nextSweepAt) || !Number.isFinite(schedule.intervalMs) || schedule.intervalMs <= 0) return null;

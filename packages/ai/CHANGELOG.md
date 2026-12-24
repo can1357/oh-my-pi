@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- OAuth providers can set `refreshOnUseOnly` so an idle login refreshes only behind a request that uses it ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).

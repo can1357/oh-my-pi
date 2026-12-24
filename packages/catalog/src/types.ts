@@ -1771,6 +1771,11 @@ export interface ModelAccountAccess {
 	 * the account in hand. Absent when the account's catalog listed no tiers.
 	 */
 	serviceTiers?: readonly string[];
+	/**
+	 * Discovery did not ask this account, as its login refreshes only on use and
+	 * had expired. It may serve the model, so credential selection keeps it.
+	 */
+	unasked?: true;
 }
 
 /** One Cursor `RequestedModel.parameters` entry recovered from rich discovery. */
@@ -1922,7 +1927,7 @@ export interface Model<TApi extends Api = Api> {
 	/**
 	 * Per-account availability recorded by multi-account discovery: provider
 	 * account key (Codex: ChatGPT `chatgpt_account_id`) → that account's entitlements on this model. An account appears
-	 * only when its own catalog lists the model, so credential selection can
+	 * only when its own catalog lists the model or was not asked for ({@link ModelAccountAccess.unasked}), so credential selection can
 	 * route account-gated models (e.g. `gpt-daybreak-blue-latest`) straight to eligible accounts. Absent on bundled/config rows.
 	 */
 	accountAccess?: Readonly<Record<string, ModelAccountAccess>>;

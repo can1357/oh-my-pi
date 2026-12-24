@@ -217,12 +217,14 @@ export function renderProviderModels(
 /**
  * Options for {@link runModelsListing}: render the catalog from a caller-supplied registry after loading
  * extensions (CLI `-e` paths and `settings.extensions`) and discovering their providers (issue #905).
- * The caller is responsible for refreshing built-in providers.
+ * Built-in providers are refreshed too only with {@link RunModelsListingOptions.refreshBuiltIns}.
  */
 export interface RunModelsListingOptions {
 	modelRegistry: ModelRegistry;
 	cwd: string;
 	action?: ModelsAction;
+	/** Refresh the built-in catalogs as well, once the extensions' providers are registered. */
+	refreshBuiltIns?: boolean;
 	pattern?: string;
 	json?: boolean;
 	/** Catalog kind to list; defaults to chat models. */
@@ -264,9 +266,19 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 		for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
 			modelRegistry.registerProvider(name, config, sourceId);
 		}
+		if (action === "refresh") {
+			// The user asks for the full lists, so this counts as using every account.
+			const names = new Set(runtime.pendingProviderRegistrations.map(({ name }) => name));
+			await Promise.all(Array.from(names, name => modelRegistry.refreshIdleAccounts(name)));
+		}
 		runtime.pendingProviderRegistrations = [];
-		// Discover runtime (extension) provider catalogs now that they are registered.
-		await modelRegistry.refreshRuntimeProviders(action === "refresh" ? "online" : "online-if-uncached");
+		// Discover catalogs only now: an extension may set how a built-in provider's login refreshes.
+		const strategy = action === "refresh" ? "online" : "online-if-uncached";
+		if (options.refreshBuiltIns) {
+			await modelRegistry.refresh(strategy, { refreshCommandCredentials: action === "refresh" });
+		} else {
+			await modelRegistry.refreshRuntimeProviders(strategy);
+		}
 
 		for (const warning of modelRegistry.drainConfigWarnings()) {
 			process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
@@ -288,7 +300,7 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 
 /**
  * Entry point for the standalone `omp models` command: bootstraps auth storage, settings, and the
- * model registry, force/cache-refreshes built-in providers per action, then runs {@link runModelsListing}.
+ * model registry, then runs {@link runModelsListing} with the built-in providers refreshed per action.
  */
 export async function runModelsCommand({ action, pattern, flags }: ModelsCommandArgs): Promise<void> {
 	if (action === "find" && !pattern?.trim()) {
@@ -309,14 +321,11 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 		if (refresh && !flags.json && process.stderr.isTTY) {
 			process.stderr.write("Refreshing models from all providers…\n");
 		}
-		await modelRegistry.refresh(
-			refresh ? "online" : "online-if-uncached",
-			refresh ? { refreshCommandCredentials: true } : undefined,
-		);
 		await runModelsListing({
 			modelRegistry,
 			cwd,
 			action,
+			refreshBuiltIns: true,
 			pattern,
 			json: flags.json ?? false,
 			kind: flags.kind ?? "chat",

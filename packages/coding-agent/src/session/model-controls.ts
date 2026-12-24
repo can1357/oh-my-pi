@@ -480,20 +480,18 @@ export class ModelControls {
 	}
 
 	async #getScopedModelsWithApiKey(): Promise<Array<{ model: Model; thinkingLevel?: ThinkingLevel }>> {
-		const apiKeysByProvider = new Map<string, string | undefined>();
+		const hasKeyByProvider = new Map<string, boolean>();
 		const result: Array<{ model: Model; thinkingLevel?: ThinkingLevel }> = [];
 
 		for (const scoped of this.scopedModels) {
 			const provider = scoped.model.provider;
-			let apiKey: string | undefined;
-			if (apiKeysByProvider.has(provider)) {
-				apiKey = apiKeysByProvider.get(provider);
-			} else {
-				apiKey = await this.#host.modelRegistry.getApiKeyForProvider(provider, this.#host.sessionId());
-				apiKeysByProvider.set(provider, apiKey);
+			let hasKey = hasKeyByProvider.get(provider);
+			if (hasKey === undefined) {
+				hasKey = await this.#host.modelRegistry.hasApiKeyForProvider(provider, this.#host.sessionId());
+				hasKeyByProvider.set(provider, hasKey);
 			}
 
-			if (apiKey) {
+			if (hasKey) {
 				result.push(scoped);
 			}
 		}
@@ -538,8 +536,11 @@ export class ModelControls {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const nextModel = availableModels[nextIndex];
 
-		const apiKey = await this.#host.modelRegistry.getApiKey(nextModel, this.#host.sessionId());
-		if (!apiKey) {
+		const hasKey = await this.#host.modelRegistry.hasApiKeyForProvider(nextModel.provider, this.#host.sessionId(), {
+			baseUrl: nextModel.baseUrl,
+			modelId: nextModel.id,
+		});
+		if (!hasKey) {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
 

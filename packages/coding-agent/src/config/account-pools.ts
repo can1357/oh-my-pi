@@ -118,7 +118,7 @@ export class SessionAccountPoolScope {
 	}
 
 	/**
-	 * `registry` with its key lookups (`getApiKey`, `getApiKeyForProvider`,
+	 * `registry` with its key lookups (`getApiKey`, `getApiKeyForProvider`, `hasApiKeyForProvider`,
 	 * `getApiKeyWithCredentialForProvider`, `getApiKeyAndHeaders`, `resolver`)
 	 * routed through this scope. Every other member is the unscoped registry's,
 	 * so model state, discovery, and caches stay shared. A registry another
@@ -136,6 +136,8 @@ export class SessionAccountPoolScope {
 			getApiKeyWithCredentialForProvider,
 			getApiKeyForProvider: (provider, sessionId, options) =>
 				target.getApiKeyForProvider(provider, this.#sessionIdFor(provider, sessionId), options),
+			hasApiKeyForProvider: (provider, sessionId) =>
+				target.hasApiKeyForProvider(provider, this.#sessionIdFor(provider, sessionId)),
 			getApiKeyAndHeaders: async model => {
 				try {
 					const apiKey = await getApiKey(model);

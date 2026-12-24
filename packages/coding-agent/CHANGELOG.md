@@ -85,6 +85,7 @@
 
 ### Added
 
+- Extension OAuth providers can set `oauth.refreshOnUseOnly` so idle logins refresh only behind a request that uses them ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
 - `omp auth-broker` and `omp auth-gateway` accept `-e` and `--no-extensions`, as `omp usage` does ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed

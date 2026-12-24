@@ -104,6 +104,7 @@ export class ResetCredits implements ResetsApi {
 			const base = { ...account, provider };
 			const access = await this.#deps.oauth.accessById(provider, account.credentialId, {
 				signal: options?.signal,
+				background: true,
 			});
 			if (!access?.ok)
 				return {

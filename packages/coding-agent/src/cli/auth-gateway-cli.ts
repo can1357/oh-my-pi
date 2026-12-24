@@ -56,6 +56,7 @@ import {
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
+import { loadBrokerExtensionProviders } from "./auth-broker-cli";
 import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
 import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { untilShutdownSignal } from "./shutdown-signal";
@@ -65,7 +66,7 @@ export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check"
 
 export interface AuthGatewayCommandArgs {
 	action: AuthGatewayAction;
-	/** `serve` also takes the extension flags. */
+	/** `serve` and `check` also take the extension flags. */
 	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
@@ -862,10 +863,18 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const { storage, settings } = await openGatewayAuthStorage(brokerConfig);
 	try {
 		await storage.credentials.reload();
+		// The logins and usage hooks of extension providers: the check refreshes and probes their accounts as the
+		// gateway would, and leaves an expired login that refreshes only on use unrefreshed unless a bundled chat
+		// model can probe it.
+		await loadBrokerExtensionProviders(settings, flags, storage);
 		const results = await storage.health.check({
 			excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 			...(flags.strict
-				? { completionProbe: createStrictCompletionProbe(), completionTimeoutMs: STRICT_PROBE_OVERALL_TIMEOUT_MS }
+				? {
+						completionProbe: createStrictCompletionProbe(),
+						canProbe: provider => pickProbeCandidates(provider).length > 0,
+						completionTimeoutMs: STRICT_PROBE_OVERALL_TIMEOUT_MS,
+					}
 				: {}),
 		});
 
