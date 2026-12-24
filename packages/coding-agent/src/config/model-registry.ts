@@ -56,15 +56,11 @@ import {
 	areModelCacheRowsAbsent,
 	type CacheEntry,
 	claimLocalModelDiscoveryProbe,
-	type ComposedCatalogDescriptor,
 	getModelCacheWriteStats,
-	readComposedCatalog,
-	readComposedCatalogDescriptor,
 	readModelCache,
 	readModelCaches,
 	retainModelCacheConnection,
 	staticCatalogSources,
-	writeComposedCatalog,
 } from "@oh-my-pi/pi-catalog/model-cache";
 import {
 	createModelManager,
@@ -107,6 +103,12 @@ import { redactUrlForLog } from "../utils/redact-url";
 import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
+import {
+	type ComposedCatalogDescriptor,
+	readComposedCatalog,
+	readComposedCatalogDescriptor,
+	writeComposedCatalog,
+} from "./composed-catalog";
 import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
 import { ConfigError, type ConfigFile, type LoadResult } from "./config-file";
 import {
@@ -2386,7 +2388,7 @@ export class ModelRegistry {
 			const rows = this.#composeStandardBase();
 			// Scoped readers may have observed older payloads. Never publish a mixed
 			// snapshot as if it came from the metadata we just read.
-			if (observedMatch()) this.#storeStandardBase(rows, startup, inputs);
+			if (observedMatch()) this.#storeStandardBase(rows, startup, inputs, now);
 			return rows;
 		} finally {
 			if (!hitOnly) this.#startupCatalog = undefined;
@@ -2402,7 +2404,8 @@ export class ModelRegistry {
 		]);
 	}
 
-	#storeStandardBase(rows: Model<Api>[], startup: StartupCatalog, inputs: string): void {
+	/** `readAt`: when the sources behind `inputs` were read, which orders the catalogs of several processes. */
+	#storeStandardBase(rows: Model<Api>[], startup: StartupCatalog, inputs: string, readAt: number): void {
 		// Never serialize transport-bearing/configured providers. An arbitrary header,
 		// request metadata field or custom base URL can contain credentials.
 		const live = new Set([...this.#providerOverrides.keys(), ...this.#modelOverrides.keys()]);
@@ -2437,10 +2440,12 @@ export class ModelRegistry {
 		};
 		try {
 			writeComposedCatalog(
-				inputs,
-				startup.startedAt,
-				expires,
-				serialize(stored, { binaryType: "nodebuffer" }),
+				{
+					inputs,
+					createdAt: readAt,
+					expiresAt: expires,
+					payload: serialize(stored, { binaryType: "nodebuffer" }),
+				},
 				this.#cacheDbPath,
 			);
 		} catch {

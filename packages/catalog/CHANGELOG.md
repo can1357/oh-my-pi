@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `readComposedCatalogDescriptor`, `readComposedCatalog`, `writeComposedCatalog` and `ComposedCatalogDescriptor` from `@oh-my-pi/pi-catalog/model-cache`. The coding agent keeps its composed catalog in a database of its own.
+
 ## [19.8.14] - 2026-12-24
 
 ### Changed

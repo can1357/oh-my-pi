@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
+import { composedCatalogWrites } from "@oh-my-pi/pi-coding-agent/config/composed-catalog";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -11,7 +12,13 @@ describe("composed startup catalog", () => {
 	const fx = useRegistryFixture("composed-catalog-");
 	const config = () => fx.dir.join("models.yml");
 	const open = (settings = Settings.isolated()) => new ModelRegistry(fx.auth, config(), { settings });
-	const db = () => new Database(fx.dir.join("models.db"));
+	const db = () => new Database(fx.dir.join("models-catalog.db"));
+	/** Composes the whole catalog and waits until the worker stored it. */
+	const compose = async (registry = open()) => {
+		const composed = registry.getAll("all");
+		await composedCatalogWrites();
+		return composed;
+	};
 	const stamp = () => {
 		using conn = db();
 		return conn
@@ -35,7 +42,7 @@ describe("composed startup catalog", () => {
 		await Bun.write(config(), `providers:\n  anthropic:\n    headers:\n      X-Gateway-Token: ${secret}\n`);
 		cacheRow("first", Date.now() - 1000);
 		const cold = open();
-		const expected = cold.getAll("all");
+		const expected = await compose(cold);
 		const tiers = expected.map(m => cold.contextWindowTiers(m));
 		{
 			using conn = db();
@@ -62,25 +69,25 @@ describe("composed startup catalog", () => {
 
 	test("provider payloads, effective window settings and models.yml content invalidate the old composition", async () => {
 		const settings = Settings.isolated();
-		const catalog = () => open(settings).getAll("all");
+		const catalog = () => compose(open(settings));
 		cacheRow("first", Date.now() - 1000);
 		cfgExtendedContext.set(settings, false);
-		const windows = catalog();
+		const windows = await catalog();
 		const keys = [stamp().inputs];
 		cfgExtendedContext.set(settings, true);
-		expect(catalog().some((model, i) => model.contextWindow !== windows[i].contextWindow)).toBe(true);
+		expect((await catalog()).some((model, i) => model.contextWindow !== windows[i].contextWindow)).toBe(true);
 		keys.push(stamp().inputs);
 		cacheRow("second", Date.now());
-		expect(catalog().find(m => m.id === "snapshot-probe")?.name).toBe("second");
+		expect((await catalog()).find(m => m.id === "snapshot-probe")?.name).toBe("second");
 		keys.push(stamp().inputs);
 		await Bun.write(config(), "providers:\n  anthropic:\n    baseUrl: https://configured.invalid/v1\n");
-		expect(catalog().find(m => m.provider === "anthropic")?.baseUrl).toBe("https://configured.invalid/v1");
+		expect((await catalog()).find(m => m.provider === "anthropic")?.baseUrl).toBe("https://configured.invalid/v1");
 		keys.push(stamp().inputs);
 		for (let i = 1; i < keys.length; i++) expect(keys[i]).not.toBe(keys[i - 1]);
 	});
 
-	test("snapshots produced by a foreign app, compiled rule set or bundled catalog are not loaded", () => {
-		open().getAll();
+	test("snapshots produced by a foreign app, compiled rule set or bundled catalog are not loaded", async () => {
+		await compose();
 		const { inputs } = stamp();
 		for (const [pattern, other] of [
 			[/app-[^:]+/, "app-other"],
@@ -93,7 +100,7 @@ describe("composed startup catalog", () => {
 				using conn = db();
 				conn.run("UPDATE composed_catalog SET inputs=?,created_at=1", [old]);
 			}
-			open().getAll();
+			await compose();
 			expect(stamp()).toMatchObject({ inputs });
 			expect(stamp().created_at).not.toBe(1);
 		}

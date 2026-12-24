@@ -1,0 +1,131 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, expect, it } from "bun:test";
+import * as path from "node:path";
+import {
+	type ComposedCatalog,
+	composedCatalogDbPath,
+	composedCatalogWrites,
+	readComposedCatalog,
+	readComposedCatalogDescriptor,
+	storeComposedCatalog,
+	writeComposedCatalog,
+} from "@oh-my-pi/pi-coding-agent/config/composed-catalog";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+const NativeWorker = globalThis.Worker;
+const STORE_MODULE = JSON.stringify(path.resolve(import.meta.dir, "../src/config/composed-catalog.ts"));
+const HOUR = 3_600_000;
+let temp: TempDir;
+let cacheDbPath: string;
+let now: number;
+beforeEach(() => {
+	temp = TempDir.createSync("omp-composed-catalog-");
+	cacheDbPath = temp.join("models.db");
+	now = Date.now();
+});
+afterEach(async () => {
+	globalThis.Worker = NativeWorker;
+	await composedCatalogWrites();
+	temp.removeSync();
+});
+
+const catalog = (inputs: string, createdAt = now, size = 100): ComposedCatalog => ({
+	inputs,
+	createdAt,
+	expiresAt: now + HOUR,
+	payload: new Uint8Array(size).fill(inputs.charCodeAt(0)),
+});
+const kept = () => readComposedCatalogDescriptor(cacheDbPath)?.inputs;
+
+it("keeps the event loop running while another process holds the lock, then stores the last catalog", async () => {
+	await storeComposedCatalog(composedCatalogDbPath(cacheDbPath), catalog("old", now - 2));
+	const peer = new Database(composedCatalogDbPath(cacheDbPath));
+	peer.run("BEGIN IMMEDIATE");
+	const startedAt = performance.now();
+	writeComposedCatalog(catalog("first", now - 1), cacheDbPath);
+	writeComposedCatalog(catalog("second"), cacheDbPath);
+	expect(kept()).toBe("old");
+	await Bun.sleep(1);
+	expect(performance.now() - startedAt).toBeLessThan(500);
+	peer.run("COMMIT");
+	peer.close();
+	await composedCatalogWrites();
+	expect(kept()).toBe("second");
+	expect(readComposedCatalog("second", now, cacheDbPath)).toEqual(catalog("second").payload);
+});
+
+it("never replaces a catalog with one read earlier, except one dated in the future", async () => {
+	const dbPath = composedCatalogDbPath(cacheDbPath);
+	await storeComposedCatalog(dbPath, catalog("newer"));
+	await storeComposedCatalog(dbPath, catalog("older", now - 1));
+	expect(kept()).toBe("newer");
+	await storeComposedCatalog(dbPath, catalog("future", now + HOUR));
+	await storeComposedCatalog(dbPath, catalog("present"));
+	expect(kept()).toBe("present");
+});
+
+it("keeps the newest of the catalogs several processes store at once", async () => {
+	const children = [3, 1, 4, 2, 0].map(age =>
+		Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { storeComposedCatalog } from ${STORE_MODULE};
+await storeComposedCatalog(${JSON.stringify(composedCatalogDbPath(cacheDbPath))}, { inputs: "age-${age}", createdAt: ${now - age}, expiresAt: ${now + HOUR}, payload: new Uint8Array(2_000_000).fill(${age}) });`,
+			],
+			{ stderr: "pipe" },
+		),
+	);
+	for (const child of children) expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
+	expect(kept()).toBe("age-0");
+	expect(readComposedCatalog("age-0", now, cacheDbPath)).toEqual(new Uint8Array(2_000_000));
+}, 20_000);
+
+it("goes on without the stored catalog while the OS refuses a worker, and stores the next one", async () => {
+	globalThis.Worker = class {
+		constructor() {
+			throw new TypeError("Failed to spawn worker thread");
+		}
+	} as unknown as typeof Worker;
+	writeComposedCatalog(catalog("refused"), cacheDbPath);
+	await composedCatalogWrites();
+	expect(kept()).toBeUndefined();
+	globalThis.Worker = NativeWorker;
+	writeComposedCatalog(catalog("next"), cacheDbPath);
+	await composedCatalogWrites();
+	expect(kept()).toBe("next");
+});
+
+it("exits at once during a write, which leaves the old catalog whole", async () => {
+	const dbPath = composedCatalogDbPath(cacheDbPath);
+	await storeComposedCatalog(dbPath, catalog("old", now - 1));
+	const peer = new Database(dbPath);
+	peer.run("BEGIN IMMEDIATE");
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`import { writeComposedCatalog } from ${STORE_MODULE};
+writeComposedCatalog({ inputs: "new", createdAt: ${now}, expiresAt: ${now + HOUR}, payload: new Uint8Array(5_000_000) }, ${JSON.stringify(cacheDbPath)});
+await Bun.sleep(300);
+const exitAt = Date.now();
+process.on("exit", () => console.log(exitAt));`,
+		],
+		{ stdout: "pipe" },
+	);
+	expect(await child.exited).toBe(0);
+	const exitedAt = Date.now();
+	expect(exitedAt - Number(await new Response(child.stdout).text())).toBeLessThan(800);
+	peer.run("COMMIT");
+	peer.close();
+	expect(kept()).toBe("old");
+	expect(readComposedCatalog("old", now, cacheDbPath)).toEqual(catalog("old").payload);
+});
+
+it("replaces a damaged catalog database", async () => {
+	await Bun.write(composedCatalogDbPath(cacheDbPath), "not a database, but long enough to be read as one".repeat(100));
+	expect(kept()).toBeUndefined();
+	writeComposedCatalog(catalog("new"), cacheDbPath);
+	await composedCatalogWrites();
+	expect(kept()).toBe("new");
+});
