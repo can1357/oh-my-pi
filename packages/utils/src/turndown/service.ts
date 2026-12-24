@@ -220,7 +220,7 @@ export default class TurndownService {
 		let markdown =
 			root.nodeType === 9 || root.nodeType === 11 ? this.#convertChildren(root) : this.#convertNode(root);
 		markdown = markdown
-			.replace(/^(?: *[\t\r\n])+/, "")
+			.replace(/^(?:[ \t]*[\r\n])*\t*/, "")
 			.replace(/[\t\r\n ]+$/, "")
 			.replace(/\n{3,}/g, "\n\n");
 		if (this.#references.length > 0) {
