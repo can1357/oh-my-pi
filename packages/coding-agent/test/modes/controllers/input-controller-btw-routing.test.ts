@@ -3,6 +3,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
+import { withKeybindings } from "../../helpers/tcodingagen30-composer";
 
 /**
  * An editor wired for Enter while main streams, with `overrides` on `steeringTarget: aside` and the /btw side
@@ -79,27 +80,24 @@ describe("Enter while main works", () => {
 	});
 
 	describe("app.message.aside", () => {
-		/** Main streaming with Alt+Enter bound to the aside key; `press` settles once the message is routed. */
+		/** Main streaming; `aside` sends the draft with the aside key, bound to Alt+Enter. */
 		const bound = (...args: Parameters<typeof streaming>) => {
 			const t = streaming(...args);
-			t.setKeys({ "app.message.aside": "alt+enter" });
 			const controller = new InputController(t.ctx);
 			controller.setupKeyHandlers();
 			controller.setupEditorSubmitHandler();
-			const handled = vi.spyOn(controller, "handleAside");
-			return {
-				...t,
-				send: async (text: string) => {
+			const aside = (text: string) =>
+				withKeybindings({ "app.message.aside": "alt+enter" }, async () => {
 					t.editor.setText(text);
-					t.press("alt+enter");
-					await handled.mock.results.at(-1)!.value;
-				},
-			};
+					t.editor.handleDraftKey({ id: "alt+enter", kind: "press", raw: "" });
+					await controller.waitForSubmissionDispatches();
+				});
+			return { ...t, aside };
 		};
 
-		it("asks the side conversation at once with steeringTarget: steer, and Enter still steers", async () => {
+		it("asks the side conversation with steeringTarget: steer, and Enter still steers", async () => {
 			const t = bound({ steeringTarget: "steer" });
-			await t.send("why this approach?");
+			await t.aside("why this approach?");
 			expect(t.askBtwWhileWorking.mock.calls.map(([message]) => message.question)).toEqual(["why this approach?"]);
 			expect(t.editor.text()).toBe("");
 			expect(t.session.prompt).not.toHaveBeenCalled();
@@ -115,25 +113,34 @@ describe("Enter while main works", () => {
 			const approval = bound();
 			approval.ctx.approvalOwnsComposer = true;
 			for (const t of [idle, approval, bound({}, { takes: false })]) {
-				await t.send("what does this do?");
+				await t.aside("what does this do?");
 				expect(t.ctx.handleBtwCommand).toHaveBeenCalledWith("what does this do?", undefined);
 				expect(t.session.prompt).not.toHaveBeenCalled();
 			}
 			expect(approval.askBtwWhileWorking).not.toHaveBeenCalled();
 		});
 
-		it("gives the draft back when nothing took it", async () => {
+		it("asks a /btw question from an agent's view instead of messaging that agent", async () => {
+			const t = bound();
+			Object.assign(t.ctx, { focusedAgentId: "Scout" });
+			await t.aside("what does this do?");
+			expect(t.ctx.handleBtwCommand).toHaveBeenCalledWith("what does this do?", undefined);
+			expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+			expect(t.session.prompt).not.toHaveBeenCalled();
+		});
+
+		it("gives the draft back when /btw refuses it", async () => {
 			const t = bound({}, { takes: false });
 			t.ctx.handleBtwCommand = async () => false;
-			await t.send("what does this do?");
+			await t.aside("what does this do?");
 			expect(t.editor.text()).toBe("what does this do?");
 			expect(t.session.prompt).not.toHaveBeenCalled();
 		});
 
-		it("does not interrupt queued work on an empty draft", async () => {
+		it("neither interrupts nor steers on an empty draft", async () => {
 			const t = bound();
 			Object.assign(t.session, { hasInterruptibleInput: true });
-			await t.send("");
+			await t.aside("");
 			expect(t.session.abort).not.toHaveBeenCalled();
 			expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
 		});

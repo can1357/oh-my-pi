@@ -94,6 +94,19 @@ describe("editing chords", () => {
 		expect(sent).toEqual(["speaking", "ready"]);
 	});
 
+	test("a dictation in progress keeps the draft from the aside key", () =>
+		withKeybindings({ "app.message.aside": "f2" }, () => {
+			const busy = signal(true);
+			const { composer, type } = make({ text: "speaking", dictating: busy });
+			const targets: unknown[] = [];
+			composer.onSubmit = (text, _richText, target) => targets.push([text, target]);
+			type("\x1bOQ");
+			expect(composer.text()).toBe("speaking");
+			busy.set(false);
+			type("\x1bOQ");
+			expect(targets).toEqual([["speaking", "aside"]]);
+		}));
+
 	test("when Enter makes new lines and Shift+Enter sends, backslash + Enter sends without the backslash", () =>
 		withKeybindings({ "tui.input.newLine": "enter", "tui.input.submit": "shift+enter" }, () => {
 			const { composer, type, sent } = make();

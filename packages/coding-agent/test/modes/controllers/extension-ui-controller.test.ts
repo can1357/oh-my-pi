@@ -29,6 +29,7 @@ import {
 } from "../../../src/utils/run-status";
 import * as titleGenerator from "../../../src/utils/title-generator";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { withKeybindings } from "../../helpers/tcodingagen30-composer";
 
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
@@ -780,6 +781,19 @@ describe("ExtensionUiController tool approval", () => {
 		expect(await pending).toBe("once");
 		expect(h.steering()).toEqual([]);
 	});
+
+	it("sends the draft with the aside key and leaves the approval waiting", () =>
+		withKeybindings({ "app.message.aside": "alt+enter" }, async () => {
+			const { h, pending } = approving();
+			const targets: unknown[] = [];
+			h.composer.onSubmit = (text, _richText, target) => targets.push([text, target]);
+			h.term.type("what does this do?");
+			h.press("alt+enter");
+			expect(targets).toEqual([["what does this do?", "aside"]]);
+			expect(h.approvalSlot()).toBe(true);
+			h.press("enter");
+			expect(await pending).toBe("once");
+		}));
 
 	it("holds an armed Enter behind a pending clipboard paste while the approval owns the composer", async () => {
 		const h = makeHarness();
