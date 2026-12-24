@@ -4,16 +4,16 @@
 
 ### Breaking Changes
 
-- Local models are no longer downloaded automatically; run `omp tiny-models download <model>` or `omp setup speech` to download one.
+- Local models are no longer downloaded automatically; run `omp tiny-models download <model>` or `omp setup speech` to download one ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Added
 
-- `omp setup` offers local models with their download sizes; none is selected by default.
-- `omp tiny-models` lists and downloads memory search models, and shows which models are already downloaded.
+- `omp setup` offers local models with their download sizes; none is selected by default ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- `omp tiny-models` lists and downloads memory search models, and shows which models are already downloaded ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 
-- Leaving a model picker in `omp setup speech` without a choice no longer downloads the current model.
+- Leaving a model picker in `omp setup speech` without a choice no longer downloads the current model ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.14] - 2026-12-24
 

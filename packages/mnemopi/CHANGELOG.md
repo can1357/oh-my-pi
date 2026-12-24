@@ -4,7 +4,7 @@
 
 ### Added
 
-- `allowDownload: false` in the local model initializer options fails with `EmbeddingModelMissingError` instead of downloading an embedding model that is not fully cached.
+- `allowDownload: false` in the local model initializer options fails with `EmbeddingModelMissingError` instead of downloading an embedding model that is not fully cached ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.12] - 2026-12-23
 
