@@ -264,7 +264,6 @@ import {
 } from "./session/credential-disabled-notice";
 import {
 	createSessionDateCwdReminderJournal,
-	type DateCwdReminderJournal,
 	DateCwdReminderInjector,
 } from "./session/date-cwd-reminder";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
@@ -5508,6 +5507,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			model => resolveProviderFileCredential(modelRegistry, model, providerSessionId),
 		);
 		disposeCallbacks.add(() => blobBroker.dispose());
+		// The main loop's injector outlives every request of the session, so its
+		// replay memo releases as soon as the history changes: a committed /compact
+		// (or any other wholesale replaceMessages) swaps the transcript under it and
+		// a committed turn grows it, and either way the memo would keep the previous
+		// wire reachable until the next request.
+		const dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
+
 		// Always installed; the getter-backed options are snapshotted per request,
 		// so `snapcompact.*` changes apply on the next call (a no-op while both are off).
 		const snapcompactInline = new SnapcompactInlineTransformer(
@@ -5551,8 +5557,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// One transform per conversation: the date/cwd reminder remembers what each
 		// conversation was sent, so the main loop and every advisor get their own.
 		// Only the main loop journals its reminders in the session.
-		const createTransformProviderContext = (journal?: DateCwdReminderJournal) => {
-			const dateCwdReminder = new DateCwdReminderInjector(journal);
+		const createTransformProviderContext = (dateCwdReminder: DateCwdReminderInjector) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
@@ -5605,9 +5610,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			};
 		};
-		const transformProviderContext = createTransformProviderContext(
-			createSessionDateCwdReminderJournal(sessionManager),
-		);
+		const transformProviderContext = createTransformProviderContext(dateCwdReminder);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -5804,6 +5807,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let mainRequestProvider: string | undefined;
 
 		agent = new Agent({
+			onHistoryChanged: () => dateCwdReminder.release(),
 			initialState: {
 				systemPrompt,
 				model,
@@ -6377,7 +6381,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformContext,
 			transformProviderContext,
 			persistentThinking,
-			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
+			createAdvisorTransformProviderContext: () => createTransformProviderContext(new DateCwdReminderInjector()),
 			imageDescriptions,
 			onPayload,
 			onResponse,
@@ -7212,8 +7216,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
 				if (!captureModel || !captureSessionId) throw new Error("Auto-learn capture identity is incomplete");
+				const captureDateCwdReminder = new DateCwdReminderInjector({
+					...createSessionDateCwdReminderJournal(sessionManager),
+					record: () => {},
+				});
 				return new Agent({
 					...captureOptions,
+					onHistoryChanged: () => captureDateCwdReminder.release(),
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
 					convertToLlm: convertToLlmFinal,
@@ -7221,10 +7230,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// history reaches the provider in the bytes the primary sent.
 					transformContext,
 					// The primary's chain and reminder placements, so the capture matches its cached prompt.
-					transformProviderContext: createTransformProviderContext({
-						...createSessionDateCwdReminderJournal(sessionManager),
-						record: () => {},
-					}),
+					transformProviderContext: createTransformProviderContext(captureDateCwdReminder),
 					temperature: agent.temperature,
 					topP: agent.topP,
 					topK: agent.topK,
