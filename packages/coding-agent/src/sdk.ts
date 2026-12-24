@@ -286,6 +286,7 @@ import {
 	ImageEvictionMemory,
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
+import { loadProviderMedia } from "./session/provider-media";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -5573,6 +5574,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					transformModel,
 					!cfgImagesNoAutoResize.get(settings),
+				);
+				transformed = await loadProviderMedia(
+					transformed,
+					transformModel,
+					cfgImagesEvictionStep.get(settings),
+					sessionManager,
+					signal,
 				);
 				// After the model-specific normalizers: they carry better wording for the
 				// cases they own (STB WebP), so this stays the backstop for everything

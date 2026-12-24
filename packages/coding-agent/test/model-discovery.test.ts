@@ -2388,6 +2388,7 @@ describe("ModelRegistry runtime discovery", () => {
 		type: "openai-models-list" | "proxy" | "litellm",
 		referenceProvider: string,
 		compat: OpenAICompat,
+		input: Model["input"] = ["text"],
 	): Promise<Model> {
 		const reference = buildModel({
 			id: "host-pinned-model",
@@ -2396,7 +2397,7 @@ describe("ModelRegistry runtime discovery", () => {
 			api: "openai-completions",
 			baseUrl: "https://pinned-host.example/v1",
 			reasoning: true,
-			input: ["text"],
+			input,
 			cost: ZERO_COST,
 			contextWindow: 128_000,
 			maxTokens: 16_384,
@@ -2436,6 +2437,19 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
 		},
 	);
+
+	// Forwarding audio and video is the host's contract too; text and images describe the model.
+	test.each([
+		["openai-models-list", "pinned-host", ["text", "image"]],
+		["proxy", "pinned-host", ["text", "image"]],
+		["litellm", "pinned-host", ["text", "image"]],
+		["openai-models-list", "custom", ["text", "image", "audio", "video"]],
+		["proxy", "custom", ["text", "image", "audio", "video"]],
+		["litellm", "custom", ["text", "image", "audio", "video"]],
+	] as const)("%s discovery from a %s reference takes %p input", async (type, referenceProvider, expected) => {
+		const model = await discoverWithReference(type, referenceProvider, {}, ["text", "image", "audio", "video"]);
+		expect(model.input).toEqual([...expected]);
+	});
 
 	// A reference's `reasoningEffortMap` rewrites tiers on its own host's wire only.
 	test.each([
