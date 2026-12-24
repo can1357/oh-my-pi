@@ -1,18 +1,28 @@
 /**
  * Audio and video for models that take them inline: what `read` returns, and what a request loads from history.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, Context, Model, UserContentBlock, VideoReferenceContent } from "@oh-my-pi/pi-ai";
+import type {
+	AudioContent,
+	Context,
+	ImageContent,
+	Model,
+	UserContentBlock,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
+import { convertMessages as convertGoogleMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { inlineMediaBudget, loadProviderMedia } from "@oh-my-pi/pi-coding-agent/session/provider-media";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { findMediaBinary, probeVideo, runFfmpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
+import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const gemini: Model = getBundledModel("google", "gemini-3-flash-preview");
@@ -36,6 +46,24 @@ const video = (sourcePath: string, mimeType = "video/mp4"): VideoReferenceConten
 	metadata: { durationSeconds: 10 },
 });
 const mp3 = (data: string): AudioContent => ({ type: "audio", data, mimeType: "audio/mpeg", durationSeconds: 10 });
+
+/** History of a user turn whose only attachment is a pasted video, shown as the contact sheet `image`. */
+function pasted(keptPath: string, image: ImageContent): AgentMessage[] {
+	const mimeType = videoModule.videoMimeForPath(keptPath);
+	const details = { index: 1, ref: 1, path: `/tmp/${path.basename(keptPath)}`, keptPath, videoId: "vid_1", mimeType };
+	return [
+		{
+			role: "custom",
+			customType: "video-attachment",
+			content: `Source path: ${details.path}`,
+			details,
+			display: false,
+			attribution: "user",
+			timestamp: 1,
+		},
+		{ role: "user", richText: [{ type: "video", n: 1, ref: 1 }], content: [image], timestamp: 2 },
+	];
+}
 
 describe("request media", () => {
 	it("loads the bytes of referenced videos into the request only", async () => {
@@ -68,19 +96,7 @@ describe("request media", () => {
 
 	it("sends a pasted video as the video, and no contact sheet when images are blocked", () => {
 		const image = { type: "image" as const, data: "c2hlZXQ=", mimeType: "image/png" };
-		const details = { index: 1, ref: 1, path: "/tmp/demo.mp4", keptPath: "local://demo.mp4", videoId: "vid_1" };
-		const history: AgentMessage[] = [
-			{
-				role: "custom",
-				customType: "video-attachment",
-				content: "Source path: /tmp/demo.mp4",
-				details,
-				display: false,
-				attribution: "user",
-				timestamp: 1,
-			},
-			{ role: "user", richText: [{ type: "video", n: 1, ref: 1 }], content: [image], timestamp: 2 },
-		];
+		const history = pasted("local://demo.mp4", image);
 		const kinds = (model: Model) => blocksOf({ messages: convertToLlm(history, model) }).map(block => block.type);
 		expect(kinds(gemini)).toContain("video");
 		expect(kinds(textModel)).not.toContain("video");
@@ -101,7 +117,7 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 			getSessionSpawns: () => null,
 			getActiveModel: () => model,
 			keepMediaFile: (file: string, kind: "video" | "audio") => persistSessionMediaFile(file, kind, files),
-			settings: Settings.isolated({ "images.noAutoResize": true }),
+			settings: Settings.isolated({ "images.noAutoResize": true, "fetch.enabled": true }),
 		}) as unknown as ToolSession;
 	const read = (target: string, model = gemini) => new ReadTool(session(model)).execute("call", { path: target });
 
@@ -137,6 +153,117 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 			expect(probed.durationSec).toBeCloseTo(seconds, 0);
 			expect(blocksOf(await loadProviderMedia(request(block), gemini, 0, files))[0]).toHaveProperty("data");
 		}
+	});
+
+	it("sends @-mentioned videos as video, converting other containers once", async () => {
+		await runFfmpeg(["-i", clip, "-t", "2", "-c:v", "mpeg4", "-c:a", "mp3", tmp.join("old.avi")]);
+		const keepMediaFile = (file: string, kind: "video" | "audio") => persistSessionMediaFile(file, kind, files);
+		const names = ["clip.mp4", "clip.mkv", "old.avi"];
+		const mentions = await generateFileMentionMessages(names, tmp.path(), { keepMediaFile });
+		const history = convertToLlm(mentions, gemini);
+		const videos = blocksOf({ messages: history }).filter(block => block.type === "video");
+		expect(videos).toHaveLength(3);
+		const load = async () => {
+			const { messages } = await loadProviderMedia({ messages: history }, gemini, 0, files);
+			return blocksOf({ messages }).filter(block => block.type === "video");
+		};
+		const convert = spyOn(videoModule, "writeMp4");
+		try {
+			const sent = await load();
+			for (const block of sent) {
+				expect(block.mimeType).toBe("video/mp4");
+				const file = tmp.join("sent.mp4");
+				await Bun.write(file, Buffer.from(block.data ?? "", "base64"));
+				expect((await probeVideo(file)).videoCodec).toBe("h264");
+			}
+			expect(await load()).toEqual(sent);
+			// The MKV and the AVI, once each across both requests.
+			expect(convert).toHaveBeenCalledTimes(2);
+		} finally {
+			convert.mockRestore();
+		}
+		const grid = JSON.stringify(
+			convertGoogleMessages(textModel as Model<"google-generative-ai">, {
+				messages: convertToLlm(mentions, textModel),
+			}),
+		);
+		for (const video of videos) expect(grid).toContain(video.preview!.data);
+		expect(grid).not.toContain('"mimeType":"video/');
+	});
+
+	it("converts a pasted MKV", async () => {
+		const kept = (await persistSessionMediaFile(tmp.join("clip.mkv"), "video", files))!;
+		const history = convertToLlm(
+			pasted(kept.url, { type: "image", data: "c2hlZXQ=", mimeType: "image/png" }),
+			gemini,
+		);
+		const sent = blocksOf(await loadProviderMedia({ messages: history }, gemini, 0, files));
+		expect(sent.find(block => block.type === "video")).toMatchObject({
+			mimeType: "video/mp4",
+			data: (await Bun.file(`${kept.filePath}.mp4`).bytes()).toBase64(),
+		});
+	});
+
+	it("keeps the contact sheet for a video that cannot be converted or is over the limit", async () => {
+		await Bun.write(tmp.join("broken.mkv"), "not a video");
+		const big = tmp.join("big.mkv");
+		await Bun.write(big, Buffer.alloc(inlineMediaBudget(gemini)));
+		const blocks: VideoReferenceContent[] = [];
+		for (const file of [tmp.join("broken.mkv"), big]) {
+			blocks.push(video((await persistSessionMediaFile(file, "video", files))!.url, "video/x-matroska"));
+		}
+		const convert = spyOn(videoModule, "writeMp4");
+		try {
+			for (let i = 0; i < 2; i++) {
+				const context = await loadProviderMedia(request(...blocks), gemini, 0, files);
+				expect(blocksOf(context)).toEqual(blocks);
+			}
+			expect(convert).not.toHaveBeenCalled();
+		} finally {
+			convert.mockRestore();
+		}
+	});
+
+	it("reads audio and video URLs like local files, clips included", async () => {
+		const bytes = { mp4: await Bun.file(clip).bytes(), m4a: await Bun.file(recording).bytes() };
+		const readUrl = async (url: string, contentType: string, body: Uint8Array, model = gemini) => {
+			const target = session(model);
+			let sent = false;
+			target.fetch = (async () => {
+				const pull = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+					sent = true;
+					controller.enqueue(new Uint8Array(body));
+					controller.close();
+				};
+				return new Response(new ReadableStream({ pull }, { highWaterMark: 0 }), {
+					headers: { "content-type": contentType },
+				});
+			}) as unknown as typeof target.fetch;
+			const result = await new ReadTool(target).execute("call", { path: url });
+			return { ...result, sent };
+		};
+		for (const [url, type, seconds] of [
+			["https://example.com/a.mp4", "video/mp4", 12],
+			["https://example.com/a.mp4:0:02-0:05", "application/octet-stream", 3],
+			["https://example.com/a?id=1:2-5", "video/mp4", 3],
+		] as const) {
+			const { content, details } = await readUrl(url, type, bytes.mp4);
+			const block = content.find(item => item.type === "video");
+			if (!block) throw new Error(`no video for ${url}: ${JSON.stringify(content).slice(0, 300)}`);
+			expect(block.metadata?.durationSeconds).toBeCloseTo(seconds, 0);
+			expect(details).toMatchObject({ kind: "url", method: "video" });
+			expect(JSON.stringify(content)).not.toContain("pi-fetch-media");
+			// The download is gone; the session's copy is what the request loads.
+			expect(blocksOf(await loadProviderMedia(request(block), gemini, 0, files))[0]).toHaveProperty("data");
+		}
+		const heard = await readUrl("https://example.com/a.m4a:2-5", "audio/mp4", bytes.m4a);
+		expect(heard.content.find(item => item.type === "audio")).toMatchObject({
+			durationSeconds: 3,
+			sourcePath: "https://example.com/a.m4a",
+		});
+		const unread = await readUrl("https://example.com/a.mp4", "video/mp4", bytes.mp4, textModel);
+		expect(unread.content.map(item => item.type)).toEqual(["text"]);
+		expect(unread.content[0]).toMatchObject({ text: expect.stringContaining("[Binary content: video/mp4") });
 	});
 
 	it("shows a model without video the frames of the clip only", async () => {

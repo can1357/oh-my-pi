@@ -5580,6 +5580,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformModel,
 					cfgImagesEvictionStep.get(settings),
 					sessionManager,
+					signal,
 				);
 				// After the model-specific normalizers: they carry better wording for the
 				// cases they own (STB WebP), so this stays the backstop for everything

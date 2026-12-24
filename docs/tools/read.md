@@ -87,7 +87,7 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 1. `ReadTool.execute()` accepts `{ path }`. `file://...` inputs are expanded first with `expandPath()`.
 2. It tries web URL handling via `parseReadUrlTarget()` from `packages/coding-agent/src/tools/fetch.ts`.
-   - Plain URL reads call `executeReadUrl()`.
+   - Plain URL reads call `fetchReadUrl()`.
    - URL reads with line selectors fetch/render into the URL cache as needed, then paginate the rendered text locally.
 3. It checks the internal URL router, including built-ins and MCP-advertised schemes.
    - URLs of file-backed schemes that the router locates to a local file (`local://` (spills included), `agent://`, `skill://`, `memory://root/...`, `vault://`, ...) read that file through the filesystem pipeline, so images, `:img`, conversion, selectors, streaming, and snapshots behave like filesystem reads while the URL stays the result's source. An image question (`?q=`) is split off only for `local://` and `attachment://` images; on other schemes `?q=` stays part of the URL.
@@ -294,7 +294,8 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 ### Web URLs
 
 - `parseReadUrlTarget()` accepts `http://`, `https://`, or `www.` targets.
-- Plain URL reads call `executeReadUrl()` in `packages/coding-agent/src/tools/fetch.ts`.
+- Plain URL reads call `fetchReadUrl()` in `packages/coding-agent/src/tools/fetch.ts`.
+- A link to an audio or video file is downloaded (up to 50 MiB) when the model takes that input, then read like a local file; `:90-150` and `:1:30-2:30` clips work. Otherwise only its type is reported.
 - `:raw` returns the response body without a transport header or whitespace normalization; URL, Content-Type, Method, and notes remain in structured details. Plain URL reads prefer rendered/reader-friendly output and keep the transport header below.
 - `:N`, `:A-B`, `:A+C`, and comma-separated multi-ranges do not refetch when cached output is usable. They page over cached output from the prior or current URL render.
 - URL render pipeline in `renderUrl()`:

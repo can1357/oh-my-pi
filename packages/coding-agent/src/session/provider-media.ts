@@ -1,3 +1,4 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	type AudioContent,
@@ -13,11 +14,12 @@ import {
 } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { resolveInlineMediaByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
-import { logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { AudioError, transcodeToMp3 } from "../utils/audio";
 import { type MediaFileSession, resolveSessionMediaPath } from "../utils/media-file";
-import { isInlineVideoMime } from "../utils/video";
+import { isInlineVideoMime, probeVideo, writeMp4 } from "../utils/video";
 import { steppedExcess } from "./provider-image-budget";
 
 /** Inline audio and video one request carries when no rule names a limit; Gemini takes 20 MiB requests. */
@@ -58,6 +60,34 @@ async function convertToMp3(audio: AudioContent): Promise<AudioContent | string>
 	}
 }
 
+// One conversion per kept file: concurrent requests share it, and one that failed is not repeated.
+const mp4Copies = new Map<string, Promise<string | undefined>>();
+
+/** Path of the MP4 made from the kept video `source`, stored beside it so later sessions reuse it. */
+function mp4Copy(source: string): Promise<string | undefined> {
+	let copy = mp4Copies.get(source);
+	if (!copy) {
+		copy = convertToMp4(source);
+		mp4Copies.set(source, copy);
+	}
+	return copy;
+}
+
+async function convertToMp4(source: string): Promise<string | undefined> {
+	const output = `${source}.mp4`;
+	if (await Bun.file(output).exists()) return output;
+	const partial = `${source}.${process.pid}.tmp.mp4`;
+	try {
+		await writeMp4(source, partial, await probeVideo(source), undefined);
+		await fs.rename(partial, output);
+		return output;
+	} catch (error) {
+		await fs.rm(partial, { force: true });
+		logger.warn("Could not convert video for the model", { source, error: errorMessage(error) });
+		return undefined;
+	}
+}
+
 interface Clip {
 	message: number;
 	block: number;
@@ -69,8 +99,8 @@ interface Clip {
 }
 
 /**
- * Give a request the audio and video its model takes: load referenced videos, convert recordings the API cannot read
- * to MP3, and keep the total under the model's limit by leaving out the oldest first. A video left out stays a
+ * Give a request the audio and video its model takes: load referenced videos, convert what the API cannot read to
+ * MP4 or MP3, and keep the total under the model's limit by leaving out the oldest first. A video left out stays a
  * reference, which providers send as its contact sheet. OpenAI Responses models are left alone: they read videos
  * through `video_read` and have their own audio budget.
  */
@@ -79,6 +109,7 @@ export async function loadProviderMedia(
 	model: Model,
 	evictionStep: number | undefined,
 	session: Partial<MediaFileSession>,
+	signal?: AbortSignal,
 ): Promise<Context> {
 	if (takesResponsesAudio(model.api)) return context;
 	const sendsAudio = sendsAudioInputOnWire(model);
@@ -90,18 +121,25 @@ export async function loadProviderMedia(
 	for (const [message, { role, content }] of context.messages.entries()) {
 		if (role === "assistant" || typeof content === "string") continue;
 		for (const [block, item] of content.entries()) {
-			if (item.type === "video" && sendsVideo && isInlineVideoMime(item.mimeType)) {
-				const filePath = resolveSessionMediaPath(item.sourcePath, session);
+			if (item.type === "video" && sendsVideo) {
+				let filePath = resolveSessionMediaPath(item.sourcePath, session);
+				let mimeType = item.mimeType;
+				if (filePath && !isInlineVideoMime(mimeType)) {
+					// Only the session's own copy gets a file written beside it, never the user's original.
+					const convertible = filePath !== item.sourcePath && base64Length(Bun.file(filePath).size) <= budget;
+					filePath = convertible ? await untilAborted(signal, mp4Copy(filePath)) : undefined;
+					mimeType = "video/mp4";
+				}
 				const file = filePath ? Bun.file(filePath) : undefined;
 				if (!file?.size) continue;
-				const load = async () => ({ ...item, data: (await file.bytes()).toBase64() });
+				const load = async () => ({ ...item, mimeType, data: (await file.bytes()).toBase64() });
 				clips.push({ message, block, size: base64Length(file.size), load, omitted: item });
 			} else if (item.type === "audio" && sendsAudio && !isUnresolvedBlobRef(item.data)) {
 				let audio: AudioContent | string = item;
 				if (!PORTABLE_AUDIO[item.mimeType.toLowerCase()] || item.data.length > budget) {
 					const conversion = converted.get(item) ?? convertToMp3(item);
 					converted.set(item, conversion);
-					audio = await conversion;
+					audio = await untilAborted(signal, conversion);
 				}
 				const name = item.sourcePath ? `; source: ${path.basename(item.sourcePath)}` : "";
 				const why = typeof audio === "string" ? audio : "request size limit; read a shorter clip to hear it";
