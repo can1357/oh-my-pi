@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `renderChartSvg(spec, { width })`: draws the chart for a viewport of `width` user units (720 by default, at least 320), with the label column, the figure columns and the plot sized to it; a width that is not finite, below the minimum, or too narrow for the chart's fixed parts throws a `RangeError` ([#23169](https://github.com/can1357/oh-my-pi/pull/23169) by [@mttzzz](https://github.com/mttzzz))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
