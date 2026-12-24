@@ -8,7 +8,7 @@ import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import type { HtmlFormResult } from "../../../src/tools/html-form/data";
+import { formAnswers, type HtmlFormResult } from "../../../src/tools/html-form/data";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { SwipeDeckDialog, SwipeDeckModel } from "../../../src/ui/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
@@ -25,9 +25,9 @@ const DECK = `<form>
   </booldeck>
 </form>`;
 
-function deck() {
+function deck(html = DECK) {
 	const onSubmit = vi.fn<(result: HtmlFormResult) => void>();
-	const model = new SwipeDeckModel(parseHtmlForm(DECK), { onSubmit, onCancel: () => {} });
+	const model = new SwipeDeckModel(parseHtmlForm(html), { onSubmit, onCancel: () => {} });
 	const press = (...keys: string[]) => {
 		for (const key of keys) model.key(keyEvent(key));
 	};
@@ -114,6 +114,85 @@ describe("swipe deck model", () => {
 });
 
 describe("swipe deck in Tern", () => {
+	it("uses the active deck's button icons and submits booleans with the original side labels", async () => {
+		await using ui = await nativeShell();
+		const { model, onSubmit } = deck(`<form>
+			<booldeck yes="Keep" yes-icon=" ♥ " no-icon="−">
+				<card name="draft"><p>Keep draft?</p></card>
+			</booldeck>
+			<booldeck yes-icon=" " no-icon="⊘">
+				<card name="alert" no="Mute"><p>Show alert?</p></card>
+			</booldeck>
+		</form>`);
+		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		const icons = () => [ui.node("button", "yes").p.text, ui.node("button", "no").p.text];
+
+		expect(icons()).toEqual(["♥", "−"]);
+		ui.click("button", "yes");
+		expect(icons()).toEqual(["✓", "⊘"]);
+		ui.click("button", "undo");
+		expect(icons()).toEqual(["♥", "−"]);
+		ui.click("button", "yes");
+		ui.click("button", "no");
+		ui.click("button", "submit");
+
+		expect(onSubmit).toHaveBeenCalledWith({ data: { draft: true, alert: false } });
+		expect(formAnswers(model.form, onSubmit.mock.calls[0]![0].data)).toEqual([
+			{ name: "draft", question: "Keep draft?", answer: "Keep" },
+			{ name: "alert", question: "Show alert?", answer: "Mute" },
+		]);
+	});
+
+	it("uses the nested card's own deck for its buttons, stamps and submitted answers", async () => {
+		await using ui = await nativeShell();
+		const { model, onSubmit } = deck(`<booldeck yes="Keep" yes-icon="K">
+			<card name="draft">Keep draft?</card>
+			<booldeck yes="Delete" no="Retain" yes-icon="D" no-icon="R">
+				<card name="cache">Delete cache?</card>
+				<card name="log" no="Archive">Delete log?</card>
+			</booldeck>
+		</booldeck>`);
+		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		const expectSide = (card: string, side: "yes" | "no", icon: string, label: string) => {
+			expect(ui.node("button", side).p).toMatchObject({ text: icon, title: expect.stringContaining(label) });
+			expect(ui.node("text", `${card}/${side}`).p.text).toBe(label);
+		};
+
+		ui.click("button", "yes");
+		expectSide("k1", "yes", "D", "Delete");
+		expectSide("k1", "no", "R", "Retain");
+		ui.click("button", "undo");
+		expectSide("k0", "yes", "K", "Keep");
+		ui.click("button", "yes");
+		ui.click("button", "yes");
+		expectSide("k2", "no", "R", "Archive");
+		ui.click("button", "no");
+		ui.click("button", "submit");
+
+		expect(onSubmit).toHaveBeenCalledWith({ data: { draft: true, cache: true, log: false } });
+		expect(formAnswers(model.form, onSubmit.mock.calls[0]![0].data).map(answer => answer.answer)).toEqual([
+			"Keep",
+			"Delete",
+			"Archive",
+		]);
+	});
+
+	it.each([
+		["\u001b[31m+", "12345", "✓", "✕"],
+		["\ud800", "👩‍💻", "✓", "👩‍💻"],
+		["&#9829;", "\ud800", "♥", "✕"],
+		["\u200b \u200b", "👩‍💻", "✓", "👩‍💻"],
+		["&#9829;", "\u200b \u200b", "♥", "✕"],
+	])("renders each side's icon or its own fallback (case %#)", async (yes, no, expectedYes, expectedNo) => {
+		await using ui = await nativeShell();
+		const { model } = deck(`<booldeck yes-icon="${yes}" no-icon="${no}">
+			<card name="review"><p>Review?</p></card>
+		</booldeck>`);
+		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		expect(ui.node("button", "yes").p.text).toBe(expectedYes);
+		expect(ui.node("button", "no").p.text).toBe(expectedNo);
+	});
+
 	it("lets the pointer throw the top card and flies a button's card off with its verdict's tone", async () => {
 		await using ui = await nativeShell();
 		const { model, onSubmit } = deck();
@@ -145,6 +224,8 @@ describe("swipe deck in Tern", () => {
 		ui.click("button", "note");
 		const editor = ui.node("editor", "input");
 		ui.send({ ev: "edit", sf: ui.sf, id: editor.id, from: 0, to: 0, len: 0, text: "ship it", cursor: 7 });
+		expect(ui.node("button", "yes").p.text).toBe("✓");
+		expect(ui.node("button", "no").p.text).toBe("✕");
 		ui.click("button", "yes");
 		expect(() => ui.node("editor", "input")).toThrow();
 		ui.click("button", "undo");
@@ -199,6 +280,20 @@ function painter(model: SwipeDeckModel, options: { readonly reduceMotion?: boole
 }
 
 describe("swipe deck in the terminal", () => {
+	it.each([
+		["right", "★ Keep"],
+		["left", "− Drop"],
+		["s", "» Skipped"],
+	])("shows the previous card's verdict after pressing %s", (key, verdict) => {
+		const { model, press } = deck(`<form>
+			<booldeck yes="Keep" no="Drop" yes-icon="★" no-icon="−"><card name="draft">Keep draft?</card></booldeck>
+			<booldeck yes-icon="Y" no-icon="N"><card name="next">Continue?</card></booldeck>
+		</form>`);
+		const { rows } = painter(model, { reduceMotion: true });
+		press(key);
+		expect(rows(76).join("\n")).toContain(`${verdict}  Keep draft?`);
+	});
+
 	it("draws the top card's question on its face, what the last card got, and the tally once done", () => {
 		const { model, press } = deck();
 		const { rows } = painter(model, { reduceMotion: true });
@@ -231,7 +326,7 @@ describe("swipe deck in the terminal", () => {
 		expect(rows(76).some(row => row.includes("✎ ship it"))).toBe(true);
 		press("right");
 		const decided = rows(76);
-		expect(decided.some(row => row.includes("♥ Fix ✎  N+1 queries in /orders"))).toBe(true);
+		expect(decided.some(row => row.includes("✓ Fix ✎  N+1 queries in /orders"))).toBe(true);
 		expect(decided.some(row => row.includes("✎ ship it"))).toBe(false);
 	});
 

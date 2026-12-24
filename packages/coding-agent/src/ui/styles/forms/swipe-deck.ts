@@ -72,8 +72,6 @@ const RISE_MS = 900;
 
 /** Theme colour of each verdict. */
 const COLOR: Record<Verdict, string> = { yes: "success", no: "error", skip: "muted" };
-/** Glyph of each verdict, as its button shows it. */
-const GLYPH: Record<Verdict, string> = { yes: "♥", no: "✕", skip: "»" };
 /** Glyph marking a note. */
 const NOTE = "✎";
 
@@ -130,17 +128,19 @@ function introLines(cx: PaintContext, look: Partial<SwipeDeckLook>, width: numbe
 }
 
 /**
- * What the card before the top one got, `✎` when it has a note, over its question: `♥ Keep ✎  Dark mode by
+ * What the card before the top one got, `✎` when it has a note, over its question: `✓ Keep ✎  Dark mode by
  * default?`; blank while that card is undecided.
  */
 function lastVerdictRow(theme: Theme, model: SwipeDeckModel, width: number): string {
 	const last = model.current() - 1;
 	const verdict = model.verdicts()[last];
 	if (verdict === undefined) return "";
+	const card = model.cards[last]!;
+	const glyph = { yes: card.yesIcon ?? "✓", no: card.noIcon ?? "✕", skip: "»" }[verdict];
 	const label = verdict === "skip" ? "Skipped" : model.cardLabel(last, verdict);
 	const noted = model.notes().has(last) ? ` ${theme.fg("accent", NOTE)}` : "";
 	const question = theme.fg("dim", flattenLine(model.questions[last]!));
-	return truncate(`${theme.fg(COLOR[verdict], `${GLYPH[verdict]} ${label}`)}${noted}  ${question}`, width, "…");
+	return truncate(`${theme.fg(COLOR[verdict], `${glyph} ${label}`)}${noted}  ${question}`, width, "…");
 }
 
 /**
