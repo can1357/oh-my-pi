@@ -109,6 +109,7 @@ import type {
 	CacheWarmingDecisionEvent,
 	CacheWarmingDecisionEventResult,
 	LinkActivateEvent,
+	SecretSourceRequest,
 	McpNotificationEvent,
 	MessageRenderer,
 	RegisteredCommand,
@@ -901,6 +902,25 @@ export class ExtensionRunner {
 	/** Whether a native built-in of `name` is available to delegate to. */
 	hasNativeTool(name: string): boolean {
 		return this.#nativeToolResolver?.(name) !== undefined;
+	}
+
+	/**
+	 * Resolve a secret through an extension's `registerSecretSource` resolver (the browser prelude's
+	 * `tab.fillSecret`), with a context scoped to that extension. Returns `undefined` when no
+	 * extension registered `source`; resolver errors propagate.
+	 */
+	async resolveSecret(
+		source: string,
+		request: SecretSourceRequest,
+		signal?: AbortSignal,
+	): Promise<string | undefined> {
+		for (const ext of this.extensions) {
+			const resolver = ext.secretSources?.get(source);
+			if (!resolver) continue;
+			const ctx = this.createContext(undefined, { toolName: "browser.fillSecret", extensionPath: ext.path, signal });
+			return await resolver(request, ctx, signal);
+		}
+		return undefined;
 	}
 
 	/** Guidance a same-name replacement inherits from the native `name` tool it can delegate to. */

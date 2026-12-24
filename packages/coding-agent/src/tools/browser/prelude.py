@@ -117,6 +117,9 @@ def _make_browser():
         async def fill(self, *args, **kwargs):
             return await self._method("fill", args, kwargs)
 
+        async def fillSecret(self, *args, **kwargs):
+            return await self._method("fillSecret", args, kwargs)
+
         async def press(self, *args, **kwargs):
             return await self._method("press", args, kwargs)
 
@@ -365,6 +368,9 @@ def _make_browser():
 
         async def fill(self, *args, **kwargs):
             return await self._method("fill", args, kwargs)
+
+        async def fillSecret(self, *args, **kwargs):
+            return await self._method("fillSecret", args, kwargs)
 
         async def press(self, *args, **kwargs):
             return await self._method("press", args, kwargs)

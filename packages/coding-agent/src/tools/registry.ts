@@ -18,6 +18,7 @@ import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	PreparedExtension,
+	SecretSourceRequest,
 	TodoBackendChange,
 } from "../extensibility/extensions/types";
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
@@ -372,6 +373,11 @@ export interface ToolSession {
 	getEvalKernelOwnerId?: () => string | null;
 	/** Current enabled eval prelude definitions. */
 	getEvalPreludes?: () => readonly EvalPreludeDefinition[];
+	/**
+	 * Resolve a secret by extension-registered source name (the browser's `tab.fillSecret`) for a sink
+	 * that keeps the value off the transcript. Wired by the SDK to the session's extension runner.
+	 */
+	resolveSecret?: (source: string, request: SecretSourceRequest, signal?: AbortSignal) => Promise<string | undefined>;
 	/**
 	 * Eval preludes frozen into the system prompt and eval description at the
 	 * last base rebuild. Mid-session toggles ride a hidden notice instead of

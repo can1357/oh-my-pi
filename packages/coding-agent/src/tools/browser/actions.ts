@@ -62,6 +62,7 @@ import {
 import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
 import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
+import { resolveSecretCall, scrubSecretFromError, scrubSecretFromValue } from "./secret-fill";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
@@ -1087,39 +1088,58 @@ async function runBrowser(
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
 	const { signal, print } = context;
-	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
+	let callChain = params.action === "call" ? (params.chain ?? []) : undefined;
 	let code: string | undefined;
-	if (callChain !== undefined) {
-		parseTabCall(callChain);
-	} else {
-		code = resolveBrowserRunCode(params);
-	}
 	const tab = getTab(name);
 	if (tab) {
 		details.browser = tab.browser.kind.kind;
 		details.url = tab.info.url;
 	}
+	let secret: string | undefined;
+	if (callChain !== undefined) {
+		// `fillSecret` resolves the value from an extension-registered source here, on the host,
+		// and becomes a plain `fill`; the value never reaches the eval cell or a tool result.
+		const resolved = await resolveSecretCall(session, name, callChain, details.url, signal);
+		callChain = [...resolved.chain];
+		secret = resolved.secret;
+		parseTabCall(callChain);
+	} else {
+		code = resolveBrowserRunCode(params);
+	}
 
-	const onNotice = print && ((text: string) => print(`${text}\n`));
-	const { displays, returnValue, screenshots } = await runInTab(
-		name,
-		callChain !== undefined
-			? {
-					callChain,
-					timeoutMs,
-					signal,
-					session,
-					waitsForDownload: callChain[0]?.method === "waitForDownload",
-					onNotice,
-				}
-			: {
-					code: code!,
-					timeoutMs,
-					signal,
-					session,
-					onNotice,
-				},
-	);
+	const onNotice =
+		print && ((text: string) => print(`${secret === undefined ? text : scrubSecretFromValue(text, secret)}\n`));
+	let result;
+	try {
+		result = await runInTab(
+			name,
+			callChain !== undefined
+				? {
+						callChain,
+						timeoutMs,
+						signal,
+						session,
+						waitsForDownload: callChain[0]?.method === "waitForDownload",
+						onNotice,
+					}
+				: {
+						code: code!,
+						timeoutMs,
+						signal,
+						session,
+						onNotice,
+					},
+		);
+	} catch (error) {
+		throw secret === undefined ? error : scrubSecretFromError(error, secret);
+	}
+	let { displays, returnValue } = result;
+	const { screenshots } = result;
+	if (secret !== undefined) {
+		// A fill can return a warning quoting the value (a custom element's submitted value); never pass it on.
+		displays = scrubSecretFromValue(displays, secret);
+		returnValue = scrubSecretFromValue(returnValue, secret);
+	}
 
 	if (screenshots.length) details.screenshots = screenshots;
 
