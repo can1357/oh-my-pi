@@ -10,6 +10,7 @@
 import * as path from "node:path";
 import type { Api, AudioContent, Model } from "@oh-my-pi/pi-ai";
 import { inlineMediaBudget, sendsAudioInputOnWire, takesResponsesAudio } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { resolveMaxRecordingSeconds } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { audioMimeForPath, isNativeResponsesAudioMime } from "./audio-preview";
 import {
@@ -25,7 +26,7 @@ import {
 
 const MP3_MIME = "audio/mpeg";
 
-/** Maximum single-recording duration accepted by the OpenAI Responses API (20 minutes). */
+/** Longest recording to attach for a model whose catalog rules name no limit (20 minutes, OpenAI's limit). */
 export const MAX_AUDIO_DURATION_SEC = 20 * 60;
 /** Maximum inline `audio_url` data URL length accepted by the OpenAI Responses API (50 MiB). */
 export const MAX_INLINE_AUDIO_DATA_URL_BYTES = 50 * 1024 * 1024;
@@ -39,6 +40,8 @@ export const FALLBACK_AUDIO_WAVEFORM: readonly number[] = [
 /** Stream-level facts surfaced in audio attachment metadata text and hovercards. */
 export interface AudioMetadata {
 	readonly durationSec: number | undefined;
+	/** ffprobe's guess at a length the format does not state, when ffmpeg is missing to measure it. */
+	readonly guessedDurationSec?: number;
 	readonly audioCodec: string | undefined;
 	readonly sampleRate: number | undefined;
 	readonly channels: number | undefined;
@@ -80,10 +83,11 @@ export function inlineDataUrlLength(mimeType: string, byteLength: number): numbe
 
 /** Collect a media tool's output like `waitForMediaProcess`, reporting an abort as an `AudioError`. */
 async function waitForAudioProcess(
-	...args: Parameters<typeof waitForMediaProcess>
+	child: Bun.ReadableSubprocess,
+	signal: AbortSignal | undefined,
 ): Promise<[stdout: string, stderr: string, exitCode: number]> {
 	try {
-		return await waitForMediaProcess(...args);
+		return await waitForMediaProcess(child, signal);
 	} catch (error) {
 		if (error instanceof VideoError) throw new AudioError(error.message);
 		throw error;
@@ -139,14 +143,18 @@ export async function probeAudio(absolutePath: string, signal?: AbortSignal): Pr
 	}
 	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
 	const rawDuration = parsed.format?.duration ?? audio?.duration;
+	const known = (value: number) => (Number.isFinite(value) && value > 0 ? value : undefined);
+	const reported = rawDuration === undefined ? undefined : known(Number.parseFloat(rawDuration));
 	// Raw AAC and MP3 without a length header get a guess from the bitrate, which can be several times off.
-	const stated = rawDuration !== undefined && !stderr.includes("Estimating duration from bitrate");
-	const duration = stated ? Number.parseFloat(rawDuration) : audio && (await measureDuration(absolutePath, signal));
+	const guessed = stderr.includes("Estimating duration from bitrate");
+	const needsMeasuring = audio !== undefined && (reported === undefined || guessed);
+	const durationSec = needsMeasuring ? known((await measureDuration(absolutePath, signal)) ?? 0) : reported;
 	const sampleRate = audio?.sample_rate === undefined ? undefined : Number.parseInt(audio.sample_rate, 10);
 	const rawBitrate = audio?.bit_rate ?? parsed.format?.bit_rate;
 	const bitrate = rawBitrate === undefined ? undefined : Number.parseInt(rawBitrate, 10);
 	return {
-		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
+		durationSec,
+		...(durationSec === undefined && reported !== undefined && { guessedDurationSec: reported }),
 		audioCodec: audio?.codec_name,
 		sampleRate: sampleRate !== undefined && Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : undefined,
 		channels: audio?.channels && audio.channels > 0 ? audio.channels : undefined,
@@ -368,9 +376,8 @@ export async function extractAudioWaveform(
 }
 
 /**
- * Prepare a local audio file as an inline `AudioContent` block. OpenAI takes recordings of up to 20 minutes and
- * 50 MiB each; other models that take audio only limit the request. Non-native formats, oversized uncompressed
- * files and clips are transcoded to MP3 via ffmpeg.
+ * Prepare a local audio file as an inline `AudioContent` block, within what `model` takes per recording and per
+ * request. Non-native formats, oversized uncompressed files and clips are transcoded to MP3 via ffmpeg.
  */
 export async function prepareAudioContent(
 	absolutePath: string,
@@ -399,13 +406,16 @@ export async function prepareAudioContent(
 		);
 	}
 	const model = options?.model;
-	const limitsRequestOnly = model !== undefined && sendsAudioInputOnWire(model) && !takesResponsesAudio(model.api);
-	const maxUrlBytes = limitsRequestOnly ? inlineMediaBudget(model) : MAX_INLINE_AUDIO_DATA_URL_BYTES;
-	if (!limitsRequestOnly && durationSec !== undefined && durationSec > MAX_AUDIO_DURATION_SEC) {
+	const maxSeconds = (model && resolveMaxRecordingSeconds(model)) ?? MAX_AUDIO_DURATION_SEC;
+	// Without ffmpeg to measure it, a guessed length still keeps a long recording out.
+	const length = durationSec ?? meta.guessedDurationSec;
+	if (length !== undefined && length > maxSeconds) {
 		throw new AudioError(
-			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(durationSec)}, exceeding the ${formatDurationLong(MAX_AUDIO_DURATION_SEC)} limit. Read a shorter clip with :start-end (e.g. :0-1200).`,
+			`Audio '${path.basename(absolutePath)}' is ${formatDurationLong(length)}, exceeding the ${formatDurationLong(maxSeconds)} limit. Read a shorter clip with :start-end (e.g. :0-1200).`,
 		);
 	}
+	const sendsInline = model !== undefined && sendsAudioInputOnWire(model) && !takesResponsesAudio(model.api);
+	const maxUrlBytes = sendsInline ? inlineMediaBudget(model) : MAX_INLINE_AUDIO_DATA_URL_BYTES;
 
 	const detectedMime = options?.mimeType ?? audioMimeForPath(absolutePath);
 	const file = Bun.file(absolutePath);
@@ -418,7 +428,7 @@ export async function prepareAudioContent(
 		!range &&
 		detectedMime !== undefined &&
 		isNativeResponsesAudioMime(detectedMime) &&
-		inlineDataUrlLength(detectedMime, byteSize) <= Math.min(maxUrlBytes, MAX_INLINE_AUDIO_DATA_URL_BYTES);
+		inlineDataUrlLength(detectedMime, byteSize) <= maxUrlBytes;
 
 	if (nativeOk) {
 		const bytes = Buffer.from(await file.arrayBuffer());

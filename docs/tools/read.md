@@ -174,7 +174,7 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 - Requires `ffmpeg` and `ffprobe`. A model that takes video input is sent the video itself, unless it is over the provider's request size limit. Other image-capable models get metadata plus a contact-sheet preview; text-only models get metadata and frame-read hints.
 - `:90-150` or `:1:30-2:30` reads that part of a video or audio file; a bare number is seconds.
-- OpenAI models take recordings of up to 20 minutes each. For other models that take audio, only the request size limits a recording.
+- A recording can be up to 20 minutes long, or up to 9.5 hours for Gemini. The provider's request size limit applies as well.
 - `:412` selects a frame index; `:1h5m42s`, `:90s`, or `:01:23` selects a timestamp. These are frame selectors, not text line numbers.
 - `?q=` image questions are not supported for video.
 

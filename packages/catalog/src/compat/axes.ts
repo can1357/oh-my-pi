@@ -587,6 +587,11 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	/** Decoded bytes one second of audio costs against `decoded-audio-byte-budget`, whatever its rate and channels. */
 	"decoded-audio-bytes-per-second": { key: "decodedAudioBytesPerSecond", set: "catalog", shape: "scalar" },
 	/**
+	 * Longest single recording the model line takes, in seconds, on every route like `decoded-audio-byte-budget`.
+	 * Unassigned: unknown, and the coding agent assumes 20 minutes.
+	 */
+	"max-recording-seconds": { key: "maxRecordingSeconds", set: "catalog", shape: "scalar" },
+	/**
 	 * Opt-in: the host budgets above apply whenever the request reaches the provider's own catalog endpoint
 	 * (`endpoint-hosts`, or an unset `baseUrl`), for a hosted gateway whose compat names no official endpoint.
 	 * Unassigned: they apply only on the official endpoint (pi-ai `reachesOfficialEndpoint`).

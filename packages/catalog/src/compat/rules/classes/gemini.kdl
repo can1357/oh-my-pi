@@ -376,3 +376,9 @@ class "gemini" {
 		}
 	}
 }
+
+// 9.5 hours of audio per prompt.
+// https://ai.google.dev/gemini-api/docs/audio#technical-details
+class "gemini" {
+	max-recording-seconds 34200
+}

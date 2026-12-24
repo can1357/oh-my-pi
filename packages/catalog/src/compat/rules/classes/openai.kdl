@@ -120,6 +120,8 @@ class "openai" {
 		// https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits
 		decoded-audio-byte-budget 62914560
 		decoded-audio-bytes-per-second 48000
+		// The same page limits each recording to 20 minutes.
+		max-recording-seconds 1200
 		// GPT-6.3 Astra accepts native audio inputs (`input_audio`) on every Responses
 		// host, Codex included (openai/codex#33932 forwards them). Video reads are a
 		// deployment contract: see `supports-video-read` in providers/openai.kdl.
