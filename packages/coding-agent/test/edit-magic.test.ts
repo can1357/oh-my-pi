@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Api, AssistantMessage, Message, Model, Tool, ToolCall } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Message, Model, ModelSpec, Tool, ToolCall } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool, magicEditSchema } from "@oh-my-pi/pi-coding-agent/edit";
@@ -449,9 +450,9 @@ describe("edit tool in magic mode", () => {
 		cwd: string,
 		respond: (messages: Message[], model: Model<Api>) => AssistantMessage,
 		options: {
-			settings?: Record<string, string>;
+			settings?: Record<string, unknown>;
 			roles?: Record<string, string>;
-			models?: Model<Api>[];
+			models?: readonly Model<Api>[];
 			sessionManager?: SessionManager;
 		} = {},
 	) {
@@ -466,9 +467,13 @@ describe("edit tool in magic mode", () => {
 				resolver: () => async () => "test-key",
 			} as unknown as ModelRegistry,
 		});
-		const calls: Array<{ messages: Message[]; tools: Tool[] | undefined }> = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation((model, context) => {
-			calls.push({ messages: [...context.messages], tools: context.tools });
+		const calls: Array<{ messages: Message[]; tools: Tool[] | undefined; textToolCalls: boolean | undefined }> = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation((model, context, callOptions) => {
+			calls.push({
+				messages: [...context.messages],
+				tools: context.tools,
+				textToolCalls: callOptions?.textToolCalls,
+			});
 			return Promise.resolve(respond(context.messages, model));
 		});
 		return { tool: new EditTool(session), calls };
@@ -603,6 +608,69 @@ describe("edit tool in magic mode", () => {
 		expect(journaled.map(entry => entry.usage.cost.total)).toEqual([0.25, 0.15]);
 		expect(journaled.every(entry => entry.completion === undefined)).toBe(true);
 		expect(sessionManager.getUsageStatistics().cost).toBeCloseTo(0.4, 10);
+	});
+
+	it.each([
+		{
+			label: "runs text calls when tools.textToolCallModels allows the apply model over global false",
+			settings: {
+				"tools.textToolCalls": false,
+				"tools.textToolCallModels": { "llama.cpp/apply-model": true },
+			},
+			roles: { smol: "llama.cpp/apply-model" },
+			models: [APPLY_MODEL],
+			allowed: true,
+		},
+		{
+			label: "refuses text calls when tools.textToolCallModels disables the apply model over global true",
+			settings: {
+				"tools.textToolCalls": true,
+				"tools.textToolCallModels": { "llama.cpp/apply-model": false },
+			},
+			roles: { smol: "llama.cpp/apply-model" },
+			models: [APPLY_MODEL],
+			allowed: false,
+		},
+		{
+			label: "refuses text calls on a host known for native tool calls even when global and per-model are true",
+			settings: {
+				"tools.textToolCalls": true,
+				"tools.textToolCallModels": { "deepseek/deepseek-v4-pro": true },
+			},
+			roles: { smol: "deepseek/deepseek-v4-pro" },
+			models: [
+				buildModel({
+					...APPLY_MODEL,
+					api: "openai-completions",
+					provider: "deepseek",
+					id: "deepseek-v4-pro",
+					baseUrl: "https://api.deepseek.com/v1",
+				} as ModelSpec<Api>) as Model<Api>,
+			],
+			allowed: false,
+		},
+	])("$label", async ({ settings, roles, models, allowed }) => {
+		const cwd = await dirWith({ "sample.ts": SOURCE });
+		const written = fenced("tool_code", '[replace(old_string="return sum;", new_string="return 0;")]');
+		const { tool, calls } = magicTool(
+			cwd,
+			messages => {
+				if (messages.length === 1) return textMsg(written);
+				return messages.some(message => message.role === "toolResult")
+					? DONE
+					: toolMsg([replace("return sum;", "return sum + 1;")]);
+			},
+			{ settings, roles, models },
+		);
+		await tool.execute("call", { input: "# sample.ts\n- Update the return value." });
+		expect(calls.map(call => call.textToolCalls)).toEqual(calls.map(() => allowed));
+		if (allowed) {
+			expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(SOURCE.replace("return sum;", "return 0;"));
+		} else {
+			expect(await Bun.file(path.join(cwd, "sample.ts")).text()).toBe(
+				SOURCE.replace("return sum;", "return sum + 1;"),
+			);
+		}
 	});
 });
 
