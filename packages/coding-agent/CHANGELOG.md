@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Print, RPC and other non-interactive sessions start with less CPU and memory: cached model lists of providers you have no credential for are built only when something reads them.
+- Print, RPC and other non-interactive sessions start with less CPU and memory: cached model lists of providers you have no credential for are built only when something reads them ([#24276](https://github.com/can1357/oh-my-pi/pull/24276) by [@iliaal](https://github.com/iliaal)).
 
 ## [19.8.14] - 2026-12-24
 
