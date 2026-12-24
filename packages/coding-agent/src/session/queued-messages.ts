@@ -90,6 +90,25 @@ export function queuedSubmissionQuery(messages: readonly AgentMessage[]): string
 	return submitted ? texts.join("\n\n") : undefined;
 }
 
+const kKeywordSource = Symbol("queued.keywordSource");
+
+interface KeywordSourced {
+	/** What the user typed behind a message that rewrites it. */
+	[kKeywordSource]?: string;
+}
+
+/** Records what the user typed behind a queued rewrite of it; never persisted or sent to the model. */
+export function setQueuedKeywordSource(message: AgentMessage, source: string): void {
+	const sourced: AgentMessage & KeywordSourced = message;
+	sourced[kKeywordSource] = source;
+}
+
+/** The text a queued message's magic keywords are read from, when that is not the message's own. */
+export function queuedKeywordSource(message: AgentMessage): string | undefined {
+	const sourced: AgentMessage & KeywordSourced = message;
+	return sourced[kKeywordSource];
+}
+
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */
 const MAGIC_KEYWORD_NOTICE_TYPES: ReadonlySet<string> = new Set(MAGIC_KEYWORDS.map(keyword => `${keyword.id}-notice`));
 

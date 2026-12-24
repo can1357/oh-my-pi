@@ -6,7 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { BTW_INJECT_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { useSessionHarness } from "./helpers/agent-session-8";
@@ -113,6 +113,42 @@ describe("AgentSession magic keyword settings", () => {
 		expect(session.thinkingLevel).toBe(Effort.Low);
 		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Low);
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
+	});
+
+	it.each([
+		["ultrathink the edge cases", "handle the edge cases", ["ultrathink-notice"], Effort.XHigh],
+		// Only what the user typed counts, not a keyword the rewrite added.
+		["handle the edge cases", "ultrathink the edge cases", [], Effort.Low],
+	] as const)(
+		"a rewrite of %j as %j starting an idle turn takes its keywords from the original",
+		async (keywordSource, content, notices, level) => {
+			const { session, promptSpy } = create([]);
+			const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+			session.setThinkingLevel(AUTO_THINKING);
+			await session.prompt("rename the helper");
+
+			await session.promptCustomMessage(
+				{ customType: BTW_INJECT_MESSAGE_TYPE, content, display: true, attribution: "user" },
+				{ keywordSource },
+			);
+
+			const sent = promptSpy.mock.calls[1]![0];
+			if (typeof sent === "string") throw new Error("Expected the turn's messages");
+			expect(noticeTypes(Array.isArray(sent) ? sent : [sent])).toEqual([...notices, BTW_INJECT_MESSAGE_TYPE]);
+			expect(session.thinkingLevel).toBe(level);
+			// The rewritten request itself is not classified.
+			expect(classifierSpy).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("leaves the running turn's budget alone when a rewritten request joins it", async () => {
+		const { session } = create();
+		await session.prompt("+500k! refactor the parser");
+		await session.promptCustomMessage(
+			{ customType: BTW_INJECT_MESSAGE_TYPE, content: "handle empty input", display: true, attribution: "user" },
+			{ keywordSource: "ultrathink about empty input" },
+		);
+		expect(session.sessionManager.getTurnBudget()).toMatchObject({ total: 500_000, hard: true });
 	});
 
 	it.each([

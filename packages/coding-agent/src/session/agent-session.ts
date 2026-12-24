@@ -592,8 +592,10 @@ import {
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
+	queuedKeywordSource,
 	queuedSubmissionQuery,
 	readMessageRichText,
+	setQueuedKeywordSource,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
@@ -11212,10 +11214,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return cfgMagicKeywordsEnabled.get(this.settings) && cfgMagicKeyword[keyword].get(this.settings);
 	}
 
-	#createMagicKeywordNotices(text: string): CustomMessage[] {
-		const timestamp = Date.now();
+	#beginTurnBudget(text: string): void {
 		const turnBudget = parseTurnBudget(text);
 		this.sessionManager.beginTurnBudget(turnBudget?.total ?? null, turnBudget?.hard ?? false);
+	}
+
+	#createMagicKeywordNotices(text: string): CustomMessage[] {
+		const timestamp = Date.now();
 		const keywordNotices: CustomMessage[] = [];
 		let context: MagicKeywordContext | undefined;
 		for (const keyword of MAGIC_KEYWORDS) {
@@ -11643,7 +11648,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
 		// agent-initiated turns never trigger them.
-		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
+		let keywordNotices: CustomMessage[] = [];
+		if (!options?.synthetic) {
+			this.#beginTurnBudget(expandedText);
+			keywordNotices = this.#createMagicKeywordNotices(expandedText);
+		}
 
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
 		// does not make a prompt that asked for a turn of its own busy: it takes the next turn.
@@ -11878,6 +11887,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			PromptOptions,
 			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
 		> & {
+			/** What the user typed, when `message` is a rewrite of it: magic keywords apply from this text, not the message's. */
+			keywordSource?: string;
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -11892,6 +11903,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			PromptOptions,
 			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
 		> & {
+			keywordSource?: string;
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -11950,6 +11962,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					PromptOptions,
 					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
 			  > & {
+					keywordSource?: string;
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -11976,12 +11989,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// prompt (#14093).
 		let queuedNotices: CustomMessage[] = keywordNotices;
 		if (skillDetails) {
-			keywordNotices = this.#createMagicKeywordNotices(skillDetails.args ?? "");
+			const args = skillDetails.args ?? "";
+			this.#beginTurnBudget(args);
+			keywordNotices = this.#createMagicKeywordNotices(args);
 			const sessionAgentNotice =
 				options?.queueOnly || this.isStreaming
 					? this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior)
 					: this.#tools.takeSessionAgentNotice();
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		} else if (options?.keywordSource !== undefined) {
+			keywordNotices = this.#createMagicKeywordNotices(options.keywordSource);
+			queuedNotices = keywordNotices;
 		}
 
 		if (options?.queueOnly || this.isStreaming) {
@@ -11995,6 +12013,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
+				keywordSource: options?.keywordSource,
 				queueChipText: options?.queueChipText,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -12047,6 +12066,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new AgentBusyError();
 			}
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
+				keywordSource: options?.keywordSource,
 				queueChipText: options?.queueChipText,
 				preprocessed: { content: preparedMessage.content },
 				prependMessages: queuedNotices,
@@ -12086,11 +12106,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const first = userMessages[0];
 		if (!first) return undefined;
 		const text: string[] = [];
+		const keywordText: string[] = [];
 		const images: ImageContent[] = [];
 		for (const message of userMessages) {
 			if (!("content" in message)) continue;
+			const keywordSource = queuedKeywordSource(message);
 			if (typeof message.content === "string") {
 				text.push(message.content);
+				keywordText.push(keywordSource ?? message.content);
 				continue;
 			}
 			const parts: string[] = [];
@@ -12098,7 +12121,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (part.type === "text") parts.push(part.text);
 				else if (part.type === "image") images.push(part);
 			}
-			text.push(parts.join(""));
+			const joined = parts.join("");
+			text.push(joined);
+			keywordText.push(keywordSource ?? joined);
 		}
 		const promptText = text.join("\n\n");
 		const preparationImages = images.length > 0 ? images : undefined;
@@ -12107,7 +12132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#commitOnDelivery(preparation, messages, promptText);
+		return this.#commitOnDelivery(preparation, messages, promptText, keywordText.join("\n\n"));
 	};
 
 	/**
@@ -12121,6 +12146,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		pending: Promise<QueuedMessagePreparation>,
 		messages: readonly AgentMessage[],
 		promptText: string,
+		keywordText: string,
 	): Promise<QueuedMessagePreparation> {
 		const referenced = referencedModelAgents(promptText);
 		function collectModels(rich: RichText): void {
@@ -12143,7 +12169,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
-				this.#models.applyChillax(promptText);
+				this.#models.applyChillax(keywordText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
@@ -12349,6 +12375,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
+			/** See {@link promptCustomMessage}. */
+			keywordSource?: string;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
@@ -12533,10 +12561,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-auto sessions are skipped. Never blocks the turn — failures fall
 			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
+			// A rewritten request is never classified, but the keywords its user typed still set the effort.
+			const keywordText = isUserTurn ? expandedText : options?.keywordSource;
 			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
-			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+			const relaxed = keywordText !== undefined && this.#models.applyChillax(keywordText);
+			if (
+				this.isAutoThinking &&
+				!relaxed &&
+				keywordText !== undefined &&
+				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(keywordText, "ultrathink")))
+			) {
+				await this.#models.applyAutoThinkingLevel(keywordText, generation, options?.solutionSpace);
 				if (this.#promptGeneration !== generation) {
 					return false;
 				}
@@ -13847,6 +13882,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		deliverAs: "steer" | "followUp" | "aside",
 		options?: {
+			/** See {@link promptCustomMessage}. */
+			keywordSource?: string;
 			queueChipText?: string;
 			/** Content already normalized by the caller; skips re-normalizing. */
 			preprocessed?: { content: CustomMessage<T>["content"] };
@@ -13887,6 +13924,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const normalizedAppMessage = preprocessed
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
+		if (options?.keywordSource !== undefined) {
+			setQueuedKeywordSource(normalizedAppMessage, options.keywordSource);
+		}
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			// Non-interrupting: rides the same step-boundary aside poll as
