@@ -1,4 +1,4 @@
-import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
+import { isReadableUrlPath, kSpotlightWindow, type ReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
@@ -134,6 +134,7 @@ import {
 	hashlineHeaderContextForText,
 	lineNumbersFromSpans,
 	markRawSuffixResolution,
+	rawSpotlightWindow,
 	markMarkdownContentType,
 	prependHashlineHeader,
 	prependSuffixResolutionNotice,
@@ -191,7 +192,6 @@ import {
 	shapeToolResult,
 	shapingExperiment,
 } from "../spotlight";
-import type { ShapeInput } from "../spotlight/types";
 import { readBinary, resolveBinaryViewPath } from "./read-binary";
 import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
 import {
@@ -1319,12 +1319,6 @@ export type ReadToolInput = typeof readSchema.infer;
 type ReadParams = ReadToolInput;
 
 /**
- * The source window a text read showed, on the result's details (never serialized), for the Spotlight
- * experiment's shaping. Recorded only while the session shapes tool output.
- */
-const kSpotlightWindow = Symbol("read.spotlightWindow");
-
-/**
  * Marks a result whose file was gathered past the plain window for shaping (a whole-file read): its plain
  * equivalent, which the trace sizes and a held-out result shows, takes a read of its own. A whole file that fits
  * the plain read's smallest page is not marked: the plain read is the same.
@@ -1380,7 +1374,6 @@ async function splitQueryPathList(readPath: string, cwd: string): Promise<string
 const kReadList = Symbol("read.list");
 
 interface ReadDetailsWithWindow extends ReadToolDetails {
-	[kSpotlightWindow]?: ShapeInput["read"];
 	[kSpotlightWide]?: true;
 	[kReadList]?: ReadList;
 }
@@ -2371,6 +2364,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const notice = notices.join("\n");
 			const allRangesSkipped = skippedRanges === ranges.length;
 			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
+		}
+		if (rawSelector && shapingExperiment(this.session)) {
+			const window = rawSpotlightWindow(
+				outputText,
+				selectorBase || formatPathRelativeToCwd(absolutePath, this.session.cwd),
+				visibleSpans,
+			);
+			if (window) details[kSpotlightWindow] = window;
 		}
 		return { outputText, columnCut: cuts.cut, details };
 	}

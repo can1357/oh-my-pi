@@ -1,4 +1,4 @@
-import { type ElidedRange, formatSingleLine } from "./details/read";
+import { type ElidedRange, formatSingleLine, kSpotlightWindow } from "./details/read";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { countNewlines } from "@oh-my-pi/pi-utils";
@@ -7,6 +7,8 @@ import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } 
 import { normalizeToLF } from "../edit/normalize";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ToolSession } from "../sdk";
+import { shapingExperiment } from "../spotlight";
+import type { ShapeInput } from "../spotlight/types";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -227,6 +229,27 @@ export function lineNumbersFromSpans(spans: readonly { startLine: number; endLin
 	return lines;
 }
 
+/** Build Spotlight's source window for a raw result, excluding only a terminal newline's empty split entry. */
+export function rawSpotlightWindow(
+	text: string,
+	displayPath: string,
+	spans: readonly { startLine: number; endLine: number }[],
+): ShapeInput["read"] {
+	if (!text || spans.length === 0) return undefined;
+	const lines = text.split("\n");
+	if (text.endsWith("\n")) lines.pop();
+	const lineNumbers = lineNumbersFromSpans(spans);
+	if (lines.length === 0 || lines.length !== lineNumbers.length) return undefined;
+	return {
+		path: displayPath,
+		lines,
+		shown: lines,
+		firstLine: lineNumbers[0],
+		lineNumbers,
+		selected: true,
+	};
+}
+
 function recordInMemorySeenLines(
 	session: ToolSession,
 	absolutePath: string | undefined,
@@ -363,6 +386,14 @@ export interface InMemoryTextOptions {
 	programmatic?: boolean;
 	raw?: boolean;
 	immutable?: boolean;
+}
+
+function inMemorySpotlightPath(session: ToolSession, options: InMemoryTextOptions): string {
+	return (
+		options.sourceInternal ??
+		options.sourceUrl ??
+		(options.sourcePath ? formatPathRelativeToCwd(options.sourcePath, session.cwd) : "")
+	);
 }
 
 /**
@@ -603,6 +634,19 @@ export async function buildInMemoryTextResult(
 		}
 	}
 
+	if (rawDisplay && !options.programmatic && shapingExperiment(session) && !truncation.firstLineExceedsLimit) {
+		const display = details.displayContent;
+		const lineNumbers = display?.lineNumbers;
+		if (display && lineNumbers && lineNumbers.length > 0 && lineNumbers.every(line => typeof line === "number")) {
+			const window = rawSpotlightWindow(display.text, inMemorySpotlightPath(session, options), [
+				{ startLine: startLineDisplay, endLine: startLineDisplay + lineNumbers.length - 1 },
+			]);
+			if (window) {
+				window.selected = offset !== undefined || limit !== undefined;
+				details[kSpotlightWindow] = window;
+			}
+		}
+	}
 	if (hashContext?.tag && options.sourcePath && seenLines) {
 		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
@@ -728,6 +772,10 @@ export async function buildInMemoryMultiRangeResult(
 			allRangesSkipped && text.length > 0,
 			options.programmatic,
 		);
+	}
+	if (options.raw === true && !options.programmatic && shapingExperiment(session)) {
+		const window = rawSpotlightWindow(outputText, inMemorySpotlightPath(session, options), visibleSpans);
+		if (window) details[kSpotlightWindow] = window;
 	}
 	if (hashContext?.tag && options.sourcePath && seenLines) {
 		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
