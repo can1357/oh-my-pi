@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `startedSession(sid)` tells whether this process started that session for a command ([#24018](https://github.com/can1357/oh-my-pi/issues/24018)).
+
 ### Fixed
 
 - Fixed bash tool commands taking longer to start, and the UI stalling at each start, the more memory a session holds on Linux ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).

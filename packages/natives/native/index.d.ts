@@ -6122,6 +6122,12 @@ export interface SpellingRange {
 export declare function startConsoleInputReader(callback: (err: null | Error, chunk: ConsoleInputChunk) => void): ConsoleInputReader | null
 
 /**
+ * Whether this process started the session `sid`: a command, or a builtin's
+ * child, that it made a session leader, running or not.
+ */
+export declare function startedSession(sid: number): boolean
+
+/**
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
  * semantics. `context` defaults to 4 like jsdiff.
