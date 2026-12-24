@@ -1057,6 +1057,55 @@ describe("lsp regressions", () => {
 		expect(replacement.messages("initialize")).toHaveLength(1);
 	});
 
+	it("starts the server again with the joined caller's own configuration", async () => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = lspClient.getOrCreateClient({ ...FAKE_TS, watchFiles: false }, cwd);
+		fakeServer();
+
+		first.abort(new ToolAbortError());
+
+		await firstOutcome;
+		expect((await joined).config.watchFiles).toBe(false);
+	});
+
+	it("does not start the server again for a joined caller once everything is shutting down", async () => {
+		const abandoned = installFakeLsp(() => {});
+		const first = new AbortController();
+		const firstOutcome = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, first.signal));
+		await abandoned.waitFor("initialize");
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, undefined, new AbortController().signal));
+		const replacement = fakeServer();
+
+		const shutdown = lspClient.shutdownAll();
+		first.abort(new ToolAbortError());
+
+		await Promise.all([shutdown, firstOutcome]);
+		expect(await joined).toBeInstanceOf(ToolAbortError);
+		expect(replacement.spawnCount).toBe(0);
+		expect(lspClient.getActiveClients()).toEqual([]);
+	});
+
+	it("holds a joined caller to its own startup time without ending the start", async () => {
+		const initialize = Promise.withResolvers<void>();
+		const server = fakeServer({}, async message => {
+			if (message.method === "initialize") await initialize.promise;
+		});
+		const starting = startClient();
+		await server.waitFor("initialize");
+
+		const joined = rejectionOf(lspClient.getOrCreateClient(FAKE_TS, cwd, 20));
+
+		expect(await piUtils.withTimeout(joined, 500, "the joined caller outlived its budget")).toBeInstanceOf(
+			lspClient.LspRequestTimeoutError,
+		);
+		initialize.resolve();
+		expect((await starting).status).toBe("ready");
+		expect(server.spawnCount).toBe(1);
+	});
+
 	it("reports a server that fails to start to every caller without starting it again", async () => {
 		const server = installFakeLsp((message, srv) => {
 			if (message.method === "initialize") srv.exit(1);

@@ -12,6 +12,7 @@ import {
 	ptree,
 	stableStringifyJson,
 	untilAborted,
+	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
@@ -109,6 +110,8 @@ interface PendingClient {
 	abandoned(): boolean;
 }
 const clientLocks = new Map<string, PendingClient>();
+/** Bumped by {@link shutdownAll}: a caller that joined a start before it must not start the server again. */
+let shutdownEpoch = 0;
 const invalidatedClientKeys = new Set<string>();
 const clientReloadBarriers = new Map<string, Promise<unknown>>();
 const fileOperationLocks = new Map<string, Promise<void>>();
@@ -1819,7 +1822,7 @@ export async function getOrCreateClient(
 
 	// Check if another coroutine is already creating this client
 	const existingLock = clientLocks.get(key);
-	if (existingLock) return joinPendingClient(existingLock, initTimeoutMs, signal);
+	if (existingLock) return joinPendingClient(existingLock, config, cwd, initTimeoutMs, signal);
 	if (invalidatedClientKeys.has(key)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
@@ -1840,7 +1843,7 @@ export async function getOrCreateClient(
 			return clientAfterReload;
 		}
 		const lockAfterReload = clientLocks.get(key);
-		if (lockAfterReload) return joinPendingClient(lockAfterReload, initTimeoutMs, signal);
+		if (lockAfterReload) return joinPendingClient(lockAfterReload, config, cwd, initTimeoutMs, signal);
 		if (invalidatedClientKeys.has(key)) {
 			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
@@ -2040,20 +2043,33 @@ export async function getOrCreateClient(
 }
 
 /**
- * Wait for the client another caller is starting, for as long as this caller's own `signal` allows.
- * When the other caller gives up, which ends its start, this one starts the server itself.
+ * Wait for the client another caller is starting, for as long as this caller's own `signal` and
+ * `initTimeoutMs` allow. When the other caller gives up, which ends its start, this one starts the
+ * server itself in the time it has left.
  */
 async function joinPendingClient(
 	pending: PendingClient,
+	config: ServerConfig,
+	cwd: string,
 	initTimeoutMs?: number,
 	signal?: AbortSignal,
 ): Promise<LspClient> {
+	const epoch = shutdownEpoch;
+	const deadline = initTimeoutMs === undefined ? undefined : performance.now() + initTimeoutMs;
 	try {
-		return await untilAborted(signal, pending.promise);
+		return await untilAborted(
+			signal,
+			initTimeoutMs === undefined
+				? pending.promise
+				: withTimeout(pending.promise, initTimeoutMs, new LspRequestTimeoutError("initialize", initTimeoutMs)),
+		);
 	} catch (error) {
 		throwIfAborted(signal);
-		if (!pending.abandoned()) throw error;
-		return getOrCreateClient(pending.config, pending.cwd, initTimeoutMs, signal);
+		const remainingMs = deadline === undefined ? undefined : deadline - performance.now();
+		if (!pending.abandoned() || epoch !== shutdownEpoch || (remainingMs !== undefined && remainingMs <= 0)) {
+			throw error;
+		}
+		return getOrCreateClient(config, cwd, remainingMs, signal);
 	}
 }
 
@@ -3090,6 +3106,7 @@ function writeNotification(client: LspClient, method: string, params: unknown, s
  * Shutdown all LSP clients.
  */
 export async function shutdownAll(): Promise<void> {
+	shutdownEpoch++;
 	stopIdleChecker();
 	invalidatedClientKeys.clear();
 	clientReloadBarriers.clear();
