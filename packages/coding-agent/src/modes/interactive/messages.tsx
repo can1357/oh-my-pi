@@ -15,6 +15,7 @@ import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
@@ -105,6 +106,8 @@ export interface MessageFaceEnv {
 	readonly fleet?: FleetView;
 	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
 	readonly tangents?: TangentView;
+	/** The current view's local obfuscator, when available: names the secrets a message holds placeholders of. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -138,11 +141,15 @@ export function messageFace(
 			return message.display ? customFace(message, env, options) : undefined;
 		case "compactionSummary":
 			return {
-				face: () => <CompactionSummaryBlock message={message} expanded={env.expanded} />,
+				face: () => (
+					<CompactionSummaryBlock message={message} expanded={env.expanded} obfuscator={env.obfuscator} />
+				),
 			};
 		case "branchSummary":
 			return {
-				face: () => <BranchSummaryBlock summary={message.summary} expanded={env.expanded} />,
+				face: () => (
+					<BranchSummaryBlock summary={message.summary} expanded={env.expanded} obfuscator={env.obfuscator} />
+				),
 			};
 		case "fileMention":
 			return message.files.length > 0
@@ -204,13 +211,13 @@ function customFace(
 	}
 	if (customType === COLLAB_PROMPT_MESSAGE_TYPE) {
 		const prompt = message as CustomMessage<{ from?: string }>;
-		return { face: () => <CollabPrompt message={prompt} /> };
+		return { face: () => <CollabPrompt message={prompt} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.
 		if (shownInAsideCard(message)) return undefined;
 		const content = message.content;
-		return { face: () => <BtwToMain content={content} /> };
+		return { face: () => <BtwToMain content={content} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
@@ -232,7 +239,14 @@ function customFace(
 	}
 	if (isIrcMessageType(customType)) {
 		return {
-			face: () => <IrcMessageBlock message={message} expanded={env.expanded} visible={env.activityVisible} />,
+			face: () => (
+				<IrcMessageBlock
+					message={message}
+					expanded={env.expanded}
+					visible={env.activityVisible}
+					obfuscator={env.obfuscator}
+				/>
+			),
 		};
 	}
 	if (customType === "advisor") {
@@ -243,6 +257,7 @@ function customFace(
 					details={details}
 					{...(fold ?? { expanded: env.expanded })}
 					collapsedLines={env.advisorCollapsedLines}
+					obfuscator={env.obfuscator}
 				/>
 			),
 			presented: message,
@@ -258,10 +273,14 @@ function customFace(
 	}
 	if (customType === TAN_RESULT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
-		return { face: () => <TangentResult details={details} tangents={env.tangents} /> };
+		return { face: () => <TangentResult details={details} tangents={env.tangents} obfuscator={env.obfuscator} /> };
 	}
 	if (customType === "handoff") {
-		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
+		return {
+			face: () => (
+				<HandoffSummaryBlock content={message.content} expanded={env.expanded} obfuscator={env.obfuscator} />
+			),
+		};
 	}
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
@@ -280,6 +299,7 @@ function customFace(
 			face: () => (
 				<HookMessageBlock
 					message={message}
+					obfuscator={env.obfuscator}
 					expanded={env.expanded}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
@@ -292,6 +312,7 @@ function customFace(
 		face: () => (
 			<CustomMessageBlock
 				message={message}
+				obfuscator={env.obfuscator}
 				expanded={env.expanded}
 				{...(frameRenderer ? { renderer: frameRenderer } : {})}
 			/>
@@ -327,7 +348,14 @@ function promptFace(
 	if (message.parentIrc) {
 		const parentIrc = message.parentIrc;
 		return {
-			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
+			face: () => (
+				<ParentIrcMessage
+					parentIrc={parentIrc}
+					timestamp={message.timestamp}
+					expanded={env.expanded}
+					obfuscator={env.obfuscator}
+				/>
+			),
 		};
 	}
 	const images = imageContent(message.content);
@@ -335,6 +363,7 @@ function promptFace(
 	const richText =
 		message.richText ??
 		legacyTextToRichText(textContent(message.content), {
+			keepMath: true,
 			skillPath(name) {
 				const path = env.skillPath(name);
 				(skillPaths ??= new Map()).set(name, path);

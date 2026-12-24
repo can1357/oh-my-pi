@@ -132,6 +132,8 @@ posixIt(
 		const job = overlapping.jobs?.[0];
 		if (!job) throw new Error("expected a job from the fork");
 		expect(overlapping.text).toContain(`proc://${job.id}`);
+		// `$!` carries back into the session shell, the job does not: the result says so below the listing.
+		expect(overlapping.text).toMatch(/proc:\/\/[^]*\n\[jobs invisible to later bash calls/);
 		const pid = Number.parseInt(overlapping.text, 10);
 		try {
 			Bun.gc(true);
@@ -139,6 +141,25 @@ posixIt(
 		} finally {
 			manager.cancel(job.id);
 			await held.release();
+		}
+		await manager.waitForAll();
+	},
+	10_000,
+);
+
+posixIt(
+	"says nothing about job visibility when the session's own shell started the job",
+	async () => {
+		const tool = bashTool();
+		const started = await run(tool, "/bin/sleep 30 & PI_STATE_PID=$!");
+		const job = started.jobs?.[0];
+		if (!job) throw new Error("expected a published job");
+		try {
+			expect(started.text).toContain(`proc://${job.id}`);
+			expect(started.text).not.toContain("invisible");
+			expect((await run(tool, 'jobs -p | grep -cx "$PI_STATE_PID"')).text).toContain("1");
+		} finally {
+			manager.cancel(job.id);
 		}
 		await manager.waitForAll();
 	},

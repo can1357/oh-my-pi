@@ -13,6 +13,7 @@ import {
 	type ImageContent,
 	type Message,
 	type Model,
+	type ModelDoses,
 	type ProviderSessionState,
 	type ServiceTier,
 	type SimpleStreamOptions,
@@ -258,6 +259,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	minP?: number;
 	presencePenalty?: number;
 	repetitionPenalty?: number;
+	/** MLP neurons to dose, sent only while `modelId` is the current model. */
+	doses?: ModelDoses;
 	serviceTier?: ServiceTier;
 	/**
 	 * Per-call effective service-tier resolver. When set, it authoritatively
@@ -292,8 +295,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * Authoritative when set (like {@link serviceTierResolver}): replaces {@link dialect}.
 	 */
 	dialectResolver?: (model: Model) => Dialect | undefined;
-	/** Whether text the model writes may become a tool call: healed text calls and in-band dialects. On unless `false`; not sound. */
-	textToolCalls?: boolean;
+	/** Whether text the model writes may become a tool call: healed text calls and in-band dialects. Off unless `true`; dangerous on, as injected text can become a call. */
+	textToolCalls?: boolean | ((model: Model) => boolean);
 	/**
 	 * When owned tool calling is active and the model fabricates a tool result
 	 * mid-turn: `true` (default) aborts the provider request immediately; `false`
@@ -473,6 +476,7 @@ export class Agent {
 	#temperature?: number;
 	#topP?: number;
 	#topK?: number;
+	#doses?: ModelDoses;
 	#minP?: number;
 	#presencePenalty?: number;
 	#repetitionPenalty?: number;
@@ -512,7 +516,7 @@ export class Agent {
 	#dialect?: Dialect;
 	#dialectResolver?: (model: Model) => Dialect | undefined;
 	/** Whether text the model writes may become a tool call (`StreamOptions.textToolCalls`); applies from the next request. */
-	textToolCalls: boolean;
+	textToolCalls: boolean | ((model: Model) => boolean);
 	#abortOnFabricatedToolResult?: boolean;
 	#getToolChoice?: () => ToolChoiceDirective | undefined;
 	#onToolChoiceUnavailable?: () => void;
@@ -610,6 +614,7 @@ export class Agent {
 		this.#temperature = opts.temperature;
 		this.#topP = opts.topP;
 		this.#topK = opts.topK;
+		this.#doses = opts.doses;
 		this.#minP = opts.minP;
 		this.#presencePenalty = opts.presencePenalty;
 		this.#repetitionPenalty = opts.repetitionPenalty;
@@ -646,7 +651,7 @@ export class Agent {
 		this.#pruneToolDescriptions = opts.pruneToolDescriptions === true;
 		this.#dialect = opts.dialect;
 		this.#dialectResolver = opts.dialectResolver;
-		this.textToolCalls = opts.textToolCalls !== false;
+		this.textToolCalls = opts.textToolCalls ?? false;
 		this.#abortOnFabricatedToolResult = opts.abortOnFabricatedToolResult;
 		this.#getToolChoice = opts.getToolChoice;
 		this.#onToolChoiceUnavailable = opts.onToolChoiceUnavailable;
@@ -709,6 +714,23 @@ export class Agent {
 		if (wire) return wire.dialect ? [] : [...wire.tools];
 		if (this.#ownedDialect(model)) return [];
 		return normalizeTools(this.#toolsForModel(model), this.#toolOptions()) ?? [];
+	}
+
+	/**
+	 * Active definitions for context accounting, including tools described in an in-band dialect.
+	 * Unlike {@link liveWireTools}, omit standby tools and reuse the current model's pinned definitions.
+	 */
+	contextTools(): readonly Tool[] | undefined {
+		const model = this.#state.model;
+		if (!model) return undefined;
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.tools;
+		try {
+			return normalizeTools(this.#toolsForModel(model), this.#toolOptions(this.#ownedDialect(model))) ?? [];
+		} catch {
+			// Let the context viewer inspect individual tools when a schema cannot be serialized.
+			return undefined;
+		}
 	}
 
 	/** The committed tool head requests send, if one is pinned; see {@link commitWireTools}. */
@@ -958,6 +980,15 @@ export class Agent {
 		this.#topK = value;
 	}
 
+	/** The neurons to dose and the model they belong to. */
+	get doses(): ModelDoses | undefined {
+		return this.#doses;
+	}
+
+	set doses(value: ModelDoses | undefined) {
+		this.#doses = value;
+	}
+
 	get minP(): number | undefined {
 		return this.#minP;
 	}
@@ -1030,7 +1061,16 @@ export class Agent {
 
 	#ownedDialect(model: Model): Dialect | undefined {
 		// An in-band dialect turns the model's text into calls: only with text tool calls allowed.
-		if (!this.textToolCalls) return undefined;
+		return this.allowsTextToolCalls(model) ? this.configuredDialect(model) : undefined;
+	}
+
+	/** Whether a call `model` writes as text runs. */
+	allowsTextToolCalls(model: Model): boolean {
+		return typeof this.textToolCalls === "function" ? this.textToolCalls(model) : this.textToolCalls;
+	}
+
+	/** The in-band dialect set for `model`, in use only while {@link textToolCalls} is on. */
+	configuredDialect(model: Model): Dialect | undefined {
 		return (
 			(this.#dialectResolver ? this.#dialectResolver(model) : this.#dialect) ??
 			resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT)
@@ -1144,12 +1184,13 @@ export class Agent {
 			minP: this.#minP,
 			presencePenalty: this.#presencePenalty,
 			repetitionPenalty: this.#repetitionPenalty,
+			doses: this.#doses?.modelId === this.#state.model?.id ? this.#doses?.neurons : undefined,
 			hideThinkingSummary: this.#hideThinkingSummary,
 			providerSessionState: this.#providerSessionState,
 			thinkingBudgets: this.#thinkingBudgets,
 			maxRetryDelayMs: this.#maxRetryDelayMs,
 			kimiApiFormat: this.#kimiApiFormat,
-			textToolCalls: this.textToolCalls,
+			textToolCalls: this.state.model !== undefined && this.allowsTextToolCalls(this.state.model),
 		};
 	}
 
@@ -1181,12 +1222,15 @@ export class Agent {
 		const wire = this.#wireToolsFor(model);
 		const ownedDialect = wire ? wire.dialect : this.#ownedDialect(model);
 		const toolOptions = this.#toolOptions(ownedDialect);
-		const tools = ownedDialect
+		// Like the main loop: no native tools for a model whose only way to call them is an in-band dialect.
+		const withoutNativeTools =
+			ownedDialect !== undefined || (model.supportsTools === false && this.configuredDialect(model) !== undefined);
+		const tools = withoutNativeTools
 			? []
 			: wire
 				? [...wire.tools]
 				: (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
-		const standby = ownedDialect
+		const standby = withoutNativeTools
 			? undefined
 			: wire
 				? [...wire.standby]
@@ -2380,7 +2424,7 @@ export class Agent {
 			},
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
-			textToolCalls: this.textToolCalls,
+			getTextToolCalls: requested => this.allowsTextToolCalls(requested),
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
 			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,
