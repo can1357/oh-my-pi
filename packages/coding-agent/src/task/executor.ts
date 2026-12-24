@@ -1735,6 +1735,8 @@ interface SubagentRunMonitor {
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
+	/** Stop the runtime limit: the run's outcome is decided, and what is left (cleanup, saving) must not change it. */
+	clearRuntimeLimit(): void;
 	/** Stop processing events and clear listeners/timers. Call once the run settled. */
 	finish(): void;
 }
@@ -2025,6 +2027,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// `task.maxRuntimeMs > 0` to cap each subagent's lifetime.
 	let runtimeTimeoutId: NodeJS.Timeout | undefined;
 	const deadlineAt = maxRuntimeMs > 0 ? Date.now() + maxRuntimeMs : undefined;
+	const clearRuntimeLimit = () => {
+		clearTimeout(runtimeTimeoutId);
+		runtimeTimeoutId = undefined;
+	};
 	if (maxRuntimeMs > 0) {
 		runtimeTimeoutId = setTimeout(() => {
 			if (!resolved) {
@@ -3067,14 +3073,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		hasUnansweredToolResult: () => !yieldCalled && awaitingToolReply && reportTurnText() === undefined,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
+		clearRuntimeLimit,
 		finish: () => {
 			resolved = true;
 			turnStopListeners.clear();
 			listenerController.abort();
-			if (runtimeTimeoutId !== undefined) {
-				clearTimeout(runtimeTimeoutId);
-				runtimeTimeoutId = undefined;
-			}
+			clearRuntimeLimit();
 			if (progressTimeoutId) {
 				clearTimeout(progressTimeoutId);
 				progressTimeoutId = null;
@@ -3498,7 +3502,17 @@ async function driveSessionToResult(
 			}
 			if (stepReports) {
 				const report = stepReport(monitor, structured, stepYieldStart);
-				if (report?.trim()) await awaitAbortable(sendStepReport(stepReports, report));
+				if (report?.trim()) {
+					const saves = session.waitForSaves();
+					await waitForSubagentSaves(stepReports.from, saves, monitor.deadlineAt, abortSignal);
+					// The step is done: a runtime limit that passed during its save ends the run, not its report.
+					if (!monitor.runtimeLimitExceeded()) checkAbort();
+					const sent = sendStepReport(stepReports, report);
+					sent.catch(() => {});
+					await awaitAbortable(sent);
+					// A message can start a turn during the wait; its `yield` must not count for the next step.
+					if (saves) await settle();
+				}
 			}
 			stepYieldStart = recordedYields(monitor.progress).length;
 			monitor.holdForSteps(next + 1 < steps.prompts.length);
@@ -4103,9 +4117,10 @@ function extractIrcRecordText(content: string | ReadonlyArray<{ type: string; te
 }
 
 /**
- * Hold a subagent's result back until `saves` is done, the caller cancels, the agent is killed or its
- * runtime limit passes. The last step before the parent gets the result: the run has settled and handed
- * its session to the wake monitor, so a turn that starts meanwhile is a run of its own.
+ * Hold a subagent's result, or a step's report, back until `saves` is done, the caller cancels, the agent
+ * is killed or its runtime limit passes. For a result it is the last step before the parent gets it: the
+ * run has settled and handed its session to the wake monitor, so a turn that starts meanwhile is a run of
+ * its own.
  */
 async function waitForSubagentSaves(
 	id: string,
@@ -6586,6 +6601,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
 				pendingJobs,
 			});
+			// The cleanup below can wait for the store too, when it closes the session.
+			monitor.clearRuntimeLimit();
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
 			// `running` before the (possibly slow) cleanup below.

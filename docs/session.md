@@ -665,7 +665,7 @@ Ordinary completed appends update memory and local file storage synchronously on
 
 ### Work that waits for a save
 
-The agent loop sends a model request, starts a tool, reports the end of a run and hands a subagent's result to its parent only after everything recorded so far is saved; on an indexed backend that means confirmed remotely. The entry describing the system prompt and tools a request sends is saved before that request too. A tool that Cursor runs during its reply waits for its start marker the same way. An abort ends the wait, and the request or tool that was waiting does not run. A save that fails is reported as below and does not block the work.
+The agent loop sends a model request, starts a tool, reports the end of a run and hands a subagent's result to its parent only after everything recorded so far is saved; on an indexed backend that means confirmed remotely. The entry describing the system prompt and tools a request sends is saved before that request too. A tool that Cursor runs during its reply waits for its start marker the same way. A subagent's own run ends without waiting; its result and its step reports wait instead, and a `task.maxRuntimeMs` limit that passes while a finished result waits does not discard it. An abort ends the wait, and the request or tool that was waiting does not run. A save that fails is reported as below and does not block the work.
 
 Not covered:
 

@@ -5775,8 +5775,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 		} finally {
 			// The run ends, and `prompt()` and `waitForIdle()` return, only after this task. An abort
-			// does not wait for the disk.
-			const saves = this.#abortUnwinds.size === 0 ? this.waitForSaves() : undefined;
+			// does not wait for the disk. Neither does a run a task executor monitors: its time limit
+			// still counts here, so the executor waits itself before it hands over the finished result.
+			const monitored = this.#continuationOwners > 0 || this.#openTurnObservation !== undefined;
+			const saves = monitored || this.#abortUnwinds.size > 0 ? undefined : this.waitForSaves();
 			if (saves) await untilAborted(this.#postPromptTasksAbortController.signal, saves).catch(() => {});
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();

@@ -2,11 +2,12 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { handleRpcCancelSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	attachIrcWakeTurnMonitor,
 	type ExecutorOptions,
@@ -21,6 +22,10 @@ import {
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { executorOptions, useJobManagers, yieldEnd } from "../helpers/Ucodingagen10";
+import { drive, flush } from "../helpers/fake-clock";
+import { stubTool } from "../helpers/agent-session-setup";
+import { heldSession } from "../helpers/held-session";
+import { disposeTestSessions } from "../helpers/t-agent-session-7";
 import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
 const jobManager = useJobManagers();
@@ -28,9 +33,11 @@ const jobManager = useJobManagers();
 /** Longer than the executor's default cleanup grace; only ever passes on the fake clock. */
 const LIMIT_MS = 60_000;
 
-afterEach(() => {
+afterEach(async () => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
+	await disposeTestSessions();
+	IrcBus.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
 });
@@ -365,6 +372,150 @@ it.each([
 	expect(hud.getSession("Woken")?.status).not.toBe("active");
 	rpc.dispose();
 	hud.dispose();
+});
+
+/** A real session without `yield` whose store holds the write of its answer. */
+const heldAnswer = (config?: Partial<AgentSessionConfig>) =>
+	heldSession("answer 42", { responses: [{ content: ["answer 42"] }], config });
+
+/**
+ * Passes the runtime limit once the run has settled and only its save is pending. A run that holds its end back for
+ * the save instead reaches the limit unsettled, as the clock moves on while this waits.
+ */
+async function passLimitDuringSave(held: Promise<void>, settled: Promise<void>): Promise<void> {
+	await drive(held);
+	await drive(settled);
+	vi.advanceTimersByTime(LIMIT_MS);
+}
+
+it("keeps the answer of a run without a yield when the runtime limit ends the wait", async () => {
+	const { session, backend } = await heldAnswer();
+	mockCreateAgentSession(session);
+	const { eventBus, settled } = settledFrames();
+	vi.useFakeTimers();
+	const run = runSubprocess(
+		executorOptions("held-answer", { settings: Settings.isolated({ "task.maxRuntimeMs": LIMIT_MS }), eventBus }),
+	);
+	await passLimitDuringSave(backend.held.promise, settled);
+	expect(await drive(run)).toMatchObject({ exitCode: 0, aborted: false, output: "answer 42" });
+});
+
+it("keeps the answer of a follow-up turn without a yield when the runtime limit ends the wait", async () => {
+	const { session, backend } = await heldAnswer();
+	registerRunning("Followed", session);
+	const { eventBus, settled } = settledFrames();
+	vi.useFakeTimers();
+	const run = runSubagentFollowUpTurn({
+		id: "Followed",
+		agent: taskAgent,
+		message: "go on",
+		maxRuntimeMs: LIMIT_MS,
+		eventBus,
+	});
+	await passLimitDuringSave(backend.held.promise, settled);
+	expect(await drive(run)).toMatchObject({ exitCode: 0, aborted: false, output: "answer 42" });
+});
+
+it("keeps the answer of a woken agent without a yield when the runtime limit ends the wait", async () => {
+	const jobs = jobManager();
+	const { session, backend } = await heldAnswer({ agentId: "Woken", ownedAsyncJobManager: jobs });
+	registerRunning("Woken", session);
+	const { eventBus, settled } = settledFrames();
+	attachIrcWakeTurnMonitor(session, { id: "Woken", agent: taskAgent, maxRuntimeMs: LIMIT_MS, eventBus });
+	vi.useFakeTimers();
+	await drive(session.deliverIrcMessage({ id: "m1", from: "Parent", to: "Woken", body: "more work", ts: Date.now() }));
+	await passLimitDuringSave(backend.held.promise, settled);
+	const [job] = jobs.getAllJobs({ ownerId: "Parent" });
+	await drive(job!.promise);
+	expect(job).toMatchObject({ status: "completed", resultText: "answer 42" });
+});
+
+it("keeps the answer of a one-shot run when the runtime limit passes while its session closes", async () => {
+	const { session, backend } = await heldAnswer();
+	mockCreateAgentSession(session);
+	vi.useFakeTimers();
+	const run = runSubprocess(
+		executorOptions("held-close", {
+			settings: Settings.isolated({ "task.maxRuntimeMs": LIMIT_MS }),
+			keepAlive: false,
+			cleanupGraceMs: 2 * LIMIT_MS,
+		}),
+	);
+	await drive(backend.held.promise);
+	vi.advanceTimersByTime(LIMIT_MS);
+	await flush();
+	backend.release();
+	expect(await drive(run)).toMatchObject({ exitCode: 0, aborted: false, output: "answer 42" });
+});
+
+it("reports a step to the parent only after the step is saved", async () => {
+	const send = vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Parent", outcome: "injected" });
+	const { asked, run, save } = heldRun(
+		{ parentAgentId: "Parent", outputSchema: {}, steps: ["first", "second"] },
+		undefined,
+		{ sessionManager: { appendSessionInit: () => {}, appendCustomEntry: () => {} } },
+	);
+	await asked;
+	await flush();
+	expect(send).not.toHaveBeenCalled();
+	save.resolve();
+	expect((await run).exitCode).toBe(0);
+	expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("still reports a finished step when the runtime limit passes during its save", async () => {
+	const send = vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Parent", outcome: "injected" });
+	vi.useFakeTimers();
+	const { asked, run } = heldRun(
+		{
+			parentAgentId: "Parent",
+			outputSchema: {},
+			steps: ["first", "second"],
+			settings: Settings.isolated({ "task.maxRuntimeMs": LIMIT_MS }),
+		},
+		undefined,
+		{ sessionManager: { appendSessionInit: () => {}, appendCustomEntry: () => {} } },
+	);
+	await asked;
+	expect(send).not.toHaveBeenCalled();
+	vi.advanceTimersByTime(LIMIT_MS);
+	expect(await run).toMatchObject({ exitCode: 1, aborted: true });
+	expect(send.mock.calls.map(([message]) => message)).toMatchObject([
+		{ from: "held-save", to: "Parent", body: expect.stringContaining("done"), progress: true },
+	]);
+});
+
+it("does not take the yield of a turn the parent starts during a step's save as the next step's", async () => {
+	const send = vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Parent", outcome: "injected" });
+	const yieldTool = stubTool("yield", async (_id, args) => {
+		const { data } = args as { data: string };
+		return { content: [{ type: "text", text: `accepted ${data}` }], details: { status: "success", data } };
+	});
+	const yields = (data: string) => ({
+		content: [{ type: "toolCall" as const, id: `call-${data}`, name: "yield", arguments: { data } }],
+	});
+	const { session, backend, mock } = await heldSession("accepted one", {
+		tools: [yieldTool],
+		responses: [yields("one"), { ...yields("parent"), delayMs: 300 }, yields("two")],
+	});
+	mockCreateAgentSession(() => {
+		registerRunning("held-steps", session);
+		return session;
+	});
+	const run = runSubprocess(
+		executorOptions("held-steps", { parentAgentId: "Parent", outputSchema: {}, steps: ["first", "second"] }),
+	);
+	await backend.held.promise;
+	await Bun.sleep(30);
+	void session.deliverIrcMessage({ id: "m1", from: "Parent", to: "held-steps", body: "a question", ts: Date.now() });
+	// The idle delivery window is one second.
+	await Bun.sleep(1_300);
+	backend.release();
+	const result = await run;
+	expect(mock.calls).toHaveLength(3);
+	expect(result).toMatchObject({ exitCode: 0, aborted: false });
+	expect(result.output).toContain("two");
+	expect(send).toHaveBeenCalledTimes(1);
 });
 
 it("observes a turn the parent starts while the first run waits for its save", async () => {
