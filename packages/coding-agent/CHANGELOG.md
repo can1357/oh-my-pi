@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- When `commit.draft()` selects nothing, its summary and the `d.commit()` error name the `await d.take("<glob>")` call that takes every unrecorded path, so the agent commits them without leaving the `commit` namespace ([#23375](https://github.com/can1357/oh-my-pi/pull/23375) by [@MonsieurBarti](https://github.com/MonsieurBarti))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
