@@ -70,17 +70,18 @@ export function formatMediaPlaceholder(block: {
 		typeof width === "number" && typeof height === "number" && width > 0 && height > 0 ? ` ${width}x${height}` : "";
 	return `[Video: [${mime}]${dims}${duration}]`;
 }
+
 export const defaultPresenter: ToolPresenter = {
 	call: (args, state) => ({ head: defaultHead(args, state), term: { look: "default" } }),
 	result: (result, state, args) => {
 		const details = (result.details ?? undefined) as DefaultDetails | undefined;
 		const skipped = details?.skipped === true || details?.source === "interrupt_skipped";
 		const tone: TspTone | undefined = skipped ? "info" : result.isError ? "error" : undefined;
-		const text = resultText(result).trimEnd();
-		const media = result.content
-			.map(block => formatMediaPlaceholder(block))
-			.filter((label): label is string => label !== undefined);
-		const output = [text, ...media].filter(Boolean).join("\n").trimEnd();
+		let output = resultText(result).trimEnd();
+		for (const block of result.content) {
+			const label = formatMediaPlaceholder(block);
+			if (label !== undefined) output = output ? `${output}\n${label}` : label;
+		}
 		return {
 			head: defaultHead(args, state),
 			...(tone ? { tone } : {}),

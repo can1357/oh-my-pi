@@ -53,9 +53,12 @@ const GIST_ID_RE = /^[0-9a-f]{20,64}$/;
 const TEXT_CAPS = [32_768, 8_192, 2_048, 512];
 /** 1×1 transparent GIF; stands in for stripped data-URL images so <img> tags stay valid. */
 const BLANK_IMAGE_DATA_URL = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
-const IMAGE_OMITTED_TEXT = "[image omitted from share]";
-const AUDIO_OMITTED_TEXT = "[audio omitted from share]";
-const VIDEO_OMITTED_TEXT = "[video omitted from share]";
+/** Text standing in for a stripped payload, by content block type. */
+const OMITTED_MEDIA_TEXT: Partial<Record<string, string>> = {
+	image: "[image omitted from share]",
+	audio: "[audio omitted from share]",
+	video_data: "[video omitted from share]",
+};
 
 export type ShareStore = "blob" | "gist";
 
@@ -594,16 +597,9 @@ function stripMediaPayloads(value: unknown): void {
 		for (let i = 0; i < value.length; i++) {
 			const item: unknown = value[i];
 			if (isRecord(item) && typeof item.data === "string" && item.data.length > 1024) {
-				if (item.type === "image") {
-					value[i] = { type: "text", text: IMAGE_OMITTED_TEXT };
-					continue;
-				}
-				if (item.type === "audio") {
-					value[i] = { type: "text", text: AUDIO_OMITTED_TEXT };
-					continue;
-				}
-				if (item.type === "video_data") {
-					value[i] = { type: "text", text: VIDEO_OMITTED_TEXT };
+				const text = typeof item.type === "string" ? OMITTED_MEDIA_TEXT[item.type] : undefined;
+				if (text !== undefined) {
+					value[i] = { type: "text", text };
 					continue;
 				}
 			}

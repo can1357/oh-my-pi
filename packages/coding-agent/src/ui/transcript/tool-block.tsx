@@ -169,9 +169,8 @@ function resultOutput(result: ToolCallResult): string {
 		if (block.type === "text" && block.text !== undefined) parts.push(block.text);
 	}
 	for (const block of result.content) {
-		if (block.type === "image" || block.type === "audio" || block.type === "video" || block.type === "video_data") {
-			parts.push(mediaPlaceholder(block));
-		}
+		const label = block.type === "image" ? imagePlaceholder(block) : formatMediaPlaceholder(block);
+		if (label !== undefined) parts.push(label);
 	}
 	return parts.join("\n").trimEnd();
 }
@@ -816,23 +815,6 @@ function withImagesAsText(result: ToolCallResult): ToolCallResult {
 		block.type === "image" ? { type: "text", text: imagePlaceholder(block) } : block,
 	);
 	return { ...result, content };
-}
-
-/** Placeholder text for image, audio, or video tool result blocks. */
-export function mediaPlaceholder(block: {
-	readonly type: string;
-	readonly data?: string;
-	readonly mimeType?: string;
-	readonly durationSeconds?: number;
-	readonly width?: number;
-	readonly height?: number;
-	readonly metadata?: {
-		readonly durationSeconds?: number;
-		readonly width?: number;
-		readonly height?: number;
-	};
-}): string {
-	return formatMediaPlaceholder(block) ?? imagePlaceholder(block);
 }
 
 /** `[Image: [image/png] 1x1]`. */
