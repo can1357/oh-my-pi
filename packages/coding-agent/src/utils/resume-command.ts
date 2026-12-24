@@ -17,13 +17,19 @@ import { quotePosixArgument } from "./shell-quote";
  * A session file outside the managed sessions root cannot be found by id, so the
  * command names its shell-quoted path instead: `--resume <path>` opens it directly
  * (issue #9544). Without a file, or for a managed session, the id form is kept.
+ * On win32 the path is double-quoted, because cmd.exe does not treat ' as a quote.
  */
-export function resumeCommand(sessionId: string, sessionFile?: string): string {
+export function resumeCommand(
+	sessionId: string,
+	sessionFile?: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
 	const profile = getActiveProfile();
 	const profileFlag = profile ? `--profile ${profile} ` : "";
-	const target =
-		sessionFile === undefined || isManagedSessionFile(sessionFile)
-			? sessionId
-			: quotePosixArgument(path.resolve(sessionFile));
+	let target = sessionId;
+	if (sessionFile !== undefined && !isManagedSessionFile(sessionFile)) {
+		const file = path.resolve(sessionFile);
+		target = platform === "win32" ? `"${file}"` : quotePosixArgument(file);
+	}
 	return `${APP_NAME} ${profileFlag}--resume ${target}`;
 }
