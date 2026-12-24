@@ -21,6 +21,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
+import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
 import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -893,6 +894,158 @@ describe("AgentSession retry delay cap", () => {
 		expect(keys).toEqual(["access-spent", "access-fresh"]);
 		expect(times[1] - loginAtMs!).toBeLessThan(60_000);
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "continued" }]);
+	});
+
+	/**
+	 * Claude's OAuth endpoints for accounts blocked on their 5h window, each with one saved reset,
+	 * as two omp processes sharing one database see them.
+	 */
+	async function claudeSavedReset(dbName: string, accounts: readonly string[]) {
+		const spent = new Set<string>();
+		const resetInMs = 4 * 3_600_000;
+		const options: AuthStorageOptions = {
+			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsageProvider : undefined),
+			usageFetch: (async (input: string | URL | Request, init?: RequestInit) => {
+				const url = new URL(input instanceof Request ? input.url : input);
+				const account = new Headers(init?.headers).get("authorization")?.replace("Bearer access-", "") ?? "";
+				if (url.pathname.endsWith("/reset_rate_limits")) {
+					spent.add(account);
+					return Response.json({ result: "reset", resets_left: 0, cleared: ["five_hour"] });
+				}
+				const used = spent.has(account) ? 0 : 100;
+				return Response.json({
+					five_hour: { utilization: used, resets_at: new Date(Date.now() + resetInMs).toISOString() },
+					seven_day: { utilization: 40, resets_at: new Date(Date.now() + 3 * DAY).toISOString() },
+					cedar_ember: {
+						eligible: true,
+						at_limit: used === 100,
+						exhausted: used === 100 ? ["five_hour"] : [],
+						next_grant_id: spent.has(account) ? null : "saved-reset",
+						grants: spent.has(account)
+							? []
+							: [
+									{
+										id: "saved-reset",
+										label: "Saved reset",
+										resets_total: 1,
+										resets_left: 1,
+										starts_at: new Date(Date.now() - DAY).toISOString(),
+										ends_at: new Date(Date.now() + DAY).toISOString(),
+										clears: ["five_hour"],
+										paused: false,
+										usable_now: true,
+										use_requires_limit: true,
+										percent_used: { five_hour: 100 },
+										blocking: [],
+									},
+								],
+					},
+					juniper_tide: { eligible: false, in_experiment: false, available: false, arm: "control" },
+				});
+			}) as typeof fetch,
+		};
+		const dbPath = path.join(tempDir.path(), dbName);
+		const open = () => isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
+		const storage = await open();
+		await storage.credentials.set(
+			"anthropic",
+			accounts.map(name => ({
+				type: "oauth" as const,
+				access: `access-${name}`,
+				refresh: `refresh-${name}`,
+				expires: Date.now() + 30 * DAY,
+				accountId: name,
+				orgId: `org-${name}`,
+				email: `${name}@example.com`,
+			})),
+		);
+		const otherProcess = await open();
+		const redeem = async (name: string) => {
+			const account = otherProcess.oauth.accounts("anthropic").find(row => row.accountId === name)!;
+			const outcome = await otherProcess.resets.redeem({
+				target: { provider: "anthropic", credentialId: account.credentialId, creditId: "saved-reset" },
+			});
+			expect(outcome.code).toBe("reset");
+		};
+		return { storage, otherProcess, redeem, resetInMs };
+	}
+
+	/** A session on the first account, refused until `served` says otherwise, that acts once while waiting. */
+	function claudeWaitingSession(storage: AuthStorage, served: () => boolean, resetInMs: number) {
+		const sessionId = "claude-cross-process-reset";
+		const run = retrySession({
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: WAIT_FOR_RESET,
+			clock: false,
+			replies: () =>
+				served() ? { content: ["continued"] } : { throw: `429 Usage limit reached. retry-after-ms=${resetInMs}` },
+		});
+		const waitSpy = mockSchedulerWaitWithClock();
+		const advanceClock = waitSpy.getMockImplementation()!;
+		const startMs = Date.now();
+		let actedAtMs: number | undefined;
+		const whileWaiting = (act: () => Promise<void> | void) =>
+			waitSpy.mockImplementation(async (delayMs, waitOptions) => {
+				await advanceClock(delayMs, waitOptions);
+				if (actedAtMs === undefined && run.session.isRetrying && Date.now() - startMs > 60_000) {
+					actedAtMs = Date.now();
+					await act();
+				}
+			});
+		return { ...run, sessionId, whileWaiting, actedAtMs: () => actedAtMs! };
+	}
+
+	it("resumes an hours-long usage wait when another process redeems a saved reset", async () => {
+		const { storage, redeem, resetInMs } = await claudeSavedReset("saved-reset-resume.db", ["limited"]);
+		let restored = false;
+		const run = claudeWaitingSession(storage, () => restored, resetInMs);
+		run.whileWaiting(async () => {
+			await redeem("limited");
+			restored = true;
+		});
+
+		await turn(run.session, "Go");
+
+		expect(run.times).toHaveLength(2);
+		expect(run.times[1] - run.actedAtMs()).toBeLessThan(60_000);
+		expect(run.events("auto_retry_start")).toHaveLength(1);
+		expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "continued" }]);
+	});
+
+	it("keeps waiting when the redeemed reset belongs to an account outside its pool", async () => {
+		const { storage, otherProcess, redeem, resetInMs } = await claudeSavedReset("saved-reset-isolation.db", [
+			"mine",
+			"theirs",
+		]);
+		await otherProcess.limits.markReached("anthropic", undefined, {
+			apiKey: "access-theirs",
+			retryAfterMs: resetInMs,
+			providerTimed: true,
+		});
+		const run = claudeWaitingSession(storage, () => run.times.length > 1, resetInMs);
+		const own = storage.oauth.accounts("anthropic").find(row => row.accountId === "mine")!;
+		storage.sessions.restrict("anthropic", run.sessionId, [`email:${own.email}|org:${own.orgId}`]);
+		run.whileWaiting(() => redeem("theirs"));
+
+		await turn(run.session, "Go");
+
+		expect(run.times[1] - run.times[0]).toBeGreaterThanOrEqual(resetInMs);
+	});
+
+	it("does not resume a cancelled wait when a reset is redeemed afterwards", async () => {
+		const { storage, redeem, resetInMs } = await claudeSavedReset("saved-reset-cancel.db", ["limited"]);
+		const run = claudeWaitingSession(storage, () => false, resetInMs);
+		run.whileWaiting(async () => {
+			run.session.abortRetry();
+			await redeem("limited");
+		});
+
+		await turn(run.session, "Go");
+
+		expect(run.times).toHaveLength(1);
+		expect(run.session.isRetrying).toBe(false);
+		expect(run.events("auto_retry_end")).toMatchObject([{ success: false }]);
 	});
 
 	it("keeps a fallback chain off its primary until the reported usage reset", async () => {

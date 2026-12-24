@@ -257,6 +257,47 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 		expect(waitedMs).toBeLessThan(120_000);
 	});
 
+	it("resumes a compaction waiting out a usage limit when the account's block is lifted early", async () => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["remote"],
+			settings: { "retry.waitForUsageReset": true },
+		});
+		const auth = harness.registry.authStorage;
+		auth.keys.removeRuntime("anthropic");
+		await auth.credentials.set("anthropic", [{ type: "api_key", key: "spent-key", source: "login" }]);
+		const wait = mockSchedulerWaitWithClock();
+		const advanceClock = wait.getMockImplementation()!;
+		let waitedMs = 0;
+		wait.mockImplementation(async (delayMs, options) => {
+			await advanceClock(delayMs, options);
+			if (waitedMs < 60_000 && waitedMs + delayMs >= 60_000) {
+				// What a saved reset redeemed by another process does to the shared store.
+				for (const row of auth.credentials.list("anthropic")) auth.blocks.deleteAll(row.id);
+			}
+			waitedMs += delayMs;
+		});
+		harness.compact.mockImplementationOnce(async () => {
+			// The request's auth retry records the block before compaction sees the error.
+			await auth.limits.markReached("anthropic", harness.session.sessionId, {
+				apiKey: "spent-key",
+				retryAfterMs: 7_200_000,
+				providerTimed: true,
+			});
+			throw new compactionModule.NativeCompactionError(
+				new Error("429 usage limit reached; quota exceeded retry-after-ms=7200000"),
+			);
+		});
+		harness.triggerThreshold();
+
+		expect((await harness.ended()).errorMessage).toBeUndefined();
+		await harness.session.waitForIdle();
+		expect(harness.compact).toHaveBeenCalledTimes(2);
+		expect(waitedMs).toBeGreaterThanOrEqual(60_000);
+		expect(waitedMs).toBeLessThan(120_000);
+	});
+
 	const TRANSPORT_LOST =
 		"Anthropic compaction failed: Connection error: connection lost after 12.5s, after the 5.7MB request body was written to the socket, before any response (ETIMEDOUT).";
 	it.each([
