@@ -17,21 +17,17 @@ export interface PersistedSessionMediaFile {
 	readonly filePath: string;
 }
 
-const STREAM_HASH_CHUNK_BYTES = 1024 * 1024;
+const FILE_KEY_SAMPLE_BYTES = 1024 * 1024;
+/** Larger files are kept only where the filesystem clones them without copying bytes. */
+const MAX_COPIED_MEDIA_BYTES = 256 * 1024 * 1024;
 
-async function hashFilePrefix(filePath: string): Promise<string> {
-	const hasher = new Bun.CryptoHasher("sha256");
-	const handle = await fsp.open(filePath, "r");
-	try {
-		const buffer = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
-		while (true) {
-			const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-			if (bytesRead === 0) break;
-			hasher.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
-		}
-	} finally {
-		await handle.close();
-	}
+/** Key of a file's current content from its size, modification time, first and last MiB: a clip read must not scan the whole source. */
+async function mediaFileKey(filePath: string, stat: fs.Stats): Promise<string> {
+	const file = Bun.file(filePath);
+	const hasher = new Bun.CryptoHasher("sha256").update(`${stat.size}:${stat.mtimeMs}\n`);
+	hasher.update(await file.slice(0, FILE_KEY_SAMPLE_BYTES).arrayBuffer());
+	const tail = Math.max(FILE_KEY_SAMPLE_BYTES, stat.size - FILE_KEY_SAMPLE_BYTES);
+	if (tail < stat.size) hasher.update(await file.slice(tail, stat.size).arrayBuffer());
 	return hasher.digest("hex").slice(0, 16);
 }
 
@@ -39,8 +35,8 @@ async function hashFilePrefix(filePath: string): Promise<string> {
  * Keep a durable copy of an attached video or audio file inside the session's `local://`
  * root so client-side `video_read` calls and reloaded turns keep working even if the user
  * moves or deletes the original file. Uses `COPYFILE_FICLONE` (zero-copy CoW clone on APFS/
- * btrfs/xfs, falling back to a regular copy elsewhere). Returns undefined when the session
- * has no artifacts directory or the copy fails.
+ * btrfs/xfs, falling back to a regular copy elsewhere, up to {@link MAX_COPIED_MEDIA_BYTES}).
+ * Returns undefined when the session has no artifacts directory or the copy fails.
  */
 export async function persistSessionMediaFile(
 	absolutePath: string,
@@ -58,7 +54,8 @@ export async function persistSessionMediaFile(
 			.extname(absolutePath)
 			.toLowerCase()
 			.replace(/[^.a-z0-9]/g, "");
-		const hash = await hashFilePrefix(absolutePath);
+		const stat = await fsp.stat(absolutePath);
+		const hash = await mediaFileKey(absolutePath, stat);
 		const url = `local://attached-${kind}-${hash}${ext}`;
 		const filePath = InternalUrlRouter.instance().locateSync(url, {
 			localProtocolOptions: {
@@ -68,10 +65,14 @@ export async function persistSessionMediaFile(
 		});
 		if (filePath === undefined) return undefined;
 		if (!(await Bun.file(filePath).exists())) {
+			// Bun on Windows ignores COPYFILE_FICLONE_FORCE and copies every byte.
+			if (stat.size > MAX_COPIED_MEDIA_BYTES && process.platform === "win32") return undefined;
 			await fsp.mkdir(path.dirname(filePath), { recursive: true });
 			const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
 			try {
-				await fsp.copyFile(absolutePath, tempPath, fs.constants.COPYFILE_FICLONE);
+				const { COPYFILE_FICLONE, COPYFILE_FICLONE_FORCE } = fs.constants;
+				const mode = stat.size > MAX_COPIED_MEDIA_BYTES ? COPYFILE_FICLONE_FORCE : COPYFILE_FICLONE;
+				await fsp.copyFile(absolutePath, tempPath, mode);
 				await fsp.rename(tempPath, filePath);
 			} catch (error) {
 				await fsp.unlink(tempPath).catch(() => {});
