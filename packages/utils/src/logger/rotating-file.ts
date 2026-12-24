@@ -87,6 +87,8 @@ export interface RotatingFileOptions {
 	 * Without it every record is written as it arrives.
 	 */
 	readonly batch?: RotatingFileBatchOptions;
+	/** Limit how long flushes wait, as {@link RotatingFileSink.background} mode does, without that mode ever being on. */
+	readonly boundedFlush?: boolean;
 	/**
 	 * Called with the new active file path whenever the sink opens a different
 	 * file — first write, local-day rotation, and size rotation alike.
@@ -116,8 +118,8 @@ export interface RotatingFileOptions {
  */
 export class RotatingFileSink {
 	#background = false;
-	/** Set by the first {@link background} mode: from then on flushes wait for the disk only so long. */
-	#boundedFlush = false;
+	/** Set by the first {@link background} mode, or from the start: from then on flushes wait for the disk only so long. */
+	#boundedFlush: boolean;
 	readonly #directory: string;
 	readonly #filenamePrefix: string;
 	readonly #filenameSuffix: string;
@@ -158,6 +160,7 @@ export class RotatingFileSink {
 		this.#maxBytes = options.maxBytes;
 		this.#maxFiles = options.maxFiles;
 		this.#batch = options.batch;
+		this.#boundedFlush = options.boundedFlush ?? false;
 		this.#onRotate = options.onRotate;
 	}
 

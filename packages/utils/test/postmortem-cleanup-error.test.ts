@@ -196,16 +196,16 @@ describe("postmortem expected cleanup errors", () => {
 	);
 
 	it.skipIf(onWindows).each([
-		["while the UI runs", ""],
-		["after the UI stopped", "logger.setBackgroundWrites(false);"],
+		["while the UI runs", `logger.info("buffered");`],
+		["after the UI stopped", `logger.info("buffered"); logger.setBackgroundWrites(false);`],
+		["the first one logged, after the UI stopped", `logger.setBackgroundWrites(false); logger.info("buffered");`],
 	])(
 		"exits although the log cannot take a buffered record, %s",
-		async (_name, stop) => {
+		async (_name, source) => {
 			const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
 			try {
 				const result = await runProbe(`${stuckLog(logs)}
-				logger.info("buffered");
-				${stop}
+				${source}
 				const exitAt = performance.now();
 				process.on("exit", () => fs.writeSync(1, String(performance.now() - exitAt)));
 				process.exit(0);`);

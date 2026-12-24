@@ -455,6 +455,7 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		maxBytes: 10 * 1024 * 1024,
 		maxFiles: 5,
 		batch: { intervalMs: FILE_FLUSH_INTERVAL_MS, maxBytes: FILE_FLUSH_BYTES },
+		boundedFlush: backgroundWritesUsed,
 		// Keep the terminal output guard's redirected fds on the file this sink is writing.
 		onRotate: setTerminalOutputRedirectTarget,
 	});
@@ -463,6 +464,8 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 }
 
 let backgroundWrites = false;
+/** Background writes were ever on; also holds for file sinks created after they were turned off. */
+let backgroundWritesUsed = false;
 
 /**
  * While `on`, file records are written off this thread, so a slow disk cannot
@@ -474,6 +477,7 @@ let backgroundWrites = false;
  */
 export function setBackgroundWrites(on: boolean): void {
 	backgroundWrites = on;
+	if (on) backgroundWritesUsed = true;
 	const file = activeTransports?.file;
 	if (file) file.background = on;
 }
