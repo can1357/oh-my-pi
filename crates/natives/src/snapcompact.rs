@@ -973,8 +973,17 @@ fn render_png_with_face(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
+
+	/// Synthetic outlines: glyph 1 is a small dot, glyph 2 a large box.
+	pub(crate) fn glyph_font(glyphs: &[(char, u32)]) -> Vec<u8> {
+		let groups: Vec<_> = glyphs
+			.iter()
+			.map(|&(c, id)| (c as u32, c as u32, id))
+			.collect();
+		build_test_ttf(build_cmap(&[(0, 4, fmt12_subtable(&groups))]))
+	}
 
 	fn options(size: u32, font_id: u32) -> SnapcompactRenderOptions {
 		SnapcompactRenderOptions {

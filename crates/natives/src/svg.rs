@@ -23,20 +23,24 @@ pub(crate) fn system_font_db() -> &'static Arc<Database> {
 	static FONT_DB: LazyLock<Arc<Database>> = LazyLock::new(|| {
 		let mut database = Database::new();
 		database.load_system_fonts();
-		// LastResort claims entire Unicode blocks. On a single missing character
-		// usvg can replace the whole run with its placeholder outlines.
-		let placeholders: Vec<_> = database
-			.faces()
-			.filter(|face| is_last_resort(face))
-			.map(|face| face.id)
-			.collect();
-		for id in placeholders {
-			database.remove_face(id);
-		}
-		repoint_dangling_generic_families(&mut database);
+		prepare_font_db(&mut database);
 		Arc::new(database)
 	});
 	&FONT_DB
+}
+
+fn prepare_font_db(database: &mut Database) {
+	// LastResort claims entire Unicode blocks. On a single missing character
+	// usvg can replace the whole run with its placeholder outlines.
+	let placeholders: Vec<_> = database
+		.faces()
+		.filter(|face| is_last_resort(face))
+		.map(|face| face.id)
+		.collect();
+	for id in placeholders {
+		database.remove_face(id);
+	}
+	repoint_dangling_generic_families(database);
 }
 
 fn is_last_resort(face: &FaceInfo) -> bool {
@@ -276,17 +280,34 @@ mod tests {
 		assert_eq!(database.family_name(&Family::Monospace), "Courier Prime");
 	}
 
-	#[cfg(target_os = "macos")]
 	#[test]
-	fn subscript_fallback_preserves_distinct_letters() {
-		// LastResort draws the same box for both letters.
-		let render = |label: &str| {
-			let svg = format!(
-				r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="32"><text y="24" font-family="sans-serif" font-size="20">{label}</text></svg>"#
-			);
-			rasterize_svg_sync(svg.as_bytes(), 80, 32, 1.0, None).unwrap()
+	fn subscript_fallback_paints_both_glyphs_without_last_resort() {
+		// The primary face has only A. LastResort offers a box for both
+		// characters before the real fallback offers a small dot for ₕ.
+		let mut database = Database::new();
+		let mut add = |name, glyphs: &[(char, u32)]| {
+			let mut info = face(name, false);
+			info.source = Source::Binary(Arc::new(crate::snapcompact::tests::glyph_font(glyphs)));
+			database.push_face_info(info);
 		};
-		assert_ne!(render("Aₕ"), render("Bₕ"));
+		add("Primary", &[('A', 2)]);
+		add(".LastResort", &[('A', 2), ('ₕ', 2)]);
+		add("Fallback", &[('ₕ', 1)]);
+		prepare_font_db(&mut database);
+
+		let options = usvg::Options { fontdb: Arc::new(database), ..usvg::Options::default() };
+		let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="20"><text y="16" font-family="Primary" font-size="20">Aₕ</text></svg>"#;
+		let tree = usvg::Tree::from_str(svg, &options).unwrap();
+		let mut pixmap = tiny_skia::Pixmap::new(24, 20).unwrap();
+		resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+		// At 20px the fixture advances 12px per glyph.
+		let mut ink = [0, 0];
+		for (i, pixel) in pixmap.pixels().iter().enumerate() {
+			if pixel.alpha() > 0 {
+				ink[i % 24 / 12] += 1;
+			}
+		}
+		assert!(ink[0] > 100 && (1..=16).contains(&ink[1]), "expected a box and a dot, got {ink:?}");
 	}
 
 	#[test]
