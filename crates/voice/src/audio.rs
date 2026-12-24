@@ -17,10 +17,13 @@
 //! - [`open_capture`] starts a [`CaptureStream`] on the process-wide opener
 //!   thread, for callers that must not block on the OS.
 
-use std::sync::{
-	Arc, LazyLock,
-	atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-	mpsc,
+use std::{
+	sync::{
+		Arc, LazyLock,
+		atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+		mpsc,
+	},
+	time::{Duration, Instant},
 };
 
 use flume::TryRecvError;
@@ -56,6 +59,9 @@ const PLAYBACK_DRAIN_MARGIN_CALLBACKS: usize = 1;
 // up when audio resumes, so a producer stall is a soft dropout instead of a
 // waveform step (a click). Short enough to stay inaudible as a fade.
 const PLAYBACK_FADE_MS: usize = 5;
+/// A speaker that asks for no audio for this long has stopped, as during a
+/// phone call on iOS. Far above the callback jitter of a running one.
+pub(crate) const SPEAKER_STALL: Duration = Duration::from_secs(1);
 
 /// Shared render-time state for one playback device: gain, queue depth,
 /// drain, stop.
@@ -76,6 +82,9 @@ pub struct PlaybackState {
 	stretched:  AtomicU64,
 	/// Queued silence a depth-targeted renderer skipped to cut latency.
 	trimmed:    AtomicU64,
+	created:    Instant,
+	/// When a depth-targeted renderer last ran, in ms since `created`.
+	rendered:   AtomicU64,
 	drained:    AtomicBool,
 	stopped:    AtomicBool,
 	notify:     Notify,
@@ -90,6 +99,8 @@ impl PlaybackState {
 			underruns:  AtomicU64::new(0),
 			stretched:  AtomicU64::new(0),
 			trimmed:    AtomicU64::new(0),
+			created:    Instant::now(),
+			rendered:   AtomicU64::new(0),
 			drained:    AtomicBool::new(false),
 			stopped:    AtomicBool::new(false),
 			notify:     Notify::new(),
@@ -127,6 +138,34 @@ impl PlaybackState {
 		self.gain_bits.store(gain.to_bits(), Ordering::Release);
 	}
 
+	/// Whether the speaker has stalled as of `now`, given when it `rendered`.
+	const fn is_stall(now: u64, rendered: u64) -> bool {
+		now.saturating_sub(rendered) >= SPEAKER_STALL.as_millis() as u64
+	}
+
+	fn now(&self) -> u64 {
+		self.created.elapsed().as_millis() as u64
+	}
+
+	/// Note that the renderer runs; returns whether that ends a stall.
+	fn mark_rendered(&self) -> bool {
+		let now = self.now();
+		Self::is_stall(now, self.rendered.swap(now, Ordering::Relaxed))
+	}
+
+	fn stalled(&self) -> bool {
+		Self::is_stall(self.now(), self.rendered.load(Ordering::Relaxed))
+	}
+
+	/// Drop the oldest chunks of `queue` until at most `keep` samples are left.
+	fn drop_oldest(&self, queue: &flume::Receiver<Vec<f32>>, keep: usize) {
+		while self.queued.load(Ordering::Acquire) > keep
+			&& let Ok(oldest) = queue.try_recv()
+		{
+			self.queued.fetch_sub(oldest.len(), Ordering::AcqRel);
+		}
+	}
+
 	fn mark_drained(&self) {
 		if !self.drained.swap(true, Ordering::AcqRel) {
 			self.notify.notify_waiters();
@@ -156,9 +195,12 @@ impl PlaybackState {
 #[derive(Clone)]
 pub struct PlaybackWriter {
 	tx:    flume::Sender<Vec<f32>>,
-	/// The renderer's end of the queue, for [`clear`](Self::clear).
+	/// The renderer's end of the queue, to drop audio from.
 	queue: flume::Receiver<Vec<f32>>,
 	state: Arc<PlaybackState>,
+	/// Set for a continuous live stream: the depth to keep while the speaker
+	/// is stalled, so that it resumes with current audio.
+	live:  Option<DepthTarget>,
 }
 
 impl PlaybackWriter {
@@ -169,6 +211,11 @@ impl PlaybackWriter {
 		}
 		if self.state.stopped.load(Ordering::Acquire) || self.state.drained.load(Ordering::Acquire) {
 			return Err("Native audio playback is closed".to_owned());
+		}
+		if let Some(target) = &self.live
+			&& self.state.stalled()
+		{
+			self.state.drop_oldest(&self.queue, target.get());
 		}
 		let queued = self.state.queued.fetch_add(samples.len(), Ordering::AcqRel) + samples.len();
 		self.state.max_queued.fetch_max(queued, Ordering::Relaxed);
@@ -241,7 +288,8 @@ pub enum JitterReserve {
 	Fixed { ms: u32 },
 	/// For a producer that streams continuously, silence included: the
 	/// target is both the (re)buffer level and the depth the renderer keeps
-	/// during playback by stretching or trimming silence, never speech.
+	/// during playback by stretching or trimming silence, never speech. While
+	/// the speaker is stopped, older audio is dropped to keep that depth.
 	Target(DepthTarget),
 }
 
@@ -428,7 +476,11 @@ pub(crate) fn playback_queue(
 ) -> (PlaybackWriter, Renderer) {
 	let state = Arc::new(PlaybackState::new());
 	let (tx, rx) = flume::unbounded();
-	let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
+	let live = match &reserve {
+		JitterReserve::Fixed { .. } => None,
+		JitterReserve::Target(target) => Some(target.clone()),
+	};
+	let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state), live };
 	let renderer = Renderer::new(
 		rx,
 		state,
@@ -591,6 +643,16 @@ impl Renderer {
 		output.fill(0.0);
 		if output.is_empty() || self.state.stopped.load(Ordering::Acquire) {
 			return;
+		}
+		if let Reserve::Target { target, .. } = &self.reserve
+			&& self.state.mark_rendered()
+		{
+			// Resume near the live position: drop the rest of the chunk the
+			// speaker stopped in and what queued up since, then fade in.
+			self.state.drop_oldest(&self.rx, target.get());
+			self.current.clear();
+			self.cursor = 0;
+			self.sounding = false;
 		}
 		let written = self.play(output);
 		if written < output.len() {
@@ -944,7 +1006,7 @@ mod tests {
 	fn renderer(drain_callbacks: usize, reserve: usize, fade: usize) -> (PlaybackWriter, Renderer) {
 		let state = Arc::new(PlaybackState::new());
 		let (tx, rx) = flume::unbounded();
-		let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
+		let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state), live: None };
 		(writer, Renderer::new(rx, state, drain_callbacks, Reserve::Fixed(reserve), fade, Vec::new()))
 	}
 
@@ -958,8 +1020,13 @@ mod tests {
 	fn target_renderer(target_ms: usize) -> (PlaybackWriter, Renderer, DepthTarget) {
 		let state = Arc::new(PlaybackState::new());
 		let (tx, rx) = flume::unbounded();
-		let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
 		let target = DepthTarget::new(48 * target_ms);
+		let writer = PlaybackWriter {
+			tx,
+			queue: rx.clone(),
+			state: Arc::clone(&state),
+			live: Some(target.clone()),
+		};
 		let reserve = Reserve::new(JitterReserve::Target(target.clone()), 48_000);
 		(writer, Renderer::new(rx, state, LOCAL_DRAIN_CALLBACKS, reserve, 0, Vec::new()), target)
 	}
@@ -1083,6 +1150,51 @@ mod tests {
 		assert!(renderer.state.trimmed_samples() > 0);
 		assert!(renderer.depth() <= 48 * 100 + TARGET_FRAME, "depth {} trimmed", renderer.depth());
 		assert_eq!(renderer.state.stretched_samples(), 0);
+	}
+
+	/// iOS stops the speaker during a phone call while the peer keeps sending.
+	#[test]
+	fn live_audio_sent_while_the_speaker_was_stopped_is_dropped() {
+		const CURRENT: f32 = 0.6;
+		let (writer, mut renderer, target) = target_renderer(100);
+		stream(&writer, &mut renderer, SPEECH, 20);
+		// The speaker stops in the middle of a chunk.
+		renderer.fill(&mut [0.0; TARGET_FRAME / 2]);
+		sleep(SPEAKER_STALL);
+		// 20 s of speech, then the 200 ms before the speaker resumes.
+		for level in [[SPEECH; 1000].as_slice(), &[CURRENT; 10]].concat() {
+			writer
+				.write(&[level; TARGET_FRAME])
+				.expect("writer is connected");
+			assert!(writer.queued_samples() <= target.get() + TARGET_FRAME, "the queue is bounded");
+		}
+		let mut output = [0.0; TARGET_FRAME];
+		for _ in 0..5 {
+			renderer.fill(&mut output);
+			assert_eq!(output, [CURRENT; TARGET_FRAME], "only current speech plays");
+		}
+		// Running again, the speaker plays a burst in full.
+		for _ in 0..50 {
+			writer
+				.write(&[SPEECH; TARGET_FRAME])
+				.expect("writer is connected");
+		}
+		assert!(writer.queued_samples() >= 50 * TARGET_FRAME);
+	}
+
+	/// The peer can go quiet before the writer notices that the speaker stopped.
+	#[test]
+	fn live_audio_queued_just_before_a_stall_shows_is_dropped_on_resume() {
+		let (writer, mut renderer, target) = target_renderer(100);
+		stream(&writer, &mut renderer, SPEECH, 20);
+		for _ in 0..40 {
+			writer
+				.write(&[SPEECH; TARGET_FRAME])
+				.expect("writer is connected");
+		}
+		sleep(SPEAKER_STALL);
+		renderer.fill(&mut [0.0; TARGET_FRAME]);
+		assert!(renderer.depth() <= target.get(), "{} samples of old speech wait", renderer.depth());
 	}
 
 	#[test]

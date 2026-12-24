@@ -328,7 +328,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		audio::{Renderer, playback_queue},
+		audio::{Renderer, SPEAKER_STALL, playback_queue},
 		device::DeviceConfig,
 	};
 
@@ -405,6 +405,26 @@ mod tests {
 
 	/// The renderer fades every answer in over its first 5 ms.
 	const FADE_SAMPLES: usize = 240;
+
+	/// The host sends an answer faster than it plays, so what is queued when
+	/// iOS stops the speaker has not been heard and must survive.
+	#[test]
+	fn backlog_survives_a_stopped_speaker() {
+		let (audio, mut renderer) = audio_with_speaker();
+		let packets = answer(50);
+		let (before, during) = packets.split_at(30);
+		for packet in before {
+			audio.play(packet);
+		}
+		let expected = decode(&packets);
+		let mut played = render(&mut renderer, OUTPUT_FRAME_SAMPLES);
+		std::thread::sleep(SPEAKER_STALL);
+		for packet in during {
+			audio.play(packet);
+		}
+		played.extend(render(&mut renderer, expected.len() - OUTPUT_FRAME_SAMPLES));
+		assert_eq!(played[FADE_SAMPLES..], expected[FADE_SAMPLES..]);
+	}
 
 	#[test]
 	fn backlog_plays_in_order() {
