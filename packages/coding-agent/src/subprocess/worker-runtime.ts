@@ -253,7 +253,7 @@ async function prepareInstalledRuntime(runtimeDir: string, packageName: string):
 // ── Transformers runtime loader ─────────────────────────────────────
 
 /** The subset of the Transformers.js module surface {@link configureTransformers} touches. */
-interface ConfigurableTransformers {
+export interface ConfigurableTransformers {
 	env: {
 		cacheDir?: string;
 		localModelPath?: string;

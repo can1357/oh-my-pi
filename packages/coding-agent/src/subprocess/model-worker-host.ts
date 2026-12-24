@@ -26,7 +26,7 @@ import { resolveWorkerSpawnCmd } from "./worker-client";
  * keeps its own request kinds, streaming, and message semantics.
  */
 
-/** Outcome of a {@link ModelWorkerHost.downloadModel} request. */
+/** Outcome of a {@link ModelWorkerHost.prepareModel} request. */
 export interface ModelDownloadResult {
 	ok: boolean;
 	error?: string;
@@ -201,35 +201,28 @@ export class ModelWorkerHost<
 		);
 	}
 
-	/** Explicit download: fetch missing model files, then load the model. */
-	downloadModel(modelKey: Key, options: ModelDownloadOptions<Progress> = {}): Promise<ModelDownloadResult> {
-		return this.#prepareModel("download", modelKey, options);
-	}
-
-	/** Load a model from disk; fails when its files are missing. */
-	loadModel(modelKey: Key, options: ModelDownloadOptions<Progress> = {}): Promise<ModelDownloadResult> {
-		return this.#prepareModel("load", modelKey, options);
-	}
-
-	async #prepareModel(
-		type: "download" | "load",
+	/**
+	 * Send the client's `download` or `load` request, built by `message`, and
+	 * wait until the model is loaded; a failure resolves with its reason.
+	 */
+	async prepareModel(
 		modelKey: Key,
-		options: ModelDownloadOptions<Progress>,
+		message: (id: string) => Inbound,
+		options: ModelDownloadOptions<Progress> = {},
 	): Promise<ModelDownloadResult> {
 		if (options.signal?.aborted) return { ok: false };
 		const unsubscribe = options.onProgress ? this.onProgress(options.onProgress) : undefined;
 		try {
 			return await this.request<ModelDownloadResult>(
 				options.signal,
-				// The Inbound union of a worker whose client calls this carries the request; the generic cannot prove it.
-				id => ({ type, id, modelKey }) as unknown as Inbound,
+				message,
 				resolve => ({ kind: "download", modelKey, resolve }),
 				resolve => resolve({ ok: false }),
 			);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			logger.debug(`${this.#options.name}: local model ${type} failed`, { modelKey, error: message });
-			return { ok: false, error: message };
+			const reason = error instanceof Error ? error.message : String(error);
+			logger.debug(`${this.#options.name}: local model request failed`, { modelKey, error: reason });
+			return { ok: false, error: reason };
 		} finally {
 			unsubscribe?.();
 		}

@@ -17,7 +17,7 @@ import {
 } from "../../src/downloads/missing-model";
 import { MnemopiEmbedClient } from "../../src/mnemopi/embed-client";
 import { ensureSmolLmWeights, getSmolLmModelDir, reportSmolLmMissing } from "../../src/predict/smollm-weights";
-import { configureTransformers } from "../../src/subprocess/worker-runtime";
+import { type ConfigurableTransformers, configureTransformers } from "../../src/subprocess/worker-runtime";
 import { getTinyLocalModelSpec } from "../../src/tiny/models";
 import { TinyTitleClient } from "../../src/tiny/title-client";
 import { ensureTtsCheckpoint } from "../../src/tts/checkpoint";
@@ -125,7 +125,7 @@ it("counts a tiny model as downloaded only with all of its files", async () => {
 
 it("lets transformers.js read only the cache unless a download was requested", async () => {
 	// Transformers.js rejects every load, cached ones too, with both sources off.
-	const { env } = configureTransformers<Parameters<typeof configureTransformers>[0]>({
+	const { env } = configureTransformers<ConfigurableTransformers>({
 		env: {},
 		LogLevel: { ERROR: 0 },
 	});

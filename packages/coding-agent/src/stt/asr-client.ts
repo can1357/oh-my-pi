@@ -164,12 +164,12 @@ export class SttClient {
 
 	/** Explicit download: fetch missing model files, then load the model. */
 	downloadModel(modelKey: SttModelKey, options: SttDownloadOptions = {}): Promise<SttDownloadResult> {
-		return this.#host.downloadModel(modelKey, options);
+		return this.#host.prepareModel(modelKey, id => ({ type: "download", id, modelKey }), options);
 	}
 
 	/** Load a model from disk; fails when its files are missing. */
 	loadModel(modelKey: SttModelKey, options: SttDownloadOptions = {}): Promise<SttDownloadResult> {
-		return this.#host.loadModel(modelKey, options);
+		return this.#host.prepareModel(modelKey, id => ({ type: "load", id, modelKey }), options);
 	}
 
 	/** Round-trip a `ping` to the worker. */

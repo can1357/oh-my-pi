@@ -245,7 +245,7 @@ export class TtsClient {
 
 	async downloadModel(modelKey: string, options: TtsDownloadOptions = {}): Promise<boolean> {
 		if (!isTtsLocalModelKey(modelKey)) return false;
-		return (await this.#host.downloadModel(modelKey, options)).ok;
+		return (await this.#host.prepareModel(modelKey, id => ({ type: "download", id, modelKey }), options)).ok;
 	}
 
 	/** Round-trip a `ping` to the worker. */
