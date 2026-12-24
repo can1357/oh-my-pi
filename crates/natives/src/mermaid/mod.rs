@@ -798,6 +798,56 @@ mod tests {
 		assert_eq!(heads(&art), 7, "{art}");
 	}
 
+	/// Bottom-to-top charts are drawn upside down and flipped; their text is
+	/// not.
+	#[test]
+	fn bottom_to_top_text_reads_as_written() {
+		let source = "flowchart BT\nsubgraph pool [v pool<br>v^2]\nA[vivid ▼<br>└ もふ v] \
+		              -->|over<br>v ^| B[a valve that wraps as it is long]\nend";
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = render(source, &options).unwrap();
+		let mut rest = art.as_str();
+		for text in ["valve", "long", "over", "v ^", "vivid ▼", "└ もふ v", "v pool", "v^2"] {
+			(_, rest) = rest
+				.split_once(text)
+				.unwrap_or_else(|| panic!("{text} in order in\n{art}"));
+		}
+	}
+
+	/// Bottom-to-top text that runs over an arrowhead, at the end or the start
+	/// of an edge, stays as written, but an ASCII arrowhead shows through it and
+	/// points up.
+	#[test]
+	fn text_over_an_arrowhead() {
+		for chart in [
+			"subgraph pool [ove<br>two<br>three]\nB\nend\nA --> B",
+			"A <-->|ove<br>two<br>two<br>two<br>two| B\nB --> A\nC --> B",
+		] {
+			for (use_ascii, row) in [(false, "ove"), (true, "o^e")] {
+				let options = RenderOptions {
+					use_ascii,
+					color_mode: Some(ColorMode::None),
+					..RenderOptions::default()
+				};
+				let art = render(&format!("flowchart BT\n{chart}"), &options).unwrap();
+				assert!(art.contains(row), "{art}");
+			}
+		}
+	}
+
+	/// Punctuation in a node label takes the text color, not the border's, and
+	/// colors follow the text when a chart is flipped.
+	#[test]
+	fn node_label_has_one_color() {
+		let options = RenderOptions { color_mode: Some(ColorMode::Html), ..RenderOptions::default() };
+		let label = format!("{}\">v1.2-rc:3</span>", options.theme.role_color(ansi::CharRole::Text));
+		for direction in ["TD", "BT"] {
+			let source = format!("flowchart {direction}\nA[v1.2-rc:3<br>もふ]");
+			let art = render(&source, &options).unwrap();
+			assert!(art.contains(&label), "{art}");
+		}
+	}
+
 	/// A long label on a two-column segment into a box fits between the
 	/// corner and the arrowhead instead of running over the box.
 	#[test]

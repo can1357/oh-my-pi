@@ -15,6 +15,7 @@ use super::{
 	ParseError,
 	ansi::{ColorMode, Theme},
 	canvas::{Canvas, DrawingCoord, RoleCanvas},
+	text::split_lines,
 };
 
 pub mod bundling;
@@ -360,11 +361,23 @@ pub fn render(
 	}
 	let config = AsciiConfig { direction: parsed.direction.layout(), ..config };
 	let mut graph = converter::convert(&parsed, config);
+	// BT lays out as TD; flipping the finished canvas runs the flow upward.
+	// Labels go in last line first, so they come out in order.
+	let flip = parsed.direction == Direction::BT;
+	if flip {
+		let nodes = graph.nodes.iter_mut().map(|node| &mut node.label);
+		let edges = graph.edges.iter_mut().map(|edge| &mut edge.text);
+		let subgraphs = graph.subgraphs.iter_mut().map(|sg| &mut sg.name);
+		for label in nodes.chain(edges).chain(subgraphs) {
+			if label.contains('\n') {
+				*label = split_lines(label).rev().collect::<Vec<_>>().join("\n");
+			}
+		}
+	}
 	grid::create_mapping(&mut graph);
 	draw::draw_graph(&mut graph);
-	// BT lays out as TD; flipping the finished canvas runs the flow upward.
-	if parsed.direction == Direction::BT {
-		graph.canvas.flip_vertical_remapped();
+	if flip {
+		graph.canvas.flip_vertical_remapped(&graph.role_canvas);
 		graph.role_canvas.flip_vertical();
 	}
 	Ok(graph.canvas.render(Some(&graph.role_canvas), mode, theme))

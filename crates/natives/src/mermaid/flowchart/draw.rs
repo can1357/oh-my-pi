@@ -195,7 +195,7 @@ pub fn stamp_multi_box(
 					continue;
 				}
 				// Border glyphs inside member text (`+id`, `-x`, `a|b`) take the
-				// border role: box cells have always been classified by glyph.
+				// border role, unlike in flowchart nodes.
 				let role = match cell.as_char() {
 					Some(
 						'┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '│' | '─' | '╭' | '╮' | '╰'
@@ -1160,11 +1160,16 @@ const fn is_border_char(c: char) -> bool {
 			| '.'
 			| '\''
 			| ':'
+			| '╔'
+			| '╗'
+			| '╚'
+			| '╝'
+			| '═'
+			| '║'
+			| '#'
+			| '='
+			| '‖'
 	)
-}
-
-const fn is_state_end_border_char(c: char) -> bool {
-	matches!(c, '╔' | '╗' | '╚' | '╝' | '═' | '║' | '#' | '=' | '‖')
 }
 
 fn fill_roles_for_node_box(roles: &mut RoleCanvas, canvas: &Canvas, offset: DrawingCoord) {
@@ -1184,9 +1189,8 @@ fn fill_roles_for_node_box(roles: &mut RoleCanvas, canvas: &Canvas, offset: Draw
 				continue;
 			}
 			let outer = x == 0 || x == max_x || y == 0 || y == max_y;
-			let border = cell
-				.as_char()
-				.is_some_and(|c| is_border_char(c) || outer && is_state_end_border_char(c));
+			// Everything inside the outer ring is label text.
+			let border = outer && cell.as_char().is_some_and(is_border_char);
 			roles.set_role(
 				rx,
 				ry,
@@ -1419,6 +1423,17 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 		let (label, offset) = draw_subgraph_label(graph, sg);
 		graph.canvas.merge(offset, use_ascii, &[&label]);
 		fill_roles_from_canvas(&mut graph.role_canvas, &label, offset, CharRole::Text);
+	}
+
+	// Text does not replace an ASCII `v` arrowhead, which counts as a letter.
+	for (x, y, cell) in arrow_ends
+		.iter()
+		.chain(&arrow_starts)
+		.flat_map(Layer::cells)
+	{
+		if graph.canvas.get(x, y) == Some(cell) {
+			graph.role_canvas.set_role(x, y, CharRole::Arrow);
+		}
 	}
 }
 

@@ -575,10 +575,10 @@ impl Canvas {
 	}
 
 	/// Flip vertically and remap direction-bearing glyphs (arrows, corners,
-	/// T-junctions) so a TD layout reads as BT.
-	pub fn flip_vertical_remapped(&mut self) {
-		self.flip_vertical();
-		for cell in &mut self.cells {
+	/// T-junctions) so a TD layout reads as BT. Cells that are text in
+	/// `roles`, which must not be flipped yet, keep their characters.
+	pub fn flip_vertical_remapped(&mut self, roles: &RoleCanvas) {
+		for (i, cell) in (0..).zip(&mut self.cells) {
 			let Some(c) = cell.as_char() else { continue };
 			let flipped = match c {
 				'▲' => '▼',
@@ -603,8 +603,11 @@ impl Canvas {
 				'╷' => '╵',
 				_ => continue,
 			};
-			*cell = Cell::from(flipped);
+			if roles.get(i / self.height, i % self.height) != Some(&Some(CharRole::Text)) {
+				*cell = Cell::from(flipped);
+			}
 		}
+		self.flip_vertical();
 	}
 
 	/// Serialize row by row. Wide-glyph pads are dropped and label spaces
@@ -711,7 +714,7 @@ mod tests {
 		canvas.set(0, 0, Cell::from('▼'));
 		canvas.set(0, 1, Cell::from('│'));
 		canvas.set(0, 2, Cell::from('┘'));
-		canvas.flip_vertical_remapped();
+		canvas.flip_vertical_remapped(&RoleCanvas::new(1, 3));
 		assert_eq!(canvas.to_plain_string(), "┐\n│\n▲");
 	}
 
