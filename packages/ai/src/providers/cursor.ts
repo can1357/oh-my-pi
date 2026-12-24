@@ -2511,18 +2511,35 @@ async function runExecServerMessage(
 			}
 			const read = execHandlers?.read?.bind(execHandlers);
 			const ranged = args.offset !== undefined || args.limit !== undefined || piReadPathHasRange(args.path);
+			let builtFromToolResult = false;
 			const { execResult, toolResult } = await resolveExecHandler(
 				handlerArgs,
 				read && editOwned ? (readArgs: typeof handlerArgs) => read(readArgs, EDIT_MATERIALIZATION) : read,
 				editOwned ? undefined : onToolResult,
-				result => buildReadResultFromToolResult(args.path, result, ranged),
+				result => {
+					builtFromToolResult = true;
+					return buildReadResultFromToolResult(args.path, result, ranged);
+				},
 				reason => buildReadRejectedResult(args.path, reason),
 				error => buildReadErrorResult(args.path, error),
 				editOwned ? null : { toolCallId, toolName: "read" },
 			);
-			// StrReplace writes the returned bytes back: a truncated read would hide every replacement past its limit.
-			if (editOwned && !ranged && toolResult && !toolResult.isError && toolResultWasTruncated(toolResult)) {
-				return send("readResult", await materializeEditRead(args.path, toolResult));
+			// StrReplace writes the returned bytes back. A handler's own reply stands: its transcript neither replaces
+			// nor reopens it. A reply built from a Spotlight-cut tool result is neither file lines nor safe to reopen
+			// from disk (the read tool may have masked text); a truncated one would hide every replacement past its cap.
+			if (editOwned && builtFromToolResult && toolResult && !toolResult.isError) {
+				if (toolResultWasSpotlightCut(toolResult)) {
+					return send(
+						"readResult",
+						buildReadErrorResult(
+							args.path,
+							"Spotlight shortened this read result; refusing to use it as StrReplace file bytes.",
+						),
+					);
+				}
+				if (!ranged && toolResultWasTruncated(toolResult)) {
+					return send("readResult", await materializeEditRead(args.path, toolResult));
+				}
 			}
 			return send("readResult", execResult);
 		}
@@ -3174,6 +3191,24 @@ function formatListedMcpResources(
 function toolResultWasTruncated(toolResult: ToolResultMessage): boolean {
 	const details = toolResult.details;
 	return isRecord(details) && isRecord(details.truncation) && !!details.truncation.truncated;
+}
+
+/**
+ * Spotlight cut the text the result carries. A held-out or gated cut left the plain text; a kept or capped call is
+ * traced at its plain size with nothing saved. A cut differs from plain in size or saving, and keeps an `original`
+ * unless it had no line map (a raw-truncated head) or failed to save one.
+ */
+function toolResultWasSpotlightCut(toolResult: ToolResultMessage): boolean {
+	const details = toolResult.details;
+	if (!isRecord(details) || !isRecord(details.spotlight)) return false;
+	const spotlight = details.spotlight;
+	if (spotlight.holdout === true || spotlight.gated === true) return false;
+	const plainChars = spotlight.plainChars ?? spotlight.inChars;
+	return (
+		isRecord(spotlight.original) ||
+		(typeof spotlight.savedTokens === "number" && spotlight.savedTokens !== 0) ||
+		(typeof spotlight.outChars === "number" && spotlight.outChars !== plainChars)
+	);
 }
 
 /** The file's own line count: `details.totalLines`, else `details.meta.truncation.totalLines` (never the window's). */
