@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- On Linux, opening an encrypted credential store no longer waits for a keyring unlock prompt or replaces a locked master key. Login credentials cannot be saved while the keyring is locked ([#24205](https://github.com/can1357/oh-my-pi/issues/24205)).
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.13] - 2026-12-24

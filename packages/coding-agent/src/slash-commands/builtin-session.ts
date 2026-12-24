@@ -319,7 +319,11 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			const ephemeral = (ctx.session.obfuscator?.getNamedSecrets() ?? [])
 				.filter(entry => entry.ephemeral && entry.n !== undefined)
 				.map(({ n }) => `  ${numberedChipLabel(lock, n)}`);
-			const source = store.encrypted ? "OS keychain" : "agent.db (OS keychain unavailable)";
+			const source = store.writeError
+				? `OS keychain (${store.writeError.message})`
+				: store.encrypted
+					? "OS keychain"
+					: "agent.db (OS keychain unavailable)";
 			const text = [
 				`Storage: ${source}`,
 				"Saved secrets:",
@@ -387,6 +391,10 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			return;
 		}
 		const store = await ctx.session.userSecretStore;
+		if (store.writeError) {
+			ctx.showWarning(store.writeError.message);
+			return;
+		}
 		if (store.has(id) && store.get(id) !== value) {
 			const confirmed = await ctx.showHookConfirm(
 				"Overwrite secret?",

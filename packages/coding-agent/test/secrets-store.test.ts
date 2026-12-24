@@ -3,14 +3,14 @@ import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CredentialCipher } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import { generateEphemeralSecretId, normalizeSecretId } from "../src/secrets/id";
 import { UserSecretStore } from "../src/secrets/store";
 
 let root: string;
 let agentDir: string;
-const cipher = new CredentialCipher(Buffer.alloc(32, 7));
+const cipher = new vault.CredentialCipher(Buffer.alloc(32, 7));
 
 beforeEach(() => {
 	root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-secrets-store-"));
@@ -133,6 +133,31 @@ test("falls back to owner-only agent.db when OS keychain is unavailable and keep
 		expect(withCipher.get("sealed-secret")).toBe("encrypted value");
 	} finally {
 		withCipher.close();
+	}
+});
+
+test("lists saved secrets while locked without allowing writes to replace their values", async () => {
+	const initial = await UserSecretStore.open(agentDir, { cipher });
+	initial.set("saved", "original secret value");
+	initial.close();
+
+	vi.spyOn(vault, "loadCredentialCipher").mockRejectedValue(
+		new vault.CredentialVaultBlockedError("The keyring is locked."),
+	);
+	const locked = await UserSecretStore.open(agentDir);
+	try {
+		expect(locked.listMeta().map(({ id }) => id)).toEqual(["saved"]);
+		expect(() => locked.set("saved", "replacement value")).toThrow("The keyring is locked.");
+		expect(() => locked.set("new", "new secret value")).toThrow("The keyring is locked.");
+		expect(locked.has("new")).toBe(false);
+	} finally {
+		locked.close();
+	}
+	const reopened = await UserSecretStore.open(agentDir, { cipher });
+	try {
+		expect(reopened.get("saved")).toBe("original secret value");
+	} finally {
+		reopened.close();
 	}
 });
 

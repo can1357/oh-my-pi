@@ -138,6 +138,7 @@ export const isoResolve = nativeBindings.isoResolve ?? missingNativeExport("isoR
 export const isoStart = nativeBindings.isoStart ?? missingNativeExport("isoStart");
 export const isoStop = nativeBindings.isoStop ?? missingNativeExport("isoStop");
 export const killProcessFamily = nativeBindings.killProcessFamily ?? missingNativeExport("killProcessFamily");
+export const linuxCredentialKey = nativeBindings.linuxCredentialKey ?? missingNativeExport("linuxCredentialKey");
 export const listAudioDevices = nativeBindings.listAudioDevices ?? missingNativeExport("listAudioDevices");
 export const listProcessesWithEnvPrefix = nativeBindings.listProcessesWithEnvPrefix ?? missingNativeExport("listProcessesWithEnvPrefix");
 export const listWorkspace = nativeBindings.listWorkspace ?? missingNativeExport("listWorkspace");

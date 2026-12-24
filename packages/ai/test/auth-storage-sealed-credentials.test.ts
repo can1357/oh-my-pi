@@ -138,6 +138,41 @@ describe("sealed credential rows", () => {
 		expect(storedIdentityKey()).toBe(identityKey);
 	});
 
+	it("leaves a sealed login intact when a locked keyring prevents saving credentials", async () => {
+		await sealLoginWithoutIdentityKey();
+		vi.spyOn(vault, "loadCredentialCipher").mockRejectedValue(
+			new vault.CredentialVaultBlockedError("The keyring is locked."),
+		);
+		const before = rawRows();
+
+		const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: "auto" });
+		try {
+			await expect(store.upsertAuthCredential(PROVIDER, rotated)).rejects.toThrow("The keyring is locked.");
+			expect(rawRows()).toEqual(before);
+		} finally {
+			store.close();
+		}
+		const reopened = open({ cipher });
+		try {
+			expect(reopened.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([login]);
+		} finally {
+			reopened.close();
+		}
+	});
+
+	it("refuses a first login when the default keyring is locked", async () => {
+		vi.spyOn(vault, "credentialVaultAvailable").mockRejectedValue(
+			new vault.CredentialVaultBlockedError("The keyring is locked."),
+		);
+		const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: "auto" });
+		try {
+			await expect(store.upsertAuthCredential(PROVIDER, login)).rejects.toThrow("The keyring is locked.");
+			expect(rawRows()).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
 	it("seals new rows, reads them back, and leaves earlier plaintext rows readable", async () => {
 		const plain = open();
 		await plain.upsertAuthCredential("perplexity", { type: "api_key", key: "pplx-plaintext" });

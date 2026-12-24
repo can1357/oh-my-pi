@@ -35,6 +35,7 @@ pub mod clipboard;
 pub mod console_input;
 pub mod console_threads;
 pub mod crash_handler;
+pub mod credential_vault;
 #[cfg(target_os = "linux")]
 mod dbus_rt;
 pub mod desktop;

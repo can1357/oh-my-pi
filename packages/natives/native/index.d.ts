@@ -3970,6 +3970,21 @@ export interface LineRange {
 }
 
 /**
+ * Read the credential key, or store `value` if missing (or `replace` was
+ * requested). A locked or unresponsive keyring fails without falling back to
+ * plaintext.
+ */
+export declare function linuxCredentialKey(service: string, account: string, value?: string | undefined | null, replace?: boolean | undefined | null): Promise<LinuxCredentialKey>
+
+/** The default keyring is usable, or an existing credential key was found. */
+export interface LinuxCredentialKey {
+  /** Whether the Secret Service can store or already holds the key. */
+  available: boolean
+  /** The stored key, when present. */
+  key?: string
+}
+
+/**
  * List the host's microphones and speakers. Ids open devices through
  * `AudioCapture.open`'s `deviceId` and `LiveWebRtcPeer`'s `outputDeviceId`.
  */

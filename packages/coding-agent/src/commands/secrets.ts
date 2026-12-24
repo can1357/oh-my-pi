@@ -96,10 +96,16 @@ export default class Secrets extends Command {
 		const store = await UserSecretStore.open();
 		try {
 			if (action === "list") {
-				process.stdout.write(`${store.encrypted ? "storage: OS keychain" : UNENCRYPTED_NOTICE}\n`);
+				const storage = store.writeError
+					? `storage: OS keychain (${store.writeError.message})`
+					: store.encrypted
+						? "storage: OS keychain"
+						: UNENCRYPTED_NOTICE;
+				process.stdout.write(`${storage}\n`);
 				for (const row of store.listMeta())
 					process.stdout.write(`${row.id}\t${new Date(row.updatedAt).toISOString()}\n`);
 			} else if (adding) {
+				if (store.writeError) throw new CliUsageError(store.writeError.message);
 				store.set(id!, value!);
 				if (!store.encrypted) process.stderr.write(`Warning: ${UNENCRYPTED_NOTICE}\n`);
 				process.stdout.write(`Saved @s:${id}\n`);

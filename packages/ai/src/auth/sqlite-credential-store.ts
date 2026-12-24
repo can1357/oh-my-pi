@@ -25,6 +25,7 @@ import {
 import {
 	CredentialCipher,
 	credentialVaultAvailable,
+	CredentialVaultBlockedError,
 	loadCredentialCipher,
 	readCredentialMasterKey,
 	storeCredentialMasterKey,
@@ -517,6 +518,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	readonly #statements: Statement[] = [];
 	#cipher: CredentialCipher | undefined;
 	#encrypt: boolean;
+	#vaultError: CredentialVaultBlockedError | undefined;
 	/** One warning per store for rows sealed under a key this machine does not hold. */
 	#warnedUnopenable = false;
 	/** Sealed OAuth rows still owe their identity key: the constructor reads them only with a cipher. */
@@ -756,14 +758,27 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	async unlock(options: { encrypt?: CredentialEncryption } = {}): Promise<void> {
 		const sealedRows = this.#db.query("SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1").get() !== null;
 		let encrypt = options.encrypt === true;
-		if (options.encrypt === "auto") {
-			encrypt =
-				sealedRows ||
-				(this.#db.query("SELECT 1 FROM auth_credentials LIMIT 1").get() === null &&
-					(await credentialVaultAvailable()));
-		}
-		if (!this.#cipher && (encrypt || sealedRows)) {
-			this.#cipher = await loadCredentialCipher({ create: encrypt });
+		this.#vaultError = undefined;
+		try {
+			if (options.encrypt === "auto") {
+				encrypt =
+					sealedRows ||
+					(this.#db.query("SELECT 1 FROM auth_credentials LIMIT 1").get() === null &&
+						(await credentialVaultAvailable()));
+			}
+			if (!this.#cipher && (encrypt || sealedRows)) {
+				this.#cipher = await loadCredentialCipher({
+					create: encrypt && !(sealedRows && process.platform === "linux"),
+				});
+				if (process.platform === "linux" && sealedRows && !this.#cipher) {
+					throw new CredentialVaultBlockedError(
+						"The Linux credential keyring does not hold the key for this encrypted store.",
+					);
+				}
+			}
+		} catch (error) {
+			if (!(error instanceof CredentialVaultBlockedError)) throw error;
+			this.#vaultError = error;
 		}
 		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
@@ -926,7 +941,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		if (!this.#warnedUnopenable) {
 			this.#warnedUnopenable = true;
 			logger.warn(
-				"Stored credentials are sealed under a master key this machine's credential vault does not hold; log in again to replace them",
+				this.#vaultError?.message ??
+					"Stored credentials are sealed under a master key this machine's credential vault does not hold; log in again to replace them",
 			);
 		}
 		return { ...row, data: "" };
@@ -951,6 +967,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	/** `data` as written: sealed when this store encrypts. */
 	#seal(data: string): { data: string; salt: string | null } {
+		if (this.#vaultError) throw this.#vaultError;
 		return this.#encrypt && this.#cipher ? this.#cipher.seal(data) : { data, salt: null };
 	}
 

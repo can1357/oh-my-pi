@@ -4,6 +4,7 @@ import * as path from "node:path";
 import {
 	type CredentialCipher,
 	credentialVaultAvailable,
+	CredentialVaultBlockedError,
 	loadCredentialCipher,
 } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, getAgentDir, logger } from "@oh-my-pi/pi-utils";
@@ -50,21 +51,31 @@ async function resolveCipher(db: Database, explicit?: CredentialCipher): Promise
 	const hasSealed = db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get() !== null;
 	const encrypt = hasSealed || (await credentialVaultAvailable());
 	if (!encrypt) return undefined;
-	return loadCredentialCipher({ create: true });
+	const cipher = await loadCredentialCipher({ create: !(hasSealed && process.platform === "linux") });
+	if (process.platform === "linux" && hasSealed && !cipher) {
+		throw new CredentialVaultBlockedError(
+			"The Linux credential keyring does not hold the key for these encrypted secrets.",
+		);
+	}
+	return cipher;
 }
 
 /**
  * Storage for user-named secrets in `agent.db`, sharing the OS keychain cipher
- * (`Bun.secrets`) with auth credentials. Rows seal with AES-256-GCM when the OS
- * vault is available, and fall back to owner-only `agent.db` (`0o600`) when not.
+ * with auth credentials. Rows seal with AES-256-GCM when the OS vault is
+ * available. A locked Linux keyring blocks saving rather than writing plaintext.
  */
 export class UserSecretStore {
 	readonly #db: Database;
 	readonly #cipher: CredentialCipher | undefined;
 
-	private constructor(db: Database, cipher: CredentialCipher | undefined) {
+	/** Why saving secret values is blocked, even though their metadata is readable. */
+	readonly writeError: CredentialVaultBlockedError | undefined;
+
+	private constructor(db: Database, cipher: CredentialCipher | undefined, writeError?: CredentialVaultBlockedError) {
 		this.#db = db;
 		this.#cipher = cipher;
+		this.writeError = writeError;
 	}
 
 	/** Whether new writes are sealed with the OS keychain (or injected) AES-256-GCM cipher. */
@@ -84,8 +95,12 @@ export class UserSecretStore {
 					// Ignore chmod failures (e.g., Windows)
 				}
 				db.run(SCHEMA);
-				const cipher = await resolveCipher(db, options.cipher);
-				return new UserSecretStore(db, cipher);
+				try {
+					return new UserSecretStore(db, await resolveCipher(db, options.cipher));
+				} catch (error) {
+					if (!(error instanceof CredentialVaultBlockedError)) throw error;
+					return new UserSecretStore(db, undefined, error);
+				}
 			},
 			{ recoverCorruption: true },
 		);
@@ -120,6 +135,7 @@ export class UserSecretStore {
 		const id = normalizeSecretId(name);
 		if (!id) throw new SecretStoreError("invalid_id");
 		if (value.length === 0) throw new Error("A secret value cannot be empty.");
+		if (this.writeError) throw this.writeError;
 		const sealed = this.#cipher?.seal(value);
 		const data = sealed ? sealed.data : value;
 		const salt = sealed ? sealed.salt : null;
@@ -157,7 +173,9 @@ export class UserSecretStore {
 	#openRow(row: SecretRow, id: string): string | undefined {
 		if (row.salt === null) return row.data;
 		if (!this.#cipher) {
-			logger.warn("Could not decrypt stored named secret (OS keychain unavailable)", { id });
+			logger.warn(this.writeError?.message ?? "Could not decrypt stored named secret (OS keychain unavailable)", {
+				id,
+			});
 			return undefined;
 		}
 		try {

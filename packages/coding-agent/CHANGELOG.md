@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, `omp secrets list` opens with the keyring locked, but saving a secret requires unlocking the keyring and reopening omp ([#24205](https://github.com/can1357/oh-my-pi/issues/24205)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

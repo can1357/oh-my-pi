@@ -23,6 +23,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { linuxCredentialKey } from "@oh-my-pi/pi-natives";
 import { acquireFileLock, type FileLockHandle, getBaseConfigRoot, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
 
 /** The master key's vault entry, shared by every agent dir and profile on this machine. */
@@ -86,6 +87,20 @@ export class CredentialCipher {
 let unlocked: CredentialCipher | undefined;
 let trusted: boolean | undefined;
 
+/** The Linux keyring cannot safely supply or store the master key; do not write plaintext. */
+export class CredentialVaultBlockedError extends Error {}
+
+async function linuxKey(value?: string, options?: { replace: boolean }) {
+	try {
+		return await linuxCredentialKey(VAULT_ENTRY.service, VAULT_ENTRY.name, value, options?.replace);
+	} catch (error) {
+		throw new CredentialVaultBlockedError(
+			error instanceof Error ? error.message : "The Linux credential keyring could not be accessed.",
+			{ cause: error },
+		);
+	}
+}
+
 /**
  * Whether this process may reach the OS vault without a password dialog nobody
  * asked for. macOS grants a keychain item to the signer of the program that
@@ -134,16 +149,21 @@ async function vaultWritable(): Promise<boolean> {
  * when the vault is unavailable or, without `create`, holds no key, or when
  * another process is still creating it. Test processes and
  * {@link vaultTrusted untrusted} builds get no cipher.
+ * @throws {CredentialVaultBlockedError} when using the Linux keyring would be unsafe.
  */
 export async function loadCredentialCipher(options: { create?: boolean } = {}): Promise<CredentialCipher | undefined> {
 	if (unlocked) return unlocked;
 	if (TEST_PROCESS || !vaultTrusted()) return undefined;
 	try {
-		let stored = await Bun.secrets.get(VAULT_ENTRY);
-		if (stored === null && options.create && (await vaultWritable())) stored = await createVaultKey();
+		const linux = process.platform === "linux" ? await linuxKey() : undefined;
+		let stored = linux ? (linux.key ?? null) : await Bun.secrets.get(VAULT_ENTRY);
+		if (stored === null && options.create && (linux?.available ?? (await vaultWritable()))) {
+			stored = await createVaultKey();
+		}
 		if (stored === null) return undefined;
 		const key = Buffer.from(stored, "base64");
 		if (key.length !== KEY_BYTES) {
+			if (linux) throw new CredentialVaultBlockedError("The Linux credential keyring holds an invalid master key.");
 			logger.warn("The credential master key in the OS vault is malformed; credentials stay unencrypted", {
 				service: VAULT_ENTRY.service,
 				name: VAULT_ENTRY.name,
@@ -153,6 +173,10 @@ export async function loadCredentialCipher(options: { create?: boolean } = {}): 
 		unlocked = new CredentialCipher(key);
 		return unlocked;
 	} catch (error) {
+		if (process.platform === "linux") {
+			if (error instanceof CredentialVaultBlockedError) throw error;
+			throw new CredentialVaultBlockedError("Could not load the Linux credential master key.", { cause: error });
+		}
 		logger.debug("OS credential vault unavailable; credentials stay unencrypted", { error });
 		return undefined;
 	}
@@ -175,12 +199,20 @@ async function createVaultKey(): Promise<string | null> {
 	try {
 		lock = await acquireFileLock(path.join(root, "credential-key"));
 	} catch (error) {
+		if (process.platform === "linux") throw error;
 		logger.warn("Could not take the credential master key creation lock; credentials stay unencrypted", {
 			error,
 		});
 		return null;
 	}
 	try {
+		if (process.platform === "linux") {
+			const stored = await linuxKey(randomBytes(KEY_BYTES).toString("base64"));
+			if (stored.key === undefined) {
+				throw new CredentialVaultBlockedError("The Linux credential keyring is no longer available.");
+			}
+			return stored.key;
+		}
 		const stored = await Bun.secrets.get(VAULT_ENTRY);
 		if (stored !== null) return stored;
 		await Bun.secrets.set({ ...VAULT_ENTRY, value: randomBytes(KEY_BYTES).toString("base64") });
@@ -192,10 +224,10 @@ async function createVaultKey(): Promise<string | null> {
 }
 
 /**
- * Whether this host's OS vault can hold the master key without asking anyone:
- * a read of the (possibly missing) entry, which never prompts, must succeed.
+ * Whether this host's OS vault can hold the master key without asking anyone.
  * Headless hosts (SSH sessions, CI, Linux without a display), tests and
  * {@link vaultTrusted untrusted} builds answer `false` without touching the vault.
+ * @throws {CredentialVaultBlockedError} when the Linux keyring is locked or unresponsive.
  */
 export async function credentialVaultAvailable(): Promise<boolean> {
 	const env = Bun.env;
@@ -203,6 +235,7 @@ export async function credentialVaultAvailable(): Promise<boolean> {
 		Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT || env.CI) ||
 		(process.platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY);
 	if (TEST_PROCESS || headless || !vaultTrusted()) return false;
+	if (process.platform === "linux") return (await linuxKey()).available;
 	try {
 		await Bun.secrets.get(VAULT_ENTRY);
 		return true;
@@ -219,7 +252,7 @@ export async function credentialVaultAvailable(): Promise<boolean> {
  */
 export async function readCredentialMasterKey(): Promise<string | null> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
-	return Bun.secrets.get(VAULT_ENTRY);
+	return process.platform === "linux" ? ((await linuxKey()).key ?? null) : Bun.secrets.get(VAULT_ENTRY);
 }
 
 /**
@@ -230,7 +263,14 @@ export async function readCredentialMasterKey(): Promise<string | null> {
 export async function storeCredentialMasterKey(masterKey: Uint8Array): Promise<CredentialCipher> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
 	const cipher = new CredentialCipher(masterKey);
-	await Bun.secrets.set({ ...VAULT_ENTRY, value: Buffer.from(masterKey).toString("base64") });
+	const value = Buffer.from(masterKey).toString("base64");
+	if (process.platform === "linux") {
+		if ((await linuxKey(value, { replace: true })).key === undefined) {
+			throw new CredentialVaultBlockedError("The Linux credential keyring is unavailable.");
+		}
+	} else {
+		await Bun.secrets.set({ ...VAULT_ENTRY, value });
+	}
 	unlocked = cipher;
 	return cipher;
 }
