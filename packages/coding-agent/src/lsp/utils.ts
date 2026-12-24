@@ -601,6 +601,17 @@ function firstNonWhitespaceColumn(lineText: string): number {
 const BARE_IDENTIFIER_RE = /^[$A-Za-z_][\w$]*$/;
 const IDENTIFIER_CHAR_RE = /[A-Za-z0-9_$]/;
 
+function findSymbolMatchIndex(haystack: string, needle: string, requireWordBoundary: boolean, fromIndex = 0): number {
+	let matchIndex = haystack.indexOf(needle, fromIndex);
+	while (matchIndex !== -1 && requireWordBoundary) {
+		const before = haystack[matchIndex - 1] ?? "";
+		const after = haystack[matchIndex + needle.length] ?? "";
+		if (!IDENTIFIER_CHAR_RE.test(before) && !IDENTIFIER_CHAR_RE.test(after)) break;
+		matchIndex = haystack.indexOf(needle, matchIndex + 1);
+	}
+	return matchIndex;
+}
+
 function findSymbolMatchIndexes(lineText: string, symbol: string, caseInsensitive = false): number[] {
 	if (symbol.length === 0) return [];
 	const haystack = caseInsensitive ? lineText.toLowerCase() : lineText;
@@ -609,21 +620,32 @@ function findSymbolMatchIndexes(lineText: string, symbol: string, caseInsensitiv
 	const indexes: number[] = [];
 	let fromIndex = 0;
 	while (fromIndex <= haystack.length - needle.length) {
-		const matchIndex = haystack.indexOf(needle, fromIndex);
+		const matchIndex = findSymbolMatchIndex(haystack, needle, requireWordBoundary, fromIndex);
 		if (matchIndex === -1) break;
-		if (requireWordBoundary) {
-			const before = matchIndex > 0 ? haystack[matchIndex - 1] : "";
-			const afterIdx = matchIndex + needle.length;
-			const after = afterIdx < haystack.length ? haystack[afterIdx] : "";
-			if (IDENTIFIER_CHAR_RE.test(before) || IDENTIFIER_CHAR_RE.test(after)) {
-				fromIndex = matchIndex + 1;
-				continue;
-			}
-		}
 		indexes.push(matchIndex);
 		fromIndex = matchIndex + needle.length;
 	}
 	return indexes;
+}
+
+function findNearestSymbolLines(lines: readonly string[], line: number, symbol: string): number[] {
+	const nearest: number[] = [];
+	const requireWordBoundary = BARE_IDENTIFIER_RE.test(symbol);
+	for (const caseInsensitive of [false, true]) {
+		const needle = caseInsensitive ? symbol.toLowerCase() : symbol;
+		let before = Math.min(lines.length, Math.ceil(line) - 1);
+		let after = Math.floor(line) + 1;
+		while (nearest.length < 3 && (before >= 1 || after <= lines.length)) {
+			// Visit both sides in distance order, taking the lower line first on a tie.
+			const takeBefore = after > lines.length || (before >= 1 && line - before <= after - line);
+			const candidate = takeBefore ? before-- : after++;
+			const text = lines[candidate - 1]!;
+			const haystack = caseInsensitive ? text.toLowerCase() : text;
+			if (findSymbolMatchIndex(haystack, needle, requireWordBoundary) !== -1) nearest.push(candidate);
+		}
+		if (nearest.length > 0) break;
+	}
+	return nearest;
 }
 
 /**
@@ -654,7 +676,12 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 		const exactIndexes = findSymbolMatchIndexes(targetLine, symbol);
 		const fallbackIndexes = exactIndexes.length > 0 ? exactIndexes : findSymbolMatchIndexes(targetLine, symbol, true);
 		if (fallbackIndexes.length === 0) {
-			throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}`);
+			const nearest = findNearestSymbolLines(lines, lineNumber, symbol);
+			const hint =
+				nearest.length === 0
+					? "occurs nowhere in the file"
+					: `nearest: ${nearest.length === 1 ? "line" : "lines"} ${nearest.join(", ")}`;
+			throw new Error(`Symbol "${symbol}" not found on line ${lineNumber}; ${hint}`);
 		}
 		if (occurrence > fallbackIndexes.length) {
 			throw new Error(
