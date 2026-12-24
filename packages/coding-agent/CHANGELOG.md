@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- With `images.urls.enabled`, an image backend that fails three times in a row is dropped for the session with one warning, instead of being sent every image again on each request; the setting's description now names the public host in the default chain ([#24268](https://github.com/can1357/oh-my-pi/issues/24268))
+- With `images.urls.enabled`, an image URL backend that fails three times in a row is skipped for the rest of the session, with one warning. The setting also identifies Litterbox as a public upload host ([#24268](https://github.com/can1357/oh-my-pi/issues/24268)).
 - A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
