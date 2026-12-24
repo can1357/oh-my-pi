@@ -68,6 +68,14 @@ function crop(anchor: Anchored, top: number, room: number): string {
 	return sequence;
 }
 
+/** Whether any row in `[from, to)` contains an image draw escape (Kitty, iTerm, or SIXEL). */
+export function hasImageDraw(frame: readonly string[], from: number, to: number): boolean {
+	for (let r = Math.max(0, from); r < Math.min(frame.length, to); r++) {
+		if (DRAW.test(frame[r]!)) return true;
+	}
+	return false;
+}
+
 /** Repair the portion of an immutable block at [from,to) already copied to `frame`, starting at `dest`. */
 export function clipViewportImages(
 	frame: string[],
