@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `glob` patterns that start with `./` matching only the top level of the search root: `./*.json` now finds the same files as `*.json` ([#20380](https://github.com/can1357/oh-my-pi/pull/20380) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
