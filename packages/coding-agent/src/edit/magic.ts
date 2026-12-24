@@ -30,6 +30,7 @@ import { isEnoent, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-util
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import { journalCompletion } from "../session/model-usage-journal";
+import { resolveWebsocketPreference } from "../session/settings-stream-fn";
 import type { ToolSession } from "../tools";
 import { resolvePlanPath } from "../tools/plan-mode-guard";
 import applyFeedbackPrompt from "./magic-apply-feedback.md" with { type: "text" };
@@ -341,12 +342,19 @@ interface Applier {
 }
 
 /**
- * Close every provider record a finished section retained, so nothing a stateful provider opened for the
- * edit (an Antigravity CLI host process, a Codex socket) outlives it. A record that fails to close must
- * not replace the section's own outcome.
+ * Release and close every provider record a finished section retained, so nothing a stateful provider
+ * opened for the edit (an Antigravity CLI host process and its conversations, a Codex socket) outlives
+ * it. Releasing lets a provider clean up records keyed by the section's throwaway routing id; closing is
+ * the fallback for providers without targeted release. A failure of either must not replace the section's
+ * own outcome.
  */
-function closeSectionSession(states: Map<string, ProviderSessionState>): void {
-	for (const state of states.values()) {
+function closeSectionSession(section: SectionSession): void {
+	for (const state of section.providerSessionState.values()) {
+		try {
+			state.releaseSession?.(section.sessionId);
+		} catch (error) {
+			logger.warn("magic edit provider session state release failed", { error: String(error) });
+		}
 		try {
 			state.close();
 		} catch (error) {
@@ -416,6 +424,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						apiKey: registry.resolver(model, sessionId),
 						sessionId: section.sessionId,
 						providerSessionState: section.providerSessionState,
+						preferWebsockets: resolveWebsocketPreference(session.settings, model),
 						maxTokens: ceiling,
 						reasoning,
 						disableReasoning: reasoning === undefined,
@@ -491,7 +500,7 @@ async function applySection(options: {
 			apply: edits => options.apply(edits, raw),
 		});
 	} finally {
-		closeSectionSession(section.providerSessionState);
+		closeSectionSession(section);
 	}
 }
 
