@@ -84,7 +84,10 @@ const DEFAULT_SERVICES: ShellSpeechServices = {
 	speechIdle: () => vocalizer.idle(),
 };
 
-type SpeechBackend = { kind: "local"; modelKey: string } | { kind: "cloud"; model: Model; registry: ModelRegistry };
+type SpeechBackend =
+	| { kind: "local"; modelKey: string }
+	/** `explicit`: the user configured this model, it is not a built-in default of the speech role. */
+	| { kind: "cloud"; model: Model; registry: ModelRegistry; explicit: boolean };
 
 interface PcmChunk {
 	pcm: Float32Array;
@@ -136,7 +139,8 @@ export class ShellSpeechHost {
 			const backends = await this.#installed(candidates, required);
 			const first = backends[0];
 			if (!first) {
-				const missing = candidates[0]?.kind === "local" ? getTtsLocalModelSpec(candidates[0].modelKey) : undefined;
+				const local = candidates.find(candidate => candidate.kind === "local");
+				const missing = local && getTtsLocalModelSpec(local.modelKey);
 				if (required && missing) throw new LocalModelMissingError(missingTtsModel(missing));
 				return { configured: false };
 			}
@@ -156,12 +160,12 @@ export class ShellSpeechHost {
 		const sessionProvider = this.#session.getSessionProvider?.();
 		const backends: SpeechBackend[] = [];
 		if (modelRegistry) {
-			for (const { model } of resolveSpeechCandidates(settings, modelRegistry, false)) {
+			for (const { model, explicit } of resolveSpeechCandidates(settings, modelRegistry, false)) {
 				if (offline && model.provider !== sessionProvider) continue;
 				if (model.api === "local-inference") {
 					if (isTtsLocalModelKey(model.id)) backends.push({ kind: "local", modelKey: model.id });
 				} else if (isSpeechApi(model.api) && speechModelSupportsFormat(model, "wav")) {
-					backends.push({ kind: "cloud", model, registry: modelRegistry });
+					backends.push({ kind: "cloud", model, registry: modelRegistry, explicit });
 				}
 			}
 		}
@@ -179,21 +183,24 @@ export class ShellSpeechHost {
 	}
 
 	/**
-	 * `candidates` without local models that are not downloaded: the next candidate, or the system
-	 * synthesizer, speaks instead. A user who chose speech is told how to download the model; a
-	 * `required` request with nothing left gets that text as its error.
+	 * `candidates` without local models that are not downloaded: the next configured candidate, or the
+	 * system synthesizer, speaks instead. A missing local model never hands the text to a cloud default
+	 * the user did not configure. A user who chose speech is told how to download the model; a `required`
+	 * request with nothing left gets that text as its error.
 	 */
 	async #installed(candidates: SpeechBackend[], required: boolean): Promise<SpeechBackend[]> {
 		const installed: SpeechBackend[] = [];
+		let localMissing = false;
 		for (const backend of candidates) {
 			if (backend.kind === "cloud" || (await this.#services.isModelCached(backend.modelKey))) {
 				installed.push(backend);
 				continue;
 			}
+			localMissing = true;
 			const spec = getTtsLocalModelSpec(backend.modelKey);
 			if (spec && !required && this.#userSetUp()) reportMissingLocalModel(missingTtsModel(spec));
 		}
-		return installed;
+		return localMissing ? installed.filter(backend => backend.kind === "local" || backend.explicit) : installed;
 	}
 
 	async #speak(backends: SpeechBackend[], request: ShellSpeechRequest): Promise<ShellSpeechResponse> {

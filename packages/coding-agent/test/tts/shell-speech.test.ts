@@ -182,6 +182,34 @@ describe("say through the session's speech setup", () => {
 		}
 	});
 
+	test("never hands the text of a missing local model to a cloud default the user did not configure", async () => {
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const settings = Settings.isolated({ "speech.enabled": true });
+		const { host, services } = createHost({
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
+		});
+		services.cached = false;
+
+		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: false });
+		const required = await host.handle({ op: ShellSpeechOp.Speak, id: 2, text: "Hello.", required: true });
+		expect(required.error).toContain("omp setup speech");
+		expect(services.cloud).toHaveLength(0);
+	});
+
+	test("moves from a missing local model to the cloud fallback the user configured", async () => {
+		const { host, services } = await cloudHost("xai", "local/phonon-31m", [`${xai.provider}/${xai.id}`]);
+		services.cached = false;
+		services.cloudAnswer = () => ({
+			audio: encodeWav(new Float32Array([0, 0.5]), 16_000),
+			mimeType: "audio/wav",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } as SpeechResult["usage"],
+		});
+
+		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: true });
+		expect(services.cloud.map(call => call.model.id)).toEqual([xai.id]);
+	});
+
 	test("maps the say voice and words-per-minute rate onto the local model", async () => {
 		const settings = Settings.isolated({ "speech.enabled": true, "tts.localVoice": "maeve", "tts.localSpeed": 0.9 });
 		const { host, services } = createHost({ settings });
