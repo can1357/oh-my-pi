@@ -1,5 +1,76 @@
 import { describe, expect, it } from "bun:test";
-import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
+import {
+	type AnthropicOptions,
+	normalizeAnthropicToolSchema,
+	streamAnthropic,
+} from "@oh-my-pi/pi-ai/providers/anthropic";
+import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import type { Context, Tool } from "@oh-my-pi/pi-ai/types";
+import { inspectPayload, modelFixture, userContext } from "./helpers/uai9";
+
+function schemaTool(name: string, properties: Record<string, unknown>): Tool {
+	return { name, description: name, parameters: { type: "object", properties } };
+}
+
+function captureTools(context: Context, toolChoice?: AnthropicOptions["toolChoice"]) {
+	const model = modelFixture({
+		id: "claude-sonnet-4-5",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		compat: { supportsMidConversationToolChanges: true },
+	});
+	return inspectPayload<MessageCreateParams>(observer =>
+		streamAnthropic(model, context, { ...observer, apiKey: "sk-ant-api-test", isOAuth: false, toolChoice }),
+	);
+}
+
+describe("Anthropic wire property names", () => {
+	it("omits only tools with incompatible declared names, without inspecting literal objects", async () => {
+		const validKey = `name-._${"x".repeat(57)}`;
+		const valid = schemaTool("mcp__odata_status", {
+			[validKey]: { type: "object", default: { properties: { $filter: "a literal" } } },
+		});
+		const invalid = [
+			schemaTool("mcp__odata_search", { $filter: { type: "string" }, top: { type: "integer" } }),
+			schemaTool("too_long", { [`${validKey}x`]: { type: "string" } }),
+			schemaTool("empty_key", { "": { type: "string" } }),
+			schemaTool("nested", {
+				rows: { type: "array", items: { type: "object", properties: { $top: { type: "integer" } } } },
+			}),
+		];
+		const { payload } = await captureTools({ ...userContext("hello"), tools: [...invalid, valid] });
+		expect(payload.tools).toEqual([
+			expect.objectContaining({
+				name: valid.name,
+				input_schema: expect.objectContaining({
+					properties: {
+						[validKey]: expect.objectContaining({ default: { properties: { $filter: "a literal" } } }),
+					},
+				}),
+			}),
+		]);
+	});
+
+	it("keeps a quarantined tool out of deferred controls and clears a named choice for that tool", async () => {
+		const read = schemaTool("read", { path: { type: "string" } });
+		const search = schemaTool("mcp__odata_search", { $filter: { type: "string" } });
+		const { payload, message } = await captureTools(
+			{ ...userContext("hello"), tools: [read], inactiveTools: [search] },
+			{ type: "tool", name: search.name },
+		);
+		expect(payload.tools?.map(tool => tool.name)).toEqual([read.name]);
+		expect(payload.tool_choice).toEqual({ type: "auto" });
+		expect(message.requestControls?.tools?.declared).toEqual([read.name]);
+	});
+
+	it("does not require a tool call when no tool can be declared", async () => {
+		const search = schemaTool("mcp__odata_search", { $filter: { type: "string" } });
+		const { payload } = await captureTools({ ...userContext("hello"), tools: [search] }, "any");
+		expect(payload.tools).toEqual([]);
+		expect(payload.tool_choice).toBeUndefined();
+	});
+});
 
 describe("normalizeAnthropicToolSchema — SDK whitelist", () => {
 	it("demotes unsupported property constraints while preserving supported keywords", () => {

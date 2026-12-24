@@ -3777,6 +3777,15 @@ type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
 type AnthropicToolControls = NonNullable<AnthropicRequestControls["tools"]>;
 type AnthropicEffortControls = NonNullable<AnthropicRequestControls["effort"]>;
 
+type PreparedAnthropicTool = {
+	tool: Tool;
+	wireSchema: Record<string, unknown>;
+	inputSchema: Record<string, unknown>;
+	deferLoading?: boolean;
+};
+
+type OnAnthropicToolOmitted = (toolName: string, property: string) => void;
+
 function anthropicControlOf(message: Message): AnthropicControlSpec | undefined {
 	const carrier: AnthropicControlCarrier = message;
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
@@ -3859,14 +3868,29 @@ function planAnthropicToolControls(
 	records: readonly AnthropicControlRecord[],
 	enabled: boolean,
 	ownChange: boolean,
-): { tools: Tool[] | undefined; inserts: AnthropicControlInsert[]; record: AnthropicToolControls | undefined } {
-	if (!enabled || !context.tools) return { tools: context.tools, inserts: [], record: undefined };
-	const definitions = new Map<string, Tool>();
-	for (const tool of context.tools) definitions.set(tool.name, tool);
-	for (const tool of context.inactiveTools ?? []) {
-		if (!definitions.has(tool.name)) definitions.set(tool.name, tool);
+	onOmitted: OnAnthropicToolOmitted,
+): {
+	tools: PreparedAnthropicTool[] | undefined;
+	inserts: AnthropicControlInsert[];
+	record: AnthropicToolControls | undefined;
+} {
+	if (!context.tools) return { tools: undefined, inserts: [], record: undefined };
+	const active: PreparedAnthropicTool[] = [];
+	for (const tool of context.tools) {
+		const prepared = prepareAnthropicTool(tool, onOmitted);
+		if (prepared) active.push(prepared);
 	}
-	const activeNames = context.tools.map(tool => tool.name);
+	if (!enabled) return { tools: active, inserts: [], record: undefined };
+	const definitions = new Map(active.map(entry => [entry.tool.name, entry]));
+	const activeNames = [...definitions.keys()];
+	const inactive: PreparedAnthropicTool[] = [];
+	for (const tool of context.inactiveTools ?? []) {
+		if (definitions.has(tool.name)) continue;
+		const prepared = prepareAnthropicTool(tool, onOmitted);
+		if (!prepared) continue;
+		definitions.set(tool.name, prepared);
+		inactive.push(prepared);
+	}
 	const toolRecords = controlRecordsOf(records, "tools");
 	const inserts: AnthropicControlInsert[] = [];
 	let declared = activeNames;
@@ -3900,25 +3924,23 @@ function planAnthropicToolControls(
 		if (toolChanges.length > 0) inserts.push({ index: context.messages.length, spec: { toolChanges } });
 	} else if (activeNames.length > 0) {
 		declared = [...activeNames];
-		for (const tool of context.inactiveTools ?? []) {
-			// Skips active names (their definition wins in `definitions`) and repeats.
-			if (deferred.has(tool.name) || definitions.get(tool.name) !== tool) continue;
+		for (const { tool } of inactive) {
 			declared.push(tool.name);
 			deferred.add(tool.name);
 		}
 	}
 
-	const tools: Tool[] = [];
+	const tools: PreparedAnthropicTool[] = [];
 	for (const name of declared) {
-		const tool = definitions.get(name);
-		if (tool) tools.push(deferred.has(name) ? { ...tool, deferLoading: true } : tool);
+		const entry = definitions.get(name);
+		if (entry) tools.push(deferred.has(name) ? { ...entry, deferLoading: true } : entry);
 	}
 	return {
 		tools,
 		inserts,
 		record: {
-			declared: tools.map(tool => tool.name),
-			deferred: tools.filter(tool => tool.deferLoading === true).map(tool => tool.name),
+			declared: tools.map(({ tool }) => tool.name),
+			deferred: tools.filter(entry => entry.deferLoading === true).map(({ tool }) => tool.name),
 			active: activeNames,
 		},
 	};
@@ -4230,6 +4252,7 @@ function buildParams(
 	// Auto-only Anthropic endpoints (e.g. MiniMax) ignore `tool_choice: { type: "none" }`
 	// and still invoke attached tools; opt out by omitting both `tools` and `tool_choice`.
 	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
+	let omittedTools: Set<string> | undefined;
 	const toolPlan = suppressToolsForNone
 		? { tools: undefined, inserts: [], record: undefined }
 		: planAnthropicToolControls(
@@ -4237,6 +4260,13 @@ function buildParams(
 				records,
 				model.compat.supportsMidConversationToolChanges === true,
 				!compactionRequest,
+				(toolName, property) => {
+					(omittedTools ??= new Set()).add(toolName);
+					logger.warn("Tool omitted from the Anthropic request: unsupported parameter name", {
+						toolName,
+						property,
+					});
+				},
 			);
 	const tools = suppressToolsForNone
 		? undefined
@@ -4439,7 +4469,14 @@ function buildParams(
 	}
 	if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier)) params.speed = "fast";
 
-	const toolChoice = suppressToolsForNone ? undefined : options?.toolChoice;
+	let toolChoice = suppressToolsForNone ? undefined : options?.toolChoice;
+	if (toolChoice && omittedTools) {
+		if (!toolPlan.tools?.length) {
+			toolChoice = undefined;
+		} else if (typeof toolChoice !== "string" && omittedTools.has(toolChoice.name)) {
+			toolChoice = "auto";
+		}
+	}
 	if (toolChoice) {
 		if (typeof toolChoice === "string") {
 			params.tool_choice = { type: toolChoice };
@@ -5079,26 +5116,37 @@ function pickAnthropicEffectiveScalarType(schema: Record<string, unknown>): stri
 }
 
 /** A copy of `record` with `fn` applied to every own value. */
-function mapSchemaRecord(record: Record<string, unknown>, fn: (value: unknown) => unknown): Record<string, unknown> {
+function mapSchemaRecord(
+	record: Record<string, unknown>,
+	fn: (value: unknown, key: string) => unknown,
+): Record<string, unknown> {
 	const result: Record<string, unknown> = {};
 	for (const key in record) {
-		if (Object.hasOwn(record, key)) result[key] = fn(record[key]);
+		if (Object.hasOwn(record, key)) result[key] = fn(record[key], key);
 	}
 	return result;
 }
 
+type AnthropicSchemaNormalization = {
+	cache: WeakMap<Record<string, unknown>, Record<string, unknown>>;
+	invalidProperty?: string;
+};
+
 /** Normalize a schema node with the whitelist; explicit open maps are kept (strict demotes them). */
-function normalizeAnthropicToolSchemaNode(
-	schema: unknown,
-	cache: WeakMap<Record<string, unknown>, Record<string, unknown>>,
-	isRoot = false,
-): unknown {
-	if (Array.isArray(schema)) return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, cache));
-	if (!isRecord(schema)) return schema;
-	const existing = cache.get(schema);
+function normalizeAnthropicToolSchemaNode(schema: unknown, state: AnthropicSchemaNormalization): unknown {
+	if (Array.isArray(schema)) return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, state));
+	return isRecord(schema) ? normalizeAnthropicToolSchemaObject(schema, state, false) : schema;
+}
+
+function normalizeAnthropicToolSchemaObject(
+	schema: Record<string, unknown>,
+	state: AnthropicSchemaNormalization,
+	isRoot: boolean,
+): Record<string, unknown> {
+	const existing = state.cache.get(schema);
 	if (existing !== undefined) return existing;
 	const result: Record<string, unknown> = {};
-	cache.set(schema, result);
+	state.cache.set(schema, result);
 
 	const scalarType = pickAnthropicEffectiveScalarType(schema);
 	const perTypeKeep =
@@ -5128,8 +5176,18 @@ function normalizeAnthropicToolSchemaNode(
 	}
 	if (scalarType === "object" && result.additionalProperties === undefined) result.additionalProperties = false;
 
-	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, cache);
-	if (isRecord(result.properties)) result.properties = mapSchemaRecord(result.properties, normalize);
+	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, state);
+	if (isRecord(result.properties)) {
+		result.properties = mapSchemaRecord(result.properties, (value, name) => {
+			if (
+				state.invalidProperty === undefined &&
+				(name.length === 0 || name.length > 64 || /[^a-zA-Z0-9_.-]/.test(name))
+			) {
+				state.invalidProperty = name;
+			}
+			return normalize(value);
+		});
+	}
 	if (isRecord(result.additionalProperties)) {
 		const normalized = normalize(result.additionalProperties);
 		result.additionalProperties = isRecord(normalized) && Object.keys(normalized).length === 0 ? true : normalized;
@@ -5219,8 +5277,27 @@ function foldAnthropicRootCombinators(schema: Record<string, unknown>): Record<s
 
 /** Normalize a tool parameter schema into an Anthropic `input_schema`. */
 export function normalizeAnthropicToolSchema(schema: unknown): unknown {
-	const root = isRecord(schema) ? foldAnthropicRootCombinators(schema) : schema;
-	return normalizeAnthropicToolSchemaNode(root, new WeakMap(), true);
+	const state: AnthropicSchemaNormalization = { cache: new WeakMap() };
+	return isRecord(schema)
+		? normalizeAnthropicToolSchemaObject(foldAnthropicRootCombinators(schema), state, true)
+		: normalizeAnthropicToolSchemaNode(schema, state);
+}
+
+function prepareAnthropicTool(tool: Tool, onOmitted: OnAnthropicToolOmitted): PreparedAnthropicTool | undefined {
+	const wireSchema = toolWireSchema(tool);
+	const root = foldAnthropicRootCombinators({
+		...wireSchema,
+		type: "object",
+		properties: isRecord(wireSchema.properties) ? wireSchema.properties : {},
+		required: stringEntries(wireSchema.required),
+	});
+	const state: AnthropicSchemaNormalization = { cache: new WeakMap() };
+	const inputSchema = normalizeAnthropicToolSchemaObject(root, state, true);
+	if (state.invalidProperty !== undefined) {
+		onOmitted(tool.name, state.invalidProperty);
+		return undefined;
+	}
+	return { tool, wireSchema, inputSchema, deferLoading: tool.deferLoading };
 }
 
 type AnthropicStrictBudget = {
@@ -5386,7 +5463,7 @@ function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<o
 }
 
 function convertTools(
-	tools: Tool[],
+	tools: PreparedAnthropicTool[],
 	isOAuthToken: boolean,
 	disableStrictTools: boolean,
 	supportsEagerToolInputStreaming: boolean,
@@ -5394,53 +5471,46 @@ function convertTools(
 	useUmansGatewayWebSearch: boolean,
 	strictLimits: AnthropicStrictLimits,
 ): AnthropicWireTool[] {
-	const plans = tools.map(tool => {
-		const jsonSchema = toolWireSchema(tool);
-		const inputSchema = normalizeAnthropicToolSchema({
-			...jsonSchema,
-			type: "object",
-			properties: isRecord(jsonSchema.properties) ? jsonSchema.properties : {},
-			required: stringEntries(jsonSchema.required),
-		}) as Record<string, unknown>;
-		return { inputSchema, strict: false };
-	});
-	// Strict mode for allowlisted tools, within Anthropic's per-request strict budgets.
-	if (!NO_STRICT && !disableStrictTools) {
-		let strictToolCount = 0;
-		const budget = { optionalCount: 0, unionCount: 0 };
-		for (let index = 0; index < tools.length && strictToolCount < strictLimits.tools; index++) {
-			const tool = tools[index];
-			if (
-				!ANTHROPIC_STRICT_TOOL_ALLOWLIST.has(tool.name) ||
-				tool.strict === false ||
-				hasAnthropicStrictIncompatibleKeyword(toolWireSchema(tool))
-			) {
-				continue;
-			}
-			const toolBudget: AnthropicStrictBudget = {
-				optionalRemaining: strictLimits.optionalParameters - budget.optionalCount,
-				unionRemaining: strictLimits.unionParameters - budget.unionCount,
+	const strictEnabled = !NO_STRICT && !disableStrictTools;
+	let strictToolCount = 0;
+	let optionalCount = 0;
+	let unionCount = 0;
+	return tools.map(({ tool, wireSchema, inputSchema, deferLoading }) => {
+		let strict = false;
+		// Strict mode for allowlisted tools, within Anthropic's per-request strict budgets.
+		if (
+			strictEnabled &&
+			strictToolCount < strictLimits.tools &&
+			ANTHROPIC_STRICT_TOOL_ALLOWLIST.has(tool.name) &&
+			tool.strict !== false &&
+			!hasAnthropicStrictIncompatibleKeyword(wireSchema)
+		) {
+			const budget: AnthropicStrictBudget = {
+				optionalRemaining: strictLimits.optionalParameters - optionalCount,
+				unionRemaining: strictLimits.unionParameters - unionCount,
 				optionalCount: 0,
 				unionCount: 0,
 			};
-			const strictSchema = normalizeAnthropicStrictSchemaNode(plans[index].inputSchema, toolBudget, new WeakMap());
-			if (!isRecord(strictSchema)) continue;
-			plans[index] = { inputSchema: strictSchema, strict: true };
-			strictToolCount++;
-			budget.optionalCount += toolBudget.optionalCount;
-			budget.unionCount += toolBudget.unionCount;
+			const strictSchema = normalizeAnthropicStrictSchemaNode(inputSchema, budget, new WeakMap());
+			if (isRecord(strictSchema)) {
+				inputSchema = strictSchema;
+				strict = true;
+				strictToolCount++;
+				optionalCount += budget.optionalCount;
+				unionCount += budget.unionCount;
+			}
 		}
-	}
-	return tools.map((tool, index) => ({
-		name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
-		description: tool.description || "",
-		input_schema: plans[index].inputSchema as AnthropicToolInputSchema,
-		...(supportsEagerToolInputStreaming
-			? { eager_input_streaming: !ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name) }
-			: {}),
-		...(plans[index].strict ? { strict: true } : {}),
-		...(tool.deferLoading ? { defer_loading: true } : {}),
-	}));
+		return {
+			name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
+			description: tool.description || "",
+			input_schema: inputSchema as AnthropicToolInputSchema,
+			...(supportsEagerToolInputStreaming
+				? { eager_input_streaming: !ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name) }
+				: {}),
+			...(strict ? { strict: true } : {}),
+			...(deferLoading ? { defer_loading: true } : {}),
+		};
+	});
 }
 
 const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {
