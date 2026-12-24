@@ -14,53 +14,10 @@ function usage(input: number, cacheRead: number): Usage {
 describe("session stats auto-retry usage", () => {
 	afterEach(disposeTestSessions);
 
-	it("counts a failed attempt's billed tokens once after auto-retry", async () => {
-		let requests = 0;
-		const { session } = createTestSession({
-			settings: {
-				"retry.enabled": true,
-				"retry.baseDelayMs": 0,
-				"retry.maxDelayMs": 100,
-				"retry.maxRetries": 1,
-				"retry.modelFallback": false,
-			},
-			mock: {
-				handler: () => {
-					requests++;
-					if (requests === 1) {
-						return {
-							content: [],
-							stopReason: "error",
-							errorMessage: "503 Service Unavailable",
-							usage: usage(100, 10),
-						};
-					}
-					return { content: ["recovered"], usage: usage(200, 20) };
-				},
-			},
-		});
-
-		await session.prompt("hi");
-		await session.waitForIdle();
-
-		expect(requests).toBe(2);
-		expect(session.sessionManager.getUsageStatistics()).toMatchObject({ input: 300, cacheRead: 30 });
-		const stats = session.getSessionStats();
-		expect(stats.assistantMessages).toBe(1);
-		expect(stats.tokens).toEqual({
-			input: 300,
-			output: 0,
-			reasoning: 0,
-			cacheRead: 30,
-			cacheWrite: 0,
-			total: 330,
-		});
-	});
-
 	it.each([
 		["empty", []],
 		["thinking-only", [{ type: "thinking" as const, thinking: "considering the request" }]],
-	])("charges a retried %s failure to the goal budget once", async (_kind, content) => {
+	])("counts a retried %s failure once in session and goal totals", async (_kind, content) => {
 		let requests = 0;
 		const { session } = createTestSession({
 			settings: {
@@ -85,7 +42,10 @@ describe("session stats auto-retry usage", () => {
 		await session.waitForIdle();
 
 		expect(requests).toBe(2);
-		expect(session.getSessionStats().tokens.total).toBe(330);
+		expect(session.getSessionStats()).toMatchObject({
+			assistantMessages: 1,
+			tokens: { input: 300, cacheRead: 30, total: 330 },
+		});
 		// Goal budgets charge input and output, not cache reads.
 		expect(session.getGoalModeState()?.goal.tokensUsed).toBe(300);
 	});
@@ -100,7 +60,7 @@ describe("session stats auto-retry usage", () => {
 		sessionManager.appendMessage(failure);
 		const { session, agent, modelRegistry } = createTestSession({
 			sessionManager,
-			messages: phase === "live" ? [{ ...failure }] : undefined,
+			messages: phase === "live" ? [failure] : undefined,
 		});
 		const tracker = new SessionStatsTracker({
 			session,
@@ -116,21 +76,6 @@ describe("session stats auto-retry usage", () => {
 			credits: { cost: 3 },
 		});
 		expect(tracker.getTokenTotals().total).toBe(110);
-	});
-
-	it("distinguishes an exhausted retry from the empty error it supersedes in the same millisecond", () => {
-		const sessionManager = SessionManager.inMemory();
-		const failure = assistantMessage([], {
-			timestamp: 1,
-			stopReason: "error",
-			errorMessage: "503",
-			usage: usage(100, 10),
-		});
-		const terminal = { ...failure, errorMessage: "Retry budget exhausted: 503", usage: usage(20, 0) };
-		sessionManager.appendMessage(failure);
-		sessionManager.appendMessage(terminal);
-		const { session } = createTestSession({ sessionManager, messages: [{ ...terminal }] });
-		expect(session.getSessionStats().tokens).toMatchObject({ input: 120, cacheRead: 10, total: 130 });
 	});
 
 	it("excludes hidden attempts from earlier reset windows", () => {

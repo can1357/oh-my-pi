@@ -23,7 +23,6 @@ import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types"
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -106,8 +105,12 @@ function isUsageWindowBoundary(entry: SessionEntry): boolean {
 	);
 }
 
-/** Index of the first entry in the active transcript window of `agent.state.messages`. */
-function activeUsageWindowStart(branch: readonly SessionEntry[]): number {
+/** Reported usage missing from `agent.state.messages` in its transcript window: side requests and failed attempts. */
+function forEachAdditionalUsage(
+	branch: readonly SessionEntry[],
+	activeMessages: readonly AgentMessage[],
+	visit: (usage: Usage) => void,
+): void {
 	const latestCompaction = getLatestCompactionEntry(branch);
 	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
 	let resetIndex = -1;
@@ -117,59 +120,26 @@ function activeUsageWindowStart(branch: readonly SessionEntry[]): number {
 			break;
 		}
 	}
-	if (resetIndex > compactionIndex) return resetIndex + 1;
-	if (!latestCompaction) return 0;
-	const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
-	let startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
-	while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
-	return startIndex;
-}
-
-/** Billed calls omitted from the active messages: side requests and journaled failures. */
-function forEachAdditionalUsage(
-	branch: readonly SessionEntry[],
-	activeMessages: readonly AgentMessage[],
-	visit: (usage: Usage) => void,
-): void {
-	let liveErrors: Map<string, AssistantMessage[]> | undefined;
-	for (let index = activeUsageWindowStart(branch); index < branch.length; index++) {
+	let startIndex = 0;
+	if (resetIndex > compactionIndex) {
+		startIndex = resetIndex + 1;
+	} else if (latestCompaction) {
+		const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
+		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
+		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
+	}
+	let live: Set<AgentMessage> | undefined;
+	for (let index = startIndex; index < branch.length; index++) {
 		const entry = branch[index];
 		if (entry.type === "model_usage") {
 			visit(entry.usage);
-			continue;
+		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			const { usage, stopReason, retryRecovery } = entry.message;
+			if (!usage || (stopReason !== "error" && !retryRecovery)) continue;
+			// Entries hold the live message objects, so a failure counts here once it leaves them.
+			live ??= new Set(activeMessages);
+			if (!live.has(entry.message)) visit(usage);
 		}
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		const message = entry.message;
-		// Count a failure as soon as it leaves the active messages. Waiting for
-		// `retryRecovery` would dip the total mid-retry and charge goals twice.
-		if (!message.usage || (message.stopReason !== "error" && !message.retryRecovery)) continue;
-
-		// An attempt may still be live until retry or context rebuild. Index
-		// these only when the journal actually contains a failed attempt.
-		if (!liveErrors) {
-			liveErrors = new Map();
-			for (const live of activeMessages) {
-				if (live.role !== "assistant" || !live.usage || (live.stopReason !== "error" && !live.retryRecovery))
-					continue;
-				const key = sessionMessagePersistenceKey(live)!;
-				const bucket = liveErrors.get(key);
-				if (bucket) bucket.push(live);
-				else liveErrors.set(key, [live]);
-			}
-		}
-		// Empty failures in the same millisecond can share a key and content.
-		// As in session persistence, distinguish the terminal error by its text.
-		const candidates = liveErrors.size && liveErrors.get(sessionMessagePersistenceKey(message)!);
-		if (candidates) {
-			const match = candidates.findIndex(
-				live => live.errorMessage === message.errorMessage && sameMessageContent(live, message),
-			);
-			if (match >= 0) {
-				candidates.splice(match, 1);
-				continue;
-			}
-		}
-		visit(message.usage);
 	}
 }
 
