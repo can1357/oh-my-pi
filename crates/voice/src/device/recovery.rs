@@ -36,12 +36,27 @@ const INSUFFICIENT_PRIORITY: isize = u32::from_be_bytes(*b"!pri") as isize;
 const SIRI_IS_RECORDING: isize = u32::from_be_bytes(*b"siri") as isize;
 
 impl Restart {
-	/// What it means that the session refused to activate with error `code`.
+	/// What it means that the session refused to activate, or a unit to start,
+	/// with error `code`.
 	pub(super) const fn refused(code: isize) -> Self {
 		match code {
 			CANNOT_INTERRUPT_OTHERS | INSUFFICIENT_PRIORITY | SIRI_IS_RECORDING => Self::Busy,
 			_ => Self::Failed,
 		}
+	}
+
+	/// Start every one of `units` or none: if `start` returns an error, an
+	/// `OSStatus` other than 0, `stop` the units started before it. A call must
+	/// not go on in one direction only.
+	pub(super) fn start_all<U>(units: &[U], start: impl Fn(&U) -> i32, stop: impl Fn(&U)) -> Self {
+		for (index, unit) in units.iter().enumerate() {
+			let code = start(unit);
+			if code != 0 {
+				units[..index].iter().for_each(stop);
+				return Self::refused(code as isize);
+			}
+		}
+		Self::Running
 	}
 }
 
@@ -97,6 +112,8 @@ impl Recovery {
 
 #[cfg(test)]
 mod tests {
+	use std::{cell::Cell, ptr};
+
 	use super::{Event::*, *};
 
 	/// Handle `events` in turn, each restart going as `restart` says. Returns
@@ -148,6 +165,34 @@ mod tests {
 		}
 		// '!pla': the app may not play at all.
 		assert_eq!(Restart::refused(561_015_905), Restart::Failed);
+	}
+
+	/// The session can activate just before the phone call takes the audio.
+	#[test]
+	fn a_phone_call_that_refuses_only_the_speaker_keeps_the_call_open() {
+		let running = [Cell::new(false), Cell::new(false)];
+		let [microphone, speaker] = &running;
+		// '!int' and '!pri', as `AudioOutputUnitStart` returns them.
+		for busy in [560_557_684, 561_017_449] {
+			let restart = |speaker_status: i32| {
+				let start = |unit: &Cell<bool>| {
+					let status = if ptr::eq(unit, speaker) {
+						speaker_status
+					} else {
+						0
+					};
+					unit.set(status == 0);
+					status
+				};
+				Restart::start_all(&running, start, |unit| unit.set(false))
+			};
+			let mut recovery = Recovery::default();
+			assert!(recovery.handle(InterruptionBegan, || unreachable!("nothing to restart yet")));
+			assert!(recovery.handle(AppBecameActive, || restart(busy)), "{busy} closed the devices");
+			assert!(!microphone.get(), "the microphone does not run without the speaker");
+			assert!(recovery.handle(InterruptionEnded, || restart(0)));
+			assert!(microphone.get() && speaker.get(), "both run after the phone call");
+		}
 	}
 
 	#[test]

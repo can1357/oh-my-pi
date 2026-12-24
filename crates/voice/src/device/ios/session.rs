@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use super::{
 	super::recovery::{Event, Recovery, Restart},
-	AudioOutputUnitStart, Callback, DeviceConfig, Stream, VoiceResult,
+	AudioOutputUnitStart, AudioOutputUnitStop, Callback, DeviceConfig, Stream, VoiceResult,
 };
 
 #[link(name = "AVFAudio", kind = "framework")]
@@ -275,16 +275,16 @@ fn restart(streams: &[Stream]) -> Restart {
 	if let Err(error) = activate(&shared()) {
 		return Restart::refused(error.code());
 	}
-	let running = streams.iter().all(|stream| {
-		// SAFETY: Only initialized units are registered. Stop and disposal
-		// take the same lock, so they cannot race the restart.
-		unsafe { AudioOutputUnitStart(stream.unit) == 0 }
-	});
-	if running {
-		Restart::Running
-	} else {
-		Restart::Failed
-	}
+	Restart::start_all(
+		streams,
+		// SAFETY: Only initialized units are registered. Stop and disposal take
+		// the same lock, so they cannot race the restart.
+		|stream| unsafe { AudioOutputUnitStart(stream.unit) },
+		|stream| {
+			// SAFETY: As above.
+			let _ = unsafe { AudioOutputUnitStop(stream.unit) };
+		},
+	)
 }
 
 /// Open a unit the session owns and return the flag that stops it.
@@ -351,7 +351,7 @@ mod tests {
 	use objc2_foundation::NSMutableDictionary;
 
 	use super::{
-		super::{AudioOutputUnitStop, AudioUnit, AudioUnitUninitialize, Device, tests::EXCLUSIVE},
+		super::{AudioUnit, AudioUnitUninitialize, Device, tests::EXCLUSIVE},
 		*,
 	};
 	use crate::audio::PlaybackStream;
