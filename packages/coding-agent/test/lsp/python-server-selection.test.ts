@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getServersForFile, loadConfig, resolvedServerConfigs } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { getLspServers } from "@oh-my-pi/pi-coding-agent/lsp/servers";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const ALL_PYTHON_BINS = ["ty", "basedpyright-langserver", "pyright-langserver", "pylsp", "ruff"] as const;
@@ -229,5 +230,116 @@ describe("Python LSP server selection", () => {
 
 		const config = loadConfig(session);
 		expect(getServersForFile(config, extFile).map(([n]) => n)).toEqual(["basedpyright", "ruff"]);
+	});
+
+	test("nested lsp.json merges command/args overrides and root lsp.json beats .omp/lsp.json", async () => {
+		const privateBin = path.join(tempDir.path(), "private-basedpyright");
+		fs.writeFileSync(privateBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		installBins(["ty", "pyright-langserver", "ruff"]);
+
+		const root = makeProject("nested-override");
+		await Bun.write(path.join(root, "pyproject.toml"), "[project]\nname = 'root'\n");
+		const nestedDir = path.join(root, "svc");
+		fs.mkdirSync(path.join(nestedDir, ".omp"), { recursive: true });
+		await Bun.write(path.join(nestedDir, "pyproject.toml"), "[project]\nname = 'svc'\n");
+		await Bun.write(
+			path.join(nestedDir, ".omp", "lsp.json"),
+			JSON.stringify({ servers: { pyright: { args: ["--stdio"] } } }),
+		);
+		await Bun.write(
+			path.join(nestedDir, "lsp.json"),
+			JSON.stringify({
+				servers: {
+					pyright: { disabled: true },
+					basedpyright: { command: privateBin, args: ["--stdio", "--custom"] },
+				},
+			}),
+		);
+		const nestedFile = path.join(nestedDir, "app.py");
+		await Bun.write(nestedFile, "");
+
+		const config = loadConfig(root);
+		const servers = getServersForFile(config, nestedFile);
+		expect(servers.map(([n]) => n)).toEqual(["basedpyright", "ruff"]);
+		expect(servers[0][1].resolvedCommand).toBe(privateBin);
+		expect(servers[0][1].args).toEqual(["--stdio", "--custom"]);
+		// Workspace-wide discovery (workspace symbols / fileless reload) sees activated nested checkers.
+		expect(getLspServers(config).map(([n]) => n)).toContain("basedpyright");
+	});
+
+	test("preserves ancestor Python checker when session starts in a subdirectory below pyproject.toml", async () => {
+		installBins(ALL_PYTHON_BINS);
+		const root = makeProject("above-cwd");
+		await Bun.write(path.join(root, "pyproject.toml"), "[tool.basedpyright]\n");
+		const subDir = path.join(root, "src");
+		fs.mkdirSync(subDir, { recursive: true });
+		const file = path.join(subDir, "mod.py");
+		await Bun.write(file, "");
+
+		const config = loadConfig(subDir);
+		expect(getServersForFile(config, file).map(([n]) => n)).toEqual(["basedpyright", "ruff"]);
+	});
+
+	test("keeps ancestor workspace checker when nearer child marker cannot supply any installed checker", async () => {
+		installBins(["basedpyright-langserver", "ruff"]);
+		const root = makeProject("child-setup-cfg");
+		await Bun.write(path.join(root, "pyproject.toml"), "[project]\nname = 'root'\n");
+		const childDir = path.join(root, "pkg");
+		fs.mkdirSync(childDir, { recursive: true });
+		await Bun.write(path.join(childDir, "setup.cfg"), "[metadata]\nname = pkg\n");
+		const childFile = path.join(childDir, "mod.py");
+		await Bun.write(childFile, "");
+
+		const config = loadConfig(root);
+		expect(getServersForFile(config, childFile).map(([n]) => n)).toEqual(["basedpyright", "ruff"]);
+	});
+
+	test("external project with nested pyrightconfig.json selects a single primary checker instead of two", async () => {
+		installBins(["ty", "pyright-langserver", "ruff"]);
+		const session = makeProject("ext-session-2");
+		const extRepo = makeProject("ext-repo");
+		await Bun.write(path.join(extRepo, "pyproject.toml"), "[project]\nname = 'ext'\n");
+		const extSub = path.join(extRepo, "sub");
+		fs.mkdirSync(extSub, { recursive: true });
+		await Bun.write(path.join(extSub, "pyrightconfig.json"), "{}");
+		const extFile = path.join(extSub, "app.py");
+		await Bun.write(extFile, "");
+
+		const config = loadConfig(session);
+		expect(getServersForFile(config, extFile).map(([n]) => n)).toEqual(["pyright", "ruff"]);
+	});
+
+	test("explicit checker with narrower fileTypes does not suppress fallback checker for disjoint file types", async () => {
+		installBins(["ty", "pyright-langserver", "ruff"]);
+		const root = makeProject("disjoint-filetypes");
+		await Bun.write(path.join(root, "pyproject.toml"), "[project]\nname = 'disjoint'\n");
+		await Bun.write(
+			path.join(root, "lsp.json"),
+			JSON.stringify({
+				servers: {
+					pyright: { fileTypes: [".pyi"] },
+				},
+			}),
+		);
+		const pyFile = path.join(root, "mod.py");
+		const pyiFile = path.join(root, "mod.pyi");
+		await Bun.write(pyFile, "");
+		await Bun.write(pyiFile, "");
+
+		const config = loadConfig(root);
+		expect(getServersForFile(config, pyFile).map(([n]) => n)).toEqual(["ty", "ruff"]);
+		expect(getServersForFile(config, pyiFile).map(([n]) => n)).toEqual(["pyright", "ruff"]);
+	});
+
+	test("ignores null server entries in lsp.json without crashing config load", async () => {
+		installBins(ALL_PYTHON_BINS);
+		const root = makeProject("null-entry");
+		await Bun.write(path.join(root, "pyproject.toml"), "[project]\nname = 'null-entry'\n");
+		await Bun.write(path.join(root, "lsp.json"), JSON.stringify({ servers: { ty: null } }));
+		const file = path.join(root, "app.py");
+		await Bun.write(file, "");
+
+		const config = loadConfig(root);
+		expect(getServersForFile(config, file).map(([n]) => n)).toEqual(["ty", "ruff"]);
 	});
 });

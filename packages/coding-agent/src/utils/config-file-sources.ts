@@ -35,6 +35,27 @@ export interface ConfigFileSourcesOptions<T> {
 }
 
 /**
+ * Project-local config sources for base name `base` inside `dir`, in priority order:
+ * root files (`lsp.json`, `.lsp.json`, ...) followed by project config dirs (`.omp/`, `.pi/`, `.claude/`).
+ */
+export function projectConfigFileSources<T>(
+	base: string,
+	dir: string,
+	adapt: ConfigFileAdapter<T>,
+): ConfigFileSource<T>[] {
+	const filenames = [`${base}.json`, `.${base}.json`, `${base}.yaml`, `.${base}.yaml`, `${base}.yml`, `.${base}.yml`];
+	const sources: ConfigFileSource<T>[] = [];
+	const addDir = (targetDir: string): void => {
+		for (const filename of filenames) {
+			sources.push({ read: () => readConfigFile(path.join(targetDir, filename), adapt) });
+		}
+	};
+	addDir(dir);
+	for (const configDir of getConfigDirPaths("", { user: false, project: true, cwd: dir })) addDir(configDir);
+	return sources;
+}
+
+/**
  * Config sources for base name `base` — `"lsp"` covers `lsp.json`/`.lsp.json`/`lsp.yaml`/`.lsp.yaml`/
  * `lsp.yml`/`.lsp.yml` — in priority order: cwd files, project config dirs, user config dirs,
  * plugin roots (plus {@link ConfigFileSourcesOptions.pluginRootSource} per root), then home-directory
@@ -56,8 +77,7 @@ export function configFileSources<T>(
 
 	const project = options.project ?? true;
 	if (project) {
-		addDir(cwd);
-		for (const dir of getConfigDirPaths("", { user: false, project: true, cwd })) addDir(dir);
+		sources.push(...projectConfigFileSources(base, cwd, adapt));
 	}
 
 	for (const dir of getConfigDirPaths("", { user: true, project: false })) addDir(dir);
