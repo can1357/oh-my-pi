@@ -14,6 +14,7 @@ import { jsx, signal, type TextEdit } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { TspTableProps } from "@oh-my-pi/pi-wire";
+import { buildHotkeysMarkdown } from "../../../src/ui/keys/hotkeys";
 import { initTheme } from "../../../src/ui/theme/service";
 import { pressKey } from "../../helpers/mode-terminal";
 import { nativeShell } from "../../helpers/native-shell";
@@ -190,6 +191,17 @@ describe("command reports in Tern", () => {
 		expect(ui.node("overlay").p.role).toBe("omp.overlay.hotkeys");
 		pressKey(ui.shell, "escape");
 		app.expectClosedToComposer();
+	});
+
+	it("lists the interactive console's Force kill key in the terminal's /hotkeys only, since Tern ignores it", async () => {
+		const row = "| `F12` | Force kill the interactive console's program";
+		expect(buildHotkeysMarkdown(KeybindingsManager.inMemory())).toContain(row);
+
+		await using app = await tern();
+		app.controller().handleHotkeysCommand();
+		const tables = app.sheet().content.c.map(id => app.ui.get(app.ui.get(id).c[0]!).p.rows);
+		expect(JSON.stringify(tables)).toContain("Run bash command");
+		expect(JSON.stringify(tables)).not.toContain("Force kill");
 	});
 
 	describe("/context", () => {
