@@ -1,11 +1,10 @@
-import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { createSoundClient, type SoundClip, type SoundVoice } from "@oh-my-pi/pi-ai/sound";
-import { isEnoent, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { createSoundClient, type SoundClip, SoundLostReplyError, type SoundVoice } from "@oh-my-pi/pi-ai/sound";
+import { isEnoent, isRecord, prompt, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { isAuthenticated } from "../config/model-registry";
@@ -14,17 +13,15 @@ import { roleCandidatePool } from "../config/model-roles";
 import { settings } from "../config/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import generateSoundDescription from "../prompts/tools/generate-sound.md" with { type: "text" };
-import { joinWav, readPcm16WavInfo, readWavComment } from "../tts/wav";
-import { replaceFileAtomically } from "../utils/atomic-file";
+import { joinWav, type Pcm16Wav, readPcm16Wav } from "../tts/wav";
+import { writeBytesAtomically } from "../utils/atomic-file";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { formatPathRelativeToCwd, resolveReadPath, resolveToCwd } from "./path-utils";
 import { ToolError } from "./tool-errors";
-const SOUND_TIMEOUT_MS = 5 * 60 * 1000;
+
 const DEFAULT_VOICE_RESULTS = 10;
-const SOUND_SAMPLE_RATE = 48_000;
-const SOUND_CHANNELS = 2;
-/** Comment a saved clip carries, so `extend` can continue it from the file alone. */
-const TASK_COMMENT_PREFIX = "omp generate_sound ";
+/** Comment a saved clip carries: its task, which `extend_path` continues, and a digest of its samples. */
+const CLIP_COMMENT = /^omp generate_sound (\S+) (\S+)$/;
 /** The service's note that an extension must be appended by hand, which is wrong once the clips are joined. */
 const EXTENSION_ONLY_NOTE = /^.*\bcontains only the extension\b.*$/im;
 
@@ -61,7 +58,7 @@ const generateSoundSchema = type({
 	"transcript_mode?": type("'transcript' | 'description'").describe("lines are exact words (default) or prose"),
 	"sections?": sectionSchema.array().describe("parts of the clip, timed in seconds"),
 	"voice_id?": type("string").describe("voice to speak with, show or preview"),
-	"extend?": type("string").describe("clip made by this tool to continue, or join onto a fetched extension"),
+	"extend_path?": type("string").describe("clip made by this tool to continue, or join onto a fetched extension"),
 	"seed?": type("number.integer >= 0").describe("reuse for similar takes"),
 	"sampling?": samplingSchema,
 	"retry_task_id?": type("string").describe("unconfirmed task to resume with its original request"),
@@ -72,7 +69,7 @@ const generateSoundSchema = type({
 	"task_id?": type("string").describe("clip to fetch again"),
 	"after?": type("string").describe("cursor for older clips"),
 });
-type GenerateSoundParams = typeof generateSoundSchema.infer;
+export type GenerateSoundParams = typeof generateSoundSchema.infer;
 
 export interface GenerateSoundDetails {
 	op: GenerateSoundParams["op"];
@@ -116,6 +113,29 @@ async function resolveSoundModel(ctx: CustomToolContext, signal: AbortSignal | u
 	);
 }
 
+/** Absolute paths the call reads or writes, so restricted folders cover them wherever the session runs. */
+function touchedPaths(args: unknown, cwd: string): string[] {
+	if (!isRecord(args)) return [];
+	return [args.output_path, args.extend_path].flatMap(value => {
+		if (typeof value !== "string" || !value) return [];
+		try {
+			return [resolveToCwd(value, cwd)];
+		} catch {
+			// An internal URL names no local folder.
+			return [];
+		}
+	});
+}
+
+async function statIfExists(filePath: string) {
+	try {
+		return await fs.stat(filePath);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+}
+
 /** Resolve and check the destination before anything is generated, so a bad path never costs a generation. */
 async function prepareWavPath(outputPath: string, cwd: string): Promise<string> {
 	if (!outputPath.toLowerCase().endsWith(".wav")) {
@@ -123,47 +143,43 @@ async function prepareWavPath(outputPath: string, cwd: string): Promise<string> 
 	}
 	const resolved = resolveToCwd(outputPath, cwd);
 	assertNotHeldOpen(resolved);
-	const targetStat = await fs.stat(resolved).catch(error => {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	});
-	if (targetStat?.isDirectory()) throw new ToolError(`output_path is a directory: ${outputPath}`);
+	if ((await statIfExists(resolved))?.isDirectory()) throw new ToolError(`output_path is a directory: ${outputPath}`);
 	const parent = path.dirname(resolved);
 	await fs.mkdir(parent, { recursive: true });
 	await fs.access(parent, fs.constants.W_OK);
 	return resolved;
 }
 
-/** Publish a WAV through a temp sibling so a failed in-place extend leaves the earlier clip intact. */
-async function writeBytesAtomically(filePath: string, bytes: Uint8Array): Promise<void> {
-	const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-	try {
-		await Bun.write(tempPath, bytes);
-		await replaceFileAtomically(tempPath, filePath);
-	} catch (error) {
-		await fs.rm(tempPath, { force: true }).catch(() => {});
-		throw error;
-	}
+/** Replace the file in one step, keeping an earlier file's permissions, or the file itself if the call is aborted. */
+async function writeWav(filePath: string, bytes: Uint8Array, signal: AbortSignal | undefined): Promise<void> {
+	const existing = await statIfExists(filePath);
+	const mode = existing ? existing.mode & 0o777 : 0o666 & ~process.umask();
+	await writeBytesAtomically(filePath, bytes, mode, signal);
 }
 
-async function loadExtendedClip(source: string, cwd: string): Promise<{ audio: Uint8Array; taskId: string }> {
-	if (!source.trim()) throw new ToolError("extend must be a path to a WAV written by generate_sound.");
-	let audio: Uint8Array;
+function samplesDigest(parts: readonly Pcm16Wav[]): string {
+	const hasher = new Bun.CryptoHasher("sha256");
+	for (const { samples } of parts) hasher.update(samples);
+	return hasher.digest("hex").slice(0, 16);
+}
+
+async function loadExtendedClip(source: string, cwd: string): Promise<{ clip: Pcm16Wav; taskId: string }> {
+	const resolved = await resolveReadPath(source, cwd);
+	const stat = await statIfExists(resolved);
+	if (!stat) throw new ToolError(`Clip to extend not found: ${source}`);
+	if (!stat.isFile()) throw new ToolError(`extend_path is not a file: ${source}`);
+	let clip: Pcm16Wav;
 	try {
-		audio = await Bun.file(await resolveReadPath(source, cwd)).bytes();
+		clip = readPcm16Wav(await Bun.file(resolved).bytes());
 	} catch (error) {
-		if (isEnoent(error)) throw new ToolError(`Clip to extend not found: ${source}`);
-		throw error;
+		throw new ToolError(`Cannot extend ${source}: ${toError(error).message}`);
 	}
-	const comment = readWavComment(audio);
-	if (!comment?.startsWith(TASK_COMMENT_PREFIX)) {
-		throw new ToolError(`Only a WAV written by generate_sound can be extended: ${source}`);
+	const [, taskId, digest] = CLIP_COMMENT.exec(clip.comment ?? "") ?? [];
+	// The service continues its own copy, so an edited file would not match the audio that follows it.
+	if (!taskId || digest !== samplesDigest([clip])) {
+		throw new ToolError(`Only an unmodified WAV written by generate_sound can be extended: ${source}`);
 	}
-	const info = readPcm16WavInfo(audio);
-	if (!info || info.sampleRate !== SOUND_SAMPLE_RATE || info.channels !== SOUND_CHANNELS) {
-		throw new ToolError(`Only an unmodified 48 kHz stereo 16-bit WAV from generate_sound can be extended: ${source}`);
-	}
-	return { audio, taskId: comment.slice(TASK_COMMENT_PREFIX.length) };
+	return { clip, taskId };
 }
 
 function validateTimedRows(name: string, rows: readonly { start?: number; end?: number }[] | undefined): void {
@@ -179,9 +195,19 @@ function validateTimedRows(name: string, rows: readonly { start?: number; end?: 
 	}
 }
 
+function validatePhases(name: string, phases: readonly { until: number }[], steps: number | undefined): void {
+	if (steps === undefined) throw new ToolError(`${name} phases need sampling.steps.`);
+	let last = 0;
+	for (const { until } of phases) {
+		if (until <= last) throw new ToolError(`${name} phases must have increasing until values.`);
+		last = until;
+	}
+	if (last !== steps) throw new ToolError(`The last ${name} phase must end at sampling.steps (${steps}).`);
+}
+
 function validateGenerateParams(params: GenerateSoundParams): void {
-	if (params.extend !== undefined && params.voice_id !== undefined) {
-		throw new ToolError("Set extend or voice_id, not both: an extension keeps the clip's voice.");
+	if (params.extend_path !== undefined && params.voice_id !== undefined) {
+		throw new ToolError("Set extend_path or voice_id, not both: an extension keeps the clip's voice.");
 	}
 	if (params.voice_id !== undefined && !params.voice_id.trim()) {
 		throw new ToolError("voice_id cannot be empty.");
@@ -202,14 +228,16 @@ function validateGenerateParams(params: GenerateSoundParams): void {
 		throw new ToolError("Omit transcript_mode when transcript is not set.");
 	}
 	if (params.sampling) {
-		const { guidance, transcript } = params.sampling;
-		if (Array.isArray(guidance) && guidance.length === 0) {
-			throw new ToolError("sampling.guidance cannot be an empty array.");
-		}
-		if (transcript && transcript.length === 0) {
-			throw new ToolError("sampling.transcript cannot be an empty array.");
-		}
+		const { steps, guidance, transcript } = params.sampling;
+		if (Array.isArray(guidance)) validatePhases("sampling.guidance", guidance, steps);
+		if (transcript) validatePhases("sampling.transcript", transcript, steps);
 	}
+}
+
+/** Say how to find out what happened before the model pays for, or permanently saves, the same thing twice. */
+function rethrowWithHint(error: unknown, hint: string): never {
+	if (error instanceof SoundLostReplyError) throw new ToolError(`${error.message}. ${hint}`);
+	throw error;
 }
 
 function oneLine(text: string): string {
@@ -234,177 +262,180 @@ function searchVoices(voices: SoundVoice[], query: string | undefined): SoundVoi
 		.map(match => match.voice);
 }
 
-export const generateSoundTool: CustomTool<typeof generateSoundSchema, GenerateSoundDetails> = {
-	name: "generate_sound",
-	label: "Generate Sound",
-	strict: false,
-	approval: args => {
-		if (!args || typeof args !== "object") return "write";
-		const { op, output_path } = args as Partial<GenerateSoundParams>;
-		if (op === "create_voice") return { tier: "write", override: true, reason: "A saved voice cannot be deleted." };
-		return op !== "generate" && !output_path ? "read" : "write";
-	},
-	description: prompt.render(generateSoundDescription),
-	parameters: generateSoundSchema,
-	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
-		return untilAborted(signal, async (): Promise<AgentToolResult<GenerateSoundDetails, GenerateSoundParams>> => {
-			const cwd = ctx.sessionManager.getCwd();
-			// Serialize behind earlier file writes in the same batch so an extend sees a clip just written.
-			if (params.extend !== undefined || params.output_path !== undefined) {
-				const earlier = earlierCalls(ctx, signal, OBSERVED_BY.write);
-				if (earlier) await earlier;
+/** The `generate_sound` tool for a session whose working directory is `getCwd()`. */
+export function createGenerateSoundTool(
+	getCwd: () => string,
+): CustomTool<typeof generateSoundSchema, GenerateSoundDetails> {
+	return {
+		name: "generate_sound",
+		label: "Generate Sound",
+		strict: false,
+		approval: args => {
+			const { op, output_path }: Record<string, unknown> = isRecord(args) ? args : {};
+			if (op === "create_voice") {
+				// The explicit policy makes even yolo mode ask.
+				return { tier: "write", override: true, policy: "prompt", reason: "A saved voice cannot be deleted." };
 			}
-			const requestSignal = ptree.combineSignals(signal, SOUND_TIMEOUT_MS);
-			const connect = async (timeoutSignal: AbortSignal | undefined = requestSignal) => {
-				const model = await resolveSoundModel(ctx, timeoutSignal);
-				const client = createSoundClient(model, {
-					apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
-					fetch: ctx.fetch,
-					signal: timeoutSignal,
-				});
-				return { client, label: `${model.provider}/${model.id}` };
-			};
-			const reply = (
-				model: string,
-				text: string,
-				details?: Omit<GenerateSoundDetails, "op" | "model">,
-			): AgentToolResult<GenerateSoundDetails, GenerateSoundParams> => ({
-				content: [{ type: "text", text }],
-				details: { op: params.op, model, ...details },
-			});
-			const save = async (model: string, filePath: string, clip: SoundClip, previous?: Uint8Array) => {
-				const { audio, taskId } = clip;
-				if (!audio) {
-					const lines = [clip.note ?? "The clip is not ready yet."];
-					if (taskId) lines.push(`Task ID: ${taskId}`);
-					if (previous) {
-						lines.push(
-							`Pass extend="${params.extend}" with op="result" to join it onto the earlier clip instead of overwriting it.`,
-						);
-					}
-					return reply(model, lines.join("\n"), { ...(taskId && { taskId }) });
-				}
-				let wav: Uint8Array;
-				let seconds: number;
-				try {
-					({ wav, seconds } = joinWav(
-						previous ? [previous, audio] : [audio],
-						taskId && `${TASK_COMMENT_PREFIX}${taskId}`,
-					));
-					await writeBytesAtomically(filePath, wav);
-				} catch (error) {
-					const detail = error instanceof Error ? error.message : String(error);
-					const recovery = taskId
-						? ` The clip was still made (Task ID: ${taskId}): recover it with op="result"${previous ? ` and extend="${params.extend}"` : ""}; do not generate again.`
-						: "";
-					throw new ToolError(`Could not save the clip (${detail}).${recovery}`);
-				}
-				const shown = formatPathRelativeToCwd(filePath, cwd);
-				const meta = taskId ? `model=${model}, task_id=${taskId}` : `model=${model}`;
-				const contents = previous ? ", the earlier clip followed by its extension" : "";
-				const lines = [`Saved ${seconds.toFixed(1)} s of audio to ${shown}${contents} (${meta}).`];
-				const note = previous ? clip.note?.replace(EXTENSION_ONLY_NOTE, "").trim() : clip.note;
-				if (note) lines.push(note);
-				return reply(model, lines.join("\n"), {
-					path: filePath,
-					bytes: wav.length,
-					seconds,
-					...(taskId && { taskId }),
-				});
-			};
+			return (op === "voices" || op === "result") && !output_path ? "read" : "write";
+		},
+		approvalRestrictionPaths: args => touchedPaths(args, getCwd()),
+		description: prompt.render(generateSoundDescription),
+		parameters: generateSoundSchema,
+		async execute(_toolCallId, params, _onUpdate, ctx, signal) {
+			return untilAborted(signal, () => runSound(params, ctx, signal));
+		},
+	};
+}
 
-			if (params.op === "voices") {
-				if (params.voice_id !== undefined) {
-					const voiceId = required(params, "voice_id");
-					const filePath = params.output_path ? await prepareWavPath(params.output_path, cwd) : undefined;
-					const { client, label } = await connect();
-					if (!filePath) {
-						const { id, description } = await client.voice(voiceId);
-						return reply(label, `${id}: ${oneLine(description)}`, { voiceId: id });
-					}
-					const audio = await client.previewVoice(voiceId);
-					await writeBytesAtomically(filePath, audio);
-					return reply(label, `Saved the preview of ${voiceId} to ${formatPathRelativeToCwd(filePath, cwd)}.`, {
-						path: filePath,
-						bytes: audio.length,
-						voiceId,
-					});
-				}
-				const { client, label } = await connect();
-				const all = await client.voices();
-				const scoped =
-					params.source === "saved"
-						? all.filter(voice => voice.saved)
-						: params.source === "catalog"
-							? all.filter(voice => !voice.saved)
-							: all;
-				const matches = searchVoices(scoped, params.query);
-				const shown = matches.slice(0, params.limit ?? DEFAULT_VOICE_RESULTS);
-				const rows = shown.map(
-					voice => `${voice.id}${voice.saved ? " (saved)" : ""}: ${oneLine(voice.description)}`,
-				);
-				return reply(label, [`${shown.length} of ${matches.length} matching voices:`, ...rows].join("\n"));
-			}
-
-			if (params.op === "create_voice") {
-				const description = required(params, "description");
-				const script = required(params, "script");
-				const { client, label } = await connect();
-				const voiceId = await client.createVoice(description, script);
-				return reply(label, `Saved the voice as ${voiceId}. Speak with it through voice_id.`, { voiceId });
-			}
-
-			if (params.op === "result") {
-				if (params.task_id === undefined) {
-					if (params.after !== undefined && !params.after.trim()) {
-						throw new ToolError("after cannot be empty.");
-					}
-					const { client, label } = await connect();
-					const { entries, next } = await client.history(params.after);
-					const rows = entries.map(entry => `${entry.taskId} ${entry.createdAt}: ${oneLine(entry.prompt)}`);
-					if (next) rows.push(`Older clips: after="${next}"`);
-					return reply(label, rows.length > 0 ? rows.join("\n") : "No clips.");
-				}
-				const taskId = required(params, "task_id");
-				const filePath = await prepareWavPath(required(params, "output_path"), cwd);
-				const previous = params.extend !== undefined ? await loadExtendedClip(params.extend, cwd) : undefined;
-				const { client, label } = await connect();
-				return save(label, filePath, await client.clip(taskId), previous?.audio);
-			}
-
-			const description = required(params, "description");
-			const seconds = required(params, "seconds");
-			validateGenerateParams(params);
-			const filePath = await prepareWavPath(required(params, "output_path"), cwd);
-			const previous = params.extend !== undefined ? await loadExtendedClip(params.extend, cwd) : undefined;
-			const { client, label } = await connect();
-			let clip: SoundClip;
-			try {
-				clip = await client.generate({
-					description,
-					seconds,
-					genres: params.genres,
-					instruments: params.instruments,
-					keywords: params.keywords,
-					language: params.language,
-					sections: params.sections,
-					transcript: params.transcript,
-					transcriptMode: params.transcript_mode,
-					seed: params.seed,
-					sampling: params.sampling,
-					voiceId: params.voice_id,
-					continueTaskId: previous?.taskId,
-					retryTaskId: params.retry_task_id,
-				});
-			} catch (error) {
-				if (requestSignal?.aborted && !signal?.aborted) {
-					throw new ToolError(
-						'Timed out after 5 minutes waiting for OpenAI Sound. The service may still finish the clip: check op="result" without task_id before generating again.',
-					);
-				}
-				throw error;
-			}
-			return save(label, filePath, clip, previous?.audio);
+async function runSound(
+	params: GenerateSoundParams,
+	ctx: CustomToolContext,
+	signal: AbortSignal | undefined,
+): Promise<AgentToolResult<GenerateSoundDetails, GenerateSoundParams>> {
+	const cwd = ctx.sessionManager.getCwd();
+	// Let the batch's earlier calls finish, so extend_path sees a clip one of them writes.
+	if (params.extend_path !== undefined || params.output_path !== undefined) {
+		await earlierCalls(ctx, signal, OBSERVED_BY.write);
+	}
+	const connect = async () => {
+		const model = await resolveSoundModel(ctx, signal);
+		const client = createSoundClient(model, {
+			apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
+			fetch: ctx.fetch,
+			signal,
 		});
-	},
-};
+		return { client, label: `${model.provider}/${model.id}` };
+	};
+	const reply = (
+		model: string,
+		text: string,
+		details?: Omit<GenerateSoundDetails, "op" | "model">,
+	): AgentToolResult<GenerateSoundDetails, GenerateSoundParams> => ({
+		content: [{ type: "text", text }],
+		details: { op: params.op, model, ...details },
+	});
+	const save = async (model: string, filePath: string, clip: SoundClip, previous?: Pcm16Wav) => {
+		const { audio, taskId } = clip;
+		if (!audio) {
+			const lines = [clip.note ?? "The clip is not ready yet."];
+			if (taskId) lines.push(`Task ID: ${taskId}`);
+			if (previous) {
+				lines.push(
+					`Pass extend_path="${params.extend_path}" with op="result" to join it onto the earlier clip instead of overwriting it.`,
+				);
+			}
+			return reply(model, lines.join("\n"), { ...(taskId && { taskId }) });
+		}
+		let wav: Uint8Array;
+		let seconds: number;
+		try {
+			const added = readPcm16Wav(audio);
+			const parts: [Pcm16Wav, ...Pcm16Wav[]] = previous ? [previous, added] : [added];
+			({ wav, seconds } = joinWav(parts, taskId && `omp generate_sound ${taskId} ${samplesDigest(parts)}`));
+			await writeWav(filePath, wav, signal);
+		} catch (error) {
+			const recovery = taskId
+				? ` The clip was still made (Task ID: ${taskId}): recover it with op="result"${previous ? ` and extend_path="${params.extend_path}"` : ""}; do not generate again.`
+				: "";
+			throw new ToolError(`Could not save the clip (${toError(error).message}).${recovery}`);
+		}
+		const shown = formatPathRelativeToCwd(filePath, cwd);
+		const meta = taskId ? `model=${model}, task_id=${taskId}` : `model=${model}`;
+		const contents = previous ? ", the earlier clip followed by its extension" : "";
+		const lines = [`Saved ${seconds.toFixed(1)} s of audio to ${shown}${contents} (${meta}).`];
+		const note = previous ? clip.note?.replace(EXTENSION_ONLY_NOTE, "").trim() : clip.note;
+		if (note) lines.push(note);
+		return reply(model, lines.join("\n"), {
+			path: filePath,
+			bytes: wav.length,
+			seconds,
+			...(taskId && { taskId }),
+		});
+	};
+
+	if (params.op === "voices") {
+		if (params.voice_id !== undefined) {
+			const voiceId = required(params, "voice_id");
+			const filePath = params.output_path ? await prepareWavPath(params.output_path, cwd) : undefined;
+			const { client, label } = await connect();
+			if (!filePath) {
+				const { id, description } = await client.voice(voiceId);
+				return reply(label, `${id}: ${oneLine(description)}`, { voiceId: id });
+			}
+			const audio = await client.previewVoice(voiceId);
+			await writeWav(filePath, audio, signal);
+			return reply(label, `Saved the preview of ${voiceId} to ${formatPathRelativeToCwd(filePath, cwd)}.`, {
+				path: filePath,
+				bytes: audio.length,
+				voiceId,
+			});
+		}
+		const { client, label } = await connect();
+		const matches = searchVoices(await client.voices(params.source), params.query);
+		const shown = matches.slice(0, params.limit ?? DEFAULT_VOICE_RESULTS);
+		const rows = shown.map(voice => `${voice.id}${voice.saved ? " (saved)" : ""}: ${oneLine(voice.description)}`);
+		return reply(label, [`${shown.length} of ${matches.length} matching voices:`, ...rows].join("\n"));
+	}
+
+	if (params.op === "create_voice") {
+		const description = required(params, "description");
+		const script = required(params, "script");
+		const { client, label } = await connect();
+		const voiceId = await client
+			.createVoice(description, script)
+			.catch(error =>
+				rethrowWithHint(error, 'The voice may still have been saved: check op="voices" before creating it again.'),
+			);
+		return reply(label, `Saved the voice as ${voiceId}. Speak with it through voice_id.`, { voiceId });
+	}
+
+	if (params.op === "result") {
+		if (params.task_id === undefined) {
+			if (params.after !== undefined && !params.after.trim()) {
+				throw new ToolError("after cannot be empty.");
+			}
+			const { client, label } = await connect();
+			const { entries, next } = await client.history(params.after);
+			const rows = entries.map(entry => `${entry.taskId} ${entry.createdAt}: ${oneLine(entry.prompt)}`);
+			if (next) rows.push(`Older clips: after="${next}"`);
+			return reply(label, rows.length > 0 ? rows.join("\n") : "No clips.");
+		}
+		const taskId = required(params, "task_id");
+		const filePath = await prepareWavPath(required(params, "output_path"), cwd);
+		const previous = params.extend_path !== undefined ? await loadExtendedClip(params.extend_path, cwd) : undefined;
+		if (previous?.taskId === taskId) throw new ToolError(`${params.extend_path} already ends with this clip.`);
+		const { client, label } = await connect();
+		return save(label, filePath, await client.clip(taskId), previous?.clip);
+	}
+
+	const description = required(params, "description");
+	const seconds = required(params, "seconds");
+	validateGenerateParams(params);
+	const filePath = await prepareWavPath(required(params, "output_path"), cwd);
+	const previous = params.extend_path !== undefined ? await loadExtendedClip(params.extend_path, cwd) : undefined;
+	const { client, label } = await connect();
+	const clip = await client
+		.generate({
+			description,
+			seconds,
+			genres: params.genres,
+			instruments: params.instruments,
+			keywords: params.keywords,
+			language: params.language,
+			sections: params.sections,
+			transcript: params.transcript,
+			transcriptMode: params.transcript_mode,
+			seed: params.seed,
+			sampling: params.sampling,
+			voiceId: params.voice_id,
+			continueTaskId: previous?.taskId,
+			retryTaskId: params.retry_task_id,
+		})
+		.catch(error =>
+			rethrowWithHint(
+				error,
+				'The service may still make the clip: check op="result" without task_id before generating again.',
+			),
+		);
+	return save(label, filePath, clip, previous?.clip);
+}

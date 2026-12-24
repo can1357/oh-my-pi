@@ -81,6 +81,7 @@ export interface SoundHistoryPage {
 export interface SoundOptions {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
+	/** Cancels the work. Time limits on requests and downloads are the client's own. */
 	signal?: AbortSignal;
 }
 
@@ -89,8 +90,8 @@ export interface SoundClient {
 	generate(request: SoundRequest): Promise<SoundClip>;
 	/** Fetch a task again, with fresh audio once it is complete. */
 	clip(taskId: string): Promise<SoundClip>;
-	/** Every voice the account can use, its saved voices first. */
-	voices(): Promise<SoundVoice[]>;
+	/** Voices the account can use, its saved voices first, or only those from one source. */
+	voices(source?: "saved" | "catalog"): Promise<SoundVoice[]>;
 	voice(voiceId: string): Promise<SoundVoice>;
 	/** WAV bytes of a catalog voice's audition recording. Saved voices have none. */
 	previewVoice(voiceId: string): Promise<Uint8Array>;

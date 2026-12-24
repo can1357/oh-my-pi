@@ -15,7 +15,7 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 		<>
 			{op && op !== "generate" && <Badge>{op}</Badge>} {subject && <span>{truncate(normalizeWs(subject), 80)}</span>}{" "}
 			{seconds !== null && <Badge>{seconds} s</Badge>}
-			{str(args.extend) && <Badge tone="accent">extend</Badge>}
+			{str(args.extend_path) && <Badge tone="accent">extend</Badge>}
 		</>
 	);
 }
@@ -56,7 +56,7 @@ function Timeline({ rows, label, field }: { rows: unknown; label: string; field:
 }
 
 function Body({ args, result }: ToolRenderProps): ReactNode {
-	const extended = str(args.extend);
+	const extended = str(args.extend_path);
 	return (
 		<>
 			<KvGrid>

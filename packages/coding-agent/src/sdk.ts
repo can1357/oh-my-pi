@@ -422,7 +422,7 @@ import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
 import { isIrcEnabled } from "./irc/messaging";
-import { generateSoundTool } from "./tools/generate-sound";
+import { createGenerateSoundTool } from "./tools/generate-sound";
 import { imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
@@ -1627,6 +1627,7 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 			typeof tool.approvalCacheTargets === "function"
 				? tool.approvalCacheTargets.bind(tool)
 				: tool.approvalCacheTargets,
+		approvalRestrictionPaths: tool.approvalRestrictionPaths?.bind(tool),
 		// Preserved through RegisteredToolAdapter so MCP-backed tools' explicit
 		// `strict: false` (#4336/#4340) survives the custom-tool → definition bridge.
 		strict: tool.strict,
@@ -4608,7 +4609,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			const soundRequested = !options.toolNames || options.toolNames.includes("generate_sound");
 			if (cfgGenerateSoundEnabled.get(settings) && soundRequested) {
-				wanted.push(generateSoundTool as unknown as CustomTool);
+				wanted.push(createGenerateSoundTool(() => sessionManager.getCwd()));
 			}
 			if (cfgSpeechgenEnabled.get(settings)) wanted.push(ttsTool as unknown as CustomTool);
 			const wantedNames = new Set(wanted.map(tool => tool.name));
