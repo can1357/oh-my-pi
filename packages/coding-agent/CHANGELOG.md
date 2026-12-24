@@ -4,7 +4,7 @@
 
 ### Added
 
-- Editors with YAML schema support now complete, document and check `config.yml`. New files link the schema automatically; add the `# yaml-language-server` line from the settings docs to an existing one.
+- Editors with YAML schema support now complete, document and check `config.yml`. New files link the schema automatically; add the `# yaml-language-server` line from the settings docs to an existing one ([#24217](https://github.com/can1357/oh-my-pi/pull/24217) by [@FNDEVVE](https://github.com/FNDEVVE)).
 
 ## [19.8.14] - 2026-12-24
 
