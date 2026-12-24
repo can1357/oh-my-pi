@@ -24,7 +24,7 @@ import type { ShellFileChange } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, parseJsonlLenient, withFileLock } from "@oh-my-pi/pi-utils";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
 import { changedRegionsWithin, fromLines, toLines } from "./attribution";
-import { readJournalLines } from "./journal-file";
+import { readArchiveId, readJournalLines } from "./journal-file";
 
 /** Larger snapshots are not stored; their record leaves the path without replayable history. */
 const MAX_SNAPSHOT_CHARS = 8 * 1024 * 1024;
@@ -177,8 +177,8 @@ export class ChangeJournal {
 	#queue: Promise<void> = Promise.resolve();
 	#dirReady = false;
 	#storedBlobs = new Set<string>();
-	/** The plain journal file after the last sync or append in this instance; `undefined` when there was none. */
-	#journalStat: Stats | undefined;
+	/** The journal after the last sync or append in this instance; `undefined` when there was no plain file. */
+	#seen: { archiveId: string; size: number; ino: number } | undefined;
 	/**
 	 * Content the latest record of each path left (`null`: absent), least recently written first.
 	 * The next write of a path is stored as changes against it; a path without one stores a `base`.
@@ -308,9 +308,12 @@ export class ChangeJournal {
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
 		}
-		const seen = this.#journalStat;
-		// Compression can replace the file with one of the same size, or in the same inode.
-		if (stat && seen && stat.size === seen.size && stat.mtimeMs === seen.mtimeMs && stat.ino === seen.ino) return;
+		// The plain file's stats cannot tell a new file from the one it replaced: size, inode and mtime can all
+		// repeat. Only compression removes the file, and it publishes an archive with a new id first; under
+		// one id the file only grows. The inode shows an `omp mv` that rewrote paths without changing the size.
+		const archiveId = await readArchiveId(this.dir);
+		const seen = this.#seen;
+		if (stat && seen && archiveId === seen.archiveId && stat.size === seen.size && stat.ino === seen.ino) return;
 		// Another writer or a compression may have changed any path, so no tip can be trusted.
 		this.#tips.clear();
 		this.#tipChars = 0;
@@ -321,7 +324,7 @@ export class ChangeJournal {
 			const last = (await this.snapshots(records))?.at(-1);
 			if (last) this.#setTip(file, last.after);
 		}
-		this.#journalStat = stat;
+		this.#seen = stat && { archiveId, size: stat.size, ino: stat.ino };
 	}
 
 	#enqueue(task: () => Promise<void>): void {
@@ -334,7 +337,9 @@ export class ChangeJournal {
 		await this.#ensureDir();
 		const journal = path.join(this.dir, CHANGE_JOURNAL_FILE);
 		await fs.appendFile(journal, `${JSON.stringify(record)}\n`);
-		this.#journalStat = await fs.stat(journal);
+		const { size, ino } = await fs.stat(journal);
+		// The lock kept compression out since the sync before this append.
+		this.#seen = { archiveId: this.#seen?.archiveId ?? (await readArchiveId(this.dir)), size, ino };
 	}
 
 	async #ensureDir(): Promise<void> {

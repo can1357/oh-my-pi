@@ -16,12 +16,32 @@ import { replaceFileAtomically } from "../../utils/atomic-file";
 import { syncDirectory } from "../../utils/sync-directory";
 
 const ZSTD_LEVEL = 3;
+const SKIPPABLE_FRAME_MAGIC = 0x184d2a50;
+const ARCHIVE_ID_BYTES = 16;
 const NEWLINE = 0x0a;
 const EMPTY = Buffer.alloc(0);
 
-/** Compress journal lines the way the archive stores them. */
-export function packJournal(lines: string | Buffer): Promise<Buffer> {
-	return Bun.zstdCompress(lines, { level: ZSTD_LEVEL });
+/**
+ * Compress journal lines the way the archive stores them: a zstd frame, then a skippable frame, which
+ * decoders ignore, holding a random id that is new for every archive written.
+ */
+export async function packJournal(lines: string | Buffer): Promise<Buffer> {
+	const id = Buffer.allocUnsafe(8 + ARCHIVE_ID_BYTES);
+	id.writeUInt32LE(SKIPPABLE_FRAME_MAGIC, 0);
+	id.writeUInt32LE(ARCHIVE_ID_BYTES, 4);
+	crypto.getRandomValues(id.subarray(8));
+	return Buffer.concat([await Bun.zstdCompress(lines, { level: ZSTD_LEVEL }), id]);
+}
+
+/** Id of the archive in the artifacts folder `dir`; empty when there is none. Reads only the id. */
+export async function readArchiveId(dir: string): Promise<string> {
+	try {
+		const id = await Bun.file(path.join(dir, CHANGE_JOURNAL_ARCHIVE_FILE)).slice(-ARCHIVE_ID_BYTES).bytes();
+		return id.toHex();
+	} catch (error) {
+		if (isEnoent(error)) return "";
+		throw error;
+	}
 }
 
 /** Journal lines of the archive at `file`; empty when there is none. */

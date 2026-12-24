@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { statSync } from "node:fs";
+import { type Stats, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
-import { compressJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal-file";
+import { compressJournal, readArchiveId } from "@oh-my-pi/pi-coding-agent/commit/selective/journal-file";
 import {
 	CHANGE_JOURNAL_ARCHIVE_FILE,
 	CHANGE_JOURNAL_FILE,
@@ -165,13 +165,13 @@ describe("compressed change journal", () => {
 		};
 
 		/** Main writes A and B, the worker B, `between` runs, then main writes A and B; returns what B replays. */
-		async function replayB(between: (dir: string, worker: ChangeJournal, seen: number) => Promise<void>) {
+		async function replayB(between: (dir: string, worker: ChangeJournal, seen: Stats) => Promise<void>) {
 			const dir = await artifactsDir();
 			const main = new ChangeJournal(dir);
 			const worker = new ChangeJournal(dir);
 			await write(main, A, "s\n", "a\n");
 			await write(main, B, "s\n", "b\n");
-			const seen = (await fs.stat(path.join(dir, CHANGE_JOURNAL_FILE))).size;
+			const seen = await fs.stat(path.join(dir, CHANGE_JOURNAL_FILE));
 			await write(worker, B, "b\n", "b\nx\n");
 			await between(dir, worker, seen);
 			await write(main, A, "a\n", "a\ny\n");
@@ -198,17 +198,30 @@ describe("compressed change journal", () => {
 			expect(replayed).toEqual(everyWrite);
 		});
 
-		it("replays that path when the new journal has the size of the one it last saw", async () => {
-			const replayed = await replayB(async (dir, worker, seen) => {
-				const probe = await artifactsDir();
-				await write(new ChangeJournal(probe), C, "s\n", "c\n");
-				const padding = seen - (await fs.stat(path.join(probe, CHANGE_JOURNAL_FILE))).size;
-				await compressJournal(dir, 0o600, unchanged);
-				await write(worker, C + "c".repeat(padding), "s\n", "c\n");
-				expect((await fs.stat(path.join(dir, CHANGE_JOURNAL_FILE))).size).toBe(seen);
-			});
-			expect(replayed).toEqual(everyWrite);
-		});
+		it.each([1, 2])(
+			"replays that path when, after %i compressions, the new journal has the size, inode and mtime it last saw",
+			async compressions => {
+				const replayed = await replayB(async (dir, worker, seen) => {
+					const plain = path.join(dir, CHANGE_JOURNAL_FILE);
+					// A second link keeps the inode, so the new journal can be put back into it on any filesystem.
+					const kept = path.join(dir, "kept");
+					await fs.link(plain, kept);
+					const probe = await artifactsDir();
+					await write(new ChangeJournal(probe), C, "s\n", "c\n");
+					const padding = seen.size - (await fs.stat(path.join(probe, CHANGE_JOURNAL_FILE))).size;
+					for (let round = 0; round < compressions; round++) {
+						await compressJournal(dir, 0o600, unchanged);
+						await write(worker, C + String(round).repeat(padding), "s\n", "c\n");
+					}
+					await fs.writeFile(kept, await fs.readFile(plain));
+					await fs.rename(kept, plain);
+					await fs.utimes(plain, seen.mtimeMs / 1000, seen.mtimeMs / 1000);
+					const { size, ino, mtimeMs } = await fs.stat(plain);
+					expect({ size, ino, mtimeMs }).toEqual({ size: seen.size, ino: seen.ino, mtimeMs: seen.mtimeMs });
+				});
+				expect(replayed).toEqual(everyWrite);
+			},
+		);
 	});
 
 	it("stores one base per path while a single writer alternates between paths", async () => {
@@ -240,6 +253,20 @@ describe("compressed change journal", () => {
 		await compressJournal(dir, 0o600, unchanged);
 		await Bun.write(plain, early);
 		expect(await journal.read()).toEqual(all);
+	});
+
+	it("gives every archive a new id that zstd decoders skip", async () => {
+		const { dir, plain, archive } = await twoWrites();
+		const text = await Bun.file(plain).text();
+		expect(await readArchiveId(dir)).toBe("");
+		const ids = new Set<string>();
+		for (let round = 0; round < 3; round++) {
+			await Bun.write(plain, text);
+			await compressJournal(dir, 0o600, unchanged);
+			ids.add(await readArchiveId(dir));
+			expect((await Bun.zstdDecompress(await Bun.file(archive).bytes())).toString()).toBe(text);
+		}
+		expect(ids.size).toBe(3);
 	});
 
 	it("fails instead of dropping history, and keeps both files, when the archive is damaged", async () => {
