@@ -9,9 +9,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 
 use crate::{
-	diff_string::{
-		BlockContextSource, CompactDiffOptions, build_compact_diff_preview, generate_diff_string,
-	},
+	diff_string::{BlockContextSource, CompactDiffOptions, LineDiff, build_compact_diff_preview},
 	engine::{
 		EditMode, FileOp, FileOpIntent, HeaderKind, Location, ModeEngine, PreviewFile, Resolved,
 		StagedFile,
@@ -399,26 +397,40 @@ impl Session {
 					if let Some(dest) = &dest_canonical {
 						self.store.relocate(&canonical, dest);
 					}
-					if file.record_snapshot {
-						let recorded = recorded_view(&file, &response.written);
-						if recorded != file.after {
-							// The host reformatted the write (LSP format-on-write,
-							// editor format-on-save): render the result from what
-							// landed so the rows match the tag minted below.
-							if dest_canonical.is_none() {
-								file.warnings.push(write_drift_warning(&file.display));
-							}
-							let diff =
-								generate_diff_string(&file.before, &recorded, None, &BlockContextSource {
-									path:      Some(&file.display),
-									lang:      None,
-									streaming: false,
-								});
-							file.diff = diff.diff;
-							file.preview_diff = None;
-							file.first_changed_line = diff.first_changed_line;
-							file.after = recorded;
+					let recorded = recorded_view(&file, &response.written);
+					if recorded != file.after {
+						// The host reformatted the write (LSP format-on-write,
+						// editor format-on-save): render the result from what
+						// landed so the rows match the file on disk (and the tag
+						// minted below when a snapshot is recorded).
+						if dest_canonical.is_none() {
+							file
+								.warnings
+								.push(write_drift_warning(&file.display, file.header == HeaderKind::Path));
 						}
+						let source = BlockContextSource {
+							path:      Some(file.display.as_str()),
+							lang:      None,
+							streaming: false,
+						};
+						// One Myers run over the same line tokens; modes that
+						// distinguish a unified `diff` from a numbered
+						// `preview_diff` (patch, apply_patch) keep both, the
+						// rest collapse to the numbered rendering.
+						let line_diff = LineDiff::new(&file.before, &recorded);
+						if file.preview_diff.is_some() {
+							let unified = line_diff.unified(None, &source);
+							file.diff = unified.diff;
+							file.preview_diff = Some(line_diff.numbered(None, &source).diff);
+							file.first_changed_line = unified.first_changed_line;
+						} else {
+							let diff = line_diff.numbered(None, &source);
+							file.diff = diff.diff;
+							file.first_changed_line = diff.first_changed_line;
+						}
+						file.after = recorded;
+					}
+					if file.record_snapshot {
 						let key = dest_canonical.unwrap_or_else(|| canonical.clone());
 						tag = Some(if track_provenance {
 							self.store.record_edit(&key, &file.before, &file.after)
@@ -596,13 +608,21 @@ pub fn source_parses(code: &str, path: &str) -> bool {
 }
 
 /// The persisted bytes differ from what was sent (LSP format-on-write or an
-/// editor's format-on-save); the result rows and tag reflect the real file.
-pub fn write_drift_warning(path: &str) -> String {
-	format!(
-		"{path}: the file on disk after this write differs from what was sent — it was reformatted \
-		 on write (LSP format-on-write, or the client editor's format-on-save). The lines and tag \
-		 above reflect the file as written; anchor further edits on them."
-	)
+/// editor's format-on-save); the result rows reflect the real file.
+pub fn write_drift_warning(path: &str, path_header: bool) -> String {
+	if path_header {
+		format!(
+			"{path}: the file on disk after this write differs from what was sent — it was \
+			 reformatted on write (LSP format-on-write, or the client editor's format-on-save). The \
+			 lines above reflect the file as written; anchor further edits on them."
+		)
+	} else {
+		format!(
+			"{path}: the file on disk after this write differs from what was sent — it was \
+			 reformatted on write (LSP format-on-write, or the client editor's format-on-save). The \
+			 lines and tag above reflect the file as written; anchor further edits on them."
+		)
+	}
 }
 
 /// Drop trailing removal / hunk-header rows that precede their matching
