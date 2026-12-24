@@ -6,6 +6,7 @@
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatKeyHint, formatKeyHints } from "./hints";
 
@@ -49,6 +50,15 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 		});
 	if (quittingExitKeys.length > 0 || deletingExitKeys.length === 0)
 		exitRows.push({ keys: [{ keys: quittingExitKeys }], action: "Exit" });
+	// Tern's console has a Force kill button instead and ignores this binding.
+	const consoleKillRows: HotkeyRow[] = nativeRendering()
+		? []
+		: [
+				{
+					keys: [act("app.console.kill")],
+					action: "Force kill the interactive console's program (asks first)",
+				},
+			];
 	const pushToTalk = keybindings.keysFor("app.stt.pushToTalk").length > 0;
 	return [
 		{
@@ -115,6 +125,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.ask.hide")], action: "Hide/show a pending ask question" },
 				{ keys: [act("app.ask.note")], action: "Add or edit a note on an ask option" },
 				{ keys: [act("app.approval.approve")], action: "Approve a pending tool call" },
+				...consoleKillRows,
 				{ keys: [act("app.thinking.toggle")], action: "Toggle thinking block visibility" },
 				{ keys: [act("app.editor.external")], action: "Edit message in external editor" },
 				{ keys: [act("app.local.open")], action: "Open a local:// file in external editor" },

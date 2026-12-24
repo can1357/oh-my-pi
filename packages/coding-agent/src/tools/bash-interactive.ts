@@ -160,7 +160,8 @@ export async function runInteractiveBashPty(
 				const inputWatch = watchInputWait(options.command, settings, session, model);
 				let finished = false;
 				// Tern minimizes the sheet: the program runs on behind a line among the turn's job lines,
-				// which shows it again (as a sheet of its own) or force-kills the program.
+				// which shows it again (as a sheet of its own), with the force-kill question open for Force kill.
+				// Terminal rows have no job lines to come back from, so there the console stays up.
 				const native = nativeRendering();
 				const line: ConsoleLine = {
 					id: `console-${++consoleCount}`,
@@ -168,12 +169,16 @@ export async function runInteractiveBashPty(
 					state: () => consoleStateLabel(model.state(), model.exitCode()),
 					start: Date.now(),
 					show: () => show(),
-					kill: () => model.kill(),
+					kill: () => {
+						model.askKill();
+						show();
+					},
 				};
 				const consoleSheet = () =>
 					sheetView(native, CONSOLE_SHEET, PtyConsole({ model, onMinimize: native ? minimize : undefined }));
 				const minimize = (): void => {
 					if (finished || untrack(minimizedConsoles).includes(line)) return;
+					model.answerKill("keep");
 					sheet?.close();
 					sheet = undefined;
 					minimizedConsoles.update(list => [...list, line]);

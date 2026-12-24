@@ -52,6 +52,12 @@ export function appApproveKeys(keybindings: KeybindingsManager = getKeybindings(
 	return keys.length > 0 ? keys : UNBOUND_SUBMIT_KEYS;
 }
 
+/** Effective force-kill keys of the interactive console: `app.console.kill`, or F12 when unbound. */
+export function appConsoleKillKeys(keybindings: KeybindingsManager = getKeybindings()): readonly KeyId[] {
+	const keys = keybindings.keysFor("app.console.kill");
+	return keys.length > 0 ? keys : ["f12"];
+}
+
 /** Whether `event` (or a bare key id: a press) is an effective interrupt key ({@link appInterruptKeys}). */
 export function matchesAppInterrupt(
 	event: KeyEvent | string,
