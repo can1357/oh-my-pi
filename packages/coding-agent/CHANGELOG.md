@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Running the browser relay tests no longer breaks the installed omp extension in Brave or other Chromium browsers ([#24148](https://github.com/can1357/oh-my-pi/pull/24148) by [@jasonharrison](https://github.com/jasonharrison)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
