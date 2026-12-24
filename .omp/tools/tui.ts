@@ -866,6 +866,15 @@ function startExitError(session: Session): unknown {
 	);
 }
 
+/**
+ * Fails `start` when a stop or a child exit ended it. A stop (or shutdown) wins:
+ * it is what made the child exit.
+ */
+function checkStartup(session: Session) {
+	if (session.stopping || session.closed) throw new Error("Session stopped");
+	if (session.exit !== null) throw startExitError(session);
+}
+
 // ─── Response narrowing ──────────────────────────────────────────────────────
 
 /** The string rows of a `lines` response field; anything else is empty. */
@@ -1269,7 +1278,7 @@ const factory = (omp: ToolHost) => {
 				sockPath,
 				(params.timeout ?? 15) * 1000,
 			);
-			if (session.exit !== null) throw startExitError(session);
+			checkStartup(session);
 			let text = `session "${name}": ${target} pid=${proc.pid} pty=${cols}x${rows}`;
 			if (connected) {
 				// The socket binds at terminal entry, before the first frame
@@ -1288,16 +1297,15 @@ const factory = (omp: ToolHost) => {
 						shot = await request(session, { op: "text" });
 					}
 				} catch (error) {
-					// The socket can close before `proc.exited` resolves. A
-					// disposed session was stopped, which is not a startup exit.
+					// The socket can close before `proc.exited` resolves.
 					if (!session.sock && !session.closed) {
 						await Promise.race([proc.exited.catch(() => {}), sleep(2_000)]);
-						if (session.exit !== null) throw startExitError(session);
 					}
+					if (!session.sock || session.stopping) checkStartup(session);
 					throw error;
 				}
-				if (shot.ok === false && session.exit !== null) {
-					throw startExitError(session);
+				if (shot.ok === false || session.stopping || session.closed) {
+					checkStartup(session);
 				}
 				text += `\n${screenshotText(shot)}`;
 			} else {
