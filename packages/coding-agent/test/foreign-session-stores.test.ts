@@ -7,6 +7,7 @@ import { type ProtoMessage, pb } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { AgySessionStore, defaultAgyAppDataDir } from "../src/session/agy-session-store";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
@@ -64,6 +65,9 @@ const assistantOf = (manager: SessionManager) => {
 	if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Missing imported assistant");
 	return entry.message;
 };
+
+// POSIX mode bits do not deny reads to root and are not enforced on Windows.
+const canDenyReads = process.platform !== "win32" && process.getuid?.() !== 0;
 
 const toolResults = (manager: SessionManager) =>
 	manager
@@ -295,6 +299,37 @@ describe("ClaudeSessionStore", () => {
 		expect(entries.some(e => e.type === "model_change" && e.model === "anthropic/claude-sonnet-4-5")).toBe(true);
 	});
 
+	it.skipIf(!canDenyReads)("rejects an unreadable projects container instead of listing zero sessions", async () => {
+		const projects = path.join(claudeRoot, "projects");
+		await fs.mkdir(projects, { recursive: true });
+		await fs.chmod(projects, 0o000);
+		try {
+			await expect(new ClaudeSessionStore(claudeRoot).list()).rejects.toMatchObject({ code: "EACCES" });
+		} finally {
+			await fs.chmod(projects, 0o755);
+		}
+	});
+
+	it.skipIf(!canDenyReads)("lists the readable sessions when one project directory is unreadable", async () => {
+		const good = path.join(tempRoot, "good");
+		await writeJsonl(claudeSessionPath(good, "good"), [claudeUser(".", { cwd: good })]);
+		const locked = path.dirname(claudeSessionPath(path.join(tempRoot, "locked"), "locked"));
+		await fs.mkdir(locked, { recursive: true });
+		const warn = vi.spyOn(logger, "warn");
+		await fs.chmod(locked, 0o000);
+		try {
+			const sessions = await new ClaudeSessionStore(claudeRoot).list();
+			expect(sessions.map(session => session.id)).toEqual(["good"]);
+			expect(warn).toHaveBeenCalled();
+		} finally {
+			await fs.chmod(locked, 0o755);
+		}
+	});
+
+	it("lists zero sessions when the Claude data directory does not exist", async () => {
+		expect(await new ClaudeSessionStore(path.join(tempRoot, "missing")).list()).toEqual([]);
+	});
+
 	it("lists and imports the /rename title sidecar over the transcript's older title", async () => {
 		const { info, store } = await createClaudeFixture();
 		await Bun.write(
@@ -407,6 +442,33 @@ describe("ClaudeSessionStore", () => {
 });
 
 describe("CodexSessionStore", () => {
+	it.skipIf(!canDenyReads)("rejects when the only sessions are unreadable instead of listing zero", async () => {
+		const root = path.join(tempRoot, ".codex");
+		const sessions = path.join(root, "sessions");
+		await fs.mkdir(sessions, { recursive: true });
+		await fs.chmod(sessions, 0o000);
+		try {
+			await expect(new CodexSessionStore(root).list()).rejects.toMatchObject({ code: "EACCES" });
+		} finally {
+			await fs.chmod(sessions, 0o755);
+		}
+	});
+
+	it.skipIf(!canDenyReads)("lists rollouts under a data directory that can be entered but not listed", async () => {
+		const root = path.join(tempRoot, ".codex");
+		const id = "66666666-6666-4666-8666-666666666666";
+		await writeJsonl(path.join(root, "sessions", `rollout-${id}.jsonl`), [
+			{ type: "session_meta", payload: { id, cwd: path.join(tempRoot, "codex-project") } },
+		]);
+		await fs.chmod(root, 0o100);
+		try {
+			const sessions = await new CodexSessionStore(root).list();
+			expect(sessions.map(session => session.id)).toEqual([id]);
+		} finally {
+			await fs.chmod(root, 0o755);
+		}
+	});
+
 	it("lists current indexed sessions without opening rollout files", async () => {
 		const root = path.join(tempRoot, ".codex");
 		await fs.mkdir(root, { recursive: true });

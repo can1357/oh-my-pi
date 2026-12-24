@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Unreadable session, memory, advisor and task directories no longer look empty, and one unreadable directory no longer hides the sessions that can still be read: session and memory scans report the read error, while advisor cost restore and task discovery log it ([#11476](https://github.com/can1357/oh-my-pi/issues/11476), [#21553](https://github.com/can1357/oh-my-pi/pull/21553) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
