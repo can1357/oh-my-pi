@@ -876,7 +876,13 @@ fn no_match_error(
 	let offset = occurrences
 		.first()
 		.map_or(closest.1, |occurrence| source_start(normalized, occurrence.start, 0));
-	let correction = if occurrences.is_empty() && closest.2 < 0.35 && !closest.0.is_empty() {
+	// `closest_fragment` scores single lines, so substituting it for a literal
+	// with a line break would drop anchor lines or eat the newline beside a `…`.
+	let correction = if occurrences.is_empty()
+		&& !literal.contains(['\n', '\r'])
+		&& closest.2 < 0.35
+		&& !closest.0.is_empty()
+	{
 		let corrected = operation.pattern_text.replacen(literal, &closest.0, 1);
 		format!(
 			"Copy-ready corrected operation:\n{}",
