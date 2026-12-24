@@ -67,6 +67,11 @@
 - A bash call that runs while another is still busy now says that later calls' `wait`, `jobs` and `%N` cannot see the background jobs it leaves running ([#24101](https://github.com/can1357/oh-my-pi/pull/24101) by [@alphastorm](https://github.com/alphastorm)).
 - A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
 - Anthropic classifier-refusal fallbacks now redeem prompt-cache credit tokens on fallback models and mask fallback-credit tokens in saved refusal records, reports, and raw SSE logs ([#23809](https://github.com/can1357/oh-my-pi/pull/23809) by [@eggpeat](https://github.com/eggpeat))
+## [19.8.14] - 2026-12-24
+
+### Added
+
+- Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
 ## [19.8.13] - 2026-12-24
 
