@@ -763,11 +763,11 @@ it.each([
 	const dbPath = tempDir.join("history.db");
 	let outdated: Uint8Array | undefined;
 	const uniqueIndex = (db: Database) => rootPage(db, "sqlite_autoindex_history_1");
-	const storage = await openWithDamagedLog(dbPath, damaged, store => {
+	const storage = await openWithDamagedLog(dbPath, damaged, async store => {
 		using db = new Database(dbPath);
 		const { rootpage, page_size } = uniqueIndex(db);
 		outdated = Buffer.from(db.serialize().subarray((rootpage - 1) * page_size, rootpage * page_size));
-		store.delete(4);
+		await store.delete(4);
 	});
 	const db = new Database(dbPath);
 	const { rootpage, page_size } = uniqueIndex(db);
