@@ -234,7 +234,8 @@ export class AgyHost implements ProviderSessionState {
 	#step: ActiveStep | undefined;
 	#turn: Turn | undefined;
 	readonly #turns = new Set<Turn>();
-	#loading: object | undefined;
+	/** The in-flight loadSession RPC: updates are its history replay while set, and an abort drains it. */
+	#loading: Promise<unknown> | undefined;
 	/** The in-flight #configure operation, tracked apart from the #setup race so an abort can drain it. */
 	#configuring: Promise<void> | undefined;
 	#idleStop: AgyTimer | undefined;
@@ -339,9 +340,19 @@ export class AgyHost implements ProviderSessionState {
 					// A configure racing this abort still lands its cache writes once the RPC settles;
 					// draining it here (before `aborting` resolves) makes a retry re-configure against
 					// the model's actual native state instead of prompting on the abandoned model.
+					// A reload still replays history until it replies, which must not reach the retry.
 					// A rejected drain keeps cache and native in agreement (writes follow a successful
-					// RPC only), and the retry re-attempts the configuration, so it is not a host failure.
-					if (this.#configuring) await this.#configuring.catch(() => undefined);
+					// RPC only), and the retry re-attempts the operation, so it is not a host failure.
+					// One that never replies is: the process cannot be trusted.
+					const inFlight: Promise<unknown> | undefined = this.#configuring ?? this.#loading;
+					if (inFlight) {
+						await withTimeout(
+							inFlight.catch(() => undefined),
+							this.#options.cancelTimeoutMs,
+							"Antigravity CLI did not finish session setup after cancellation",
+							this.#options.schedule,
+						);
+					}
 					// Keep the settled call as a detached token: the caller's actual tool
 					// result reaches agy exactly once via the late-result prompt on retry,
 					// instead of downgrading the retry to a fresh replay.
@@ -478,10 +489,14 @@ export class AgyHost implements ProviderSessionState {
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
-					// Build the fallback replay before stopping the process, so an oversized
-					// replay rejects while the live process is still intact.
-					const fallbackReplay = buildFallbackReplay();
-					this.#stopProcess();
+					// Build the fallback replay before stopping the process, which restoring the
+					// ledger on an oversized replay requires; the process stops either way.
+					let fallbackReplay: ContentBlock[];
+					try {
+						fallbackReplay = buildFallbackReplay();
+					} finally {
+						this.#stopProcess();
+					}
 					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
 					replay = fallbackReplay;
@@ -749,6 +764,9 @@ export class AgyHost implements ProviderSessionState {
 		this.#releasePending()?.settle(cancelled);
 		this.#dropQueued(cancelled);
 		this.#resetAnnouncements();
+		// Operations on a stopped process may never settle; no later abort should drain them.
+		this.#configuring = undefined;
+		this.#loading = undefined;
 		if (this.#conversation) this.#conversation.loaded = false;
 		if (agy) {
 			agy.connection.signal.removeEventListener("abort", agy.onClosed);
@@ -833,16 +851,16 @@ export class AgyHost implements ProviderSessionState {
 		conversationStorePath(this.#geminiDir, id);
 		const agy = this.#requireProcess();
 		await this.#unloadConversation();
-		const loading = {};
+		const step = this.#step;
+		const loading = agy.connection.loadSession({
+			sessionId: id,
+			cwd,
+			mcpServers: [],
+			_meta: systemMeta(system),
+		});
 		this.#loading = loading;
 		try {
-			const step = this.#step;
-			const loaded = await agy.connection.loadSession({
-				sessionId: id,
-				cwd,
-				mcpServers: [],
-				_meta: systemMeta(system),
-			});
+			const loaded = await loading;
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");
 			this.#conversation = {
