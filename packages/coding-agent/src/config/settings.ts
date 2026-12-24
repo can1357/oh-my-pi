@@ -43,8 +43,7 @@ import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
 import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRegisteredSearchEngine } from "../web/search/provider";
-import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
-import { reconcileYamlConfig } from "./yaml-reconcile";
+import { reconcileYamlConfig, serializeNewYamlConfig } from "./yaml-reconcile";
 import {
 	type AnySetting,
 	all as allSettings,
@@ -3375,7 +3374,7 @@ export class Settings {
 
 		if (migrated && Object.keys(settings).length > 0) {
 			try {
-				await this.#writeYamlAtomically(this.#configPath, stringifyYamlConfig(settings));
+				await this.#writeYamlAtomically(this.#configPath, serializeNewYamlConfig(settings));
 				logger.debug("Settings: migrated to config.yml", { path: this.#configPath });
 			} catch (error) {
 				logger.warn("Settings: failed to write migrated config.yml", {

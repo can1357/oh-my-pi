@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Editors with YAML schema support now complete, document and check `config.yml`. New files link the schema automatically; add the `# yaml-language-server` line from the settings docs to an existing one.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

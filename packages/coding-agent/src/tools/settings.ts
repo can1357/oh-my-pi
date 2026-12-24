@@ -1,6 +1,6 @@
 import { judgeQuestions } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { combine, register } from "../config/registry";
+import { combine, type ObjectSchema, register } from "../config/registry";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
@@ -433,6 +433,7 @@ export const cfgToolsApproval = register({
 	id: "tools.approval",
 	type: "record",
 	default: {},
+	schema: { "[string]": "'allow' | 'deny' | 'prompt' | null" },
 	ui: {
 		tab: "interaction",
 		group: "Approvals",
@@ -566,6 +567,20 @@ export const cfgToolInterceptorRules = register({
 	id: "toolInterceptor.rules",
 	type: "array",
 	default: DEFAULT_TOOL_INTERCEPTOR_RULES,
+	schema: [
+		{
+			"+": "reject",
+			"tools?": ["string >= 1 | (string >= 1)[] >= 1", "@", "Tool names or `*` patterns; omit to match every tool."],
+			"suggestedTool?": ["string >= 1", "@", "Tool that must be active for the rule to apply."],
+			"whenPolicy?": "'prompt' | 'allow'",
+			"pattern?": ["string >= 1", "@", "JavaScript regex; a rule needs `pattern`, `question` or both."],
+			"flags?": "string",
+			"question?": ["string >= 1", "@", "Yes/no question for the judge model, asked only if `pattern` matches."],
+			"threshold?": ["0 <= number <= 1", "@", "Minimum yes-probability for `question` to block (default: 0.7)."],
+			message: ["string >= 1", "@", "Guidance returned to the agent when the call is blocked."],
+		} satisfies ObjectSchema<ToolInterceptorRule>,
+		"[]",
+	],
 	pathScoped: { valuesKey: "rules", itemType: "object" },
 	merge: "prepend",
 	validate: validateToolInterceptorRules,

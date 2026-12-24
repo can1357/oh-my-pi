@@ -1,4 +1,4 @@
-import { combine, effect, register, type Setting } from "../config/registry";
+import { combine, effect, type ObjectSchema, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { ThemePreferences } from "../ui/theme/service";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
@@ -14,6 +14,7 @@ import {
 	STATUS_LINE_SEGMENT_IDS,
 	STATUS_LINE_SEPARATOR_VALUES,
 } from "../config/status-line-schema";
+import type { StatusLineSegmentOptions } from "./view-model/status-line/types";
 import { WORD_COMPLETION_METHODS } from "./view-model/prompt/word-completion";
 import { DEFAULT_MAX_FPS, parseMaxFps } from "../config/frame-rate";
 import { parseSpinnerInterval } from "../config/spinner-interval";
@@ -379,6 +380,33 @@ export const cfgStatusLineSegmentOptions = register({
 	id: "statusLine.segmentOptions",
 	type: "record",
 	default: EMPTY_UNKNOWN_RECORD,
+	schema: {
+		"+": "reject",
+		"pi?": { "+": "reject", "showProfile?": "boolean" },
+		"model?": {
+			"+": "reject",
+			"showThinkingLevel?": "boolean",
+			"showProvider?": "boolean",
+			"display?": "'name' | 'id' | 'full'",
+			"maxLength?": "number",
+		},
+		"path?": {
+			"+": "reject",
+			"abbreviate?": "boolean",
+			"maxLength?": "number",
+			"stripWorkPrefix?": "boolean",
+			"truncate?": ["'start' | 'end'", "@", "End cut past `maxLength`: `start` (default) keeps the tail."],
+		},
+		"git?": {
+			"+": "reject",
+			"showBranch?": "boolean",
+			"showStaged?": "boolean",
+			"showUnstaged?": "boolean",
+			"showUntracked?": "boolean",
+		},
+		"time?": { "+": "reject", "format?": "'12h' | '24h'", "showSeconds?": "boolean" },
+		"usage?": { "+": "reject", "showResetCredits?": "boolean" },
+	} satisfies ObjectSchema<StatusLineSegmentOptions>,
 });
 
 // Images and terminal

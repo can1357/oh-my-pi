@@ -245,6 +245,7 @@ export const cfgProvidersMaxInFlightRequests = register({
 	id: "providers.maxInFlightRequests",
 	type: "record",
 	default: EMPTY_NUMBER_RECORD,
+	schema: { "[string]": "number > 0" },
 	validate: validateProviderMaxInFlightRequests,
 	normalize: validateProviderMaxInFlightRequests,
 	ui: {
@@ -535,6 +536,7 @@ export const cfgSystemPromptTemplates = register({
 	id: "systemPromptTemplates",
 	type: "record",
 	default: EMPTY_STRING_RECORD,
+	schema: { "[string]": "string" },
 	validate: validateSystemPromptTemplates,
 	normalize: validateSystemPromptTemplates,
 });
@@ -1033,6 +1035,7 @@ export const cfgRetryFallbackChains = register({
 	id: "retry.fallbackChains",
 	type: "record",
 	default: EMPTY_STRING_ARRAYS_RECORD,
+	schema: { "[string]": "string[] | null" },
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
