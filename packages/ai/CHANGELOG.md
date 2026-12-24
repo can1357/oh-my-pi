@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `commandcode:monthly` usage limit for Command Code subscriptions: the monthly credit grant, graded against what remains and reset at the subscription's billing period end, so a monthly cap that binds before the weekly window is visible ([#16492](https://github.com/can1357/oh-my-pi/pull/16492) by [@enieuwy](https://github.com/enieuwy))
+
 ### Fixed
 
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
