@@ -60,7 +60,7 @@ describe("abortableSource with an already-aborted signal", () => {
 			},
 			cancel() {
 				cancelled = true;
-				return new Promise<void>(() => {});
+				return Promise.withResolvers<void>().promise;
 			},
 		});
 		const iter = abortableSource(stream, AbortSignal.abort(new Error("stop")))[Symbol.asyncIterator]();
