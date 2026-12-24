@@ -203,10 +203,11 @@ export interface ToolGuardCall {
 	/** Waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
 	earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined;
 	/**
-	 * Finds what the gate judges in place of the call's own tool and arguments, or undefined for nothing to judge; it
-	 * reads the disk, so it is called only when a gate rule can cover the tool.
+	 * Finds what the gate judges in place of the call's own tool and arguments, or undefined for nothing to judge, or
+	 * the `refusal` of a call the gate cannot judge; it reads the disk, so it is called only when a gate rule can cover
+	 * the tool.
 	 */
-	findJudged?: () => Promise<Pick<ToolGuardCall, "tool" | "args" | "judgmentArgs"> | undefined>;
+	findJudged?: () => Promise<Pick<ToolGuardCall, "tool" | "args" | "judgmentArgs"> | { refusal: string } | undefined>;
 	/** Told the files the gate judged the call on; the call must then run with them as its `judgedTargets`. */
 	onTargets?: (targets: EditTarget[]) => void;
 }

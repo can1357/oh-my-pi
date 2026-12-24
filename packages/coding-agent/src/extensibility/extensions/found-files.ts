@@ -5,7 +5,12 @@
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { nestedCallOrigin } from "../../tools/context";
-import type { ChangedFile, JudgeFiles, TargetFindingTool } from "../../tools/earlier-calls";
+import {
+	type ChangedFile,
+	type JudgeFiles,
+	type TargetFindingTool,
+	UnknownFilesError,
+} from "../../tools/earlier-calls";
 import { ToolError } from "../../tools/tool-errors";
 import type { ToolGuardCall } from "./runner";
 
@@ -58,7 +63,13 @@ export function foundFilesJudge(
 		const refusal = await check({
 			...call,
 			findJudged: async () => {
-				const files = await find();
+				let files: readonly ChangedFile[];
+				try {
+					files = await find();
+				} catch (error) {
+					if (error instanceof UnknownFilesError) return { refusal: error.message };
+					throw error;
+				}
 				if (files.length === 0) return undefined;
 				const changes = files.map(({ destination: _, ...shown }): ShownChange => shown);
 				const args = { ...(call.args as Record<string, unknown>), changes };

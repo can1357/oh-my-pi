@@ -772,6 +772,7 @@ export class TtsrCoordinator {
 		if (call.findJudged) {
 			const found = await untilAborted(signal, call.findJudged);
 			if (!found) return { covered: false };
+			if ("refusal" in found) return { covered: true, refusal: found.refusal };
 			call = { ...call, ...found };
 			tool = call.tool;
 		}

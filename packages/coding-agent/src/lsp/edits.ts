@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, isEnotdir, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
-import type { ChangedFile, JudgeFiles } from "../tools/earlier-calls";
+import { type ChangedFile, type JudgeFiles, UnknownFilesError } from "../tools/earlier-calls";
 import { formatPathRelativeToCwd, removalDestination, writeDestination } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError, throwIfAborted } from "../tools/tool-errors";
@@ -377,8 +377,8 @@ async function changedFiles(ops: readonly WorkspaceEditOp[]): Promise<ChangedFil
 }
 
 /** The refusal of a server edit that does something, `what`, whose files the disk cannot tell before it runs. */
-function unreadableEdit(what: string): ToolError {
-	return new ToolError(
+function unreadableEdit(what: string): UnknownFilesError {
+	return new UnknownFilesError(
 		`Refused an edit of the language server, and wrote none of it: it ${what}. A \`gate: before\` rule covers \`lsp\`, ` +
 			"and which files such an edit changes cannot be told before it runs. Split the edit: make the move or deletion " +
 			"in a call of its own (a move with `rename_file`), then repeat this call for the rest.",

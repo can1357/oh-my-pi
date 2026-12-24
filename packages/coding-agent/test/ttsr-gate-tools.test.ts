@@ -36,6 +36,7 @@ import { createVibeTools } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { ManageSkillTool } from "@oh-my-pi/pi-coding-agent/tools/manage-skill";
 import { SecurityScanTool } from "@oh-my-pi/pi-coding-agent/tools/security-scan";
+import { type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { FakeLspOptions } from "./fixtures/fake-lsp-server";
@@ -380,10 +381,15 @@ describe("a gate on the files a language server changes", () => {
 			signal,
 			onJudged,
 			delegated,
+			guard,
+			toolCallId = "call-1",
 		}: {
 			signal?: AbortSignal;
 			onJudged?: (call: GatedCall) => void | Promise<void>;
 			delegated?: Record<string, unknown>;
+			/** Checks the calls in place of a gate made for this one, and counts what it refuses. */
+			guard?: ToolGuard;
+			toolCallId?: string;
 		} = {},
 	) => {
 		await serve(responses);
@@ -414,7 +420,7 @@ describe("a gate on the files a language server changes", () => {
 		const wrapped = new ExtensionToolWrapper(replacement ?? native, runner) as ExtensionToolWrapper<any>;
 		const context = {
 			settings,
-			toolGuard: {
+			toolGuard: guard ?? {
 				check: async (call: GatedCall, gateSignal?: AbortSignal) => {
 					const { refusal } = await coordinator.gateToolCall(call, gateSignal);
 					await onJudged?.(call);
@@ -422,7 +428,7 @@ describe("a gate on the files a language server changes", () => {
 				},
 			},
 		} as unknown as AgentToolContext;
-		const { content } = await wrapped.execute("call-1", args, signal, undefined, context);
+		const { content } = await wrapped.execute(toolCallId, args, signal, undefined, context);
 		return content[0]?.type === "text" ? content[0].text : "";
 	};
 	const refused = "guarded guidance";
@@ -644,6 +650,35 @@ describe("a gate on the files a language server changes", () => {
 		expect(await textOf(OPEN)).toBe("renamed()\n");
 		expect(await textOf(`src/again/a${EXT}`)).toBe("target()\n");
 		expect(await fs.readlink(path.join(cwd, `src/again/link${EXT}`))).toBe(`../secret/a${EXT}`);
+	});
+
+	it("[gate-159] stops a run that keeps repeating an edit to split", async () => {
+		await addLinks();
+		const [args, responses] = cases.rename;
+		const documentChanges = linkedEdits["moves a link and writes to another file"]();
+		const coordinator = guardSecret({ globs: ["none/**"] });
+		const stops: string[] = [];
+		const guard = new ToolGuard({
+			settings: Settings.isolated(),
+			cwd: () => cwd,
+			messages: () => [],
+			judge: () => ({}) as GuardJudge,
+			stop: reason => {
+				stops.push(reason);
+			},
+			gate: (call, signal) => coordinator.gateToolCall(call, signal),
+			askConsents: () => [],
+			parentRequests: () => [],
+			mask: text => text,
+			approvedPlan: () => undefined,
+			sessionId: () => "session-1",
+		});
+		for (const toolCallId of ["call-1", "call-2", "call-3"]) {
+			expect(stops).toEqual([]);
+			const call = run(args, responses({ documentChanges }), undefined, { guard, toolCallId });
+			await expect(call).rejects.toThrow("Split the edit");
+		}
+		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
 	});
 
 	/** Common server edits of several operations, by the file they write last. */
