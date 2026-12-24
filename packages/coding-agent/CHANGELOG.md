@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Spotlight now reports the actual source lines and continuation ranges when truncating multi-range raw reads ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Spotlight now reports the actual source lines and continuation ranges when truncating multi-range raw reads ([#24183](https://github.com/can1357/oh-my-pi/pull/24183) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.14] - 2026-12-24
 
