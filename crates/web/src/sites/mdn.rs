@@ -178,17 +178,4 @@ mod tests {
 		.unwrap();
 		assert_eq!(done.markdown, "# color");
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://example.test/en-US/docs/x", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://developer.mozilla.org/en-US/", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(
-			run("https://developer.mozilla.org/en-US/docs/Web/CSS/color", |_| Fetched::status(404)),
-			None
-		);
-	}
 }

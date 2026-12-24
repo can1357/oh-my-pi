@@ -47,6 +47,7 @@ describe("CatalogMetricsIndex", () => {
 		const served = new CatalogMetricsIndex([
 			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
 			model("moonshot", "kimi-k3.1-pro", { int: 46.6, tps: 41.2 }),
+			model("moonshot", "kimi-k3.2-flash", { int: 42.9, tps: 108.4 }),
 			// Other hosts' `deepseek-v4-flash` is still V4 Flash and must not shadow DeepSeek's own row.
 			model("fireworks", "deepseek-v4-flash", { tps: 159.3 }),
 			// DeepSeek's own row carries a baked speed but no Int; its logical id supplies the score.
@@ -61,6 +62,8 @@ describe("CatalogMetricsIndex", () => {
 			["Verda's dash-spelled Flash 1017", "verda", "deepseek-4-1-flash-1017", 32.4],
 			["Kimi Code's bare K3.1 Pro id", "kimi-code", "k3.1-pro", 46.6],
 			["Kimi Code global's bare K3.1 Pro id", "kimi-code-global", "k3.1-pro", 46.6],
+			["Kimi Code's bare K3.2 Flash id", "kimi-code", "k3.2-flash", 42.9],
+			["Kimi Code global's bare K3.2 Flash id", "kimi-code-global", "k3.2-flash", 42.9],
 			["OpenRouter's TEE lane", "openrouter", "deepseek/deepseek-v4.1-flash-1017:tee", 32.4],
 			["Chutes' TEE lane", "chutes", "deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE", 32.4],
 			["a Vertex AI MaaS endpoint", "google-vertex", "deepseek-ai/deepseek-v4.1-flash-1017-maas", 32.4],

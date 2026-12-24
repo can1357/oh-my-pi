@@ -104,7 +104,9 @@ type NativeFeatureSurface = Pick<
 >;
 
 export interface NativeDesktopSession
-	extends NativeFeatureSurface, Partial<Pick<DesktopSession, "canvasBasis" | "menuTree">> {
+	extends
+		NativeFeatureSurface,
+		Partial<Pick<DesktopSession, "canvasBasis" | "menuTree" | "setAgentCursorAppearance">> {
 	readonly capabilities: DesktopCapabilities;
 	/** Lock and display-sleep state, read without waiting behind queued native work. */
 	readonly screenState: DesktopScreenState;
@@ -2160,7 +2162,7 @@ function elementRef(session: NativeDesktopSession, getContext: RunContextAccesso
 export class ComputerWorkerCore {
 	readonly #transport: ComputerWorkerTransport;
 	readonly #createSession?: NativeDesktopSessionFactory;
-	readonly #unsubscribe: () => void;
+	readonly #unsubscribe: () => void = () => {};
 	#session?: NativeDesktopSession;
 	/** In-flight lazy session creation, shared so concurrent run/capabilities requests never double-create. */
 	#sessionInit?: Promise<NativeDesktopSession>;
@@ -2187,7 +2189,11 @@ export class ComputerWorkerCore {
 	constructor(transport: ComputerWorkerTransport, createSession?: NativeDesktopSessionFactory) {
 		this.#transport = transport;
 		this.#createSession = createSession;
-		this.#unsubscribe = transport.onMessage(message => this.handle(message));
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns.
+		const unsubscribe = transport.onMessage(message => this.handle(message));
+		if (this.#closed) unsubscribe();
+		else this.#unsubscribe = unsubscribe;
 		this.#transport.send({ type: "ready" });
 	}
 
@@ -2261,6 +2267,7 @@ export class ComputerWorkerCore {
 				});
 				this.#guarded = this.#guard(session);
 				this.#session = session;
+				this.#transport.send({ type: "session-opened", agentCursor: snapshot.agentCursor });
 				return session;
 			} catch (error) {
 				throw nativeError(error);
@@ -2344,6 +2351,8 @@ export class ComputerWorkerCore {
 			// An Escape after the host's check still ends the run before the script starts.
 			this.#checkEscape();
 			session.setRunDeadline(deadline - performance.now());
+			const { cursorAppearance } = message.session;
+			if (cursorAppearance) session.setAgentCursorAppearance?.(cursorAppearance.dark, cursorAppearance.palette);
 			const { displayTurn } = active;
 			if (displayTurn !== undefined && displayTurn > this.#releasedTurn) session.holdDisplayUntilReleased();
 			// Under `refuse` no foreground control stands, including a grant the

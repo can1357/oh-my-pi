@@ -139,7 +139,9 @@ An unscoped OpenRouter `baseUrl` names the `/api/v1` chat root, so OpenRouter De
 models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay serves judges at
 `.../api/alpha/decisions`.
 
-`omitMaxOutputTokens` omits the model-derived output cap.
+`omitMaxOutputTokens` omits the model-derived output cap. `sideTurnCache` (`always`, `turn-end`, or
+`never`) states when forked side turns share the model's prompt cache; automatic ones that would miss it
+are skipped.
 
 Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
 
@@ -169,7 +171,7 @@ providers:
               base64SkipThoughtSignature: true
 ```
 
-Text becomes a tool call only while `tools.textToolCalls` is on (the default); with it off, a call written as text is shown as a failed tool call. This recovery is not sound: see the warning below.
+Text never becomes a tool call on hosts known to support native ones: OpenAI, Anthropic, Google, DeepSeek, Moonshot, Kimi Code and xAI on their own APIs (not behind a custom `baseUrl`). There an in-band `tools.format` is ignored too. On any other host it does only where you allow it: per model in `tools.textToolCallModels` (`provider/model-id: true`), or for all models with `tools.textToolCalls`. By default a call written as text is shown as a failed tool call, and the first time omp shows what the model tried to do and asks whether to dangerously enable them for that model for good. `/text-tools on`, `off`, `reset` and `status` manage that for the current model. With intent tracing on, a text call without the intent its tool asks for is refused even when enabled. A model that can call tools only through text has no tools until you do, so omp asks before its first turn. If a model makes a regular tool call before you allow its text calls, omp remembers that too and refuses them without asking. See the warning below.
 
 `compat.streamMarkupHealingPattern` (OpenAI-compatible APIs, default `thinking`): which markup omp recovers from a model's plain text. `thinking` recovers leaked reasoning only. `dsml` (DeepSeek), `kimi` (Kimi K2) and `qwen` (Qwen) also turn tool calls the model writes as text into real tool calls, and let an edit written as text be applied. DeepSeek and Kimi K2 models get theirs on any provider, and Qwen on Ollama's API; set one yourself only for a model omp does not recognize on a server that has no working tool-call parser, or set `thinking` to turn a model's off. Warning: once text can become a tool call, markup the model merely repeats from a file or web page is all that stands between that file and your shell; omp sends that model tool-call and edit syntax from files, pages and messages in a spelling that cannot run (a zero-width space in each opener, taken back out of the arguments of the calls it makes), so a copy that keeps that spelling does nothing; a model that retypes the syntax without it, or reads it from an image, still gets its call run.
 
@@ -388,14 +390,22 @@ Behavior:
   (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
   the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
   refreshed token opens a new socket.
-- One socket per session id, one request at a time. A request made while the
-  session's previous response is still ending waits for it, for up to 3 seconds. A
-  request without a session id, one whose session is still streaming after that
-  wait, and a body over the server's limit go over HTTP as before.
-- Credentials, and a pi-native client's `x-omp-*` usage attribution, travel on
-  the upgrade only. Of the request headers, `content-type`,
-  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
-  `idempotency-key` are sent with each turn; others are dropped.
+- One socket per session id, one request at a time — except that multiple
+  `transport: pi-native` providers sharing one gateway URL each keep their own
+  socket and anchor per provider so switching providers within a session does
+  not tear down the other's anchor. A request made while the socket's previous
+  response is still ending waits for it, for up to 3 seconds. A request without
+  a session id, one whose socket is still streaming after that wait, and a body
+  over the server's limit go over HTTP as before.
+- Credentials and a pi-native client's `x-omp-*` usage attribution travel on
+  the upgrade only; for `transport: pi-native`, any additional custom `headers`
+  configured on the provider also travel on the upgrade only (excluding
+  hop-by-hop headers, including fields named by `Connection`, and WebSocket
+  handshake headers). Any change to those upgrade headers replaces the socket
+  and its anchor. Per turn, only `content-type`, `accept`, `anthropic-version`,
+  `anthropic-beta`, `x-session-id` and `idempotency-key` are sent (except any
+  named by `Connection` on `pi-native`); other request headers are not sent on
+  turns (and on non-`pi-native` routes are dropped altogether).
 - If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
   origin on HTTP for 5 minutes, and two failed connections keep the session there.
 - Both ends hold the previous request body and the end of its response in memory
@@ -442,10 +452,11 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `workers-ai-systemone`
 - `liquid-systemone`
 - `nace-systemone`
+- `ollama-systemone`
 - `subq-systemone`
 
-`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, `workers-ai-systemone`, `liquid-systemone`, `nace-systemone`, and `subq-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. `liquid-systemone` posts to `{baseUrl}/decisions/v1/systemone`, `nace-systemone` to `{baseUrl}/v1/systemone`, and both carry image data URLs in a top-level `images` array. `subq-systemone` posts to `{baseUrl}/v1/systemone` and carries images as `{ mediaType, base64 }` objects. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
-Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, Workers AI, Liquid AI, Nace Drex, and SubQ Snap judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
+`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, `workers-ai-systemone`, `liquid-systemone`, `nace-systemone`, `ollama-systemone`, and `subq-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. `liquid-systemone` posts to `{baseUrl}/decisions/v1/systemone`, `nace-systemone` to `{baseUrl}/v1/systemone`, and both carry image data URLs in a top-level `images` array. `ollama-systemone` (Ollama 0.35 or later and Ollama Cloud) posts to `{baseUrl}/v1/systemone` with images as bare base64 strings in that array; the base URL is the server root. `subq-systemone` posts to `{baseUrl}/v1/systemone` and carries images as `{ mediaType, base64 }` objects. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
+Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, Workers AI, Liquid AI, Nace Drex, Ollama Clef, and SubQ Snap judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
 
@@ -663,7 +674,7 @@ Provider defaults vs per-model overrides:
 - Model `headers` override provider header keys.
 - `modelOverrides` can override model metadata (`name`, `api`, `kind`, `reasoning`, `thinking`, `input`,
   `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
-  `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `preferWebsockets`, `headers`, `compat`,
+  `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `sideTurnCache`, `preferWebsockets`, `headers`, `compat`,
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
   `extraBody`, and `whenThinking`).
@@ -756,6 +767,8 @@ If `ollama` is not explicitly configured, registry adds an implicit discoverable
 - auth mode: keyless (`auth: none` behavior)
 
 Runtime discovery calls Ollama endpoints and normalizes discovered OpenAI-compatible models to `openai-responses`.
+
+Models whose `/api/show` capabilities include `decision` are discovered as native `ollama-systemone` judges, not chat models. Set `modelRoles.judge` to `ollama/<model-id>`, or to `ollama-cloud/<model-id>` for Ollama Cloud, to use them.
 
 `OLLAMA_CONTEXT_LENGTH` does not configure Ollama's runtime `num_ctx`; set that in Ollama/model configuration separately.
 
@@ -1330,6 +1343,7 @@ the serving engine, or pick the dialect directly; for example,
 - `supportsReasoningEffort` — accept `reasoning_effort`. Default: endpoint/model policy; supported dialects can vary within a provider.
 - `supportsReasoningParams` — whether request shaping may send reasoning params at all. Default: auto (off for GitHub Copilot chat-completions).
 - `supportsReasoningSummary` — allow Responses reasoning summaries. Default: endpoint/model policy; set `false` for endpoints that reject `reasoning.summary`.
+- `encryptedReasoningTrace` — treat `rt1.<version>.<base64>` reasoning-field payloads as encrypted traces: hold them out of thinking text, store them as redacted thinking, and replay them on the reasoning field (`reasoningContentField`). Only the first trace of a turn replays, and on a turn that also carries plain reasoning the trace wins: it replaces the plain content on that field and the other reasoning fields are dropped, so no second channel carries different text (the same with or without `replayReasoningContent`). A field's reasoning run (up to the answer, a tool call, or the stream's end) is a trace only when its whole text is one; any other run streams as thinking. Default: off, except for SubQ.
 - `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
 - `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"kimi"` (`thinking: { type: "enabled", effort }`), `"qwen"` (top-level `enable_thinking`), `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`), or `"chat-template"` (the vLLM/SGLang template dialect: `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking` together, plus `chat_template_kwargs.reasoning_effort` for the selected effort). Default: endpoint/model policy including the provider `type`, normally `"openai"`.
 - `reasoningDisableMode` — escape hatch for the request `--thinking off` sends, when the one `thinkingFormat` implies does not turn the server's thinking off: `"omit"` or `"lowest-effort"` (no off payload; see above), `"none-effort"` (`reasoning_effort: "none"`), `"openrouter-enabled-false"` / `"cline-enabled-false"` (`reasoning: { enabled: false }`), `"venice-disable-thinking"` (`venice_parameters.disable_thinking`), `"zai-thinking-disabled"` (`thinking: { type: "disabled" }`), `"qwen-enable-thinking-false"` (top-level `enable_thinking: false`), `"qwen-template-false"` (`chat_template_kwargs.enable_thinking: false`), or `"chat-template-thinking-false"` (`chat_template_kwargs: { thinking: false, enable_thinking: false }`). Default: derived from `thinkingFormat`.

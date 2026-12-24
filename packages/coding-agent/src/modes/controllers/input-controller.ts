@@ -39,6 +39,7 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { BtwSpanMessage } from "./btw-controller";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -322,6 +323,8 @@ function safeAbort(label: string, fn: () => void): void {
 const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
 const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
 const ESCAPE_GESTURE_MS = 500;
+// How long Enter holds a message bound for an aside: a second Enter within it steers the agent instead.
+const DIRECT_DOUBLE_ENTER_MS = 400;
 
 /** Whether `node` is `root` or lies below it. */
 function containsNode(root: UiNode, node: UiNode): boolean {
@@ -404,6 +407,10 @@ export class InputController {
 	// submission disarms it; a session switch invalidates it, so a word armed in
 	// one session can never run on a single Enter in another.
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
+	/** The last Enter, while its message may become an aside: an empty Enter right after it calls `direct` to steer instead. */
+	#asideEnter: { readonly at: number; readonly direct: () => void } | undefined;
+	/** Settles when the last message held as a possible aside may go out; the next one waits for it, so they keep order. */
+	#asideHold: Promise<unknown> = Promise.resolve();
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
@@ -795,6 +802,7 @@ export class InputController {
 				void this.ctx.handleBtwCopyKey();
 				return true;
 			}
+			if (km.matches(key, "tui.input.tab") && this.ctx.handleBtwTabKey()) return true;
 		}
 		if (km.matches(key, "app.clipboard.pasteImage")) {
 			void this.handleImagePaste();
@@ -891,6 +899,7 @@ export class InputController {
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
+			["app.btw.fold", () => this.ctx.handleBtwFoldKey()],
 			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
@@ -1648,6 +1657,18 @@ export class InputController {
 			const armedBareCommand =
 				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
 			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
+			const asideEnter = this.#asideEnter;
+			this.#asideEnter = undefined;
+			if (
+				asideEnter &&
+				!text &&
+				!hasPendingImages &&
+				!richText?.length &&
+				Date.now() - asideEnter.at < DIRECT_DOUBLE_ENTER_MS
+			) {
+				asideEnter.direct();
+				return;
+			}
 			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
 			if (text || hasPendingImages || richText?.length) agentMesh()?.noteUserInput();
 			if (
@@ -1772,6 +1793,24 @@ export class InputController {
 					}
 				}
 				return;
+			}
+
+			// `steeringTarget: aside`: only a plain message can be an aside. Commands and audio (a side turn
+			// cannot hear it) are not, nor is one sent while an approval or a question waits: it answers that.
+			// Registered before any await, so a second Enter counts however long input hooks take.
+			const canBeAside = () =>
+				cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+				!this.ctx.approvalOwnsComposer &&
+				!this.ctx.isAskWaiting &&
+				!inputAudios?.length &&
+				!text.startsWith("/") &&
+				!isCommandDraft(text, richText);
+			let doubleEnter: { readonly held: Promise<unknown>; readonly pressed: Promise<void> } | undefined;
+			if (canBeAside() && parseQueueShorthand(text) === undefined) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				this.#asideHold = Promise.all([Bun.sleep(DIRECT_DOUBLE_ENTER_MS), this.#asideHold]);
+				doubleEnter = { held: this.#asideHold, pressed: promise };
+				this.#asideEnter = { at: Date.now(), direct: resolve };
 			}
 
 			const runner = this.ctx.session.extensionRunner;
@@ -2001,22 +2040,45 @@ export class InputController {
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
-				// answers without interrupting and steers the agent only with what it must act on.
-				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
-				// turn took steer as usual.
-				if (
-					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
-					submittedMode !== "loop" &&
-					!inputAudios?.length &&
-					!text.startsWith("/") &&
-					!isCommandDraft(text, richText) &&
-					(await this.ctx.askBtwWhileWorking({
+				// answers without interrupting and steers the agent only with what it must act on. It is held
+				// briefly first: a second Enter steers it, as does a message no side turn took.
+				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
+					const sessionId = this.ctx.sessionManager.getSessionId();
+					const spanMessage: BtwSpanMessage = {
 						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
 						images,
 						draft: { text, richText, imageLinks: inputImageLinks },
-					}))
-				)
-					return;
+					};
+					// Optimistically show the aside card immediately (no dead air) while allowing a quick
+					// second Enter to cancel it without firing a side turn and steer straight to main.
+					const stage = this.ctx.stageBtwAside?.(spanMessage);
+					const racers: Promise<"direct" | "aside" | "finished" | "stopped">[] = [
+						doubleEnter.pressed.then(() => "direct"),
+						doubleEnter.held.then(() => "aside"),
+					];
+					if (stage) racers.push(stage.runEnded);
+					const outcome = await Promise.race(racers);
+					// The hold is long enough for the session to change, the run to end or compaction to start.
+					if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+						stage?.cancel();
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						return;
+					}
+					if (outcome === "stopped") {
+						stage?.cancel();
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+						return;
+					}
+					if (this.ctx.session.isCompacting) {
+						stage?.cancel();
+						this.ctx.queueCompactionMessage(text, "steer", images, { richText, preserveDraft: true });
+						return;
+					}
+					if (outcome === "aside" && this.ctx.session.isStreaming) {
+						if (stage ? await stage.commit() : await this.ctx.askBtwWhileWorking(spanMessage)) return;
+					}
+					stage?.cancel();
+				}
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
@@ -3503,16 +3565,17 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				// Numbered as the composer will number their chips, after the draft's own images.
-				let n = this.ctx.composer.pendingImages.length;
-				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
-				const lineCount = text.split("\n").length;
-				if (
-					collapsesPaste(text) &&
-					(this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
-				) {
-					await this.#pasteLargeRichText(text, lineCount, images, hold);
-					return;
+				// Markers add no lines, so the text alone tells whether the menu or a file is in reach.
+				const unmarked = parts.filter(part => typeof part === "string").join("");
+				const lineCount = unmarked.split("\n").length;
+				if (this.#savesLargePasteToFile(unmarked, lineCount) || this.#largePasteOpensMenu(lineCount)) {
+					// Numbered as the composer will number their chips, after the images the draft keeps.
+					let n = this.ctx.composer.keptImageCount();
+					const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
+					if (collapsesPaste(text)) {
+						await this.#pasteLargeRichText(text, lineCount, images, hold);
+						return;
+					}
 				}
 			}
 			await this.#routeImagePaste(

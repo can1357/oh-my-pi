@@ -16,7 +16,7 @@ import { RemoteUsage } from "../thread/services/auth-remote";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
-	estimateContextToolSchemaTokens,
+	computeSessionToolSchemaTokens,
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
@@ -51,6 +51,43 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
+}
+
+export interface AuthoritativeServerOccupancy {
+	/** Server occupancy plus post-anchor additions, without local pruning deductions. */
+	readonly tokens: number;
+	readonly anchorMessage: AssistantMessage;
+}
+
+/** Whether this assistant has current server occupancy rather than billing or a local estimate. */
+export function isAuthoritativeServerAnchor(
+	message: AgentMessage | undefined,
+	model: Pick<Model, "provider" | "id">,
+): message is AssistantMessage & { usage: Usage & { contextTokens: number } } {
+	if (message?.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") {
+		return false;
+	}
+	if (message.provider !== model.provider || message.model !== model.id) return false;
+	const tokens = message.usage?.contextTokens;
+	return (
+		typeof tokens === "number" &&
+		Number.isFinite(tokens) &&
+		tokens > 0 &&
+		message.usage.contextTokensSource !== "estimate"
+	);
+}
+
+/** Count only messages the server has not already included in the anchor's usage. */
+export function countServerOccupancyTail(
+	tokenizer: Tokenizer,
+	messages: readonly AgentMessage[],
+	anchorIndex: number,
+): number {
+	let tokens = 0;
+	for (let index = usageTailStart(messages, anchorIndex); index < messages.length; index++) {
+		tokens += tokenizer.countMessage(messages[index]);
+	}
+	return tokens;
 }
 
 function correctedPromptTokens(assistant: AssistantMessage): number {
@@ -111,10 +148,7 @@ export class SessionStatsTracker {
 	/** Tool-schema tokens the active model carries in its prompt. */
 	#currentToolSchemaTokens(tokenizer = this.#tokenizer): number {
 		const session = this.#host.session;
-		return estimateContextToolSchemaTokens(session.agent?.state?.tools ?? [], tokenizer, session.model, {
-			sourceRevision: session.settings?.revision,
-			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
-		});
+		return computeSessionToolSchemaTokens(session, tokenizer, session.settings?.revision);
 	}
 
 	/**
@@ -387,6 +421,70 @@ export class SessionStatsTracker {
 		return { usedTokens, anchored };
 	}
 
+	/**
+	 * Resolve the newest persisted server report after the last compaction or reset, never a pending snapshot.
+	 * Aborted and failed turns carry no report, so they count as additions after the previous one. A newer
+	 * estimate, another model's turn, or a rejection demanding a shorter history voids it instead.
+	 */
+	getServerManagedOccupancy(
+		model: Pick<Model, "provider" | "id">,
+		pendingMessages?: readonly AgentMessage[],
+	): AuthoritativeServerOccupancy | undefined {
+		const branch = this.#host.sessionManager.getBranchView();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type === "compaction" || entry.type === "reset_boundary") break;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const anchorMessage = entry.message;
+			if (
+				anchorMessage.stopReason === "aborted" ||
+				(anchorMessage.stopReason === "error" && anchorMessage.errorRequiresCompaction !== true)
+			) {
+				continue;
+			}
+			if (!isAuthoritativeServerAnchor(anchorMessage, model)) return undefined;
+			const snapshot = anchorMessage.contextSnapshot;
+			// A reopened session's process-local epoch restarts at zero.
+			if (!((snapshot?.compactionEpoch ?? 0) >= this.#compactionEpoch)) return undefined;
+
+			const messages = this.#host.agent.state.messages;
+			let anchorIndex = messages.lastIndexOf(anchorMessage);
+			if (anchorIndex < 0) {
+				anchorIndex = messages.findLastIndex(
+					message =>
+						message.role === "assistant" &&
+						message.timestamp === anchorMessage.timestamp &&
+						message.model === anchorMessage.model &&
+						message.provider === anchorMessage.provider,
+				);
+			}
+			if (anchorIndex < 0) return undefined;
+
+			const tokenizer = this.#tokenizer;
+			let nonMessageGrowth = 0;
+			if (snapshot) {
+				const current = this.#currentNonMessageSnapshot(tokenizer);
+				if (snapshot.toolSchemaTokens === undefined) {
+					nonMessageGrowth = Math.max(0, current.nonMessageTokens - snapshot.nonMessageTokens);
+				} else {
+					const schemaDelta = current.toolSchemaTokens - snapshot.toolSchemaTokens;
+					nonMessageGrowth =
+						Math.max(0, schemaDelta) +
+						Math.max(0, current.nonMessageTokens - snapshot.nonMessageTokens - schemaDelta);
+				}
+			}
+			return {
+				anchorMessage,
+				tokens:
+					anchorMessage.usage.contextTokens +
+					nonMessageGrowth +
+					countServerOccupancyTail(tokenizer, messages, anchorIndex) +
+					(pendingMessages ? tokenizer.countMessages(pendingMessages) : 0),
+			};
+		}
+		return undefined;
+	}
+
 	/** Returns the current provider-context token breakdown. */
 	getContextBreakdown(options?: {
 		contextWindow?: number;
@@ -456,15 +554,30 @@ export class SessionStatsTracker {
 		return this.#currentNonMessageSnapshot();
 	}
 
+	#currentNonMessageTokens(tokenizer = this.#tokenizer): number {
+		const session = this.#host.session;
+		return computeNonMessageTokens(session, tokenizer, session.settings?.revision);
+	}
+
 	#currentNonMessageSnapshot(tokenizer = this.#tokenizer): Required<NonMessageSnapshot> {
 		return {
-			nonMessageTokens: computeNonMessageTokens(
-				this.#host.session,
-				tokenizer,
-				this.#host.session.settings?.revision,
-			),
+			nonMessageTokens: this.#currentNonMessageTokens(tokenizer),
 			toolSchemaTokens: this.#currentToolSchemaTokens(tokenizer),
 		};
+	}
+
+	/** A held change may fold after prompt setup. Anchor the reply to the head this request captured. */
+	capturePendingHead(): void {
+		const pending = this.#pendingContextSnapshot;
+		if (!pending) return;
+		const tokenizer = this.#tokenizer;
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
+		const toolSchemaTokens = this.#currentToolSchemaTokens(tokenizer);
+		if (pending.nonMessageTokens === nonMessageTokens && pending.toolSchemaTokens === toolSchemaTokens) return;
+		pending.promptTokens = Math.max(0, pending.promptTokens + nonMessageTokens - pending.nonMessageTokens);
+		pending.nonMessageTokens = nonMessageTokens;
+		pending.toolSchemaTokens = toolSchemaTokens;
+		this.#contextUsageRevision++;
 	}
 
 	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
@@ -496,11 +609,7 @@ export class SessionStatsTracker {
 		this.#compactionEpoch++;
 		if (!this.#pendingContextSnapshot) return;
 		const tokenizer = this.#tokenizer;
-		const nonMessageTokens = computeNonMessageTokens(
-			this.#host.session,
-			tokenizer,
-			this.#host.session.settings?.revision,
-		);
+		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
 			promptTokens: nonMessageTokens + tokenizer.countMessages(messages),
@@ -509,7 +618,7 @@ export class SessionStatsTracker {
 		});
 	}
 
-	/** Records provider usage headers against the active session account. */
+	/** Records provider usage headers against the credential that signed the request. */
 	ingestProviderUsageHeaders(response: ProviderResponseMetadata, model?: Model): void {
 		const provider = model?.provider;
 		if (!provider) return;
@@ -518,6 +627,7 @@ export class SessionStatsTracker {
 			sessionId: this.#host.agent.sessionId,
 			baseUrl: this.#host.modelRegistry.getProviderBaseUrl?.(provider),
 			responseStatus: response.status,
+			credentialId: response.credentialId,
 		};
 		if (usage instanceof RemoteUsage) usage.recordHeaders(provider, response.headers, options);
 		else usage.ingestHeaders(provider, response.headers, options);

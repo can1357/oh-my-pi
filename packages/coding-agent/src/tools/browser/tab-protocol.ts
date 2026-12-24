@@ -1,5 +1,6 @@
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { ImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
+import type { CursorAppearance } from "../cursor-appearance";
 import { ToolError } from "../tool-errors";
 import type { Viewport } from "puppeteer-core";
 import type { FrontTabSource, NativeTabWindow } from "./native-windows";
@@ -68,6 +69,11 @@ export interface SessionSnapshot {
 	screenshotLimits?: ScreenshotLimits;
 	/** The session's eval has the computer prelude: notices may name `computer.window(id)`. */
 	computerWindows?: boolean;
+	/**
+	 * How the omp relay's page overlay draws this call's input: the calling agent's cursor. Unset for other tabs and for
+	 * omp's own runs (an open's navigation), which leave the tab's last appearance as it was.
+	 */
+	cursor?: { slot?: number; appearance: CursorAppearance };
 }
 
 /**

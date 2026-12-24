@@ -552,8 +552,10 @@ pub struct UnitStart<'a> {
 	pub job:      JobId,
 	pub text:     &'a BStr,
 	pub detached: bool,
-	pub std_out:  bool,
-	pub std_err:  bool,
+	/// Inherited output descriptors a capture would replace. These may
+	/// already lead to the enclosing background job's capture.
+	pub std_out:  Option<&'a FdRef>,
+	pub std_err:  Option<&'a FdRef>,
 }
 
 /// Replacements for inherited output descriptors.
@@ -744,7 +746,9 @@ pub enum StdioSpec {
 	/// stream gives the null device.
 	Closed,
 	/// Engine fd object without an OS handle (in-memory pipe, VFS file): the
-	/// host creates an OS pipe and pumps between it and this object.
+	/// host creates an OS pipe and pumps between it and this object. The shell
+	/// may read an input too while the external runs, so the host fills the
+	/// pipe under [`FdRef::read_ahead`].
 	Pipe(FdRef),
 	/// A host file the host can wire up itself.
 	File(Box<dyn File>),

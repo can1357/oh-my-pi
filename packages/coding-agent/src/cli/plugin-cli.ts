@@ -5,10 +5,12 @@
  */
 
 import * as path from "node:path";
-import { APP_NAME, getPluginsNodeModules, getProjectDir } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getPluginsNodeModules, getProjectDir, postmortem } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { Settings } from "../config/settings";
 import { resolveOrDefaultProjectRegistryPath } from "../discovery/helpers";
 import { PluginManager, parseSettingValue, validateSetting } from "../extensibility/plugins";
+import { cfgPluginsDoctorLoadExtensions } from "../extensibility/settings";
 import { setInstalledPluginEnabled } from "../extensibility/plugins/toggle";
 import {
 	getInstalledPluginsRegistryPath,
@@ -45,6 +47,7 @@ export interface PluginCommandArgs {
 	flags: {
 		json?: boolean;
 		fix?: boolean;
+		loadExtensions?: boolean;
 		force?: boolean;
 		dryRun?: boolean;
 		local?: boolean;
@@ -756,13 +759,17 @@ async function handleLink(
 
 async function handleDoctor(
 	manager: PluginManager,
-	flags: { json?: boolean; fix?: boolean; dryRun?: boolean },
+	flags: { json?: boolean; fix?: boolean; loadExtensions?: boolean; dryRun?: boolean },
 ): Promise<void> {
 	if (flags.fix) refuseDryRun(flags, "doctor --fix");
-	const checks = await manager.doctor({ fix: flags.fix });
+	const settings = await Settings.loadReadOnly({ cwd: getProjectDir() });
+	const loadExtensions = flags.loadExtensions === true || cfgPluginsDoctorLoadExtensions.get(settings);
+	const checks = await manager.doctor({ fix: flags.fix, loadExtensions });
 
 	if (flags.json) {
 		console.log(JSON.stringify(checks, null, 2));
+		// Loading plugin extensions may leave timers or sockets open.
+		if (loadExtensions) await postmortem.quit(0);
 		return;
 	}
 
@@ -795,6 +802,8 @@ async function handleDoctor(
 		}
 		process.exit(1);
 	}
+	// Loading plugin extensions may leave timers or sockets open.
+	if (loadExtensions) await postmortem.quit(0);
 }
 
 async function handleFeatures(

@@ -27,6 +27,7 @@ import type {
 } from "../usage";
 import { githubApiBaseUrlFor } from "../usage/github-copilot";
 import { DEFAULT_USAGE_PROVIDERS } from "../usage/registry";
+import { wrapFetchForProxy } from "../utils/proxy";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialBlocks } from "./blocks";
@@ -46,7 +47,7 @@ import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
 import type { OAuthRefresher } from "./refresh";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
-import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } from "./types";
+import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi, UsageHeaderIngestOptions } from "./types";
 import {
 	blockUsageReports,
 	dedupeUsageReports,
@@ -169,6 +170,8 @@ export class UsageService implements UsageApi {
 	#billingModeProbes: Map<string, Promise<void>> = new Map();
 	/** Resolved failure-cache key for each stored row in the latest poll, including cache hits. */
 	#rowFailureKeys = new Map<string, string>();
+	/** Usage providers already warned about by {@link supports}. */
+	readonly #throwingSupports = new WeakSet<UsageProvider>();
 	/** How long a fetched report stays fresh; `null` turns polling off (see {@link #offProbeDue}). */
 	#refreshIntervalMs: number | null = USAGE_REPORT_TTL_MS;
 	/** Polling off: the cache refresh epoch each report key last probed under. */
@@ -214,6 +217,20 @@ export class UsageService implements UsageApi {
 			this.#configuredUsageProviders.get(provider) ??
 			this.#deps.usageProviders(provider)
 		);
+	}
+
+	/** Whether `usageProvider` can report for `params`. One that throws cannot, so it fails no other provider's usage. */
+	supports(usageProvider: UsageProvider, params: UsageFetchParams): boolean {
+		try {
+			return !usageProvider.supports || usageProvider.supports(params);
+		} catch {
+			if (!this.#throwingSupports.has(usageProvider)) {
+				this.#throwingSupports.add(usageProvider);
+				// Not the error's text, which may hold the credential.
+				logger.warn("Usage provider threw while checking for support; skipping it", { provider: params.provider });
+			}
+			return false;
+		}
 	}
 
 	/**
@@ -346,7 +363,7 @@ export class UsageService implements UsageApi {
 			const signal = AbortSignal.timeout(this.requestTimeoutMs);
 			const { tokenBasedBilling } = await discoverGitHubCopilotAccount(
 				apiKey.accessToken,
-				this.fetch,
+				wrapFetchForProxy(this.fetch, provider),
 				signal,
 				githubApiBaseUrlFor(apiKey.enterpriseUrl),
 			);
@@ -439,14 +456,20 @@ export class UsageService implements UsageApi {
 			}
 		}
 
-		if (providerImpl.supports && !providerImpl.supports(params)) return null;
+		if (!this.supports(providerImpl, params)) return null;
 
 		try {
 			const previousReport = this.#deps.cache.getStale<UsageReport | null>(
 				this.#deps.cache.reportKey(request),
 			)?.value;
 			const report = await providerImpl.fetchUsage(params, {
-				fetch: this.fetch,
+				fetch: wrapFetchForProxy(this.fetch, params.provider),
+				history: sinceMs => {
+					const accountKey = usageCacheIdentity(request.credential);
+					return this.history({ provider: request.provider, sinceMs }).filter(
+						entry => entry.accountKey === accountKey,
+					);
+				},
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
@@ -543,30 +566,35 @@ export class UsageService implements UsageApi {
 		const providerImpl = this.providerFor(request.provider);
 		const floor = providerImpl?.minRefreshIntervalMs ?? 0;
 		const interval = this.#refreshIntervalMs;
+		// A refresh asked while a 429 held the endpoint is still owed to reports fetched before it.
+		const owedRefresh = (report: UsageReport | null | undefined): boolean =>
+			!!report && report.fetchedAt <= this.#deps.cache.heldRefreshAt(request);
 		if (
 			cached &&
 			cached.expiresAt > now &&
 			(interval === null ||
 				cached.expiresAt - now <= Math.max(interval, floor) ||
-				(cached.refreshNotBefore ?? 0) > now)
+				(cached.refreshNotBefore ?? 0) > now) &&
+			!owedRefresh(cached.value)
 		) {
 			return cached.value;
 		}
 		// Status polling and credential selection never start or await an on-demand probe.
 		if (options.background && providerImpl?.onDemandOnly) return null;
 
+		const failure = this.#deps.cache.get<number | null>(failureKey);
+		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
+		const held = throttle !== undefined && throttle.expiresAt > now;
+		if (held || (failure && failure.expiresAt > now)) {
+			const lastGood = this.#deps.cache.lastGood(cacheKey);
+			// Only the hold lets a report stand in for the refresh it is owed.
+			return held || !owedRefresh(lastGood) ? lastGood : null;
+		}
+
+		// Polling off spends its one probe per refresh only once a probe can run.
 		if (interval === null) {
 			const lastGood = this.#deps.cache.lastGood(cacheKey);
 			if (!this.#offProbeDue(request.provider, cacheKey, lastGood, now)) return lastGood;
-		}
-
-		const failure = this.#deps.cache.get<number | null>(failureKey);
-		if (failure && failure.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
-		}
-		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
-		if (throttle && throttle.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
 		}
 
 		// Invalidation must not fork an already-running credential probe. Share it;
@@ -617,7 +645,8 @@ export class UsageService implements UsageApi {
 			// Read the current cache, not the snapshot at probe start. A reset
 			// can preserve unaffected windows while another account gets blocked.
 			const retainLastGood = providerImpl?.retainLastGoodOnFailure !== false;
-			const lastGood = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
+			const retained = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
+			const lastGood = owedRefresh(retained) ? null : retained;
 			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
 			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
 			const coolDown = Date.now() + failureBackoffMs + backoffJitter;
@@ -736,15 +765,11 @@ export class UsageService implements UsageApi {
 	}
 
 	/** Merge rate-limit headers into the latest account report. */
-	ingestHeaders(
-		provider: Provider,
-		headers: Record<string, string>,
-		options?: { sessionId?: string; baseUrl?: string; responseStatus?: number },
-	): boolean {
+	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
 		const parseHeaders = this.providerFor(provider)?.parseRateLimitHeaders;
 		if (!parseHeaders) return false;
 
-		const credential = this.#deps.affinity.activeOAuth(provider, options?.sessionId);
+		const credential = this.#signingOAuth(provider, options);
 		if (!credential) return false;
 
 		const cacheKey = this.#deps.cache.reportKey(oauthUsageRequest(provider, credential, options?.baseUrl));
@@ -818,6 +843,17 @@ export class UsageService implements UsageApi {
 		return true;
 	}
 
+	/**
+	 * The OAuth credential whose headers a response carries: the row that signed
+	 * the request when known, else the session's sticky credential. The sticky
+	 * pin can move while a request is in flight, so a known row never falls back.
+	 */
+	#signingOAuth(provider: Provider, options: UsageHeaderIngestOptions | undefined): OAuthCredential | undefined {
+		if (options?.credentialId === undefined) return this.#deps.affinity.activeOAuth(provider, options?.sessionId);
+		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === options.credentialId)?.credential;
+		return credential?.type === "oauth" ? credential : undefined;
+	}
+
 	/** Collect resolved account requests, restricted to runtime providers when the store owns aggregate reports. */
 	async #collectUsageRequests(
 		options?: UsageReportsOptions,
@@ -862,7 +898,7 @@ export class UsageService implements UsageApi {
 						break;
 					}
 				}
-				if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
+				if (this.supports(providerImpl, request)) requests.push(request);
 				continue;
 			}
 			// Probe with the key requests send (KeyCascade): a runtime or models.yml
@@ -904,7 +940,7 @@ export class UsageService implements UsageApi {
 				}
 				if (!apiKey) continue;
 				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
-				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				if (!this.supports(providerImpl, request)) continue;
 				requests.push(request);
 				continue;
 			}
@@ -917,7 +953,7 @@ export class UsageService implements UsageApi {
 				for (const entry of entries) {
 					if (entry.credential.type !== "oauth") continue;
 					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
-					if (providerImpl.supports && !providerImpl.supports(request)) continue;
+					if (!this.supports(providerImpl, request)) continue;
 					// Same stored-row attribution contract as the generic loop
 					// below (e.g. xai-oauth probes take this path).
 					request.credentialId = entry.id;
@@ -927,7 +963,7 @@ export class UsageService implements UsageApi {
 				const oauthToken = $pickenv(...oauthTokenEnv);
 				if (!hasUsableStoredOAuthCredential && oauthToken) {
 					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
-					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
+					if (this.supports(providerImpl, request)) requests.push(request);
 				}
 				continue;
 			}
@@ -947,7 +983,7 @@ export class UsageService implements UsageApi {
 				} else {
 					request = oauthUsageRequest(provider, credential, baseUrl);
 				}
-				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				if (!this.supports(providerImpl, request)) continue;
 				request.credentialId = entry.id;
 				requests.push(request);
 			}
@@ -1206,6 +1242,7 @@ export class UsageService implements UsageApi {
 				this.#usageReportsInFlight.set(overrideKey, shared);
 			}
 			const fetched = await raceSignal(shared, options?.signal, "usage fetch aborted");
+			if (fetched === null) options?.onStoreFetchFailed?.();
 			const reports =
 				fetched && options?.provider !== undefined
 					? fetched.filter(report => report.provider === options.provider)
@@ -1267,7 +1304,7 @@ export class UsageService implements UsageApi {
 			for (const entry of this.#deps.pool.entries(provider)) {
 				if (entry.credential.type !== "oauth" || store.coversUsage(provider, entry.credential)) continue;
 				const request = oauthUsageRequest(provider, entry.credential, baseUrl);
-				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				if (!this.supports(providerImpl, request)) continue;
 				request.credentialId = entry.id;
 				requests.push(request);
 			}
@@ -1343,7 +1380,9 @@ export class UsageService implements UsageApi {
 	/**
 	 * Discard cached usage reports before a user-requested refresh. The next
 	 * read probes upstream serially per provider unless a failure cooldown is
-	 * active. Failed probes never replay an invalidated last-good snapshot.
+	 * active. Failed probes never replay an invalidated last-good snapshot. An
+	 * endpoint a 429 is holding keeps its reports until the hold ends, since
+	 * nothing can probe it before then; the first read after it probes.
 	 */
 	async invalidate(provider?: string, signal?: AbortSignal): Promise<void> {
 		await this.#deps.cache.clearReports(provider, () => this.#collectUsageRequests());

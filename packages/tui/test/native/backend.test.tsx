@@ -627,6 +627,35 @@ describe("native reconciler", () => {
 		expect(h.doc().settled.has("main/call")).toBe(true);
 	});
 
+	it("settles a finished block again after moving it, so it never blocks eviction", async () => {
+		const row = (key: string) => <text key={key} ref={settle} text={key} />;
+		const [a, b, c] = [row("a"), row("b"), row("c")];
+		const order = signal([a, b, c]);
+		const h = await mount(() => ({ main: () => order() }));
+		const ops = h.run(() => order.set([c, a, b]));
+		expect(ops).toEqual([
+			["move", "main/c", "main", "main/a"],
+			["settle", "main/c"],
+		]);
+		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b", "main/c"]);
+	});
+
+	it("leaves a moved block unsettled when a live one takes its place in the same frame", async () => {
+		const live = signal(false);
+		const row = (key: string, done = true) => <text key={key} ref={done ? settle : undefined} text={key} />;
+		const h = await mount(() => ({
+			main: () => (live() ? [row("c", false), row("a"), row("b")] : [row("a"), row("b"), row("c")]),
+		}));
+		h.run(() => live.set(true));
+		expect(
+			h
+				.doc()
+				.tree("main")
+				.c?.map(node => node.id),
+		).toEqual(["main/c", "main/a", "main/b"]);
+		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b"]);
+	});
+
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
 		const prepend = signal(false);
 		const keep = signal(true);
@@ -1155,6 +1184,7 @@ describe("native pacing and transport", () => {
 					<col key="reply" onSelect={href => picked.push(href)} onAction={act => acts.push(act)}>
 						<md key="text" text="[grow this](cc-stretch:open/1/0/2)" />
 						<md key="thought" text="[aside](cc-stretch:open/1/0/3)" links={[]} />
+						<md key="narrow" text="[aside](cc-stretch:open/1/0/4)" links={["cc-stretch", "unrouted"]} />
 						<button key="b" text="Link" />
 					</col>
 				),
@@ -1164,6 +1194,8 @@ describe("native pacing and transport", () => {
 			h.run(() => setLinkSchemes(["cc-stretch"]));
 			expect(h.doc().nodes.get("main/reply/text")?.p.links).toEqual(["cc-stretch"]);
 			expect(h.doc().nodes.get("main/reply/thought")?.p.links).toEqual([]);
+			// A node's own `links` narrow the routed set: a scheme nobody routes is never claimed.
+			expect(h.doc().nodes.get("main/reply/narrow")?.p.links).toEqual(["cc-stretch"]);
 			h.fire({ ev: "action", sf: "s:t", id: "main/reply/text", act: "link", value: "cc-stretch:open/1/0/2" });
 			expect(picked).toEqual(["cc-stretch:open/1/0/2"]);
 			// Another node's own `link` action stays an action.

@@ -28,6 +28,7 @@ import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
@@ -52,10 +53,11 @@ import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { PendingColdCompaction } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { TranscriptViewOptions } from "./transcript-view";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -146,6 +148,8 @@ export interface AgentSessionHandle {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
 	readonly servingModel: ServingModel | undefined;
+	/** The model a usage fallback stands in for; local sessions only. */
+	readonly preferredModel?: PreferredModel;
 	/** Session-local extension roots for post-startup rediscovery. */
 	readonly effectiveExtensionRoots: EffectiveExtensionRoots;
 	/** Whether the hindsight memory backend is active for the session. */
@@ -188,6 +192,12 @@ export interface AgentSessionHandle {
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
 	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/**
+	 * Render this session's full branch transcript (compacted turns and
+	 * running tool calls included) on its home thread; null when the home is
+	 * gone and no mirrored entries are held.
+	 */
+	renderTranscript(options: TranscriptViewOptions): Promise<string | null>;
 	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
@@ -281,6 +291,11 @@ export type ToolExecutionUpdateEvent = Extract<AgentSessionEvent, { type: "tool_
 export function isLocalAgentSession(session: AgentSessionHandle): session is AgentSession {
 	const key: unknown = Reflect.get(session, "instanceKey");
 	return typeof key !== "string" || key.startsWith(`${currentThreadId()}:`);
+}
+
+/** The obfuscator naming the secrets `session` knows; undefined on another thread, where its secrets show unnamed. */
+export function localObfuscator(session: AgentSessionHandle): SecretObfuscator | undefined {
+	return isLocalAgentSession(session) ? session.obfuscator : undefined;
 }
 
 /**

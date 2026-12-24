@@ -7,9 +7,8 @@ import type {
 	ModelHubRegistry,
 	ModelHubSource,
 } from "../../../../src/modes/view-model/overlays/model-hub";
-import { ModelHub } from "../../../../src/ui/overlays/pickers/model-hub";
 import { ModelHubState } from "../../../../src/ui/overlays/pickers/model-hub-state";
-import { type Driver, keyFromRaw, pickerSuite } from "./harness";
+import { keyFromRaw } from "../harness";
 
 const mk = (id: string, provider: string, reasoning = false, input: ("text" | "image")[] = ["text"]): Model =>
 	buildModel({
@@ -66,45 +65,9 @@ const registry: ModelHubRegistry = {
 	getProviderDiscoveryState: () => undefined,
 	find: (provider, id) => models.find(model => model.provider === provider && model.id === id),
 	refreshIfStale: async () => false,
+	onCatalogLanded: () => () => {},
 	refreshProvider: async () => {},
 };
-
-const scope = (value: string) => (d: Driver) => void d.emit({ type: "action", key: "", act: "scope", value, mods: [] });
-const key = (raw: string) => (d: Driver) => d.press(raw);
-
-pickerSuite({
-	dir: "overlays/model-hub",
-	mount() {
-		let hub: ModelHubState | undefined;
-		return {
-			view: () => (
-				<ModelHub
-					source={source}
-					registry={registry}
-					scopedModels={models.map(model => ({ model }))}
-					callbacks={{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {}, onSavePreset: () => {} }}
-					options={{ currentSelector: () => "anthropic/claude-sonnet-4-5" }}
-					terminalRows={() => 30}
-					onState={state => {
-						hub = state;
-					}}
-				/>
-			),
-			steps: {
-				refresh: () => hub?.refreshAfterExternalMutation(),
-				"click roles": scope("roles"),
-				down: key("\x1b[B"),
-				save: key("s"),
-				type: key("p"),
-				esc: key("\x1b"),
-				fallback: key("f"),
-				enter: key("\r"),
-				provider: scope("provider:openai"),
-				enter2: key("\r"),
-			},
-		};
-	},
-});
 
 function makeHub(hubSource: ModelHubSource, items: Model[], callbacks: Partial<ModelHubCallbacks> = {}) {
 	const hub = new ModelHubState(

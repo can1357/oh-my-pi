@@ -218,7 +218,7 @@ function isOpenAIServiceTierApi(api: Api | undefined): boolean {
 function excludesInferredOpenAIServiceTier(provider: Provider | undefined): boolean {
 	// Fireworks has its own priority-only control. GitHub Copilot proxies OpenAI
 	// models but rejects OpenAI's `service_tier` request field.
-	return provider === "fireworks" || provider === "github-copilot";
+	return provider === "fireworks" || provider === "fireworks-nexus" || provider === "github-copilot";
 }
 
 function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
@@ -242,7 +242,11 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * share one `devin` knob whatever lineage they serve.
  */
 export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | undefined {
-	if (model.api === "devin-agent") return model.priorityLane ? "devin" : undefined;
+	if (model.api === "devin-agent") {
+		return model.priorityLane !== undefined || model.serviceTiers?.includes("priority") === true
+			? "devin"
+			: undefined;
+	}
 	const provider = model.provider;
 	if (provider === "openrouter") {
 		if (model.identity.class === "anthropic") return "anthropic";
@@ -344,6 +348,12 @@ export function shouldSendServiceTier(
 	if (provider === "google-vertex" || provider === "fireworks") {
 		return serviceTier === "priority";
 	}
+	// Nexus discovery lists the models that have a Priority lane.
+	if (provider === "fireworks-nexus") {
+		return (
+			serviceTier === "priority" && typeof target === "object" && target.serviceTiers?.includes("priority") === true
+		);
+	}
 	return false;
 }
 
@@ -399,7 +409,7 @@ export function realizesPriorityServiceTier(
 		return anthropicSendsFastMode(model.provider, model.compat, serviceTier) && !anthropicForcesFastMode(model);
 	}
 	if (model.provider === "anthropic") return true;
-	if (model.api === "devin-agent") return model.priorityLane !== undefined;
+	if (model.api === "devin-agent") return serviceTierFamily(model) === "devin";
 	if (model.provider === "openrouter") {
 		const family = serviceTierFamily(model);
 		return family === "openai" || family === "google";
@@ -518,10 +528,22 @@ export function coerceServiceTierByFamily(value: unknown): ServiceTierByFamily |
 	}
 }
 
+export interface ServerManagedContextQuery {
+	readonly model: Pick<Model, "api" | "provider" | "id">;
+	/** Active provider routing session ID. */
+	readonly sessionId: string;
+}
+
 export interface ProviderSessionState {
 	close(): void;
 	/** Release one routing session after its final request, preserving shared provider fallbacks. */
 	releaseSession?(sessionId: string): void;
+	/**
+	 * Synchronous, side-effect-free probe for ownership of the active transcript.
+	 * Return true only for a live or cleanly resumable conversation on this
+	 * model whose server usage is authoritative across remote compaction.
+	 */
+	managesServerContext?(query: ServerManagedContextQuery): boolean;
 }
 
 /**
@@ -566,6 +588,8 @@ export interface ProviderResponseMetadata {
 	headers: Record<string, string>;
 	requestId?: string | null;
 	metadata?: Record<string, unknown>;
+	/** Stored credential row that signed the request behind this response, when known. */
+	credentialId?: number;
 }
 
 export interface RawSseEvent {
@@ -645,21 +669,43 @@ export type OpenAIResponseInclude =
 /** Why a replay-safe retry discarded an attempt; see {@link StreamOptions.onDiscardedAttempt}. */
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
+/** One MLP neuron pushed by `dose` times its layer's typical residual norm; a negative dose pushes the other way. */
+export interface NeuronDose {
+	readonly layer: number;
+	readonly neuron: number;
+	readonly dose: number;
+}
+
+/** Neurons to dose and the model they belong to: their indices mean nothing to another one. */
+export interface ModelDoses {
+	readonly modelId: string;
+	readonly neurons: readonly NeuronDose[];
+}
+
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
-	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
-	 * the model meant cannot always be told from call syntax it repeats out of
-	 * a file, a page or an image. Off, such a call is reported as a failed
-	 * tool call and nothing runs.
+	 * catalog gives a text-call grammar. Off unless `true`, and dangerous on: a
+	 * call the model meant cannot be told from call syntax it repeats out of a
+	 * file, a page or an image, or was talked into spelling out. Off, such a
+	 * call is reported as a failed tool call and nothing runs.
 	 */
 	textToolCalls?: boolean;
+	/**
+	 * Whether a call the model wrote as text lacks the intent argument its tool
+	 * was sent with. Such a call is likely copied from content that never saw
+	 * the schema, so it is refused even with {@link textToolCalls} on. The
+	 * reverse proves nothing: a call with an intent is trusted no further.
+	 */
+	textCallLacksIntent?: (name: string, args: Readonly<Record<string, unknown>>) => boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
 	minP?: number;
 	presencePenalty?: number;
 	repetitionPenalty?: number;
+	/** MLP neurons to dose at every token. Sent only to models with `supportsDoses`. */
+	doses?: readonly NeuronDose[];
 	/**
 	 * Stop sequences. Anthropic encodes as `stop_sequences` (array, max 4);
 	 * OpenAI chat-completions encodes as `stop` (string or array of up to 4);
@@ -774,6 +820,8 @@ export interface StreamOptions {
 	 * `x-grok-conv-id`; when omitted, they fall back to `sessionId`.
 	 */
 	promptCacheKey?: string;
+	/** Cache route of an independent fork. Unlike parentSessionId this never inherits request controls. */
+	cacheAffinitySessionId?: string;
 	/**
 	 * OpenAI GPT-5.6+ prompt-cache policy. Ignored by providers that do not
 	 * support explicit OpenAI cache breakpoints; explicit mode fails locally on
@@ -834,6 +882,12 @@ export interface StreamOptions {
 	 * parent's cache affinity (session headers).
 	 */
 	parentSessionId?: string;
+	/**
+	 * Explicit cursor role in the session radix tree. Only `"main"` turns record
+	 * the session's frozen live wire root for downstream forks (e.g. V2 compaction);
+	 * local summarizers and side requests without `"main"` never overwrite it.
+	 */
+	cursorRole?: "main" | "fork";
 	/**
 	 * Provider state of the {@link parentSessionId} session, for a side request that keeps its own
 	 * `providerSessionState` map. The parent's per-conversation request controls (OpenAI
@@ -992,6 +1046,15 @@ export interface StreamOptions {
 	fetch?: FetchImpl;
 	/** Current session working directory for providers that need workspace-scoped discovery. */
 	cwd?: string;
+	/**
+	 * This request will not be continued. Antigravity CLI runs it on a
+	 * disposable host so the finished process is stopped and its conversation
+	 * files are deleted when the request ends, even when `sessionId` is set.
+	 * Other built-in providers ignore this flag. Providers registered by
+	 * extensions receive it too: a stateful one should answer on a throwaway
+	 * session, since `sessionId` can name the live conversation.
+	 */
+	oneOff?: boolean;
 
 	/** Cursor exec/MCP tool handlers (cursor-agent only). */
 	execHandlers?: CursorExecHandlers;
@@ -1094,6 +1157,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * {@link hideThinkingSummary} wins.
 	 */
 	thinkingProgressUpdates?: boolean;
+	/**
+	 * Show short live titles of what the model is working on instead of
+	 * reasoning summaries, where the endpoint writes them (Anthropic
+	 * `thinking.display: "titles"`). Elsewhere summaries are unchanged. Wins over
+	 * {@link thinkingProgressUpdates}; {@link hideThinkingSummary} wins over both.
+	 */
+	thinkingTitles?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
@@ -1193,6 +1263,21 @@ export interface TextContent {
 	type: "text";
 	text: string;
 	textSignature?: string; // e.g., for OpenAI responses, message metadata (legacy id string or TextSignatureV1 JSON)
+	/**
+	 * Where `text` of a signed Anthropic Messages turn differs from what the model
+	 * wrote: it copied defused markup, which is stored restored
+	 * (`utils/tool-markup-defuse.ts`). Replay puts the spaces back, so the turn's
+	 * signature still covers its text. Never sent to a provider.
+	 */
+	restoredMarkup?: RestoredMarkup;
+}
+
+/** The zero-width spaces taken out of a {@link TextContent.text}. */
+export interface RestoredMarkup {
+	/** Length of the text they were taken out of; any other length means the text was rewritten since. */
+	length: number;
+	/** Ascending offsets into that text, one per space. */
+	offsets: number[];
 }
 
 export interface ThinkingContent {
@@ -1218,6 +1303,12 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * `true`: `thinking` holds short status titles, one per line, that the provider
+	 * wrote in place of a summary (Anthropic `thinking.display: "titles"`). They
+	 * describe the reasoning without carrying it, so only the signed block replays.
+	 */
+	titles?: boolean;
 	/**
 	 * How long the model spent on this block (ms), from its `thinking_start` to its
 	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
@@ -1329,8 +1420,10 @@ export interface VideoReferenceContent {
 	sourcePath: string;
 	/** Container MIME type (e.g. `video/mp4`). */
 	mimeType: string;
-	/** Contact-sheet preview image used for UI display and fallback on models without native `video_read`. */
+	/** Contact-sheet preview image used for UI display and fallback on models that cannot take the video. */
 	preview?: ImageContent;
+	/** Base64 bytes, loaded only into a request to a model that takes inline video; never stored in history. */
+	data?: string;
 	/** Optional probed stream metadata. */
 	metadata?: {
 		durationSeconds?: number;
@@ -1338,6 +1431,8 @@ export interface VideoReferenceContent {
 		height?: number;
 		sourceFps?: number;
 		hasAudio?: boolean;
+		/** File size in bytes. */
+		fileSize?: number;
 	};
 }
 
@@ -1461,6 +1556,8 @@ export interface VideoReadToolResultMetadata {
 	type: "video_read";
 	execution: "client" | "server";
 	output: VideoReadMediaWireOutput | string;
+	/** Text sent to the model after the result, whose output has no field for it. */
+	note?: string;
 }
 
 export type ToolResultProviderMetadata =
@@ -1887,6 +1984,12 @@ export interface AssistantMessage {
 	 */
 	errorInternal?: boolean;
 	/**
+	 * True when the provider rejected the request because it requires a shorter
+	 * history, even if the request fits the local context window. Routes directly
+	 * to history compaction without retry, fallback-model switch, or context promotion.
+	 */
+	errorRequiresCompaction?: boolean;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the
@@ -1936,6 +2039,11 @@ export interface ToolResultMessage<TDetails = unknown> {
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
 	/**
+	 * Timestamp when output was structurally compacted (ms since epoch). Kept
+	 * separate from `prunedAt` so a tighter pass can still escalate it to full elision.
+	 */
+	compactedAt?: number;
+	/**
 	 * Timestamp when this tool result and its paired toolCall block were collapsed
 	 * out of LLM context together (ms since epoch). Persisted for transcript display,
 	 * omitted from provider requests and token counts.
@@ -1966,7 +2074,10 @@ export interface ToolResultMessage<TDetails = unknown> {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
-export type Message = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage;
+export type Message = (UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage) & {
+	/** When shake rewrote this part of the prefix for subsequent turns. */
+	shakeRewriteAt?: number;
+};
 
 /** Yield every image block of the messages that can carry images (user, developer, tool result), in order. */
 export function* messageImageBlocks(messages: readonly Message[]): Generator<ImageContent> {

@@ -3,6 +3,7 @@
  */
 
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isAlternateFormReadSelector } from "@oh-my-pi/pi-utils";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage, AgentToolCall } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
@@ -15,7 +16,7 @@ import {
 	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
-import { isAlternateFormReadSelector, splitReadSelector } from "./utils";
+import { resolveReadTarget } from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
@@ -81,6 +82,20 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	pruneUseless: true,
 };
 
+export interface PlannedToolResultPrune {
+	entryId: string;
+	toolCallId: string;
+	notice: string;
+	tokensSaved: number;
+}
+
+export interface SupersedePrunePlan {
+	items: PlannedToolResultPrune[];
+	tokensSaved: number;
+}
+
+const NOTHING_PLANNED: SupersedePrunePlan = { items: [], tokensSaved: 0 };
+
 export interface PruneResult {
 	prunedCount: number;
 	tokensSaved: number;
@@ -128,7 +143,11 @@ export const USELESS_NOTICE = "[Uneventful result elided]";
  * {@link SupersedeCompleteFn}). Return `undefined` to exempt a call from
  * supersede grouping.
  */
-export type SupersedeKeyFn = (toolName: string, args: Record<string, unknown>) => string | undefined;
+export type SupersedeKeyFn = (
+	toolName: string,
+	args: Record<string, unknown>,
+	result?: ToolResultMessage,
+) => string | undefined;
 
 /**
  * Whether a successful keyed result shows its whole target, so a result for a
@@ -385,7 +404,7 @@ function collectSupersededResults(
 		const toolCall = toolCalls.get(message.toolCallId);
 		if (!toolCall) continue;
 		if (isProtectedToolResult(message, toolCall, protectedTools)) continue;
-		const key = supersedeKey(toolCall.name, toolCall.arguments as Record<string, unknown>);
+		const key = supersedeKey(toolCall.name, toolCall.arguments as Record<string, unknown>, message);
 		if (key === undefined) continue;
 		const separator = key.indexOf("\u0000");
 		const sameKey = newerByKey.get(key);
@@ -449,11 +468,11 @@ function collectUselessResults(
  * Never mutates entries before `keepBoundaryId` (summarized away — not sent),
  * and never walks them unless a sent result's call lives there.
  */
-export function pruneSupersededToolResults(
+function selectSupersededCandidates(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
-): PruneResult {
+): SupersedeCandidate[] {
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
 	const toolCalls = new SentToolCalls(entries, boundaryIndex);
 	const candidates = config.supersedeKey
@@ -481,7 +500,7 @@ export function pruneSupersededToolResults(
 		}
 		candidates.sort((a, b) => a.index - b.index);
 	}
-	if (candidates.length === 0) return NOTHING_PRUNED;
+	if (candidates.length === 0) return [];
 
 	const now = config.now ?? Date.now();
 	let lastMessageTimestamp: number | undefined;
@@ -495,35 +514,70 @@ export function pruneSupersededToolResults(
 	const idle =
 		lastMessageTimestamp !== undefined && now - lastMessageTimestamp >= (config.idleFlushMs ?? DEFAULT_IDLE_FLUSH_MS);
 
-	let toPrune: SupersedeCandidate[];
 	if (idle) {
 		// Provider cache is cold (idle exceeds the retention TTL), so re-writing
 		// the sent region costs nothing. Candidates already start at the
 		// compaction boundary (summarized-away entries are never sent).
-		toPrune = candidates;
-	} else {
-		// Mutating a candidate re-writes its suffix (tokens of every message
-		// strictly after it) in the warm cache, so prune only when that suffix is
-		// small and the next request's cache lookup stays in reach. The suffix
-		// only grows walking back, so stop at the first index past either limit
-		// instead of measuring the whole branch.
-		const suffixTokenLimit = config.suffixTokenLimit ?? DEFAULT_SUFFIX_TOKEN_LIMIT;
-		const lookbackFloor = cacheLookbackFloor(
-			entries,
-			boundaryIndex,
-			config.cacheLookbackPositions,
-			config.convertToLlm ?? defaultConvertToLlm,
-		);
-		toPrune = [];
-		let suffixTokens = 0;
-		let next = candidates.length - 1;
-		for (let i = entries.length - 1; next >= 0 && suffixTokens <= suffixTokenLimit && i >= lookbackFloor; i--) {
-			while (next >= 0 && candidates[next].index === i) toPrune.push(candidates[next--]);
-			const entry = entries[i];
-			if (entry.type === "message") suffixTokens += tokenizer.countMessage(entry.message as AgentMessage);
-		}
-		toPrune.reverse();
+		return candidates;
 	}
+
+	// Mutating a candidate re-writes its suffix (tokens of every message
+	// strictly after it) in the warm cache, so prune only when that suffix is
+	// small and the next request's cache lookup stays in reach. The suffix
+	// only grows walking back, so stop at the first index past either limit
+	// instead of measuring the whole branch.
+	const suffixTokenLimit = config.suffixTokenLimit ?? DEFAULT_SUFFIX_TOKEN_LIMIT;
+	const lookbackFloor = cacheLookbackFloor(
+		entries,
+		boundaryIndex,
+		config.cacheLookbackPositions,
+		config.convertToLlm ?? defaultConvertToLlm,
+	);
+	const toPrune: SupersedeCandidate[] = [];
+	let suffixTokens = 0;
+	let next = candidates.length - 1;
+	for (let i = entries.length - 1; next >= 0 && suffixTokens <= suffixTokenLimit && i >= lookbackFloor; i--) {
+		while (next >= 0 && candidates[next].index === i) toPrune.push(candidates[next--]);
+		const entry = entries[i];
+		if (entry.type === "message") suffixTokens += tokenizer.countMessage(entry.message as AgentMessage);
+	}
+	toPrune.reverse();
+	return toPrune;
+}
+
+/**
+ * Plan superseded/useless tool result prunes without mutating any entries.
+ * Callers that persist branch-local deltas apply the returned ops against the
+ * projected model view instead of rewriting shared journal entries in place.
+ */
+export function planSupersededToolResults(
+	entries: readonly SessionEntry[],
+	tokenizer: Tokenizer,
+	config: SupersedePruneConfig,
+): SupersedePrunePlan {
+	const toPrune = selectSupersededCandidates(entries, tokenizer, config);
+	if (toPrune.length === 0) return NOTHING_PLANNED;
+
+	let tokensSaved = 0;
+	const items: PlannedToolResultPrune[] = toPrune.map(candidate => {
+		const saved = estimatePrunedSavings(candidate.tokens, candidate.notice);
+		tokensSaved += saved;
+		return {
+			entryId: candidate.entry.id,
+			toolCallId: candidate.message.toolCallId,
+			notice: candidate.notice,
+			tokensSaved: saved,
+		};
+	});
+	return { items, tokensSaved };
+}
+
+export function pruneSupersededToolResults(
+	entries: readonly SessionEntry[],
+	tokenizer: Tokenizer,
+	config: SupersedePruneConfig,
+): PruneResult {
+	const toPrune = selectSupersededCandidates(entries, tokenizer, config);
 	if (toPrune.length === 0) return NOTHING_PRUNED;
 
 	let tokensSaved = 0;
@@ -666,22 +720,27 @@ export function pruneToolOutputs(
 }
 
 /**
- * Supersede key for the `read` tool: the file path with the trailing line/raw
- * selector stripped (the read tool's own splitter grammar via
- * {@link splitReadSelector}, e.g. `src/foo.ts:50-200`, `:2-4:raw`).
+ * Supersede key for the `read` tool: the file path and trailing selector
+ * resolved at read time via {@link resolveReadTarget} (falling back to the
+ * shared read-tool splitter grammar, e.g. `src/foo.ts:50-200`, `:-60`, `:2-4:raw`).
  * Internal/URL-scheme paths (`skill://…`, `https://…`) are exempt.
- * Selector-free reads key on the bare path; line-range reads key on
- * `path + "\u0000" + selector`, so a complete bare-path read can supersede them.
- * `raw` and `conflicts` reads show a different form than a plain read (e.g. raw
- * notebook JSON vs converted notebook text), so they key on
- * `path + "\u0001" + selector` and are superseded only by the same selector.
+ * Selector-free reads (including literal files whose names end in selector-like
+ * text, such as `notes:-60`) key on the bare path; line-range and tail reads key
+ * on `path + "\u0000" + selector`, so a complete bare-path read can supersede
+ * them. Alternate-form reads (`raw`, `conflicts`, `img`) show a different form
+ * than a plain read, so they key on `path + "\u0001" + selector` and are
+ * superseded only by the same selector.
  */
-export function readToolSupersedeKey(toolName: string, args: Record<string, unknown>): string | undefined {
+export function readToolSupersedeKey(
+	toolName: string,
+	args: Record<string, unknown>,
+	result?: ToolResultMessage,
+): string | undefined {
 	if (toolName !== "read") return undefined;
 	const path = args.path;
 	if (typeof path !== "string" || path.length === 0) return undefined;
 	if (path.includes("://")) return undefined;
-	const { path: base, sel } = splitReadSelector(path);
+	const { path: base, sel } = resolveReadTarget(path, result);
 	if (sel === undefined) return base;
 	return `${base}${isAlternateFormReadSelector(sel) ? "\u0001" : "\u0000"}${sel}`;
 }

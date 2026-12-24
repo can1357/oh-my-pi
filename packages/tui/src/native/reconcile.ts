@@ -42,6 +42,7 @@
 import {
 	TSP_TEXT_KINDS,
 	type TspKind,
+	type TspMarkdownProps,
 	type TspNode,
 	type TspOp,
 	type TspOverlayAnchor,
@@ -52,7 +53,7 @@ import type { CanvasProps, UiNode } from "../node";
 import type { NodeAnchor } from "../types";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
-import { routedLinkSchemes } from "../term/painters/md";
+import { nodeLinkSchemes, routedLinkSchemes } from "../term/painters/md";
 import { holdPartialTableRow, speculativeStreamingSource } from "../text/markdown/stream";
 import { stringifyTspJson } from "./apc";
 import type { NativeEnvironment } from "./connection";
@@ -434,7 +435,7 @@ export class Reconciler {
 			// The focused node may have been described (or re-created) this frame: resolve it every time.
 			this.#focusDirty = false;
 			const focused = this.#surface.focused();
-			const field = focused ? firstField(focused, 0) : undefined;
+			const field = focused ? (focused.ownsKeys ? undefined : firstField(focused, 0)) : undefined;
 			const id = field ? (this.idOf(field) ?? null) : null;
 			if (id !== this.#sentFocus) {
 				this.#sentFocus = id;
@@ -449,8 +450,8 @@ export class Reconciler {
 			this.#release(rec);
 		}
 		// Deleting even a nested child clears Tern's settle hint on the whole block, so settles go last;
-		// a block deleted this frame takes none.
-		for (const rec of this.#settles) if (!rec.released) ops.push(["settle", rec.id]);
+		// a block deleted this frame takes none, nor does a moved one that is live again.
+		for (const rec of this.#settles) if (rec.settled && !rec.released) ops.push(["settle", rec.id]);
 		// Deleted ids are free again once their `del` is out.
 		for (const rec of this.#removed) if (rec.released) this.#ids.delete(rec.id);
 		return { ops, blobs: this.#blobs };
@@ -533,6 +534,13 @@ export class Reconciler {
 			retained.push(kid);
 		}
 		this.#main.kids = retained;
+		this.#markDirty(this.#main);
+	}
+
+	/** Describe again the evicted nodes `main` still places. */
+	restoreEvicted(): void {
+		if (!this.#evicted) return;
+		this.#evicted = undefined;
 		this.#markDirty(this.#main);
 	}
 
@@ -890,11 +898,10 @@ export class Reconciler {
 		}
 		if (rec.kind === "md") {
 			// The extension link schemes whose clicks route back here (Tern sends them as `link` actions),
-			// unless the node names its own (a thought's `links: []`, which the terminal routes none of either).
+			// narrowed by the node's own (a thought's `links: []`, which the terminal routes none of either).
 			// While none route here, a node's own `links` stay home too: an older Tern has no use for them.
-			const links = routedLinkSchemes();
-			if (links.length > 0) {
-				if (raw.links === undefined) raw = { ...raw, links };
+			if (routedLinkSchemes().length > 0) {
+				raw = { ...raw, links: nodeLinkSchemes((raw as TspMarkdownProps).links) };
 			} else if ("links" in raw) {
 				const { links: _links, ...rest } = raw;
 				raw = rest;
@@ -1099,6 +1106,8 @@ export class Reconciler {
 			else if (!stable.has(i)) {
 				kid.parent = rec;
 				this.#ops.push(["move", kid.id, rec.id, before]);
+				// A move clears the terminal's settle hint, and an unsettled block stops eviction at its place.
+				if (kid.settled && this.#env.hasFeature("settle")) this.#settles.push(kid);
 			}
 			before = kid.id;
 		}

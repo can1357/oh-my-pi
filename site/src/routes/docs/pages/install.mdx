@@ -75,14 +75,25 @@ bun install -g @oh-my-pi/pi-coding-agent
 **Nix:**
 
 ```sh
-# Run without installing
-nix run github:can1357/oh-my-pi
+# Run the prebuilt release on Linux or macOS (x86_64 and ARM64)
+nix run github:can1357/oh-my-pi/nix-release
 
 # Install into your active profile (Nix < 2.30: nix profile install)
-nix profile add github:can1357/oh-my-pi
+nix profile add github:can1357/oh-my-pi/nix-release
+
+# Compile from source instead. Replace main with a beta tag or commit to pin it.
+nix run github:can1357/oh-my-pi/main
 ```
 
-Flake consumers can also use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default` (which exposes `programs.omp.enable` and `programs.omp.settings`).
+To follow stable releases, add this input to your flake:
+
+```nix
+inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
+```
+
+Commit your `flake.lock` to keep the same release across machines. Run `nix flake update omp` to upgrade without editing the URL.
+
+Both the release and source flakes expose `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, and `homeManagerModules.default` (which exposes `programs.omp.enable` and `programs.omp.settings`).
 
 **mise (pinned versions):**
 

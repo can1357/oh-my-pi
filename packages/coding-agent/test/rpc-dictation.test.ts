@@ -51,12 +51,17 @@ class FakeController implements RpcDictationController {
 	}
 }
 
-function harness<C extends RpcDictationController>(controller: C, session = {} as AgentSession) {
+function harness<C extends RpcDictationController>(
+	controller: C,
+	session = {} as AgentSession,
+	levelsIntervalMs?: number,
+) {
 	const frames: RpcDictationFrame[] = [];
 	const bridge = new RpcDictationBridge(
 		session,
 		frame => frames.push(frame),
 		() => controller,
+		levelsIntervalMs,
 	);
 	return { bridge, frames, controller };
 }
@@ -92,6 +97,7 @@ const state = (captureId: string, state: "starting" | "recording" | "transcribin
 	state,
 });
 const transcript = (captureId: string, text: string) => ({ type: "dictation_transcript" as const, captureId, text });
+const level = (captureId: string, value: number) => ({ type: "dictation_levels" as const, captureId, level: value });
 const end = (captureId: string, text: string, error?: string) => ({
 	type: "dictation_end" as const,
 	captureId,
@@ -102,6 +108,51 @@ const end = (captureId: string, text: string, error?: string) => ({
 afterEach(() => vi.restoreAllMocks());
 
 describe("RpcDictationBridge", () => {
+	test("throttles microphone levels per capture and sends none after recording ends", async () => {
+		vi.useFakeTimers();
+		try {
+			const { bridge, frames, controller } = harness(new FakeController(), undefined, 40);
+			const levels = () => frames.filter(frame => frame.type === "dictation_levels");
+			await bridge.start("c");
+			controller.callbacks.onLevel?.(0.1);
+			controller.callbacks.onLevel?.(0.2);
+			controller.callbacks.onLevel?.(0.3);
+			expect(levels()).toEqual([level("c", 0.1)]);
+			vi.advanceTimersByTime(40);
+			expect(levels()).toEqual([level("c", 0.1), level("c", 0.3)]);
+
+			// Moving to `transcribing` drops the queued level while the flush is still running, and late levels are ignored.
+			controller.callbacks.onLevel?.(0.5);
+			const flush = Promise.withResolvers<void>();
+			controller.flushGate = flush.promise;
+			const stopping = bridge.stop();
+			expect(frames.at(-1)).toEqual(state("c", "transcribing"));
+			controller.callbacks.onLevel?.(0.9);
+			vi.advanceTimersByTime(40);
+			expect(frames.at(-1)).toEqual(state("c", "transcribing"));
+			flush.resolve();
+			await stopping;
+			expect(frames.slice(-3)).toEqual([level("c", 0.3), state("c", "transcribing"), end("c", "")]);
+
+			// Each capture has its own throttle: a capture started right after another's send still sends its first level at once.
+			const restart = async (captureId: string) => {
+				controller.flushGate = undefined;
+				controller.stopped = false;
+				controller.disposed = false;
+				await bridge.start(captureId);
+			};
+			await restart("d");
+			controller.callbacks.onLevel?.(0.4);
+			expect(levels().at(-1)).toEqual(level("d", 0.4));
+			await bridge.stop();
+			await restart("e");
+			controller.callbacks.onLevel?.(0.6);
+			expect(levels().at(-1)).toEqual(level("e", 0.6));
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	test("publishes replacing previews across committed segments and ends only after the flush", async () => {
 		const { bridge, frames, controller } = harness(new FakeController());
 		const flush = Promise.withResolvers<void>();
@@ -405,6 +456,7 @@ describe("dictation over RPC", () => {
 			transcript("a", "hello"),
 			transcript("a", "hello world"),
 		]);
+		expect(h.frames.filter(frame => frame.type === "dictation_levels")).toEqual([level("a", 0.25)]);
 		expect(h.ends("a")).toEqual([end("a", "hello world")]);
 		await h.command("session-capture", start("session-change"));
 		expect(await h.command("new-session", { type: "new_session" })).toMatchObject(ok());
@@ -541,6 +593,7 @@ describe("dictation over RPC", () => {
 			await client.dictationStart("client");
 			expect(await client.dictationStop()).toEqual({ text: "hello world" });
 			expect(frames).toContainEqual(transcript("client", "hello"));
+			expect(frames).toContainEqual(level("client", 0.25));
 			expect(frames).toContainEqual(end("client", "hello world"));
 			unsubscribe();
 			const count = frames.length;
