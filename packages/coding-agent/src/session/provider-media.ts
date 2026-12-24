@@ -71,6 +71,11 @@ async function convertToMp4(source: string): Promise<string | undefined> {
 	}
 }
 
+const VIDEO_LEFT_OUT: UserContentBlock = {
+	type: "text",
+	text: "[only a preview of this video is included: request size limit; read a shorter clip to see it]",
+};
+
 interface Clip {
 	message: number;
 	block: number;
@@ -78,7 +83,7 @@ interface Clip {
 	/** The block with its bytes loaded. */
 	load(): Promise<UserContentBlock>;
 	/** What the request carries instead when the clip does not fit. */
-	omitted: UserContentBlock;
+	omitted: UserContentBlock[];
 }
 
 /**
@@ -116,7 +121,8 @@ export async function loadProviderMedia(
 				const file = filePath ? Bun.file(filePath) : undefined;
 				if (!file?.size) continue;
 				const load = async () => ({ ...item, mimeType, data: (await file.bytes()).toBase64() });
-				clips.push({ message, block, size: base64Length(file.size), load, omitted: item });
+				const omitted = [item, VIDEO_LEFT_OUT];
+				clips.push({ message, block, size: base64Length(file.size), load, omitted });
 			} else if (item.type === "audio" && sendsAudio && !isUnresolvedBlobRef(item.data)) {
 				let audio: AudioContent | undefined = item;
 				if (!PORTABLE_AUDIO[item.mimeType.toLowerCase()] || item.data.length > budget) {
@@ -129,7 +135,7 @@ export async function loadProviderMedia(
 				const omitted: UserContentBlock = { type: "text", text: `[audio omitted: ${why}]` };
 				const sent = audio ?? omitted;
 				const size = audio?.data.length ?? 0;
-				clips.push({ message, block, size, load: async () => sent, omitted });
+				clips.push({ message, block, size, load: async () => sent, omitted: [omitted] });
 			}
 		}
 	}
@@ -137,16 +143,20 @@ export async function loadProviderMedia(
 
 	const total = clips.reduce((sum, clip) => sum + (clip.size > budget ? 0 : clip.size), 0);
 	let toFree = total > budget ? steppedExcess(total - budget, budget, evictionStep) : 0;
+	const leftOut = clips.map((clip, index) => {
+		if (clip.size > budget) return true;
+		if (toFree <= 0 || index === clips.length - 1) return false;
+		toFree -= clip.size;
+		return true;
+	});
 	const messages = context.messages.slice();
-	for (const [index, clip] of clips.entries()) {
-		const tooBig = clip.size > budget;
-		const evict = !tooBig && toFree > 0 && index < clips.length - 1;
-		if (evict) toFree -= clip.size;
-		const replacement = tooBig || evict ? clip.omitted : await clip.load();
+	// Last first: a note added after a block keeps the indexes of the blocks before it.
+	for (let index = clips.length - 1; index >= 0; index--) {
+		const clip = clips[index]!;
 		const message = messages[clip.message]!;
 		if (message.role === "assistant" || typeof message.content === "string") continue;
 		const content = message.content.slice() as UserContentBlock[];
-		content[clip.block] = replacement;
+		content.splice(clip.block, 1, ...(leftOut[index] ? clip.omitted : [await clip.load()]));
 		messages[clip.message] = { ...message, content } as typeof message;
 	}
 	return { ...context, messages };

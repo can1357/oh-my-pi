@@ -88,6 +88,22 @@ describe("request media", () => {
 		expect(blocksOf(await loadProviderMedia(request(big, recent), gemini, 0, files))[0]?.type).toBe("text");
 	});
 
+	it("tells the model when a video is left out for size", async () => {
+		const half = Math.floor(inlineMediaBudget(gemini) * 0.45);
+		const [old, recent, big] = await Promise.all(
+			[half, half, inlineMediaBudget(gemini)].map(async (bytes, i) => {
+				await Bun.write(tmp.join(`size-${i}.mp4`), Buffer.alloc(bytes));
+				return video(tmp.join(`size-${i}.mp4`));
+			}),
+		);
+		// All in one message, so a note added for one video must not shift the next one's place.
+		const context: Context = { messages: [{ role: "user", content: [big!, old!, recent!], timestamp: 1 }] };
+		const sent = blocksOf(await loadProviderMedia(context, gemini, 0, files));
+		const note = { type: "text", text: expect.stringContaining("only a preview") };
+		expect(sent).toMatchObject([{ videoId: "size-2.mp4" }, note, { videoId: "size-0.mp4" }, note, { type: "video" }]);
+		expect(sent.map(block => "data" in block)).toEqual([false, false, false, false, true]);
+	});
+
 	it("still sends the request when a conversion fails unexpectedly", async () => {
 		const failing = spyOn(audioModule, "transcodeToMp3").mockRejectedValue(new Error("ENOSPC"));
 		try {
@@ -289,6 +305,15 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 		const { content } = await read(`${clip}:2-5`, textModel);
 		expect(content.map(item => item.type)).toEqual(["text", "image"]);
 		expect(content[0]).toMatchObject({ text: expect.stringContaining("Duration: 3s") });
+	});
+
+	it("shows the frames of a clip or MKV when the session cannot store the video", async () => {
+		for (const target of ["clip.mkv", "clip.mp4:2-5"]) {
+			const unsaved = { ...session(gemini), keepMediaFile: async () => undefined } as ToolSession;
+			const { content } = await new ReadTool(unsaved).execute("call", { path: tmp.join(target) });
+			expect(content.map(item => item.type)).toEqual(["text", "image"]);
+			expect(content[0]).toMatchObject({ text: expect.stringContaining("cannot store the video") });
+		}
 	});
 
 	it("says so when a clip starts after the end", async () => {

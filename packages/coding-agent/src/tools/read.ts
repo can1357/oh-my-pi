@@ -1922,12 +1922,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			fileSize = Bun.file(output).size;
 		}
 		const fits = base64Length(fileSize) <= inlineBudget;
-		const sizeNote = fits
-			? ""
-			: "\nToo large to send as video: read a shorter clip with :<start>-<end> (e.g. :0-60).";
-		if (activeModel && takesVideoReferences(activeModel) && frame === null && fits) {
-			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
-			if ((tmp || url) && !kept) throw new ToolError("The video could not be stored in the session.");
+		const sendsVideo = activeModel !== undefined && takesVideoReferences(activeModel) && frame === null && fits;
+		const kept = sendsVideo ? await this.session.keepMediaFile?.(absolutePath, "video") : undefined;
+		// A clip, converted file or download is deleted after this read, so only a stored copy can be sent.
+		const lost = sendsVideo && kept === undefined && (tmp !== undefined || url !== undefined);
+		let previewNote = "";
+		if (!fits) {
+			previewNote = "\nToo large to send as video: read a shorter clip with :<start>-<end> (e.g. :0-60).";
+		} else if (lost) {
+			previewNote = "\nShown as frames only: this session cannot store the video.";
+		}
+		if (sendsVideo && !lost) {
 			const sourcePath = kept?.url ?? absolutePath;
 			// A kept copy is content-addressed; the live path is not, so key it on the file's revision.
 			const identity = kept ? sourcePath : `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
@@ -2023,7 +2028,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			);
 		}
 		const text = applySuffix(
-			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : sizeNote}`,
+			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : previewNote}`,
 		);
 		return toolResult<ReadToolDetails>({
 			resolvedPath: sourceFile,
