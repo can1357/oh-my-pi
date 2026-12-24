@@ -73,7 +73,7 @@ async function convertToMp4(source: string): Promise<string | undefined> {
 
 const VIDEO_LEFT_OUT: UserContentBlock = {
 	type: "text",
-	text: "[only a preview of this video is included: request size limit; read a shorter clip to see it]",
+	text: "[video left out: request size limit; read a shorter clip to see it]",
 };
 
 interface Clip {
@@ -112,10 +112,10 @@ export async function loadProviderMedia(
 			if (item.type === "video" && sendsVideo) {
 				let filePath = resolveSessionMediaPath(item.sourcePath, session);
 				let mimeType = item.mimeType;
-				if (filePath && !isInlineVideoMime(mimeType)) {
-					// Only the session's own copy gets a file written beside it, never the user's original.
-					const convertible = filePath !== item.sourcePath && base64Length(Bun.file(filePath).size) <= budget;
-					filePath = convertible ? await untilAborted(signal, mp4Copy(filePath)) : undefined;
+				// One over the limit is left out below. Only the session's own copy gets an MP4 written beside it, never
+				// the user's original.
+				if (filePath && !isInlineVideoMime(mimeType) && base64Length(Bun.file(filePath).size) <= budget) {
+					filePath = filePath === item.sourcePath ? undefined : await untilAborted(signal, mp4Copy(filePath));
 					mimeType = "video/mp4";
 				}
 				const file = filePath ? Bun.file(filePath) : undefined;

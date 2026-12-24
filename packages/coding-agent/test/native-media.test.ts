@@ -99,7 +99,7 @@ describe("request media", () => {
 		// All in one message, so a note added for one video must not shift the next one's place.
 		const context: Context = { messages: [{ role: "user", content: [big!, old!, recent!], timestamp: 1 }] };
 		const sent = blocksOf(await loadProviderMedia(context, gemini, 0, files));
-		const note = { type: "text", text: expect.stringContaining("only a preview") };
+		const note = { type: "text", text: expect.stringContaining("video left out") };
 		expect(sent).toMatchObject([{ videoId: "size-2.mp4" }, note, { videoId: "size-0.mp4" }, note, { type: "video" }]);
 		expect(sent.map(block => "data" in block)).toEqual([false, false, false, false, true]);
 	});
@@ -249,7 +249,9 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 		try {
 			for (let i = 0; i < 2; i++) {
 				const context = await loadProviderMedia(request(...blocks), gemini, 0, files);
-				expect(blocksOf(context)).toEqual(blocks);
+				const [broken, oversized, note] = blocksOf(context);
+				expect([broken, oversized]).toEqual(blocks);
+				expect(note).toMatchObject({ text: expect.stringContaining("video left out") });
 			}
 			expect(convert).not.toHaveBeenCalled();
 		} finally {
@@ -259,8 +261,9 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 
 	it("reads audio and video URLs like local files, clips included", async () => {
 		const bytes = { mp4: await Bun.file(clip).bytes(), m4a: await Bun.file(recording).bytes() };
-		const readUrl = async (url: string, contentType: string, body: Uint8Array, model = gemini) => {
+		const readUrl = async (url: string, contentType: string, body: Uint8Array, model = gemini, stores = true) => {
 			const target = session(model);
+			if (!stores) target.keepMediaFile = async () => undefined;
 			let sent = false;
 			target.fetch = (async () => {
 				const pull = (controller: ReadableStreamDefaultController<Uint8Array>) => {
@@ -296,6 +299,10 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 			durationSeconds: 3,
 			sourcePath: "https://example.com/a.m4a",
 		});
+		// The download is deleted after the read, so without a stored copy only its frames are left.
+		const unsaved = await readUrl("https://example.com/a.mp4", "video/mp4", bytes.mp4, gemini, false);
+		expect(unsaved.content.map(item => item.type)).toEqual(["text", "image"]);
+		expect(unsaved.content[0]).toMatchObject({ text: expect.stringContaining("cannot store the video") });
 		const unread = await readUrl("https://example.com/a.mp4", "video/mp4", bytes.mp4, textModel);
 		expect(unread.content.map(item => item.type)).toEqual(["text"]);
 		expect(unread.content[0]).toMatchObject({ text: expect.stringContaining("[Binary content: video/mp4") });
@@ -309,7 +316,7 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 
 	it("shows the frames of a clip or MKV when the session cannot store the video", async () => {
 		for (const target of ["clip.mkv", "clip.mp4:2-5"]) {
-			const unsaved = { ...session(gemini), keepMediaFile: async () => undefined } as ToolSession;
+			const unsaved: ToolSession = { ...session(gemini), keepMediaFile: async () => undefined };
 			const { content } = await new ReadTool(unsaved).execute("call", { path: tmp.join(target) });
 			expect(content.map(item => item.type)).toEqual(["text", "image"]);
 			expect(content[0]).toMatchObject({ text: expect.stringContaining("cannot store the video") });
