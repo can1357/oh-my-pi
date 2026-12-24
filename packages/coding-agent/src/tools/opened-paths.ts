@@ -2,6 +2,7 @@
  * The files a path argument can open, for rules that match a call by its files. The tools themselves decide with the
  * async splitters of `path-utils`, on the files that exist when they run.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { resolveEquivalentPath, splitPathAndSel } from "@oh-my-pi/pi-utils";
@@ -54,11 +55,15 @@ function existsLiterally(target: string, cwd: string): boolean {
 
 /**
  * The file `name` leads to, links followed, relative to the working directory when it is below it. A missing file and a
- * glob are followed as far as their directories exist.
+ * glob are followed as far as their directories exist. With `moved`, a link that `name` itself is stays as it is.
  */
-function linkedFile(name: string, cwd: string, cache: Map<string, string>): string | undefined {
+function linkedFile(name: string, cwd: string, cache: Map<string, string>, moved: boolean): string | undefined {
 	try {
-		const real = resolveEquivalentPath(resolveReadPathSync(name, cwd), { throughMissing: true, cache });
+		const file = path.resolve(resolveReadPathSync(name, cwd));
+		const real =
+			moved && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()
+				? path.join(resolveEquivalentPath(path.dirname(file), { throughMissing: true, cache }), path.basename(file))
+				: resolveEquivalentPath(file, { throughMissing: true, cache });
 		const below = path.relative(resolveEquivalentPath(cwd, { throughMissing: true, cache }), real);
 		return below === ".." || below.startsWith(`..${path.sep}`) || path.isAbsolute(below) ? real : below || undefined;
 	} catch {
@@ -82,8 +87,15 @@ function fileBehindUrl(url: string, session: ToolSession): string | undefined {
  * without its selector, `?q=` query, and archive member or database row, and the file a link among them leads to. An
  * existing file is never read as a list or a selector, as in the tools; otherwise all readings count, since which one
  * a tool takes depends on the files that exist when it runs. `undefined` when there are no entries.
+ *
+ * `moved` is for paths the tool moves instead of opening: only the links of their directories are followed, since moving
+ * a link leaves the file it leads to alone.
  */
-export function openedPaths(entries: readonly string[], session: ToolSession): string[] | undefined {
+export function openedPaths(
+	entries: readonly string[],
+	session: ToolSession,
+	{ moved = false }: { moved?: boolean } = {},
+): string[] | undefined {
 	const { cwd } = session;
 	const router = InternalUrlRouter.instance();
 	const names = new Set<string>();
@@ -137,7 +149,7 @@ export function openedPaths(entries: readonly string[], session: ToolSession): s
 	}
 	const links = new Map<string, string>();
 	for (const name of local) {
-		const file = linkedFile(name, cwd, links);
+		const file = linkedFile(name, cwd, links, moved);
 		if (file !== undefined) names.add(file);
 	}
 	return names.size > 0 ? Array.from(names) : undefined;

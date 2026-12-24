@@ -217,6 +217,19 @@ describe("a gate on the files a built-in tool names", () => {
 		expect(await refuses(lsp(), move, { ...fields, globs: ["src/**/*.txt"] })).toBe(false);
 	});
 
+	it("[gate-149] covers a link an lsp call moves as the link, not as the file it leads to", async () => {
+		const link = `src/open/link${EXT}`;
+		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, link));
+		await fs.symlink("../secret", path.join(cwd, "src/open/dir"));
+		const move = (file: string, newName: string) => ({ action: "rename_file", file, new_name: newName });
+		expect(await refuses(lsp(), move(link, `link2${EXT}`))).toBe(false);
+		expect(await refuses(lsp(), move("src/open/dir", "dir2"))).toBe(false);
+		expect(await refuses(lsp(), move(link, `link2${EXT}`), { globs: [link] })).toBe(true);
+		// The links of the directory are followed, at both ends.
+		expect(await refuses(lsp(), move(`src/open/dir/a${EXT}`, `src/open/b${EXT}`))).toBe(true);
+		expect(await refuses(lsp(), move(OPEN, `src/open/dir/b${EXT}`))).toBe(true);
+	});
+
 	it.each(["lsp", "debug"])("[gate-123] judges a call of %s after the earlier calls it waits for", async name => {
 		const tool = name === "lsp" ? lsp() : (new DebugTool(session()) as unknown as AgentTool);
 		const bash = { name: "bash", effect: "exec" } as unknown as EarlierToolCall;
@@ -719,6 +732,22 @@ describe("a gate on the files a language server changes", () => {
 		await call;
 		expect(echoed).toBe("echo");
 		expect(await textOf(OPEN)).toBe("renamed()\n");
+	});
+
+	it("[gate-152] judges a reference of a directory move as the file it is before the move", async () => {
+		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, LINK));
+		await fs.symlink("src/open", path.join(cwd, "alias"));
+		const args = { action: "rename_file", file: "src/open", new_name: "src/moved" };
+		const references = edit(`alias/link${EXT}`);
+		await expect(run(args, { "workspace/willRenameFiles": references })).rejects.toThrow(refused);
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it("[gate-151] moves a link by name and leaves the guarded file it leads to alone", async () => {
+		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, LINK));
+		await run({ action: "rename_file", file: LINK, new_name: `link2${EXT}` }, {});
+		expect(await fs.readlink(path.join(cwd, LINK_2))).toBe(`../secret/a${EXT}`);
+		expect(await textOf(SECRET)).toBe("target()\n");
 	});
 
 	/** Both ways a directory moves: as an edit of the server, and as the call's own `rename_file`. */

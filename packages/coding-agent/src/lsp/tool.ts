@@ -428,8 +428,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 	/** The file or glob the call names, both ends of a `rename_file`, and the files in the payload of a `request`. */
 	openedPaths(args: unknown): readonly string[] | undefined {
+		const ends = this.#renameEnds(args);
+		if (ends) return openedPaths(ends, this.session, { moved: true });
 		const { action, file, payload } = args as Partial<LspParams>;
-		const names = this.#renameEnds(args) ?? (typeof file === "string" && file !== "*" ? [file] : []);
+		const names = typeof file === "string" && file !== "*" ? [file] : [];
 		if (action === "request" && typeof payload === "string") names.push(...fileUris(payload));
 		return openedPaths(names, this.session);
 	}
@@ -444,7 +446,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		const text = JSON.stringify(args);
 		return Array.from(Map.groupBy(ends, end => path.extname(end).toLowerCase()).values(), names => ({
 			path: names[0],
-			paths: openedPaths(names, this.session),
+			paths: openedPaths(names, this.session, { moved: true }),
 			text,
 			partial: true,
 		}));
