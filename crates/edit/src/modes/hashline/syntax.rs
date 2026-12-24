@@ -179,6 +179,8 @@ pub fn syntax_error_spans(path: Option<&str>, text: &str) -> Vec<(u32, u32)> {
 ///   row with an empty `||` cell is an `ERROR`).
 /// - SQL and PowerShell: dialect and cmdlet syntax the grammars lack.
 /// - Bash: heredocs and `case` patterns inside functions.
+/// - Dockerfile: valueless `RUN --mount` options and heredoc body lines that
+///   begin with the delimiter.
 /// - CSS (also `.scss`): `@container` queries and SCSS syntax.
 /// - HTML, Vue, Svelte, Astro: template syntax (Jinja, directives, blocks).
 /// - C, C++, Objective-C: preprocessor conditionals split constructs, and `.h`
@@ -192,6 +194,7 @@ pub(crate) fn has_syntax_oracle(path: &str) -> bool {
 				| SupportLang::Sql
 				| SupportLang::Powershell
 				| SupportLang::Bash
+				| SupportLang::Dockerfile
 				| SupportLang::Css
 				| SupportLang::Html
 				| SupportLang::Vue

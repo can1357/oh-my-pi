@@ -70,6 +70,7 @@ import type {
 	Judge,
 	Message,
 	MessageAttribution,
+	ModelDoses,
 	Model,
 	OAuthAccountIdentity,
 	ProviderLatch,
@@ -9503,9 +9504,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Set or clear one session's sampling override without changing global settings. */
 	async setSamplingOverride(parameter: SamplingParameter, value: number | undefined): Promise<void> {
 		if (this.#samplingOverrides?.[parameter] === value) return;
-		const sampling = { ...this.#samplingOverrides };
-		if (value === undefined) delete sampling[parameter];
-		else sampling[parameter] = value;
+		await this.#overrideSampling(parameter, value);
+	}
+
+	/** The neurons `/dose` set for this session, with the model they apply to. */
+	get doses(): ModelDoses | undefined {
+		return this.#samplingOverrides?.doses;
+	}
+
+	/** Dose neurons of `doses.modelId` on every later request of this session; undefined stops. */
+	async setDoses(doses: ModelDoses | undefined): Promise<void> {
+		await this.#overrideSampling("doses", doses);
+	}
+
+	async #overrideSampling<K extends keyof SamplingOverrides>(key: K, value: SamplingOverrides[K]): Promise<void> {
+		const { [key]: _replaced, ...rest } = this.#samplingOverrides ?? {};
+		const sampling: SamplingOverrides = value === undefined ? rest : { ...rest, [key]: value };
 		const manager = this.sessionManager;
 		manager.appendSamplingChange(sampling);
 		this.#samplingOverrides = sampling;
@@ -9524,6 +9538,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.temperature = this.#samplingOverrides?.temperature ?? defaults.temperature;
 		this.agent.topP = this.#samplingOverrides?.topP ?? defaults.topP;
 		this.agent.topK = this.#samplingOverrides?.topK ?? defaults.topK;
+		this.agent.doses = this.#samplingOverrides?.doses;
 	}
 
 	/** Effective thinking level applied to the agent (the resolved level when `auto`). */
