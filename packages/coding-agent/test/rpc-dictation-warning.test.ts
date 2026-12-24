@@ -2,8 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { RpcDictationBridge } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
-import type { RpcDictationFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { RpcDictationBridge, type RpcDictationOutput } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as asr from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
@@ -29,7 +28,7 @@ function sttHarness(
 	};
 	const session = { settings, modelRegistry: registry, sessionId: "session-1" } as unknown as AgentSession;
 	const controller = new STTController(openMic, { settings, registry, getSessionId: () => session.sessionId });
-	const frames: RpcDictationFrame[] = [];
+	const frames: RpcDictationOutput[] = [];
 	const bridge = new RpcDictationBridge(
 		session,
 		frame => frames.push(frame),
@@ -66,6 +65,13 @@ describe("rpc dictation advisory warnings", () => {
 		);
 		await bridge.start("advisory");
 		expect(stream).toBeDefined();
+		// The client hears about the replacement while the capture is still open.
+		expect(frames).toContainEqual({
+			type: "notice",
+			level: "warning",
+			message: expect.stringContaining("local/not-in-the-catalog"),
+			source: "dictation",
+		});
 		expect(await bridge.stop()).toEqual({ text: "hello world" });
 		expect(frames.at(-1)).toEqual({ type: "dictation_end", captureId: "advisory", text: "hello world" });
 	});
@@ -88,6 +94,12 @@ describe("rpc dictation advisory warnings", () => {
 		);
 		await bridge.start("device");
 		stream?.onDeviceFallback?.({ device: "Metal", fallbackDevice: "CPU", error: "failed to load" });
+		expect(frames).toContainEqual({
+			type: "notice",
+			level: "warning",
+			message: expect.stringContaining("Metal"),
+			source: "dictation",
+		});
 		expect(await bridge.stop()).toEqual({ text: "hello world" });
 		expect(frames.at(-1)).toEqual({ type: "dictation_end", captureId: "device", text: "hello world" });
 	});
