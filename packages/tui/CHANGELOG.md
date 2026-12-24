@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed omp staying narrow after closing Herdr’s Files panel on Windows ([#22858](https://github.com/can1357/oh-my-pi/issues/22858)).
+- Fixed omp staying narrow after closing Herdr’s Files panel on Windows ([#22858](https://github.com/can1357/oh-my-pi/issues/22858), [#23076](https://github.com/can1357/oh-my-pi/pull/23076) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Terminal Markdown no longer reads punctuation inside `marks` labels as formatting. Marks with a `from`/`to` range draw over that range only, not over the same letters elsewhere. Pass labels you style yourself through `shieldLiteral` to protect them too. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
 - Tern no longer shows a caret in the text field of an extension's `ctx.ui.custom` view while the view itself owns the keys. Clicking the field takes keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
 - Code previews now syntax-highlight GLSL shader files, including `.comp`, `.vert`, and `.frag` ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
