@@ -5,6 +5,7 @@
 ### Added
 
 - Every `CursorExecHandlers` method that runs a tool now receives the frame context, whose `earlierSettled()` waits for the calls the run issued before that one ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
+- `CursorExecHandlers.mcpSeries` names MCP calls that must run one after another in a Cursor run ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 

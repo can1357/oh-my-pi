@@ -25,6 +25,7 @@ import { effectWaitsFor, type ToolEffect } from "../../tool-effects";
 
 interface OrderedCall {
 	readonly effect: ToolEffect | undefined;
+	readonly series: string | undefined;
 	readonly done: Promise<void>;
 	readonly release: () => void;
 }
@@ -38,18 +39,22 @@ export class CursorExecOrder {
 	 * Takes the call's place behind every unfinished earlier call it waits for,
 	 * and resolves once they are done. Must be called in frame arrival order. A
 	 * call that already holds a place (a StrReplace's write frame) proceeds at
-	 * once. Resolves `false` when the run closes first.
+	 * once. A call of a `series` also waits for the earlier calls of that series.
+	 * Resolves `false` when the run closes first.
 	 */
-	enter(callId: string, effect: ToolEffect | undefined): Promise<boolean> {
+	enter(callId: string, effect: ToolEffect | undefined, series?: string): Promise<boolean> {
 		if (this.#calls.has(callId)) return Promise.resolve(true);
 		const blockers: Promise<void>[] = [];
 		if (effect !== undefined) {
 			for (const call of this.#calls.values()) {
-				if (call.effect !== undefined && effectWaitsFor(effect, call.effect)) blockers.push(call.done);
+				if (call.effect === undefined) continue;
+				if (effectWaitsFor(effect, call.effect) || (series !== undefined && call.series === series)) {
+					blockers.push(call.done);
+				}
 			}
 		}
 		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#calls.set(callId, { effect, done: promise, release: resolve });
+		this.#calls.set(callId, { effect, series, done: promise, release: resolve });
 		if (blockers.length === 0) return Promise.resolve(true);
 		return Promise.race([Promise.all(blockers).then(() => true), this.#closed.promise]);
 	}

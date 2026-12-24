@@ -35,7 +35,7 @@ Current tool input:
 }
 ```
 
-The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. Foreground calls wait for the earlier `eval` calls of their batch. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
+The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. Foreground calls wait for the earlier `eval` calls of their batch or Cursor run. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
 
 ## Kernel lifecycle
 

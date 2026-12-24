@@ -37,17 +37,22 @@ import {
 	normalizeCursorReplaceArgs,
 } from "@oh-my-pi/pi-coding-agent/cursor-bridge-tools";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ToolGuardCall } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { BUILTIN_TOOLS, GrepTool, ReadTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { TruncationMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries, spillFileName, spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 import { AdviseTool } from "../src/advisor/advise-tool";
+import { PYTHON_INTEGRATION } from "./helpers/codingagen-11";
 import { initWorktreeFixture } from "./helpers/git-worktree";
+import { judgedRule, setup as ttsrSetup } from "./helpers/ttsr-judged-rules";
 
 type BridgeOptions = ConstructorParameters<typeof CursorExecHandlers>[0];
 type BridgeInit = Omit<Partial<BridgeOptions>, "tools"> & {
@@ -625,6 +630,97 @@ describe("Cursor MCP exec ordering", () => {
 		expect(resultText(`call-${reader}`)).toContain(readerSees);
 		expect(await Bun.file(target).text()).toBe("orange\n");
 	});
+
+	it("starts an eval cell only after the earlier cells of its run, beside its other commands", async () => {
+		const log: string[] = [];
+		const release = Promise.withResolvers<void>();
+		const evalTool = stubTool(
+			"eval",
+			async id => {
+				log.push(`${id} starts`);
+				if (id === "cell-1") await release.promise;
+				log.push(`${id} ends`);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+			type({ code: "string" }),
+		);
+		const bash = stubTool("bash", async () => {
+			log.push("bash runs");
+			return { content: [{ type: "text", text: "ok" }] };
+		});
+		const { dispatch } = dispatcher(bridge({ tools: { eval: evalTool, bash }, getToolContext: yolo }));
+
+		const cells = ["cell-1", "cell-2"].map(id => dispatch(mcpFrame("eval", id, { code: id })));
+		await dispatch(mcpFrame("bash", "call-bash", {}));
+		release.resolve();
+		await Promise.all(cells);
+
+		expect(log).toEqual(["cell-1 starts", "bash runs", "cell-1 ends", "cell-2 starts", "cell-2 ends"]);
+	});
+
+	it.skipIf(process.platform === "win32" || !PYTHON_INTEGRATION)(
+		"finishes a Python cell whose blocking call is probed after an earlier cell of its run",
+		async () => {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const rule = judgedRule("probed", {
+				gate: "before",
+				command: "exit 0",
+				condition: ["pr://"],
+				scope: ["tool:read"],
+			});
+			const { coordinator } = ttsrSetup(
+				[{ ...rule, _source: { ...rule._source, level: "user" } }],
+				undefined,
+				settings,
+				[],
+				cwd,
+			);
+			const toolGuard = {
+				check: async (call: ToolGuardCall, signal?: AbortSignal) =>
+					(await coordinator.gateToolCall(call, signal)).refusal,
+			};
+			const context = () => ({ settings, toolGuard }) as unknown as AgentToolContext;
+			const slow = stubTool("slow", async () => {
+				await Bun.sleep(300);
+				return { content: [{ type: "text", text: "slept" }] };
+			});
+			const read = stubTool(
+				"read",
+				async () => ({ content: [{ type: "text", text: "the pull request" }] }),
+				type({ path: "string" }),
+			);
+			const owner = `cursor-cells-${crypto.randomUUID()}`;
+			const nested = new Map(
+				[slow, read].map(tool => [
+					tool.name,
+					new ExtensionToolWrapper(tool, passthroughRunner()) as unknown as AgentTool,
+				]),
+			);
+			const evalTool = new EvalTool(
+				testSession({
+					settings,
+					getEvalSessionId: () => owner,
+					getEvalKernelOwnerId: () => owner,
+					getToolForEvalBridge: name => nested.get(name),
+					getToolContext: context,
+				}),
+			) as unknown as AgentTool;
+			const { dispatch, resultText } = dispatcher(bridge({ tools: { eval: evalTool }, getToolContext: context }));
+			const cell = (id: string, code: string) =>
+				dispatch(mcpFrame("eval", id, { language: "py", code, timeout: 5 }));
+			try {
+				await Promise.all([
+					cell("cell-1", 'await tool.slow({})\nprint("done")'),
+					cell("cell-2", 'print(read("pr://12"))'),
+				]);
+				expect(resultText("cell-1")).toContain("done");
+				expect(resultText("cell-2")).toContain("the pull request");
+			} finally {
+				await disposeKernelSessionsByOwner(owner);
+			}
+		},
+		30_000,
+	);
 });
 
 describe("bash deadline translation", () => {

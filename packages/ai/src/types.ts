@@ -2285,6 +2285,11 @@ export interface CursorExecHandlers {
 	 */
 	mcpEffect?: (call: CursorMcpCall) => ToolEffect | undefined;
 	/**
+	 * Names the series an MCP call belongs to, if any: the calls of one series run one after another whatever their
+	 * effect, like cells sharing a kernel. Asked only along with {@link mcpEffect}, and like it for the tool that will run.
+	 */
+	mcpSeries?: (call: CursorMcpCall) => string | undefined;
+	/**
 	 * Modern Cursor CLI Pi tool frames (`ExecServerMessage` 45-51). They are a
 	 * distinct frame family from the legacy `readArgs`/`shellArgs`/... set, not
 	 * an alias: different args, different result oneofs, and no `tool_call_id`.

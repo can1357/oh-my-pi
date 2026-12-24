@@ -2192,7 +2192,7 @@ function execFrameEffect(
 	execCase: ExecCase,
 	editOwned: boolean,
 	execHandlers: CursorExecHandlers | undefined,
-): { effect: ToolEffect | undefined; call?: CursorMcpCall } {
+): { effect: ToolEffect | undefined; series?: string; call?: CursorMcpCall } {
 	if (editOwned || WRITE_EXEC_CASES[execCase]) return { effect: "write" };
 	if (READ_EXEC_CASES[execCase]) return { effect: "read" };
 	if (STATIC_EXEC_REPLIES[execCase]) return { effect: undefined };
@@ -2201,7 +2201,7 @@ function execFrameEffect(
 	if (call.approvalOnly) return { effect: undefined, call };
 	if (!execHandlers.mcpEffect) return { effect: "exec", call };
 	try {
-		return { effect: execHandlers.mcpEffect(call), call };
+		return { effect: execHandlers.mcpEffect(call), series: execHandlers.mcpSeries?.(call), call };
 	} catch {
 		return { effect: "write", call };
 	}
@@ -2248,7 +2248,7 @@ async function handleExecServerMessage(execMsg: proto.ExecServerMessage, ctx: Cu
 	const editOwned =
 		(execCase === "readArgs" || execCase === "writeArgs") && isEditOwnedToolCallId(ctx.state, ctx.output, callId);
 	const mcp = execFrameEffect(execMsg, execCase, editOwned, ctx.execHandlers);
-	const reached = await order.enter(callId, mcp.effect);
+	const reached = await order.enter(callId, mcp.effect, mcp.series);
 	try {
 		if (reached) {
 			const frame = { signal: ctx.signal, earlierSettled: order.earlierCalls(callId) };
