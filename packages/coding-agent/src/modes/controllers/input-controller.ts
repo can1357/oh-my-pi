@@ -722,10 +722,7 @@ export class InputController {
 			this.ctx.interceptInput(event => this.#handleLinkHintInput(event)),
 			// Behind the hold: a held press counts when it is replayed, after the message it waited for.
 			this.ctx.interceptInput(event => {
-				composer.queueKeyRest.observe(
-					event,
-					event.type === "key" && this.ctx.keybindings.matches(event.key, "app.message.followUp"),
-				);
+				composer.queueKeyRest.observe(event);
 				return false;
 			}),
 			// Input arriving while an image paste lands waits for it, ahead of every other hook.

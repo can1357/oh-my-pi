@@ -14,6 +14,8 @@ const QUEUE_REST_MS = 2_000;
  */
 export class QueueKeyRest {
 	readonly #key = signal<string | undefined>(undefined);
+	/** The key that queued, kept past its rest: a terminal may report the first repeat of the hold later than that. */
+	#queued: string | undefined;
 	#timer: Timer | undefined;
 
 	/** The resting key's canonical id (reactive). */
@@ -24,21 +26,23 @@ export class QueueKeyRest {
 		clearTimeout(this.#timer);
 		this.#timer = setTimeout(() => this.#key.set(undefined), QUEUE_REST_MS);
 		this.#timer.unref();
+		this.#queued = key;
 		this.#key.set(key);
 	}
 
 	end(): void {
 		clearTimeout(this.#timer);
+		this.#queued = undefined;
 		this.#key.set(undefined);
 	}
 
 	/** Follow one input event: another press of the key restarts its rest, any other key, a paste or a click ends it. */
-	observe(event: InputEvent, queues: boolean): void {
+	observe(event: InputEvent): void {
 		if (event.type === "key") {
 			const { id, kind } = event.key;
 			if (kind === "release") return;
-			// A reported repeat of a queue key is a held key, however late it starts.
-			if (id === this.#key.peek() || (queues && kind === "repeat")) this.start(id);
+			// A reported repeat is still the press that queued, however late it starts; a press after the rest is a new one.
+			if (id === this.#key.peek() || (kind === "repeat" && id === this.#queued)) this.start(id);
 			else this.end();
 		} else if (
 			event.type === "paste" ||

@@ -933,7 +933,7 @@ describe("ExtensionUiController tool approval", () => {
 			expect(await pending).toBe("deny");
 		});
 
-		describe("after it queued a message", () => {
+		describe("held or pressed again", () => {
 			interface Harness {
 				readonly term: TestTerminal;
 				readonly composer: Composer;
@@ -1022,6 +1022,46 @@ describe("ExtensionUiController tool approval", () => {
 				pass(2_000);
 				h.press(key);
 				expect(await pending).toBe("once");
+			});
+
+			it.each([
+				["at its first repeat once armed", 500, (_h: Harness) => {}],
+				[
+					"on the next press after a repeat before the prompt armed",
+					100,
+					(h: Harness) => {
+						h.term.press(key, { kind: "release" });
+						pass(200);
+						h.press(key);
+					},
+				],
+			])("approves with nothing queued, %s", async (_name, delay, then) => {
+				const { h, queued, ask } = composing();
+				const pending = ask();
+				pass(300);
+				h.press(key);
+				pass(delay);
+				h.term.press(key, { kind: "repeat" });
+				then(h);
+				expect(h.approvalSlot()).toBe(false);
+				expect(await pending).toBe("once");
+				expect(queued).not.toHaveBeenCalled();
+			});
+
+			it("approves at the first repeat of a new press made after the rest", async () => {
+				const { h, queued, ask } = composing(composer => composer.setText("also run the tests"));
+				h.press(key);
+				await flushMicrotasks();
+				h.term.press(key, { kind: "release" });
+				pass(2_000);
+				const pending = ask();
+				pass(300);
+				h.press(key);
+				pass(500);
+				h.term.press(key, { kind: "repeat" });
+				expect(h.approvalSlot()).toBe(false);
+				expect(await pending).toBe("once");
+				expect(queued).toHaveBeenCalledTimes(1);
 			});
 
 			/** Auto-repeats of the held key, as plain presses. */
