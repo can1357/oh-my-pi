@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
 ### Added
 
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
