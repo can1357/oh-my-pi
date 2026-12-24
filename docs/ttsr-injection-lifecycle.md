@@ -157,6 +157,8 @@ Template payload is:
 </system-interrupt>
 ```
 
+The reminder names the interrupted source (`{{interrupted}}`: the reply, the reasoning, or the tool call with its touched file paths) and states the outcome (`{{outcome}}`): an interrupted tool call did not run, and the interrupted response was discarded or kept according to `contextMode`. A bridged call blocked before execution reports only that the tool call was blocked and did not run, because it does not discard a response. This lets the agent know what it was doing and what to redo when the partial output is no longer in the conversation.
+
 Pending injections are cleared after content generation.
 
 ### `contextMode` behavior on partial output

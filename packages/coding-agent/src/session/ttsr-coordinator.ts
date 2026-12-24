@@ -22,6 +22,7 @@ import {
 	type TtsrCheckOptions,
 	type TtsrManager,
 	type TtsrMatchContext,
+	type TtsrMatchSource,
 	type TtsrOutput,
 } from "../export/ttsr";
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
@@ -75,6 +76,17 @@ interface TtsrContinueOptions {
 	onError?: () => void;
 }
 
+/** How an interrupted tool call was stopped: mid-stream, or blocked before execution. */
+type TtsrInterruptPhase = "streaming" | "blocked";
+
+/** What a rule matched in, kept per pending rule so the interrupt reminder can name it. */
+interface TtsrInterruptAttempt {
+	source: TtsrMatchSource;
+	toolName?: string;
+	filePaths?: string[];
+	phase: TtsrInterruptPhase;
+}
+
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
 	agent: Agent;
@@ -102,6 +114,7 @@ export class TtsrCoordinator {
 	readonly #inspector: TtsrToolInspector;
 	#pendingInjections: Rule[] = [];
 	#pendingExcerpts: Record<string, string> = {};
+	#pendingAttempts: Record<string, TtsrInterruptAttempt> = {};
 	#perToolInjections = new Map<string, Rule[]>();
 	/** Bridged calls whose bucket waits on `afterBridgedToolCall`/`cancelBridgedToolCall`; a cell running in the
 	 *  background issues them independently of the loop's turns, so turn-scoped clears leave their buckets. */
@@ -240,7 +253,7 @@ export class TtsrCoordinator {
 		const toolCall = { ...ctx.toolCall, arguments: ctx.args };
 		const matchContext = this.#inspector.matchContext(toolCall, 0);
 		const matches = await this.#checkAstStream(matchContext, toolCall);
-		if (matches.length > 0 && this.#handleMatches(matches, matchContext, ctx.assistantMessage.timestamp)) {
+		if (matches.length > 0 && this.#handleMatches(matches, matchContext, ctx.assistantMessage.timestamp, "blocked")) {
 			// Generation already ended: stop the tool turn before TTSR recovery retries it.
 			const reason = this.#formatAbortReason(matches);
 			ctx.assistantMessage.stopReason = "aborted";
@@ -279,11 +292,19 @@ export class TtsrCoordinator {
 			return undefined;
 		}
 
+		const attempt: TtsrInterruptAttempt = {
+			source: matchContext.source,
+			toolName: matchContext.toolName,
+			filePaths: matchContext.filePaths,
+			phase: "blocked",
+		};
 		const reminder = matches
 			.map(rule =>
 				prompt.render(ttsrInterruptTemplate, {
 					name: rule.name,
-					path: this.#displayRulePath(rule.path),
+					path: this.#displayPath(rule.path),
+					interrupted: this.#describeInterrupt(attempt),
+					outcome: this.#describeOutcome(attempt),
 					matched:
 						matched[rule.name] === undefined ? undefined : escapeHarnessTags(JSON.stringify(matched[rule.name])),
 					content: rule.content,
@@ -408,7 +429,7 @@ export class TtsrCoordinator {
 			.map(rule =>
 				prompt.render(ttsrToolReminderTemplate, {
 					name: rule.name,
-					path: this.#displayRulePath(rule.path),
+					path: this.#displayPath(rule.path),
 					content: rule.content,
 					builtin: rule._source?.provider === BUILTIN_DEFAULTS_PROVIDER_ID,
 				}),
@@ -446,23 +467,29 @@ export class TtsrCoordinator {
 	 */
 	#getInjectionContent(
 		template: string,
+		contextMode?: "discard" | "keep",
 	): { content: string; rules: Rule[]; matched: Record<string, string> } | undefined {
 		if (this.#pendingInjections.length === 0) return undefined;
 		const rules = this.#pendingInjections;
 		const matched = this.#pendingExcerpts;
+		const attempts = this.#pendingAttempts;
 		const content = rules
-			.map(rule =>
-				prompt.render(template, {
+			.map(rule => {
+				const attempt = attempts[rule.name];
+				return prompt.render(template, {
 					name: rule.name,
-					path: this.#displayRulePath(rule.path),
+					path: this.#displayPath(rule.path),
+					interrupted: attempt ? this.#describeInterrupt(attempt) : undefined,
+					outcome: attempt ? this.#describeOutcome(attempt, contextMode) : undefined,
 					matched:
 						matched[rule.name] === undefined ? undefined : escapeHarnessTags(JSON.stringify(matched[rule.name])),
 					content: rule.content,
-				}),
-			)
+				});
+			})
 			.join("\n\n");
 		this.#pendingInjections = [];
 		this.#pendingExcerpts = {};
+		this.#pendingAttempts = {};
 		return { content, rules, matched };
 	}
 
@@ -475,13 +502,58 @@ export class TtsrCoordinator {
 		return matched;
 	}
 
-	#displayRulePath(rulePath: string): string {
+	#displayPath(candidate: string): string {
 		const cwd = this.#host.sessionManager.getCwd();
-		const cwdRelative = relativePathWithinRoot(cwd, rulePath) ?? this.#displayPathWithinRoot(cwd, rulePath);
+		const absolute = path.isAbsolute(candidate) ? candidate : path.resolve(cwd, candidate);
+		const cwdRelative = relativePathWithinRoot(cwd, absolute) ?? this.#displayPathWithinRoot(cwd, absolute);
 		if (cwdRelative) return cwdRelative;
-		const homeRelative = relativePathWithinRoot(os.homedir(), rulePath);
+		const homeRelative = relativePathWithinRoot(os.homedir(), absolute);
 		if (homeRelative) return `~/${homeRelative}`;
-		return rulePath;
+		return candidate;
+	}
+
+	#displayPaths(filePaths: string[] | undefined): string[] {
+		if (!filePaths || filePaths.length === 0) return [];
+		const paths: string[] = [];
+		const seen = new Set<string>();
+		for (const filePath of filePaths) {
+			const display = this.#displayPath(filePath);
+			if (seen.has(display)) continue;
+			seen.add(display);
+			paths.push(display);
+		}
+		return paths;
+	}
+
+	#describeInterrupt(attempt: TtsrInterruptAttempt): string {
+		if (attempt.source === "text") return "while writing your reply";
+		if (attempt.source === "thinking") return "while thinking";
+		const tool = attempt.toolName ? `the \`${attempt.toolName}\` tool call` : "the tool call";
+		const paths = this.#displayPaths(attempt.filePaths);
+		const target = paths.length > 0 ? `${tool} for ${paths.map(filePath => `\`${filePath}\``).join(", ")}` : tool;
+		const description = attempt.phase === "blocked" ? `before ${target} could run` : `while streaming ${target}`;
+		return escapeHarnessTags(description);
+	}
+
+	#describeOutcome(attempt: TtsrInterruptAttempt, contextMode?: "discard" | "keep"): string | undefined {
+		if (attempt.source !== "tool") {
+			if (!contextMode) return undefined;
+			const label = attempt.source === "thinking" ? "reasoning" : "reply";
+			return contextMode === "discard"
+				? `Your interrupted ${label} was discarded from the conversation. Continue with the rule below applied.`
+				: `Your interrupted ${label} remains in the conversation. Continue with the rule below applied.`;
+		}
+		const tool = attempt.toolName ? `The \`${attempt.toolName}\` tool call` : "The tool call";
+		const parts = [attempt.phase === "blocked" ? `${tool} was blocked before it ran.` : `${tool} did NOT run.`];
+		if (contextMode === "discard" || contextMode === "keep") {
+			parts.push(
+				contextMode === "discard"
+					? "Your interrupted response was discarded from the conversation."
+					: "Your interrupted response remains in the conversation.",
+			);
+			parts.push("Reissue the interrupted work with the rule below applied.");
+		}
+		return escapeHarnessTags(parts.join(" "));
 	}
 
 	#displayPathWithinRoot(root: string, candidate: string): string | null {
@@ -489,7 +561,12 @@ export class TtsrCoordinator {
 		return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : null;
 	}
 
-	#addPendingInjections(rules: Rule[], context: TtsrMatchContext): void {
+	#addPendingInjections(
+		rules: Rule[],
+		context: TtsrMatchContext,
+		phase: TtsrInterruptPhase = "streaming",
+		refreshExisting = false,
+	): void {
 		const seen = new Set(this.#pendingInjections.map(rule => rule.name));
 		// A rule that also matched prose is delivered by the prose path, which does not depend on the
 		// loop running the matched call: take it out of this message's tool buckets.
@@ -500,11 +577,22 @@ export class TtsrCoordinator {
 			else if (kept.length !== bucket.length) this.#perToolInjections.set(toolCallId, kept);
 		}
 		for (const rule of rules) {
-			if (seen.has(rule.name) || this.#deferredReservations.has(rule.name)) continue;
-			this.#pendingInjections.push(rule);
+			if (this.#deferredReservations.has(rule.name)) continue;
+			if (seen.has(rule.name)) {
+				if (!refreshExisting) continue;
+			} else {
+				this.#pendingInjections.push(rule);
+				seen.add(rule.name);
+			}
 			const excerpt = this.#manager?.matchExcerpt(rule.name, context);
 			if (excerpt !== undefined) this.#pendingExcerpts[rule.name] = excerpt;
-			seen.add(rule.name);
+			else delete this.#pendingExcerpts[rule.name];
+			this.#pendingAttempts[rule.name] = {
+				source: context.source,
+				toolName: context.toolName,
+				filePaths: context.filePaths,
+				phase,
+			};
 		}
 	}
 
@@ -604,6 +692,7 @@ export class TtsrCoordinator {
 		if (message.stopReason === "aborted" || message.stopReason === "error") {
 			this.#pendingInjections = [];
 			this.#pendingExcerpts = {};
+			this.#pendingAttempts = {};
 			return;
 		}
 		// The message ended without an abort or error: the pending rules matched
@@ -696,7 +785,7 @@ export class TtsrCoordinator {
 			.map(rule =>
 				prompt.render(ttsrWarningTemplate, {
 					name: rule.name,
-					path: this.#displayRulePath(rule.path),
+					path: this.#displayPath(rule.path),
 					subject: output.subject,
 					content: rule.content,
 				}),
@@ -795,7 +884,12 @@ export class TtsrCoordinator {
 		return digest === undefined ? [] : this.#manager.checkAstSnapshot(digest, matchContext);
 	}
 
-	#handleMatches(matches: Rule[], matchContext: TtsrMatchContext, targetTimestamp: number | undefined): boolean {
+	#handleMatches(
+		matches: Rule[],
+		matchContext: TtsrMatchContext,
+		targetTimestamp: number | undefined,
+		phase: TtsrInterruptPhase = "streaming",
+	): boolean {
 		const shouldInterrupt = this.#shouldInterrupt(matches, matchContext);
 		const matchedToolId = this.#extractToolCallId(matchContext);
 		const perToolId = shouldInterrupt ? undefined : matchedToolId;
@@ -804,7 +898,7 @@ export class TtsrCoordinator {
 			this.#emitTriggerOnce(matchContext, matches);
 			return false;
 		}
-		this.#addPendingInjections(matches, matchContext);
+		this.#addPendingInjections(matches, matchContext, phase, shouldInterrupt && !this.#abortPending);
 		if (!shouldInterrupt) return false;
 
 		this.#abortPending = true;
@@ -847,7 +941,8 @@ export class TtsrCoordinator {
 				}
 				this.#abortPending = false;
 				this.#dropLoopToolBuckets();
-				if (this.#manager?.getSettings().contextMode === "discard") {
+				const contextMode = this.#manager?.getSettings().contextMode;
+				if (contextMode === "discard") {
 					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
 					// provider 400), the hook context the loop appends right after them, and the empty aborted
 					// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
@@ -880,7 +975,7 @@ export class TtsrCoordinator {
 						}),
 					);
 				}
-				const injection = this.#getInjectionContent(ttsrInterruptTemplate);
+				const injection = this.#getInjectionContent(ttsrInterruptTemplate, contextMode);
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
 					this.#host.agent.appendMessage({
@@ -924,6 +1019,7 @@ export class TtsrCoordinator {
 		this.#abortPending = false;
 		this.#pendingInjections = [];
 		this.#pendingExcerpts = {};
+		this.#pendingAttempts = {};
 		this.#dropLoopToolBuckets();
 		this.resolveResume();
 	}

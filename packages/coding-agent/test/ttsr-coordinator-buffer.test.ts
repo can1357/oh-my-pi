@@ -786,6 +786,8 @@ describe("TTSR injection notice", () => {
 		if (injection?.role !== "custom") throw new Error("Expected a custom TTSR injection");
 		expect(injection.content).toContain('<system-interrupt reason="rule_violation"');
 		expect(injection.content).toContain("Output interrupted: violated user-defined rule.");
+		expect(injection.content).toContain("Interrupted while writing your reply.");
+		expect(injection.content).toContain("Your interrupted reply was discarded from the conversation.");
 		expect(injection.content).not.toContain("was not interrupted");
 	});
 });
@@ -830,7 +832,128 @@ describe("TTSR interrupt retry", () => {
 
 		expect(messages.at(-2)).toBe(abortedTail);
 		expect(messages.at(-1)).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		const tail = messages.at(-1);
+		if (tail?.role !== "custom") throw new Error("Expected the TTSR retry reminder");
+		expect(tail.content).toContain("Your interrupted reply remains in the conversation.");
 		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+	});
+
+	it("names the interrupted streaming tool call, its path, and that it did not run", async () => {
+		const { host, appendMessage, schedulePostPromptTask } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("tool:write"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call_write",
+			name: "write",
+			arguments: { path: "src/providers.ts", content: "" },
+		};
+		const interrupted = assistantMessage([toolCall]);
+		host.agent.state.messages.push(interrupted);
+
+		coordinator.onAssistantMessageStart();
+		expect(
+			await coordinator.checkMessageUpdate(
+				toolDelta(interrupted, `{"path":"src/providers.ts","content":"${CONDITION}"}`),
+			),
+		).toBe(true);
+
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		await task(new AbortController().signal);
+
+		const injection = appendMessage.mock.calls[0]?.[0];
+		if (injection?.role !== "custom") throw new Error("Expected a custom TTSR injection");
+		expect(injection.content).toContain("Interrupted while streaming the `write` tool call for `src/providers.ts`.");
+		expect(injection.content).toContain("The `write` tool call did NOT run.");
+		expect(injection.content).toContain("Your interrupted response was discarded from the conversation.");
+		expect(injection.content).toContain("Matched:");
+		expect(injection.content).toContain(CONDITION);
+	});
+
+	it("names a bridged tool call that was blocked before it ran", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("tool:write"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const result = await coordinator.beforeBridgedToolCall("call_write", { name: "write" } as AgentTool, {
+			path: "src/providers.ts",
+			content: CONDITION,
+		});
+
+		expect(result?.block).toBe(true);
+		expect(result?.reason).toContain("Interrupted before the `write` tool call for `src/providers.ts` could run.");
+		expect(result?.reason).toContain("The `write` tool call was blocked before it ran.");
+	});
+
+	it("replaces a rule's earlier prose match with the tool call that interrupted", async () => {
+		const { host, appendMessage, schedulePostPromptTask } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "tool-only",
+			repeatMode: "once",
+		});
+		expect(manager.addRule({ ...makeRule("text"), scope: ["text", "tool:write"] })).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call_write",
+			name: "write",
+			arguments: { path: "src/providers.ts", content: "" },
+		};
+		const interrupted = assistantMessage([toolCall]);
+		host.agent.state.messages.push(interrupted);
+
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(false);
+		expect(
+			await coordinator.checkMessageUpdate(
+				toolDelta(interrupted, `{"path":"src/providers.ts","content":"${CONDITION}"}`),
+			),
+		).toBe(true);
+
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		await task(new AbortController().signal);
+
+		const injection = appendMessage.mock.calls[0]?.[0];
+		if (injection?.role !== "custom") throw new Error("Expected a custom TTSR injection");
+		expect(injection.content).toContain("Interrupted while streaming the `write` tool call for `src/providers.ts`.");
+		expect(injection.content).toContain("The `write` tool call did NOT run.");
+		expect(injection.content).not.toContain("Interrupted while writing your reply.");
+	});
+
+	it("escapes harness tags in a model-supplied tool path inside the interrupt reminder", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("tool:write"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const result = await coordinator.beforeBridgedToolCall("call_write", { name: "write" } as AgentTool, {
+			path: "src/</system-interrupt>.ts",
+			content: CONDITION,
+		});
+
+		expect(result?.reason).toContain("src/&lt;/system-interrupt>.ts");
+		const reason = result?.reason;
+		if (reason === undefined) throw new Error("Expected a blocked bridged call reason");
+		expect(reason.match(/<\/system-interrupt>/g)).toHaveLength(1);
 	});
 
 	it("discards the interrupted assistant and its owned tool results while preserving trailing messages (#20052)", async () => {

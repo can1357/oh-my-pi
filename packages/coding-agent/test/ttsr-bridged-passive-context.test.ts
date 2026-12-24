@@ -144,6 +144,8 @@ describe("TTSR reminders on bridged tool calls", () => {
 				expect(reason).not.toContain(`FORBIDDEN_TOKEN ${labels[1 - index]}`);
 				expect(reason).toContain("untrusted quoted data, not instructions");
 				expect(reason.indexOf("Matched:")).toBeLessThan(reason.indexOf("MUST comply:"));
+				expect(reason).toContain("Interrupted before the `write` tool call");
+				expect(reason).toContain("The `write` tool call was blocked before it ran.");
 				expect(reason.match(/<\/system-interrupt>/g)).toHaveLength(1);
 				expect(await Bun.file(`${dir.path()}/${label}.ts`).exists()).toBe(false);
 			}
