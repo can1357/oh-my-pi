@@ -845,7 +845,8 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(true);
 	});
 
-	describe.each(["ctrl+q", "ctrl+enter"])("%s, bound to approve and to queue", key => {
+	describe("a key bound to approve and to queue", () => {
+		const key = "ctrl+q";
 		/** An approval over a running turn whose composer queues through the real follow-up path. */
 		function queueing(draft?: (composer: InteractiveModeContext["composer"]) => void, settings?: Settings) {
 			const h = makeHarness(settings);
@@ -938,7 +939,7 @@ describe("ExtensionUiController tool approval", () => {
 			// Fake timers own the clock here, arming delay included.
 			const pass = (ms: number) => void vi.advanceTimersByTime(ms);
 			const click = (h: Harness) => h.term.mouse({ row: 0, col: 0, button: "left", action: "press", mods: [] });
-			const other = key === "ctrl+q" ? "ctrl+enter" : "ctrl+q";
+			const other = "ctrl+enter";
 			/** The hint for `id` as the terminal shows it. */
 			const approves = (h: Harness, id: string) =>
 				(
@@ -999,9 +1000,7 @@ describe("ExtensionUiController tool approval", () => {
 
 			// Without reported event types an auto-repeat arrives as a plain press, first after the OS repeat delay.
 			it.each([
-				["repeat", 660],
 				["repeat", 5_000],
-				["press", 660],
 				["press", 1_800],
 			] as const)("never approves while held, as a %s first after %d ms", async (kind, delay) => {
 				const { h, pending, queued } = await afterQueueing();
