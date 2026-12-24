@@ -72,7 +72,7 @@ nix run github:can1357/oh-my-pi/main
 
 `nix-release` 分支跟踪稳定版。将 `flake.lock` 提交到版本库，即可在不同机器上使用相同版本。升级时运行 `nix flake update omp`，无需修改 URL。
 
-预编译版和源码版 flake 都提供 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 和 `homeManagerModules.default`。以 Home Manager 为例：
+预编译版和源码版 flake 都提供 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 和 `homeManagerModules.default`（Linux 上同样支持 `cudaSupport` 和 `withWaylandScreencast` 覆盖项）。以 Home Manager 为例：
 
 ```nix
 {

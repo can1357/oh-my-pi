@@ -93,7 +93,7 @@ inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
 
 Commit your `flake.lock` to keep the same release across machines. Run `nix flake update omp` to upgrade without editing the URL.
 
-Flake consumers can also use `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, or `homeManagerModules.default` (which exposes `programs.omp.enable` and `programs.omp.settings`).
+Both the release and source flakes expose `packages.<system>.omp`, `overlays.default`, `nixosModules.default`, and `homeManagerModules.default` (which exposes `programs.omp.enable` and `programs.omp.settings`).
 
 **mise (pinned versions):**
 
