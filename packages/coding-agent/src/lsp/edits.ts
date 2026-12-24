@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, isEnotdir, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import type { ChangedFile } from "../tools/earlier-calls";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
@@ -303,19 +303,57 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 	return ops;
 }
 
-/** The files `edit` changes, creates, moves or deletes, with the text it writes to each. */
-export function workspaceEditFiles(edit: WorkspaceEdit): ChangedFile[] {
-	const files = Object.entries(edit.changes ?? {}).map(([uri, edits]) => changedFile(uri, edits));
+/**
+ * The files `edit` changes, creates, moves or deletes, with the text it writes to each. A directory it moves or deletes
+ * counts with every file in it, a moved one at both ends, and so does a directory that a move overwrites.
+ */
+export async function workspaceEditFiles(edit: WorkspaceEdit): Promise<ChangedFile[]> {
+	const files: ChangedFile[] = Object.entries(edit.changes ?? {}).map(([uri, edits]) => ({
+		path: uriToFile(uri),
+		text: edits.map(({ newText }) => newText),
+	}));
+	const named = new Set<string>();
+	/** What earlier operations of the edit create or move somewhere, which the disk does not show yet. */
+	const placed = new Set<string>();
+	const contents = async (root: string) => [
+		...(await filesBelow(root)),
+		...[...placed].filter(file => file !== root && pathIsWithinLexical(root, file)),
+	];
 	for (const change of edit.documentChanges ?? []) {
-		if (!("kind" in change)) files.push(changedFile(change.textDocument.uri, change.edits));
-		else if (change.kind === "rename") files.push(changedFile(change.oldUri), changedFile(change.newUri));
-		else files.push(changedFile(change.uri));
+		if (!("kind" in change)) {
+			const text = change.edits.map(textEdit => ("newText" in textEdit ? textEdit.newText : ""));
+			files.push({ path: uriToFile(change.textDocument.uri), text });
+		} else if (change.kind === "create") {
+			const file = uriToFile(change.uri);
+			named.add(file);
+			placed.add(file);
+		} else if (change.kind === "delete") {
+			const root = uriToFile(change.uri);
+			for (const file of [root, ...(await contents(root))]) named.add(file);
+		} else {
+			const source = uriToFile(change.oldUri);
+			const dest = uriToFile(change.newUri);
+			for (const file of [dest, ...(await contents(dest))]) named.add(file);
+			for (const file of [source, ...(await contents(source))]) {
+				const target = path.join(dest, path.relative(source, file));
+				named.add(file).add(target);
+				placed.add(target);
+			}
+		}
 	}
-	return files;
+	return [...files, ...Array.from(named, file => ({ path: file }))];
 }
 
-function changedFile(uri: string, edits?: readonly { newText?: string }[]): ChangedFile {
-	return { path: uriToFile(uri), text: edits?.map(({ newText = "" }) => newText) };
+/** Every file and link in the directory `root`, links not followed; none when `root` is no directory. */
+async function filesBelow(root: string): Promise<string[]> {
+	try {
+		if (!(await fs.lstat(root)).isDirectory()) return [];
+	} catch (error) {
+		if (isEnoent(error) || isEnotdir(error)) return [];
+		throw error;
+	}
+	const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
+	return entries.filter(entry => !entry.isDirectory()).map(entry => path.join(entry.parentPath, entry.name));
 }
 
 /** One filesystem mutation actually performed by {@link applyWorkspaceEdit}. */

@@ -15,7 +15,7 @@ import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
 import { truncateForPrompt } from "../tools/approval";
-import { formatPathRelativeToCwd, resolveSyscallTarget, resolveToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, isInternalUrlPath, resolveSyscallTarget, resolveToCwd } from "../tools/path-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
@@ -427,18 +427,35 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 	/** The file or glob the call names, both ends of a `rename_file`, and the files in the payload of a `request`. */
 	openedPaths(args: unknown): readonly string[] | undefined {
-		const { action, file, new_name: newName, payload } = args as Partial<LspParams>;
-		const names = typeof file === "string" && file !== "*" ? [file] : [];
-		if (action === "rename_file" && file && typeof newName === "string") names.push(renameDestination(file, newName));
+		const { action, file, payload } = args as Partial<LspParams>;
+		const names = this.#renameEnds(args) ?? (typeof file === "string" && file !== "*" ? [file] : []);
 		if (action === "request" && typeof payload === "string") names.push(...fileUris(payload));
 		return openedPaths(names, this.session);
 	}
 
-	/** A move carries text its arguments do not hold, so no prefilter can rule its files out. */
+	/**
+	 * A move carries text its arguments do not hold, so no prefilter can rule its files out. A move to another file type
+	 * is matched at each end in that end's language.
+	 */
 	matcherSections(args: unknown) {
-		const { action, file } = args as Partial<LspParams>;
-		if (action !== "rename_file" || !file) return undefined;
-		return [{ path: file, paths: this.openedPaths(args), text: JSON.stringify(args), partial: true }];
+		const ends = this.#renameEnds(args);
+		if (!ends) return undefined;
+		const text = JSON.stringify(args);
+		return Array.from(Map.groupBy(ends, end => path.extname(end).toLowerCase()).values(), names => ({
+			path: names[0],
+			paths: openedPaths(names, this.session),
+			text,
+			partial: true,
+		}));
+	}
+
+	/** The source of a `rename_file` and the destination `execute` moves it to; undefined for another action. */
+	#renameEnds(args: unknown): string[] | undefined {
+		const { action, file, new_name: newName } = args as Partial<LspParams>;
+		if (action !== "rename_file" || typeof file !== "string" || !file) return undefined;
+		// `execute` refuses to move an internal URL.
+		if (typeof newName !== "string" || isInternalUrlPath(file)) return [file];
+		return [file, renameDestination(resolveToCwd(file, this.session.cwd), newName)];
 	}
 
 	readonly waitsFor = () => OBSERVED_BY.read;
@@ -1181,6 +1198,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				...moved.map(uri => ({ path: uriToFile(uri) })),
 				...referenceEdits.map(({ filePath, edits }) => ({ path: filePath, text: edits.map(edit => edit.newText) })),
 			]);
+			// Judging takes time: a call that ended meanwhile changes nothing.
+			throwIfAborted(signal);
 			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 
@@ -1361,6 +1380,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				if (err instanceof ToolAbortError || signal?.aborted) {
 					throw new ToolAbortError();
 				}
+				if (err instanceof ToolError) throw err;
 				const msg = err instanceof Error ? err.message : String(err);
 				// Echo a (truncated) preview of the params we sent so the caller can
 				// tell parse / shape errors (e.g. nested args dropped, missing field)

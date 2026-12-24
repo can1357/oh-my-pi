@@ -1,6 +1,7 @@
 /**
  * Tool wrappers for extensions.
  */
+import * as path from "node:path";
 import {
 	type AgentTool,
 	type AgentToolContext,
@@ -32,6 +33,7 @@ import { writeDestination } from "../../tools/path-utils";
 import { type ChangedFile, earlierCalls, type JudgeFiles, type TargetFindingTool } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
+import { ToolError } from "../../tools/tool-errors";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -230,6 +232,8 @@ function safetyCheckLines(checks: readonly ComputerSafetyCheck[], redact?: (text
 /** Describes `files`, which a running call of `tool` is about to change, to the rule gates; it never executes. */
 function changedFilesTool(tool: AgentTool<any, any>, files: readonly ChangedFile[]): AgentTool & TargetFindingTool {
 	const paths = files.map(file => file.path);
+	// One section per file type: an `astCondition` reads a section in the language of its first file.
+	const types = [...Map.groupBy(files.keys(), index => path.extname(paths[index]).toLowerCase()).values()];
 	return {
 		name: tool.name,
 		customWireName: tool.customWireName,
@@ -238,7 +242,15 @@ function changedFilesTool(tool: AgentTool<any, any>, files: readonly ChangedFile
 		parameters: tool.parameters,
 		touchedFiles: () => paths,
 		// The arguments hold no text an edit removes or a move carries, so no prefilter can rule a file out.
-		matcherSections: args => [{ path: paths[0], paths, text: JSON.stringify(args), partial: true }],
+		// The files come from `args`: the judge is shown this for arguments with secrets masked.
+		matcherSections: args => {
+			const call = args as { changes: readonly ChangedFile[] };
+			return types.map(indices => {
+				const changes = indices.map(index => call.changes[index]);
+				const names = changes.map(file => file.path);
+				return { path: names[0], paths: names, text: JSON.stringify({ ...call, changes }), partial: true };
+			});
+		},
 		findTargets: () =>
 			Promise.all(
 				paths.map(async file => ({ path: file, file, location: file, canonical: await writeDestination(file) })),
@@ -763,7 +775,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						earlier: undefined,
 						onTargets: undefined,
 					});
-					if (found !== undefined) throw new Error(found);
+					// The tool passes a `ToolError` on instead of reporting it as a failure of the server.
+					if (found !== undefined) throw new ToolError(found);
 				};
 				runContext = { ...runContext, judgeFiles } as AgentToolContext;
 			}

@@ -1168,6 +1168,7 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 
 /** A `workspace/executeCommand` request awaiting its response. */
 interface RunningCommand {
+	signal: AbortSignal | undefined;
 	recordFileChange: RecordFileChange | undefined;
 	judgeFiles: JudgeFiles | undefined;
 	/** Why {@link judgeFiles} kept an edit of the command from being applied. */
@@ -1196,11 +1197,11 @@ export async function executeCommand(
 		running = new Set();
 		runningCommands.set(client, running);
 	}
-	const { recordFileChange, judgeFiles, method = "workspace/executeCommand" } = options;
-	const command: RunningCommand = { recordFileChange, judgeFiles };
+	const { signal, recordFileChange, judgeFiles, method = "workspace/executeCommand" } = options;
+	const command: RunningCommand = { signal, recordFileChange, judgeFiles };
 	running.add(command);
 	try {
-		const result = await sendRequest(client, method, params, options.signal);
+		const result = await sendRequest(client, method, params, signal);
 		if (command.refusal !== undefined) throw command.refusal;
 		return result;
 	} catch (err) {
@@ -1227,16 +1228,18 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		const [command, ...others] = runningCommands.get(client) ?? [];
-		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
-		for (const running of runningCommands.get(client) ?? []) {
+		const commands = [...(runningCommands.get(client) ?? [])];
+		const recordFileChange = commands.length === 1 ? commands[0].recordFileChange : undefined;
+		for (const running of commands) {
 			try {
-				await running.judgeFiles?.(workspaceEditFiles(params.edit));
+				await running.judgeFiles?.(await workspaceEditFiles(params.edit));
 			} catch (err) {
 				running.refusal = err;
 				throw err;
 			}
 		}
+		// Judging takes time: every call the edit can belong to may have ended meanwhile.
+		if (commands.length > 0 && commands.every(running => running.signal?.aborted)) throw new ToolAbortError();
 		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
@@ -1330,7 +1333,9 @@ export async function applyWorkspaceEditWithLsp(
 	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange; judgeFiles?: JudgeFiles } = {},
 ): Promise<string[]> {
 	const { signal, recordFileChange } = options;
-	await options.judgeFiles?.(workspaceEditFiles(edit));
+	await options.judgeFiles?.(await workspaceEditFiles(edit));
+	// Judging takes time: a call that ended meanwhile changes nothing.
+	throwIfAborted(signal);
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {

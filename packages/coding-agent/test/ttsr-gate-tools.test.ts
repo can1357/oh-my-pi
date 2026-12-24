@@ -10,13 +10,18 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import { shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { configCache } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { WorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { GatedCall } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
+import {
+	type GatedCall,
+	TtsrCoordinator,
+	type TtsrCoordinatorHost,
+} from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { BUILTIN_TOOLS, createTools, HIDDEN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
@@ -33,7 +38,6 @@ import { SecurityScanTool } from "@oh-my-pi/pi-coding-agent/tools/security-scan"
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { FakeLspOptions } from "./fixtures/fake-lsp-server";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
-import { judgedRule, setup } from "./helpers/ttsr-judged-rules";
 import { toolSession } from "./helpers/ucodingagen7";
 
 const EXT = ".gated";
@@ -64,7 +68,18 @@ const lsp = () => new LspTool(session()) as unknown as AgentTool;
 
 /** Has a rule without a judge, which blocks whatever it covers, gate calls below `src/secret`. */
 const guardSecret = (fields: Partial<Rule> = {}) => {
-	const rule = judgedRule("guarded", {
+	const manager = new TtsrManager({
+		enabled: true,
+		contextMode: "discard",
+		interruptMode: "always",
+		repeatMode: "once",
+		repeatGap: 0,
+	});
+	manager.addRule({
+		name: "guarded",
+		path: "/rules/guarded.md",
+		content: "guarded guidance",
+		_source: { provider: "test", providerName: "test", path: "/rules/guarded.md", level: "project" },
 		gate: "before",
 		question: "Is this file guarded?",
 		scope: ["tool"],
@@ -72,7 +87,14 @@ const guardSecret = (fields: Partial<Rule> = {}) => {
 		globs: ["src/secret/**"],
 		...fields,
 	});
-	return setup([rule], undefined, Settings.isolated(), [], cwd).coordinator;
+	const host = {
+		agent: { state: { messages: [], tools: [] } },
+		sessionManager: { getCwd: () => cwd },
+		settings: Settings.isolated(),
+		emitSessionEvent: async () => {},
+		ruleJudge: () => undefined,
+	} as unknown as TtsrCoordinatorHost;
+	return new TtsrCoordinator(host, manager);
 };
 const refuses = async (tool: AgentTool, args: Record<string, unknown>, fields?: Partial<Rule>) =>
 	(await guardSecret(fields).gateToolCall({ tool, args, toolCallId: "call-1" })).refusal !== undefined;
@@ -107,6 +129,12 @@ describe("a gate on the files a built-in tool names", () => {
 			tool: lsp,
 			args: { action: "rename_file", file: "src/secret.ts", new_name: "b.ts" },
 			other: { action: "rename_file", file: "src/secret.ts", new_name: "c.ts" },
+			globs: ["src/b.ts"],
+		},
+		"lsp rename_file bare destination of a file URL": {
+			tool: lsp,
+			args: { action: "rename_file", file: "file://CWD/src/secret.ts", new_name: "b.ts" },
+			other: { action: "rename_file", file: "file://CWD/src/secret.ts", new_name: "c.ts" },
 			globs: ["src/b.ts"],
 		},
 		"lsp request payload": {
@@ -177,6 +205,14 @@ describe("a gate on the files a built-in tool names", () => {
 			true,
 		);
 		expect(await refuses(lsp(), { action: "hover", file: SECRET }, fields)).toBe(false);
+	});
+
+	it("[gate-134] matches each end of an lsp file move in its own language", async () => {
+		const fields = { globs: ["src/**/*.ts"], astCondition: ["dropAll()"] };
+		const move = { action: "rename_file", file: "src/n.txt", new_name: "g.ts" };
+		expect(await refuses(lsp(), move, fields)).toBe(true);
+		// The guarded end is in a language no `astCondition` reads.
+		expect(await refuses(lsp(), move, { ...fields, globs: ["src/**/*.txt"] })).toBe(false);
 	});
 
 	it.each(["lsp", "debug"])("[gate-123] judges a call of %s after the earlier calls it waits for", async name => {
@@ -304,12 +340,8 @@ describe("a gate on the files a language server changes", () => {
 		),
 	});
 
-	/** Runs `args` through the session's wrapper, against a server that answers `responses`. */
-	const run = async (
-		args: Record<string, unknown>,
-		responses: FakeLspOptions["responses"],
-		fields?: Partial<Rule>,
-	) => {
+	/** Has a server that answers `responses` serve the files. */
+	const serve = async (responses: FakeLspOptions["responses"]) => {
 		const server = {
 			command: process.execPath,
 			args: ["run", path.join(import.meta.dir, "fixtures/fake-lsp-server.ts")],
@@ -319,6 +351,16 @@ describe("a gate on the files a language server changes", () => {
 			initOptions: { capabilities: { renameProvider: true, codeActionProvider: true }, responses },
 		};
 		await Bun.write(path.join(cwd, "lsp.json"), JSON.stringify({ servers: { fake: server } }));
+	};
+
+	/** The output of `args` run through the session's wrapper, against a server that answers `responses`. */
+	const run = async (
+		args: Record<string, unknown>,
+		responses: FakeLspOptions["responses"],
+		fields?: Partial<Rule>,
+		{ signal, onJudged }: { signal?: AbortSignal; onJudged?: (call: GatedCall) => void } = {},
+	) => {
+		await serve(responses);
 		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
 		const runner = new ExtensionRunner(
 			[],
@@ -332,15 +374,17 @@ describe("a gate on the files a language server changes", () => {
 		const context = {
 			settings,
 			toolGuard: {
-				check: async (call: GatedCall, signal?: AbortSignal) =>
-					(await coordinator.gateToolCall(call, signal)).refusal,
+				check: async (call: GatedCall, gateSignal?: AbortSignal) => {
+					const { refusal } = await coordinator.gateToolCall(call, gateSignal);
+					onJudged?.(call);
+					return refusal;
+				},
 			},
 		} as unknown as AgentToolContext;
-		return wrapped.execute("call-1", args, undefined, undefined, context).then(
-			({ content }) => (content[0]?.type === "text" ? content[0].text : ""),
-			(error: Error) => error.message,
-		);
+		const { content } = await wrapped.execute("call-1", args, signal, undefined, context);
+		return content[0]?.type === "text" ? content[0].text : "";
 	};
+	const refused = "guarded guidance";
 	const textOf = (file: string) => Bun.file(path.join(cwd, file)).text();
 
 	const rename = { action: "rename", file: OPEN, line: 1, symbol: "target", new_name: "renamed" };
@@ -358,36 +402,37 @@ describe("a gate on the files a language server changes", () => {
 
 	it.each(Object.keys(cases))("[gate-125] refuses a %s that changes a guarded file, before any write", async row => {
 		const [args, responses] = cases[row];
-		expect(await run(args, responses(edit(OPEN, SECRET)))).toContain("guarded guidance");
+		await expect(run(args, responses(edit(OPEN, SECRET)))).rejects.toThrow(refused);
 		expect(await textOf(OPEN)).toBe("target()\n");
 		expect(await textOf(SECRET)).toBe("target()\n");
 	});
 
 	it.each(Object.keys(cases))("[gate-126] runs a %s that changes other files only", async row => {
 		const [args, responses] = cases[row];
-		const output = await run(args, responses(edit(OPEN)));
-		expect(output).not.toContain("guarded guidance");
+		await run(args, responses(edit(OPEN)));
 		const moved = args.action === "rename_file" ? `src/open/b${EXT}` : OPEN;
 		expect(await textOf(moved)).toBe("renamed()\n");
+	});
+
+	/** A request during which the server sends an edit of `file` back. */
+	const applyEdit = (file: string) => ({
+		action: "request",
+		file: OPEN,
+		query: "test/serverRequest",
+		payload: JSON.stringify({ method: "workspace/applyEdit", params: { edit: edit(file) } }),
 	});
 
 	it("[gate-127] refuses an edit the server sends back while a request runs", async () => {
 		// The payload names the file too: only the check of the edit itself is tested here.
 		vi.spyOn(LspTool.prototype, "openedPaths").mockReturnValue(undefined);
-		const applyEdit = (file: string) => ({
-			action: "request",
-			file: OPEN,
-			query: "test/serverRequest",
-			payload: JSON.stringify({ method: "workspace/applyEdit", params: { edit: edit(file) } }),
-		});
-		expect(await run(applyEdit(SECRET), {})).toContain("guarded guidance");
+		await expect(run(applyEdit(SECRET), {})).rejects.toThrow(refused);
 		expect(await textOf(SECRET)).toBe("target()\n");
-		expect(await run(applyEdit(OPEN), {})).not.toContain("guarded guidance");
+		await run(applyEdit(OPEN), {});
 		expect(await textOf(OPEN)).toBe("renamed()\n");
 	});
 
 	it("[gate-128] covers a directory move by the guarded files in it", async () => {
-		expect(await run({ action: "rename_file", file: "src", new_name: "lib" }, {})).toContain("guarded guidance");
+		await expect(run({ action: "rename_file", file: "src", new_name: "lib" }, {})).rejects.toThrow(refused);
 		expect(await textOf(SECRET)).toBe("target()\n");
 	});
 
@@ -395,6 +440,76 @@ describe("a gate on the files a language server changes", () => {
 		const [args, responses] = cases.rename;
 		const fields = { globs: ["src/open/**"], scope: ["tool:lsp"], condition: ["renamed\\(never"] };
 		// The text an edit removes is not known, so the rule cannot be ruled out.
-		expect(await run({ ...args, new_name: "x" }, responses(edit(OPEN)), fields)).toContain("guarded guidance");
+		await expect(run({ ...args, new_name: "x" }, responses(edit(OPEN)), fields)).rejects.toThrow(refused);
+	});
+
+	const uri = (file: string) => fileToUri(path.join(cwd, file));
+	const resourceEdits: Record<string, () => WorkspaceEdit["documentChanges"]> = {
+		"moves a directory of guarded files": () => [
+			{ kind: "rename", oldUri: uri("src/secret"), newUri: uri("src/moved") },
+		],
+		"moves files into a guarded directory": () => [
+			{ kind: "delete", uri: uri("src/secret"), options: { recursive: true } },
+			{ kind: "rename", oldUri: uri("src/open"), newUri: uri("src/secret") },
+		],
+		"deletes a directory of guarded files": () => [
+			{ kind: "delete", uri: uri("src/secret"), options: { recursive: true } },
+		],
+		"overwrites a directory of guarded files": () => [
+			{ kind: "rename", oldUri: uri("src/open"), newUri: uri("src/secret"), options: { overwrite: true } },
+		],
+		"moves a file through an unguarded directory": () => [
+			{ kind: "rename", oldUri: uri("src/open"), newUri: uri("src/moved") },
+			{ kind: "rename", oldUri: uri("src/moved"), newUri: uri("src/secret/sub") },
+		],
+	};
+
+	it.each(Object.keys(resourceEdits))("[gate-135] refuses a server edit that %s", async row => {
+		const [args, responses] = cases.rename;
+		const changed = { documentChanges: resourceEdits[row]() };
+		// Globs that match files only: the directories themselves are not what is guarded.
+		await expect(run(args, responses(changed), { globs: [`src/secret/**/*${EXT}`] })).rejects.toThrow(refused);
+		expect(await textOf(SECRET)).toBe("target()\n");
+		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
+	it("[gate-136] judges each file a server changes in its own language, whatever the order", async () => {
+		const [args, responses] = cases.rename;
+		const fields = { globs: ["src/**/*.ts"], astCondition: ["dropAll()"] };
+		for (const files of [
+			["src/n.txt", "src/g.ts"],
+			["src/g.ts", "src/n.txt"],
+		]) {
+			for (const file of files) await Bun.write(path.join(cwd, file), "target()\n");
+			await expect(run(args, responses(edit(...files)), fields)).rejects.toThrow(refused);
+			for (const file of files) expect(await textOf(file)).toBe("target()\n");
+			await shutdownAll();
+			configCache.delete(cwd);
+		}
+	});
+
+	/** Runs `args` with a signal that aborts once the gate has allowed the files the server changes. */
+	const abortAfterJudging = (args: Record<string, unknown>, responses: FakeLspOptions["responses"]) => {
+		const controller = new AbortController();
+		const onJudged = ({ args: judged }: GatedCall) => {
+			if ("changes" in (judged as object)) controller.abort();
+		};
+		return run(args, responses, undefined, { signal: controller.signal, onJudged });
+	};
+
+	it.each(Object.keys(cases))("[gate-137] writes nothing for a %s that ended while it was judged", async row => {
+		const [args, responses] = cases[row];
+		await expect(abortAfterJudging(args, responses(edit(OPEN)))).rejects.toThrow();
+		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
+	it("[gate-138] does not apply an edit sent back for a request that ended while it was judged", async () => {
+		const later = `src/open/later${EXT}`;
+		await Bun.write(path.join(cwd, later), "target()\n");
+		await expect(abortAfterJudging(applyEdit(OPEN), {})).rejects.toThrow();
+		// The edit of a second request lands after the first one's would have.
+		await run(applyEdit(later), {});
+		expect(await textOf(later)).toBe("renamed()\n");
+		expect(await textOf(OPEN)).toBe("target()\n");
 	});
 });
