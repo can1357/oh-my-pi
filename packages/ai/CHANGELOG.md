@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `400 string_above_max_length` on GPT models (targets that limit tool-call ID length, also settable as `compat.maxToolCallIdLength` in models.yml) after switching models mid-session: longer tool-call IDs from the other model are now shortened on replay ([#15056](https://github.com/can1357/oh-my-pi/issues/15056), [#19940](https://github.com/can1357/oh-my-pi/pull/19940) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
@@ -46,7 +50,6 @@
 
 ### Fixed
 
-- Fixed `400 string_above_max_length` on OpenAI-compatible endpoints after switching models mid-session: tool-call IDs from the other model that are longer than 64 characters are now shortened on replay ([#15056](https://github.com/can1357/oh-my-pi/issues/15056), [#19940](https://github.com/can1357/oh-my-pi/pull/19940) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Resuming an `antigravity-cli` session at a clean turn-end checkpoint now reloads the existing conversation in place instead of forking to a new `cascade_id`, preserving prompt cache reuse across `omp --resume` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
 - Fixed handoffs and other capped requests failing with HTTP 400 on `pi-native` gateways whose models declare `omit-max-output-tokens` ([#23946](https://github.com/can1357/oh-my-pi/issues/23946)).
 

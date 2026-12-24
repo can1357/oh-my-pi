@@ -612,6 +612,8 @@ function detectOpenAICompat(
 		reasoningDeltasMayBeCumulative: false,
 		emptyLengthFinishIsContextError: false,
 		usesOpenAIToolCallIdLimit: false,
+		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
+		maxToolCallIdLength: undefined,
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,

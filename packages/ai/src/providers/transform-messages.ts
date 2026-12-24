@@ -1550,10 +1550,9 @@ export function transformMessages<TApi extends Api>(
 					} else if (!isSameModel && normalizeToolCallId) {
 						normalizedId = normalizeToolCallId(toolCall.id, model, assistantMsg);
 					} else if (normalizeToolCallId) {
-						// The normalizer reported identity for this occurrence (or an
-						// Anthropic same-model occurrence preserved its id): clear any
-						// mapping an earlier occurrence of the same raw id left behind
-						// so its result is not rewritten onto that occurrence's id.
+						// A same-model occurrence keeps its id here: clear any mapping an
+						// earlier occurrence of the same raw id left behind so its result
+						// is not rewritten onto that occurrence's id.
 						toolCallIdMap.delete(toolCall.id);
 					}
 

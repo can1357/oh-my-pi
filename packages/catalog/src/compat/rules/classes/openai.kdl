@@ -4,6 +4,9 @@ class "openai" {
 	// Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Patch
 	// billing is area-proportional, so 1568 is already optimal.
 	snapcompact-variant "8on22-bw"
+	// The OpenAI API rejects tool_call ids over 64 characters, on every serving
+	// host (#15056).
+	max-tool-call-id-length 64
 	revision "=6.1" {
 		// Terra alone was measured: 25% fewer prompt tokens with near-tied held-out recall.
 		models token="terra" {
