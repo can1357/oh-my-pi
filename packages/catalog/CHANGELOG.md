@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Qwen4 models served by llama.cpp not offering thinking `off` ([#23180](https://github.com/can1357/oh-my-pi/issues/23180), [#24138](https://github.com/can1357/oh-my-pi/pull/24138) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Changed

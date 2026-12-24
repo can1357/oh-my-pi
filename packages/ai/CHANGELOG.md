@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `--thinking off` now turns thinking off for Qwen4 models served by llama.cpp ([#23180](https://github.com/can1357/oh-my-pi/issues/23180), [#24138](https://github.com/can1357/oh-my-pi/pull/24138) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

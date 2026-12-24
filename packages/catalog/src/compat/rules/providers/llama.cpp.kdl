@@ -31,15 +31,21 @@ provider "llama.cpp" {
 		revision ">=3.8" {
 			supports-reasoning-effort #true
 			template-reasoning-effort #true
-			thinking-requires-effort #true
 		}
 		// Template effort vocabulary: Qwen 3.8 takes low/medium/xhigh; Qwen4
 		// takes low/high/xhigh and raises on `medium`.
 		revision ">=3.8 <4" {
 			thinking-efforts "low" "medium" "xhigh"
+			// The 3.8 template raises on `enable_thinking: false`.
+			thinking-requires-effort #true
 		}
 		revision ">=4" {
 			thinking-efforts "low" "high" "xhigh"
+			// Explicit: a template effort ladder implies mandatory effort.
+			thinking-requires-effort #false
+			// Qwen4 accepts off, but llama-server ignores the top-level
+			// `enable_thinking`: only the chat-template kwarg reaches the template.
+			reasoning-disable-mode "qwen-template-false"
 		}
 	}
 }

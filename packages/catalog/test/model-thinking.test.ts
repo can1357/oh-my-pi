@@ -191,10 +191,12 @@ describe("derived thinking metadata", () => {
 			th("effort", "minimal low medium high", { requiresEffort: true }),
 		],
 		// Qwen4 template: low/high/xhigh, and `medium` raises (#22030).
-		...(["llama.cpp", "lm-studio", "vllm"] satisfies Provider[]).map((provider): Row => [
+		...(["lm-studio", "vllm"] satisfies Provider[]).map((provider): Row => [
 			completions("Qwen4-35B-A3B-Q4_K_M.gguf", provider, VLLM),
 			th("effort", "low high xhigh", { requiresEffort: true }),
 		]),
+		// llama.cpp's Qwen4 template accepts off (#23180).
+		[completions("Qwen4-35B-A3B-Q4_K_M.gguf", "llama.cpp", VLLM), th("effort", "low high xhigh")],
 	];
 	for (const [model, expected] of rows) it(label(model), () => expect(model.thinking).toEqual(expected));
 });
