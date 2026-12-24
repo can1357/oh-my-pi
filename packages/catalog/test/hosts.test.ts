@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	hostMatchesUrl,
 	isVertexExpressOpenAIUrl,
+	isVertexPublisherResponsesUrl,
 	isVertexRawPredictUrl,
 	modelMatchesHost,
 	resolveVertexEndpointHost,
@@ -33,6 +34,23 @@ test.each<[string, string, HostFamily, boolean]>([
 	["minimax-cn", "https://example.com/anthropic", "minimax", true],
 ])("modelMatchesHost(%s @ %s, %s) is %p", (provider, baseUrl, host, expected) => {
 	expect(modelMatchesHost({ provider, baseUrl }, host)).toBe(expected);
+});
+
+test.each<[string, boolean]>([
+	// Scheme and hostname are case-insensitive; the path is not (#19009).
+	["HTTPS://AIPLATFORM.GOOGLEAPIS.COM/v1/projects/p/locations/global/publishers/meta/v1", true],
+	["HtTpS://AIPLATFORM.EU.REP.GOOGLEAPIS.COM/v1/projects/p/locations/eu/publishers/openai/v1", true],
+	["https://US-CENTRAL1-AIPLATFORM.GOOGLEAPIS.COM/v1/projects/p/locations/us-central1/publishers/meta/v1", true],
+	["https://aiplatform.googleapis.com/V1/projects/p/locations/global/publishers/meta/v1", false],
+	["https://aiplatform.googleapis.com/v1/projects/p/locations/global/Publishers/meta/v1", false],
+	["HTTPS://PROXY.EXAMPLE.COM/v1/projects/p/locations/global/publishers/meta/v1", false],
+	["https://aiplatform.googleapis.com.evil.com/v1/projects/p/locations/global/publishers/meta/v1", false],
+	["https://user@aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/meta/v1", false],
+	// Templated hosts keep matching, raw and percent-encoded.
+	["https://{location}-aiplatform.googleapis.com/v1/projects/p/locations/{location}/publishers/meta/v1", true],
+	["https://%7Blocation%7D-aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/meta/v1", true],
+])("isVertexPublisherResponsesUrl(%s) is %p", (url, expected) => {
+	expect(isVertexPublisherResponsesUrl(url)).toBe(expected);
 });
 
 test("Vertex URL shape predicates and endpoint hosts", () => {
