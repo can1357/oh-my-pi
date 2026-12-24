@@ -113,7 +113,7 @@ import {
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
 import { listPlanFiles, readPlanFile } from "../../plan-mode/plan-files";
-import { ToolError } from "../../tools/tool-errors";
+import { ToolError, throwIfAborted } from "../../tools/tool-errors";
 import {
 	DEFAULT_TTS_SPEED,
 	DEFAULT_TTS_VOICE,
@@ -2965,7 +2965,7 @@ export class AcpAgent implements Agent {
 	 * Mirrors `InteractiveMode.#handlePlanProposal` for the parts the agent sees
 	 * (same `PlanApprovalDetails` shape). Clients without form-mode elicitation
 	 * cannot approve, so the plan is refused and plan mode stays on (#11686).
-	 * Once `signal` aborts with the proposing call, a late answer approves nothing.
+	 * Once `signal` aborts with the proposing call, a late answer changes nothing.
 	 */
 	async #handleAcpPlanProposal(
 		record: ManagedSessionRecord,
@@ -3000,6 +3000,8 @@ export class AcpAgent implements Agent {
 			planContent,
 			signal,
 		);
+		// Stopped while the form was open: neither answer was given, so plan state stays as it was.
+		throwIfAborted(signal);
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,

@@ -9,10 +9,10 @@ import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { specialToolCommands } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ClientSideConnection, type CreateElicitationResponse } from "@oh-my-pi/pi-utils/acp";
+import { toolSession } from "./helpers/ucodingagen7";
 
 /** Lets the last transport write release its lock; closing a locked stream rejects. */
 async function nextTurn(): Promise<void> {
@@ -47,10 +47,12 @@ describe("ACP session/cancel while a plan approval is open", () => {
 			"retry.enabled": false,
 			"plan.enabled": true,
 		});
-		const propose = specialToolCommands({
-			settings,
-			peekPlanProposalHandler: () => session.peekPlanProposalHandler(),
-		} as unknown as ToolSession).find(tool => tool.name === "propose");
+		const propose = specialToolCommands(
+			toolSession(tempDir.path(), {
+				settings,
+				peekPlanProposalHandler: () => session.peekPlanProposalHandler(),
+			}),
+		).find(tool => tool.name === "propose");
 		if (!propose) throw new Error("Expected the propose tool");
 		const mock = createMockModel({
 			responses: [{ content: [{ type: "toolCall", name: "propose", arguments: { title: "demo" } }] }],
@@ -105,6 +107,7 @@ describe("ACP session/cancel while a plan approval is open", () => {
 			await session.setActiveToolsByName([]);
 			const running = client.prompt({ sessionId, prompt: [{ type: "text", text: "plan it" }] });
 			await formOpened.promise;
+			const planState = session.getPlanModeState();
 
 			await client.cancel({ sessionId });
 			expect(await running).toMatchObject({ stopReason: "cancelled" });
@@ -115,6 +118,8 @@ describe("ACP session/cancel while a plan approval is open", () => {
 
 			expect(modes?.currentModeId).toBe("plan");
 			expect(modeUpdates).toEqual(["plan"]);
+			expect(planState?.planFilePath).toBe("local://PLAN.md");
+			expect(session.getPlanModeState()).toEqual(planState);
 		} finally {
 			await session.dispose();
 			await nextTurn();
