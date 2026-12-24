@@ -5,6 +5,8 @@
 ### Fixed
 
 - Web search now uses the session's own settings for search engines, timeouts and provider options, so a host running several sessions no longer mixes them, and a one-off search works without loading global settings; a SearXNG login is only sent to the server its own settings name ([#23842](https://github.com/can1357/oh-my-pi/pull/23842) by [@eggpeat](https://github.com/eggpeat))
+## [19.8.14] - 2026-12-24
+
 ### Added
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
