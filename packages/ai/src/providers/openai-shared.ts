@@ -90,6 +90,7 @@ import {
 	getOpenAIResponsesHistoryPayload,
 	normalizeResponsesToolCallId,
 	normalizeSystemPrompts,
+	provisionalOpenAIResponsesComputerReasoningItems,
 	resolveCacheRetention,
 	sanitizeOpenAIResponsesAssistantFallbackItemsForReplay,
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
@@ -149,6 +150,7 @@ import type {
 	ResponseOutputItem,
 	ResponseOutputMessage,
 	ResponseReasoningItem,
+	ResponseReasoningItemParam,
 	ResponseStatus,
 	ResponseStreamEvent,
 	ResponseVideoMetadataCall,
@@ -2921,14 +2923,14 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 
 type ResponsesReplayAssistantMessage = Omit<ResponseOutputMessage, "id"> & { id?: string };
 
-function parseResponseReasoningReplayItem(signature: string | undefined): ResponseReasoningItem | undefined {
+function parseResponseReasoningReplayItem(signature: string | undefined): ResponseReasoningItemParam | undefined {
 	if (!signature) return undefined;
 	try {
 		const parsed = JSON.parse(signature) as unknown;
 		if (!parsed || typeof parsed !== "object") return undefined;
 		if (!("type" in parsed) || parsed.type !== "reasoning") return undefined;
-		if (!("id" in parsed) || typeof parsed.id !== "string") return undefined;
-		return parsed as ResponseReasoningItem;
+		if ("id" in parsed && typeof parsed.id !== "string") return undefined;
+		return parsed as ResponseReasoningItemParam;
 	} catch {
 		return undefined;
 	}
@@ -2937,15 +2939,13 @@ function parseResponseReasoningReplayItem(signature: string | undefined): Respon
 function createSyntheticResponsesReasoningItem(
 	text = SYNTHETIC_REASONING_REPLAY_PLACEHOLDER,
 	id?: string,
-): ResponseReasoningItem {
-	const item = {
+): ResponseReasoningItemParam {
+	return {
 		type: "reasoning",
 		...(id ? { id } : {}),
 		summary: [],
 		content: [{ type: "reasoning_text", text }],
-	} satisfies Omit<ResponseReasoningItem, "id"> & Partial<Pick<ResponseReasoningItem, "id">>;
-	// The vendored SDK type marks `id` required; the wire accepts its absence.
-	return item as ResponseReasoningItem;
+	};
 }
 
 /**
@@ -2959,7 +2959,7 @@ function createSyntheticResponsesReasoningItem(
  * OpenRouter sets the tool-call requirement for every reasoning model, and its
  * OpenAI-family items must not gain a summary posing as raw reasoning text.
  */
-function withRequiredReasoningText(item: ResponseReasoningItem): ResponseReasoningItem {
+function withRequiredReasoningText(item: ResponseReasoningItemParam): ResponseReasoningItemParam {
 	if (typeof item.encrypted_content === "string") return item;
 	if (item.content?.some(part => part.type === "reasoning_text" && part.text.trim().length > 0)) return item;
 	const summaryText = (item.summary ?? [])
@@ -3039,21 +3039,8 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 ): ResponseInput {
 	const outputItems: ResponseInput = [];
 	let unsignedTextBlocks = 0;
-	const hasReplayableReasoningItem =
-		includeThinkingSignatures &&
-		assistantMsg.stopReason !== "error" &&
-		assistantMsg.content.some(
-			block => block.type === "thinking" && parseResponseReasoningReplayItem(block.thinkingSignature) !== undefined,
-		);
 	const isDifferentModel =
 		assistantMsg.model !== model.id && assistantMsg.provider === model.provider && assistantMsg.api === model.api;
-	// Calls from auth-gateway clients carry a bare call id, so the item id the
-	// server issued is unknown. A stored `rs_` id must be followed by the item it
-	// was issued with, so replay the reasoning without its id too, as native
-	// stateless replay does. Computer and video calls keep their ids and need it.
-	const omitReasoningItemId =
-		assistantMsg.content.some(block => block.type === "toolCall" && !hasResponsesItemId(block.id)) &&
-		!assistantMsg.content.some(block => block.type === "toolCall" && block.providerMetadata);
 	// DeepSeek-family Responses targets (e.g. opencode-go) reject a thinking-mode
 	// continuation whose replayed assistant turns carry no reasoning item: "The
 	// reasoning_text in the thinking mode must be passed back to the API." After a
@@ -3066,10 +3053,42 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		assistantMsg.stopReason !== "error" &&
 		(requiresReasoningReplayForAllTurns ||
 			(requiresReasoningReplayForToolCalls && assistantMsg.content.some(block => block.type === "toolCall")));
+	// The server only accepts a stored `rs_` id followed by the item it was issued
+	// with. When no call replays as that item (auth-gateway clients send a bare call
+	// id; an unsupported computer or video call becomes a message), the turn goes out
+	// without item ids, as native stateless replay does.
+	let replaysComputerCall = false;
+	let replaysVideoCall = false;
+	let lostItemId = false;
+	for (const block of assistantMsg.content) {
+		if (block.type !== "toolCall") continue;
+		const kind = block.providerMetadata?.type;
+		if (kind === "computer" && model.supportsComputerUse === true) replaysComputerCall = true;
+		else if (kind && kind !== "computer" && modelSupportsVideoRead(model)) replaysVideoCall = true;
+		else if (kind || !hasResponsesItemId(block.id)) lostItemId = true;
+	}
+	const keepsItemIds = replaysComputerCall || replaysVideoCall || !lostItemId;
+	const reasoningItems = new Map<AssistantMessage["content"][number], ResponseReasoningItemParam>();
+	let replaysItemIds = false;
+	if (includeThinkingSignatures && assistantMsg.stopReason !== "error") {
+		for (const block of assistantMsg.content) {
+			const parsed = block.type === "thinking" && parseResponseReasoningReplayItem(block.thinkingSignature);
+			if (!parsed) continue;
+			const item = requiresReasoningItem ? withRequiredReasoningText(parsed) : parsed;
+			if (item.id && keepsItemIds) {
+				reasoningItems.set(block, item);
+				replaysItemIds = true;
+			} else if (item.encrypted_content || item.content?.length) {
+				// Without its id, only an item that carries its reasoning is worth sending.
+				const { id: _id, ...withoutId } = item;
+				reasoningItems.set(block, withoutId);
+			}
+		}
+	}
 	// A demoted block belongs in the required reasoning item OR in the visible
 	// fallback, never both. Native and carried items take precedence.
 	const synthesizeReasoning =
-		requiresReasoningItem && !hasReplayableReasoningItem && !assistantMsg.content.some(isCarriedReasoning);
+		requiresReasoningItem && reasoningItems.size === 0 && !assistantMsg.content.some(isCarriedReasoning);
 	const carriedReasoningTexts: string[] = [];
 	let synthesizedReasoningItemId: string | undefined;
 
@@ -3086,21 +3105,8 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 				outputItems.push(createSyntheticResponsesReasoningItem(block.thinking));
 				continue;
 			}
-			if (!includeThinkingSignatures) {
-				continue;
-			}
-			const parsedItem = parseResponseReasoningReplayItem(block.thinkingSignature);
-			if (parsedItem) {
-				const reasoningItem = requiresReasoningItem ? withRequiredReasoningText(parsedItem) : parsedItem;
-				if (!omitReasoningItemId) {
-					outputItems.push(reasoningItem);
-				} else if (reasoningItem.encrypted_content || reasoningItem.content?.length) {
-					// Without its id, only an item that carries its reasoning is worth sending.
-					const { id: _id, ...item } = reasoningItem;
-					// The vendored SDK type marks `id` required; the wire accepts its absence.
-					outputItems.push(item as ResponseReasoningItem);
-				}
-			}
+			const reasoningItem = reasoningItems.get(block);
+			if (reasoningItem) outputItems.push(reasoningItem);
 			continue;
 		}
 
@@ -3113,14 +3119,14 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			const parsedSignature = parseTextSignature(block.textSignature);
 			let msgId = parsedSignature?.id;
 			if (!msgId) {
-				if (hasReplayableReasoningItem) {
+				if (replaysItemIds) {
 					// Distinct ids per unsigned block: several text blocks in one message
 					// (cross-provider replay downgrades thinking → text) must not share an id.
 					msgId = unsignedTextBlocks === 0 ? `msg_${msgIndex}` : `msg_${msgIndex}_${unsignedTextBlocks}`;
 					unsignedTextBlocks += 1;
 				}
-			} else if (!preserveMessageIds && !hasReplayableReasoningItem) {
-				// Without the matching reasoning item the server rejects replayed
+			} else if (!preserveMessageIds && !replaysItemIds) {
+				// Without the matching reasoning item id the server rejects replayed
 				// item ids (#4173) — drop them regardless of shape, including
 				// legacy plain-string signatures that would otherwise fall into
 				// the >64-char hash branch and fabricate a bogus msg_ id.
@@ -3223,10 +3229,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		}
 		const normalized = normalizeResponsesToolCallId(block.id, block.customWireName ? "ctc" : "fc");
 		let itemId: string | undefined = hasResponsesItemId(block.id) ? normalized.itemId : undefined;
-		if (
-			!hasReplayableReasoningItem &&
-			(itemId?.startsWith("fc_") || itemId?.startsWith("fcr_") || itemId?.startsWith("ctc_"))
-		) {
+		if (!replaysItemIds && (itemId?.startsWith("fc_") || itemId?.startsWith("fcr_") || itemId?.startsWith("ctc_"))) {
 			itemId = undefined;
 		} else if (
 			isDifferentModel &&
@@ -3274,6 +3277,14 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		const reasoningText =
 			carriedReasoningText.length > 0 ? carriedReasoningText : SYNTHETIC_REASONING_REPLAY_PLACEHOLDER;
 		outputItems.unshift(createSyntheticResponsesReasoningItem(reasoningText, synthesizedReasoningItemId));
+	}
+
+	// Call repair turns an unanswered computer call into a message, and the ids
+	// replayed beside it must go too. A video call always stays.
+	if (replaysItemIds && replaysComputerCall && !replaysVideoCall) {
+		for (const item of outputItems) {
+			if (item.type !== "computer_call") provisionalOpenAIResponsesComputerReasoningItems.add(item);
+		}
 	}
 
 	return outputItems;

@@ -39,6 +39,10 @@ const responsesAssistant = (content: AssistantMessage["content"], overrides: Par
 		timestamp: 1_700_000_000_000,
 		...overrides,
 	});
+/** Encrypted reasoning as stateless replay sends it: without the `rs_` id. */
+const REASONING = { type: "reasoning", encrypted_content: "opaque-test-data", summary: [] };
+const CHECK_CALL = { type: "function_call", call_id: "call_check", name: "check", arguments: "{}" };
+const CHECK_OUTPUT = { type: "function_call_output", call_id: "call_check", output: "42" };
 const astra = () => createCodexModel("gpt-6-astra", { applyPatchToolType: "freeform" });
 
 interface ResponsesItem {
@@ -240,57 +244,105 @@ describe("openai-responses parseRequest", () => {
 	});
 
 	it.each([
-		[
-			"function",
-			{ type: "function_call", call_id: "call_check", name: "check", arguments: "{}" },
-			{ type: "function_call_output", call_id: "call_check", output: "42" },
-		],
+		["function", CHECK_CALL, CHECK_OUTPUT],
 		[
 			"custom",
 			{ type: "custom_tool_call", call_id: "call_check", name: "apply_patch", input: "patch" },
 			{ type: "custom_tool_call_output", call_id: "call_check", output: "42" },
 		],
 	])("replays an answered %s call with its encrypted reasoning and no item ids", (_kind, call, output) => {
-		const reasoning = { type: "reasoning", encrypted_content: "opaque-test-data", summary: [] };
-		const { context } = parseRequest({
-			model: "gpt-5.6-sol",
-			input: [
-				{ role: "user", content: "Check the result" },
-				{ ...reasoning, id: "rs_tool" },
-				{ ...call, id: "fc_check" },
-				output,
-				{ role: "assistant", content: "The result is 42." },
-				{ role: "user", content: "Continue" },
-			],
-		});
-		const replay = replayInput(context, responsesModel("gpt-5.6-sol", { applyPatchToolType: "freeform" }));
-		expect(replay.slice(1, 4) as unknown[]).toEqual([reasoning, call, output]);
+		const model = responsesModel("gpt-5.6-sol", { applyPatchToolType: "freeform" });
+		for (const id of [{ id: "rs_tool" }, {}]) {
+			const { context } = parseRequest({
+				model: "gpt-5.6-sol",
+				input: [
+					{ role: "user", content: "Check the result" },
+					{ ...REASONING, ...id },
+					{ ...call, id: "fc_check" },
+					output,
+					{ role: "assistant", content: "The result is 42." },
+					{ role: "user", content: "Continue" },
+				],
+			});
+			expect(replayInput(context, model).slice(1, 4)).toEqual([REASONING, call, output] as ResponseInput);
+		}
 	});
 
-	it("drops reasoning that has only an item id from an answered tool turn", () => {
+	it("drops reasoning that has only an item id, and the message id that needs it, from an answered tool turn", () => {
 		const { context } = parseRequest({
 			model: "gpt-5.6-sol",
 			input: [
+				{
+					type: "message",
+					id: "msg_commentary",
+					role: "assistant",
+					content: [{ type: "output_text", text: "Checking", annotations: [] }],
+				},
 				{ type: "reasoning", id: "rs_tool", summary: [] },
-				{ type: "function_call", id: "fc_check", call_id: "call_check", name: "check", arguments: "{}" },
-				{ type: "function_call_output", call_id: "call_check", output: "42" },
+				{ ...CHECK_CALL, id: "fc_check" },
+				CHECK_OUTPUT,
 			],
 		});
-		expect(replayInput(context) as unknown[]).toEqual([
-			{ type: "function_call", call_id: "call_check", name: "check", arguments: "{}" },
-			{ type: "function_call_output", call_id: "call_check", output: "42" },
-		]);
+		const replay = replayInput(context);
+		expect(replay.map(item => item.type)).toEqual(["message", "function_call", "function_call_output"]);
+		expect(replay.some(item => "id" in item)).toBe(false);
 	});
 
-	it("does not mark an unanswered call as executed for an unrelated result", () => {
-		const { context } = parseRequest({
-			model: "gpt-5.6-sol",
-			input: [
-				{ type: "function_call", call_id: "call_check", name: "check", arguments: "{}" },
-				{ type: "function_call_output", call_id: "other", output: "42" },
-			],
-		});
-		expect(context.messages[0]).toMatchObject({ role: "assistant", stopReason: "stop" });
+	it("keeps reasoning when one of two parallel calls is answered, and drops it for an unrelated result", () => {
+		const replay = (output: object) =>
+			replayInput(
+				parseRequest({
+					model: "gpt-5.6-sol",
+					input: [
+						{ ...REASONING, id: "rs_tool" },
+						CHECK_CALL,
+						{ ...CHECK_CALL, call_id: "call_missing" },
+						output,
+						{ role: "user", content: "Continue" },
+					],
+				}).context,
+			);
+		const answered = replay(CHECK_OUTPUT);
+		expect(answered[0]).toEqual(REASONING as ResponseInput[number]);
+		expect(answered).toContainEqual(CHECK_OUTPUT as ResponseInput[number]);
+		expect(answered).toContainEqual(
+			expect.objectContaining({ type: "function_call_output", call_id: "call_missing" }),
+		);
+		expect(replay({ ...CHECK_OUTPUT, call_id: "other" }).some(item => item.type === "reasoning")).toBe(false);
+	});
+
+	it("keeps item ids beside a computer call only while the call itself is replayed", () => {
+		const computerCall = {
+			type: "computer_call",
+			id: "cu_1",
+			call_id: "call_screen",
+			actions: [{ type: "screenshot" }],
+			pending_safety_checks: [],
+			status: "completed",
+		};
+		const screenshot = {
+			type: "computer_call_output",
+			call_id: "call_screen",
+			output: { type: "computer_screenshot", image_url: "data:image/png;base64,AA==" },
+		};
+		const commentary = {
+			type: "message",
+			id: "msg_commentary",
+			role: "assistant",
+			content: [{ type: "output_text", text: "Looking", annotations: [] }],
+		};
+		const ids = (supportsComputerUse: boolean, results: object[]) =>
+			replayInput(
+				parseRequest({
+					model: "gpt-5.6-sol",
+					input: [commentary, { ...REASONING, id: "rs_tool" }, computerCall, CHECK_CALL, ...results],
+				}).context,
+				responsesModel("gpt-5.6-sol", { supportsComputerUse }),
+			).flatMap(item => ("id" in item ? [item.id] : []));
+
+		expect(ids(true, [screenshot, CHECK_OUTPUT])).toEqual(["msg_commentary", "rs_tool", "cu_1"]);
+		expect(ids(true, [CHECK_OUTPUT])).toEqual([]);
+		expect(ids(false, [screenshot, CHECK_OUTPUT])).toEqual([]);
 	});
 
 	it("creates a synthetic assistant when reasoning comes before any assistant message", () => {
