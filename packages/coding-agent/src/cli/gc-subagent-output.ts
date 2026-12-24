@@ -248,17 +248,14 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 		plan.markers.set(index, marker);
 		plan.bytes += saved;
 	}
-	// The last turn entry on the active branch says whether the subagent finished. One that owes a `yield`
-	// must also have made it, there or before a later reply.
-	let ended: boolean | undefined;
-	let entry = typeof leaf === "string" ? entries.get(leaf) : undefined;
-	for (let steps = entries.size; entry && steps > 0; steps--) {
-		ended ??= entry.ended;
-		if (entry.yielded) owesYield = false;
-		if (ended !== undefined && !owesYield) break;
-		entry = typeof entry.parent === "string" ? entries.get(entry.parent) : undefined;
+	// The last turn entry on the active branch says whether the subagent finished. If the run owes a `yield`,
+	// that entry must be it: after an earlier one, a reused worker or a late job result can owe another.
+	let tail = typeof leaf === "string" ? entries.get(leaf) : undefined;
+	for (let steps = entries.size; tail && tail.ended === undefined && steps > 0; steps--) {
+		tail = typeof tail.parent === "string" ? entries.get(tail.parent) : undefined;
 	}
-	return sawHeader && sawInit && ended === true && !owesYield && plan.markers.size > 0 ? plan : undefined;
+	const finished = tail?.ended === true && (!owesYield || tail.yielded === true);
+	return sawHeader && sawInit && finished && plan.markers.size > 0 ? plan : undefined;
 }
 
 /**

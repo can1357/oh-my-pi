@@ -2294,7 +2294,8 @@ async function runSubagentOutputGc(options: ResolvedGcOptions, archiveRoot: stri
 		concurrency: STRIP_CONCURRENCY,
 		detail: () => `${result.records} results, ${formatBytes(result.bytes)}`,
 	};
-	await options.track.pool("Expiring subagent output", transcripts, pool, async transcript => {
+	const label = options.apply ? "Expiring subagent output" : "Scanning subagent output";
+	await options.track.pool(label, transcripts, pool, async transcript => {
 		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
 		try {
 			// Before listing its tree. A root without a readable header has no lease to probe, except a gzipped

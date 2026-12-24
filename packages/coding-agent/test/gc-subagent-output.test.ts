@@ -396,18 +396,19 @@ describe("omp gc subagent output", () => {
 		expect(toolResultOf(sent, "a").content).toEqual([...texts(`${marker!.text}\n${end!.text}`), image]);
 	});
 
-	test("expires the output of a run that yielded its result and then replied to a message", async () => {
-		const turns = [
-			user("go"),
-			call("a"),
-			result("a"),
-			call("answer", "yield"),
-			yielded("done"),
-			user("why?"),
-			say("so"),
-		];
-		await writeFamily({ "Sub.jsonl": transcript(turns, [OWES_YIELD], { forkTrigger: "task" }) });
-		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 1, errors: [] });
+	test("a run that owes a yield expires only while that yield is its last turn", async () => {
+		const done = [user("go"), call("a"), result("a"), call("answer", "yield"), yielded("done")];
+		const init = { forkTrigger: "task" };
+		await writeFamily({
+			"Done.jsonl": transcript(done, [OWES_YIELD], init),
+			// A reused worker's next batch, or a reply after a late job result, that never yielded again.
+			"Reused.jsonl": transcript([...done, user("next"), call("b"), result("b"), say("so")], [OWES_YIELD], init),
+		});
+		const before = await snapshot();
+		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 1, records: 1, errors: [] });
+		const after = await snapshot();
+		const changed = Object.keys(before).filter(file => after[file] !== before[file]);
+		expect(changed.map(file => path.basename(file))).toEqual(["Done.jsonl"]);
 	});
 
 	test("keeps only the Spotlight data that still describes a text", async () => {
