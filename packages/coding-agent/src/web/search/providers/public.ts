@@ -46,6 +46,17 @@ export interface PublicWebDeadlines {
 	hardMs?: number;
 }
 
+/**
+ * A deadline wait settled from a `setTimeout` the caller cancels once the race
+ * ends. A bare `Bun.sleep` stays ref'd for its full duration after the search
+ * returned, delaying one-shot CLI/SDK exit (see `raceJobSettlement`).
+ */
+function deadlineAfter(ms: number): { promise: Promise<"timeout">; cancel: () => void } {
+	const { promise, resolve } = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => resolve("timeout"), ms);
+	return { promise, cancel: () => clearTimeout(timer) };
+}
+
 /** Accumulator for one deduplicated URL across engines. */
 interface MergedSource {
 	source: SearchSource;
@@ -147,9 +158,16 @@ export async function searchPublicWeb(
 		}),
 	);
 
-	await Promise.race([all, Bun.sleep(softMs)]);
-	if (!responses.some(response => response !== undefined) && failures.length < engineIds.length) {
-		await Promise.race([all, firstSuccess.promise, Bun.sleep(Math.max(0, hardMs - softMs))]);
+	const softDeadline = deadlineAfter(softMs);
+	const hardDeadline = deadlineAfter(hardMs);
+	try {
+		await Promise.race([all, softDeadline.promise]);
+		if (!responses.some(response => response !== undefined) && failures.length < engineIds.length) {
+			await Promise.race([all, firstSuccess.promise, hardDeadline.promise]);
+		}
+	} finally {
+		softDeadline.cancel();
+		hardDeadline.cancel();
 	}
 	straggler.abort();
 
