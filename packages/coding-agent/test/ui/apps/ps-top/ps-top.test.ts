@@ -150,34 +150,67 @@ test("X asks before it kills, and only a picked Kill kills the unit asked about"
 	}
 });
 
-test.each([
-	["ends", { state: "exited", pids: [] }],
-	["restarts", { generation: "g2" }],
-] as const)("the kill question closes when its process %s", (_name, change) => {
+/** A monitor over one unit, `api`, whose state the test moves on; `acts` records what reached the daemon. */
+function monitorApi(initial: Partial<UnitSnapshot>) {
 	const opts = { rows: 24 };
 	const acts: string[] = [];
-	const recording: PsTopHost = {
-		...host(opts),
-		act: async (current, verb) => {
-			acts.push(`${verb} ${current.key}`);
-			return current;
+	let api = unit("api", PROJECT, "running", initial);
+	const model = new PsTopModel(
+		{
+			...host(opts),
+			collectBoard: async () => ({ ...board(opts, false), reports: [{ scope: PROJECT, units: [api] }] }),
+			act: async (current, verb) => {
+				acts.push(`${verb} ${current.key}`);
+				return current;
+			},
+		},
+		{ all: false, rows: () => opts.rows, onQuit: () => {} },
+	);
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
+	return {
+		model,
+		acts,
+		screen: () => paintAppRows(() => PsTop({ model }), env, 130).join("\n"),
+		update: (change: Partial<UnitSnapshot>) => {
+			api = { ...api, ...change };
+			return model.refresh();
 		},
 	};
-	const model = new PsTopModel(recording, { all: false, rows: () => opts.rows, onQuit: () => {} });
-	const before = board(opts, false);
-	model.board.set(before);
+}
+
+test.each<[string, Partial<UnitSnapshot>, Partial<UnitSnapshot>]>([
+	["ends", {}, { state: "exited", pids: [] }],
+	["is relaunched", {}, { generation: "g2" }],
+	["crashes and waits for its automatic restart", {}, { state: "restarting", pids: [] }],
+	["crashes before its pid was seen", { state: "starting", pids: [] }, { state: "restarting" }],
+	["is replaced within the same generation", {}, { pids: [101] }],
+])("the kill question closes when its process %s", async (_name, initial, change) => {
+	const { model, acts, screen, update } = monitorApi(initial);
 	try {
+		await update({});
 		model.key("x");
 		model.key("down");
-		model.board.set({
-			...before,
-			reports: before.reports.map(report => ({
-				...report,
-				units: report.units.map(entry => (entry.key === "api" ? { ...entry, ...change } : entry)),
-			})),
-		} as PsBoard);
-		expect(model.killTarget()).toBeUndefined();
+		expect(screen()).toContain("Kill api");
+		await update(change);
+		expect(screen()).not.toContain("Kill api");
 		model.key("enter");
+		model.action("kill-confirm");
+		expect(acts).toEqual([]);
+	} finally {
+		model.dispose();
+	}
+});
+
+test("a kill question opened before the process has a pid stays for that process only", async () => {
+	const { model, acts, screen, update } = monitorApi({ pids: [] });
+	try {
+		await update({});
+		model.key("x");
+		model.key("down");
+		await update({ pids: [100] });
+		expect(screen()).toContain("Kill api (pid 100)?");
+		await update({ pids: [101] });
+		expect(screen()).not.toContain("Kill api");
 		model.action("kill-confirm");
 		expect(acts).toEqual([]);
 	} finally {

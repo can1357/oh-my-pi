@@ -48,6 +48,11 @@ export interface PsTopOptions extends PsTarget {
 	onQuit(): void;
 }
 
+/** Whether the unit's process is gone: for good, or until the pending restart (which keeps the generation). */
+function hasEnded(unit: UnitSnapshot): boolean {
+	return TERMINAL_STATES[unit.state] === true || unit.state === "restarting";
+}
+
 export class PsTopModel {
 	readonly view = signal<PsView>("table");
 	readonly all: Signal<boolean>;
@@ -62,7 +67,7 @@ export class PsTopModel {
 	readonly status = signal<PsStatus | undefined>(undefined);
 	/** Whether the status is still within its time to live. */
 	readonly statusVisible = signal(false);
-	/** The unit `Kill` (its button or X) asked about, as it was then. */
+	/** The unit `Kill` (its button or X) asked about, as last seen with the question open. */
 	readonly killConfirm = signal<UnitSnapshot | undefined>(undefined);
 	/** The kill question's highlighted answer, which Enter picks (`Cancel` first). */
 	readonly killAnswer = signal<"cancel" | "kill">("cancel");
@@ -133,6 +138,8 @@ export class PsTopModel {
 				this.board.set(board);
 				this.lastRefresh.set(Date.now());
 				this.#restoreSelection();
+				// Follow the unit, so a process that started after the question is the one it now names.
+				this.killConfirm.set(this.killTarget());
 			});
 		} catch (error) {
 			this.#setStatus("error", error instanceof Error ? error.message : String(error));
@@ -148,7 +155,6 @@ export class PsTopModel {
 			this.selected.set(kept);
 			return;
 		}
-		this.killConfirm.set(undefined);
 		const index = Math.max(0, Math.min(this.selected.peek(), rows.length - 1));
 		this.selected.set(index);
 		this.#selectedKey = rows[index]?.unit.id;
@@ -179,7 +185,8 @@ export class PsTopModel {
 		const same =
 			unit.id === asked.id &&
 			unit.generation === asked.generation &&
-			TERMINAL_STATES[unit.state] === TERMINAL_STATES[asked.state];
+			hasEnded(unit) === hasEnded(asked) &&
+			(asked.pids.length === 0 || unit.pids[0] === asked.pids[0]);
 		return same ? unit : undefined;
 	};
 
