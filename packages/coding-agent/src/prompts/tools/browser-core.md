@@ -20,6 +20,7 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
     `fill(selector, text)`, `type(selector, text)`, `press(key, {selector?})`,
     `select(selector, …values)` (for `<select>`; `fill` does not handle them; returns the chosen `{value, label, index}`), `uploadFile(selector, …paths)`,
     `scroll(dx, dy)`, `drag(from, to)`, `clickAt(x, y)`.
+  - Secrets: `fillSecret(selector, { name, field?, reason?, source? })` fills a field from ai-vault without the value entering the transcript; `fillSecret({ name })` on an element handle fills that element.
   - Wait: `waitFor`, `waitForSelector`, `waitForUrl`, `waitForText`; they resolve as soon as the condition holds.
     After a click or navigation wait for the expected text, URL or selector instead of a fixed sleep.
   - Frames: `frame(selectorOrNameOrUrl)` returns a handle with `click`, `fill`, `type`, `press`, `text`, `evaluate`, `waitForSelector`.

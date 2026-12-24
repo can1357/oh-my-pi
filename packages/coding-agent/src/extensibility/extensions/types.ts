@@ -2477,6 +2477,16 @@ export interface ExtensionAPI {
 	registerLinkScheme(scheme: string): void;
 
 	/**
+	 * Register a secret source under `source` (e.g. `"ai-vault"`) for host sinks that accept a
+	 * secret without putting it in the transcript. `tab.fillSecret(selector, { name, field?, reason?,
+	 * source? })` in the browser eval prelude resolves the entry through it and types the returned
+	 * value into the page; the value never reaches the eval cell or the tool result. The resolver
+	 * receives the live extension context for its approval dialogs and the call's abort signal;
+	 * throwing, or returning `undefined`, fails the fill. Register during extension load.
+	 */
+	registerSecretSource(source: string, resolver: SecretSourceResolver): void;
+
+	/**
 	 * Register a composer shape for the interactive editor: the chrome drawn around the
 	 * composer's text rows (see {@link ComposerShape}). It joins the shape picker under its
 	 * `label` and can be selected with `ctx.ui.composer.setShape(id)`.
@@ -2903,6 +2913,33 @@ export interface ExtensionCommandContextActions {
 	reload: () => Promise<void>;
 }
 
+/** A secret read requested by a host helper (`tab.fillSecret`), for an extension-registered secret source. */
+export interface SecretSourceRequest {
+	/** Vault entry name, as the caller passed `name`. */
+	name: string;
+	/** Field of the entry, as the source defines it; the browser leaves it unset for the source default. */
+	field?: string;
+	/** Why the secret is needed; shown in the source's approval dialog. */
+	reason?: string;
+	/** Browser tab the value will be typed into. */
+	tab?: string;
+	/** Page URL at the time of the call. */
+	url?: string;
+	/** Selector of the field receiving the value; absent for an element-handle call. */
+	selector?: string;
+}
+
+/**
+ * Resolves a secret for a host sink that keeps it off the transcript. The value is returned to the
+ * host and typed into the page; it is never shown to the model. Return `undefined` (or throw) to
+ * refuse.
+ */
+export type SecretSourceResolver = (
+	request: SecretSourceRequest,
+	ctx: ExtensionContext,
+	signal?: AbortSignal,
+) => Promise<string | undefined>;
+
 /** Full runtime = state + actions, including host-compatible service-tier fallbacks. */
 export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
 	getServiceTiers: GetServiceTiersHandler;
@@ -2927,6 +2964,8 @@ export interface Extension {
 	fileDeleteFallbackHandlers: FileDeleteFallbackHandler[];
 	messageRenderers: Map<string, MessageRenderer>;
 	composerShapes: Map<string, ComposerShape>;
+	/** Secret sources registered with `registerSecretSource`, by source name; absent until the first one. */
+	secretSources?: Map<string, SecretSourceResolver>;
 	/** Backends registered with `registerTodoBackend`, by id; absent until the first one. */
 	todoBackends?: Map<string, TodoBackendDefinition>;
 	commands: Map<string, RegisteredCommand>;

@@ -254,6 +254,7 @@
 		"highlight",
 		"type",
 		"fill",
+		"fillSecret",
 		"press",
 		"hover",
 		"focus",
@@ -448,6 +449,15 @@
 		};
 		tab.act = (intent, options) => intentCall("act", "intent", intent, options);
 		tab.expect = (condition, options) => intentCall("expect", "condition", condition, options);
+		// The host resolves the entry through an extension-registered secret source and fills it itself;
+		// the value never enters the cell or a result. Same shape as `fill`, with `{ name, field?, reason?, source? }`.
+		tab.fillSecret = (selector, options) => {
+			if (typeof selector !== "string" || selector.trim().length === 0) {
+				throw new TypeError("tab.fillSecret() expects a non-empty selector string first");
+			}
+			const opts = validateOptions("tab.fillSecret", options);
+			return callValue(name, [{ method: "fillSecret", args: encodeArgs("tab helper argument", [selector, opts]) }]);
+		};
 		tab.run = async (fnOrCode, options) => {
 			if (typeof fnOrCode !== "function" && typeof fnOrCode !== "string") {
 				throw new TypeError("tab.run() expects a function or code string");
