@@ -38,7 +38,9 @@ import type {
 	ThinkingConfig,
 	TJsonSchema,
 	Tool,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai/types";
+import { NON_AUDIO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -750,6 +752,20 @@ describe("Anthropic request fingerprint alignment", () => {
 			),
 		).toBe(main);
 		expect(await billing({ role: "user", content: "Continue with the implementation", timestamp: 4 })).toBe(main);
+	});
+
+	it("fingerprints the note a recording becomes, not the text after it", async () => {
+		const billing = async (content: UserContentBlock[]) =>
+			(
+				await capture(ANTHROPIC_MODEL, {
+					systemPrompt: ["Be helpful."],
+					messages: [{ role: "user", content, timestamp: 1 }],
+				})
+			).system?.[0]?.text;
+
+		const audio: UserContentBlock = { type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" };
+		const text: UserContentBlock = { type: "text", text: "Transcribe the attached recording" };
+		expect(await billing([audio, text])).toBe(await billing([{ type: "text", text: NON_AUDIO_PLACEHOLDER }]));
 	});
 
 	it.each<[string, AnthropicHeaderOptions, { auth?: string; apiKey?: string }]>([

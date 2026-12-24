@@ -3749,20 +3749,11 @@ function extractClaudeCodeFirstWireUserMessageText(messages: readonly Message[])
 			continue;
 		}
 		if (!Array.isArray(content)) continue;
-		for (const block of content) {
+		const wireBlocks = flattenFallbackMediaBlocks(content);
+		for (const block of wireBlocks) {
 			if (block.type === "text" && block.text.trim()) return block.text;
 		}
-		if (
-			content.some(
-				block =>
-					block.type === "image" ||
-					block.type === "audio" ||
-					block.type === "video" ||
-					block.type === "video_data",
-			)
-		) {
-			return "";
-		}
+		if (wireBlocks.some(block => block.type === "image")) return "";
 	}
 	return "";
 }
