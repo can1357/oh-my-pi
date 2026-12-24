@@ -473,7 +473,14 @@ END;
 			logger.warn("Prompt history is still being saved; closing without it", { prompts: this.#queued.length });
 		if (!this.#connected) return;
 		// The disk that held the prompts up would hold the checkpoint up too.
-		if (settled) checkpointWal(this.#db);
+		if (settled) {
+			try {
+				checkpointWal(this.#db);
+			} catch (error) {
+				// Such as a full disk. The log keeps the prompts, and a restart must still go on.
+				logger.warn("HistoryStorage could not checkpoint before closing", { error: String(error) });
+			}
+		}
 		this.#closeConnection();
 	}
 
