@@ -594,6 +594,15 @@ export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | 
 	});
 }
 
+/** These journaled attempts are billed, but must not be replayed to the model. */
+export function isHiddenAssistantAttempt(message: AssistantMessage): boolean {
+	return (
+		!!message.retryRecovery ||
+		isEmptyErrorTurn(message) ||
+		(message.stopReason === "error" && message.errorRequiresCompaction === true)
+	);
+}
+
 /** Non-whitespace text. Tolerates malformed blocks: transcripts replayed off
  *  disk predate current shapes, and a missing field must not throw. */
 function hasText(content: { text?: unknown }): boolean {

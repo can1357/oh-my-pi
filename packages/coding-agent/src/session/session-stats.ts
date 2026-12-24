@@ -20,9 +20,11 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
+import { isHiddenAssistantAttempt } from "./messages";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -105,8 +107,8 @@ function isUsageWindowBoundary(entry: SessionEntry): boolean {
 	);
 }
 
-/** Model calls belonging to the same active transcript window as `agent.state.messages`. */
-function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
+/** Index of the first entry in the active transcript window of `agent.state.messages`. */
+function activeUsageWindowStart(branch: readonly SessionEntry[]): number {
 	const latestCompaction = getLatestCompactionEntry(branch);
 	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
 	let resetIndex = -1;
@@ -116,17 +118,57 @@ function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage:
 			break;
 		}
 	}
-	let startIndex = 0;
-	if (resetIndex > compactionIndex) {
-		startIndex = resetIndex + 1;
-	} else if (latestCompaction) {
-		const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
-		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
-		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
-	}
-	for (let index = startIndex; index < branch.length; index++) {
+	if (resetIndex > compactionIndex) return resetIndex + 1;
+	if (!latestCompaction) return 0;
+	const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
+	let startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
+	while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
+	return startIndex;
+}
+
+/** Billed calls omitted from the active messages: side requests and journaled failures. */
+function forEachAdditionalUsage(
+	branch: readonly SessionEntry[],
+	activeMessages: readonly AgentMessage[],
+	visit: (usage: Usage) => void,
+): void {
+	let liveErrors: Map<string, AssistantMessage[]> | undefined;
+	for (let index = activeUsageWindowStart(branch); index < branch.length; index++) {
 		const entry = branch[index];
-		if (entry.type === "model_usage") visit(entry.usage);
+		if (entry.type === "model_usage") {
+			visit(entry.usage);
+			continue;
+		}
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		const message = entry.message;
+		if (!message.usage || !isHiddenAssistantAttempt(message)) continue;
+
+		// An attempt may still be live until retry or context rebuild. Index
+		// these only when the journal actually contains a hidden attempt.
+		if (!liveErrors) {
+			liveErrors = new Map();
+			for (const live of activeMessages) {
+				if (live.role !== "assistant" || !live.usage || (live.stopReason !== "error" && !live.retryRecovery))
+					continue;
+				const key = sessionMessagePersistenceKey(live)!;
+				const bucket = liveErrors.get(key);
+				if (bucket) bucket.push(live);
+				else liveErrors.set(key, [live]);
+			}
+		}
+		// Empty failures in the same millisecond can share a key and content.
+		// As in session persistence, distinguish the terminal error by its text.
+		const candidates = liveErrors.size && liveErrors.get(sessionMessagePersistenceKey(message)!);
+		if (candidates) {
+			const match = candidates.findIndex(
+				live => live.errorMessage === message.errorMessage && sameMessageContent(live, message),
+			);
+			if (match >= 0) {
+				candidates.splice(match, 1);
+				continue;
+			}
+		}
+		visit(message.usage);
 	}
 }
 
@@ -223,7 +265,7 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachAdditionalUsage(this.#host.sessionManager.getBranchView(), this.#host.agent.state.messages, addUsage);
 		return tokens;
 	}
 
@@ -296,7 +338,7 @@ export class SessionStatsTracker {
 				}
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachAdditionalUsage(this.#host.sessionManager.getBranchView(), state.messages, addUsage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionManager.getSessionId(),
