@@ -48,7 +48,7 @@ it("counts sloppy edit operations and files without mistaking raw body rows for 
 
 it("summarizes colon edits by decoded file and action, not lookalikes in raw source", () => {
 	const input = [
-		"@@:open \"main\\u0020file.ts\"",
+		'@@:open "main\\u0020file.ts"',
 		"@@:find",
 		"*** Edit File: ghost.ts",
 		"*** ReplaceN",
@@ -190,7 +190,7 @@ it("shows what was asked of the sound service and flags a malformed line", () =>
 			op: "generate",
 			description: "quiet harbor",
 			seconds: 4,
-			extend: "sounds/harbor.wav",
+			extend_path: "sounds/harbor.wav",
 			transcript: [{ text: "Hello.", start: 0, end: 1.5 }, "broken"],
 		},
 		result: result({}, "Saved 8.0 s of audio to long.wav"),

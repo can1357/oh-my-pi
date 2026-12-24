@@ -1,72 +1,69 @@
 import { describe, expect, test } from "bun:test";
-import { decodeWav, encodeWav, joinWav, readPcm16WavInfo, readWavComment } from "@oh-my-pi/pi-coding-agent/tts/wav";
+import { decodeWav, encodeWav, joinWav, type Pcm16Wav, readPcm16Wav } from "@oh-my-pi/pi-coding-agent/tts/wav";
 
-function makeWav(options: {
-	channels?: number;
-	sampleRate?: number;
-	bits?: number;
-	data?: Uint8Array;
-	omitData?: boolean;
-}): Uint8Array {
-	const channels = options.channels ?? 2;
-	const sampleRate = options.sampleRate ?? 48_000;
-	const bits = options.bits ?? 16;
-	const data = options.data ?? new Uint8Array([0, 0, 0, 0]);
-	const size = options.omitData ? 36 : 44 + data.length;
-	const wav = new Uint8Array(size);
+/** 48 kHz stereo clip holding `values` as interleaved samples. */
+const clip = (...values: number[]): Pcm16Wav => ({
+	channels: 2,
+	sampleRate: 48_000,
+	samples: new Uint8Array(new Int16Array(values).buffer),
+});
+
+/** A finished two-frame file with some 16-bit header fields overwritten. */
+function patched(fields: Record<number, number>): Uint8Array {
+	const { wav } = joinWav([clip(1, 2, 3, 4)]);
 	const view = new DataView(wav.buffer);
-	const write = (offset: number, text: string) => {
-		for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
-	};
-	write(0, "RIFF");
-	view.setUint32(4, size - 8, true);
-	write(8, "WAVE");
-	write(12, "fmt ");
-	view.setUint32(16, 16, true);
-	view.setUint16(20, 1, true);
-	view.setUint16(22, channels, true);
-	view.setUint32(24, sampleRate, true);
-	view.setUint32(28, sampleRate * channels * (bits / 8), true);
-	view.setUint16(32, channels * (bits / 8), true);
-	view.setUint16(34, bits, true);
-	if (!options.omitData) {
-		write(36, "data");
-		view.setUint32(40, data.length, true);
-		wav.set(data, 44);
-	}
+	for (const [offset, value] of Object.entries(fields)) view.setUint16(Number(offset), value, true);
 	return wav;
 }
 
-describe("WAV joining and metadata", () => {
-	test("keeps channels aligned and the comment readable when a part ends mid-frame", () => {
-		// 6 bytes of stereo PCM16 is 1.5 frames: the stray 2 bytes must be dropped, not shift part 2's channels.
-		const part1 = makeWav({ data: new Uint8Array([0, 0, 0, 0, 1, 2]) });
-		const part2Data = new Uint8Array(4);
-		const part2View = new DataView(part2Data.buffer);
-		part2View.setInt16(0, 16_384, true);
-		part2View.setInt16(2, -16_384, true);
-		const part2 = makeWav({ data: part2Data });
-
-		const { wav } = joinWav([part1, part2], "omp generate_sound audiogen_abc");
-		expect(readWavComment(wav)).toBe("omp generate_sound audiogen_abc");
-		const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
-		// Frame 0 is part1 (0, 0); frame 1 is part2 (16384, -16384), unswapped.
-		expect(view.getInt16(44 + 4, true)).toBe(16_384);
-		expect(view.getInt16(44 + 6, true)).toBe(-16_384);
+describe("PCM16 WAV files", () => {
+	test("joins parts in order and keeps the comment", () => {
+		const { wav, seconds } = joinWav([clip(1, -1), clip(2, -2, 3, -3)], "omp generate_sound audiogen_abc");
+		expect(readPcm16Wav(wav)).toEqual({ ...clip(1, -1, 2, -2, 3, -3), comment: "omp generate_sound audiogen_abc" });
+		expect(seconds).toBe(3 / 48_000);
+		expect(new DataView(wav.buffer).getUint32(4, true)).toBe(wav.length - 8);
 	});
 
-	test("rejects malformed WAVs with missing data, zero rate or zero channels", () => {
-		expect(() => joinWav([makeWav({ omitData: true })])).toThrow("no audio data");
-		expect(() => joinWav([makeWav({ channels: 0 })])).toThrow("invalid sample rate");
-		expect(() => joinWav([makeWav({ sampleRate: 0 })])).toThrow("invalid sample rate");
-		expect(() => joinWav([makeWav({ bits: 24, data: new Uint8Array(6) })])).toThrow("Only 16-bit PCM");
-		expect(() => joinWav([encodeWav(new Float32Array(4), 16_000), makeWav({})])).toThrow("different sample rates");
+	test("drops a partial last frame, which would swap the channels of the next part", () => {
+		// The data chunk declares 6 of its 8 bytes: one frame and a stray left sample.
+		expect(readPcm16Wav(patched({ 40: 6 })).samples).toEqual(clip(1, 2).samples);
 	});
 
-	test("reads PCM16 WAV format without decoding samples", () => {
-		expect(readPcm16WavInfo(makeWav({}))).toEqual({ channels: 2, sampleRate: 48_000, bits: 16 });
-		expect(readPcm16WavInfo(makeWav({ omitData: true }))).toBeUndefined();
-		expect(readPcm16WavInfo(new Uint8Array(10))).toBeUndefined();
-		expect(decodeWav(encodeWav(new Float32Array([0.5, -0.5]), 8_000)).sampleRate).toBe(8_000);
+	test("rejects a file cut short, which decoding streamed speech accepts", () => {
+		const cut = patched({}).subarray(0, 48);
+		expect(() => readPcm16Wav(cut)).toThrow("incomplete");
+		expect(decodeWav(cut).pcm).toHaveLength(1);
+	});
+
+	test("rejects files without usable PCM16 audio", () => {
+		expect(() => readPcm16Wav(new Uint8Array(10))).toThrow("Not a WAVE file");
+		expect(() => readPcm16Wav(patched({}).subarray(0, 36))).toThrow("no audio data");
+		expect(() => readPcm16Wav(patched({ 40: 0 }).subarray(0, 44))).toThrow("no audio data");
+		expect(() => readPcm16Wav(patched({ 22: 0 }))).toThrow("invalid sample rate or channel count");
+		expect(() => readPcm16Wav(patched({ 34: 24 }))).toThrow("Not a 16-bit PCM");
+		const speech = readPcm16Wav(encodeWav(new Float32Array(4), 16_000));
+		expect(() => joinWav([speech, clip(1, 2)])).toThrow("different sample rates");
+	});
+
+	test("encodes speech with a canonical mono header", () => {
+		const view = new DataView(encodeWav(new Float32Array([0.5, -0.5]), 8_000).buffer);
+		const riffSize = view.getUint32(4, true);
+		const [formatTag, channels] = [view.getUint16(20, true), view.getUint16(22, true)];
+		const [sampleRate, byteRate] = [view.getUint32(24, true), view.getUint32(28, true)];
+		const [blockAlign, bits, dataBytes] = [
+			view.getUint16(32, true),
+			view.getUint16(34, true),
+			view.getUint32(40, true),
+		];
+		expect({ riffSize, formatTag, channels, sampleRate, byteRate, blockAlign, bits, dataBytes }).toEqual({
+			riffSize: 40,
+			formatTag: 1,
+			channels: 1,
+			sampleRate: 8_000,
+			byteRate: 16_000,
+			blockAlign: 2,
+			bits: 16,
+			dataBytes: 4,
+		});
 	});
 });

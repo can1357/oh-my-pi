@@ -88,19 +88,30 @@ async function replaceAfterWindowsRenameFailure(
  * carries a secret.
  */
 export async function writeFileAtomically(filePath: string, content: string, mode: number = 0o600): Promise<void> {
+	await writeBytesAtomically(filePath, new TextEncoder().encode(content), mode);
+}
+
+/** {@link writeFileAtomically} for binary content. Aborting `signal` before the rename keeps the destination. */
+export async function writeBytesAtomically(
+	filePath: string,
+	bytes: Uint8Array,
+	mode: number,
+	signal?: AbortSignal,
+): Promise<void> {
 	const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	let removeTemp = false;
 	try {
 		const handle = await fs.promises.open(tempPath, "wx", mode);
 		removeTemp = true;
 		try {
-			await handle.writeFile(content, "utf8");
+			await handle.writeFile(bytes);
 			await handle.sync();
 		} finally {
 			await handle.close();
 		}
 		// The umask narrows the mode passed to open(); restore it explicitly.
 		await fs.promises.chmod(tempPath, mode);
+		signal?.throwIfAborted();
 		await replaceFileAtomically(tempPath, filePath);
 		removeTemp = false;
 	} finally {

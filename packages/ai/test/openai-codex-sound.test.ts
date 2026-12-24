@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import type { ApiKeyResolver, FetchImpl } from "@oh-my-pi/pi-ai";
-import { createSoundClient, SoundApiError } from "@oh-my-pi/pi-ai/sound";
+import { createSoundClient, SoundApiError, SoundLostReplyError } from "@oh-my-pi/pi-ai/sound";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
@@ -66,6 +66,10 @@ function connect(
 }
 
 describe("OpenAI Sound client", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	test("generates a clip and downloads it without sending the login to the file host", async () => {
 		const { calls, client } = connect(() => reply({ content: clipContent }));
 		const clip = await client.generate({
@@ -247,6 +251,79 @@ describe("OpenAI Sound client", () => {
 		};
 		const client = createSoundClient(model, { apiKey: codexToken("acct-1"), fetch: fetchImpl });
 		await expect(client.generate({ description: "rain", seconds: 1 })).rejects.toThrow(TASK);
+	});
+
+	test("takes the reply to its own request and stops listening, even if the stream stays open", async () => {
+		const event = (message: object) =>
+			new TextEncoder().encode(`data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`);
+		const { promise: closed, resolve: close } = Promise.withResolvers<void>();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(event({ id: 1, method: "ping" }));
+				controller.enqueue(event({ id: 7, result: { content: [] } }));
+				controller.enqueue(event({ id: 1, result: { content: clipContent } }));
+			},
+			cancel: () => close(),
+		});
+		const { client } = connect(() => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+		expect((await client.clip(TASK)).audio).toHaveLength(3);
+		await closed;
+	});
+
+	test("reports a lost answer as such, since the service may have acted on the request", async () => {
+		const lost: (() => Response)[] = [
+			() => {
+				throw new TypeError("The socket connection was closed unexpectedly");
+			},
+			() => new Response("Bad Gateway", { status: 502 }),
+			() => new Response("<html></html>"),
+			() => new Response("data: keepalive\n\n", { headers: { "content-type": "text/event-stream" } }),
+		];
+		for (const respond of lost) {
+			const { client } = connect(respond);
+			await expect(client.generate({ description: "rain", seconds: 1 })).rejects.toBeInstanceOf(SoundLostReplyError);
+		}
+	});
+
+	test("a fetched clip keeps the ID it was asked for when the service leaves it out", async () => {
+		const { client } = connect(() => reply({ content: clipContent.slice(0, 2) }));
+		expect((await client.clip(TASK)).taskId).toBe(TASK);
+	});
+
+	test("a download has its own deadline, however long the generation took", async () => {
+		const deadlines: AbortController[] = [];
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+			const controller = new AbortController();
+			deadlines.push(controller);
+			return controller.signal;
+		});
+		const fetchImpl: FetchImpl = async (input, init) => {
+			if (!String(input).startsWith("https://files.example/")) return reply({ content: clipContent });
+			for (const earlier of deadlines.slice(0, -1)) earlier.abort();
+			init?.signal?.throwIfAborted();
+			return new Response(new Uint8Array([1, 2, 3]));
+		};
+		const client = createSoundClient(model, { apiKey: codexToken("acct-1"), fetch: fetchImpl });
+		expect((await client.generate({ description: "rain", seconds: 1 })).audio).toHaveLength(3);
+		expect(deadlines.length).toBeGreaterThan(1);
+	});
+
+	test("stops reading a download larger than any clip the service makes", async () => {
+		let megabytes = 0;
+		const fetchImpl: FetchImpl = async input => {
+			if (!String(input).startsWith("https://files.example/")) return reply({ content: clipContent });
+			return new Response(
+				new ReadableStream<Uint8Array>({
+					pull(controller) {
+						megabytes += 1;
+						controller.enqueue(new Uint8Array(1024 * 1024));
+					},
+				}),
+			);
+		};
+		const client = createSoundClient(model, { apiKey: codexToken("acct-1"), fetch: fetchImpl });
+		await expect(client.clip(TASK)).rejects.toThrow("larger than any clip");
+		expect(megabytes).toBeLessThan(40);
 	});
 
 	test("summarizes an HTML error page instead of dumping it into the message", async () => {

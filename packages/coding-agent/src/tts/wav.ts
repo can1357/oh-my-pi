@@ -52,6 +52,8 @@ interface WavChunk {
 	/** Byte range of the chunk's content. */
 	body: number;
 	end: number;
+	/** Whether the file ends before the size the chunk declares. */
+	truncated: boolean;
 }
 
 /**
@@ -69,7 +71,7 @@ function* wavChunks(view: DataView): Generator<WavChunk> {
 		const body = offset + 8;
 		// A streamed file may declare more data than it holds.
 		const end = Math.min(view.byteLength, body + size);
-		yield { id: readAscii(view, offset), body, end };
+		yield { id: readAscii(view, offset), body, end, truncated: body + size > view.byteLength };
 		offset = end + (size % 2);
 	}
 }
@@ -120,91 +122,87 @@ export function decodeWav(bytes: Uint8Array): DecodedWav {
 	throw new Error("WAVE file has no audio data");
 }
 
-/** Format of a PCM16 WAVE file's audio stream, read without decoding samples. */
-export interface WavInfo {
+/** A finished PCM16 WAVE file. */
+export interface Pcm16Wav {
 	channels: number;
 	sampleRate: number;
-	bits: number;
+	/** Interleaved little-endian samples in whole frames, still in the file's buffer. */
+	samples: Uint8Array;
+	/** Comment from the file's metadata. */
+	comment?: string;
 }
 
-/** Format of a PCM16 WAVE file, or `undefined` when it is not a valid PCM16 WAVE file with audio. */
-export function readPcm16WavInfo(bytes: Uint8Array): WavInfo | undefined {
-	if (bytes.byteLength < WAV_HEADER_BYTES) return undefined;
+/**
+ * Open a finished PCM16 WAVE file without decoding it. Unlike {@link decodeWav}, which also takes
+ * streamed speech, it needs every byte of audio the file declares.
+ *
+ * @throws when the buffer is not a PCM16 WAVE file, is cut short or has no audio.
+ */
+export function readPcm16Wav(bytes: Uint8Array): Pcm16Wav {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	let format: WavFormat | undefined;
-	let hasData = false;
-	try {
-		for (const chunk of wavChunks(view)) {
-			if (chunk.id === "fmt " && chunk.end - chunk.body >= 16) format = readWavFormat(view, chunk);
-			else if (chunk.id === "data") hasData = true;
+	let samples: Uint8Array | undefined;
+	let comment: string | undefined;
+	for (const chunk of wavChunks(view)) {
+		const { id, body, end, truncated } = chunk;
+		if (id === "fmt " && end - body >= 16) {
+			format = readWavFormat(view, chunk);
+		} else if (id === "data") {
+			if (truncated) throw new Error("WAVE file is incomplete");
+			samples ??= bytes.subarray(body, end);
+		} else if (id === "LIST") {
+			comment ??= readInfoComment(bytes, view, chunk);
 		}
-	} catch {
-		return undefined;
 	}
-	if (!hasData || format?.tag !== PCM16_FORMAT || format.bits !== BITS_PER_SAMPLE) return undefined;
-	if (format.channels === 0 || format.sampleRate === 0) return undefined;
-	return { channels: format.channels, sampleRate: format.sampleRate, bits: format.bits };
+	if (format?.tag !== PCM16_FORMAT || format.bits !== BITS_PER_SAMPLE) throw new Error("Not a 16-bit PCM WAVE file");
+	const { channels, sampleRate } = format;
+	if (channels === 0 || sampleRate === 0) throw new Error("WAVE file has an invalid sample rate or channel count");
+	const blockAlign = channels * (BITS_PER_SAMPLE / 8);
+	const whole = samples && samples.subarray(0, samples.length - (samples.length % blockAlign));
+	if (!whole?.length) throw new Error("WAVE file has no audio data");
+	return { channels, sampleRate, samples: whole, ...(comment !== undefined && { comment }) };
+}
+
+/** Comment in a LIST/INFO chunk, or `undefined` without one. */
+function readInfoComment(bytes: Uint8Array, view: DataView, { body, end }: WavChunk): string | undefined {
+	if (end - body < 4 || readAscii(view, body) !== "INFO") return undefined;
+	let offset = body + 4;
+	while (offset + 8 <= end) {
+		const size = view.getUint32(offset + 4, true);
+		const text = bytes.subarray(offset + 8, Math.min(end, offset + 8 + size));
+		if (readAscii(view, offset) === "ICMT") return new TextDecoder().decode(text).replace(/\0+$/, "");
+		offset += 8 + size + (size % 2);
+	}
+	return undefined;
 }
 
 /**
  * One WAVE file that plays `parts` in order, with their samples untouched, and
  * carries `comment` in its metadata.
  *
- * @throws when a part is not PCM16 or the parts differ in sample rate or channels.
+ * @throws when the parts differ in sample rate or channels.
  */
-export function joinWav(parts: readonly Uint8Array[], comment?: string): { wav: Uint8Array; seconds: number } {
-	let format: WavFormat | undefined;
-	const samples: Uint8Array[] = [];
-	for (const part of parts) {
-		const view = new DataView(part.buffer, part.byteOffset, part.byteLength);
-		let partFormat: WavFormat | undefined;
-		const partSamples: Uint8Array[] = [];
-		for (const chunk of wavChunks(view)) {
-			if (chunk.id === "fmt " && chunk.end - chunk.body >= 16) partFormat = readWavFormat(view, chunk);
-			else if (chunk.id === "data") partSamples.push(part.subarray(chunk.body, chunk.end));
-		}
-		if (partFormat?.tag !== PCM16_FORMAT || partFormat.bits !== BITS_PER_SAMPLE) {
-			throw new Error("Only 16-bit PCM WAVE files can be joined");
-		}
-		if (partFormat.channels === 0 || partFormat.sampleRate === 0) {
-			throw new Error("WAVE file has an invalid sample rate or channel count");
-		}
-		if (partSamples.length === 0) throw new Error("WAVE file has no audio data");
-		format ??= partFormat;
-		if (partFormat.sampleRate !== format.sampleRate || partFormat.channels !== format.channels) {
-			throw new Error("WAVE files with different sample rates or channel counts cannot be joined");
-		}
-		const blockAlign = partFormat.channels * (BITS_PER_SAMPLE / 8);
-		// Drop any trailing partial frame so the next part stays channel- and sample-aligned.
-		for (const slice of partSamples) {
-			const aligned = slice.length - (slice.length % blockAlign);
-			samples.push(aligned === slice.length ? slice : slice.subarray(0, aligned));
-		}
+export function joinWav(
+	parts: readonly [Pcm16Wav, ...Pcm16Wav[]],
+	comment?: string,
+): { wav: Uint8Array; seconds: number } {
+	const { channels, sampleRate } = parts[0];
+	if (parts.some(part => part.channels !== channels || part.sampleRate !== sampleRate)) {
+		throw new Error("WAVE files with different sample rates or channel counts cannot be joined");
 	}
-	if (!format) throw new Error("No WAVE files to join");
-
-	const dataBytes = samples.reduce((total, chunk) => total + chunk.length, 0);
-	const dataPad = dataBytes % 2;
+	const dataBytes = parts.reduce((total, { samples }) => total + samples.length, 0);
 	const text = comment === undefined ? undefined : new TextEncoder().encode(comment);
 	// LIST/INFO chunk with one NUL-terminated ICMT entry, padded to an even length.
 	const commentBytes = text ? text.length + 1 : 0;
 	const listBytes = text ? 20 + commentBytes + (commentBytes % 2) : 0;
-	const wav = new Uint8Array(WAV_HEADER_BYTES + dataBytes + dataPad + listBytes);
+	const wav = new Uint8Array(WAV_HEADER_BYTES + dataBytes + listBytes);
 	const view = new DataView(wav.buffer);
-	const blockAlign = format.channels * (BITS_PER_SAMPLE / 8);
-	const byteRate = format.sampleRate * blockAlign;
-	writePcm16Header(view, {
-		channels: format.channels,
-		sampleRate: format.sampleRate,
-		dataBytes,
-		riffSize: wav.length - 8,
-	});
+	writePcm16Header(view, { channels, sampleRate, dataBytes, riffSize: wav.length - 8 });
 	let offset = WAV_HEADER_BYTES;
-	for (const chunk of samples) {
-		wav.set(chunk, offset);
-		offset += chunk.length;
+	for (const { samples } of parts) {
+		wav.set(samples, offset);
+		offset += samples.length;
 	}
-	offset += dataPad;
 	if (text) {
 		writeAscii(view, offset, "LIST");
 		view.setUint32(offset + 4, listBytes - 8, true);
@@ -213,7 +211,7 @@ export function joinWav(parts: readonly Uint8Array[], comment?: string): { wav: 
 		view.setUint32(offset + 16, commentBytes, true);
 		wav.set(text, offset + 20);
 	}
-	return { wav, seconds: dataBytes / byteRate };
+	return { wav, seconds: dataBytes / (sampleRate * channels * (BITS_PER_SAMPLE / 8)) };
 }
 
 function writePcm16Header(
@@ -239,22 +237,6 @@ function writePcm16Header(
 	view.setUint16(34, BITS_PER_SAMPLE, true);
 	writeAscii(view, 36, "data");
 	view.setUint32(40, dataBytes, true);
-}
-
-/** Comment in a WAVE file's metadata, or `undefined` without one. */
-export function readWavComment(bytes: Uint8Array): string | undefined {
-	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	for (const { id, body, end } of wavChunks(view)) {
-		if (id !== "LIST" || end - body < 4 || readAscii(view, body) !== "INFO") continue;
-		let offset = body + 4;
-		while (offset + 8 <= end) {
-			const size = view.getUint32(offset + 4, true);
-			const text = bytes.subarray(offset + 8, Math.min(end, offset + 8 + size));
-			if (readAscii(view, offset) === "ICMT") return new TextDecoder().decode(text).replace(/\0+$/, "");
-			offset += 8 + size + (size % 2);
-		}
-	}
-	return undefined;
 }
 
 /** Reader of one little-endian sample at a byte offset, normalized to [-1, 1]. */

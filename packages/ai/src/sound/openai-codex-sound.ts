@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { applyCodexRequestHeaders, getCodexAccountId } from "@oh-my-pi/pi-catalog/wire/codex";
-import { ptree, readSseJsonOrText, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { ptree, readBoundedBody, readSseJsonOrText, toError, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { normalizeCodexBaseUrl } from "../usage/openai-codex-base-url";
@@ -19,9 +19,12 @@ import type {
 
 const HISTORY_LIMIT = 20;
 const SAVED_VOICES_PAGE_LIMIT = 10;
-const DOWNLOAD_TIMEOUT_MS = 60 * 1000;
+/** Together these end before a shell command's default five-minute deadline would hide what happened. */
+const REQUEST_TIMEOUT_MS = 3 * 60 * 1000;
+const DOWNLOAD_TIMEOUT_MS = 90 * 1000;
+/** The longest recording the service makes, 180 s of 48 kHz stereo PCM16, with room for metadata. */
+const MAX_CLIP_BYTES = 180 * 48_000 * 4 + 64 * 1024;
 const TASK_ID_LINE = /^Task ID:[ \t]+(\S+)[ \t]*$/m;
-const TASK_ID_TOKEN = /\b(?:ag|audiogen)_[a-f0-9]{32}\b/;
 
 /** Non-2xx response from the ChatGPT backend. */
 export class SoundApiError extends AIError.ProviderHttpError {
@@ -31,6 +34,11 @@ export class SoundApiError extends AIError.ProviderHttpError {
 /** The service understood a request and refused or failed it. The message is its own explanation. */
 export class SoundRequestError extends Error {
 	override readonly name = "SoundRequestError";
+}
+
+/** A request was sent but no usable answer came back, so the service may have carried it out anyway. */
+export class SoundLostReplyError extends Error {
+	override readonly name = "SoundLostReplyError";
 }
 
 const contentSchema = type({
@@ -83,19 +91,26 @@ function textOf(content: SoundContent[]): string {
 		.replace(/^McpServerError: /, "");
 }
 
-/** The service answers with one JSON message or with an event stream holding the JSON-RPC reply. */
+/** The JSON-RPC reply, sent as one JSON message or in an event stream next to keepalives and notifications. */
 async function readReply(response: Response, signal: AbortSignal | undefined): Promise<unknown> {
 	const contentType = response.headers.get("content-type")?.toLowerCase();
 	if (!response.body || !contentType?.includes("text/event-stream")) return response.json();
-	let reply: unknown;
-	let last: unknown;
+	// Returning closes the stream: the server may hold it open long after the reply.
 	for await (const message of readSseJsonOrText<unknown>(response.body, signal)) {
-		if (typeof message !== "object" || message === null) continue;
-		last = message;
-		const record = message as Record<string, unknown>;
-		if (record.id === 1 || "result" in record || "error" in record) reply = message;
+		if (typeof message !== "object" || message === null || !("id" in message) || message.id !== 1) continue;
+		if ("result" in message || "error" in message) return message;
 	}
-	return reply ?? last;
+	throw new Error("the event stream ended without a reply");
+}
+
+function parseReply(model: Model<Api>, reply: unknown): SoundResult {
+	const parsed = replySchema(reply);
+	if (parsed instanceof type.errors) throw malformed(model, parsed.summary);
+	if (parsed.error) throw new SoundRequestError(parsed.error.message);
+	if (!parsed.result) throw malformed(model, "no result");
+	const { content, isError, structuredContent } = parsed.result;
+	if (isError) throw new SoundRequestError(textOf(content) || "The sound service failed without a reason.");
+	return { content, structured: structuredContent };
 }
 
 async function callTool(
@@ -103,11 +118,11 @@ async function callTool(
 	name: string,
 	args: Record<string, unknown>,
 	options: SoundOptions,
+	signal: AbortSignal | undefined,
 ): Promise<SoundResult> {
-	const { signal } = options;
 	const fetchImpl = options.fetch ?? fetch;
 	const label = `${model.provider}/${model.id}`;
-	const reply = await withAuth(
+	return withAuth(
 		options.apiKey,
 		async key => {
 			const accountId = getCodexAccountId(key);
@@ -121,83 +136,66 @@ async function callTool(
 				"User-Agent": USER_AGENT,
 			};
 			applyCodexRequestHeaders(headers, { accessToken: key, accountId });
-			const response = await fetchImpl(`${normalizeCodexBaseUrl(model.baseUrl)}/ps/mcp`, {
-				method: "POST",
-				headers,
-				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
-				signal,
-			});
-			if (!response.ok) {
-				const { detail, code } = await readOpenAIErrorEnvelope(response);
-				const summary =
-					(detail
-						? AIError.summarizeHtmlErrorBody(detail, response.status, response.headers.get("content-type"))
-						: undefined) ?? detail;
-				throw new SoundApiError(
-					`${label} sound API failed (${response.status}): ${summary || response.statusText}`,
-					response.status,
-					{ headers: response.headers, code },
-				);
+			try {
+				const response = await fetchImpl(`${normalizeCodexBaseUrl(model.baseUrl)}/ps/mcp`, {
+					method: "POST",
+					headers,
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+					signal,
+				});
+				if (!response.ok) {
+					const { detail, code } = await readOpenAIErrorEnvelope(response);
+					const summary =
+						(detail
+							? AIError.summarizeHtmlErrorBody(detail, response.status, response.headers.get("content-type"))
+							: undefined) ?? detail;
+					throw new SoundApiError(
+						`${label} sound API failed (${response.status}): ${summary || response.statusText}`,
+						response.status,
+						{ headers: response.headers, code },
+					);
+				}
+				return parseReply(model, await readReply(response, signal));
+			} catch (error) {
+				const answered =
+					error instanceof SoundRequestError || (error instanceof SoundApiError && error.status < 500);
+				if (answered || options.signal?.aborted) throw error;
+				throw new SoundLostReplyError(`${label} gave no usable answer (${toError(error).message})`, {
+					cause: error,
+				});
 			}
-			return readReply(response, signal);
 		},
 		// Only a rejected login rotates accounts. Rotation on a 403 or a usage limit would
 		// block the account for chat too, and Sound's limits are separate from chat's.
 		{ signal, isAuthError: error => error instanceof SoundApiError && error.status === 401 },
 	);
-	const parsed = replySchema(reply);
-	if (parsed instanceof type.errors) throw malformed(model, parsed.summary);
-	if (parsed.error) throw new SoundRequestError(parsed.error.message);
-	if (!parsed.result) throw malformed(model, "no result");
-	const { content, isError, structuredContent } = parsed.result;
-	if (isError) throw new SoundRequestError(textOf(content) || "The sound service failed without a reason.");
-	return { content, structured: structuredContent };
 }
 
 function findFile(content: SoundContent[], extension: string): SoundContent | undefined {
 	return content.find(item => item.type === "resource_link" && item.name?.endsWith(extension));
 }
 
-function extractTaskId(text: string, structured: unknown): string | undefined {
-	const line = TASK_ID_LINE.exec(text)?.[1];
-	if (line) return line;
-	if (typeof structured === "object" && structured !== null) {
-		const value = (structured as Record<string, unknown>).task_id;
-		if (typeof value === "string" && value.length > 0) return value;
-	}
-	return TASK_ID_TOKEN.exec(text)?.[0];
-}
-
-async function readClip({ content, structured }: SoundResult, options: SoundOptions): Promise<SoundClip> {
+async function readClip(content: SoundContent[], options: SoundOptions, requestedId?: string): Promise<SoundClip> {
 	const text = textOf(content);
-	const taskId = extractTaskId(text, structured);
+	const taskId = TASK_ID_LINE.exec(text)?.[1] ?? requestedId;
 	const note = text.replace(TASK_ID_LINE, "").trim();
 	const clip: SoundClip = { ...(taskId && { taskId }), ...(note && { note }) };
 	const url = findFile(content, ".wav")?._meta?.["openai/downloadUrl"];
 	if (!url) return clip;
-	// Signed and valid for minutes only: it takes no credential, and gets its own
-	// timeout so a slow generation never leaves zero time to fetch the finished clip.
-	const downloadSignal = ptree.combineSignals(options.signal, DOWNLOAD_TIMEOUT_MS);
-	const recovery = taskId ? ` Task ID: ${taskId} (fetch it with result; do not generate again).` : "";
-	let response: Response;
+	// The link is signed and valid for minutes only, so it takes no credential. It gets a deadline of
+	// its own because a slow generation can use up most of the request's.
+	const signal = ptree.combineSignals(options.signal, DOWNLOAD_TIMEOUT_MS);
 	try {
-		response = await (options.fetch ?? fetch)(url, { signal: downloadSignal });
+		const response = await (options.fetch ?? fetch)(url, { signal });
+		if (!response.ok) throw new Error(`HTTP ${response.status}`);
+		const body = await readBoundedBody(response, MAX_CLIP_BYTES, { signal });
+		if (!body) throw new Error("the file is empty");
+		if (body.truncated) throw new Error("the file is larger than any clip the service makes");
+		return { ...clip, audio: body.bytes };
 	} catch (error) {
 		if (options.signal?.aborted) throw error;
-		const detail = error instanceof Error ? error.message : String(error);
-		throw new SoundRequestError(`The clip was made but its download failed (${detail}).${recovery}`, {
-			cause: error,
-		});
-	}
-	if (!response.ok) {
-		throw new SoundRequestError(`The clip was made but its download failed (${response.status}).${recovery}`);
-	}
-	try {
-		return { ...clip, audio: new Uint8Array(await response.arrayBuffer()) };
-	} catch (error) {
-		if (options.signal?.aborted) throw error;
-		const detail = error instanceof Error ? error.message : String(error);
-		throw new SoundRequestError(`The clip was made but reading its download failed (${detail}).${recovery}`, {
+		const recovery = taskId ? ` Task ID: ${taskId} (fetch it with result; do not generate again).` : "";
+		throw new SoundRequestError(`The clip was made but its download failed (${toError(error).message}).${recovery}`, {
 			cause: error,
 		});
 	}
@@ -240,15 +238,18 @@ function encodeRequest(request: SoundRequest): Record<string, unknown> {
 
 /** {@link SoundClient} for OpenAI Sound, the service behind sound generation in ChatGPT and Codex. */
 export function createCodexSoundClient(model: Model<Api>, options: SoundOptions): SoundClient {
-	const call = (name: string, args: Record<string, unknown>) => callTool(model, name, args, options);
+	const deadline = () => ptree.combineSignals(options.signal, REQUEST_TIMEOUT_MS);
+	const call = (name: string, args: Record<string, unknown>, signal = deadline()) =>
+		callTool(model, name, args, options, signal);
 
 	/** The state file the service keeps for a task, which a continuation starts from. */
-	async function sourceState(taskId: string): Promise<Record<string, unknown>> {
+	async function sourceState(taskId: string, signal: AbortSignal | undefined): Promise<Record<string, unknown>> {
 		let content: SoundContent[];
 		try {
-			({ content } = await call("sound.get_audio_result", { task_id: taskId }));
+			({ content } = await call("sound.get_audio_result", { task_id: taskId }, signal));
 		} catch (error) {
-			if (error instanceof SoundRequestError) {
+			// Nothing was generated yet, so a lost reply here is an ordinary failure.
+			if (error instanceof SoundRequestError || error instanceof SoundLostReplyError) {
 				throw new SoundRequestError(
 					`Task ${taskId} could not be loaded (${error.message}). Clips belong to the ChatGPT login that made them.`,
 					{ cause: error },
@@ -269,43 +270,39 @@ export function createCodexSoundClient(model: Model<Api>, options: SoundOptions)
 		};
 	}
 
-	async function voicePage(args: Record<string, unknown>): Promise<{ voices: SoundVoice[]; next?: string }> {
-		const page = voicesSchema((await call("sound.list_voices", args)).structured);
-		if (page instanceof type.errors) throw malformed(model, page.summary);
-		return {
-			voices: page.voices.map(voice => ({ id: voice.voice_id, description: voice.description })),
-			...(page.next_after && { next: page.next_after }),
-		};
-	}
-
-	async function savedVoices(): Promise<SoundVoice[]> {
+	/** Every page of one voice listing, ending early if the service repeats a cursor. */
+	async function listVoices(args: Record<string, unknown>): Promise<SoundVoice[]> {
 		const voices: SoundVoice[] = [];
 		const seen = new Set<string>();
 		let after: string | undefined;
 		do {
-			options.signal?.throwIfAborted();
-			const page = await voicePage({ limit: SAVED_VOICES_PAGE_LIMIT, after });
-			for (const voice of page.voices) voices.push({ ...voice, saved: true });
-			if (page.voices.length === 0 || !page.next || seen.has(page.next)) break;
-			seen.add(page.next);
-			after = page.next;
-		} while (after);
+			if (after) seen.add(after);
+			const page = voicesSchema((await call("sound.list_voices", { ...args, after })).structured);
+			if (page instanceof type.errors) throw malformed(model, page.summary);
+			for (const voice of page.voices) voices.push({ id: voice.voice_id, description: voice.description });
+			after = page.next_after ?? undefined;
+		} while (after && !seen.has(after));
 		return voices;
 	}
 
 	return {
 		async generate(request) {
+			const signal = deadline();
 			const args = encodeRequest(request);
-			if (request.continueTaskId) args.source_state = await sourceState(request.continueTaskId);
+			if (request.continueTaskId) args.source_state = await sourceState(request.continueTaskId, signal);
 			const continues = args.source_state !== undefined || request.voiceId !== undefined;
-			return readClip(await call(continues ? "sound.extend_audio" : "sound.generate_audio", args), options);
+			const { content } = await call(continues ? "sound.extend_audio" : "sound.generate_audio", args, signal);
+			return readClip(content, options);
 		},
 		async clip(taskId) {
-			return readClip(await call("sound.get_audio_result", { task_id: taskId }), options);
+			return readClip((await call("sound.get_audio_result", { task_id: taskId })).content, options, taskId);
 		},
-		async voices() {
-			const [saved, catalog] = await Promise.all([savedVoices(), voicePage({ source: "voicecaster" })]);
-			return [...saved, ...catalog.voices];
+		async voices(source) {
+			const [saved, catalog] = await Promise.all([
+				source === "catalog" ? [] : listVoices({ limit: SAVED_VOICES_PAGE_LIMIT }),
+				source === "saved" ? [] : listVoices({ source: "voicecaster" }),
+			]);
+			return [...saved.map(voice => ({ ...voice, saved: true })), ...catalog];
 		},
 		async voice(voiceId) {
 			const voice = voiceSchema((await call("sound.get_voice", { voice_id: voiceId })).structured);
