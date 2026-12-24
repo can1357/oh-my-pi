@@ -23,6 +23,7 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveMediaTokenization, type MediaTokenization } from "@oh-my-pi/pi-catalog/compat/media-tokenization";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
@@ -251,41 +252,24 @@ function modelHonorsVideoClipOffsets(model: TokenizerModel | null | undefined): 
 	return honorsVideoClipOffsets(model?.api);
 }
 
+function positiveSeconds(value: number | undefined): number | undefined {
+	return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 function mediaBlockDurationSec(block: AudioContent | VideoDataContent, honorsClipOffsets: boolean): number {
-	const probedDuration =
-		typeof block.durationSeconds === "number" && Number.isFinite(block.durationSeconds) && block.durationSeconds > 0
-			? block.durationSeconds
-			: undefined;
-	if (
-		honorsClipOffsets &&
-		block.type === "video_data" &&
-		(block.startOffsetSec !== undefined || block.endOffsetSec !== undefined)
-	) {
-		const start =
-			block.startOffsetSec !== undefined && Number.isFinite(block.startOffsetSec) && block.startOffsetSec >= 0
-				? block.startOffsetSec
-				: 0;
-		const rawEnd =
-			block.endOffsetSec !== undefined && Number.isFinite(block.endOffsetSec) && block.endOffsetSec > 0
-				? block.endOffsetSec
-				: probedDuration;
-		if (rawEnd !== undefined) {
-			const effectiveEnd = probedDuration !== undefined ? Math.min(rawEnd, probedDuration) : rawEnd;
-			if (effectiveEnd > start) return effectiveEnd - start;
-		}
+	const probed = positiveSeconds(block.durationSeconds);
+	if (honorsClipOffsets && block.type === "video_data") {
+		const start = positiveSeconds(block.startOffsetSec) ?? 0;
+		const end = Math.min(positiveSeconds(block.endOffsetSec) ?? Infinity, probed ?? Infinity);
+		if (end > start && end !== Infinity) return end - start;
 	}
-	if (probedDuration !== undefined) return probedDuration;
-	if (block.data && !block.data.startsWith("blob:")) {
-		const bytes = Math.floor((block.data.length * 3) / 4);
-		if (bytes > 0) {
-			return block.type === "audio" ? Math.max(1, bytes / 16_000) : Math.max(1, bytes / 100_000);
-		}
+	if (probed !== undefined) return probed;
+	if (block.data && !isBlobRef(block.data)) {
+		// Typical compressed rates: 128 kbps audio, 800 kbps video.
+		const bytesPerSec = block.type === "audio" ? 16_000 : 100_000;
+		return Math.max(1, (block.data.length * 3) / 4 / bytesPerSec);
 	}
-	const hasReference =
-		Boolean(block.providerFile?.uri || block.providerFile?.id) ||
-		(Boolean(block.url) && (!block.data.startsWith("blob:") || block.type === "video_data"));
-	if (hasReference) return UNKNOWN_REFERENCE_MEDIA_DURATION_SEC;
-	return 0;
+	return block.url || block.providerFile?.uri || block.providerFile?.id ? UNKNOWN_REFERENCE_MEDIA_DURATION_SEC : 0;
 }
 
 function estimateMediaBlockTokens(
@@ -294,26 +278,17 @@ function estimateMediaBlockTokens(
 	honorsClipOffsets: boolean,
 ): number {
 	const durationSec = mediaBlockDurationSec(block, honorsClipOffsets);
-	if (durationSec <= 0) return 0;
-	if (block.type === "audio") {
-		return Math.ceil(durationSec * rates.audioTokensPerSec);
-	}
+	if (block.type === "audio") return Math.ceil(durationSec * rates.audioTokensPerSec);
 	const perSec = rates.videoTokensPerSec + (block.hasAudio === false ? 0 : rates.audioTokensPerSec);
 	return Math.ceil(durationSec * perSec);
 }
-function mediaTokenizationKeyForModel(model: TokenizerModel | null | undefined): string {
-	const rates = resolveMediaTokenization(model ?? {});
-	return `${rates.audioTokensPerSec}:${rates.videoTokensPerSec}`;
-}
 
 function modelCountsAudioOnWire(model: TokenizerModel | null | undefined): boolean {
-	if (!model?.api || !model.input?.includes("audio")) return false;
-	return sendsAudioInputOnWire(model as Model);
+	return Boolean(model?.api && model.input && sendsAudioInputOnWire(model as Model));
 }
 
 function modelCountsVideoOnWire(model: TokenizerModel | null | undefined): boolean {
-	if (!model?.api || !model.input?.includes("video")) return false;
-	return sendsVideoInputOnWire(model as Model);
+	return Boolean(model?.api && model.input && sendsVideoInputOnWire(model as Model));
 }
 
 interface NativeTokenCount {
@@ -466,7 +441,6 @@ export class Tokenizer {
 	readonly #frameBilling: snapcompact.FrameBilling;
 	readonly frameBillingKey: string;
 	readonly #mediaTokenization: MediaTokenization;
-	readonly #mediaTokenizationKey: string;
 	readonly #countsAudio: boolean;
 	readonly #countsVideo: boolean;
 	readonly #reasoningReader: ModelIdentity | undefined;
@@ -520,7 +494,6 @@ export class Tokenizer {
 		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#mediaTokenization = resolveMediaTokenization(model ?? {});
-		this.#mediaTokenizationKey = mediaTokenizationKeyForModel(model);
 		this.#countsAudio = modelCountsAudioOnWire(model);
 		this.#countsVideo = modelCountsVideoOnWire(model);
 		this.#honorsVideoClipOffsets = modelHonorsVideoClipOffsets(model);
@@ -930,10 +903,12 @@ export class Tokenizer {
 
 	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
+		const mediaTokenization = resolveMediaTokenization(model ?? {});
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
-			mediaTokenizationKeyForModel(model) === this.#mediaTokenizationKey &&
+			mediaTokenization.audioTokensPerSec === this.#mediaTokenization.audioTokensPerSec &&
+			mediaTokenization.videoTokensPerSec === this.#mediaTokenization.videoTokensPerSec &&
 			modelCountsAudioOnWire(model) === this.#countsAudio &&
 			modelCountsVideoOnWire(model) === this.#countsVideo &&
 			modelHonorsVideoClipOffsets(model) === this.#honorsVideoClipOffsets &&
