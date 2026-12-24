@@ -20,6 +20,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { commandUsage, hintUsage } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
@@ -48,12 +50,20 @@ import {
 let savedInteractiveHost: boolean;
 beforeEach(() => {
 	savedInteractiveHost = isInteractiveHost();
+	// InteractiveMode opens the process-wide history store, whose first open fixes its file for the process, and
+	// the usage counters open agent.db on their first load; the test thread waits on each sync of a file store.
+	HistoryStorage.close();
+	HistoryStorage.open(":memory:");
+	vi.spyOn(hintUsage, "load").mockResolvedValue();
+	vi.spyOn(commandUsage, "load").mockResolvedValue();
 });
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 afterEach(() => {
 	clearOmpExtensionCliRoots();
 	setInteractiveHost(savedInteractiveHost);
+	HistoryStorage.close();
+	vi.restoreAllMocks();
 });
 
 describe("guarded prepaint shutdown", () => {
