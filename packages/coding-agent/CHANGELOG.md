@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Starting omp, or using its model list for the first time, no longer stops typing while the prepared model catalog is saved to a slow disk. The catalog now lives in `models-catalog.db` instead of `models.db`.
+- Starting omp, or using its model list for the first time, no longer stops typing while the prepared model catalog is saved to a slow disk. The catalog now lives in `models-catalog.db` instead of `models.db`. ([#24210](https://github.com/can1357/oh-my-pi/pull/24210) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
