@@ -66,6 +66,7 @@
 - Edits to a valid Dockerfile no longer warn about a syntax error at `RUN --mount` options without a value or at some heredocs ([#24093](https://github.com/can1357/oh-my-pi/pull/24093) by [@alphastorm](https://github.com/alphastorm)).
 - `grep` now says when a pattern is not a valid regex and was searched as literal text ([#24096](https://github.com/can1357/oh-my-pi/pull/24096) by [@alphastorm](https://github.com/alphastorm)).
 - Printing a `commit` draft in eval shows only its summary, without the receipt of the last `take()` or `commit()` ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm)).
+- `d.commit(subject, amend=True)` in eval now rewords HEAD when nothing is selected ([#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 
 ## [19.8.12] - 2026-12-23
 
