@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
-import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { getSessionsDir, VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
@@ -17,41 +18,100 @@ export type LeaseRequest =
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
 export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
 export type LeaseWorkerInput =
-	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
+	| { type: "init"; link: number; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request" } & LeaseRequest)
 	| { type: "ack"; id: string; error?: string };
-export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
+/** `link` names the `init` whose connection the event is about; the worker outlives a lost connection. */
+export type LeaseWorkerEvent =
+	| { type: "control"; link: number; id: string; control: MoveControl }
+	| { type: "lost"; link: number; error: string };
+
+/**
+ * A running worker whose bridge lost its daemon connection, for the next bridge to dial again with. A
+ * replacement worker would load the files on disk, which an in-place upgrade may have replaced: this
+ * process still holds the old native addon, so the new release's worker cannot start in it (#22868).
+ */
+let spareWorker: Worker | undefined;
+
+function spawnWorker(): Worker {
+	const entry = workerHostEntry();
+	const worker = entry
+		? new Worker(entry, { type: "module", argv: [SESSION_LEASE_WORKER_ARG] })
+		: new Worker(new URL("./lease-worker.ts", import.meta.url).href, { type: "module" });
+	worker.unref();
+	const forget = () => {
+		if (spareWorker === worker) spareWorker = undefined;
+	};
+	worker.addEventListener("close", forget);
+	worker.addEventListener("error", forget);
+	return worker;
+}
+
+let upgraded = false;
+
+/**
+ * Whether an upgrade replaced this process's release on disk, so that no new worker can start until omp
+ * restarts. Waiting for one would block the host for the whole request timeout on every attempt.
+ */
+function upgradedOnDisk(): boolean {
+	const entry = workerHostEntry();
+	if (upgraded || !entry) return upgraded;
+	let version: unknown;
+	try {
+		version = JSON.parse(fs.readFileSync(path.join(path.dirname(entry), "../package.json"), "utf8")).version;
+	} catch {
+		return false; // A compiled binary, whose workers load from its own image.
+	}
+	upgraded = version !== VERSION;
+	if (upgraded) {
+		logger.warn("omp was upgraded while running; its sessions stay without a daemon lease until it restarts", {
+			running: VERSION,
+			installed: version,
+		});
+	}
+	return upgraded;
+}
+
+let links = 0;
 
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
 class LeaseBridge {
 	readonly #worker: Worker;
+	readonly #link = ++links;
 	readonly #state = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms]
 	readonly #replies: MessagePort;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
+	readonly #onEvent = (event: MessageEvent<LeaseWorkerEvent>): void => {
+		const message = event.data;
+		if (message.link !== this.#link) return;
+		if (message.type === "lost") this.close();
+		else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
+	};
+	readonly #onExit = (): void => this.close();
 
 	constructor(
 		readonly endpoint: string,
 		dir: string,
 		tcp: string | undefined,
 	) {
-		const entry = workerHostEntry();
-		this.#worker = entry
-			? new Worker(entry, { type: "module", argv: [SESSION_LEASE_WORKER_ARG] })
-			: new Worker(new URL("./lease-worker.ts", import.meta.url).href, { type: "module" });
-		this.#worker.unref();
+		this.#worker = spareWorker ?? spawnWorker();
+		spareWorker = undefined;
 		const { port1, port2 } = new MessageChannel();
 		this.#replies = port1;
-		this.#worker.addEventListener("message", (event: MessageEvent<LeaseWorkerEvent>) => {
-			const message = event.data;
-			if (message.type === "lost") this.close();
-			else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
-		});
-		this.#worker.addEventListener("close", () => this.close());
-		this.#worker.addEventListener("error", () => this.close());
+		this.#worker.addEventListener("message", this.#onEvent);
+		this.#worker.addEventListener("close", this.#onExit);
+		this.#worker.addEventListener("error", this.#onExit);
 		this.#worker.postMessage(
-			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
+			{
+				type: "init",
+				link: this.#link,
+				replies: port2,
+				state: this.#state,
+				dir,
+				tcp,
+			} satisfies LeaseWorkerInput,
 			[port2],
 		);
 	}
@@ -77,18 +137,24 @@ class LeaseBridge {
 	}
 
 	/**
-	 * Shut the worker and its connection. The daemon keeps this process's claims for it a while
+	 * Shut the connection. The daemon keeps this process's claims for it a while
 	 * (`SessionLeasesModule.disconnected`, or the next daemon image), so every lease held through
 	 * this bridge goes back to the offline queue, keeps writing, and is claimed again through the
-	 * next bridge.
+	 * next bridge. A worker that reported the loss itself serves that bridge too; any other one
+	 * exited or left a request unanswered, and ends here with its connection.
 	 */
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		const reported = this.lost;
 		Atomics.store(this.#state, 1, 1);
 		if (bridges.get(this.endpoint) === this) bridges.delete(this.endpoint);
 		this.#replies.close();
-		this.#worker.terminate();
+		this.#worker.removeEventListener("message", this.#onEvent);
+		this.#worker.removeEventListener("close", this.#onExit);
+		this.#worker.removeEventListener("error", this.#onExit);
+		if (reported && !spareWorker) spareWorker = this.#worker;
+		else this.#worker.terminate();
 		for (const lease of heldKeys.values()) {
 			if (lease.client !== this) continue;
 			lease.client = undefined;
@@ -190,6 +256,7 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
 	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
+	if (!spareWorker && upgradedOnDisk()) return undefined;
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);
 	bridges.set(endpoint, client);
 	return client;
@@ -385,6 +452,8 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
+			// Without a worker the daemon cannot be asked, whether or not it holds any of them.
+			else if (!client && upgraded) failed = true;
 		} catch {
 			failed = true;
 		}

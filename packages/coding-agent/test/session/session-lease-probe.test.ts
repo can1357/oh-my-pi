@@ -7,18 +7,22 @@ import {
 	probeSessionLeases,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir, VERSION } from "@oh-my-pi/pi-utils";
+import { SESSION_LEASE_WORKER_ARG } from "../../src/cli/worker-selectors";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonEndpoint } from "../../src/daemon/paths";
 import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
-import type { LeaseHandle } from "../../src/session/lease-client";
+import type { LeaseHandle, SessionLeaseReport } from "../../src/session/lease-client";
 import { SESSION_LEASES_CAPABILITY, SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
+const LEASE_CLIENT = path.join(import.meta.dir, "../../src/session/lease-client.ts");
+const LEASE_WORKER = path.join(import.meta.dir, "../../src/session/lease-worker.ts");
+const WORKER_HOST = Bun.resolveSync("@oh-my-pi/pi-utils/worker-host", import.meta.dir);
 
 /** A separate realm holding a draft claim, with no journal on disk, until stdin closes or it crashes. */
 async function owner(id: string, dir: TempDir) {
@@ -97,6 +101,74 @@ for await (const _ of console) {}`,
 		throw new Error(`Stand-in daemon did not start: ${await new Response(child.stderr).text()}`);
 	}
 	return child;
+}
+
+/**
+ * An installed omp in its own process, holding a claim on `id` until disposed. `upgrade` replaces the
+ * install in place with a release whose workers cannot start in this process, as a package manager
+ * does under an open session. `probe` answers from that process, with its longest event-loop stall.
+ */
+async function installedClient(id: string, dir: TempDir) {
+	const cli = dir.join("dist/cli.ts");
+	const manifest = dir.join("package.json");
+	await Bun.write(manifest, JSON.stringify({ version: VERSION }));
+	await Bun.write(
+		cli,
+		`
+import { parentPort } from "node:worker_threads";
+import { declareWorkerHostEntry, installWorkerInbox } from ${JSON.stringify(WORKER_HOST)};
+declareWorkerHostEntry();
+if (process.argv.includes(${JSON.stringify(SESSION_LEASE_WORKER_ARG)})) {
+	installWorkerInbox(parentPort);
+	require(${JSON.stringify(LEASE_WORKER)});
+} else {
+	const { probeSessionLeases, tryAcquireSessionLease } = require(${JSON.stringify(LEASE_CLIENT)});
+	const lease = tryAcquireSessionLease(process.argv.at(-1));
+	let last = performance.now();
+	let stallMs = 0;
+	const tick = () => {
+		const now = performance.now();
+		stallMs = Math.max(stallMs, now - last);
+		last = now;
+	};
+	setInterval(tick, 20);
+	process.stdout.write(lease ? "held" : "refused");
+	for await (const other of console) {
+		const report = probeSessionLeases([other]);
+		tick();
+		process.stdout.write(JSON.stringify({ report, stallMs }));
+	}
+	lease?.release();
+	process.exit(0);
+}`,
+	);
+	const child = Bun.spawn([process.execPath, cli, id], {
+		env: process.env,
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const stdout = child.stdout.getReader();
+	const reply = async () => new TextDecoder().decode((await stdout.read()).value);
+	if ((await reply()) !== "held") {
+		child.kill();
+		throw new Error(`Installed client did not start: ${await new Response(child.stderr).text()}`);
+	}
+	return {
+		async upgrade(): Promise<void> {
+			await Bun.write(cli, `throw new Error("The old release's native addon is still loaded");`);
+			await Bun.write(manifest, JSON.stringify({ version: `${VERSION}-next` }));
+		},
+		async probe(other: string): Promise<{ report: SessionLeaseReport; stallMs: number }> {
+			child.stdin.write(`${other}\n`);
+			child.stdin.flush();
+			return JSON.parse(await reply());
+		},
+		async [Symbol.asyncDispose](): Promise<void> {
+			child.kill("SIGKILL");
+			await child.exited;
+		},
+	};
 }
 
 describe("session lease bridge", () => {
@@ -295,4 +367,40 @@ describe("session lease bridge", () => {
 		expect(next).not.toBeNull();
 		next!.release();
 	}, 30_000);
+
+	it("claims a session again from the next daemon after its own install was upgraded, without stalling", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		using dir = TempDir.createSync("omp-lease-upgraded-");
+		const id = Bun.randomUUIDv7();
+		await using client = await installedClient(id, dir);
+		await client.upgrade();
+		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+		await closeDaemonClient();
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		const params = { profile: getSessionsDir(), ids: [id] };
+		await waitFor(
+			async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+			"the upgraded client's claim on the next daemon",
+		);
+		// Not the host's synchronous lease timeout (10s).
+		expect((await client.probe("free")).stallMs).toBeLessThan(5_000);
+	}, 40_000);
+
+	it("reports leases unknown, not free, when an upgrade left it no worker to ask the daemon with", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-upgraded-offline-");
+		await using client = await installedClient(Bun.randomUUIDv7(), dir); // Offline: no worker started yet.
+		await client.upgrade();
+		daemon.track((await daemonClient()).welcome.daemon.pid);
+		const other = Bun.randomUUIDv7();
+		const lease = tryAcquireSessionLease(other);
+		try {
+			const { report, stallMs } = await client.probe(other);
+			expect(report).toEqual({ held: [], unknown: [other] });
+			expect(stallMs).toBeLessThan(5_000);
+		} finally {
+			lease!.release();
+		}
+	}, 40_000);
 });
