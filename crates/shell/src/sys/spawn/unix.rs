@@ -40,6 +40,7 @@
 //! (`measure`).
 
 use std::{
+	borrow::Cow,
 	cell::RefCell,
 	ffi::{CString, OsStr, c_char},
 	fs, io,
@@ -48,7 +49,7 @@ use std::{
 		fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
 		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _},
 	},
-	path::Path,
+	path::{Path, PathBuf},
 	sync::{
 		Arc, LazyLock,
 		atomic::{AtomicU64, Ordering},
@@ -560,6 +561,24 @@ fn host_ignores(sig: Signal) -> bool {
 	host_ignored().get(n).copied().unwrap_or(false)
 }
 
+/// The directory children start in: the session cwd while it still exists.
+/// A cwd deleted mid-session (`cd $d && rmdir $d`) makes every spawn's
+/// `chdir` fail with `ENOENT`, which the engine reports as a missing
+/// interpreter or file instead of the real cause. Fall back the way
+/// `initial_cwd` does for a new shell: the host's working directory, then
+/// `HOME`, then `/`.
+fn effective_cwd(cwd: &[u8]) -> Cow<'_, [u8]> {
+	if Path::new(OsStr::from_bytes(cwd)).is_dir() {
+		return Cow::Borrowed(cwd);
+	}
+	let host = std::env::current_dir().ok().filter(|dir| dir.is_dir());
+	let home = std::env::var_os("HOME")
+		.map(PathBuf::from)
+		.filter(|home| home.is_dir());
+	let dir = host.or(home).unwrap_or_else(|| PathBuf::from("/"));
+	Cow::Owned(dir.as_os_str().as_bytes().to_vec())
+}
+
 /// Everything `launch` needs besides the fds.
 struct Program<'a> {
 	path:    &'a [u8],
@@ -625,7 +644,7 @@ pub(super) fn spawn(
 		path,
 		argv,
 		env,
-		cwd,
+		cwd: spec_cwd,
 		stdio,
 		extra_fds,
 		pgroup,
@@ -637,7 +656,9 @@ pub(super) fn spawn(
 		ctty,
 		..
 	} = spec;
-	if redirs.is_some() && may_need_script_fallback(path, cwd) {
+	let cwd = effective_cwd(spec_cwd);
+	let cwd: &[u8] = &cwd;
+	if redirs.is_some() && may_need_script_fallback(path, spec_cwd) {
 		// The engine retries with its own asynchronous redirection opens.
 		return Err(io::Error::other("script requires engine redirection"));
 	}
