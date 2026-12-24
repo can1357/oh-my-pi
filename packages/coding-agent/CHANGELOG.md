@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Visible messages sent by extensions while the TUI is idle now appear once instead of duplicating until the next redraw ([#24246](https://github.com/can1357/oh-my-pi/pull/24246) by [@henryyu333](https://github.com/henryyu333)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

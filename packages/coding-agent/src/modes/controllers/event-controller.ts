@@ -142,18 +142,19 @@ interface IrcCard {
 	readonly sessionId: string;
 }
 
-function customMessageSignature(message: CustomMessage | HookMessage): string {
+function isIrcCustomMessage(message: CustomMessage | HookMessage): message is CustomMessage {
+	return message.role === "custom" && (message.customType === "irc:incoming" || message.customType === "irc:relay");
+}
+
+function ircMessageSignature(message: CustomMessage): string {
 	const { role, customType, timestamp } = message;
-	if (role === "custom" && (customType === "irc:incoming" || customType === "irc:relay")) {
-		const details = isRecord(message.details) ? message.details : undefined;
-		// Inbound records have the IRC bus id even when persistence gave the entry a new timestamp.
-		if (typeof details?.id === "string") return `${role}:${customType}:id:${details.id}`;
-		// Display-only relays have no id. Two senders may report in the same millisecond.
-		const body = details?.body ?? details?.message ?? message.content;
-		const hash = Bun.hash(typeof body === "string" ? body : JSON.stringify(body));
-		return `${role}:${customType}:${timestamp}:${JSON.stringify([details?.from, details?.to])}:${hash}`;
-	}
-	return `${role}:${customType}:${timestamp}`;
+	const details = isRecord(message.details) ? message.details : undefined;
+	// Inbound records have the IRC bus id even when persistence gave the entry a new timestamp.
+	if (typeof details?.id === "string") return `${role}:${customType}:id:${details.id}`;
+	// Display-only relays have no id. Two senders may report in the same millisecond.
+	const body = details?.body ?? details?.message ?? message.content;
+	const hash = Bun.hash(typeof body === "string" ? body : JSON.stringify(body));
+	return `${role}:${customType}:${timestamp}:${JSON.stringify([details?.from, details?.to])}:${hash}`;
 }
 
 const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
@@ -366,7 +367,10 @@ export class EventController {
 	// emits one read per completion — does not break it, so a run of consecutive
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
-	#renderedCustomMessages = new Set<string>();
+	#renderedIrcMessages = new Set<string>();
+	// Non-IRC custom/hook messages are deduped by object identity so distinct sends
+	// of the same customType in the same millisecond (including identical bodies) all paint.
+	#renderedCustomMessages = new WeakSet<CustomMessage | HookMessage>();
 	// Start order belongs to the call, not to its provisional ID.
 	#runningToolIntents = new Map<string, { label: string; order: number }>();
 	#nextToolIntentOrder = 0;
@@ -1715,7 +1719,8 @@ export class EventController {
 		this.#pendingReply = undefined;
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
-		this.#renderedCustomMessages.clear();
+		this.#renderedIrcMessages.clear();
+		this.#renderedCustomMessages = new WeakSet();
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
@@ -1934,11 +1939,14 @@ export class EventController {
 				// Streaming is excluded so live-turn rendering is unchanged.
 				return;
 			}
-			const signature = customMessageSignature(event.message);
-			if (this.#renderedCustomMessages.has(signature)) {
-				return;
+			if (isIrcCustomMessage(event.message)) {
+				const signature = ircMessageSignature(event.message);
+				if (this.#renderedIrcMessages.has(signature)) return;
+				this.#renderedIrcMessages.add(signature);
+			} else {
+				if (this.#renderedCustomMessages.has(event.message)) return;
+				this.#renderedCustomMessages.add(event.message);
 			}
-			this.#renderedCustomMessages.add(signature);
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` or writable-collab custom prompt starts the turn's clock.
 			this.#turnUsage.observe(event.message);
@@ -2071,9 +2079,9 @@ export class EventController {
 
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
-		const signature = customMessageSignature(event.message);
-		if (this.#renderedCustomMessages.has(signature)) return;
-		this.#renderedCustomMessages.add(signature);
+		const signature = ircMessageSignature(event.message);
+		if (this.#renderedIrcMessages.has(signature)) return;
+		this.#renderedIrcMessages.add(signature);
 		this.#resetReadGroup();
 		this.#closeOpenWait();
 		const [block] = this.ctx.addMessageToChat(event.message);
@@ -2147,11 +2155,11 @@ export class EventController {
 				const drawn = new Map<string, TranscriptBlock | undefined>();
 				return {
 					render: (message, draw) => {
-						if (message.role !== "custom") {
+						if (message.role !== "custom" || !isIrcCustomMessage(message)) {
 							draw();
 							return;
 						}
-						const signature = customMessageSignature(message);
+						const signature = ircMessageSignature(message);
 						const notice = parked.get(signature);
 						if (
 							!notice ||
@@ -2180,7 +2188,7 @@ export class EventController {
 							) {
 								continue;
 							}
-							this.#renderedCustomMessages.add(signature);
+							this.#renderedIrcMessages.add(signature);
 							const block = drawn.get(signature);
 							if (state !== "live" || !block || block.node.disposed || !committed.includes(block)) continue;
 							this.#scheduleIrcExpiry(signature, { ...card, block });
