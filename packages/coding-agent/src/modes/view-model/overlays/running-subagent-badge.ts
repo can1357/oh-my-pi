@@ -57,10 +57,15 @@ export function countRunningWork(
 	return { agents: agents.size, jobs: plain };
 }
 
+/** Text, or an icon Tern draws. */
+export type WorkPart = string | { readonly icon: "users" | "job" };
+
 /** Running work as a row draws it, icons for the nouns, and in words for a label, tooltip or plain-text reader. */
 export interface WorkText {
 	readonly shown: string;
 	readonly words: string;
+	/** `shown` for Tern, which draws the pills' own icons in place of the theme's symbols. */
+	readonly drawn: readonly WorkPart[];
 }
 
 /**
@@ -94,7 +99,10 @@ export function describeAwaitedWork(
 	);
 	const more = others.agents + others.jobs;
 	const rest = more > 0 ? ` · ${more} more running` : "";
-	return { shown: shown + rest, words: words + rest };
+	const drawn: WorkPart[] = [];
+	if (work.agents > 0) drawn.push({ icon: "users" }, `${work.agents}${work.jobs > 0 ? ", " : rest}`);
+	if (work.jobs > 0) drawn.push({ icon: "job" }, `${work.jobs}${rest}`);
+	return { shown: shown + rest, words: words + rest, drawn };
 }
 
 /** `1 job running`, `2 agents running`: what names a counter drawn as an icon and a number. */

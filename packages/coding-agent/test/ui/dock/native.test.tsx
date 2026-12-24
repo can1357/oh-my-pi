@@ -92,7 +92,11 @@ const working: WorkingSpec = {
 
 describe("working row", () => {
 	test.each(["classic", "disabled"] as const)("a label with icons keeps its words (shimmer %s)", shimmer => {
-		const label = () => ({ shown: "Waiting for AG 1, bg 2", words: "Waiting for 1 agent and 2 jobs" });
+		const label = () => ({
+			shown: "Waiting for AG 1, bg 2",
+			words: "Waiting for 1 agent and 2 jobs",
+			drawn: ["Waiting for ", { icon: "users" as const }, "1, ", { icon: "job" as const }, "2"],
+		});
 		const row = described(() => <WorkingRow spec={{ ...working, shimmer, label }} now={() => NOW} />);
 		expect(row.p?.aria).toBe("Waiting for 1 agent and 2 jobs");
 		expect(row.c?.find(node => node.key === "label")?.p).toMatchObject({

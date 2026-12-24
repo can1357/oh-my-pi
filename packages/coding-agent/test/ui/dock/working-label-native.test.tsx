@@ -1,0 +1,122 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+/** The waiting line as Tern receives it: the pills' drawn icons inside one label with one sweep, and its words. */
+import { describe, expect, test } from "bun:test";
+import { signal } from "@oh-my-pi/pi-tui";
+import type { WorkText } from "../../../src/modes/view-model/overlays/running-subagent-badge";
+import { describeAwaitedWork } from "../../../src/modes/view-model/overlays/running-subagent-badge";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { WorkingRow, type WorkingShimmer } from "../../../src/ui/dock";
+import { Shell } from "../../../src/ui/shell/shell";
+import { nativeShell, type NativeShellOptions } from "../../helpers/native-shell";
+
+/** The label of a run waiting for `agents` and `jobs`, with `more` other jobs running. */
+function waiting(agents: number, jobs: number, more = 0): WorkText {
+	const names = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => `${prefix}${i}`);
+	const agentIds = names(agents, "Agent");
+	const jobIds = names(jobs, "job");
+	const running = [...jobIds, ...names(more, "other")].map(id => ({ id }));
+	const text = describeAwaitedWork(
+		{ agents: agentIds, jobs: jobIds },
+		agentIds,
+		{ running, recent: [] },
+		currentTheme().symbols,
+	);
+	if (!text) throw new Error("waits for nothing");
+	return text;
+}
+
+interface Drawn {
+	readonly k: string;
+	readonly p?: Readonly<Record<string, unknown>>;
+	readonly c?: readonly Drawn[];
+}
+
+const flat = (node: Drawn): Drawn[] => [node, ...(node.c ?? []).flatMap(flat)];
+
+/** Mount the row in a Tern peer; `label()` is what it shows, icons as `<name>`. */
+async function mounted(text: () => WorkText, shimmer: WorkingShimmer, options: NativeShellOptions) {
+	const ui = await nativeShell(new Shell(), options);
+	ui.shell.dock
+		.slot("status")
+		.set(() => (
+			<WorkingRow nodeKey="turn" spec={{ label: text, startedAt: Date.now(), shimmer, interruptKey: "escape" }} />
+		));
+	const row = () => ui.tree(ui.node("row", "turn").id) as Drawn;
+	const drawn = () => flat(row()).find(node => String(node.p?.class ?? "").startsWith("omp-working-label"));
+	const label = () =>
+		flat(drawn() ?? { k: "none" })
+			.map(node => (node.k === "icon" ? `<${node.p?.name}>` : (node.p?.text ?? "")))
+			.join("");
+	return { ui, row, drawn, label };
+}
+
+const STYLES = { features: ["styles"] };
+
+describe("the waiting line in Tern", () => {
+	test.each([
+		["both", waiting(3, 6), "Waiting for <users>3, <job>6", "3 agents and 6 jobs"],
+		["only agents", waiting(1, 0), "Waiting for <users>1", "1 agent"],
+		["only jobs, more running", waiting(0, 1, 1), "Waiting for <job>1 · 1 more running", "1 job · 1 more running"],
+	])("draws the pills' icons, no theme symbol, and keeps the words: %s", async (_name, text, shown, words) => {
+		const spec: WorkText = {
+			shown: `Waiting for ${text.shown}`,
+			words: `Waiting for ${text.words}`,
+			drawn: ["Waiting for ", ...text.drawn],
+		};
+		const { ui, row, drawn, label } = await mounted(() => spec, "classic", STYLES);
+		await using _ = ui;
+		expect(label()).toBe(shown);
+		const wire = JSON.stringify(row());
+		for (const key of ["icon.agents", "icon.job"]) expect(wire).not.toContain(currentTheme().symbols.symbol(key));
+		expect(row().p?.aria).toBe(`Waiting for ${words}`);
+		expect(drawn()?.p).toMatchObject({ title: `Waiting for ${words}`, attrs: { "aria-hidden": "true" } });
+		// The first label is what Tern reads as plain text.
+		const first = flat(row()).find(node => node.p?.role === "omp.working.label");
+		expect(first?.p).toMatchObject({ text: `Waiting for ${words}`, hidden: true });
+	});
+
+	test.each([
+		["classic", "omp-working-label sweep classic"],
+		["kitt", "omp-working-label sweep kitt"],
+		["disabled", "omp-working-label"],
+	] as const)("one sweep covers the text around the icons: %s", async (shimmer, look) => {
+		const { ui, row, drawn } = await mounted(() => waiting(3, 6), shimmer, STYLES);
+		await using _ = ui;
+		expect(drawn()?.p?.class).toBe(look);
+		expect(drawn()?.c).toHaveLength(1);
+		expect(flat(row()).some(node => node.k === "shimmer")).toBe(false);
+		expect([...ui.stylesheets().keys()]).toContain("omp-working-label");
+	});
+
+	test("the label holds still when Tern reduces motion", async () => {
+		const { ui, drawn } = await mounted(() => waiting(3, 6), "classic", STYLES);
+		await using _ = ui;
+		ui.send({ ev: "motion", reduce: true });
+		expect(drawn()?.p?.class).toBe("omp-working-label");
+	});
+
+	test("a new count keeps the sweeping node, and a kind that ends goes with its icon", async () => {
+		const text = signal(waiting(2, 1));
+		const { ui, label } = await mounted(text, "classic", STYLES);
+		await using _ = ui;
+		const line = ui.node("el", "line").id;
+		expect(label()).toBe("<users>2, <job>1");
+		text.set(waiting(1, 1));
+		expect(label()).toBe("<users>1, <job>1");
+		text.set(waiting(0, 1));
+		expect(label()).toBe("<job>1");
+		expect(ui.node("el", "line").id).toBe(line);
+	});
+
+	test.each([
+		["no program stylesheets", {}],
+		["no `el` nodes", { ...STYLES, kinds: ["col", "row", "text", "shimmer", "icon", "spinner", "elapsed", "kbd"] }],
+	])("a Tern with %s keeps the counts as text", async (_name, options) => {
+		const { ui, row, drawn } = await mounted(() => waiting(3, 6), "classic", options);
+		await using _ = ui;
+		expect(drawn()).toBeUndefined();
+		const label = flat(row()).find(node => node.p?.role === "omp.working.label");
+		expect(label?.k).toBe("shimmer");
+		expect(JSON.stringify(label?.p?.spans)).toMatch(/3.*6/);
+	});
+});

@@ -143,6 +143,7 @@ describe("EventController — run paused on outside work", () => {
 		expect(rowText()).toEqual({
 			shown: `Waiting for ${currentTheme().symbols.symbol("icon.job")} 1 · 1 more running`,
 			words: "Waiting for 1 job · 1 more running",
+			drawn: ["Waiting for ", { icon: "job" }, "1 · 1 more running"],
 		});
 
 		await controller.stopAwaitingAsyncWork();

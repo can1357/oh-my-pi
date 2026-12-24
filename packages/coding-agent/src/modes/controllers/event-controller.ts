@@ -301,7 +301,10 @@ function describeWaitedIds(ids: readonly string[], noun: string): string | undef
  * narrow terminal.
  */
 function formatAsyncWaitLabel(sources: WakeSources | undefined, awaited: WorkText | undefined): string | WorkText {
-	if (awaited) return { shown: `Waiting for ${awaited.shown}`, words: `Waiting for ${awaited.words}` };
+	if (awaited) {
+		const lead = "Waiting for ";
+		return { shown: lead + awaited.shown, words: lead + awaited.words, drawn: [lead, ...awaited.drawn] };
+	}
 	return sources?.queued ? "Delivering queued results" : "Waiting for background work";
 }
 

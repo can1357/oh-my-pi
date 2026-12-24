@@ -1,0 +1,60 @@
+/*
+ * The working row's label in Tern when it holds icons (`Waiting for`, two people, `3`). A `shimmer` node takes only
+ * text, so the text and the icons share one element here, and one band crosses it. Band, colors and pace copy Tern's
+ * `.sf-fx-shimmer`, so the label moves like the row's other labels. The band lights text only: icons keep the
+ * resting color.
+ */
+.omp-working-label {
+	--wl-lo: var(--sf-c-dim);
+	--wl-mid: var(--sf-c-muted);
+	--wl-hi: var(--sf-c-accent);
+	--wl-band: 5em;
+	--wl-pad: var(--wl-band);
+	white-space: pre;
+	color: var(--wl-mid);
+}
+.omp-working-label.accent {
+	--wl-mid: var(--sf-c-accent);
+}
+.omp-working-label.sweep {
+	color: var(--wl-lo);
+}
+.omp-working-label.kitt {
+	--wl-pad: 0em;
+}
+.omp-working-label.sweep > .line {
+	background-image: linear-gradient(
+		90deg,
+		var(--wl-lo) calc(50% - 0.5 * var(--wl-band)),
+		color-mix(in srgb, var(--wl-mid) 29%, var(--wl-lo)) calc(50% - 0.375 * var(--wl-band)),
+		var(--wl-mid) calc(50% - 0.25 * var(--wl-band)),
+		color-mix(in srgb, var(--wl-hi) 71%, var(--wl-mid)) calc(50% - 0.125 * var(--wl-band)),
+		var(--wl-hi) 50%,
+		color-mix(in srgb, var(--wl-hi) 71%, var(--wl-mid)) calc(50% + 0.125 * var(--wl-band)),
+		var(--wl-mid) calc(50% + 0.25 * var(--wl-band)),
+		color-mix(in srgb, var(--wl-mid) 29%, var(--wl-lo)) calc(50% + 0.375 * var(--wl-band)),
+		var(--wl-lo) calc(50% + 0.5 * var(--wl-band))
+	);
+	background-size: calc(200% + 2 * var(--wl-pad)) 100%;
+	background-clip: text;
+	animation: omp-working-sweep 2s linear infinite;
+}
+.omp-working-label.kitt > .line {
+	animation-direction: alternate;
+}
+@keyframes omp-working-sweep {
+	from {
+		background-position: 100% 0;
+	}
+	to {
+		background-position: 0% 0;
+	}
+}
+.omp-working-label .sf-icon {
+	vertical-align: -3px;
+	margin-right: 3px;
+}
+/* A Tern that does not know the icon: its count stands alone, without a gap. */
+.omp-working-label .sf-icon:empty {
+	display: none;
+}

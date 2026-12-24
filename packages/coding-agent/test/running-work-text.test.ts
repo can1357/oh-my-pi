@@ -40,6 +40,7 @@ describe("describeAwaitedWork", () => {
 		expect(describeAwaitedWork({ jobs: ["bg_1"], agents: ["Scout"] }, ["Scout"], jobs, ascii)).toEqual({
 			shown: "AG 1, bg 1 · 1 more running",
 			words: "1 agent and 1 job · 1 more running",
+			drawn: [{ icon: "users" }, "1, ", { icon: "job" }, "1 · 1 more running"],
 		});
 		expect(describeAwaitedWork({ jobs: [], agents: [] }, [], jobs, ascii)).toBeUndefined();
 	});
