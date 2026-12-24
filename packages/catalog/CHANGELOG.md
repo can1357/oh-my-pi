@@ -5,6 +5,7 @@
 ### Added
 
 - Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
+- Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 
