@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
+import { createInputContext } from "../../helpers/tcodingagen16";
 
 /** An editor wired for Enter while main streams, with `steeringTarget` (or its default) and the /btw side taking `takes`. */
 function streaming(target?: "steer" | "aside", takes = true) {
@@ -12,14 +12,17 @@ function streaming(target?: "steer" | "aside", takes = true) {
 			settings: target ? Settings.isolated({ steeringTarget: target }) : Settings.isolated(),
 			askBtwWhileWorking,
 		},
-		session: { isStreaming: true },
+		session: { isStreaming: true, hasInterruptibleInput: true },
 	});
-	new InputController(t.ctx).setupEditorSubmitHandler();
+	const controller = new InputController(t.ctx);
+	controller.setupKeyHandlers();
+	controller.setupEditorSubmitHandler();
 	const submit = async (text: string) => {
 		t.editor.setText(text);
-		await submitDraft(t.editor, text);
+		t.press("enter");
+		await controller.waitForSubmissionDispatches();
 	};
-	return { ...t, askBtwWhileWorking, submit };
+	return { ...t, askBtwWhileWorking, controller, submit };
 }
 
 describe("Enter while main works", () => {
@@ -44,5 +47,44 @@ describe("Enter while main works", () => {
 			expect(t.session.prompt).toHaveBeenCalledTimes(1);
 			expect(t.session.prompt.mock.calls[0]![1]).toMatchObject({ streamingBehavior: "steer" });
 		}
+	});
+
+	it("F8 still steers after waiting for attachments, and the next Enter goes to the aside", async () => {
+		const t = streaming();
+		t.editor.setText("steer main directly");
+		const release = t.editor.reserveAttachments();
+		t.press("f8");
+		expect(t.editor.text()).toBe("steer main directly");
+		release();
+		await t.controller.waitForSubmissionDispatches();
+
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt).toHaveBeenCalledWith(
+			"steer main directly",
+			expect.objectContaining({
+				streamingBehavior: "steer",
+			}),
+		);
+		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+
+		await t.submit("aside question");
+		expect(t.askBtwWhileWorking).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("F8 on an empty draft does not interrupt queued work", async () => {
+		const t = streaming();
+		t.press("f8");
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.session.abort).not.toHaveBeenCalled();
+	});
+
+	it.each(["idle", "steer"] as const)("F8 leaves the draft alone in %s", async mode => {
+		const t = streaming(mode === "steer" ? "steer" : "aside");
+		t.session.isStreaming = mode !== "idle";
+		t.editor.setText("unsent draft");
+		t.press("f8");
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.editor.text()).toBe("unsent draft");
 	});
 });

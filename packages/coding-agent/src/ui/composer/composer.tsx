@@ -535,7 +535,7 @@ export class Composer {
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
 	 */
-	onSubmit: ((text: string, richText: readonly RichTextPart[]) => void) | undefined;
+	onSubmit: ((text: string, richText: readonly RichTextPart[], target?: "steer") => void) | undefined;
 	/**
 	 * Receives every Vim yank, and anything stored into `"+`/`"*` (`register`), for the system
 	 * clipboard; linewise text ends in a newline.
@@ -2829,10 +2829,10 @@ export class Composer {
 	}
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
-	submit(): void {
+	submit(target?: "steer"): void {
 		if (this.#disableSubmit()) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
-		if (this.afterAttachments(() => this.submit())) return;
+		if (this.afterAttachments(() => this.submit(target))) return;
 		const raw = this.#text();
 		if (raw.trim() === "" && !this.onSubmit) return;
 		this.#atomizeTyped(true);
@@ -2868,7 +2868,8 @@ export class Composer {
 		this.pendingImageLinks.push(...links);
 		this.pendingAudios.push(...audios);
 		this.pendingAudioLinks.push(...audioLinks);
-		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
+		if (this.onSubmit) this.onSubmit(text, richText, target);
+		else this.#options.onSubmit?.(text, richText);
 	}
 
 	#nativeSendable(): boolean {
