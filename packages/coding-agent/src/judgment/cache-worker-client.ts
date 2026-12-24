@@ -4,8 +4,14 @@ import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { JUDGMENT_CACHE_WORKER_ARG } from "../cli/worker-selectors";
 
+/** One maintenance run: the cache database, and whether retention may delete from it (`judgment.pruneCache`). */
+export interface JudgmentMaintenance {
+	path: string;
+	prune: boolean;
+}
+
 /** Disk-heavy compression and VACUUM run off the daemon event loop; terminating rolls back the active batch. */
-export async function runJudgmentMigrationWorker(path: string, signal: AbortSignal): Promise<void> {
+export async function runJudgmentMigrationWorker(request: JudgmentMaintenance, signal: AbortSignal): Promise<void> {
 	signal.throwIfAborted();
 	const host = workerHostEntry();
 	const worker = host
@@ -22,7 +28,7 @@ export async function runJudgmentMigrationWorker(path: string, signal: AbortSign
 	const onAbort = () => reject(signal.reason);
 	signal.addEventListener("abort", onAbort, { once: true });
 	try {
-		worker.postMessage(path);
+		worker.postMessage(request);
 		await promise;
 	} finally {
 		signal.removeEventListener("abort", onAbort);
@@ -40,7 +46,7 @@ export async function smokeTestJudgmentCacheWorker(): Promise<void> {
 			"CREATE TABLE judgment_vacuum_pending (id INTEGER PRIMARY KEY); CREATE TABLE old_pages(payload); INSERT INTO old_pages VALUES(zeroblob(131072)); DROP TABLE old_pages",
 		);
 	}
-	await runJudgmentMigrationWorker(path, AbortSignal.timeout(30_000));
+	await runJudgmentMigrationWorker({ path, prune: true }, AbortSignal.timeout(30_000));
 	using db = new Database(path, { readonly: true });
 	if (
 		db.query("SELECT 1 FROM sqlite_schema WHERE name='judgment_vacuum_pending'").get() ||

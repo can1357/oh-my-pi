@@ -93,8 +93,11 @@ CREATE TABLE IF NOT EXISTS judgment_vacuum_pending (id INTEGER PRIMARY KEY)`);
 	return false;
 }
 
-/** Daemon maintenance only. Every batch is restartable, including the final disk-space reclamation. */
-export async function migrateJudgmentCache(dbPath: string): Promise<void> {
+/**
+ * Daemon maintenance only. Every batch is restartable, including the final disk-space reclamation.
+ * `prune` applies the retention limits (`judgment.pruneCache`); without it no state or billing row is deleted.
+ */
+export async function migrateJudgmentCache(dbPath: string, prune: boolean): Promise<void> {
 	if (!(await Bun.file(dbPath).exists())) return;
 	using db = new Database(dbPath, { readwrite: true, create: false });
 	await workerBatch(() => initializeJudgmentCache(db));
@@ -102,7 +105,7 @@ export async function migrateJudgmentCache(dbPath: string): Promise<void> {
 	while (await workerBatch(batch.immediate)) await Bun.sleep(0);
 
 	await workerBatch(() => db.run(JUDGMENT_SAMPLE_INDEX_SQL));
-	await pruneJudgmentCache(db);
+	await pruneJudgmentCache(db, prune);
 	if (vacuumPending(db)) {
 		const mode = db.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()!.auto_vacuum;
 		if (mode !== 2) await workerBatch(() => db.run("PRAGMA auto_vacuum=INCREMENTAL; VACUUM"));

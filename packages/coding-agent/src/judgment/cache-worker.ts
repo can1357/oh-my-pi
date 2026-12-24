@@ -1,17 +1,18 @@
 /**
- * Worker entry (`__omp_worker_judgment_cache`): runs {@link migrateJudgmentCache} for each database
- * path it receives and replies `null` on success or the error text.
+ * Worker entry (`__omp_worker_judgment_cache`): runs {@link migrateJudgmentCache} for each
+ * {@link JudgmentMaintenance} it receives and replies `null` on success or the error text.
  */
 import { parentPort } from "node:worker_threads";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { migrateJudgmentCache } from "./cache-migration";
+import type { JudgmentMaintenance } from "./cache-worker-client";
 
 if (!parentPort) throw new Error("judgment cache worker: missing parent port");
 const port = parentPort;
-async function migrate(path: unknown): Promise<void> {
+async function migrate(message: unknown): Promise<void> {
 	try {
-		if (typeof path !== "string") throw new Error("judgment cache worker: expected database path");
-		await migrateJudgmentCache(path);
+		const { path, prune } = message as JudgmentMaintenance;
+		await migrateJudgmentCache(path, prune);
 		port.postMessage(null);
 	} catch (error) {
 		port.postMessage(String(error));

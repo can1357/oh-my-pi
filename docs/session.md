@@ -233,10 +233,10 @@ identified by `purpose`.
   (`~/.omp/cache/judgment-cache.db`) stores its compressed text once under
   `judgment_state.hash`. Each `judgment_answer` links that state to the model,
   the rendered `judgment_question` (instructions and criteria), and its full answer.
-  The cache keeps the newest 10,000 answers per question, shared across models. Once all a state's
-  answers have aged out, the cache drops its text and billing rows; the journal keeps
+  By default the cache keeps the newest 10,000 answers per question, shared across models. Once all a
+  state's answers have aged out, the cache drops its text and billing rows; the journal keeps
   the hash and answer summaries. Billing rows for retained states can still list
-  answer IDs that have been pruned.
+  answer IDs that have been pruned. Set `judgment.pruneCache: false` in the global config to keep them all.
   `answers` keeps the headline
   of each answer the request produced, by question id: a noul's probability of
   yes, `[label, confidence]` for a choice, `[score, confidence]` for a score,

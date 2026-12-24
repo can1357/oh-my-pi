@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `judgment.pruneCache: false` in the global config to keep every cached judge answer and its billing data; the cache then grows without a limit.
+
 ### Fixed
 
 - Upgrading an older judgment cache no longer stalls when billed requests reference missing answers, so pruning and compaction can finish.

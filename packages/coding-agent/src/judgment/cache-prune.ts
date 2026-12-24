@@ -128,9 +128,20 @@ async function deleteOrphans(db: Database, dimension: "state" | "question"): Pro
 	}
 }
 
-/** Merge legacy find questions, retain each question's newest samples across all models, and remove orphans. */
-export async function pruneJudgmentCache(db: Database): Promise<void> {
+/**
+ * Merge legacy find questions and remove questions without answers. With `prune`, also retain only each
+ * question's newest samples across all models and remove states without answers, billing rows included.
+ */
+export async function pruneJudgmentCache(db: Database, prune: boolean): Promise<void> {
+	// Not retention: lookups only reach answers under the current questions, and billing rows are remapped, never deleted.
 	await canonicalizeFind(db);
+	if (prune) await capSamples(db);
+	await deleteOrphans(db, "question");
+	if (prune) await deleteOrphans(db, "state");
+}
+
+/** Delete each question's answers beyond its newest {@link JUDGMENT_SAMPLES_PER_QUESTION}. */
+async function capSamples(db: Database): Promise<void> {
 	// A covering-index scan, outside a transaction that needs the writer lock. Only oversized
 	// groups materialize, never the millions of individual answer IDs.
 	const groups = db
@@ -147,8 +158,6 @@ export async function pruneJudgmentCache(db: Database): Promise<void> {
 		if (!row) continue;
 		while (await workerBatch(() => remove.run(question, row.id).changes)) await Bun.sleep(0);
 	}
-	await deleteOrphans(db, "question");
-	await deleteOrphans(db, "state");
 }
 
 /** Reclaim free pages in bounded transactions rather than monopolizing the writer during a multi-GB shrink. */
