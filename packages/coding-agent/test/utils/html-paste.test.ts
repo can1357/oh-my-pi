@@ -81,6 +81,11 @@ describe("htmlToPaste", () => {
 				'<p style=" margin-top:0px;"><!--StartFragment-->first line</p>\n<p style=" margin-top:0px;">second<!--EndFragment--></p></body></html>',
 			["first line\n\nsecond"],
 		],
+		[
+			"code beside prose with its mixed indentation",
+			'<span style="white-space: pre">  \tcode()</span><p>note</p>',
+			["  \tcode()\n\nnote"],
+		],
 		["a copied word's leading space", '<meta charset="utf-8"><span> world</span>', [" world"]],
 		["nothing for markup without text or images", "<div> <br> </div>", undefined],
 	])("pastes %s", (_name, html, paste) => {
