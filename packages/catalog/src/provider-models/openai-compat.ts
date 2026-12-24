@@ -136,8 +136,13 @@ function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+function toInputCapabilities(value: unknown, options?: { includeAudio: boolean }): ModelSpec<Api>["input"] {
+	const input: ModelSpec<Api>["input"] = ["text"];
+	if (!Array.isArray(value)) return input;
+	if (value.includes("image")) input.push("image");
+	// Reference catalogs can list audio even when the target transport cannot send it.
+	if (options?.includeAudio && value.includes("audio")) input.push("audio");
+	return input;
 }
 
 /**
@@ -2575,7 +2580,7 @@ export function fetchOpenRouterChatModels(
 				: [];
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
+			const input: ModelSpec<"openrouter">["input"] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
 				: String(architecture?.modality ?? "").includes("image")
 					? ["text", "image"]
@@ -5938,6 +5943,63 @@ export function scalewayModelManagerOptions(config?: ProviderConfig): ModelManag
 		requireApiKey: true,
 		filterModel: (_entry, model) => !isExcludedModel("scaleway", model.id),
 		mapModel: mapWithBundledReference,
+	});
+}
+
+/** Tokenlane adds private endpoints to the public catalog for authenticated keys. */
+export function tokenlaneModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("tokenlane")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "tokenlane",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("tokenlane", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		filterModel: entry =>
+			Array.isArray(entry.endpoints) &&
+			entry.endpoints.includes("/v1/chat/completions") &&
+			Array.isArray(entry.supported_parameters) &&
+			entry.supported_parameters.includes("tools"),
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const reasoning = isRecord(entry.reasoning) ? entry.reasoning : undefined;
+			const levels = reasoning?.supported_efforts;
+			const hasReasoning =
+				reasoning !== undefined ||
+				(Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes("reasoning"));
+			const fallback =
+				model.thinking ?? (hasReasoning ? resolveModelPolicy({ ...model, reasoning: true }).thinking : undefined);
+			// Null means the gateway passes efforts through. An empty list explicitly removes the dial.
+			const efforts = levels == null ? fallback?.efforts : knownEffortLadder(levels);
+			const mandatory =
+				typeof reasoning?.mandatory === "boolean" ? reasoning.mandatory : fallback?.requiresEffort === true;
+			const advertised: AdvertisedReasoning = efforts
+				? {
+						kind: "ladder",
+						efforts,
+						acceptsNone: !mandatory,
+						requiresEffort: mandatory,
+						defaultLevel: efforts.find(level => level === reasoning?.default_effort),
+						defaultOff: reasoning?.default_effort === "none" || reasoning?.default_enabled === false,
+						wireLevels: levels == null ? "inherited" : "identity",
+					}
+				: { kind: "none" };
+			const spec = { ...model, thinking: fallback, reasoning: !!efforts };
+			const inputs = isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined;
+			return {
+				...(withAdvertisedEfforts(spec, advertised, false) as ModelSpec<"openai-completions">),
+				input: Array.isArray(inputs) ? toInputCapabilities(inputs, { includeAudio: true }) : model.input,
+				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), model.maxTokens),
+			};
+		},
 	});
 }
 

@@ -63,6 +63,7 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// A Refuseless key lists its account's private models and bills its
 	// account rates, and discovery is authoritative.
 	refuseless: true,
+	tokenlane: true,
 	verda: true,
 	// A Nexus key's roster is the models its plan includes (Pro/Team vs Ultra/Enterprise),
 	// and discovery is authoritative.
@@ -266,6 +267,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "neuralwatt":
 		case "bifrost":
 		case "refuseless":
+		case "tokenlane":
 		case "verda":
 		case "fireworks-nexus": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;

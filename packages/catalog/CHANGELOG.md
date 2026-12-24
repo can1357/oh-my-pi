@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Tokenlane as a provider with API key sign-in and automatic discovery of chat models that support tools ([#23028](https://github.com/can1357/oh-my-pi/pull/23028) by [@jannikhst](https://github.com/jannikhst))
+
 ### Fixed
 
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).

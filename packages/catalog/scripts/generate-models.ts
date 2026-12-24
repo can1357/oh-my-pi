@@ -101,6 +101,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"otari",
 	"modal",
 	"refuseless",
+	"tokenlane",
 	"verda",
 ]);
 /**
