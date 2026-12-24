@@ -5,7 +5,15 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import type { Api, ApiKey, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	ApiKey,
+	AssistantMessage,
+	Context,
+	Model,
+	SimpleStreamOptions,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -212,7 +220,7 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
  * This ensures we keep the most recent context when the branch is too long.
  *
  * Also collects file operations from:
- * - Tool calls in assistant messages
+ * - Tool calls, resolved through their results
  * - Existing branch_summary entries' details (for cumulative tracking)
  *
  * @param entries - Entries in chronological order
@@ -225,6 +233,7 @@ export function prepareBranchEntries(
 ): BranchPreparation {
 	const messages: AgentMessage[] = [];
 	const fileOps = snapcompact.createFileOps();
+	const toolResults = new Map<string, ToolResultMessage>();
 	let totalTokens = 0;
 
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
@@ -233,6 +242,8 @@ export function prepareBranchEntries(
 	for (const entry of entries) {
 		if (entry.type === "branch_summary" && !entry.fromExtension && entry.details) {
 			addSummaryFileOps(fileOps, entry.details as BranchSummaryDetails);
+		} else if (entry.type === "message" && entry.message.role === "toolResult") {
+			toolResults.set(entry.message.toolCallId, entry.message);
 		}
 	}
 
@@ -242,8 +253,7 @@ export function prepareBranchEntries(
 		const message = getBranchMessageFromEntry(entry);
 		if (!message) continue;
 
-		// Extract file ops from assistant messages (tool calls)
-		extractFileOpsFromMessage(message, fileOps);
+		extractFileOpsFromMessage(message, fileOps, toolResults);
 
 		const tokens = estimateBranchSummaryTokens(message, tokenizer);
 

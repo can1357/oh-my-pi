@@ -2218,14 +2218,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
 		// A positive `tools.maxTimeout` caps it like any other value (#21164).
-		const requestedTimeoutSec = rawTimeout ?? TOOL_TIMEOUTS.bash.default;
-		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
+		const timeoutDisabled = rawTimeout === 0 && !(maxTimeout > 0);
 		const timeoutSec = timeoutDisabled
 			? undefined
-			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
+			: clampTimeout("bash", rawTimeout === 0 ? maxTimeout : rawTimeout, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
-		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
-			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
+		// Only a supplied timeout can be clamped; a capped default is not a request (#24003).
+		if (rawTimeout !== undefined && timeoutSec !== undefined && timeoutSec !== rawTimeout) {
+			pendingNotices.push(formatTimeoutClampNotice(rawTimeout, timeoutSec));
 		}
 
 		// A secret can straddle two chunks, so a redacted run shows only its sanitized result.
@@ -2247,7 +2247,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				commandCwd,
 				timeoutMs,
 				timeoutSec,
-				requestedTimeoutSec,
+				requestedTimeoutSec: rawTimeout,
 				notices: pendingNotices,
 				onUpdate,
 				notify,
@@ -2326,7 +2326,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						? "awaiting approval"
 						: undefined;
 			return this.#buildBackgroundStartResult(job.jobId, job.getLatestText(), timeoutSec, {
-				requestedTimeoutSec,
+				requestedTimeoutSec: rawTimeout,
 				// `job.notices` also carries the notices the run added so far.
 				notices: notifyNotice ? [...job.notices, notifyNotice] : job.notices,
 				reason,
@@ -2461,7 +2461,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return this.#buildCompletedResult(result, timeoutSec, {
 			command,
 			cwd: commandCwd,
-			requestedTimeoutSec,
+			requestedTimeoutSec: rawTimeout,
 			notices: pendingNotices,
 			wallTimeMs,
 			toolCommands: toolCommandRecorder.list(),
