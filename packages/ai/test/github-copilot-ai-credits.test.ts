@@ -188,7 +188,13 @@ describe("Messages: copilot_usage on message_delta", () => {
 
 describe("Messages: copilot_usage on a prompt-cache pre-warm response", () => {
 	it.each([
-		["records the charge for github-copilot", "github-copilot", { copilot_usage: COPILOT_USAGE }, 436_590_000, undefined],
+		[
+			"records the charge for github-copilot",
+			"github-copilot",
+			{ copilot_usage: COPILOT_USAGE },
+			436_590_000,
+			undefined,
+		],
 		["marks a frameless reply as missing one", "github-copilot", {}, undefined, true],
 		["ignores the field on other providers", "openai", { copilot_usage: COPILOT_USAGE }, undefined, undefined],
 	] as const)("%s", async (_name, provider, billing, nano, missing) => {
