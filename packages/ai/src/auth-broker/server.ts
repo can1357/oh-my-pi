@@ -52,6 +52,7 @@ import {
 	credentialBlockRequestSchema,
 	credentialDisableIfMatchesRequestSchema,
 	credentialDisableRequestSchema,
+	credentialRefreshRequestSchema,
 	credentialUploadRequestSchema,
 } from "./wire-schemas";
 
@@ -976,16 +977,17 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (refreshMatch) {
 					const id = Number.parseInt(refreshMatch[1], 10);
 					const reason = url.searchParams.get("reason");
+					const parsed = await parseBody(req, credentialRefreshRequestSchema, { allowEmpty: true });
+					if (!parsed.ok) return parsed.response;
 					try {
-						const entry = await opts.storage.oauth.refresh(
-							id,
-							req.signal,
-							reason === "auth-recovery"
+						const entry = await opts.storage.oauth.refresh(id, req.signal, {
+							...(reason === "auth-recovery"
 								? AUTH_RECOVERY_REFRESH_OPTIONS
 								: reason === "usage-probe"
 									? USAGE_PROBE_REFRESH_OPTIONS
-									: undefined,
-						);
+									: undefined),
+							heldAccessDigest: parsed.data.heldAccessDigest,
+						});
 						const body: CredentialRefreshResponse = { entry };
 						logger.info("auth-broker credential refreshed", {
 							id,

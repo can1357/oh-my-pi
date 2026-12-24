@@ -76,6 +76,12 @@ export interface ClientUsageSummaryResponse {
 	clients: ClientUsageClientSummary[];
 }
 
+/** POST /v1/credential/:id/refresh request body. An older broker ignores it. */
+export interface CredentialRefreshRequest {
+	/** SHA-256 of the access token the client holds and wants replaced. */
+	heldAccessDigest?: string;
+}
+
 /** POST /v1/credential/:id/refresh response body. */
 export interface CredentialRefreshResponse {
 	entry: AuthCredentialSnapshotEntry;

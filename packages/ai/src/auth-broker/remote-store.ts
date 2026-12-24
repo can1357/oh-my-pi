@@ -9,6 +9,7 @@
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { accessTokenDigest } from "../auth/refresh";
 import { credentialDataMatches } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
@@ -1011,7 +1012,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	async markCredentialSuspect(credentialId: number, opts: { signal?: AbortSignal } = {}): Promise<void> {
 		this.#noteActivity();
-		await this.#refreshThroughBroker(credentialId, opts.signal, "auth-recovery");
+		const held = this.#snapshot.credentials.find(entry => entry.id === credentialId)?.credential;
+		await this.#refreshThroughBroker(
+			credentialId,
+			held?.type === "oauth" ? held.access : undefined,
+			opts.signal,
+			"auth-recovery",
+		);
 		this.#maybeRefreshSnapshot("suspect credential refresh");
 	}
 
@@ -1408,12 +1415,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	async refreshOAuthCredential(
 		_provider: Provider,
 		credentialId: number,
-		_credential: OAuthCredential,
+		credential: OAuthCredential,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials> {
 		this.#noteActivity();
-		const refreshed = await this.#refreshThroughBroker(credentialId, signal, reason);
+		const refreshed = await this.#refreshThroughBroker(credentialId, credential.access, signal, reason);
 		if (!this.#streamingActive) {
 			await this.refreshSnapshot().catch(error => {
 				logger.debug("auth-broker snapshot refresh after credential refresh failed", { error: String(error) });
@@ -1438,12 +1445,18 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	async #refreshThroughBroker(
 		credentialId: number,
+		heldAccess: string | undefined,
 		signal?: AbortSignal,
 		reason?: OAuthRefreshReason,
 	): Promise<RemoteOAuthCredential> {
 		const local = () => this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
 		const before = JSON.stringify(local()?.credential);
-		let { entry } = await this.#client.refreshCredential(credentialId, signal, reason);
+		let { entry } = await this.#client.refreshCredential(
+			credentialId,
+			signal,
+			reason,
+			heldAccess === undefined ? undefined : accessTokenDigest(heldAccess),
+		);
 		const current = JSON.stringify(local()?.credential);
 		if (current !== before && current !== JSON.stringify(entry.credential)) {
 			await this.refreshSnapshot();
