@@ -55,6 +55,14 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				"delete env.OMP_BASH_SESSION;\n" +
 				`Bun.spawn(["sh", "-c", \`OMP_BASH_SESSION='\${sid}' '${process.execPath}' \${import.meta.dir}/sleeper.ts svc-leaf >/dev/null 2>&1\`], { env, stdio: ["ignore", "ignore", "ignore"] });\n` +
 				"await Bun.sleep(300_000);\n",
+			// As `git fsmonitor--daemon` does: a throwaway session leader starts the daemon and exits.
+			"double-fork.ts":
+				'await Bun.spawn([process.execPath, import.meta.dir + "/intermediate.ts"], { detached: true, stdio: ["ignore", "ignore", "ignore"] }).exited;\n',
+			"intermediate.ts":
+				'Bun.spawn([process.execPath, import.meta.dir + "/sleeper.ts", "double-forked"], { stdio: ["ignore", "ignore", "ignore"] }).unref();\n',
+			// A compressor `sort` starts itself, leaving a process behind.
+			"compress.sh": `#!/bin/sh\n'${process.execPath}' "$(dirname "$0")/sleeper.ts" orphan >/dev/null 2>&1 &\nexec cat\n`,
+			"lines.txt": "b\na\n".repeat(20_000),
 		};
 		for (const [name, body] of Object.entries(scripts)) await Bun.write(path.join(harness.cwd, name), body);
 	});
@@ -272,6 +280,32 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect(alive(daemon)).toBe(true);
+	});
+
+	it("leaves a double-forked daemon out of the reminder and the session-end kill", async () => {
+		const session = createSession();
+		await runTagged(`'${process.execPath}' double-fork.ts`);
+		const daemon = await pidOf("sleeper.ts double-forked");
+		// Not a session leader, and the leader of its session is gone.
+		const [proc] = natives.processInfo([daemon]);
+		expect(proc.sid).not.toBe(daemon);
+		expect(natives.processInfo([proc.sid])).toEqual([]);
+
+		expect(await stopTurn(session)).toEqual([]);
+		await session.dispose();
+		expect(alive(daemon)).toBe(true);
+	});
+
+	// `sh -c '… &'` is the `plain` leftover above; a builtin starts its own children apart from the shell's.
+	it("still reports and reaps what a builtin's own child left behind after exiting", async () => {
+		const session = createSession();
+		await runTagged("chmod +x compress.sh; sort -S 32k --compress-program=./compress.sh lines.txt >/dev/null");
+		const orphan = await pidOf("sleeper.ts orphan");
+
+		const [reminder] = await stopTurn(session);
+		expect(reminder).toContain(`pid ${orphan} (&,`);
+		await session.dispose();
+		await waitFor(() => !alive(orphan), "the orphan to die");
 	});
 
 	/** A process of this session's tag for a stubbed scan; pids above 2^31 - 1, which no process can have. */
