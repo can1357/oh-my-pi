@@ -84,9 +84,6 @@
 ### Fixed
 
 - A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
-
-### Fixed
-
 - Copies made with `omp --fork` or `/tan`, sessions moved between machines, and two omp processes with one session open no longer send the same scheduled prompt twice ([#PENDING](https://github.com/can1357/oh-my-pi/pull/PENDING) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
 
 ## [19.8.12] - 2026-12-23
