@@ -12,7 +12,7 @@
 
 ### Fixed
 
-- Fixed Qwen4 models served by llama.cpp not offering thinking `off` ([#23180](https://github.com/can1357/oh-my-pi/issues/23180)).
+- Fixed Qwen4 models served by llama.cpp not offering thinking `off` ([#23180](https://github.com/can1357/oh-my-pi/issues/23180), [#24138](https://github.com/can1357/oh-my-pi/pull/24138) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Fixed HTTP 400 errors in side requests to the bundled `mistral-5-nano` and `mistral-5-flash` models when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
 
 ## [19.8.12] - 2026-12-23

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `--thinking off` now turns thinking off for Qwen4 models served by llama.cpp ([#23180](https://github.com/can1357/oh-my-pi/issues/23180)).
+- `--thinking off` now turns thinking off for Qwen4 models served by llama.cpp ([#23180](https://github.com/can1357/oh-my-pi/issues/23180), [#24138](https://github.com/can1357/oh-my-pi/pull/24138) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - `omp usage invalidate` and other usage refreshes no longer drop a provider's saved usage while its usage endpoint is rate limited: nothing could be fetched to replace it, so its accounts showed no usage until the limit lifted, up to an hour for Claude. The refresh is applied to all of its accounts once the limit lifts. ([#23727](https://github.com/can1357/oh-my-pi/pull/23727) by [@baekjosh](https://github.com/baekjosh))
 - Fixed Antigravity CLI sign-in on macOS, which failed after a successful Google sign-in and replaced your existing agy sign-in ([#23996](https://github.com/can1357/oh-my-pi/pull/23996) by [@shryu1994](https://github.com/shryu1994)).
 - Fixed Kiro Builder ID logins failing model discovery and usage with `HTTP 400` ("Invalid profileArn"); run `/login kiro` again to store the Builder ID profile ([#23637](https://github.com/can1357/oh-my-pi/issues/23637)).
