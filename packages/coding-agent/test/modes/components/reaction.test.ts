@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AssistantView, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { splitReaction } from "@oh-my-pi/pi-coding-agent/session/transcript/reaction";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
@@ -138,9 +139,16 @@ describe("agent reactions in the transcript", () => {
 
 	it("rebuilds a persisted reply with its opening emoji and no badge when tui.reactions is off", () => {
 		const t = transcript(Settings.isolated({ "tui.reactions": false }));
-		t.ctx.presentMessage(user("see @file"));
-		const reply = t.ctx.presentAssistant(msg("✅ Done."));
-		expect(t.reply(reply)).toBe("✅ Done.");
+		const helpers = new UiHelpers(t.ctx);
+		t.ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		t.ctx.sessionManager.appendMessage({ role: "user", content: "see @file", timestamp: 0 });
+		t.ctx.sessionManager.appendMessage(msg("✅ Done."));
+		const context = t.ctx.sessionManager.buildSessionContext({ transcript: true });
+
+		helpers.renderSessionContext(context);
+
+		const reply = t.ctx.transcriptBlocks.get(context.messages[1]!)!;
+		expect(blockText(reply, W).trim()).toBe("✅ Done.");
 		expect(t.bubbleTop()).not.toContain("✅");
 	});
 });
