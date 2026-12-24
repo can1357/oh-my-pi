@@ -178,6 +178,8 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			outputSchemaMode: "strict",
 		});
 		expect(forwarded?.mcpManager).toBeUndefined();
+		// A restricted child gets no eval globals such as `browser`; only the CLI's own session does.
+		expect(forwarded?.allowRestrictedEvalPreludes).toBeUndefined();
 		expect(forwarded?.customTools).toBeUndefined();
 		expect(forwarded?.mcpTools).toBeUndefined();
 		expect(getTools).not.toHaveBeenCalled();

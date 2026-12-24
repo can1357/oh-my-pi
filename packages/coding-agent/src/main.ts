@@ -1755,6 +1755,8 @@ export async function buildSessionOptions(
 		// Auto-QA; subagents inherit it), so extension factories do not run either.
 		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
 		options.restrictToolNames = true;
+		// Naming `eval` asks for the eval tool as it ships, `browser` global included.
+		options.allowRestrictedEvalPreludes = true;
 		options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;

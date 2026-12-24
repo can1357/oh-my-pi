@@ -1079,6 +1079,11 @@ export interface CreateAgentSessionOptions {
 	 */
 	allowRestrictedCustomTools?: boolean;
 	/**
+	 * Keep the built-in eval globals (`browser` and the other settings-enabled ones) when a restricted
+	 * session names `eval`. The CLI sets it for `--no-tools`; subagents do not inherit it. Default: false.
+	 */
+	allowRestrictedEvalPreludes?: boolean;
+	/**
 	 * Admit tools registered by this restricted session's bound extensions
 	 * ({@link preloadedPreparedExtensions}), including same-name overrides of
 	 * built-ins. Extension sources stay restricted (no discovery, inline
@@ -3289,7 +3294,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 		let initialEvalBoundToolNames: readonly string[] = [];
 		const getEvalPreludes = (): readonly EvalPreludeDefinition[] => {
-			if (restrictToolNames || !toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];
+			if (restrictToolNames && !options.allowRestrictedEvalPreludes) return [];
+			if (!toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];
 			const builtins: EvalPreludeDefinition[] = [];
 			if (cfgBrowserEnabled.get(settings)) {
 				browserPrelude ??= createBrowserPrelude(toolSession);
