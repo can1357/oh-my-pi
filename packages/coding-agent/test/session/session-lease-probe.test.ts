@@ -130,6 +130,16 @@ describe("session lease bridge", () => {
 		30_000,
 	);
 
+	it("reports a saved session free when a killed daemon left only its socket behind", async () => {
+		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
+		const dead = await exitingDaemon("request");
+		dead.kill("SIGKILL");
+		await dead.exited;
+		// Windows pipes vanish with their listener; a Unix socket file stays.
+		if (process.platform !== "win32") expect(fs.existsSync(daemonEndpoint())).toBe(true);
+		expect(probeSessionLeases(["saved"])).toEqual({ held: [], unknown: [] });
+	}, 15_000);
+
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
 		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
 		using dir = TempDir.createSync("omp-lease-offline-");

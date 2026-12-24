@@ -15,7 +15,10 @@ export type LeaseRequest =
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
-/** `seq` is the request's, so an answer that outlives its wait still finds what it answers. */
+/**
+ * `seq` is the request's, so an answer that outlives its wait still finds what it answers. A probe answers
+ * `undefined` when no usable daemon runs and `null` when its daemon refuses on the way out.
+ */
 export type LeaseReply = { seq: number } & ({ result: boolean | boolean[] | null | undefined } | { error: string });
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
@@ -42,7 +45,7 @@ class LeaseBridge {
 	readonly #state = new Int32Array(new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms, preamble steps done]
 	readonly #replies: MessagePort;
 	/** Claims whose wait timed out, by sequence number, until the daemon answers them. */
-	readonly #unanswered = new Map<number, { profile: string; key: string }>();
+	readonly #unanswered = new Map<number, { profile: string; key: string; session?: SessionOwnerInfo }>();
 	#seq = 0;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -193,6 +196,10 @@ class LeaseBridge {
 			offline.delete(waiting);
 			stopEmptyRetry();
 			stalls.delete(this.endpoint);
+			// The daemon recorded the owner the claim was sent with; it may have moved since.
+			if (waiting.session && waiting.session !== claim.session) {
+				this.#post({ method: "updateOwner", params: { ...claim, session: waiting.session } });
+			}
 		}
 	}
 
@@ -504,7 +511,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });
 			if (Array.isArray(result)) remote = result;
-			else if (client) failed = true;
+			else if (result === null) failed = true;
 		} catch {
 			failed = true;
 		}

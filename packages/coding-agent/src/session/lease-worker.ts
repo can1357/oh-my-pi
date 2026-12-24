@@ -101,7 +101,9 @@ function listen(): Promise<DaemonClient | undefined> {
 async function call(request: LeaseRequest): Promise<boolean | boolean[] | null | undefined> {
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	const client = request.method === "claim" ? await listen() : await connect();
-	if (!client) return null;
+	// No usable daemon holds nothing, so a probe has no answer to report; `null` would read as unknown.
+	// Claims keep `null`: they stay offline until a daemon takes them.
+	if (!client) return request.method === "probe" ? undefined : null;
 	const result = await client.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
 	if (request.method === "release" || request.method === "updateOwner") return undefined;
 	if (request.method === "claim" && typeof result === "boolean") return result;
