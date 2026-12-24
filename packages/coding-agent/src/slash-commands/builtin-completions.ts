@@ -127,7 +127,7 @@ export function buildReloadArgumentCompletions(
 /**
  * /mcp subcommands whose argument is a server name, and which disabled servers they accept:
  * `disabledOnly` names found only in `userConfig.disabledServers`, `disabledConfig` configured
- * servers whose `enabled` flag is false (`unauth` clears credentials without connecting; test,
+ * servers that are off (`unauth` clears credentials without connecting; test,
  * reconnect, and reauth require an enabled server).
  */
 const MCP_SERVER_NAME_SUBCOMMANDS: Readonly<Record<string, { disabledOnly: boolean; disabledConfig: boolean }>> = {
