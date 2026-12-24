@@ -29,7 +29,7 @@ import {
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { nestedCallOrigin } from "../../tools/context";
-import { writeDestination } from "../../tools/path-utils";
+import { resolveSyscallTarget, writeDestination } from "../../tools/path-utils";
 import { type ChangedFile, earlierCalls, type JudgeFiles, type TargetFindingTool } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -253,7 +253,10 @@ function changedFilesTool(tool: AgentTool<any, any>, files: readonly ChangedFile
 		},
 		findTargets: () =>
 			Promise.all(
-				paths.map(async file => ({ path: file, file, location: file, canonical: await writeDestination(file) })),
+				files.map(async ({ path: file, moved }) => {
+					const canonical = moved ? await resolveSyscallTarget(file, false) : await writeDestination(file);
+					return { path: file, file, location: file, canonical: canonical ?? undefined };
+				}),
 			),
 		execute: async () => {
 			throw new Error(`The changes of "${tool.name}" are applied by the call that found them.`);

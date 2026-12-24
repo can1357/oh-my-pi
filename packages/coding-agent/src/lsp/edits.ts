@@ -2,10 +2,10 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, isEnotdir, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
-import type { ChangedFile } from "../tools/earlier-calls";
+import type { ChangedFile, JudgeFiles } from "../tools/earlier-calls";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
-import { ToolError } from "../tools/tool-errors";
+import { ToolError, throwIfAborted } from "../tools/tool-errors";
 import type {
 	CreateFile,
 	CreateFileOptions,
@@ -304,56 +304,83 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 }
 
 /**
+ * Has `judgeFiles` judge every file `edit` changes, and rejects when it refuses one or `signal` aborted meanwhile. Every
+ * edit a language server decides on passes here before its first write, whatever applies it.
+ */
+export async function judgeWorkspaceEdit(
+	edit: WorkspaceEdit,
+	judgeFiles: JudgeFiles | undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (judgeFiles) await judgeFiles(await workspaceEditFiles(edit));
+	throwIfAborted(signal);
+}
+
+/**
  * The files `edit` changes, creates, moves or deletes, with the text it writes to each. A directory it moves or deletes
  * counts with every file in it, a moved one at both ends, and so does a directory that a move overwrites.
  */
-export async function workspaceEditFiles(edit: WorkspaceEdit): Promise<ChangedFile[]> {
+async function workspaceEditFiles(edit: WorkspaceEdit): Promise<ChangedFile[]> {
 	const files: ChangedFile[] = Object.entries(edit.changes ?? {}).map(([uri, edits]) => ({
 		path: uriToFile(uri),
 		text: edits.map(({ newText }) => newText),
 	}));
-	const named = new Set<string>();
+	const moved = new Set<string>();
 	/** What earlier operations of the edit create or move somewhere, which the disk does not show yet. */
 	const placed = new Set<string>();
-	const contents = async (root: string) => [
-		...(await filesBelow(root)),
-		...[...placed].filter(file => file !== root && pathIsWithinLexical(root, file)),
-	];
+	const contents = async (root: string) => {
+		const below = [...placed].filter(file => file !== root && pathIsWithinLexical(root, file));
+		if (await isDirectory(root)) for await (const entry of entriesBelow(root)) below.push(entry.path);
+		return below;
+	};
 	for (const change of edit.documentChanges ?? []) {
 		if (!("kind" in change)) {
 			const text = change.edits.map(textEdit => ("newText" in textEdit ? textEdit.newText : ""));
 			files.push({ path: uriToFile(change.textDocument.uri), text });
 		} else if (change.kind === "create") {
 			const file = uriToFile(change.uri);
-			named.add(file);
+			files.push({ path: file });
 			placed.add(file);
 		} else if (change.kind === "delete") {
 			const root = uriToFile(change.uri);
-			for (const file of [root, ...(await contents(root))]) named.add(file);
+			for (const file of [root, ...(await contents(root))]) moved.add(file);
 		} else {
 			const source = uriToFile(change.oldUri);
 			const dest = uriToFile(change.newUri);
-			for (const file of [dest, ...(await contents(dest))]) named.add(file);
+			for (const file of [dest, ...(await contents(dest))]) moved.add(file);
 			for (const file of [source, ...(await contents(source))]) {
 				const target = path.join(dest, path.relative(source, file));
-				named.add(file).add(target);
+				moved.add(file).add(target);
 				placed.add(target);
 			}
 		}
 	}
-	return [...files, ...Array.from(named, file => ({ path: file }))];
+	return [...files, ...Array.from(moved, file => ({ path: file, moved: true }))];
 }
 
-/** Every file and link in the directory `root`, links not followed; none when `root` is no directory. */
-async function filesBelow(root: string): Promise<string[]> {
+/** Whether `file` is a directory itself, not a link to one; a missing one is not. */
+async function isDirectory(file: string): Promise<boolean> {
 	try {
-		if (!(await fs.lstat(root)).isDirectory()) return [];
+		return (await fs.lstat(file)).isDirectory();
 	} catch (error) {
-		if (isEnoent(error) || isEnotdir(error)) return [];
+		if (isEnoent(error) || isEnotdir(error)) return false;
 		throw error;
 	}
-	const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
-	return entries.filter(entry => !entry.isDirectory()).map(entry => path.join(entry.parentPath, entry.name));
+}
+
+/**
+ * Everything in the directory `root` and the directories below it, except those directories. A link is listed and never
+ * entered, as a move or deletion of `root` treats it; a recursive `readdir` would enter it, and fail on a cycle.
+ */
+export async function* entriesBelow(root: string): AsyncGenerator<{ path: string; isFile: boolean }> {
+	const directories = [root];
+	for (const directory of directories) {
+		for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+			const entryPath = path.join(directory, entry.name);
+			if (entry.isDirectory()) directories.push(entryPath);
+			else yield { path: entryPath, isFile: entry.isFile() };
+		}
+	}
 }
 
 /** One filesystem mutation actually performed by {@link applyWorkspaceEdit}. */
@@ -394,14 +421,13 @@ interface FileContents extends FileSnapshot {
 
 /** Contents of the regular files at or below `root`. Symlinks and what cannot be read go unjournaled. */
 async function snapshotFiles(root: string): Promise<FileContents[]> {
-	let files: string[];
+	const files: string[] = [];
 	try {
 		const stat = await fs.lstat(root);
 		if (stat.isDirectory()) {
-			const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
-			files = entries.filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
-		} else {
-			files = stat.isFile() ? [root] : [];
+			for await (const entry of entriesBelow(root)) if (entry.isFile) files.push(entry.path);
+		} else if (stat.isFile()) {
+			files.push(root);
 		}
 	} catch {
 		return [];

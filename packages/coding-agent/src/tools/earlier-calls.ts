@@ -71,6 +71,8 @@ export function findsTargets(tool: unknown): tool is TargetFindingTool {
 export interface ChangedFile {
 	path: string;
 	text?: readonly string[];
+	/** The entry itself is moved, replaced or deleted: a link then stands for itself, not for the file it leads to. */
+	moved?: boolean;
 }
 
 /** Has the rule gates judge the running call on `files`; rejects with the refusal when one refuses. */

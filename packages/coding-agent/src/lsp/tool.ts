@@ -69,6 +69,8 @@ import {
 } from "./diagnostics";
 import {
 	applyEditsThenRename,
+	entriesBelow,
+	judgeWorkspaceEdit,
 	flattenWorkspaceTextEdits,
 	type RenameReferenceEdit,
 	rangesOverlap,
@@ -184,14 +186,12 @@ async function enumerateRenamePairs(
 		add("");
 		return { pairs, workspaceProbes: [...probes.values()], exceeded: false };
 	}
-	const entries = await fs.promises.readdir(source, { recursive: true, withFileTypes: true });
-	for (const entry of entries) {
-		if (!entry.isFile()) continue;
+	for await (const entry of entriesBelow(source)) {
+		if (!entry.isFile) continue;
 		if (pairs.length >= MAX_RENAME_PAIRS) {
 			return { pairs, workspaceProbes: [...probes.values()], exceeded: true };
 		}
-		const parent = entry.parentPath ?? source;
-		add(path.relative(source, path.join(parent, entry.name)));
+		add(path.relative(source, entry.path));
 	}
 	return { pairs, workspaceProbes: [...probes.values()], exceeded: false };
 }
@@ -1193,13 +1193,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// the reference edits back so the source, destination, and every
 			// reference file are left unchanged.
 			// The gate judged the two paths the call names, not the references or what a directory holds.
-			const moved = sourceStat.isDirectory() ? pairs.flatMap(({ oldUri, newUri }) => [oldUri, newUri]) : [];
-			await judgeFiles?.([
-				...moved.map(uri => ({ path: uriToFile(uri) })),
-				...referenceEdits.map(({ filePath, edits }) => ({ path: filePath, text: edits.map(edit => edit.newText) })),
-			]);
-			// Judging takes time: a call that ended meanwhile changes nothing.
-			throwIfAborted(signal);
+			const documentChanges: WorkspaceEdit["documentChanges"] = referenceEdits.map(({ filePath, edits }) => ({
+				textDocument: { uri: fileToUri(filePath), version: null },
+				edits,
+			}));
+			if (sourceStat.isDirectory()) {
+				documentChanges.push({ kind: "rename", oldUri: fileToUri(source), newUri: fileToUri(dest) });
+			}
+			await judgeWorkspaceEdit({ documentChanges }, judgeFiles, signal);
 			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 

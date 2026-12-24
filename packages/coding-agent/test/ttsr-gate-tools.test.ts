@@ -12,8 +12,8 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
-import { shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { configCache } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { WorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -358,7 +358,7 @@ describe("a gate on the files a language server changes", () => {
 		args: Record<string, unknown>,
 		responses: FakeLspOptions["responses"],
 		fields?: Partial<Rule>,
-		{ signal, onJudged }: { signal?: AbortSignal; onJudged?: (call: GatedCall) => void } = {},
+		{ signal, onJudged }: { signal?: AbortSignal; onJudged?: (call: GatedCall) => void | Promise<void> } = {},
 	) => {
 		await serve(responses);
 		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
@@ -376,7 +376,7 @@ describe("a gate on the files a language server changes", () => {
 			toolGuard: {
 				check: async (call: GatedCall, gateSignal?: AbortSignal) => {
 					const { refusal } = await coordinator.gateToolCall(call, gateSignal);
-					onJudged?.(call);
+					await onJudged?.(call);
 					return refusal;
 				},
 			},
@@ -511,5 +511,108 @@ describe("a gate on the files a language server changes", () => {
 		await run(applyEdit(later), {});
 		expect(await textOf(later)).toBe("renamed()\n");
 		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
+	/** Sends the server `method` directly: no call runs for it. */
+	const ask = async (method: string, params: unknown = {}) =>
+		sendRequest(await getOrCreateClient(getConfig(cwd).servers.fake!, cwd), method, params);
+	const request = (query: string, params: unknown) => ({
+		action: "request",
+		file: OPEN,
+		query,
+		payload: JSON.stringify(params),
+	});
+	/** A request the server leaves open: the call, and when the server has it. */
+	const deferredCall = (changed?: WorkspaceEdit, signal?: AbortSignal) => {
+		const call = run(request("test/defer", { edit: changed }), {}, undefined, { signal });
+		call.catch(() => {});
+		const arrived = (async () => {
+			await serve({});
+			while (!((await ask("test/state")) as { deferred: boolean }).deferred) await Bun.sleep(5);
+		})();
+		return { call, arrived };
+	};
+	/** A payload names its files too: the tests below are about the check of the edit itself. */
+	const ignorePayload = () => vi.spyOn(LspTool.prototype, "openedPaths").mockReturnValue(undefined);
+
+	it("[gate-139] does not apply an edit that arrives after its call was aborted", async () => {
+		ignorePayload();
+		const controller = new AbortController();
+		const { call, arrived } = deferredCall(edit(SECRET), controller.signal);
+		await arrived;
+		controller.abort();
+		await expect(call).rejects.toThrow();
+		expect(await ask("test/sendDeferred")).toMatchObject({ result: { applied: false } });
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it("[gate-140] does not apply an edit that arrives after its call was answered", async () => {
+		ignorePayload();
+		await run(request("test/defer", { edit: edit(SECRET), answer: true }), {});
+		expect(await ask("test/sendDeferred")).toMatchObject({ result: { applied: false } });
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it("[gate-141] finishes the edits of a call that is answered before they are applied", async () => {
+		ignorePayload();
+		await run(request("test/editAndAnswer", { edit: edit(OPEN) }), {});
+		expect(await textOf(OPEN)).toBe("renamed()\n");
+		await expect(run(request("test/editAndAnswer", { edit: edit(SECRET) }), {})).rejects.toThrow(refused);
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it("[gate-142] fails every call a refused edit can belong to", async () => {
+		ignorePayload();
+		const other = deferredCall();
+		await other.arrived;
+		await expect(run(applyEdit(SECRET), {})).rejects.toThrow(refused);
+		await ask("test/answerDeferred");
+		await expect(other.call).rejects.toThrow(refused);
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it("[gate-143] lets the server answer other requests while an edit is judged", async () => {
+		ignorePayload();
+		const judging = Promise.withResolvers<void>();
+		const verdict = Promise.withResolvers<void>();
+		const onJudged = ({ args }: GatedCall) => {
+			if (!("changes" in (args as object))) return undefined;
+			judging.resolve();
+			return verdict.promise;
+		};
+		const call = run(applyEdit(OPEN), {}, undefined, { onJudged });
+		await judging.promise;
+		const echoed = await Promise.race([ask("test/echo", "echo"), Bun.sleep(1_000)]);
+		verdict.resolve();
+		await call;
+		expect(echoed).toBe("echo");
+		expect(await textOf(OPEN)).toBe("renamed()\n");
+	});
+
+	/** Both ways a directory moves: as an edit of the server, and as the call's own `rename_file`. */
+	const moves: Record<string, (fields?: Partial<Rule>) => Promise<string>> = {
+		"server edit": fields => {
+			const documentChanges = [{ kind: "rename" as const, oldUri: uri("src/open"), newUri: uri("src/moved") }];
+			return run(rename, { "textDocument/rename": { documentChanges } }, fields);
+		},
+		rename_file: fields => run({ action: "rename_file", file: "src/open", new_name: "src/moved" }, {}, fields),
+	};
+
+	it.each(Object.keys(moves))("[gate-144] moves a directory with links by %s, and enters none", async row => {
+		await fs.mkdir(path.join(cwd, "src/open/sub"));
+		await fs.symlink("..", path.join(cwd, "src/open/sub/up"));
+		await fs.symlink("../secret", path.join(cwd, "src/open/link"));
+		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, `src/open/b${EXT}`));
+		await moves[row]();
+		expect(await textOf(`src/moved/a${EXT}`)).toBe("target()\n");
+		expect((await fs.readdir(path.join(cwd, "src/moved"))).sort()).toEqual([`a${EXT}`, `b${EXT}`, "link", "sub"]);
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it.each(Object.keys(moves))("[gate-145] covers a guarded link in a directory moved by %s", async row => {
+		const guard = `src/open/guard${EXT}`;
+		await fs.symlink(`a${EXT}`, path.join(cwd, guard));
+		await expect(moves[row]({ globs: [guard] })).rejects.toThrow(refused);
+		expect(await textOf(guard)).toBe("target()\n");
 	});
 });
