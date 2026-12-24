@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can register a secret source and `tab.fillSecret` fills a credential from it into a page field, so password-manager integrations never expose the secret to the model or the shell ([#24262](https://github.com/can1357/oh-my-pi/pull/24262) by [@xiaolikt](https://github.com/xiaolikt)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
