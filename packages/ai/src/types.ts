@@ -1431,6 +1431,8 @@ export interface VideoReferenceContent {
 		height?: number;
 		sourceFps?: number;
 		hasAudio?: boolean;
+		/** File size in bytes. */
+		fileSize?: number;
 	};
 }
 

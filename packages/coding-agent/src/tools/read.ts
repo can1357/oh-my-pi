@@ -177,10 +177,9 @@ import {
 import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
-import { sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { base64Length, inlineMediaBudget, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { takesVideoReferences } from "../session/messages";
-import { base64Length, inlineMediaBudget } from "../session/provider-media";
 import {
 	isMultiRange,
 	isRawSelector,
@@ -1963,6 +1962,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							...(meta.height !== undefined ? { height: meta.height } : {}),
 							...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
 							hasAudio: meta.audioCodec !== undefined,
+							fileSize,
 						},
 					},
 				])
@@ -2578,7 +2578,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const question = imageQuestion.question;
 
 		// `https://host/clip.mp4:1:30-2:30`: a clip or frame of a recording, not lines of a page.
-		const mediaTarget = isReadableUrlPath(readPath) ? splitVideoReadTarget(readPath) : null;
+		const split = isReadableUrlPath(readPath) ? splitVideoReadTarget(readPath) : null;
+		// `https://site.mov:8443` is a host and port.
+		const mediaTarget = split && /[^/]\/[^/]/.test(split.path) ? split : null;
 		const parsedUrlTarget = mediaTarget
 			? { path: mediaTarget.path, sel: { kind: "none" as const } }
 			: parseReadUrlTarget(readPath);
@@ -2619,8 +2621,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 				if (entry.media) {
 					// A URL without a file extension, such as a signed link: the range is seconds after all.
-					const [range] = urlSel.kind === "lines" ? urlSel.ranges : [];
-					const clip = range?.endLine === undefined ? undefined : `${range.startLine}-${range.endLine}`;
+					const range = urlSel.kind === "lines" ? urlSel.ranges[0] : undefined;
+					const end = range?.endLine === range?.startLine ? "" : `-${range?.endLine ?? ""}`;
+					const clip = range && `${range.startLine}${end}`;
 					return this.#readFetchedMedia(entry, entry.media, clip, signal);
 				}
 				if (isFailedReadUrlMethod(entry.details.method) || entry.content === "") {

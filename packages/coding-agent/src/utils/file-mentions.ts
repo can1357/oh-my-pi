@@ -355,6 +355,7 @@ export async function generateFileMentionMessages(
 								...(meta.height !== undefined ? { height: meta.height } : {}),
 								...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
 								hasAudio: meta.audioCodec !== undefined,
+								fileSize: stat.size,
 							},
 						},
 					});

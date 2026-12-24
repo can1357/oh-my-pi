@@ -12,16 +12,18 @@ import type {
 	UserContentBlock,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
+import { inlineMediaBudget } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { convertMessages as convertGoogleMessages } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { inlineMediaBudget, loadProviderMedia } from "@oh-my-pi/pi-coding-agent/session/provider-media";
+import { loadProviderMedia } from "@oh-my-pi/pi-coding-agent/session/provider-media";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { findMediaBinary, probeVideo, runFfmpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
+import * as audioModule from "@oh-my-pi/pi-coding-agent/utils/audio";
 import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -86,11 +88,26 @@ describe("request media", () => {
 		expect(blocksOf(await loadProviderMedia(request(big, recent), gemini, 0, files))[0]?.type).toBe("text");
 	});
 
+	it("still sends the request when a conversion fails unexpectedly", async () => {
+		const failing = spyOn(audioModule, "transcodeToMp3").mockRejectedValue(new Error("ENOSPC"));
+		try {
+			const flac: AudioContent = { type: "audio", data: "AAAA", mimeType: "audio/ogg", sourcePath: "secret.ogg" };
+			for (let i = 0; i < 2; i++) {
+				const [sent] = blocksOf(await loadProviderMedia(request(flac), gemini, 0, files));
+				expect(sent).toEqual({ type: "text", text: "[audio omitted: it could not be converted]" });
+			}
+		} finally {
+			failing.mockRestore();
+		}
+	});
+
 	it("prices clips by length only for models that are sent them", () => {
 		const tokens = (model: Model, block: UserContentBlock) =>
 			new Tokenizer(model).countMessage({ role: "user", content: [block], timestamp: 1 });
 		expect(tokens(gemini, mp3("AAAA")) - tokens(textModel, mp3("AAAA"))).toBe(320);
 		expect(tokens(gemini, video("a.mp4")) - tokens(textModel, video("a.mp4"))).toBe(2950);
+		const oversized = { ...video("a.mp4"), metadata: { durationSeconds: 3600, fileSize: inlineMediaBudget(gemini) } };
+		expect(tokens(gemini, oversized)).toBe(tokens(textModel, oversized));
 		expect(new Tokenizer(gemini).countsAlike(textModel)).toBe(false);
 	});
 
@@ -256,6 +273,8 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 			// The download is gone; the session's copy is what the request loads.
 			expect(blocksOf(await loadProviderMedia(request(block), gemini, 0, files))[0]).toHaveProperty("data");
 		}
+		const still = await readUrl("https://example.com/a?id=1:5", "video/mp4", bytes.mp4);
+		expect(still.content[0]).toMatchObject({ text: expect.stringContaining("(frame 5)") });
 		const heard = await readUrl("https://example.com/a.m4a:2-5", "audio/mp4", bytes.m4a);
 		expect(heard.content.find(item => item.type === "audio")).toMatchObject({
 			durationSeconds: 3,

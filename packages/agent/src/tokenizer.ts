@@ -16,7 +16,12 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import {
+	base64Length,
+	inlineMediaBudget,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
@@ -69,8 +74,8 @@ function sendsAudio(model: TokenizerModel | null | undefined): boolean {
 	return Boolean(model?.input && sendsAudioInputOnWire(model as Model));
 }
 
-function sendsVideo(model: TokenizerModel | null | undefined): boolean {
-	return Boolean(model?.input && sendsVideoInputOnWire(model as Model));
+function videoBudget(model: TokenizerModel | null | undefined): number {
+	return model?.input && sendsVideoInputOnWire(model as Model) ? inlineMediaBudget(model as Model) : 0;
 }
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
@@ -389,7 +394,8 @@ export class Tokenizer {
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
 	readonly #sendsAudio: boolean;
-	readonly #sendsVideo: boolean;
+	/** Most base64 characters of video the reader is sent in one request; 0 when it takes none. */
+	readonly #videoBudget: number;
 	/** Whether the reader strips native reasoning items out of its Responses requests. */
 	readonly #filtersReasoningHistory: boolean;
 	/** Which turns the reader's encoder rebuilds a stripped reasoning item for, carrying the thinking text. */
@@ -439,7 +445,7 @@ export class Tokenizer {
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
 		this.#sendsAudio = sendsAudio(model);
-		this.#sendsVideo = sendsVideo(model);
+		this.#videoBudget = videoBudget(model);
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
@@ -595,14 +601,14 @@ export class Tokenizer {
 
 	/** Audio and video the reader is sent, priced by length; the native counter knows only text and images. */
 	#clipTokens(message: AgentMessage): number {
-		if (!(this.#sendsAudio || this.#sendsVideo) || !("content" in message) || !Array.isArray(message.content))
+		if (!(this.#sendsAudio || this.#videoBudget) || !("content" in message) || !Array.isArray(message.content))
 			return 0;
 		let tokens = 0;
 		for (const block of message.content) {
 			if (block.type === "audio" && this.#sendsAudio) {
 				const seconds = block.durationSeconds ?? (block.data.length * 3) / 4 / AUDIO_BYTES_PER_SECOND;
 				tokens += seconds * AUDIO_TOKENS_PER_SECOND;
-			} else if (block.type === "video" && this.#sendsVideo) {
+			} else if (block.type === "video" && base64Length(block.metadata?.fileSize ?? 0) < this.#videoBudget) {
 				tokens += (block.metadata?.durationSeconds ?? 0) * (VIDEO_TOKENS_PER_SECOND + AUDIO_TOKENS_PER_SECOND);
 			}
 		}
@@ -829,7 +835,7 @@ export class Tokenizer {
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
 			sendsAudio(model) === this.#sendsAudio &&
-			sendsVideo(model) === this.#sendsVideo &&
+			videoBudget(model) === this.#videoBudget &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&

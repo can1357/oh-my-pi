@@ -9,6 +9,8 @@ import type {
 	VideoReferenceContent,
 } from "../types";
 import { isUnresolvedBlobRef } from "../utils/blob-ref";
+import { reachesBudgetedHost } from "./anthropic-state";
+import { resolveInlineMediaByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 
 export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not support vision]";
 export const NON_AUDIO_PLACEHOLDER = "[audio omitted: model does not support audio]";
@@ -137,4 +139,17 @@ export function takesResponsesAudio(api: Api): boolean {
 /** Whether the transport carrying `model` sends inline video. */
 export function sendsVideoInputOnWire(model: Model<Api>): boolean {
 	return model.input.includes("video") && INLINE_MEDIA_APIS[model.api] === true;
+}
+
+/** Inline audio and video one request carries when no rule names a limit; Gemini takes 20 MiB requests. */
+const DEFAULT_MEDIA_BUDGET = 20 * 1024 * 1024;
+
+/** Most base64 characters of inline audio and video one request to `model` carries. */
+export function inlineMediaBudget(model: Model<Api>): number {
+	return resolveInlineMediaByteBudget(model, reachesBudgetedHost(model)) ?? DEFAULT_MEDIA_BUDGET;
+}
+
+/** Base64 characters `bytes` bytes encode to. */
+export function base64Length(bytes: number): number {
+	return Math.ceil(bytes / 3) * 4;
 }

@@ -1,29 +1,20 @@
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
+import { type AudioContent, type Context, type Model, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
-	type AudioContent,
-	type Context,
-	type Model,
-	reachesBudgetedHost,
-	type UserContentBlock,
-} from "@oh-my-pi/pi-ai";
-import {
+	base64Length,
+	inlineMediaBudget,
 	sendsAudioInputOnWire,
 	sendsVideoInputOnWire,
 	takesResponsesAudio,
 } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { resolveInlineMediaByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { AudioError, transcodeToMp3 } from "../utils/audio";
+import { transcodeToMp3 } from "../utils/audio";
 import { type MediaFileSession, resolveSessionMediaPath } from "../utils/media-file";
 import { isInlineVideoMime, probeVideo, writeMp4 } from "../utils/video";
 import { steppedExcess } from "./provider-image-budget";
-
-/** Inline audio and video one request carries when no rule names a limit; Gemini takes 20 MiB requests. */
-const DEFAULT_MEDIA_BUDGET = 20 * 1024 * 1024;
 
 const PORTABLE_AUDIO: Record<string, true> = {
 	"audio/wav": true,
@@ -33,20 +24,11 @@ const PORTABLE_AUDIO: Record<string, true> = {
 	"audio/mp3": true,
 };
 
-/** Most base64 characters of inline audio and video one request to `model` carries. */
-export function inlineMediaBudget(model: Model): number {
-	return resolveInlineMediaByteBudget(model, reachesBudgetedHost(model)) ?? DEFAULT_MEDIA_BUDGET;
-}
-
-export function base64Length(bytes: number): number {
-	return Math.ceil(bytes / 3) * 4;
-}
-
 // Keyed on the history block, so a recording is converted once and every request repeats the same bytes.
-const converted = new WeakMap<AudioContent, Promise<AudioContent | string>>();
+const converted = new WeakMap<AudioContent, Promise<AudioContent | undefined>>();
 
-/** `audio` as MP3, or the reason it cannot be. */
-async function convertToMp3(audio: AudioContent): Promise<AudioContent | string> {
+/** `audio` as MP3, or undefined when it cannot be converted. */
+async function convertToMp3(audio: AudioContent): Promise<AudioContent | undefined> {
 	using tmp = TempDir.createSync("@pi-audio-request-");
 	const input = tmp.join("input");
 	try {
@@ -54,9 +36,8 @@ async function convertToMp3(audio: AudioContent): Promise<AudioContent | string>
 		const bytes = await transcodeToMp3(input, undefined, undefined);
 		return { ...audio, data: bytes.toBase64(), mimeType: "audio/mpeg", format: undefined };
 	} catch (error) {
-		if (!(error instanceof AudioError)) throw error;
-		logger.warn("Could not convert audio for the model", { mimeType: audio.mimeType, error: error.message });
-		return error.message;
+		logger.warn("Could not convert audio for the model", { mimeType: audio.mimeType, error: errorMessage(error) });
+		return undefined;
 	}
 }
 
@@ -82,7 +63,9 @@ async function convertToMp4(source: string): Promise<string | undefined> {
 		await fs.rename(partial, output);
 		return output;
 	} catch (error) {
-		await fs.rm(partial, { force: true });
+		await fs.rm(partial, { force: true }).catch(() => {});
+		// Another process may have finished the same copy first.
+		if (await Bun.file(output).exists()) return output;
 		logger.warn("Could not convert video for the model", { source, error: errorMessage(error) });
 		return undefined;
 	}
@@ -135,17 +118,17 @@ export async function loadProviderMedia(
 				const load = async () => ({ ...item, mimeType, data: (await file.bytes()).toBase64() });
 				clips.push({ message, block, size: base64Length(file.size), load, omitted: item });
 			} else if (item.type === "audio" && sendsAudio && !isUnresolvedBlobRef(item.data)) {
-				let audio: AudioContent | string = item;
+				let audio: AudioContent | undefined = item;
 				if (!PORTABLE_AUDIO[item.mimeType.toLowerCase()] || item.data.length > budget) {
 					const conversion = converted.get(item) ?? convertToMp3(item);
 					converted.set(item, conversion);
 					audio = await untilAborted(signal, conversion);
 				}
-				const name = item.sourcePath ? `; source: ${path.basename(item.sourcePath)}` : "";
-				const why = typeof audio === "string" ? audio : "request size limit; read a shorter clip to hear it";
-				const omitted: UserContentBlock = { type: "text", text: `[audio omitted: ${why}${name}]` };
-				const sent = typeof audio === "string" ? omitted : audio;
-				const size = typeof audio === "string" ? 0 : audio.data.length;
+				// Runs after secrets are redacted, so the note names no file.
+				const why = audio ? "request size limit; read a shorter clip to hear it" : "it could not be converted";
+				const omitted: UserContentBlock = { type: "text", text: `[audio omitted: ${why}]` };
+				const sent = audio ?? omitted;
+				const size = audio?.data.length ?? 0;
 				clips.push({ message, block, size, load: async () => sent, omitted });
 			}
 		}
