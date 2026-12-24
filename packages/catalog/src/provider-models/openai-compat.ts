@@ -29,7 +29,7 @@ import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-mo
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
 import { SNAPSHOT_SUFFIX_PATTERN } from "../identity/metrics";
-import { costReference, resolveModelReference } from "../identity/reference";
+import { costReference, inheritReferenceInput, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
@@ -491,6 +491,7 @@ function mapWithBundledReference<TApi extends Api>(
 		api: defaults.api,
 		provider: defaults.provider,
 		baseUrl: defaults.baseUrl,
+		input: inheritReferenceInput(reference, defaults.provider),
 		contextWindow: toPositiveNumber(entry.context_length, reference.contextWindow),
 		maxTokens: toPositiveNumber(entry.max_completion_tokens, reference.maxTokens),
 	};
@@ -4272,7 +4273,9 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 					? supportsVision
 						? ["text", "image"]
 						: ["text"]
-					: (reference?.input ?? ["text"]),
+					: reference
+						? inheritReferenceInput(reference, options.provider)
+						: ["text"],
 			reasoning: typeof supportsReasoning === "boolean" ? supportsReasoning : reference?.reasoning,
 			thinking: reference?.thinking,
 			cost:
