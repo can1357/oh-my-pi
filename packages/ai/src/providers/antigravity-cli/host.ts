@@ -5,16 +5,14 @@
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import {
-	type ContentBlock,
-	type ClientSideConnection,
-	type PromptResponse,
-	RequestError,
-	type SessionConfigOption,
-	type SessionNotification,
-	type Usage as AgyUsage,
+import type {
+	ContentBlock,
+	ClientSideConnection,
+	PromptResponse,
+	SessionConfigOption,
+	SessionNotification,
+	Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
-import { ProviderHttpError } from "../../error/classes";
 import type {
 	AntigravityCliCheckpoint,
 	Context,
@@ -29,6 +27,7 @@ import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../
 import {
 	type AgyAcpProcess,
 	FINAL_NOTICE,
+	mapAgyError,
 	quotaNotice,
 	rateLimitError,
 	spawnAgyAcp,
@@ -1314,15 +1313,6 @@ export function describeToolArguments(
 	}
 	const message = `Invalid arguments for tool ${name}: ${problem}. Expected schema: ${boundedSchema}`;
 	return message.length > MAX_DIAGNOSTIC_MESSAGE ? `${message.slice(0, MAX_DIAGNOSTIC_MESSAGE)}...` : message;
-}
-
-function mapAgyError(error: unknown): Error {
-	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new ProviderHttpError("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.", 401, {
-			cause: error,
-		});
-	}
-	return error instanceof Error ? error : new Error(String(error));
 }
 
 function scheduleTimer(delayMs: number, callback: () => void): AgyTimer {
