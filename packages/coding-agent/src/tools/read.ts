@@ -11,18 +11,7 @@ import type {
 	ReadTarget,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import {
-	completeSimple,
-	type ImageContent,
-	type TextContent,
-	type UserContentBlock,
-	type VideoDataContent,
-} from "@oh-my-pi/pi-ai";
-import {
-	sendsAudioInputOnWire,
-	sendsImageInputOnWire,
-	sendsVideoInputOnWire,
-} from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
@@ -172,36 +161,25 @@ import {
 	VideoError,
 	buildVideoContactSheetPng,
 	extractVideoFramePng,
-	formatByteSize,
 	formatVideoDetails,
-	isDirectNativeVideoMime,
-	MediaSizeLimitError,
-	mediaCeilingBytesForModel,
-	parseMediaTimeRange,
+	isInlineVideoMime,
+	type MediaRange,
+	parseMediaRange,
 	parseVideoSelector,
 	probeVideo,
-	remuxVideoToMp4Buffer,
-	sliceVideoBuffer,
 	splitVideoReadTarget,
 	videoMimeForPath,
 	type VideoMetadata,
 	type VideoPng,
-	VIDEO_REENCODE_DESCRIPTION,
+	writeMp4,
 } from "../utils/video";
-import {
-	AudioError,
-	AudioSizeLimitError,
-	type AudioMetadata,
-	audioInputTargetForModel,
-	detectAudioMimeFromMetadata,
-	formatAudioDetails,
-	type PreparedAudioResult,
-	prepareAudioContent,
-	probeAudio,
-	splitAudioReadTarget,
-} from "../utils/audio";
-import { isAudioPath } from "../utils/audio-preview";
+import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
+import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
+import { sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { takesVideoReferences } from "../session/messages";
+import { base64Length, inlineMediaBudget } from "../session/provider-media";
 import {
 	isMultiRange,
 	isRawSelector,
@@ -1582,18 +1560,6 @@ function isSingleWebUrl(readPath: string): boolean {
 	}
 }
 
-/** A whole video or a clip of it, in a container every native video API takes. */
-interface NativeVideoPayload {
-	readonly buffer: Uint8Array;
-	readonly mimeType: string;
-	readonly reencoded: boolean;
-}
-
-/** Split a trailing video or audio selector (`clip.mp4:0:05-0:12`) off a read path. */
-function splitMediaReadTarget(rawPath: string): { path: string; sel: string } | null {
-	return splitVideoReadTarget(rawPath) ?? splitAudioReadTarget(rawPath);
-}
-
 /**
  * Read tool implementation.
  *
@@ -1676,18 +1642,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
-	/**
-	 * Rendered per access so the hashline guidance follows a live `edit.mode` change, and the native media line
-	 * a model switch.
-	 */
+	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
 	get description(): string {
 		const displayMode = resolveFileDisplayMode(this.session);
-		const model = this.session.getActiveModel?.();
 		return prompt.render(readDescription, {
 			IS_HL_MODE: displayMode.hashLines,
 			HAS_LINE_NUMBERS: displayMode.lineNumbers,
-			NATIVE_AUDIO: model ? sendsAudioInputOnWire(model) : false,
-			NATIVE_VIDEO: model ? sendsVideoInputOnWire(model) : false,
 		});
 	}
 	/**
@@ -1827,68 +1787,43 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * the session cwd: unique workspace suffixes still resolve it, and a genuinely
 	 * missing file then reports its path instead of a colon-mangled one.
 	 */
-	async #applyMediaSelectorFallback(
+	async #applyVideoSelectorFallback(
 		literalSplit: { path: string; sel?: string },
 		readPath: string,
 	): Promise<{ path: string; sel?: string }> {
-		const mediaSplit = splitMediaReadTarget(readPath);
-		if (!mediaSplit) return literalSplit;
+		const videoSplit = splitVideoReadTarget(readPath);
+		if (!videoSplit) return literalSplit;
 		if ((await probeLiteralPathExists(literalSplit.path, this.session.cwd)) === "exists") return literalSplit;
-		return mediaSplit;
+		return videoSplit;
 	}
 
 	/**
-	 * Kept source and contact sheet a native video block carries, so a later switch to a model without video
-	 * input falls back to the sheet (and `video_read` inspection can reopen the source). The sheet spans `range`
-	 * for a clip; a sheet that cannot be built leaves the block without one.
+	 * Read a video file as a contact-sheet preview grid (bare read) or a single
+	 * frame (`:412` frame index, `:1h5m42s`/`:90s` timestamp). Both ride the
+	 * image pipeline so model context sees real pixels plus a metadata block.
 	 */
-	async #videoDataFallback(
-		absolutePath: string,
-		meta: VideoMetadata,
-		signal: AbortSignal | undefined,
-		range?: { startSec: number; endSec: number },
-	): Promise<{ sourcePath: string; preview?: ImageContent }> {
-		const kept = await this.session.keepMediaFile?.(absolutePath, "video");
-		const sourcePath = kept?.url ?? absolutePath;
-		try {
-			const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, range);
-			return { sourcePath, preview: { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType } };
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			return { sourcePath };
-		}
-	}
-
 	async #readAudioFile(
 		absolutePath: string,
-		sel: string | undefined,
 		fileSize: number,
 		suffixResolution: { from: string; to: string } | undefined,
-		question: string | undefined,
+		range: MediaRange | undefined,
 		signal?: AbortSignal,
-		preProbedMeta?: AudioMetadata,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
 		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
-		const selector = parseMediaTimeRange(sel);
-		if (selector === null && sel !== undefined) {
-			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<start>-<end> (e.g. :10-25, :0:10-0:30) to read an audio clip, or read without a selector for the whole file.`,
-			);
-		}
+		const mimeType = audioMimeForPath(absolutePath);
 		const applySuffix = (text: string): string =>
 			suffixResolution ? prependSuffixResolutionNotice(text, suffixResolution) : text;
 		let meta: AudioMetadata;
 		try {
-			meta = preProbedMeta ?? (await probeAudio(absolutePath, signal));
+			meta = await probeAudio(absolutePath, signal);
 		} catch (error) {
 			if (error instanceof AudioError) throw new ToolError(error.message);
 			throw error;
 		}
-		const activeModel = this.session.getActiveModel?.();
-		const mimeType = detectAudioMimeFromMetadata(absolutePath, meta);
 		const detailsLine = formatAudioDetails(resolvedDisplayPath, meta, fileSize, mimeType);
-		if (!activeModel || !sendsAudioInputOnWire(activeModel)) {
+		const activeModel = this.session.getActiveModel?.();
+		const supportsAudio = activeModel?.input.includes("audio") === true;
+		if (!supportsAudio) {
 			return toolResult<ReadToolDetails>({
 				resolvedPath: absolutePath,
 				contentType: mimeType,
@@ -1899,66 +1834,49 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(absolutePath)
 				.done();
 		}
-		const target = audioInputTargetForModel(activeModel);
-		if (selector && meta.durationSec !== undefined && selector.startSec >= meta.durationSec) {
-			throw new ToolError(
-				`Audio range ':${selector.raw}' starts past end of '${resolvedDisplayPath}' (${meta.durationSec.toFixed(1)}s).`,
-			);
-		}
-		let prepared: PreparedAudioResult;
+		const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
 		try {
-			prepared = await prepareAudioContent(absolutePath, {
+			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
+				sourcePath: kept?.url ?? absolutePath,
 				meta,
 				mimeType,
-				target,
-				range: selector ?? undefined,
-				waveform: false,
+				range,
 			});
+			const clip = range ? `\nClip: ${range.start}s to ${range.end}s` : "";
+			const note = `${clip}${prepared.transcoded ? "\n(converted to MP3)" : ""}`;
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: prepared.audio.mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, prepared.audio])
+				.sourcePath(absolutePath)
+				.done();
 		} catch (error) {
-			if (error instanceof AudioSizeLimitError) {
-				throw new ToolError(
-					selector
-						? `${error.message} Select a shorter :<start>-<end> range.`
-						: `${error.message} Use ${resolvedDisplayPath}:<start>-<end> (e.g. :0-30) to read a clip.`,
-				);
-			}
 			if (error instanceof AudioError) throw new ToolError(error.message);
 			throw error;
 		}
-		// Only now: a refused recording must not leave a copy behind.
-		const kept = await this.session.keepMediaFile?.(absolutePath, "audio");
-		const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
-		const note = prepared.transcoded ? `\n(transcoded to ${audio.mimeType} for ${target.label})` : "";
-		const text = selector
-			? `Audio clip: ${resolvedDisplayPath} (${selector.raw})\n${detailsLine}\nClip payload: ${formatByteSize(Buffer.byteLength(audio.data, "base64"))} (${audio.mimeType})${note}`
-			: `${detailsLine}${note}`;
-		return toolResult<ReadToolDetails>({
-			resolvedPath: absolutePath,
-			contentType: audio.mimeType,
-			fileSize,
-			suffixResolution,
-		})
-			.content([{ type: "text", text: applySuffix(text) }, audio])
-			.sourcePath(absolutePath)
-			.done();
 	}
 
 	async #readVideoFile(
-		absolutePath: string,
+		sourceFile: string,
 		sel: string | undefined,
 		fileSize: number,
 		suffixResolution: { from: string; to: string } | undefined,
 		question: string | undefined,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		let absolutePath = sourceFile;
 		if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
-		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
-		const mimeType = videoMimeForPath(absolutePath);
+		const filePath = formatPathRelativeToCwd(sourceFile, this.session.cwd);
+		const resolvedDisplayPath = parseMediaRange(sel) ? `${filePath}:${sel}` : filePath;
+		let mimeType = videoMimeForPath(absolutePath);
 		const selector = parseVideoSelector(sel);
 		if (selector === null && sel !== undefined) {
 			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412), :<timestamp> (e.g. :1h5m42s, :90s), :<start>-<end> (e.g. :10-25), or :grid for a preview sheet.`,
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, :<start>-<end> (e.g. :90-150, :1:30-2:30) for a clip, or read without a selector for a preview grid.`,
 			);
 		}
 		const applySuffix = (text: string): string =>
@@ -1970,36 +1888,58 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (error instanceof VideoError) throw new ToolError(error.message);
 			throw error;
 		}
-		// Audio-only containers (and cover-art-only MP4/M4A): route to audio using the probe already collected.
-		if (!meta.videoCodec && meta.hasAudio) {
-			const preProbedAudio: AudioMetadata = {
-				durationSec: meta.durationSec,
-				audioCodec: meta.audioCodec,
-				sampleRate: meta.audioSampleRate,
-				channels: meta.audioChannels,
-				bitrate: undefined,
-				formatName: meta.formatName,
-			};
-			return this.#readAudioFile(absolutePath, sel, fileSize, suffixResolution, question, signal, preProbedAudio);
+		const range = selector?.kind === "range" ? selector : undefined;
+		// Audio-only WebM containers share the `.webm` extension with video.
+		if (!meta.videoCodec && meta.audioCodec && (selector === null || range)) {
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, range, signal);
 		}
 		const activeModel = this.session.getActiveModel?.();
-		const supportsVideoRead =
-			activeModel?.compat !== undefined &&
-			"supportsVideoRead" in activeModel.compat &&
-			activeModel.compat.supportsVideoRead === true;
-		if (supportsVideoRead && selector === null) {
-			const { sourcePath, preview } = await this.#videoDataFallback(absolutePath, meta, signal);
+		const inline = activeModel !== undefined && sendsVideoInputOnWire(activeModel);
+		const inlineBudget = inline ? inlineMediaBudget(activeModel) : Infinity;
+		const frame = selector?.kind === "range" ? null : selector;
+		// A clip, or a container the model cannot read, becomes an MP4 the rest of this read works on.
+		const convert =
+			range !== undefined ||
+			(inline && frame === null && !isInlineVideoMime(mimeType) && base64Length(fileSize) <= inlineBudget);
+		using tmp = convert ? TempDir.createSync("@pi-video-clip-") : undefined;
+		if (tmp) {
+			const output = tmp.join(`${path.basename(absolutePath, path.extname(absolutePath))}.mp4`);
+			try {
+				await writeMp4(absolutePath, output, meta, range, signal);
+				meta = await probeVideo(output, signal);
+			} catch (error) {
+				if (error instanceof VideoError) throw new ToolError(error.message);
+				throw error;
+			}
+			if (!meta.videoCodec)
+				throw new ToolError(`No video at :${sel}; it may be past the end of '${resolvedDisplayPath}'.`);
+			absolutePath = output;
+			mimeType = "video/mp4";
+			fileSize = Bun.file(output).size;
+		}
+		const fits = base64Length(fileSize) <= inlineBudget;
+		const sizeNote = fits
+			? ""
+			: "\nToo large to send as video: read a shorter clip with :<start>-<end> (e.g. :0-60).";
+		if (activeModel && takesVideoReferences(activeModel) && frame === null && fits) {
+			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
+			if (tmp && !kept) throw new ToolError("The converted video could not be stored in the session.");
+			const sourcePath = kept?.url ?? absolutePath;
 			// A kept copy is content-addressed; the live path is not, so key it on the file's revision.
-			const identity =
-				sourcePath !== absolutePath
-					? sourcePath
-					: `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
+			const identity = kept ? sourcePath : `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
 			const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
+			let preview: ImageContent | undefined;
+			try {
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
+				preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
+			} catch {
+				// Contact sheet is only needed as a fallback when switching to a model that takes no video.
+			}
 			const text = applySuffix(
-				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\nAttached for native video_read inspection (video_id: ${videoId}).`,
+				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\n${inline ? "Attached as video." : `Attached for native video_read inspection (video_id: ${videoId}).`}`,
 			);
 			return toolResult<ReadToolDetails>({
-				resolvedPath: absolutePath,
+				resolvedPath: sourceFile,
 				contentType: mimeType,
 				fileSize,
 				suffixResolution,
@@ -2021,126 +1961,34 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						},
 					},
 				])
-				.sourcePath(absolutePath)
+				.sourcePath(sourceFile)
 				.done();
 		}
-		const supportsImage = activeModel ? sendsImageInputOnWire(activeModel) : true;
-		const supportsVideo = activeModel ? sendsVideoInputOnWire(activeModel) : false;
-		const ceiling = mediaCeilingBytesForModel(activeModel);
-		const nativeVideoResult = async (
-			payload: NativeVideoPayload,
-			heading: string,
-			durationSec: number | undefined,
-			range?: { startSec: number; endSec: number },
-		): Promise<AgentToolResult<ReadToolDetails>> => {
-			// A clip starts at t=0 and carries no startOffsetSec/endOffsetSec: providers would slice it again.
-			const video: VideoDataContent = {
-				type: "video_data",
-				data: payload.buffer.toBase64(),
-				mimeType: payload.mimeType,
-				...(durationSec !== undefined ? { durationSeconds: durationSec } : {}),
-				...(meta.width !== undefined ? { width: meta.width } : {}),
-				...(meta.height !== undefined ? { height: meta.height } : {}),
-				hasAudio: meta.hasAudio,
-				...(await this.#videoDataFallback(absolutePath, meta, signal, range)),
-			};
-			const reencodeNote = payload.reencoded
-				? `\nNote: the ${range ? "clip" : "video"} was ${VIDEO_REENCODE_DESCRIPTION} to fit the ${formatByteSize(ceiling)} direct video limit.`
-				: "";
-			return toolResult<ReadToolDetails>({
-				resolvedPath: absolutePath,
-				contentType: payload.mimeType,
-				fileSize,
-				suffixResolution,
-			})
-				.content([{ type: "text", text: applySuffix(`${heading}${reencodeNote}`) }, video])
-				.sourcePath(absolutePath)
-				.done();
-		};
-		if (selector?.kind === "range") {
-			if (!supportsVideo) {
-				throw new ToolError(
-					`Video range slicing ':${selector.raw}' on '${resolvedDisplayPath}' requires native video input; use :<frame> (e.g. :412), :<timestamp> (e.g. :0:05), or :grid to preview frames.`,
-				);
-			}
-			if (meta.durationSec !== undefined && selector.startSec >= meta.durationSec) {
-				throw new ToolError(
-					`Video range ':${selector.raw}' starts past end of '${resolvedDisplayPath}' (${meta.durationSec.toFixed(1)}s).`,
-				);
-			}
-			let sliced: NativeVideoPayload;
-			try {
-				sliced = await sliceVideoBuffer(absolutePath, selector.startSec, selector.endSec, ceiling, signal);
-			} catch (error) {
-				if (error instanceof VideoError || error instanceof MediaSizeLimitError) throw new ToolError(error.message);
-				throw error;
-			}
-			const effectiveEnd = Math.min(selector.endSec, meta.durationSec ?? selector.endSec);
-			return nativeVideoResult(
-				sliced,
-				`Video clip: ${resolvedDisplayPath} (${selector.raw})\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\nClip payload: ${formatByteSize(sliced.buffer.length)} (${sliced.mimeType})`,
-				Math.max(0.05, effectiveEnd - selector.startSec),
-				selector,
-			);
-		}
-		let notNativeNote = "";
-		if (selector === null && supportsVideo) {
-			let payload: NativeVideoPayload | undefined;
-			let refusal = `exceeds the ${formatByteSize(ceiling)} direct video limit`;
-			if (fileSize <= ceiling) {
-				if (mimeType && isDirectNativeVideoMime(mimeType)) {
-					payload = { buffer: await Bun.file(absolutePath).bytes(), mimeType, reencoded: false };
-				} else {
-					try {
-						payload = await remuxVideoToMp4Buffer(absolutePath, ceiling, signal);
-					} catch (error) {
-						if (signal?.aborted) {
-							throw error instanceof VideoError ? new ToolError(error.message) : error;
-						}
-						refusal =
-							error instanceof MediaSizeLimitError
-								? `does not fit the ${formatByteSize(ceiling)} direct video limit even after re-encoding`
-								: `could not be remuxed to a wire-supported MP4 (${error instanceof Error ? error.message : String(error)})`;
-					}
-				}
-			}
-			if (payload) {
-				return nativeVideoResult(
-					payload,
-					`Video: ${resolvedDisplayPath}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, payload.mimeType)}`,
-					meta.durationSec,
-				);
-			}
-			notNativeNote = `\nNote: Video (${formatByteSize(fileSize)}) ${refusal}; ${supportsImage ? "returning a preview grid instead." : "returning metadata only."} Use ${resolvedDisplayPath}:<start>-<end> (e.g. :0-20) to inspect a clip with native video+audio.`;
-		}
-		if (!supportsImage) {
+		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
-				notNativeNote ||
-				`\n\nIf you want to see the video, read a frame with ` +
-					`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412).`;
+				"\n\nIf you want to see the video, read a frame with " +
+				`${filePath}:<timestamp> (e.g. :0:05) or ${filePath}:<frame> (e.g. :412).`;
 			return toolResult<ReadToolDetails>({
-				resolvedPath: absolutePath,
+				resolvedPath: sourceFile,
 				contentType: mimeType,
 				fileSize,
 				suffixResolution,
 			})
 				.text(
-					applySuffix(
-						`${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${selector ? "" : hint}`,
-					),
+					applySuffix(`${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${frame ? "" : hint}`),
 				)
-				.sourcePath(absolutePath)
+				.sourcePath(sourceFile)
 				.done();
 		}
 		let png: VideoPng;
 		let label: string;
 		try {
-			if (selector?.kind === "frame" || selector?.kind === "time") {
-				png = await extractVideoFramePng(absolutePath, selector, signal);
+			if (frame) {
+				png = await extractVideoFramePng(absolutePath, frame, signal);
 				label =
-					selector.kind === "time"
-						? `Video frame: ${resolvedDisplayPath} @ ${selector.raw}`
-						: `Video frame: ${resolvedDisplayPath} (frame ${selector.frame})`;
+					frame.kind === "time"
+						? `Video frame: ${resolvedDisplayPath} @ ${frame.raw}`
+						: `Video frame: ${resolvedDisplayPath} (frame ${frame.frame})`;
 			} else {
 				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
 				png = sheet.png;
@@ -2170,16 +2018,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			);
 		}
 		const text = applySuffix(
-			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${notNativeNote}`,
+			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : sizeNote}`,
 		);
 		return toolResult<ReadToolDetails>({
-			resolvedPath: absolutePath,
+			resolvedPath: sourceFile,
 			contentType: mimeType,
 			fileSize,
 			suffixResolution,
 		})
 			.content([{ type: "text", text }, image])
-			.sourcePath(absolutePath)
+			.sourcePath(sourceFile)
 			.done();
 	}
 
@@ -2766,13 +2614,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
 		if (internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
-			// The line parser would peel only the tail of a clock or unit range (`clip.mp4:0:05-0:12`).
-			const mediaSplit = normalizedScheme === "local" ? splitMediaReadTarget(normalizedPath) : null;
-			const peeled = mediaSplit ?? internalRouter.split(normalizedPath);
-			const parsed: ParsedSelector = selectorFreeRaw
-				? { kind: "raw" }
-				: parseSel(mediaSplit ? undefined : peeled.sel);
-			if (!mediaSplit && peeled.sel !== undefined && parsed.kind === "none") {
+			const peeled = internalRouter.split(normalizedPath);
+			const parsed: ParsedSelector = selectorFreeRaw ? { kind: "raw" } : parseSel(peeled.sel);
+			if (peeled.sel !== undefined && parsed.kind === "none") {
 				throw new ToolError(
 					`Invalid selector ':${peeled.sel}' on '${peeled.path}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
 				);
@@ -2813,10 +2657,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 				}
 			}
-			const target = await internalRouter.target(
-				mediaSplit?.path ?? normalizedPath,
-				sessionResolveContext(this.session, { signal }),
-			);
+			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
 			if (target) {
 				const url = target.url.rawHref ?? target.url.href;
 				if (target.kind === "resource") {
@@ -2841,7 +2682,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					located = {
 						url,
 						path: target.path,
-						sel: mediaSplit?.sel ?? target.sel,
+						sel: target.sel,
 						spec: target.spec,
 						jsonSelector: selector ?? undefined,
 					};
@@ -3022,13 +2863,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
 			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
-			// Video and audio selectors (`:0`, `:0:01-0:05`, `:0-1`) are no line selectors, and media files are no executables.
-			if (
-				question === undefined &&
-				!isVideoPath(literalSplit.path) &&
-				!isAudioPath(literalSplit.path) &&
-				!splitMediaReadTarget(readPath)
-			) {
+			// Video frame selectors (`:0`) are no line selectors, and a video is no executable.
+			if (question === undefined && !isVideoPath(literalSplit.path)) {
 				const binaryParsed = parseSel(literalSplit.sel);
 				if (!isRawSelector(binaryParsed)) {
 					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
@@ -3045,13 +2881,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const localTarget = pdfImageRead
 			? { path: pdfImageRead.pdfPath, sel: undefined }
-			: await this.#applyMediaSelectorFallback(literalSplit, readPath);
+			: await this.#applyVideoSelectorFallback(literalSplit, readPath);
 		const localReadPath = localTarget.path;
-		// Video and audio selectors (`:412`, `:1h5m42s`, `:10-25`, `:grid`) are not line selectors;
-		// keep them out of the line parser so they reach the media reader intact.
+		// Video frame selectors (`:412`, `:1h5m42s`, `:0:05`) are not line selectors;
+		// keep them out of the line parser so they reach the video reader intact.
 		const parsed =
-			(isVideoPath(localTarget.path) && parseVideoSelector(localTarget.sel)) ||
-			(isAudioPath(localTarget.path) && parseMediaTimeRange(localTarget.sel))
+			(isVideoPath(localTarget.path) &&
+				(localTarget.sel === undefined || parseVideoSelector(localTarget.sel) !== null)) ||
+			(isAudioPath(localTarget.path) && parseMediaRange(localTarget.sel) !== null)
 				? { kind: "none" as const }
 				: parseSel(localTarget.sel);
 
@@ -3285,7 +3122,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return this.#readVideoFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
 		}
 		if (isAudioPath(absolutePath)) {
-			return this.#readAudioFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
+			const range = parseMediaRange(localTarget.sel) ?? undefined;
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, range, signal);
 		}
 		if (parsed.kind === "image") {
 			({ content, details, sourcePath } = await this.#loadImageContent({

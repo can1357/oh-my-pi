@@ -169,7 +169,6 @@ import {
 	mapOpenAIResponsesStopReason,
 	modelSupportsVideoRead,
 	normalizeOpenAIPromptCacheKey,
-	openAIAudioWireOptions,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
 	parseAssistantMessagePhase,
@@ -196,7 +195,6 @@ import {
 	ResponsesWebSocketTransportError,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
-import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "./vision-guard";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
 	reasoning?: CodexRequestOptions["reasoningEffort"];
@@ -4813,16 +4811,14 @@ function normalizeInputMessageContent(
 		return [{ type: "input_text", text: escapeControlTokens ? escapeHarmonyControlTokens(text) : text }];
 	}
 
-	const compat = model.compat;
 	return (
 		convertResponsesInputContent(
 			content,
 			model.input.includes("image"),
-			compat.supportsImageDetailOriginal,
+			model.compat.supportsImageDetailOriginal,
 			escapeControlTokens,
-			sendsAudioInputOnWire(model),
+			model.input.includes("audio"),
 			modelSupportsVideoRead(model),
-			{ supportsVideo: sendsVideoInputOnWire(model), ...openAIAudioWireOptions(model) },
 		) ?? []
 	);
 }

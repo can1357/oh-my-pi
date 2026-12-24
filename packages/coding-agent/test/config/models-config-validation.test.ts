@@ -278,38 +278,6 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 			authStorage.close();
 		}
 	});
-
-	test("preserves explicit models.yml input on custom rows that match KDL input-modalities rules", async () => {
-		const file = path.join(TempDir.createSync("models-config-explicit-input-").path(), "models.yml");
-		fs.writeFileSync(
-			file,
-			JSON.stringify({
-				providers: {
-					"gemini-proxy": {
-						baseUrl,
-						apiKey: "sk-test",
-						api: "google-generative-ai",
-						models: [{ id: "gemini-4-neon", input: ["text"] }],
-					},
-					vllm: {
-						baseUrl,
-						apiKey: "sk-test",
-						api: "openai-completions",
-						models: [{ id: "Qwen/Qwen3-Omni-30B-A3B", input: ["text"] }],
-					},
-				},
-			}),
-		);
-		const authStorage = await AuthStorage.create(":memory:");
-		try {
-			const registry = new ModelRegistry(authStorage, file);
-			await registry.refresh("offline", { refreshCommandCredentials: true });
-			expect(registry.find("gemini-proxy", "gemini-4-neon")?.input).toEqual(["text"]);
-			expect(registry.find("vllm", "Qwen/Qwen3-Omni-30B-A3B")?.input).toEqual(["text"]);
-		} finally {
-			authStorage.close();
-		}
-	});
 });
 
 describe("models.yml values older files may carry", () => {

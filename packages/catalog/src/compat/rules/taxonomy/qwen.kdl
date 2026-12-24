@@ -6,8 +6,7 @@ class "qwen" {
     family "qwq" glob="*qwq*"
     family "coder" glob="*qwen3-coder*"
     family "next" glob="*qwen3-next*"
-    family "omni" glob="*-omni"
-    family "omni" glob="*-omni-*"
+    family "omni" glob="*qwen3-omni*"
     family "vl" glob="*qwen3-vl*"
     family "qwenlong" glob="*qwenlong*"
 

@@ -1,11 +1,4 @@
-import type { Api, AssistantMessage, AudioContent, ImageContent, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
-import {
-	honorsVideoClipOffsets,
-	NON_AUDIO_PLACEHOLDER,
-	NON_VIDEO_PLACEHOLDER,
-	sendsAudioInputOnWire,
-	sendsVideoInputOnWire,
-} from "@oh-my-pi/pi-ai/providers/vision-guard";
+import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
 import {
@@ -23,9 +16,8 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { isBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
+import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { resolveMediaTokenization, type MediaTokenization } from "@oh-my-pi/pi-catalog/compat/media-tokenization";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -71,8 +63,15 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		reasoning?: boolean;
 		requestModelId?: string;
 		input?: Model["input"];
-		transport?: Model["transport"];
 	};
+
+function sendsAudio(model: TokenizerModel | null | undefined): boolean {
+	return Boolean(model?.input && sendsAudioInputOnWire(model as Model));
+}
+
+function sendsVideo(model: TokenizerModel | null | undefined): boolean {
+	return Boolean(model?.input && sendsVideoInputOnWire(model as Model));
+}
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
 interface ModelIdentity {
@@ -226,70 +225,16 @@ function sumFragments(text: string | string[], perFragment: (t: string) => numbe
 	return Array.isArray(text) ? text.reduce((sum, t) => sum + perFragment(t), 0) : perFragment(text);
 }
 
-const UNKNOWN_REFERENCE_MEDIA_DURATION_SEC = 60;
-
 /** Whether `value`, a field of an app role read as data, is an image block a request can carry. */
 function isImageBlock(value: unknown): value is ImageContent {
 	return isRecord(value) && value.type === "image" && typeof value.data === "string";
 }
 
-function isAudioContentBlock(value: unknown): value is AudioContent {
-	return (
-		isRecord(value) && value.type === "audio" && typeof value.data === "string" && typeof value.mimeType === "string"
-	);
-}
-
-function isVideoContentBlock(value: unknown): value is VideoDataContent {
-	return (
-		isRecord(value) &&
-		value.type === "video_data" &&
-		typeof value.data === "string" &&
-		typeof value.mimeType === "string"
-	);
-}
-
-function modelHonorsVideoClipOffsets(model: TokenizerModel | null | undefined): boolean {
-	return honorsVideoClipOffsets(model?.api);
-}
-
-function positiveSeconds(value: number | undefined): number | undefined {
-	return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
-function mediaBlockDurationSec(block: AudioContent | VideoDataContent, honorsClipOffsets: boolean): number {
-	const probed = positiveSeconds(block.durationSeconds);
-	if (honorsClipOffsets && block.type === "video_data") {
-		const start = positiveSeconds(block.startOffsetSec) ?? 0;
-		const end = Math.min(positiveSeconds(block.endOffsetSec) ?? Infinity, probed ?? Infinity);
-		if (end > start && end !== Infinity) return end - start;
-	}
-	if (probed !== undefined) return probed;
-	if (block.data && !isBlobRef(block.data)) {
-		// Typical compressed rates: 128 kbps audio, 800 kbps video.
-		const bytesPerSec = block.type === "audio" ? 16_000 : 100_000;
-		return Math.max(1, (block.data.length * 3) / 4 / bytesPerSec);
-	}
-	return block.url || block.providerFile?.uri || block.providerFile?.id ? UNKNOWN_REFERENCE_MEDIA_DURATION_SEC : 0;
-}
-
-function estimateMediaBlockTokens(
-	block: AudioContent | VideoDataContent,
-	rates: MediaTokenization,
-	honorsClipOffsets: boolean,
-): number {
-	const durationSec = mediaBlockDurationSec(block, honorsClipOffsets);
-	if (block.type === "audio") return Math.ceil(durationSec * rates.audioTokensPerSec);
-	const perSec = rates.videoTokensPerSec + (block.hasAudio === false ? 0 : rates.audioTokensPerSec);
-	return Math.ceil(durationSec * perSec);
-}
-
-function modelCountsAudioOnWire(model: TokenizerModel | null | undefined): boolean {
-	return Boolean(model?.api && model.input && sendsAudioInputOnWire(model as Model));
-}
-
-function modelCountsVideoOnWire(model: TokenizerModel | null | undefined): boolean {
-	return Boolean(model?.api && model.input && sendsVideoInputOnWire(model as Model));
-}
+/** What Gemini charges for a second of audio, and of video on top of its soundtrack. */
+const AUDIO_TOKENS_PER_SECOND = 32;
+const VIDEO_TOKENS_PER_SECOND = 263;
+/** 128 kbps: prices a recording whose length nobody probed. */
+const AUDIO_BYTES_PER_SECOND = 16_000;
 
 interface NativeTokenCount {
 	tokens: number;
@@ -440,15 +385,13 @@ export class Tokenizer {
 	readonly #encoding: natives.Encoding | null;
 	readonly #frameBilling: snapcompact.FrameBilling;
 	readonly frameBillingKey: string;
-	readonly #mediaTokenization: MediaTokenization;
-	readonly #countsAudio: boolean;
-	readonly #countsVideo: boolean;
 	readonly #reasoningReader: ModelIdentity | undefined;
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
+	readonly #sendsAudio: boolean;
+	readonly #sendsVideo: boolean;
 	/** Whether the reader strips native reasoning items out of its Responses requests. */
 	readonly #filtersReasoningHistory: boolean;
-	readonly #honorsVideoClipOffsets: boolean;
 	/** Which turns the reader's encoder rebuilds a stripped reasoning item for, carrying the thinking text. */
 	readonly #rebuiltThinkingTurns: RebuiltThinkingTurns | null;
 	readonly #dropsOllamaThinking: boolean;
@@ -493,12 +436,10 @@ export class Tokenizer {
 		this.#encoding = tokenizerEncodingForModel(model);
 		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
-		this.#mediaTokenization = resolveMediaTokenization(model ?? {});
-		this.#countsAudio = modelCountsAudioOnWire(model);
-		this.#countsVideo = modelCountsVideoOnWire(model);
-		this.#honorsVideoClipOffsets = modelHonorsVideoClipOffsets(model);
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
+		this.#sendsAudio = sendsAudio(model);
+		this.#sendsVideo = sendsVideo(model);
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
@@ -652,6 +593,22 @@ export class Tokenizer {
 		return total;
 	}
 
+	/** Audio and video the reader is sent, priced by length; the native counter knows only text and images. */
+	#clipTokens(message: AgentMessage): number {
+		if (!(this.#sendsAudio || this.#sendsVideo) || !("content" in message) || !Array.isArray(message.content))
+			return 0;
+		let tokens = 0;
+		for (const block of message.content) {
+			if (block.type === "audio" && this.#sendsAudio) {
+				const seconds = block.durationSeconds ?? (block.data.length * 3) / 4 / AUDIO_BYTES_PER_SECOND;
+				tokens += seconds * AUDIO_TOKENS_PER_SECOND;
+			} else if (block.type === "video" && this.#sendsVideo) {
+				tokens += (block.metadata?.durationSeconds ?? 0) * (VIDEO_TOKENS_PER_SECOND + AUDIO_TOKENS_PER_SECOND);
+			}
+		}
+		return Math.ceil(tokens);
+	}
+
 	#measureMessage(
 		message: AgentMessage,
 		excludeEncryptedReasoning: boolean,
@@ -663,7 +620,7 @@ export class Tokenizer {
 		// request, so it costs nothing however large it is; the native counter's own
 		// execution guard covers `!!`/`$$` only.
 		if (isExcludedFromContext(message)) return 0;
-		if (message.role !== "assistant") return this.#counter.count(message) + this.#mediaBlockTokens(message);
+		if (message.role !== "assistant") return this.#counter.count(message) + this.#clipTokens(message);
 		const replayed = this.#replayedReasoningTokens(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn, replayed);
 		// Unreported reasoning prices its signature; clear thinking text so the summary is not counted twice.
@@ -680,40 +637,6 @@ export class Tokenizer {
 				: message;
 		if (payload !== "opaque") return this.#counter.count(target, plan);
 		return this.#countAssistantWithOpaqueReplay(target, plan, excludeEncryptedReasoning, latestTurn);
-	}
-
-	#priceMediaBlock(block: unknown): number {
-		if (isAudioContentBlock(block)) {
-			return this.#countsAudio
-				? estimateMediaBlockTokens(block, this.#mediaTokenization, this.#honorsVideoClipOffsets)
-				: this.countTokens(NON_AUDIO_PLACEHOLDER);
-		}
-		if (isVideoContentBlock(block)) {
-			return this.#countsVideo
-				? estimateMediaBlockTokens(block, this.#mediaTokenization, this.#honorsVideoClipOffsets)
-				: block.preview
-					? this.imageTokens(base64ImageSize(block.preview.data), block.preview.detail)
-					: this.countTokens(NON_VIDEO_PLACEHOLDER);
-		}
-		return 0;
-	}
-
-	#mediaBlockTokens(message: AgentMessage): number {
-		let total = 0;
-		if ("content" in message && Array.isArray(message.content)) {
-			for (const block of message.content) {
-				total += this.#priceMediaBlock(block);
-			}
-		}
-		const record: unknown = message;
-		if (isRecord(record) && record.role === "fileMention" && Array.isArray(record.files)) {
-			for (const file of record.files) {
-				if (!isRecord(file)) continue;
-				if ("audio" in file) total += this.#priceMediaBlock(file.audio);
-				if ("videoData" in file) total += this.#priceMediaBlock(file.videoData);
-			}
-		}
-		return total;
 	}
 
 	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */
@@ -903,15 +826,11 @@ export class Tokenizer {
 
 	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
-		const mediaTokenization = resolveMediaTokenization(model ?? {});
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
+			sendsAudio(model) === this.#sendsAudio &&
+			sendsVideo(model) === this.#sendsVideo &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
-			mediaTokenization.audioTokensPerSec === this.#mediaTokenization.audioTokensPerSec &&
-			mediaTokenization.videoTokensPerSec === this.#mediaTokenization.videoTokensPerSec &&
-			modelCountsAudioOnWire(model) === this.#countsAudio &&
-			modelCountsVideoOnWire(model) === this.#countsVideo &&
-			modelHonorsVideoClipOffsets(model) === this.#honorsVideoClipOffsets &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
 			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&

@@ -29,24 +29,17 @@ import {
 	applySessionHeader,
 	resolveOpenCodeGoCacheAffinity,
 } from "@oh-my-pi/pi-ai/providers/inference-headers";
-import type { ResponseInputContent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import {
-	convertResponsesInputMedia,
+	convertResponsesInputAudio,
+	convertResponsesInputVideoReference,
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
 	modelSupportsVideoRead,
-	openAIAudioWireOptions,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import {
-	degradeMediaBlock,
-	MEDIA_OMISSION_PLACEHOLDERS,
-	sendsAudioInputOnWire,
-	sendsVideoInputOnWire,
-} from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -699,15 +692,8 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
+	const supportsAudio = model.input.includes("audio");
 	const supportsVideoRead = modelSupportsVideoRead(model);
-	const { audioInputFormat, allowedAudioFormats } = openAIAudioWireOptions(model);
-	const support = {
-		image: true,
-		audio: sendsAudioInputOnWire(model),
-		video: sendsVideoInputOnWire(model),
-		videoRead: supportsVideoRead,
-		audioFormats: allowedAudioFormats,
-	};
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
 		? adaptComputerHistoryForCompaction(
 				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
@@ -725,17 +711,7 @@ export function buildOpenAiNativeHistory(
 	const videoReadCallIds = new Set<string>();
 	const demotedComputerCallIds = new Set<string>();
 	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
-	const pendingToolResultMedia: ResponseInputContent[] = [];
-	const flushPendingToolResultMedia = (): void => {
-		if (pendingToolResultMedia.length === 0) return;
-		input.push({
-			type: "message",
-			role: "user",
-			content: pendingToolResultMedia.splice(0) as unknown as Array<Record<string, unknown>>,
-		});
-	};
 	for (const message of transformedMessages) {
-		if (message.role !== "toolResult") flushPendingToolResultMedia();
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const rawHistoryItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
@@ -777,23 +753,39 @@ export function buildOpenAiNativeHistory(
 						contentBlocks.push({ type: "input_text", text: block.text.toWellFormed() });
 						continue;
 					}
-					const sent = degradeMediaBlock(block, support);
-					if (typeof sent === "string") {
-						contentBlocks.push({ type: "input_text", text: MEDIA_OMISSION_PLACEHOLDERS[sent] });
-					} else if (sent.type !== "image") {
-						contentBlocks.push(
-							convertResponsesInputMedia(sent, audioInputFormat) as unknown as Record<string, unknown>,
-						);
-					} else if (isUnresolvedBlobRef(sent.data) && !sent.url) {
+					if (block.type === "image") {
 						// Unresolved `blob:sha256:` refs must not become poisoned data
 						// URLs (HTTP 400 on every later turn); degrade to a placeholder.
-						contentBlocks.push({ type: "input_text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
-					} else {
+						if (isUnresolvedBlobRef(block.data) && !block.url) {
+							contentBlocks.push({
+								type: "input_text",
+								text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER,
+							});
+							continue;
+						}
 						contentBlocks.push({
 							type: "input_image",
 							detail: "auto",
-							image_url: sent.url ?? `data:${sent.mimeType};base64,${sent.data}`,
+							image_url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
 						});
+						continue;
+					}
+					if (block.type === "audio" && supportsAudio) {
+						contentBlocks.push(convertResponsesInputAudio(block) as unknown as Record<string, unknown>);
+						continue;
+					}
+					if (block.type === "video") {
+						if (supportsVideoRead) {
+							contentBlocks.push(
+								convertResponsesInputVideoReference(block) as unknown as Record<string, unknown>,
+							);
+						} else if (block.preview && !isUnresolvedBlobRef(block.preview.data)) {
+							contentBlocks.push({
+								type: "input_image",
+								detail: "auto",
+								image_url: block.preview.url ?? `data:${block.preview.mimeType};base64,${block.preview.data}`,
+							});
+						}
 					}
 				}
 			}
@@ -1000,19 +992,7 @@ export function buildOpenAiNativeHistory(
 
 		if (message.role === "toolResult") {
 			const normalized = normalizeResponsesToolCallId(message.toolCallId);
-			// Audio and video follow only a function or custom call's output; every other result is left out or text alone.
-			const carriesMedia =
-				knownCallIds.has(normalized.callId) &&
-				!demotedComputerCallIds.has(normalized.callId) &&
-				!computerCallIds.has(normalized.callId) &&
-				!videoMetadataCallIds.has(normalized.callId) &&
-				!videoReadCallIds.has(normalized.callId);
-			const { output, outputText } = encodeResponsesToolResultOutput(
-				message,
-				model,
-				supportsImageDetailOriginal,
-				carriesMedia ? pendingToolResultMedia : undefined,
-			);
+			const { output, outputText } = encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal);
 			if (demotedComputerCallIds.has(normalized.callId)) {
 				const resultItem =
 					message.providerMetadata?.type === "computer"
@@ -1097,7 +1077,7 @@ export function buildOpenAiNativeHistory(
 
 		msgIndex++;
 	}
-	flushPendingToolResultMedia();
+
 	for (let index = 0; index < input.length; index++) {
 		input[index] = stripOpenAIResponsesInternalMetadataForReplay(input[index]!);
 	}

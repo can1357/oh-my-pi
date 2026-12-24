@@ -1,8 +1,4 @@
-import {
-	blobExtensionForImageMimeType,
-	blobExtensionForMediaMimeType,
-	normalizeBlobExtension,
-} from "../utils/image-format";
+import { blobExtensionForImageMimeType, normalizeBlobExtension } from "../utils/image-format";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -380,6 +376,28 @@ export function parseBlobRef(data: string): string | null {
 	return hash;
 }
 
+const AUDIO_EXTENSION_BY_MIME: Record<string, string> = {
+	"audio/mpeg": "mp3",
+	"audio/mp3": "mp3",
+	"audio/wav": "wav",
+	"audio/wave": "wav",
+	"audio/x-wav": "wav",
+	"audio/mp4": "m4a",
+	"audio/m4a": "m4a",
+	"audio/x-m4a": "m4a",
+	"audio/ogg": "ogg",
+	"audio/webm": "webm",
+	"audio/pcm": "pcm",
+};
+
+/** Resolve a safe display-file extension from an audio MIME type. */
+export function blobExtensionForAudioMimeType(mimeType: string | undefined): string | undefined {
+	if (!mimeType) return undefined;
+	const lower = mimeType.toLowerCase().split(";")[0]?.trim();
+	if (!lower) return undefined;
+	return AUDIO_EXTENSION_BY_MIME[lower];
+}
+
 /** Identify provider transport image data URLs so persistence can externalize and restore them losslessly. */
 export function isImageDataUrl(data: string): boolean {
 	return data.startsWith("data:image/") && data.includes(";base64,");
@@ -388,11 +406,6 @@ export function isImageDataUrl(data: string): boolean {
 /** Identify provider transport audio data URLs so persistence can externalize and restore them losslessly. */
 export function isAudioDataUrl(data: string): boolean {
 	return data.startsWith("data:audio/") && data.includes(";base64,");
-}
-
-/** Identify provider transport video data URLs so persistence can externalize and restore them losslessly. */
-export function isVideoDataUrl(data: string): boolean {
-	return data.startsWith("data:video/") && data.includes(";base64,");
 }
 
 /**
@@ -411,7 +424,7 @@ export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: strin
 export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
 	if (isBlobRef(base64Data)) return base64Data;
 	return blobStore.putSync(Buffer.from(base64Data, "base64"), {
-		extension: blobExtensionForMediaMimeType(mimeType),
+		extension: blobExtensionForImageMimeType(mimeType) ?? blobExtensionForAudioMimeType(mimeType),
 	}).ref;
 }
 

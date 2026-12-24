@@ -15,7 +15,6 @@ import * as AIError from "../error";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
-	AudioContent,
 	Context,
 	ImageContent,
 	Message,
@@ -27,7 +26,6 @@ import type {
 	ToolResultMessage,
 	TSchema,
 } from "../types";
-import { audioMimeFromFormat } from "../utils/audio-mime";
 import { encryptedReasoningTraces, isEncryptedReasoningTrace } from "../utils/reasoning-source";
 import {
 	type OpenAIChatContentPart,
@@ -233,24 +231,19 @@ function stringifyContent(content: string | OpenAIChatContentPart[] | undefined)
 
 function parseUserLikeContent(
 	content: string | OpenAIChatContentPart[] | undefined,
-): string | (TextContent | ImageContent | AudioContent)[] {
+): string | (TextContent | ImageContent)[] {
 	if (content === undefined) return "";
 	if (typeof content === "string") return content;
-	const parts: (TextContent | ImageContent | AudioContent)[] = [];
+	const parts: (TextContent | ImageContent)[] = [];
 	for (const part of content) {
 		if (part.type === "text") {
 			parts.push({ type: "text", text: part.text });
 			continue;
 		}
-		if (part.type === "input_audio") {
-			const { data, format } = part.input_audio;
-			parts.push({ type: "audio", data, mimeType: audioMimeFromFormat(format) });
-			continue;
-		}
 		if (part.type !== "image_url") continue;
-		// file / refusal / unknown-type parts are accepted by the schema for
-		// forward-compat but dropped here — pi-ai's canonical user content has no
-		// file or refusal block.
+		// input_audio / file / refusal / unknown-type parts are accepted by the
+		// schema for forward-compat but dropped here — pi-ai's canonical user
+		// content only models text and image today.
 		const url = typeof part.image_url === "string" ? part.image_url : part.image_url.url;
 		const decoded = decodeDataUri(url);
 		if (decoded) {

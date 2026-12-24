@@ -1,8 +1,8 @@
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
 import { inheritReferenceInput } from "../identity/reference";
 import type { ModelManagerOptions } from "../model-manager";
-import type { Api, FetchImpl, InputModality, ModelSpec } from "../types";
-import { discoveryFetch, isRecord } from "../utils";
+import type { Api, FetchImpl, ModelSpec } from "../types";
+import { discoveryFetch } from "../utils";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
 
 export interface OllamaCloudModelManagerConfig {
@@ -132,24 +132,6 @@ async function fetchShowMetadata(
 	return (await response.json()) as OllamaShowResponse;
 }
 
-/**
- * Map Ollama `/api/show` capabilities (array or record) onto canonical input modalities.
- * `audio`/`video` capabilities are ignored: `/api/chat` carries only `images`, so advertising
- * them would route media to a transport that silently drops it.
- */
-export function ollamaInputModalitiesFromCapabilities(capabilities: unknown): InputModality[] | undefined {
-	if (Array.isArray(capabilities)) {
-		const vision = capabilities.some(
-			item => typeof item === "string" && ["vision", "image"].includes(item.toLowerCase()),
-		);
-		return vision ? ["text", "image"] : ["text"];
-	}
-	if (isRecord(capabilities)) {
-		return capabilities.vision === true || capabilities.image === true ? ["text", "image"] : ["text"];
-	}
-	return undefined;
-}
-
 export function ollamaCloudModelManagerOptions(
 	config?: OllamaCloudModelManagerConfig,
 ): ModelManagerOptions<"ollama-chat" | "ollama-systemone"> {
@@ -212,9 +194,13 @@ export function ollamaCloudModelManagerOptions(
 					// down to `high` (#8334 regression). Models whose ladder the rules
 					// do not know still fall back to the generic four-tier default.
 					const thinking = capabilities ? undefined : reference?.thinking;
-					const input: InputModality[] =
-						ollamaInputModalitiesFromCapabilities(capabilities) ??
-						(reference ? inheritReferenceInput(reference, "ollama-cloud") : ["text"]);
+					const input = capabilities
+						? capabilities.includes("vision")
+							? (["text", "image"] as Array<"text" | "image">)
+							: (["text"] as Array<"text">)
+						: reference
+							? inheritReferenceInput(reference, "ollama-cloud")
+							: ["text" as const];
 					const resolvedName = entry.name && entry.name !== id ? entry.name : (reference?.name ?? id);
 					const row = {
 						id,

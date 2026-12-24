@@ -53,12 +53,7 @@ const GIST_ID_RE = /^[0-9a-f]{20,64}$/;
 const TEXT_CAPS = [32_768, 8_192, 2_048, 512];
 /** 1×1 transparent GIF; stands in for stripped data-URL images so <img> tags stay valid. */
 const BLANK_IMAGE_DATA_URL = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
-/** Text standing in for a stripped payload, by content block type. */
-const OMITTED_MEDIA_TEXT: Partial<Record<string, string>> = {
-	image: "[image omitted from share]",
-	audio: "[audio omitted from share]",
-	video_data: "[video omitted from share]",
-};
+const IMAGE_OMITTED_TEXT = "[image omitted from share]";
 
 export type ShareStore = "blob" | "gist";
 
@@ -559,7 +554,7 @@ export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: num
 
 	// Work on a deep copy; the caller may re-fit the original at another budget.
 	const working = structuredClone(data);
-	stripMediaPayloads(working);
+	stripImagePayloads(working);
 	sealed = await sealSessionData(key, working);
 	if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
 
@@ -591,19 +586,16 @@ async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8
 	return out;
 }
 
-/** Replace inline media payloads (image/audio/video blocks + data: URLs) with tiny placeholders, in place. */
-function stripMediaPayloads(value: unknown): void {
+/** Replace inline image payloads (image blocks + data: URLs) with tiny placeholders, in place. */
+function stripImagePayloads(value: unknown): void {
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			const item: unknown = value[i];
-			if (isRecord(item) && typeof item.data === "string" && item.data.length > 1024) {
-				const text = typeof item.type === "string" ? OMITTED_MEDIA_TEXT[item.type] : undefined;
-				if (text !== undefined) {
-					value[i] = { type: "text", text };
-					continue;
-				}
+			if (isRecord(item) && item.type === "image" && typeof item.data === "string" && item.data.length > 1024) {
+				value[i] = { type: "text", text: IMAGE_OMITTED_TEXT };
+				continue;
 			}
-			stripMediaPayloads(item);
+			stripImagePayloads(item);
 		}
 		return;
 	}
@@ -614,7 +606,7 @@ function stripMediaPayloads(value: unknown): void {
 			if (v.length > 1024 && v.startsWith("data:")) value[k] = BLANK_IMAGE_DATA_URL;
 			continue;
 		}
-		stripMediaPayloads(v);
+		stripImagePayloads(v);
 	}
 }
 

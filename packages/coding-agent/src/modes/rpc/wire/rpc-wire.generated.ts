@@ -46,26 +46,6 @@ export interface AudioContent {
 	sampleRate?: number;
 	durationSeconds?: number;
 	sourcePath?: string;
-	url?: string;
-	providerFile?: Record<string, unknown>;
-}
-
-/** Inline, remote-URL, or provider-uploaded video input block. */
-export interface VideoDataContent {
-	type: "video_data";
-	/** Base64-encoded video bytes, or empty when supplied via remote URL or `providerFile`. */
-	data: string;
-	mimeType: string;
-	durationSeconds?: number;
-	width?: number;
-	height?: number;
-	fps?: number;
-	hasAudio?: boolean;
-	startOffsetSec?: number;
-	endOffsetSec?: number;
-	sourcePath?: string;
-	url?: string;
-	providerFile?: Record<string, unknown>;
 }
 
 export interface ToolCall {
@@ -92,7 +72,7 @@ export interface AnthropicServerToolContent {
 	block: Record<string, unknown>;
 }
 
-export type UserContent = TextContent | ImageContent | AudioContent | VideoDataContent;
+export type UserContent = TextContent | ImageContent | AudioContent;
 
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];

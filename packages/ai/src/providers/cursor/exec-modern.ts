@@ -66,7 +66,6 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import type { ToolResultMessage } from "../../types";
-import { describeContentAsText } from "../vision-guard";
 
 /**
  * The pure arg translation lives in `../cursor-pi-args` so the legacy pi shim
@@ -93,7 +92,7 @@ export {
 
 /** Flatten a tool result's content into the single `output` string the Pi frames carry. */
 export function piOutputText(toolResult: ToolResultMessage): string {
-	return describeContentAsText(toolResult.content);
+	return toolResult.content.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`)).join("\n");
 }
 
 /**

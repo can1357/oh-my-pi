@@ -256,9 +256,6 @@ class "gemini" {
 		// Replaces the Gemini 3+ mandatory-reasoning fallback.
 		thinking-requires-effort #true
 	}
-	revision ">=4" {
-		multimodal-function-response-media #true
-	}
 	// Gemini 3+ takes `thinkingLevel` on the native Google transports; Gemini 4
 	// rejects `thinkingBudget` outright (400 "Use thinking level instead").
 	on-api "google-generative-ai" "google-vertex" {

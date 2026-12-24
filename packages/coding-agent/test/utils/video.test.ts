@@ -1,6 +1,6 @@
 /**
- * Video selectors: bare integers are frame indices, timestamp shapes are seek positions,
- * `start-end` spans are time ranges, and `grid` selects contact sheets.
+ * Video selectors: bare integers are frame indices, timestamp shapes are seek positions. The read
+ * tool, @mentions and composer paste share this contract — a bare `:90` stays a frame, never 90s.
  */
 import { describe, expect, it } from "bun:test";
 import { parseVideoSelector, parseVideoTimestamp, splitVideoReadTarget } from "@oh-my-pi/pi-coding-agent/utils/video";
@@ -17,9 +17,10 @@ describe("video selectors", () => {
 		["1:02:03", { kind: "time", seconds: 3723, raw: "1:02:03" }],
 		// Fractional seconds are a seek position, not a frame.
 		["42.5", { kind: "time", seconds: 42.5, raw: "42.5" }],
-		["50-200", { kind: "range", startSec: 50, endSec: 200, raw: "50-200" }],
-		["grid", { kind: "grid" }],
+		// Other line selectors stay text selector errors.
+		["50-200", { kind: "range", start: 50, end: 200 }],
 		["200-50", null],
+		["raw", null],
 		["img", null],
 		[undefined, null],
 	] as const)("parses selector %p", (selector, parsed) => {
@@ -39,7 +40,8 @@ describe("video selectors", () => {
 		["clip.mp4:412", { path: "clip.mp4", sel: "412" }],
 		["notes.txt:12", null],
 		["clip.mp4:50-200", { path: "clip.mp4", sel: "50-200" }],
-		["clip.mp4:200-50", null],
+		["talk.mp3:1:30-2:30", { path: "talk.mp3", sel: "1:30-2:30" }],
+		["talk.mp3:90s", null],
 		["clip.mp4", null],
 	])("splits read target %p", (target, split) => {
 		expect(splitVideoReadTarget(target)).toEqual(split);

@@ -4,10 +4,9 @@
 // its own `<rules>` entry lost omp's system prompt from the second turn on.
 import { describe, expect, it } from "bun:test";
 import { buildGrpcRequest } from "@oh-my-pi/pi-ai/providers/cursor";
-import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import type { AssistantMessage, Context, Message, Model, UserContentBlock } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai/types";
 import * as proto from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
-import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { modelFixture } from "./helpers/uai9";
 
 const model: Model<"cursor-agent"> = modelFixture({
@@ -108,23 +107,5 @@ describe("cursor system prompt on history-bearing roots", () => {
 		expect(rebuilt.conversationState.summaryArchive).toBeUndefined();
 		expect(rebuilt.conversationState.summaryArchives).toEqual([]);
 		expect(rebuilt.conversationState.selfSummaryCount).toBe(0);
-	});
-
-	const audio: UserContentBlock = { type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" };
-	const video: UserContentBlock = { type: "video_data", data: "VklERU8=", mimeType: "video/mp4" };
-	it.each<[string, UserContentBlock[], string]>([
-		["video alone", [video], NON_VIDEO_PLACEHOLDER],
-		["text and audio", [{ type: "text", text: "Listen" }, audio], `Listen\n${NON_AUDIO_PLACEHOLDER}`],
-	])("sends a prompt of %s as a user message naming what was omitted", async (_name, content, text) => {
-		const { requestBytes } = await buildGrpcRequest(
-			model,
-			{ messages: [{ role: "user", content, timestamp: 1 }] },
-			undefined,
-			{ conversationId: `media-${crypto.randomUUID()}`, blobStore: new Map() },
-		);
-		expect(fromBinary(proto.AgentClientMessageSchema, requestBytes).message).toMatchObject({
-			case: "runRequest",
-			value: { action: { action: { case: "userMessageAction", value: { userMessage: { text } } } } },
-		});
 	});
 });

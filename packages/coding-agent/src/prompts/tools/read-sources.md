@@ -14,9 +14,7 @@
   - Line ranges apply after the view (bin:main:10-40); bin:@x86_64:main analyzes a chosen universal slice.
   - For edits and Python scripting, use eval's `dsm` namespace → help://eval/dsm.
 {% endif %}
-- Audio/Video requires ffmpeg/ffprobe:
-  - Video: bare native video on video-capable models (or preview grid+metadata otherwise); :start-end time clip, :grid preview sheet, :412 frame, :1h5m42s/:90s/:01:23 time.
-  - Audio: bare native audio on audio-capable models (or metadata otherwise); :start-end time clip (e.g. :10-25, :0:10-0:30).
+- Audio/video requires ffmpeg/ffprobe: bare sends it to models that take it, else metadata, plus a preview grid for video; :90-150/:1:30-2:30 clip, use for long files. Video also :412 frame, :1h5m42s/:90s/:01:23 time.
 - SVG/SVGZ default text; :img rasterizes an SVG/SVGZ into an image, :raw original.
   - Raster images (PNG, JPEG) need no selector; :img rejects them.
 - Merge conflicts: :conflicts lists one line per unresolved merge block.

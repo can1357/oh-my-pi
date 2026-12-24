@@ -8,58 +8,11 @@
  * anything timestamp-shaped is a seek position.
  */
 import * as path from "node:path";
-import { type Model, reachesBudgetedHost, type TextContent } from "@oh-my-pi/pi-ai";
-import { resolveAudioInputRule } from "@oh-my-pi/pi-catalog/compat/audio-input";
-import { resolveInlineMediaByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { isVideoPath } from "./video-preview";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { $which } from "@oh-my-pi/pi-utils/which";
-
-const DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES = 20 * 1024 * 1024;
-
-export const DIRECT_NATIVE_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
-
-/** True when `mimeType` is directly accepted as an inline native video container without MP4 remuxing. */
-export function isDirectNativeVideoMime(mimeType: string | undefined): boolean {
-	return mimeType !== undefined && DIRECT_NATIVE_VIDEO_MIMES.has(mimeType);
-}
-
-/** Inline audio and video limits, in base64 characters. */
-export interface InlineMediaBudget {
-	readonly perClipChars: number;
-	/**
-	 * What one request may carry in all. Never less than the longest recording the API takes: trimming that one
-	 * would only have the model read it, and lose it, again.
-	 */
-	readonly perRequestChars: number;
-}
-
-/** The inline media budget of `model`'s host, or the default for a host without a rule. */
-export function inlineMediaBudgetForModel(model?: Model): InlineMediaBudget {
-	const perClipChars =
-		(model && resolveInlineMediaByteBudget(model, reachesBudgetedHost(model))) ??
-		DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES;
-	const perRecording = model && resolveAudioInputRule(model)?.maxEncodedBytes;
-	return { perClipChars, perRequestChars: Math.max(perClipChars, perRecording ?? 0) };
-}
-
-/**
- * Replaces inline audio or video dropped to fit the request, saying how to send it again. It does not name the file:
- * requests are trimmed after secrets are redacted, and the tool result or attachment notice beside it already names it.
- */
-export function omittedInlineMedia(kind: "audio" | "video"): TextContent {
-	return {
-		type: "text",
-		text: `[${kind} omitted: older inline media was dropped to fit the request size limit; read the file again to resend it]`,
-	};
-}
-
-/** Maximum raw media payload size accepted for `model` before base64 encoding exceeds the inline wire budget. */
-export function mediaCeilingBytesForModel(model?: Model): number {
-	return Math.floor((inlineMediaBudgetForModel(model).perClipChars * 3) / 4);
-}
 
 const VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".mp4": "video/mp4",
@@ -76,48 +29,32 @@ export function videoMimeForPath(filePath: string): string | undefined {
 	return VIDEO_MIME_BY_EXT[path.extname(filePath).toLowerCase()];
 }
 
-/** Frame (`clip.mp4:412`), timestamp (`clip.mp4:1h5m42s`), range (`clip.mp4:10-25`), or grid (`clip.mp4:grid`) subread selector. */
+/** Frame (`clip.mp4:412`) or timestamp (`clip.mp4:1h5m42s`) subread selector. */
 export type VideoSelector =
 	| { kind: "frame"; frame: number }
 	| { kind: "time"; seconds: number; raw: string }
-	| { kind: "range"; startSec: number; endSec: number; raw: string }
-	| { kind: "grid" };
+	| ({ kind: "range" } & MediaRange);
+
+/** Part of a recording or video, in seconds. */
+export interface MediaRange {
+	start: number;
+	end: number;
+}
 
 const FRAME_SELECTOR_RE = /^(?:f|frame)?(\d+)$/i;
 const COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
 const UNIT_TIMESTAMP_RE = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i;
 const BARE_SECONDS_RE = /^\d+\.\d+$/;
-const WHOLE_SECONDS_RE = /^\d+$/;
-
-/** Parse one end of a time range: a timestamp, or a bare integer, which here counts seconds. */
-function parseRangeBound(value: string): number | null {
-	return WHOLE_SECONDS_RE.test(value) ? Number.parseInt(value, 10) : parseVideoTimestamp(value);
-}
-
-/** Parse a `:start-end` media time range (seconds, `MM:SS`, `HH:MM:SS`, or unit durations). */
-export function parseMediaTimeRange(sel: string | undefined): { startSec: number; endSec: number; raw: string } | null {
-	if (!sel) return null;
-	const trimmed = sel.trim();
-	const dashIndex = trimmed.indexOf("-");
-	if (dashIndex <= 0 || dashIndex >= trimmed.length - 1) return null;
-	const startSec = parseRangeBound(trimmed.slice(0, dashIndex).trim());
-	const endSec = parseRangeBound(trimmed.slice(dashIndex + 1).trim());
-	if (startSec === null || endSec === null || endSec <= startSec) return null;
-	return { startSec, endSec, raw: trimmed };
-}
 
 /**
- * Parse a read-selector suffix for a video path. `:grid` forces contact-sheet
- * frames; `:start-end` selects a time clip range; bare integers are frame
- * indices; timestamps are seek positions.
+ * Parse a read-selector suffix for a video path. Bare integers are frame
+ * indices; colon/unit timestamps and fractional seconds are seek positions.
+ * Returns null when the suffix is not video-selector-shaped.
  */
 export function parseVideoSelector(sel: string | undefined): VideoSelector | null {
 	if (sel === undefined || sel.length === 0) return null;
 	const trimmed = sel.trim();
-	if (trimmed.toLowerCase() === "grid") {
-		return { kind: "grid" };
-	}
-	const range = parseMediaTimeRange(trimmed);
+	const range = parseMediaRange(trimmed);
 	if (range) return { kind: "range", ...range };
 	const frameMatch = FRAME_SELECTOR_RE.exec(trimmed);
 	// A bare integer is always a frame index — timestamps need a unit, a colon,
@@ -128,6 +65,19 @@ export function parseVideoSelector(sel: string | undefined): VideoSelector | nul
 	}
 	const seconds = parseVideoTimestamp(trimmed);
 	return seconds === null ? null : { kind: "time", seconds, raw: trimmed };
+}
+
+/** Parse a `start-end` clip selector (`90-150`, `1:30-2:30`, `90s-2m`); a bare number is seconds. */
+export function parseMediaRange(value: string | undefined): MediaRange | null {
+	const parts = value?.split("-");
+	if (parts?.length !== 2) return null;
+	const [start, end] = parts.map(part => (/^\d+$/.test(part) ? Number(part) : parseVideoTimestamp(part)));
+	return start != null && end != null && end > start ? { start, end } : null;
+}
+
+/** ffmpeg input options that seek to `range`. */
+export function rangeInputArgs(range: MediaRange | undefined): string[] {
+	return range ? ["-ss", String(range.start), "-t", String(range.end - range.start)] : [];
 }
 
 /** Parse a timestamp suffix into seconds, or null when not timestamp-shaped. */
@@ -156,14 +106,15 @@ export function parseVideoTimestamp(value: string): number | null {
  * Pure string split — the caller checks the base resolves to a video file so
  * real filenames containing colons keep precedence.
  */
-const VIDEO_PATH_SELECTOR_RE = /^(.*\.(?:mp4|mov|mkv|webm|m4v|avi|wmv)):(.+)$/is;
+const VIDEO_PATH_SELECTOR_RE =
+	/^(.*\.(?:mp4|mov|mkv|webm|m4v|avi|wmv|mp3|wav|m4a|aac|flac|ogg|oga|opus|aiff?|wma)):(.+)$/is;
 
 export function splitVideoReadTarget(rawPath: string): { path: string; sel: string } | null {
 	const match = VIDEO_PATH_SELECTOR_RE.exec(rawPath);
 	if (!match) return null;
 	const base = match[1]!;
 	const sel = match[2]!;
-	if (!isVideoPath(base) || parseVideoSelector(sel) === null) return null;
+	if ((isVideoPath(base) ? parseVideoSelector(sel) : parseMediaRange(sel)) === null) return null;
 	return { path: base, sel };
 }
 
@@ -172,9 +123,6 @@ export interface VideoMetadata {
 	readonly durationSec: number | undefined;
 	readonly videoCodec: string | undefined;
 	readonly audioCodec: string | undefined;
-	readonly hasAudio: boolean;
-	readonly audioSampleRate?: number;
-	readonly audioChannels?: number;
 	readonly width: number | undefined;
 	readonly height: number | undefined;
 	readonly fps: number | undefined;
@@ -183,12 +131,6 @@ export interface VideoMetadata {
 
 /** Raised when ffmpeg/ffprobe is missing or a video operation fails. Message is user-facing. */
 export class VideoError extends Error {}
-
-/**
- * Raised when a video still exceeds the size ceiling after re-encoding.
- * Not a {@link VideoError}: callers tell a size refusal (pick a shorter range) from a failed operation.
- */
-export class MediaSizeLimitError extends Error {}
 
 interface FfmpegRelease {
 	readonly major: number;
@@ -249,14 +191,21 @@ export function findMediaBinary(name: "ffmpeg" | "ffprobe"): string | undefined 
 	return $which(name) ?? $which(name, { PATH: mediaBinaryFallbackPath() }) ?? undefined;
 }
 
+/** What to tell a user who sends media without the binary `name` installed. */
+function missingMediaBinaryMessage(name: "ffmpeg" | "ffprobe"): string {
+	const install =
+		process.platform === "win32"
+			? "Run `winget install Gyan.FFmpeg`"
+			: process.platform === "darwin"
+				? "Run `brew install ffmpeg`"
+				: "Install `ffmpeg` with your package manager";
+	return `Audio and video need ${name}, which is not installed. ${install} (it includes ffmpeg and ffprobe) and try again.`;
+}
+
 /** Resolve a system media binary or throw a user-facing install hint. */
 export function requireMediaBinary(name: "ffmpeg" | "ffprobe"): string {
 	const found = findMediaBinary(name);
-	if (!found) {
-		throw new VideoError(
-			`Media operations require ${name}, which was not found on PATH. Install it (e.g. \`brew install ffmpeg\`) and retry.`,
-		);
-	}
+	if (!found) throw new VideoError(missingMediaBinaryMessage(name));
 	return found;
 }
 
@@ -267,9 +216,6 @@ interface FfprobeStream {
 	height?: number;
 	avg_frame_rate?: string;
 	r_frame_rate?: string;
-	sample_rate?: string;
-	channels?: number;
-	disposition?: { attached_pic?: number };
 }
 
 interface FfprobeFormat {
@@ -303,7 +249,7 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 			"-v",
 			"error",
 			"-show_entries",
-			"format=duration,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_rate,channels:stream_disposition=attached_pic",
+			"format=duration,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate",
 			"-of",
 			"json",
 			absolutePath,
@@ -322,19 +268,13 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 	} catch {
 		throw new VideoError(`Could not probe video '${path.basename(absolutePath)}': unexpected ffprobe output.`);
 	}
-	const video = parsed.streams?.find(
-		stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1,
-	);
+	const video = parsed.streams?.find(stream => stream.codec_type === "video");
 	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
 	const duration = parsed.format?.duration === undefined ? undefined : Number.parseFloat(parsed.format.duration);
-	const sampleRate = Number.parseInt(audio?.sample_rate ?? "", 10);
 	return {
 		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
 		videoCodec: video?.codec_name,
 		audioCodec: audio?.codec_name,
-		hasAudio: audio !== undefined,
-		audioSampleRate: sampleRate > 0 ? sampleRate : undefined,
-		audioChannels: audio?.channels || undefined,
 		width: video?.width,
 		height: video?.height,
 		fps: parseFrameRate(video?.avg_frame_rate) ?? parseFrameRate(video?.r_frame_rate),
@@ -439,6 +379,44 @@ export async function runFfmpeg(args: string[], signal?: AbortSignal): Promise<v
 	if (exitCode !== 0) throw new VideoError(`ffmpeg failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
 }
 
+/** Whether models that take inline video read this container as it is. */
+export function isInlineVideoMime(mimeType: string | undefined): boolean {
+	return mimeType === "video/mp4" || mimeType === "video/webm" || mimeType === "video/quicktime";
+}
+
+/**
+ * Write a video, or the `range` of it, to `output` as MP4. A whole H.264 or HEVC file only changes container; anything
+ * else is encoded at up to 1280 pixels wide, since copying streams can cut only at keyframes.
+ */
+export async function writeMp4(
+	absolutePath: string,
+	output: string,
+	meta: VideoMetadata,
+	range: MediaRange | undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	const copy = !range && (meta.videoCodec === "h264" || meta.videoCodec === "hevc");
+	const video = copy
+		? ["-c:v", "copy"]
+		: [
+				"-c:v",
+				"libx264",
+				"-preset",
+				"veryfast",
+				"-crf",
+				"28",
+				"-pix_fmt",
+				"yuv420p",
+				"-vf",
+				"scale='trunc(min(1280,iw)/2)*2':-2",
+			];
+	const streams = ["-map", "0:v:0", "-map", "0:a:0?", ...video, "-c:a", "aac", "-b:a", "96k", "-ac", "2"];
+	await runFfmpeg(
+		[...rangeInputArgs(range), "-i", absolutePath, ...streams, "-movflags", "+faststart", output],
+		signal,
+	);
+}
+
 /** The thumbnails that materialized (non-empty files); throws `VideoError(emptyMessage)` when none did. */
 function materializedThumbs(thumbPaths: readonly string[], emptyMessage: string): string[] {
 	const available = thumbPaths.filter(thumb => Bun.file(thumb).size > 0);
@@ -475,7 +453,7 @@ async function tileThumbs(
  */
 export async function extractVideoFramePng(
 	absolutePath: string,
-	selector: Extract<VideoSelector, { kind: "frame" | "time" }>,
+	selector: Exclude<VideoSelector, { kind: "range" }>,
 	signal?: AbortSignal,
 ): Promise<VideoPng> {
 	const tmp = await TempDir.create("omp-video-frame-");
@@ -509,131 +487,6 @@ export async function extractVideoFramePng(
 	} finally {
 		await tmp.remove().catch(() => {});
 	}
-}
-
-/** How {@link copyOrReencodeVideoToMp4} changes a video it cannot stream-copy within budget; named in model-facing notes. */
-export const VIDEO_REENCODE_DESCRIPTION = "re-encoded to H.264/AAC MP4 at most 1280 px wide";
-
-/** An MP4 payload from {@link remuxVideoToMp4Buffer} or {@link sliceVideoBuffer}. */
-export interface Mp4VideoPayload {
-	readonly buffer: Buffer;
-	readonly mimeType: "video/mp4";
-	/** True when stream copy did not fit and the video was {@link VIDEO_REENCODE_DESCRIPTION}. */
-	readonly reencoded: boolean;
-}
-
-/**
- * `-fs` stops the encoder at the byte cap but still finalizes the file, so the truncated output's
- * duration is how much of the range fits. Naming it spares the model a guess-and-retry loop.
- */
-async function fittingRangeHint(truncatedPath: string, startSec: number, signal?: AbortSignal): Promise<string> {
-	let fitted: number | undefined;
-	try {
-		fitted = (await probeVideo(truncatedPath, signal)).durationSec;
-	} catch {
-		// The hint is advisory: an unreadable truncated file still leaves the plain size error.
-		return "";
-	}
-	if (fitted === undefined) return "";
-	// 90% margin: re-encoding a different span of the same length varies in size.
-	const span = Math.floor(fitted * 0.9);
-	if (span < 1) return "";
-	return ` About ${span}s fits, e.g. :${formatClock(startSec)}-${formatClock(startSec + span)}.`;
-}
-
-function formatClock(totalSec: number): string {
-	const whole = Math.floor(totalSec);
-	const h = Math.floor(whole / 3600);
-	const m = Math.floor((whole % 3600) / 60);
-	const s = String(whole % 60).padStart(2, "0");
-	return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
-}
-
-/**
- * Copy or re-encode a whole video, or `range` of it, into an MP4 payload bounded by `maxBytes`.
- * Throws {@link MediaSizeLimitError} when even the re-encode does not fit.
- */
-async function copyOrReencodeVideoToMp4(
-	absolutePath: string,
-	maxBytes: number,
-	range: { startSec: number; endSec: number } | undefined,
-	signal: AbortSignal | undefined,
-): Promise<Mp4VideoPayload> {
-	const input = [
-		...(range ? ["-ss", String(range.startSec), "-t", String(Math.max(0.05, range.endSec - range.startSec))] : []),
-		"-i",
-		absolutePath,
-		"-sn",
-		"-dn",
-	];
-	const output = ["-fs", String(maxBytes + 1), "-movflags", "+faststart"];
-	const tmp = await TempDir.create(range ? "omp-video-slice-" : "omp-video-remux-");
-	try {
-		const copyOut = tmp.join("video-copy.mp4");
-		try {
-			await runFfmpeg([...input, "-c", "copy", ...output, copyOut], signal);
-			const copyFile = Bun.file(copyOut);
-			const copySize = copyFile.size;
-			if (copySize > 0 && copySize <= maxBytes) {
-				return { buffer: Buffer.from(await copyFile.arrayBuffer()), mimeType: "video/mp4", reencoded: false };
-			}
-		} catch (error) {
-			if (signal?.aborted) throw error;
-		}
-		const reencodeOut = tmp.join("video-reencode.mp4");
-		await runFfmpeg(
-			[
-				...input,
-				"-vf",
-				"scale='min(1280,iw)':-2",
-				"-c:v",
-				"libx264",
-				"-preset",
-				"veryfast",
-				"-crf",
-				"28",
-				"-c:a",
-				"aac",
-				...output,
-				reencodeOut,
-			],
-			signal,
-		);
-		const outFile = Bun.file(reencodeOut);
-		const outSize = outFile.size;
-		if (outSize === 0) {
-			throw new VideoError(range ? "Could not slice video range." : "Could not remux video to MP4.");
-		}
-		if (outSize > maxBytes) {
-			const hint = range ? await fittingRangeHint(reencodeOut, range.startSec, signal) : "";
-			throw new MediaSizeLimitError(
-				`${range ? "Sliced" : "Remuxed"} video (${formatByteSize(outSize)}) exceeds ${formatByteSize(maxBytes)} limit; select a shorter :start-end range.${hint}`,
-			);
-		}
-		return { buffer: Buffer.from(await outFile.arrayBuffer()), mimeType: "video/mp4", reencoded: true };
-	} finally {
-		await tmp.remove().catch(() => {});
-	}
-}
-
-/** Remux or re-encode a non-MP4/WebM/MOV video file into an MP4 payload bounded by `maxBytes`. */
-export async function remuxVideoToMp4Buffer(
-	absolutePath: string,
-	maxBytes: number,
-	signal?: AbortSignal,
-): Promise<Mp4VideoPayload> {
-	return await copyOrReencodeVideoToMp4(absolutePath, maxBytes, undefined, signal);
-}
-
-/** Extract a `[startSec, endSec]` clip bounded to `maxBytes`, re-encoding if stream-copy exceeds the budget. */
-export async function sliceVideoBuffer(
-	absolutePath: string,
-	startSec: number,
-	endSec: number,
-	maxBytes: number,
-	signal?: AbortSignal,
-): Promise<Mp4VideoPayload> {
-	return await copyOrReencodeVideoToMp4(absolutePath, maxBytes, { startSec, endSec }, signal);
 }
 
 /** ffmpeg `-q:v` JPEG qualities for HEIF stills: near-lossless, then a pass under half that size. */
@@ -690,29 +543,25 @@ const CONTACT_SHEET_COLS = 3;
 const CONTACT_SHEET_THUMB_WIDTH = 320;
 
 /**
- * Build a contact-sheet preview: evenly spaced frames across the duration
- * (or across `range`, for a clip), tiled into one PNG. Input seeks keep each
- * extraction cheap even on long files; the tile pass only ever sees
- * thumbnail-sized inputs.
+ * Build a contact-sheet preview: evenly spaced frames across the duration,
+ * tiled into one PNG. Input seeks keep each extraction cheap even on long
+ * files; the tile pass only ever sees thumbnail-sized inputs.
  */
 export async function buildVideoContactSheetPng(
 	absolutePath: string,
 	meta: VideoMetadata,
 	signal?: AbortSignal,
-	range?: { startSec: number; endSec: number },
 ): Promise<ContactSheet> {
 	const thumbs = CONTACT_SHEET_THUMBS;
 	const cols = CONTACT_SHEET_COLS;
 	const rows = Math.ceil(thumbs / cols);
 	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
-		const start = range?.startSec ?? 0;
-		const end = range ? Math.min(range.endSec, meta.durationSec ?? range.endSec) : meta.durationSec;
-		const duration = end === undefined ? undefined : end - start;
+		const duration = meta.durationSec;
 		const times: number[] =
 			duration !== undefined && duration > 0
-				? Array.from({ length: thumbs }, (_, i) => start + (duration * (i + 0.5)) / thumbs)
-				: Array.from({ length: thumbs }, (_, i) => start + i);
+				? Array.from({ length: thumbs }, (_, i) => (duration * (i + 0.5)) / thumbs)
+				: Array.from({ length: thumbs }, (_, i) => i);
 		const thumbPaths = times.map((_, i) => tmp.join(`thumb-${i}.png`));
 		await Promise.all(
 			times.map((time, i) =>

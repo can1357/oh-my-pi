@@ -4,15 +4,14 @@
 
 ### Added
 
-- `models.yml` models can declare `video` input, and the new `openaiAudioFormats`, `openaiAudioInputFormat`, `openaiVideoInputFormat`, `useAudioInVideo`, `supportsResponsesAudioInput` and `supportsResponsesVideoInput` compat keys configure how hosts receive audio and video ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
-- `read` sends video, and audio to Gemini, OpenRouter and OpenAI-compatible hosts, natively to models that accept it; `path:start-end` reads a clip, and audio is converted to a format the model accepts ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
-- Inline audio and video that would push a request past the provider's limit is dropped oldest first, with a note telling the model how to read it again ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
-- Google AI Ultra takes up to 90 MiB of inline audio and video per request, and M4A and WebM audio without conversion ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
-- `read` reports the exact length of raw `.aac` files, so ranges near their end work ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `read` and pasted videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- The oldest audio and video is left out when a request would exceed the provider's size limit ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `models.yml` models can declare `video` input ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
 ### Changed
 
-- A custom model's explicit `input` list in `models.yml` now wins over the catalog's built-in modality rules for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 
 ## [19.8.14] - 2026-12-24
 

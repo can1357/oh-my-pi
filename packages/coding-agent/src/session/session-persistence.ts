@@ -9,7 +9,6 @@ import {
 	isAudioDataUrl,
 	isBlobRef,
 	isImageDataUrl,
-	isVideoDataUrl,
 } from "./blob-store";
 import type { FileEntry } from "./session-entries";
 import { SHAKE_DELTA_TYPE } from "./compaction/types";
@@ -67,27 +66,12 @@ function isAudioBlock(value: unknown): value is { type: "audio"; data: string; m
 	);
 }
 
-function isVideoDataBlock(value: unknown): value is { type: "video_data"; data: string; mimeType?: string } {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"type" in value &&
-		(value as { type?: string }).type === "video_data" &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string"
-	);
-}
-
 function isImageMimeType(value: unknown): value is string {
 	return typeof value === "string" && value.toLowerCase().startsWith("image/");
 }
 
 function isAudioMimeType(value: unknown): value is string {
 	return typeof value === "string" && value.toLowerCase().startsWith("audio/");
-}
-
-function isVideoMimeType(value: unknown): value is string {
-	return typeof value === "string" && value.toLowerCase().startsWith("video/");
 }
 
 export function isImageDataPayload(value: unknown): value is { data: string; mimeType?: string } {
@@ -98,11 +82,9 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
 		typeof (value as { data?: string }).data === "string" &&
 		(isImageBlock(value) ||
 			isAudioBlock(value) ||
-			isVideoDataBlock(value) ||
 			("mimeType" in value &&
 				(isImageMimeType((value as { mimeType?: unknown }).mimeType) ||
-					isAudioMimeType((value as { mimeType?: unknown }).mimeType) ||
-					isVideoMimeType((value as { mimeType?: unknown }).mimeType))))
+					isAudioMimeType((value as { mimeType?: unknown }).mimeType))))
 	);
 }
 
@@ -120,10 +102,8 @@ export function isExternalizableImagePosition(
 ): value is { data: string; mimeType?: string } {
 	if (!isImageDataPayload(value)) return false;
 	return (
-		(key === TEXT_CONTENT_KEY && (isImageBlock(value) || isAudioBlock(value) || isVideoDataBlock(value))) ||
+		(key === TEXT_CONTENT_KEY && (isImageBlock(value) || isAudioBlock(value))) ||
 		(key === "preview" && isImageBlock(value)) ||
-		(key === "image" && isImageBlock(value)) ||
-		(key === "audio" && isAudioBlock(value)) ||
 		key === "images" ||
 		key === "audios" ||
 		key === SNAPCOMPACT_FRAMES_KEY
@@ -349,12 +329,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		return { ...obj, result: externalizeImagePayloadSync(blobStore, obj, obj.result, undefined) };
 	}
 	if (shouldExternalizeImagePayload(obj, key)) {
-		return {
-			...obj,
-			data: externalizeImagePayloadSync(blobStore, obj, obj.data, obj.mimeType),
-			// A video's contact sheet is an image payload of its own.
-			...("preview" in obj ? { preview: truncateForPersistence(obj.preview, blobStore, "preview") } : {}),
-		};
+		return { ...obj, data: externalizeImagePayloadSync(blobStore, obj, obj.data, obj.mimeType) };
 	}
 	// Signed content is bound to its exact bytes: a truncated `thinking`/`text`/
 	// `arguments` no longer matches its signature and a truncated
@@ -406,11 +381,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	}
 
 	if (typeof obj === "string") {
-		if (
-			(key === "image_url" && isImageDataUrl(obj)) ||
-			(key === "audio_url" && isAudioDataUrl(obj)) ||
-			(key === "video_url" && isVideoDataUrl(obj))
-		) {
+		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
@@ -502,12 +473,7 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 			key !== "textSignature"
 		)
 			return true;
-		if (
-			(key === "image_url" && isImageDataUrl(obj)) ||
-			(key === "audio_url" && isAudioDataUrl(obj)) ||
-			(key === "video_url" && isVideoDataUrl(obj))
-		)
-			return true;
+		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) return true;
 		return false;
 	}
 	if (Array.isArray(obj)) {

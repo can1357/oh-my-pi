@@ -80,25 +80,10 @@ export interface ChatCompletionContentPartInputAudioInputAudio {
 	format: "wav" | "mp3";
 }
 
-/** Audio part for Qwen / vLLM hosts (`openai-audio-input-format`). */
-export interface ChatCompletionContentPartAudioUrl {
-	audio_url: { url: string };
-	type: "audio_url";
-	prompt_cache_breakpoint?: { mode: "explicit" };
-}
-
-/** Video part for vLLM / SGLang / Qwen Omni servers. */
+/** Inline video as the hosts that take it over Chat Completions expect it; not part of OpenAI's own API. */
 export interface ChatCompletionContentPartVideoUrl {
 	video_url: { url: string };
 	type: "video_url";
-	prompt_cache_breakpoint?: { mode: "explicit" };
-}
-
-/** Raw base64 or URL video part for llama.cpp `llama-server`. */
-export interface ChatCompletionContentPartInputVideo {
-	input_video: { data?: string; url?: string; format?: string };
-	type: "input_video";
-	prompt_cache_breakpoint?: { mode: "explicit" };
 }
 
 export interface ChatCompletionContentPartFile {
@@ -123,9 +108,7 @@ export type ChatCompletionContentPart =
 	| ChatCompletionContentPartText
 	| ChatCompletionContentPartImage
 	| ChatCompletionContentPartInputAudio
-	| ChatCompletionContentPartAudioUrl
 	| ChatCompletionContentPartVideoUrl
-	| ChatCompletionContentPartInputVideo
 	| ChatCompletionContentPartFile;
 
 export interface ChatCompletionMessageFunctionToolCall {

@@ -136,12 +136,6 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsSteering?": "boolean",
 		"uncachedInstructions?": "boolean",
 		"stripImageInput?": "boolean",
-		"openaiAudioInputFormat?": '"input-audio" | "audio-url"',
-		"openaiAudioFormats?": "string[]",
-		"openaiVideoInputFormat?": '"video-url" | "input-video-raw"',
-		"useAudioInVideo?": "boolean",
-		"supportsResponsesAudioInput?": "boolean",
-		"supportsResponsesVideoInput?": "boolean",
 		"neutralizeDeepseekSpecialTokens?": "boolean",
 		// anthropic-messages compat flags (same `compat` slot, per-api interpretation)
 		"supportsContextManagement?": "boolean",

@@ -188,7 +188,7 @@ export class MockModel implements Model<MockApi> {
 	readonly provider: string;
 	readonly baseUrl: string;
 	readonly reasoning: boolean;
-	readonly input: Model["input"] = ["text"];
+	readonly input: ("text" | "image")[] = ["text"];
 	readonly cost: Model["cost"];
 	readonly contextWindow: number;
 	readonly maxTokens: number;

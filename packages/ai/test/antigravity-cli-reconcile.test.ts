@@ -7,15 +7,7 @@ import {
 	toolResultDelivery,
 	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import type {
-	AudioContent,
-	ImageContent,
-	Message,
-	TextContent,
-	UserMessage,
-	VideoDataContent,
-} from "@oh-my-pi/pi-ai/types";
+import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 function user(content: string | (TextContent | ImageContent)[]): UserMessage {
@@ -392,19 +384,5 @@ describe("antigravity-cli replayPrompt", () => {
 				errorMessage: finalized.message,
 			}),
 		).toBe(true);
-	});
-
-	it("replays omission notices for historical user and tool-result audio/video attachments", () => {
-		const audio: AudioContent = { type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" };
-		const video: VideoDataContent = { type: "video_data", data: "VklERU8=", mimeType: "video/mp4" };
-		const messages: Message[] = [
-			{ role: "user", content: [{ type: "text", text: "watch" }, video], timestamp: 0 },
-			assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "a.mp3" } }]),
-			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "ok" }, audio] }),
-			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
-		];
-		const blocks = replayPrompt([...messages, user("next")]);
-		expect(blocks).toContainEqual({ type: "text", text: NON_VIDEO_PLACEHOLDER });
-		expect(blocks).toContainEqual({ type: "text", text: NON_AUDIO_PLACEHOLDER });
 	});
 });

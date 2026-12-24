@@ -33,8 +33,6 @@ function summarizeBlockForView(block: UserContentBlock): string {
 	if (block.type === "text") return block.text;
 	if (block.type === "image") return `[image · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
 	if (block.type === "audio") return `[audio · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
-	if (block.type === "video_data")
-		return `[video · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
 	return `[video · ${block.videoId}]`;
 }
 

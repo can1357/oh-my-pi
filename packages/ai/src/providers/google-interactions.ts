@@ -7,7 +7,6 @@
  * in the position Gemini produced them, ahead of the call or output they sign.
  */
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	fetchWithRetry,
@@ -22,8 +21,9 @@ import * as AIError from "../error";
 import { requestGoogleAiUltraReconsent } from "../registry/oauth/google-ai-ultra-consent";
 import type {
 	AssistantMessage,
+	AudioContent,
 	Context,
-	MediaContent,
+	ImageContent,
 	Model,
 	StreamFunction,
 	StreamOptions,
@@ -33,7 +33,6 @@ import type {
 	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
-import { unresolvedBlobPlaceholder } from "../utils/blob-ref";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
 import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -47,9 +46,6 @@ import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
-	formatGoogleOffsetSeconds,
-	googleMediaUri,
-	isUnresolvedGoogleMediaRef,
 	type GoogleSharedStreamOptions,
 	isValidThoughtSignature,
 	mapGoogleUsage,
@@ -60,14 +56,12 @@ import {
 } from "./google-shared";
 import { transformMessages } from "./transform-messages";
 import {
-	hasVideoClipMetadata,
-	type MediaSupport,
-	mediaOmissionPlaceholders,
-	degradeMediaBlock,
-	joinTextWithMediaPlaceholders,
-	type OmittedMediaFlags,
-	partitionMediaContent,
-	wireMediaSupport,
+	flattenFallbackMediaBlocks,
+	type InlineMedia,
+	type InlineVideo,
+	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
 } from "./vision-guard";
 
 /** Default base URL; the model row's `baseUrl` (which includes the API version) wins. */
@@ -91,21 +85,10 @@ export interface GoogleInteractionsOptions extends StreamOptions {
 // ---------------------------------------------------------------------------
 
 type InteractionText = { type: "text"; text: string };
-type InteractionImage = { type: "image"; mime_type: string; data?: string; uri?: string };
-type InteractionAudio = { type: "audio"; mime_type: string; data?: string; uri?: string };
-type InteractionVideo = {
-	type: "video";
-	mime_type: string;
-	data?: string;
-	uri?: string;
-	processing?: {
-		type: "static";
-		start_offset?: string;
-		end_offset?: string;
-		fps?: number;
-	};
-};
-type InteractionContent = InteractionText | InteractionImage | InteractionAudio | InteractionVideo;
+type InteractionImage = { type: "image"; mime_type: string; data: string };
+type InteractionClip = { type: "audio" | "video"; mime_type: string; data: string };
+type InteractionContent = InteractionText | InteractionImage | InteractionClip;
+
 export type InteractionStep =
 	| { type: "user_input"; content: InteractionContent[] }
 	| { type: "thought"; signature: string; summary?: InteractionText[] }
@@ -196,72 +179,49 @@ interface InteractionEvent {
 // Request
 // ---------------------------------------------------------------------------
 
-function convertInteractionMediaPart(item: MediaContent): InteractionContent {
-	if (isUnresolvedGoogleMediaRef(item)) {
-		return { type: "text", text: unresolvedBlobPlaceholder(item.type) };
-	}
-	const uri = googleMediaUri(item);
-	const source = uri ? { uri } : { data: item.data };
-	if (item.type !== "video_data") {
-		return { type: item.type, mime_type: item.mimeType, ...source };
-	}
-	const video: InteractionVideo = { type: "video", mime_type: item.mimeType, ...source };
-	if (hasVideoClipMetadata(item)) {
-		video.processing = {
-			type: "static",
-			...(item.startOffsetSec !== undefined ? { start_offset: formatGoogleOffsetSeconds(item.startOffsetSec) } : {}),
-			...(item.endOffsetSec !== undefined ? { end_offset: formatGoogleOffsetSeconds(item.endOffsetSec) } : {}),
-			...(item.fps !== undefined ? { fps: item.fps } : {}),
-		};
-	}
-	return video;
+function clipContent(clip: AudioContent | InlineVideo): InteractionClip {
+	return { type: clip.type, mime_type: clip.mimeType, data: clip.data };
 }
 
-function userContent(content: string | readonly UserContentBlock[], support: MediaSupport): InteractionContent[] {
+function userContent(
+	content: string | readonly UserContentBlock[],
+	supportsImages: boolean,
+	inlineMedia: InlineMedia,
+): InteractionContent[] {
 	if (typeof content === "string") {
 		const text = content.toWellFormed();
 		return text.trim() ? [{ type: "text", text }] : [];
 	}
 	const parts: InteractionContent[] = [];
-	const omitted: OmittedMediaFlags = {};
-	for (const item of content) {
+	let omittedImages = false;
+	for (const item of flattenFallbackMediaBlocks(content, inlineMedia)) {
 		if (item.type === "text") {
 			const text = item.text.toWellFormed();
 			if (text.trim()) parts.push({ type: "text", text });
-			continue;
+		} else if (item.type !== "image") {
+			parts.push(clipContent(item));
+		} else if (supportsImages) {
+			parts.push({ type: "image", mime_type: item.mimeType, data: item.data });
+		} else {
+			omittedImages = true;
 		}
-		const sent = degradeMediaBlock(item, support);
-		if (typeof sent === "string") omitted[sent] = true;
-		else parts.push(convertInteractionMediaPart(sent));
 	}
-	for (const text of mediaOmissionPlaceholders(omitted)) parts.push({ type: "text", text });
+	if (omittedImages) parts.push({ type: "text", text: NON_VISION_IMAGE_PLACEHOLDER });
 	return parts;
 }
 
-function toolResultValue(
-	content: readonly UserContentBlock[],
-	support: MediaSupport,
-	supportsFunctionResponseMedia: boolean,
-): { result: string | InteractionContent[]; followUpParts: InteractionContent[] } {
-	const { textBlocks, mediaBlocks, omitted } = partitionMediaContent(content, support);
-	const nested: InteractionContent[] = [];
-	const followUpParts: InteractionContent[] = [];
-	for (const item of mediaBlocks) {
-		const nests = item.type === "image" || (supportsFunctionResponseMedia && !hasVideoClipMetadata(item));
-		(nests ? nested : followUpParts).push(convertInteractionMediaPart(item));
-	}
-	const text = textBlocks
+function toolResultValue(content: readonly UserContentBlock[], supportsImages: boolean): string | InteractionContent[] {
+	const text = content
+		.filter((item): item is TextContent => item.type === "text")
 		.map(item => item.text)
 		.join("\n")
 		.toWellFormed();
-	if (nested.length === 0) {
-		const summary = joinTextWithMediaPlaceholders(text, omitted);
-		return { result: summary || (followUpParts.length > 0 ? "(see attached media)" : ""), followUpParts };
-	}
-	const parts: InteractionContent[] = [];
-	if (text) parts.push({ type: "text", text });
-	for (const placeholder of mediaOmissionPlaceholders(omitted)) parts.push({ type: "text", text: placeholder });
-	return { result: [...parts, ...nested], followUpParts };
+	const images = content.filter((item): item is ImageContent => item.type === "image");
+	if (images.length === 0) return text;
+	if (!supportsImages) return text ? `${text}\n${NON_VISION_IMAGE_PLACEHOLDER}` : NON_VISION_IMAGE_PLACEHOLDER;
+	const parts: InteractionContent[] = text ? [{ type: "text", text }] : [];
+	for (const image of images) parts.push({ type: "image", mime_type: image.mimeType, data: image.data });
+	return parts;
 }
 
 /**
@@ -274,38 +234,36 @@ function toolResultValue(
  * sentinel: Gemini rejects an unsigned call outright.
  */
 export function convertInteractionSteps(model: Model<"google-interactions">, context: Context): InteractionStep[] {
-	const support = wireMediaSupport(model);
-	const supportsFunctionResponseMedia = resolveCatalogPolicy(model).multimodalFunctionResponseMedia === true;
+	const supportsImages = model.input.includes("image");
+	const inlineMedia = { audio: sendsAudioInputOnWire(model), video: sendsVideoInputOnWire(model) };
 	const steps: InteractionStep[] = [];
-	let pendingToolMedia: InteractionContent[] = [];
-	const flushPendingToolMedia = () => {
-		if (pendingToolMedia.length === 0) return;
-		steps.push({
-			type: "user_input",
-			content: [{ type: "text", text: "Tool result media:" }, ...pendingToolMedia],
-		});
-		pendingToolMedia = [];
+	// Audio and video of a batch of tool results follow it in one user step.
+	let clips: InteractionContent[] = [];
+	const flushClips = () => {
+		if (clips.length > 0)
+			steps.push({ type: "user_input", content: [{ type: "text", text: "Tool result media:" }, ...clips] });
+		clips = [];
 	};
 	for (const msg of transformMessages(context.messages, model, id => normalizeToolCallId(id))) {
+		if (msg.role !== "toolResult") flushClips();
 		if (msg.role === "user" || msg.role === "developer") {
-			flushPendingToolMedia();
-			const content = userContent(msg.content, support);
+			const content = userContent(msg.content, supportsImages, inlineMedia);
 			if (content.length > 0) steps.push({ type: "user_input", content });
 			continue;
 		}
 		if (msg.role === "toolResult") {
-			const { result, followUpParts } = toolResultValue(msg.content, support, supportsFunctionResponseMedia);
+			const content = flattenFallbackMediaBlocks(msg.content, inlineMedia);
+			const attached = content.filter(item => item.type === "audio" || item.type === "video");
+			clips.push(...attached.map(clipContent));
 			steps.push({
 				type: "function_result",
 				call_id: msg.toolCallId,
 				name: msg.toolName,
-				result,
+				result: toolResultValue(content, supportsImages) || (attached.length > 0 ? "(see attached media)" : ""),
 				is_error: msg.isError,
 			});
-			pendingToolMedia.push(...followUpParts);
 			continue;
 		}
-		flushPendingToolMedia();
 		let signed = false;
 		for (const block of msg.content) {
 			if (block.type === "thinking") {
@@ -338,7 +296,7 @@ export function convertInteractionSteps(model: Model<"google-interactions">, con
 			}
 		}
 	}
-	flushPendingToolMedia();
+	flushClips();
 	return steps;
 }
 

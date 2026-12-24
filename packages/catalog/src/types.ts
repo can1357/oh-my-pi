@@ -40,9 +40,8 @@ export const MODEL_KINDS = [
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
-/** Input modalities a chat model may accept on the wire. */
+/** What a chat model takes as input. */
 export const INPUT_MODALITIES = ["text", "image", "audio", "video"] as const;
-/** Supported input modality identifiers declared on `Model.input`. */
 export type InputModality = (typeof INPUT_MODALITIES)[number];
 /** Kinds a provider maps to a runner transport through `kind-apis` in its KDL; discovery drops rows of these kinds when the provider declares no API. */
 export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
@@ -704,18 +703,6 @@ export interface OpenAICompat {
 	stripImageInput?: boolean;
 	/** Server-side router: the response `model` names the model that served the turn. Default: false. */
 	modelRouter?: boolean;
-	/** Wire encoding for audio parts on OpenAI Chat Completions (`input_audio` vs `audio_url`). */
-	openaiAudioInputFormat?: "input-audio" | "audio-url";
-	/** Audio formats accepted natively by `input_audio` (e.g. `["wav", "mp3"]`); other formats are transcoded. */
-	openaiAudioFormats?: readonly string[];
-	/** Wire encoding for video parts on OpenAI Chat Completions (`video_url` vs llama.cpp `input_video` raw base64). */
-	openaiVideoInputFormat?: "video-url" | "input-video-raw";
-	/** Include `mm_processor_kwargs: { use_audio_in_video: true }` when video attachments carry audio (vLLM-Omni/SGLang Qwen-Omni). */
-	useAudioInVideo?: boolean;
-	/** Allow OpenRouter-style `input_audio` blocks on the `openai-responses` API. */
-	supportsResponsesAudioInput?: boolean;
-	/** Allow OpenRouter-style `input_video` blocks on the `openai-responses` API. */
-	supportsResponsesVideoInput?: boolean;
 }
 
 /**
@@ -1188,10 +1175,6 @@ export interface ResolvedOpenAISharedCompat {
 	toolSchemaFlavor?: OpenAICompat["toolSchemaFlavor"];
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
 	stripImageInput: boolean;
-	/** Wire encoding for audio parts on OpenAI-compatible inputs (`input-audio` vs `audio-url`). */
-	openaiAudioInputFormat?: OpenAICompat["openaiAudioInputFormat"];
-	/** Audio formats accepted natively by `input_audio` (e.g. `["wav", "mp3"]`); other formats are transcoded. */
-	openaiAudioFormats?: OpenAICompat["openaiAudioFormats"];
 	/** Flatten/reject leftover root `anyOf`/`oneOf` unions in strict tool schemas (xAI's function-calling validator 400s on them). */
 	rejectRootObjectUnion: boolean;
 	/** Retry without strict tools when the host rejects a strict grammar as too large (OpenRouter-Anthropic compiled-grammar overflow). */
@@ -1278,12 +1261,6 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "uncachedInstructions"
 			| "stripImageInput"
 			| "modelRouter"
-			| "openaiAudioInputFormat"
-			| "openaiAudioFormats"
-			| "openaiVideoInputFormat"
-			| "useAudioInVideo"
-			| "supportsResponsesAudioInput"
-			| "supportsResponsesVideoInput"
 			| "whenThinking"
 		>
 	> & {
@@ -1304,8 +1281,6 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 		/** Send the normalized prompt-cache key as top-level `prompt_cache_key` on chat completions. */
 		supportsPromptCacheKey: boolean;
 		dropThinkingWhenReasoningEffort: boolean;
-		openaiVideoInputFormat?: OpenAICompat["openaiVideoInputFormat"];
-		useAudioInVideo?: boolean;
 		/** Complete alternate view for thinking-engaged requests; swap pointers, never spread. */
 		whenThinking?: ResolvedOpenAICompat;
 	};
@@ -1407,10 +1382,6 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	harmonyLeakMitigation: boolean;
 	/** Responses-surface prompt-cache marker dialect (OpenRouter-Anthropic `cache_control`). */
 	cacheControlFormat?: OpenAICompat["cacheControlFormat"];
-	/** Allow OpenRouter-style `input_audio` blocks on the `openai-responses` API. */
-	supportsResponsesAudioInput?: boolean;
-	/** Allow OpenRouter-style `input_video` blocks on the `openai-responses` API. */
-	supportsResponsesVideoInput?: boolean;
 }
 
 /**
