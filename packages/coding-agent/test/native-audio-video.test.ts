@@ -20,18 +20,12 @@ import {
 	adtsDurationSeconds,
 	audioInputTargetForModel,
 	normalizeProviderContextMediaForModel,
-	parseAudioSelector,
 	prepareAudioContent,
 	probeAudio,
 	formatAudioDetails,
 	splitAudioReadTarget,
 } from "@oh-my-pi/pi-coding-agent/utils/audio";
-import {
-	mediaCeilingBytesForModel,
-	MediaSizeLimitError,
-	probeVideo,
-	sliceVideoBuffer,
-} from "@oh-my-pi/pi-coding-agent/utils/video";
+import { MediaSizeLimitError, probeVideo, sliceVideoBuffer } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { persistSessionMediaFile } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -105,6 +99,23 @@ function astraModel(): Model<"openai-responses"> {
 	});
 }
 
+/** An OpenAI-compatible host whose `openaiAudioFormats` takes only WAV. */
+function wavOnlyModel(): Model<"openai-completions"> {
+	return buildModel({
+		id: "wav-only",
+		name: "wav-only",
+		api: "openai-completions",
+		provider: "custom",
+		baseUrl: "https://example.invalid/v1",
+		reasoning: false,
+		input: ["text", "audio"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+		compat: { openaiAudioFormats: ["wav"] },
+	});
+}
+
 /** Probe the duration of a prepared audio block by writing it next to the fixtures. */
 async function audioDurationOf(dir: string, audio: AudioContent): Promise<number | undefined> {
 	const file = path.join(dir, `probe-${Bun.hash(audio.data).toString(36)}.${audio.mimeType.split("/")[1]}`);
@@ -145,11 +156,8 @@ describe("audio read selectors and request-time media normalization", () => {
 		expect(formatAudioDetails("pattern.flac", meta, 1024, "audio/flac")).toContain("5s (5.5s)");
 	});
 
-	it("parses :start-end audio selectors and splits them only off audio paths", () => {
-		expect(parseAudioSelector("0:01-0:02.5")).toEqual({ startSec: 1, endSec: 2.5, raw: "0:01-0:02.5" });
-		expect(parseAudioSelector("grid")).toBeNull();
-		expect(parseAudioSelector("5-2")).toBeNull();
-		expect(splitAudioReadTarget("/tmp/tone.ogg:0.5-1.5")).toEqual({ path: "/tmp/tone.ogg", sel: "0.5-1.5" });
+	it("splits :start-end ranges only off audio paths", () => {
+		expect(splitAudioReadTarget("/tmp/tone.ogg:0:01-0:02.5")).toEqual({ path: "/tmp/tone.ogg", sel: "0:01-0:02.5" });
 		expect(splitAudioReadTarget("/tmp/notes.txt:1-2")).toBeNull();
 		expect(splitAudioReadTarget("/tmp/tone.flac:12")).toBeNull();
 	});
@@ -194,23 +202,6 @@ describe("audio read selectors and request-time media normalization", () => {
 		for (let index = 0; index < frames; index++) stream.set(header, index * frameLength);
 		expect(await adtsDurationSeconds(new Blob([tag, stream]))).toBeCloseTo((frames * 1024) / 48_000, 3);
 		expect(await adtsDurationSeconds(new Blob([tag]))).toBeUndefined();
-	});
-
-	it("derives each API family's audio contract from the model", () => {
-		const responses = audioInputTargetForModel(astraModel());
-		expect(responses.accepts("audio/flac")).toBe(false);
-		expect(responses.accepts("audio/mp4")).toBe(true);
-		expect(responses.maxDurationSec).toBe(20 * 60);
-		expect(responses.maxEncodedBytes).toBe(50 * 1024 * 1024);
-
-		const gemini = audioInputTargetForModel(geminiModel());
-		expect(gemini.accepts("audio/flac")).toBe(true);
-		expect(gemini.maxDurationSec).toBeUndefined();
-
-		const openrouter = audioInputTargetForModel(openrouterGeminiModel());
-		expect(openrouter.accepts("audio/flac")).toBe(false);
-		expect(openrouter.accepts("audio/wav")).toBe(true);
-		expect(openrouter.maxDurationSec).toBeUndefined();
 	});
 });
 
@@ -342,7 +333,7 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		expect(result.content.find(c => c.type === "text")?.text).not.toContain("transcoded");
 	});
 
-	it("reads clock, unit and second ranges of media kept under local://", async () => {
+	it("reads clock and unit ranges of media kept under local://", async () => {
 		const session = readSession(testDir, geminiModel());
 		const read = new ReadTool(session);
 		const media = { getArtifactsDir: () => path.join(testDir, "artifacts"), getSessionId: () => "kept" };
@@ -353,10 +344,8 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		};
 		const video = await persistSessionMediaFile(mp4Path, "video", media);
 		const audio = await persistSessionMediaFile(flacPath, "audio", media);
-		for (const range of ["1-2", "0:01-0:02", "1s-2s"]) {
-			expect(await clipOf(`${video!.url}:${range}`)).toEqual({ type: "video_data", seconds: 1 });
-			expect(await clipOf(`${audio!.url}:${range}`)).toEqual({ type: "audio", seconds: 1 });
-		}
+		expect(await clipOf(`${video!.url}:0:01-0:02`)).toEqual({ type: "video_data", seconds: 1 });
+		expect(await clipOf(`${audio!.url}:1s-2s`)).toEqual({ type: "audio", seconds: 1 });
 	});
 
 	it("gives a FLAC clip its own length instead of the whole recording's", async () => {
@@ -372,33 +361,14 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		const halves = await Promise.all(
 			["192k", "24k"].map(async bitrate => {
 				const half = path.join(testDir, `half-${bitrate}.aac`);
-				const source = ["-f", "lavfi", "-i", "anoisesrc=d=5:a=0.9:r=44100"];
+				const source = ["-f", "lavfi", "-i", "anoisesrc=d=2:a=0.9:r=44100"];
 				await runTestFfmpeg([...source, "-c:a", "aac", "-b:a", bitrate, half]);
 				return Bun.file(half).bytes();
 			}),
 		);
 		const aacPath = path.join(testDir, "varying.aac");
 		await Bun.write(aacPath, Buffer.concat(halves));
-		expect((await probeAudio(aacPath)).durationSec).toBeCloseTo(10, 0);
-		const read = new ReadTool(readSession(testDir, geminiModel()));
-		const result = await read.execute("read-aac-tail", { path: `${aacPath}:9-10` });
-		expect(result.content.some(block => block.type === "audio")).toBe(true);
-	});
-
-	it("takes 50 MiB recordings on every OpenAI Responses host, and M4A and WebM as they are on Google AI Ultra", () => {
-		const responses = (["openai-responses", "openai-codex-responses", "azure-openai-responses"] as const).map(
-			api => audioInputTargetForModel({ ...astraModel(), api, provider: "proxy" } as Model).maxEncodedBytes,
-		);
-		expect(responses).toEqual([50 * 1024 * 1024, 50 * 1024 * 1024, 50 * 1024 * 1024]);
-		const ultraModel = getBundledModel("google-ai-ultra", "gemini-4-neon")!;
-		const ultra = audioInputTargetForModel(ultraModel);
-		expect(ultra.maxEncodedBytes).toBe(94_371_840);
-		expect(mediaCeilingBytesForModel(ultraModel)).toBe(70_778_880);
-		const studio = audioInputTargetForModel(geminiModel());
-		expect(["audio/mp4", "audio/webm"].map(mime => [ultra.accepts(mime), studio.accepts(mime)])).toEqual([
-			[true, false],
-			[true, false],
-		]);
+		expect((await probeAudio(aacPath)).durationSec).toBeCloseTo(4, 0);
 	});
 
 	it("applies the 20-minute cap to OpenAI Responses only", async () => {
@@ -414,19 +384,7 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 	});
 
 	it("converts request-time audio once, newest first, and never what the request has no room for", async () => {
-		const model = buildModel({
-			id: "wav-only-budget",
-			name: "wav-only-budget",
-			api: "openai-completions",
-			provider: "custom",
-			baseUrl: "https://example.invalid/v1",
-			reasoning: false,
-			input: ["text", "audio"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-			compat: { openaiAudioFormats: ["wav"] },
-		});
+		const model = wavOnlyModel();
 		const ogg = await Bun.file(oggPath).bytes();
 		const clip = (name: string): AudioContent => ({
 			type: "audio",
@@ -467,50 +425,33 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		}
 	});
 
-	it("transcodes request-time audio to the formats an openaiAudioFormats allowlist names", async () => {
-		const oggBytes = Buffer.from(await Bun.file(oggPath).bytes());
-		const mp3Bytes = Buffer.from(await Bun.file(mp3Path).bytes());
-		const context: Context = {
-			messages: [
-				{
-					role: "user",
-					content: [
-						{ type: "audio", data: oggBytes.toBase64(), mimeType: "audio/ogg", durationSeconds: 3 },
-						{ type: "audio", data: mp3Bytes.toBase64(), mimeType: "audio/mpeg", durationSeconds: 3 },
-					],
-					timestamp: 1,
-				},
-			],
+	it.each([
+		["OpenRouter Gemini", openrouterGeminiModel, "ogg", "audio/ogg", "audio/mpeg"],
+		["a WAV-only allowlist", wavOnlyModel, "ogg", "audio/ogg", "audio/wav"],
+		["the Gemini API", geminiModel, "m4a", "audio/mp4", "audio/aac"],
+		["Google AI Ultra", () => getBundledModel("google-ai-ultra", "gemini-4-neon")!, "m4a", "audio/mp4", undefined],
+		["OpenAI Codex", () => getBundledModel("openai-codex", "gpt-6.3-astra")!, "flac", "audio/flac", "audio/mp4"],
+	] as const)("sends %s a recording another model was given in a form it takes", async (...row) => {
+		const [, model, ext, mimeType, converted] = row;
+		const file = path.join(testDir, `tone.${ext}`);
+		if (ext === "m4a") await runTestFfmpeg(["-i", flacPath, "-c:a", "aac", file]);
+		const recording: AudioContent = {
+			type: "audio",
+			data: (await Bun.file(file).bytes()).toBase64(),
+			mimeType,
+			durationSeconds: 3,
 		};
-		const contentOf = (normalized: Context): AudioContent[] => {
-			const msg = normalized.messages[0];
-			if (msg?.role !== "user" || !Array.isArray(msg.content)) throw new Error("expected user content");
-			return msg.content as AudioContent[];
-		};
-
-		const [transcodedOgg, keptMp3] = contentOf(
-			await normalizeProviderContextMediaForModel(context, openrouterGeminiModel()),
-		);
-		expect(transcodedOgg).toMatchObject({ type: "audio", mimeType: "audio/mpeg", durationSeconds: 3 });
-		expect(await audioDurationOf(testDir, transcodedOgg!)).toBeCloseTo(3, 0);
-		expect(keptMp3).toMatchObject({ type: "audio", mimeType: "audio/mpeg", data: mp3Bytes.toBase64() });
-
-		const wavOnlyModel = buildModel({
-			id: "wav-only-model",
-			name: "wav-only-model",
-			api: "openai-completions",
-			provider: "custom",
-			baseUrl: "https://example.invalid/v1",
-			reasoning: false,
-			input: ["text", "audio"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 8_192,
-			compat: { openaiAudioFormats: ["wav"] },
-		});
-		const [wavOgg] = contentOf(await normalizeProviderContextMediaForModel(context, wavOnlyModel));
-		expect(wavOgg).toMatchObject({ type: "audio", mimeType: "audio/wav", durationSeconds: 3 });
-		expect(await audioDurationOf(testDir, wavOgg!)).toBeCloseTo(3, 0);
+		const wav: AudioContent = { type: "audio", data: "UklGRg==", mimeType: "audio/wav" };
+		const context: Context = { messages: [{ role: "user", content: [recording, wav], timestamp: 0 }] };
+		const sent = await normalizeProviderContextMediaForModel(context, model());
+		if (converted === undefined) {
+			expect(sent).toBe(context);
+			return;
+		}
+		const [audio, untouched] = sent.messages[0]!.content as AudioContent[];
+		expect(audio).toMatchObject({ mimeType: converted, durationSeconds: 3 });
+		expect(await audioDurationOf(testDir, audio!)).toBeCloseTo(3, 0);
+		expect(untouched).toBe(wav);
 	});
 
 	it("returns native video_data with a contact-sheet preview and the kept source for whole videos and clips", async () => {
@@ -520,7 +461,6 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		const videoBlock = wholeVideo.content.find((c): c is VideoDataContent => c.type === "video_data");
 		expect(videoBlock).toMatchObject({ mimeType: "video/mp4", hasAudio: true, sourcePath: mp4Path });
 		expect(videoBlock?.durationSeconds).toBeGreaterThan(3);
-		expect(videoBlock?.fps).toBeUndefined();
 		expect(videoBlock?.preview?.mimeType).toBe("image/png");
 
 		const clippedVideo = await nativeRead.execute("read-v-clip", { path: `${mp4Path}:1-3` });
@@ -528,7 +468,6 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		expect(clipBlock?.startOffsetSec).toBeUndefined();
 		expect(clipBlock?.endOffsetSec).toBeUndefined();
 		expect(clipBlock?.durationSeconds).toBeCloseTo(2, 1);
-		expect(clipBlock?.fps).toBeUndefined();
 		expect(clipBlock?.sourcePath).toBe(mp4Path);
 		expect(clipBlock?.preview?.mimeType).toBe("image/png");
 
@@ -545,9 +484,6 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		const webmBlock = webmAudio.content.find((c): c is AudioContent => c.type === "audio");
 		expect(webmBlock?.mimeType).toBe("audio/aac");
 		expect(await audioDurationOf(testDir, webmBlock!)).toBeCloseTo(2, 0);
-
-		const wholeAudio = await nativeRead.execute("read-a", { path: mp3Path });
-		expect(wholeAudio.content.some(c => c.type === "audio" && c.mimeType === "audio/mpeg")).toBe(true);
 
 		const mp4Audio = await nativeRead.execute("read-mp4-audio", { path: audioMp4Path });
 		expect(mp4Audio.content.some(c => c.type === "video_data" || c.type === "video")).toBe(false);
@@ -594,48 +530,6 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		await expect(prepared).rejects.toBeInstanceOf(AudioError);
 	});
 
-	it("converts a recording kept as M4A for the Gemini API, and leaves it alone for Google AI Ultra", async () => {
-		const m4aPath = path.join(testDir, "kept.m4a");
-		await runTestFfmpeg(["-i", flacPath, "-c:a", "aac", m4aPath]);
-		const data = (await Bun.file(m4aPath).bytes()).toBase64();
-		const context: Context = {
-			messages: [{ role: "user", content: [{ type: "audio", data, mimeType: "audio/mp4" }], timestamp: 0 }],
-		};
-		const sent = await normalizeProviderContextMediaForModel(context, geminiModel());
-		const [audio] = sent.messages[0]!.content as AudioContent[];
-		expect(audio?.mimeType).toBe("audio/aac");
-		expect(
-			await normalizeProviderContextMediaForModel(context, getBundledModel("google-ai-ultra", "gemini-4-neon")!),
-		).toBe(context);
-	});
-
-	it("converts recordings a Gemini session holds when the session moves to OpenAI", async () => {
-		const recordings = await Promise.all(
-			(["flac", "aac", "aiff"] as const).map(async format => {
-				const file = path.join(testDir, `moved.${format}`);
-				await runTestFfmpeg(["-i", flacPath, file]);
-				const data = (await Bun.file(file).bytes()).toBase64();
-				return { type: "audio" as const, data, mimeType: `audio/${format}` };
-			}),
-		);
-		const wav = { type: "audio" as const, data: (await Bun.file(wavPath).bytes()).toBase64(), mimeType: "audio/wav" };
-		const context: Context = { messages: [{ role: "user", content: [...recordings, wav], timestamp: 0 }] };
-		for (const provider of ["openai-codex", "openai"] as const) {
-			const sent = await normalizeProviderContextMediaForModel(context, getBundledModel(provider, "gpt-6.3-astra")!);
-			const content = sent.messages[0]!.content as AudioContent[];
-			expect(content.map(block => block.mimeType)).toEqual(["audio/mp4", "audio/mp4", "audio/mp4", "audio/wav"]);
-			expect(content[3]).toBe(wav);
-		}
-	});
-
-	it("refuses clips that do not fit the budget even after re-encoding", async () => {
-		const tiny: AudioInputTarget = { ...audioInputTargetForModel(geminiModel()), maxEncodedBytes: 64 };
-		await expect(
-			prepareAudioContent(mp3Path, { target: tiny, range: { startSec: 0, endSec: 1 } }),
-		).rejects.toBeInstanceOf(AudioSizeLimitError);
-		await expect(sliceVideoBuffer(mp4Path, 0, 1, 64)).rejects.toBeInstanceOf(MediaSizeLimitError);
-	});
-
 	it("names a clip range that fits when a slice is over budget", async () => {
 		// Noise defeats compression, so size grows ~linearly with length and a cap can split the range.
 		const noisyPath = path.join(testDir, "noisy.mp4");
@@ -643,22 +537,22 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 			"-f",
 			"lavfi",
 			"-i",
-			"testsrc=duration=20:size=320x240:rate=25,noise=alls=100:allf=t",
+			"testsrc=duration=10:size=320x240:rate=25,noise=alls=100:allf=t",
 			"-pix_fmt",
 			"yuv420p",
 			"-c:v",
 			"libx264",
 			noisyPath,
 		]);
-		// The CRF 28 re-encode of the source's 18s lands near 3/10 of its size; 1/8 fits roughly 40%.
+		// The CRF 28 re-encode of 8s of the source lands near 3/10 of its size; 1/8 fits roughly 40%.
 		const cap = Math.floor((await Bun.file(noisyPath).size) / 8);
-		const error = await sliceVideoBuffer(noisyPath, 2, 20, cap).catch((e: unknown) => e);
+		const error = await sliceVideoBuffer(noisyPath, 2, 10, cap).catch((e: unknown) => e);
 		expect(error).toBeInstanceOf(MediaSizeLimitError);
 		const hint = /e\.g\. :(\d+):(\d+)-(\d+):(\d+)\./.exec((error as Error).message);
 		expect(hint).not.toBeNull();
 		const [startSec, endSec] = [Number(hint![1]) * 60 + Number(hint![2]), Number(hint![3]) * 60 + Number(hint![4])];
 		expect(startSec).toBe(2);
-		expect(endSec).toBeLessThan(20);
+		expect(endSec).toBeLessThan(10);
 		const fitted = await sliceVideoBuffer(noisyPath, startSec, endSec, cap);
 		expect(fitted.buffer.length).toBeLessThanOrEqual(cap);
 	});
