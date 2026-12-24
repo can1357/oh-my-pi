@@ -45,7 +45,7 @@ impl Interp<'_> {
 		if name.is_empty() { return Err(self.die_msg("Missing or undefined argument to require")); }
 		if self.loading.contains(name) { return Ok(Value::Int(1)); }
 		let inc = self.hv("main::INC");
-		let key = hash_key(name);
+		let key = HKey::from_pstr(PStr::from_native(name));
 		let known = inc.entries().get(&key).map(read_sv);
 		if let Some(value) = known {
 			if value.is_undef() { return Err(self.die_msg(format!("Attempt to reload {name} aborted.\nCompilation failed in require"))); }
@@ -62,18 +62,18 @@ impl Interp<'_> {
 		let inferred = if module.is_none() && !direct { name.strip_suffix(".pm").map(|s| s.replace('/', "::")) } else { None };
 		let module = module.or(inferred.as_deref());
 		if let Some(result) = module.and_then(|module| modules::require(self, module)) {
-			if result.is_ok() { inc.entries_mut().entry(key.clone()).or_insert_with(|| new_sv(Value::str(name))); }
+			if result.is_ok() { inc.entries_mut().entry(key.clone()).or_insert_with(|| new_sv(Value::native(name))); }
 			return result.map(|()| Value::Int(1));
 		}
 		let Some(source) = self.find_source(name, direct)? else {
 			if direct { return Err(self.die_msg(format!("Can't locate {name}"))); }
 			let hint = module.filter(|v| v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_')))
 				.map_or_else(String::new, |module| format!(" (you may need to install the {module} module)"));
-			let dirs: Vec<_> = self.av("main::INC").elems().iter().map(|v| v.get().to_pstr().to_string_lossy().into_owned()).collect();
+			let dirs: Vec<_> = self.av("main::INC").elems().iter().map(|v| v.get().to_pstr().native_lossy().into_owned()).collect();
 			return Err(self.die_msg(format!("Can't locate {name} in @INC{hint} (@INC contains: {})", dirs.join(" "))));
 		};
 		inc.entries_mut().entry(key.clone()).or_insert_with(|| new_sv(source.inc_value));
-		let result = self.with_eval(Cx::Scalar, Some(PStr::from_str(name)), true, |this| {
+		let result = self.with_eval(Cx::Scalar, Some(PStr::from_native(name)), true, |this| {
 			this.run_file_source(&source.display, &source.bytes, Cx::Scalar)
 		});
 		match result {
@@ -99,7 +99,7 @@ impl Interp<'_> {
 		let open = |this: &Self, display: &str| {
 			let path = this.resolve_path(display.as_bytes());
 			this.host.fs().read(&path).ok().map(|bytes| ModuleSource {
-				display: display.to_owned(), bytes, inc_value: Value::str(display),
+				display: display.to_owned(), bytes, inc_value: Value::native(display),
 			})
 		};
 		if direct && let Some(source) = open(self, name) { return Ok(Some(source)); }
@@ -113,7 +113,7 @@ impl Interp<'_> {
 			}
 			if direct { continue; }
 			let directory = self.stringify(&value)?;
-			let directory = directory.to_string_lossy();
+			let directory = directory.native_lossy();
 			let display: std::borrow::Cow<str> = if directory.is_empty() { name.into() } else if directory.ends_with('/') {
 				format!("{directory}{name}").into()
 			} else { format!("{directory}/{name}").into() };
@@ -124,7 +124,7 @@ impl Interp<'_> {
 
 	fn inc_hook(&mut self, hook: Value, name: &str) -> PResult<Option<ModuleSource>> {
 		let Value::Ref(reference) = &hook else { return Ok(None); };
-		let filename = Value::str(name);
+		let filename = Value::native(name);
 		let out = if reference.blessed().is_some() {
 			self.call_method(hook.clone(), "INC", vec![filename], Cx::List)?
 		} else {
@@ -191,8 +191,8 @@ impl Interp<'_> {
 			}
 			return Ok(Ret::no_value(cx));
 		};
-		if !direct { self.hv("main::INC").entries_mut().insert(hash_key(file), new_sv(source.inc_value)); }
-		self.with_eval(cx, Some(PStr::from_str(file)), false, |this| this.run_file_source(&source.display, &source.bytes, cx))
+		if !direct { self.hv("main::INC").entries_mut().insert(HKey::from_pstr(PStr::from_native(file)), new_sv(source.inc_value)); }
+		self.with_eval(cx, Some(PStr::from_native(file)), false, |this| this.run_file_source(&source.display, &source.bytes, cx))
 	}
 }
 
