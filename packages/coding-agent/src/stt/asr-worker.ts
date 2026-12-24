@@ -350,21 +350,18 @@ async function ensureHubFile(
 	return dest;
 }
 
-// One VAD fetch per process: the model prefetch and a session start may both ask
-// for it, and two concurrent downloads would share one `.part` file.
-let vadModel: Promise<string> | undefined;
+// One VAD fetch at a time: the model prefetch and a session start may both ask
+// for it, and two concurrent downloads would share one `.part` file. Each request
+// looks at the disk again, since the file can go while this worker lives.
+let lastVadRequest: Promise<unknown> = Promise.resolve();
 function ensureVadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<string> {
-	if (!vadModel) {
+	const request = lastVadRequest.then(async () => {
 		const dir = path.join(getTinyModelsCacheDir(), SILERO_VAD_REPO);
-		const pending = fs
-			.mkdir(dir, { recursive: true })
-			.then(() => ensureHubFile(SILERO_VAD_REPO, "main", dir, SILERO_VAD_FILE, modelKey, transport, requestId));
-		pending.catch(() => {
-			if (vadModel === pending) vadModel = undefined;
-		});
-		vadModel = pending;
-	}
-	return vadModel;
+		await fs.mkdir(dir, { recursive: true });
+		return ensureHubFile(SILERO_VAD_REPO, "main", dir, SILERO_VAD_FILE, modelKey, transport, requestId);
+	});
+	lastVadRequest = request.catch(() => undefined);
+	return request;
 }
 
 function loadSherpa(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<SherpaRuntime> {
@@ -462,7 +459,6 @@ async function dropIncompleteModel(spec: SttModel, modelKey: SttModelKey): Promi
 	await resident.catch(() => undefined);
 	if (models.get(modelKey) !== resident || (await sttModelPresent(spec, sttModelDtypeOverride))) return;
 	models.delete(modelKey);
-	vadModel = undefined;
 }
 
 async function loadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<LoadedModel> {

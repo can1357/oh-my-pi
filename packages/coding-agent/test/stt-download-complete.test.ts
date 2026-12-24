@@ -6,7 +6,7 @@ import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi
 import { startSttWorker } from "../src/stt/asr-worker";
 import type { SttWorkerInbound, SttWorkerOutbound } from "../src/stt/asr-protocol";
 import { SILERO_VAD_FILE, SILERO_VAD_REPO, sttModelPresent } from "../src/stt/model-files";
-import { resolveSttModelSpec } from "../src/stt/models";
+import { resolveSttModelSpec, type SttModelKey } from "../src/stt/models";
 import { MemoizedRuntime } from "../src/subprocess/worker-runtime";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -35,18 +35,13 @@ afterEach(async () => {
 	await removeWithRetries(dir);
 });
 
-it("fails a speech model download that ends without a file the loader treats as optional", async () => {
-	const spec = resolveSttModelSpec("whisper-base");
-	const cache = getTinyModelsCacheDir();
-	await Bun.write(path.join(cache, SILERO_VAD_REPO, SILERO_VAD_FILE), "x");
-	let served = FILES.filter(file => file !== "generation_config.json");
-	// Stands in for transformers.js: fetches what the Hub answers and loads without the rest.
-	const pipeline = vi.fn(async () => {
-		for (const file of served) await Bun.write(path.join(cache, spec.repo, file), "{}");
+/** The real worker with a stand-in for transformers.js, which fetches `served()` and loads without the rest. */
+function startWorker(served: () => readonly string[]) {
+	const pipeline = vi.fn(async (_task: string, repo: string) => {
+		for (const file of served()) await Bun.write(path.join(getTinyModelsCacheDir(), repo, file), "{}");
 		return { model: {} };
 	});
 	vi.spyOn(MemoizedRuntime.prototype, "load").mockResolvedValue({ pipeline });
-
 	let receive: (message: SttWorkerInbound) => void = () => {};
 	const settled = new Map<string, PromiseWithResolvers<SttWorkerOutbound>>();
 	const ready: string[] = [];
@@ -60,12 +55,23 @@ it("fails a speech model download that ends without a file the loader treats as 
 			return () => {};
 		},
 	});
-	const download = (id: string) => {
+	const download = (id: string, modelKey: SttModelKey) => {
 		const reply = Promise.withResolvers<SttWorkerOutbound>();
 		settled.set(id, reply);
-		receive({ type: "download", id, modelKey: "whisper-base" });
+		receive({ type: "download", id, modelKey });
 		return reply.promise;
 	};
+	return { download, pipeline, ready };
+}
+
+it("fails a speech model download that ends without a file the loader treats as optional", async () => {
+	const spec = resolveSttModelSpec("whisper-base");
+	const cache = getTinyModelsCacheDir();
+	await Bun.write(path.join(cache, SILERO_VAD_REPO, SILERO_VAD_FILE), "x");
+	let served = FILES.filter(file => file !== "generation_config.json");
+	const worker = startWorker(() => served);
+	const { pipeline, ready } = worker;
+	const download = (id: string) => worker.download(id, "whisper-base");
 
 	expect(await download("rate-limited")).toMatchObject({ type: "error", error: expect.stringContaining(spec.label) });
 	expect(ready).toEqual([]);
@@ -80,4 +86,20 @@ it("fails a speech model download that ends without a file the loader treats as 
 	expect(await download("resident")).toMatchObject({ type: "downloaded" });
 	expect(await sttModelPresent(spec, undefined)).toBe(true);
 	expect(pipeline).toHaveBeenCalledTimes(3);
+});
+
+it("fetches the voice activity detector again for another model once the cache was cleared", async () => {
+	const fetched: string[] = [];
+	const serve = async (input: string | URL | Request): Promise<Response> => {
+		fetched.push(path.basename(input instanceof Request ? input.url : String(input)));
+		return new Response("x");
+	};
+	vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(serve, { preconnect: () => {} }));
+	const { download } = startWorker(() => FILES);
+	expect(await download("first", "whisper-base")).toMatchObject({ type: "downloaded" });
+
+	await removeWithRetries(getTinyModelsCacheDir());
+	expect(await download("second", "whisper-small")).toMatchObject({ type: "downloaded" });
+	expect(await sttModelPresent(resolveSttModelSpec("whisper-small"), undefined)).toBe(true);
+	expect(fetched).toEqual([SILERO_VAD_FILE, SILERO_VAD_FILE]);
 });
