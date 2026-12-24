@@ -241,6 +241,25 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		expect(result.errorMessage).toContain("tool-call markup");
 	});
 
+	it("delivers a reply that only quotes the tool-call marker (issue 8495)", async () => {
+		const { result } = await run(
+			serve([textDelta("The delimiter is `<|open|>tool"), textDelta("scall`."), turnEnded()]),
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toMatchObject([{ type: "text", text: "The delimiter is `<|open|>toolscall`." }]);
+	});
+
+	it.each([
+		["a clean end after stepCompleted", stepCompleted()],
+		["a Connect end-stream error", connectEnd("unavailable", "connect failure")],
+	])("reports leaked tool-call markup when the turn is cut by %s (issue 8495)", async (_, tail) => {
+		const { result } = await run(serve([textDelta(TOOL_CALL_MARKUP_TEXT.slice(0, 80)), tail]), {
+			providerRetryWait: async () => {},
+		});
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("tool-call markup");
+	});
+
 	it("half-closes its request once the Connect end frame arrives", async () => {
 		// Through an HTTP CONNECT proxy the end frame is the last byte until the client half-closes.
 		const { eventTypes, result } = await run(
