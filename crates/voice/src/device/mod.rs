@@ -55,8 +55,11 @@
 //! - A host app should not change or deactivate the session while a device is
 //!   open. Changes it makes to those settings are overwritten afterwards.
 //! - After an interruption the devices restart when iOS reports its end or the
-//!   app becomes active. If they cannot, or if the media services were reset,
-//!   they are closed and the call reports the failure.
+//!   app becomes active. If a phone call or Siri still has the audio when the
+//!   app becomes active, they stay open and silent, no failure is reported, and
+//!   the next such event tries again. If they cannot restart for another reason
+//!   or once iOS reported the end, or if the media services were reset, they
+//!   are closed and the call reports the failure.
 
 #[cfg(target_os = "macos")]
 mod coreaudio;
