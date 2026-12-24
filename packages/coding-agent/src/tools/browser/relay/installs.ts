@@ -286,9 +286,10 @@ export async function syncRelayInstalls(options: RelayInstallSyncOptions = {}): 
 		}
 		if (mode !== "relay") {
 			try {
+				const dir = path.dirname(registryFile);
 				const failures = await refreshRelayNativeHost(
 					registry.installs.map(row => extensionIdForPath(row.dir)),
-					{ dir: path.dirname(registryFile) },
+					{ dir, home: options.registryFile ? dir : undefined },
 				);
 				// A browser location the user cannot write does not heal between startups: it is reported once per
 				// omp build, not retried on each start. `omp browser-relay sync` always retries it.
