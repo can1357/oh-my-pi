@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Reduced the local embedding worker's memory by about 280 MB at the same speed.
+- Reduced the local embedding worker's memory by about 280 MB at the same speed ([#24207](https://github.com/can1357/oh-my-pi/pull/24207) by [@betive37](https://github.com/betive37)).
 
 ## [19.8.12] - 2026-12-23
 
