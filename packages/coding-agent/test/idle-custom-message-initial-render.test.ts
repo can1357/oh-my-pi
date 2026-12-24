@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
@@ -292,3 +292,58 @@ it.each([true, false])(
 		}
 	},
 );
+
+it("paints back-to-back idle extension messages of the same customType in the same millisecond", async () => {
+	const sessionManager = SessionManager.inMemory(tempDir.path());
+	const modelRegistry = new ModelRegistry(authStorage);
+	const runtime = new ExtensionRuntime();
+	let sendBurst: (() => void) | undefined;
+	const extension = await loadExtensionFromFactory(
+		pi => {
+			sendBurst = () => {
+				pi.sendMessage({ customType: "burst", content: "FIRST_ROW", display: true });
+				pi.sendMessage({ customType: "burst", content: "SECOND_ROW", display: true });
+				pi.sendMessage({ customType: "burst", content: "SAME_ROW", display: true });
+				pi.sendMessage({ customType: "burst", content: "SAME_ROW", display: true });
+			};
+		},
+		tempDir.path(),
+		new EventBus(),
+		runtime,
+		"burst-test",
+	);
+	const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+	await using h = createInteractiveTranscript([], {
+		sessionManager,
+		modelRegistry,
+		extensionRunner,
+		serializeEvents: true,
+	});
+	const { ctx, created, controller } = h;
+	await new ExtensionUiController(ctx).initHooksAndCustomTools();
+	await ctx.renderInitialMessages({ preserveExistingChat: true });
+
+	const pending: Array<Promise<boolean>> = [];
+	const originalSend = created.sendCustomMessage.bind(created);
+	vi.spyOn(created, "sendCustomMessage").mockImplementation((message, options) => {
+		const result = originalSend(message, options);
+		pending.push(result);
+		return result;
+	});
+
+	const clock = spyOn(Date, "now").mockReturnValue(10_000);
+	try {
+		sendBurst!();
+		await Promise.all(pending);
+	} finally {
+		clock.mockRestore();
+	}
+	await controller.runSerialized(async () => {});
+
+	expect(h.copiesOf("FIRST_ROW")).toBe(1);
+	expect(h.copiesOf("SECOND_ROW")).toBe(1);
+	expect(h.copiesOf("SAME_ROW")).toBe(2);
+	expect(
+		sessionManager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "burst"),
+	).toHaveLength(4);
+});
