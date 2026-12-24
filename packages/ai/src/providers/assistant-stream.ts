@@ -43,6 +43,9 @@ export function stampStreamTiming(
 export function applyFinalizeResult(output: AssistantMessage, result: FinalizeResult): void {
 	output.stopReason = result.stopReason;
 	output.errorStatus = result.status;
+	output.errorType = result.errorType;
+	output.errorCode = result.errorCode;
+	output.errorResetAt = result.errorResetAt;
 	output.errorId = result.id;
 	output.errorMessage = result.message;
 	if (result.modelScoped) output.errorModelScoped = true;
