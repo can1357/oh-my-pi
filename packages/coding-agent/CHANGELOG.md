@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Pasting a fully transparent or single-color bitmap from the clipboard now shows a status message instead of attaching a blank picture; explicit image file pastes and sparse images with any visible content are still attached ([#20143](https://github.com/can1357/oh-my-pi/pull/20143) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
