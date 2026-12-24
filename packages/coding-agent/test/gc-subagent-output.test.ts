@@ -17,7 +17,10 @@ import { getSessionsDir, spillUrl } from "@oh-my-pi/pi-utils";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../src/ui/tools";
+import "../src/ui/styles/transcript/read-group";
+import { printRows } from "../src/ui/print-rows";
 import { toolPresenter } from "../src/ui/tools/registry";
+import { ReadGroup, ReadGroupBlock } from "../src/ui/transcript/read-group";
 import { ToolCall } from "../src/ui/transcript/tool-block";
 import { plainToolRows } from "./ui/tools/screens";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -159,6 +162,13 @@ async function reopen(name: string): Promise<AgentMessage[]> {
 /** The expanded card a reopened transcript shows for the result of call `id`. */
 function cardOf(messages: readonly AgentMessage[], id: string, args: Entry): string {
 	const { toolName, content, details, isError } = toolResultOf(messages, id);
+	if (toolName === "read") {
+		const group = new ReadGroup({ showContentPreview: true });
+		group.updateArgs(args, id);
+		group.updateResult({ content, details, isError }, false, id);
+		group.setExpanded(true);
+		return Bun.stripANSI(printRows(() => ReadGroupBlock({ group })(), 100, { hyperlinks: false }).join("\n"));
+	}
 	const card = new ToolCall({ id, name: toolName, presenter: toolPresenter(toolName), args });
 	card.updateResult({ content, details, isError }, false);
 	card.setExpanded(true);
@@ -427,6 +437,11 @@ describe("omp gc subagent output", () => {
 			{ cells: [{ index: 0, code: "one()", output: COPY, status: "complete" }], language: "js" },
 		],
 		["grep", { pattern: "x" }, { matchCount: 1, fileCount: 1, files: [COPY], displayContent: COPY }],
+		[
+			"read",
+			{ path: "docs/a.md:100-400" },
+			{ contentType: "text/markdown", displayContent: { text: COPY, startLine: 100 } },
+		],
 		[
 			"bash",
 			{ command: "run" },

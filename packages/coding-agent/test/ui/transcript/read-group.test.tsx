@@ -10,6 +10,7 @@ import { expect, test } from "bun:test";
 import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
+import { formatExpiredOutputNotice } from "../../../src/tools/output-meta-format";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../../src/ui/transcript/read-group";
 import { nativeShell } from "../../helpers/native-shell";
 function result(text: string, details?: Record<string, unknown>, isError = false): ReadResult {
@@ -56,6 +57,29 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		group.updateResult(result("ok"), false, "a");
 		expect(block().children()[0]).toBe(row);
 		expect(propsOf(row).target).toBe("Read");
+	});
+
+	test("an expired read previews its notice and kept end without line numbers", async () => {
+		const group = new ReadGroup({ showContentPreview: true });
+		const notice = formatExpiredOutputNotice([]);
+		group.updateArgs({ path: "src/a.ts:100-400" }, "a");
+		group.updateResult(
+			{
+				content: [
+					{ type: "text", text: notice },
+					{ type: "text", text: "the kept end" },
+				],
+			},
+			false,
+			"a",
+		);
+		group.seal();
+		await using ui = await nativeShell();
+		ui.shell.transcript.append(() => ReadGroupBlock({ group }));
+		const { p } = ui.node("code");
+		expect(p.text).toBe(`${notice}\nthe kept end`);
+		expect(p.numbers).toBeUndefined();
+		expect(p.start).toBeUndefined();
 	});
 
 	test("opening a grouped Markdown preview leaves the other read folded", async () => {
