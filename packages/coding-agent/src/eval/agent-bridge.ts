@@ -30,61 +30,125 @@ export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
 
 interface AgentHandleEntry {
 	ownerId: string;
+	generation: number;
 	job?: AsyncJob;
 	snapshot?: EvalHandleSnapshot;
 	evictionTimer?: NodeJS.Timeout;
 }
 
 const AGENT_HANDLE_RETENTION_MS = 30 * 60 * 1000;
-const agentHandles = new WeakMap<AsyncJobManagerApi, Map<string, AgentHandleEntry>>();
+type AgentHandleEntries = Map<string, Map<number, AgentHandleEntry>>;
+const agentHandles = new WeakMap<AsyncJobManagerApi, AgentHandleEntries>();
 
-function deleteAgentHandleEntry(entries: Map<string, AgentHandleEntry>, id: string, entry: AgentHandleEntry): void {
-	if (entries.get(id) !== entry) return;
+function deleteAgentHandleEntry(
+	entries: AgentHandleEntries,
+	id: string,
+	byGeneration: Map<number, AgentHandleEntry>,
+	entry: AgentHandleEntry,
+): void {
+	if (byGeneration.get(entry.generation) !== entry) return;
 	clearTimeout(entry.evictionTimer);
-	entries.delete(id);
+	byGeneration.delete(entry.generation);
+	if (byGeneration.size === 0 && entries.get(id) === byGeneration) {
+		entries.delete(id);
+	}
 }
 
-function armAgentHandleEviction(entries: Map<string, AgentHandleEntry>, id: string, entry: AgentHandleEntry): void {
+function armAgentHandleEviction(
+	entries: AgentHandleEntries,
+	id: string,
+	byGeneration: Map<number, AgentHandleEntry>,
+	entry: AgentHandleEntry,
+): void {
 	clearTimeout(entry.evictionTimer);
 	const timer = setTimeout(() => {
-		deleteAgentHandleEntry(entries, id, entry);
+		deleteAgentHandleEntry(entries, id, byGeneration, entry);
 	}, AGENT_HANDLE_RETENTION_MS);
 	timer.unref?.();
 	entry.evictionTimer = timer;
 }
 
-function createAgentHandleEntry(
-	ownerId: string,
-	id: string,
-	manager: AsyncJobManagerApi,
-	job: AsyncJob,
-): { entries: Map<string, AgentHandleEntry>; entry: AgentHandleEntry } {
-	let entries = agentHandles.get(manager);
-	if (!entries) {
-		entries = new Map();
-		agentHandles.set(manager, entries);
-	}
-	const existing = entries.get(id);
-	if (existing) clearTimeout(existing.evictionTimer);
-	const entry: AgentHandleEntry = { ownerId, job };
-	entries.set(id, entry);
-	return { entries, entry };
-}
-
 function captureAgentHandleSnapshot(
-	entries: Map<string, AgentHandleEntry>,
+	entries: AgentHandleEntries,
 	id: string,
+	byGeneration: Map<number, AgentHandleEntry>,
 	entry: AgentHandleEntry,
 	job: AsyncJob | undefined,
 ): EvalHandleSnapshot | undefined {
-	if (entries.get(id) !== entry) return undefined;
+	if (byGeneration.get(entry.generation) !== entry) return undefined;
 	if (entry.snapshot) return entry.snapshot;
 	if (!job || job.status === "running") return undefined;
 	const snapshot = agentSnapshot({ kind: "agent", id }, job);
 	entry.snapshot = snapshot;
 	entry.job = undefined;
-	armAgentHandleEviction(entries, id, entry);
+	armAgentHandleEviction(entries, id, byGeneration, entry);
 	return snapshot;
+}
+
+/** Track one agent job generation so its settled snapshot remains resolvable after job-row eviction. */
+export function retainAgentHandleJob(ownerId: string, id: string, manager: AsyncJobManagerApi, job: AsyncJob): void {
+	let entries = agentHandles.get(manager);
+	if (!entries) {
+		entries = new Map();
+		agentHandles.set(manager, entries);
+	}
+	let byGeneration = entries.get(id);
+	if (!byGeneration) {
+		byGeneration = new Map();
+		entries.set(id, byGeneration);
+	}
+	const existing = byGeneration.get(job.generation);
+	if (existing) {
+		if (!existing.snapshot && job.status !== "running") {
+			captureAgentHandleSnapshot(entries, id, byGeneration, existing, job);
+		}
+		return;
+	}
+	const entry: AgentHandleEntry = { ownerId, generation: job.generation, job };
+	byGeneration.set(job.generation, entry);
+	if (job.status !== "running") {
+		captureAgentHandleSnapshot(entries, id, byGeneration, entry, job);
+		return;
+	}
+	const trackedEntries = entries;
+	const trackedByGeneration = byGeneration;
+	void job.promise.finally(() => {
+		const current = manager.getJob(id);
+		const settledJob =
+			current && current.generation === job.generation && current.ownerId === job.ownerId ? current : job;
+		if (!captureAgentHandleSnapshot(trackedEntries, id, trackedByGeneration, entry, settledJob)) {
+			deleteAgentHandleEntry(trackedEntries, id, trackedByGeneration, entry);
+		}
+	});
+}
+
+/** Resolve a retained settled agent handle entry and its generation for an owner and job manager. */
+export function getAgentHandleEntrySnapshot(
+	ownerId: string,
+	id: string,
+	manager: AsyncJobManagerApi,
+	generation?: number,
+): { snapshot: EvalHandleSnapshot; generation: number } | undefined {
+	const entries = agentHandles.get(manager);
+	const byGeneration = entries?.get(id);
+	if (!entries || !byGeneration || byGeneration.size === 0) return undefined;
+	let entry: AgentHandleEntry | undefined;
+	if (generation !== undefined) {
+		entry = byGeneration.get(generation);
+	} else {
+		for (const candidate of byGeneration.values()) {
+			entry = candidate;
+		}
+	}
+	if (!entry || entry.ownerId !== ownerId) return undefined;
+	if (entry.snapshot) return { snapshot: entry.snapshot, generation: entry.generation };
+	const current = entry.job ? manager.getJob(id) : undefined;
+	const job =
+		entry.job && current && current.generation === entry.job.generation && current.ownerId === entry.job.ownerId
+			? current
+			: entry.job;
+	const snapshot = captureAgentHandleSnapshot(entries, id, byGeneration, entry, job);
+	return snapshot ? { snapshot, generation: entry.generation } : undefined;
 }
 
 /** Resolve a retained settled agent handle snapshot for an owner and job manager. */
@@ -92,22 +156,22 @@ export function getAgentHandleSnapshot(
 	ownerId: string,
 	id: string,
 	manager: AsyncJobManagerApi,
+	generation?: number,
 ): EvalHandleSnapshot | undefined {
-	const entries = agentHandles.get(manager);
-	const entry = entries?.get(id);
-	if (!entries || !entry || entry.ownerId !== ownerId) return undefined;
-	if (entry.snapshot) return entry.snapshot;
-	return captureAgentHandleSnapshot(entries, id, entry, entry.job);
+	return getAgentHandleEntrySnapshot(ownerId, id, manager, generation)?.snapshot;
 }
 
 /** Remove every retained agent handle owned by an agent session on a job manager. */
 export function releaseAgentHandles(ownerId: string, manager: AsyncJobManagerApi): void {
 	const entries = agentHandles.get(manager);
 	if (!entries) return;
-	for (const [id, entry] of entries) {
-		if (entry.ownerId !== ownerId) continue;
-		clearTimeout(entry.evictionTimer);
-		entries.delete(id);
+	for (const [id, byGeneration] of entries) {
+		for (const [generation, entry] of byGeneration) {
+			if (entry.ownerId !== ownerId) continue;
+			clearTimeout(entry.evictionTimer);
+			byGeneration.delete(generation);
+		}
+		if (byGeneration.size === 0) entries.delete(id);
 	}
 	if (entries.size === 0) agentHandles.delete(manager);
 }
@@ -149,6 +213,9 @@ export interface EvalAgentBridgeOptions {
 export interface EvalAgentHandleResult {
 	id: string;
 	agent: string;
+	/** Actual async job id when registration suffixed it to avoid colliding with an active job row. */
+	jobId?: string;
+	generation?: number;
 }
 
 export interface EvalAgentResult {
@@ -298,7 +365,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		}
 		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
-		manager.register(
+		const jobId = manager.register(
 			"task",
 			id,
 			async ({ signal, reportProgress, markRunning }) => {
@@ -337,16 +404,16 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			},
 			{ id, agentId: id, ownerId },
 		);
-		const registeredJob = manager.getJob(id);
+		const registeredJob = manager.getJob(jobId);
 		if (registeredJob) {
-			const { entries, entry } = createAgentHandleEntry(ownerId, id, manager, registeredJob);
-			void registeredJob.promise.finally(() => {
-				if (!captureAgentHandleSnapshot(entries, id, entry, manager.getJob(id) ?? registeredJob)) {
-					deleteAgentHandleEntry(entries, id, entry);
-				}
-			});
+			retainAgentHandleJob(ownerId, jobId, manager, registeredJob);
 		}
-		return { id, agent: policy.agentName };
+		return {
+			id,
+			agent: policy.agentName,
+			...(jobId !== id ? { jobId } : {}),
+			...(registeredJob ? { generation: registeredJob.generation } : {}),
+		};
 	} catch (error) {
 		if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
 		throw error;

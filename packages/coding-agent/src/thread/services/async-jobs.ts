@@ -329,6 +329,7 @@ function serveManager(
 		unwatchJobs: (manager, jobIds) => manager.unwatchJobs(jobIds),
 		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
+		consumeJobResult: (manager, id, match) => manager.consumeJobResult(id, match),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		transferJobs: (manager, fromOwnerId, ownerId) => manager.transferJobs(fromOwnerId, ownerId),

@@ -466,6 +466,12 @@ export interface AsyncJobFilter {
 	ownerId: string | undefined;
 }
 
+/** Specific job run identity used when an operation must not touch a reused id. */
+export interface AsyncJobMatch {
+	ownerId: string | undefined;
+	generation: number;
+}
+
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
 export interface AsyncJobRunContext {
 	jobId: string;
@@ -555,6 +561,8 @@ export interface AsyncJobManagerApi {
 	acknowledgeDeliveries(jobIds: string[]): number;
 	/** Mark settled job results as recovered by a foreground snapshot. */
 	consumeJobResults(jobIds: string[]): number;
+	/** Mark one specific job run (live row or pending delivery) as recovered by a foreground snapshot. */
+	consumeJobResult(id: string, match: AsyncJobMatch): boolean;
 	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
@@ -1217,6 +1225,54 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (this.#consumeJobResult(jobId)) consumed += 1;
 		}
 		return consumed;
+	}
+
+	/**
+	 * Mark one specific job run as recovered by a foreground snapshot.
+	 *
+	 * Guards live rows and pending deliveries by `(ownerId, generation)` so a
+	 * follow-up job reusing the same id is never consumed or dismissed.
+	 */
+	consumeJobResult(id: string, match: AsyncJobMatch): boolean {
+		const jobId = id.trim();
+		if (jobId.length === 0) return false;
+		const current = this.#jobs.get(jobId);
+		if (current) {
+			if (
+				current.generation !== match.generation ||
+				current.ownerId !== match.ownerId ||
+				current.status === "running"
+			) {
+				return false;
+			}
+			return this.consumeJobResults([jobId]) > 0;
+		}
+		const matchesRun = (entry: AsyncJobDelivery) =>
+			entry.jobId === jobId &&
+			entry.ownerId === match.ownerId &&
+			entry.jobSnapshot?.generation === match.generation &&
+			this.#currentDelivery(entry);
+		const otherPending = (entry: AsyncJobDelivery) =>
+			entry.jobId === jobId &&
+			this.#currentDelivery(entry) &&
+			(entry.ownerId !== match.ownerId || entry.jobSnapshot?.generation !== match.generation);
+		const hasMatch = this.#deliveries.some(matchesRun) || this.#inFlightDeliveries.some(matchesRun);
+		if (!hasMatch) return false;
+		if (this.#deliveries.some(otherPending) || this.#inFlightDeliveries.some(otherPending)) {
+			// Another run of this id also has a pending delivery: drop only queued
+			// entries for the matched run without suppressing the other run.
+			const before = this.#deliveries.length;
+			this.#deliveries.splice(0, this.#deliveries.length, ...this.#deliveries.filter(entry => !matchesRun(entry)));
+			if (this.#deliveries.length !== before) {
+				this.#notifyDeliveryQueueChanged();
+				this.#notifyDeliverySettled();
+				return true;
+			}
+			return false;
+		}
+		this.#supersededDeliveries.add(jobId);
+		this.acknowledgeDeliveries([jobId]);
+		return true;
 	}
 
 	/** True once a result was auto-delivered or recovered by a foreground snapshot. */

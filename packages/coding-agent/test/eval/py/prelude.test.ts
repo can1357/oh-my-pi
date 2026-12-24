@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { runEvalCancel, runEvalStatus, runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { runPrelude } from "./run-prelude";
 
@@ -22,7 +25,7 @@ async function withBridge(
 		fetch: async request => {
 			const body = (await request.json()) as BridgeRequest;
 			requests.push(body);
-			return Response.json({ ok: true, value: respond(body) });
+			return Response.json({ ok: true, value: await respond(body) });
 		},
 	});
 	try {
@@ -391,5 +394,208 @@ describe("python prelude", () => {
 			{ op: "create", agent: "scout" },
 		]);
 		expect(requests.every(request => request.name === "__workpool__")).toBe(true);
+	});
+
+	it("returns settled turn-1 results from wait() when a keep-alive agent reactivates mid-wait", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+			const releaseFirst = Promise.withResolvers<string>();
+			const releaseSecond = Promise.withResolvers<string>();
+			const releaseTurn2 = Promise.withResolvers<string>();
+			manager.register("task", "first", () => releaseFirst.promise, {
+				id: "first",
+				ownerId: "Main",
+				agentId: "first",
+			});
+			manager.register("task", "second", () => releaseSecond.promise, {
+				id: "second",
+				ownerId: "Main",
+				agentId: "second",
+			});
+			const firstTurn1 = manager.getJob("first")!;
+
+			let spawned = 0;
+			const ids = ["first", "second"];
+			const { output } = await withBridge(
+				[
+					'first = agent("first")',
+					'second = agent("second")',
+					"print(json.dumps(wait([first, second], raise_errors=False)))",
+				].join("\n"),
+				async request => {
+					if (request.name === "__agent__") return { id: ids[spawned++]!, agent: "task" };
+					if (request.name !== "__wait__") throw new Error(`unexpected bridge call: ${request.name}`);
+					const waited = runEvalWait(request.args, { session });
+					releaseFirst.resolve("turn-1");
+					await firstTurn1.promise;
+					manager.evictCompletedJobs({ ownerId: "Main" });
+					manager.register("task", "first", () => releaseTurn2.promise, {
+						id: "first",
+						ownerId: "Main",
+						agentId: "first",
+					});
+					releaseSecond.resolve("second-done");
+					return await waited;
+				},
+			);
+			expect(output).toBe('["turn-1", "second-done"]\n');
+			expect(manager.isJobResultConsumed("second")).toBe(true);
+			expect(manager.isDeliverySuppressed("first")).toBe(false);
+			releaseTurn2.resolve("turn-2");
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("keeps the original assignment's answer on retry after timeout, eviction, and id reuse", async () => {
+		for (const order of ["fast-first", "slow-first"] as const) {
+			const manager = new AsyncJobManager({});
+			try {
+				const session = {
+					asyncJobManager: manager,
+					getAgentId: () => "Main",
+				} as Partial<ToolSession> as ToolSession;
+				const releaseSlow = Promise.withResolvers<string>();
+				const releaseTurn3 = Promise.withResolvers<string>();
+				manager.register("task", "fast", async () => "turn-1", {
+					id: "fast",
+					ownerId: "Main",
+					agentId: "fast",
+				});
+				manager.register("task", "slow", () => releaseSlow.promise, {
+					id: "slow",
+					ownerId: "Main",
+					agentId: "slow",
+				});
+				await manager.getJob("fast")?.promise;
+
+				let spawned = 0;
+				const ids = ["fast", "slow"];
+				let waitCount = 0;
+				let slowConsumedAfterRetry: boolean | undefined;
+				let followUpConsumedAfterRetry: boolean | undefined;
+				let followUpSuppressedAfterRetry: boolean | undefined;
+				const pair = order === "fast-first" ? "[fast, slow]" : "[slow, fast]";
+				const { output, requests } = await withBridge(
+					[
+						'fast = agent("fast")',
+						'slow = agent("slow")',
+						"try:",
+						`    wait(${pair}, timeout=0)`,
+						"except TimeoutError as error:",
+						"    print('timeout', str(error))",
+						`print('retried', json.dumps(wait(${pair})))`,
+						"print('status', fast.status, fast.cancel())",
+					].join("\n"),
+					async request => {
+						if (request.name === "__agent__") return { id: ids[spawned++]!, agent: "task" };
+						if (request.name === "__status__") return runEvalStatus(request.args, { session });
+						if (request.name === "__cancel__") return runEvalCancel(request.args, { session });
+						if (request.name !== "__wait__") throw new Error(`unexpected bridge call: ${request.name}`);
+						waitCount += 1;
+						if (waitCount === 1) {
+							const firstWait = await runEvalWait(request.args, { session });
+							manager.evictCompletedJobs({ ownerId: "Main" });
+							manager.register("task", "fast", async () => "turn-2", {
+								id: "fast",
+								ownerId: "Main",
+								agentId: "fast",
+							});
+							await manager.getJob("fast")?.promise;
+							releaseSlow.resolve("slow-done");
+							await manager.getJob("slow")?.promise;
+							return firstWait;
+						}
+						const secondWait = await runEvalWait(request.args, { session });
+						slowConsumedAfterRetry = manager.isJobResultConsumed("slow");
+						followUpConsumedAfterRetry = manager.isJobResultConsumed("fast");
+						followUpSuppressedAfterRetry = manager.isDeliverySuppressed("fast");
+						manager.evictCompletedJobs({ ownerId: "Main" });
+						manager.register("task", "fast", () => releaseTurn3.promise, {
+							id: "fast",
+							ownerId: "Main",
+							agentId: "fast",
+						});
+						return secondWait;
+					},
+				);
+				const expectedRetry = order === "fast-first" ? '["turn-1", "slow-done"]' : '["slow-done", "turn-1"]';
+				expect(output).toBe(
+					[
+						"timeout agent handle slow is still running",
+						`retried ${expectedRetry}`,
+						"status completed False",
+						"",
+					].join("\n"),
+				);
+				const waitCalls = requests.filter(request => request.name === "__wait__");
+				expect(waitCalls).toHaveLength(2);
+				expect((waitCalls[1]!.args.items as Array<{ id: string }>).map(item => item.id)).toEqual(["slow"]);
+				expect(slowConsumedAfterRetry).toBe(true);
+				expect(followUpConsumedAfterRetry).toBe(false);
+				expect(followUpSuppressedAfterRetry).toBe(false);
+				expect(manager.getJob("fast")?.status).toBe("running");
+				releaseTurn3.resolve("turn-3");
+			} finally {
+				await manager.dispose();
+			}
+		}
+	});
+
+	it("controls the registered jobId while keeping the agent name for handle links and messages", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+			const releaseFollowUp = Promise.withResolvers<string>();
+			const releaseSecond = Promise.withResolvers<string>();
+			manager.register("task", "Review", () => releaseFollowUp.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review",
+			});
+			const secondJobId = manager.register("task", "Review-2", () => releaseSecond.promise, {
+				id: "Review-2",
+				ownerId: "Main",
+				agentId: "Review-2",
+			});
+			expect(secondJobId).toBe("Review-2-2");
+			const secondGen = manager.getJob(secondJobId)!.generation;
+			const messages: Array<Record<string, unknown>> = [];
+
+			const { output } = await withBridge(
+				[
+					'h = agent("second", label="Review")',
+					'h.send("note")',
+					"cancelled = h.cancel()",
+					'print(json.dumps({"id": h.id, "handle": h.handle, "cancelled": cancelled, "status": h.status}))',
+				].join("\n"),
+				request => {
+					if (request.name === "__agent__") {
+						return { id: "Review-2", agent: "task", jobId: secondJobId, generation: secondGen };
+					}
+					if (request.name === "__status__") return runEvalStatus(request.args, { session });
+					if (request.name === "__cancel__") return runEvalCancel(request.args, { session });
+					if (request.name === "write") {
+						messages.push(request.args);
+						return { text: "sent" };
+					}
+					throw new Error(`unexpected bridge call: ${request.name}`);
+				},
+			);
+			expect(JSON.parse(output.trim())).toEqual({
+				id: "Review-2",
+				handle: "agent://Review-2",
+				cancelled: true,
+				status: "cancelled",
+			});
+			expect(messages).toEqual([{ path: "agent://Review-2", content: "note", i: "Messaging agent" }]);
+			expect(manager.getJob("Review-2")?.status).toBe("running");
+			expect(manager.getJob("Review-2-2")?.status).toBe("cancelled");
+			releaseSecond.resolve("stopped");
+			releaseFollowUp.resolve("follow-up-done");
+		} finally {
+			await manager.dispose();
+		}
 	});
 });

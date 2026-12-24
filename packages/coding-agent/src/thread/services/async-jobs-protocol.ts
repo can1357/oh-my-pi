@@ -23,6 +23,7 @@ import {
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
+	type AsyncJobMatch,
 	type AsyncJobReapResult,
 	type AsyncJobRunResult,
 	type AsyncJobType,
@@ -213,6 +214,7 @@ export type AsyncJobManagerProtocol = {
 	unwatchJobs: RpcMethod<[jobIds: string[]], number>;
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
+	consumeJobResult: RpcMethod<[id: string, match: AsyncJobMatch], boolean>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;

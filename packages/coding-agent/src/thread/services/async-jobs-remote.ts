@@ -287,6 +287,7 @@ export class RemoteAsyncJobManager
 		unwatchJobs: "callSync",
 		acknowledgeDeliveries: "callSync",
 		consumeJobResults: "callSync",
+		consumeJobResult: "callSync",
 		isJobResultConsumed: "callSync",
 		transferJobs: "callSync",
 		evictCompletedJobs: "callSync",
