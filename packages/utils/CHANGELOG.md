@@ -4,7 +4,7 @@
 
 ### Added
 
-- `logger.setBackgroundWrites(true)` writes log records off the calling thread, for processes that read keys.
+- `logger.setBackgroundWrites(true)` writes log records off the calling thread, for processes that read keys. ([#24192](https://github.com/can1357/oh-my-pi/pull/24192) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24
 
