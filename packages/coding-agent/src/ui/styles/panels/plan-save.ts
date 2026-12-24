@@ -1,5 +1,5 @@
 /** The plan-save prompt: a `Save plan` box holding the path field and the keys. */
-import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, CARET_MARK, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspInputProps } from "@oh-my-pi/pi-wire";
@@ -17,7 +17,7 @@ defineRolePainter("col", "omp.planSave", (node, cx): Block => {
 	let field: string;
 	if (text === "") {
 		const suggested = termOf<{ suggested: string }>(node).suggested ?? "";
-		field = `${theme.style("inverse", " ")}${theme.fg("dim", truncate(suggested, Math.max(0, room - 1), theme.symbols.ellipsis))}`;
+		field = `${CARET_MARK}${theme.style("inverse", " ")}${theme.fg("dim", truncate(suggested, Math.max(0, room - 1), theme.symbols.ellipsis))}`;
 	} else field = inputLine(text, props.cursor ?? text.length, room, "");
 	const hints = theme.fg(
 		"dim",

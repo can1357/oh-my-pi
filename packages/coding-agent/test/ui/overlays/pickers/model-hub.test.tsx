@@ -7,7 +7,9 @@ import type {
 	ModelHubRegistry,
 	ModelHubSource,
 } from "../../../../src/modes/view-model/overlays/model-hub";
+import { ModelHub } from "../../../../src/ui/overlays/pickers/model-hub";
 import { ModelHubState } from "../../../../src/ui/overlays/pickers/model-hub-state";
+import { mountLayer } from "../../../helpers/layer-terminal";
 import { keyFromRaw } from "../harness";
 
 const mk = (id: string, provider: string, reasoning = false, input: ("text" | "image")[] = ["text"]): Model =>
@@ -115,6 +117,33 @@ describe("model hub flows the corpus does not record", () => {
 		press("\x1b");
 		expect(hub.strip).toBeNull();
 		hub.dispose();
+	});
+
+	test("the terminal's cursor leaves the search while a role strip or a pending assignment takes the keys", () => {
+		const layer = mountLayer(
+			() => (
+				<ModelHub
+					source={source}
+					registry={registry}
+					scopedModels={models.map(model => ({ model }))}
+					callbacks={{ onAssign: () => new Promise(() => {}), onUnassign: () => {}, onCancel: () => {} }}
+				/>
+			),
+			{ columns: 100, rows: 40 },
+		);
+		try {
+			layer.handleInput("haiku");
+			const row = layer.lines().findIndex(line => line.includes("> haiku"));
+			expect(layer.term.cursor()?.row).toBe(row);
+			layer.press("enter");
+			expect(layer.text()).toContain("claude-haiku →");
+			expect(layer.term.cursor()).toBeNull();
+			layer.press("enter");
+			expect(layer.text()).toContain("Applying model…");
+			expect(layer.term.cursor()).toBeNull();
+		} finally {
+			layer.dispose();
+		}
 	});
 
 	test("the Roles view edits the ctrl+p cycle and fallback order", () => {

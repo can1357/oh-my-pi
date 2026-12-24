@@ -1,4 +1,5 @@
 /** `omp.standalone`: the standalone select prompt, the bare list rows plus the search line when it scrolls. */
+import { CARET_MARK } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, paintPickerList, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
@@ -19,7 +20,7 @@ definePickerLook(STANDALONE_LOOK, (node, cx) => {
 			const at = Math.min(query.length, Math.max(0, props.cursor ?? query.length));
 			const chars = Array.from(query.slice(at));
 			const under = chars.shift() ?? " ";
-			line = `${theme.style("muted", "  Search: ")}${query.slice(0, at)}${theme.style("inverse", under)}${chars.join("")}`;
+			line = `${theme.style("muted", "  Search: ")}${query.slice(0, at)}${CARET_MARK}${theme.style("inverse", under)}${chars.join("")}`;
 		}
 		rows.push(truncate(line, cx.width, theme.symbols.ellipsis));
 	}

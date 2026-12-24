@@ -7,7 +7,7 @@
  * rows while open.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, CARET_MARK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
 	boxBottom,
 	boxRow,
@@ -112,7 +112,9 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	const inner = Math.max(1, width - 4);
 	const helpRows = wrap(theme.style("muted", help(theme)), inner);
 	const head = ["", ...helpRows];
-	head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
+	const search = caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner);
+	// The label editor has the keys, even where a short screen cuts it off.
+	head.push(term.label ? search.replace(CARET_MARK, "") : search);
 	const body: string[] = [""];
 	const hits: Hit[] = [];
 	if (term.label) {

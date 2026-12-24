@@ -4,7 +4,8 @@ import { signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { createSurface, type Surface, type SurfaceTemplate, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
-import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { CARET_MARK, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 
 import { Vt } from "../driver-output/vt";
@@ -133,6 +134,67 @@ describe("TermBackend animation", () => {
 		backend.stop();
 		expect(clockReads).toBeGreaterThan(3);
 		expect(new Set(driver.frames.map(frame => frame.viewport.join("\n"))).size).toBeGreaterThan(3);
+	});
+});
+
+describe("TermBackend marked carets", () => {
+	// A search keeps its caret above the field being typed into.
+	const rows = [`${CARET_MARK}\x1b[7m \x1b[27m`, `ね${CARET_MARK}\x1b[7m \x1b[27m`];
+
+	it("puts the cursor on the last one of a layer, under no modal sheet", () => {
+		const sheet = signal(false);
+		const term = createTestTerminal(
+			() => ({
+				layer: [
+					<overlay size="full">
+						<rows role="test.image" lines={rows} />
+					</overlay>,
+					() => sheet() && <overlay modal>help</overlay>,
+				],
+			}),
+			{ columns: 12, rows: 4 },
+		);
+		try {
+			term.render();
+			// Past the sheet's own frame, a row and two cells.
+			expect(term.cursor()).toEqual({ row: 2, col: 4 });
+			sheet.set(true);
+			term.render();
+			expect(term.cursor()).toBeNull();
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("skips one below the screen, and all of them without a hardware cursor", () => {
+		const hardwareCursor = signal(true);
+		const term = createTestTerminal(
+			() => ({ layer: <rows role="test.image" lines={[rows[0]!, "", "", rows[1]!]} /> }),
+			{ columns: 12, rows: 3, hardwareCursor },
+		);
+		try {
+			term.render();
+			expect(term.cursor()).toEqual({ row: 0, col: 0 });
+			hardwareCursor.set(false);
+			term.render();
+			expect(term.cursor()).toBeNull();
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it.each(["inline", "fullscreen"] as const)("puts the cursor on the last one of an %s dock", screen => {
+		const term = createTestTerminal(() => ({ dock: <rows role="test.image" lines={rows} /> }), {
+			columns: 12,
+			rows: 4,
+			screen: () => screen,
+		});
+		try {
+			term.render();
+			expect(term.cursor()).toEqual({ row: screen === "inline" ? 1 : 3, col: 2 });
+		} finally {
+			term.dispose();
+		}
 	});
 });
 

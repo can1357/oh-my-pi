@@ -2,6 +2,7 @@
  * Pieces the picker screen looks share: a query field with its caret, key
  * hint rows, search-hit highlighting.
  */
+import { CARET_MARK } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { renderInline } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import { lexInline } from "@oh-my-pi/pi-tui/text/markdown/lexer";
@@ -32,7 +33,7 @@ export function caretField(theme: Theme, prompt: string, text: string, cursor: n
 	}
 	const tailRoom = Math.max(0, room - visibleWidth(head) - caretWidth);
 	const tail = sliceCells(after, 0, tailRoom).text;
-	return `${prompt}${head}${theme.style("inverse", caret)}${tail}`;
+	return `${prompt}${head}${CARET_MARK}${theme.style("inverse", caret)}${tail}`;
 }
 
 /** One key hint: the keycaps and what they do. */

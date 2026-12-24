@@ -6,6 +6,7 @@
  */
 import { type Accessor, type Reactive, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { CARET_MARK } from "@oh-my-pi/pi-tui/term/paint";
 import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -318,7 +319,7 @@ export class LogViewerModel {
 		const expandedCount = entries.expandedCount;
 		const limit = entries.historyLimitReached ? `  ${theme.fg("warning", "history limit reached")}` : "";
 		const summary = `${theme.fg("muted", "showing")} ${theme.fg("accent", `${entries.visibleCount}/${entries.count}`)}  ${theme.fg("muted", "selected")} ${theme.fg(count > 0 ? "accent" : "muted", String(count))}  ${theme.fg("muted", "expanded")} ${theme.fg(expandedCount > 0 ? "accent" : "muted", String(expandedCount))}${limit}`;
-		const caret = theme.style("inverse", " ");
+		const caret = CARET_MARK + theme.style("inverse", " ");
 		const query =
 			this.#filter.length === 0
 				? `${caret}${theme.fg("muted", "type to filter")}`

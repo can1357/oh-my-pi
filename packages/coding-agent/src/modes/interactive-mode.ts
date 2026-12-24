@@ -2265,6 +2265,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.screen.set(cfgTuiScreen.get(this.settings));
 		this.#frame.copyOnSelect.set(cfgTuiCopyOnSelect.get(this.settings));
 		this.#frame.wheelLines.set(cfgTuiWheelLines.get(this.settings));
+		this.#frame.hardwareCursor.set(cfgShowHardwareCursor.get(this.settings));
 		this.#frame.scrollbar.set(cfgTuiScrollbar.get(this.settings));
 		this.#frame.exitTranscript.set(cfgTuiExitTranscript.get(this.settings));
 		this.#frame.fullscreenMouse.set(cfgTuiFullscreenMouse.get(this.settings));
@@ -4007,6 +4008,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"tui.copyOnSelect",
 				"tui.wheelLines",
 				"tui.scrollbar",
+				"showHardwareCursor",
 				"tui.exitTranscript",
 				"tui.fullscreenMouse",
 			)

@@ -20,7 +20,7 @@ import type { TspPrefsControl, TspPrefsProps, TspPrefsRow } from "@oh-my-pi/pi-w
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
 import { sliceCells, spaces, truncate, visibleWidth, wrap } from "../../text/width";
-import { type Block, definePainter, type Hit, type PaintContext } from "../paint";
+import { type Block, CARET_MARK, definePainter, type Hit, type PaintContext } from "../paint";
 import { type WidgetAction, widgetKeys } from "../keymap";
 import "../widgets/prefs";
 import { nodeState } from "../widgets";
@@ -272,7 +272,7 @@ export function inputLine(text: string, cursor: number, width: number, prompt = 
 	const beforeWidth = visibleWidth(before);
 	const underWidth = visibleWidth(under);
 	const tail = sliceCells(after, 0, Math.max(0, room - beforeWidth - underWidth), true).text;
-	const line = `${before}\x1b[7m${under}\x1b[27m${tail}`;
+	const line = `${before}${CARET_MARK}\x1b[7m${under}\x1b[27m${tail}`;
 	return prompt + line + spaces(Math.max(0, room - (beforeWidth + underWidth + visibleWidth(tail))));
 }
 
@@ -832,7 +832,9 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	if (searching) {
 		const field = searchNode?.props();
 		const cursor = field && "cursor" in field && typeof field.cursor === "number" ? field.cursor : undefined;
-		rows.push(frameRow(theme, searchBanner(theme, props, cursor, inner), width));
+		const banner = searchBanner(theme, props, cursor, inner);
+		// An open editor has the keys, so the terminal's cursor stays off the search.
+		rows.push(frameRow(theme, editing || editorNode ? banner.replace(CARET_MARK, "") : banner, width));
 	}
 	for (let i = 0; i < contentRows; i++) rows.push(frameRow(theme, content[i] ?? "", width));
 	for (const line of previewRows) rows.push(frameRow(theme, line, width));

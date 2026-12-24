@@ -268,6 +268,26 @@ it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close",
 	expect(ui.shell.overlays.open()).toBe(false);
 });
 
+it("shows the terminal's cursor only on the Git field being edited", () =>
+	withGitScreen(async (term, app) => {
+		const cursorAfter = (text: string) =>
+			term.waitFor(screen => {
+				const { x, y } = term.engine.cursor;
+				return screen[y]?.slice(0, x).endsWith(text) === true;
+			});
+		expect(term.engine.cursor.visible).toBe(false);
+		term.feed("c");
+		term.type("summary");
+		term.press("enter");
+		term.type("body");
+		await cursorAfter("body");
+		term.press("up");
+		await cursorAfter("summary");
+		term.press("tab");
+		await term.waitFor(() => !term.engine.cursor.visible);
+		expect(app.sidebar.editing()).toBeUndefined();
+	}));
+
 it("keeps typing in the Git commit summary after a click into the field", async () => {
 	ensureTheme();
 	await using ui = await nativeShell();

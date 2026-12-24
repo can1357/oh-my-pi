@@ -40,6 +40,7 @@ export interface TestTerminalOptions {
 	readonly copySelection?: TermBackendOptions["copySelection"];
 	readonly copyOnSelect?: TermBackendOptions["copyOnSelect"];
 	readonly wheelLines?: TermBackendOptions["wheelLines"];
+	readonly hardwareCursor?: TermBackendOptions["hardwareCursor"];
 	readonly scrollbar?: TermBackendOptions["scrollbar"];
 	readonly spinnerInterval?: TermBackendOptions["spinnerInterval"];
 	readonly reduceMotion?: TermBackendOptions["reduceMotion"];
@@ -189,6 +190,7 @@ export function createTestTerminal(template: () => SurfaceTemplate, options: Tes
 		...(options.copySelection ? { copySelection: options.copySelection } : {}),
 		...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 		...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
+		...(options.hardwareCursor ? { hardwareCursor: options.hardwareCursor } : {}),
 		...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 		...(options.spinnerInterval === undefined ? {} : { spinnerInterval: options.spinnerInterval }),
 		...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),

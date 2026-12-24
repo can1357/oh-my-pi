@@ -8,7 +8,14 @@
  * selection in view. Short or narrow terminals drop the frame.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	CARET_MARK,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, sliceColumns, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -179,7 +186,7 @@ function composerLine(theme: Theme, text: string, cursor: number, width: number,
 	const caretCol = caretAt - start;
 	const head = sliceColumns(shown, 0, caretCol);
 	const tail = sliceColumns(shown, caretCol + visibleWidth(caretChar), room);
-	return `${theme.fg("accent", prompt)}${head}${glyph ?? `\x1b[7m${caretChar}\x1b[27m`}${tail}`;
+	return `${theme.fg("accent", prompt)}${head}${glyph ?? `${CARET_MARK}\x1b[7m${caretChar}\x1b[27m`}${tail}`;
 }
 
 /** The key hints of the footer. */

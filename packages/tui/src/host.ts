@@ -51,6 +51,7 @@ export interface HostOptions extends Pick<
 	| "copySelection"
 	| "copyOnSelect"
 	| "wheelLines"
+	| "hardwareCursor"
 	| "scrollbar"
 	| "exitTranscript"
 	| "spinnerInterval"
@@ -535,6 +536,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...(options.copySelection ? { copySelection: options.copySelection } : {}),
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
+			...(options.hardwareCursor ? { hardwareCursor: options.hardwareCursor } : {}),
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.onKey ? { onKey: options.onKey } : {}),

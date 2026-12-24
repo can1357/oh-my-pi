@@ -15,7 +15,7 @@
  * pointer; the hovered entry is highlighted.
  */
 import { formatNumber } from "@oh-my-pi/pi-utils";
-import type { Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { CARET_MARK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, PICKER_HOVER, sheetHit } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { pickerStep } from "@oh-my-pi/pi-tui/term/widgets/picker";
 import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
@@ -240,7 +240,7 @@ function modelLine(pen: Pen, role: HubBadge | undefined, model: HubModel | undef
 function fieldText(field: HubField): string {
 	const { text, cursor } = field;
 	const at = text.slice(cursor, cursor + 1) || " ";
-	return `${text.slice(0, cursor)}\x1b[7m${at}\x1b[27m${text.slice(cursor + 1)}`;
+	return `${text.slice(0, cursor)}${CARET_MARK}\x1b[7m${at}\x1b[27m${text.slice(cursor + 1)}`;
 }
 
 // ─── Frame ──────────────────────────────────────────────────────────────────

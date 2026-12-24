@@ -116,6 +116,8 @@ const TOGGLE_PILL = 8;
 /** What the sidebar shows at one size. */
 export interface SidebarLayout {
 	readonly rows: readonly SidebarRow[];
+	/** Whether the sidebar has the keyboard. */
+	readonly focused: boolean;
 }
 
 /** Host callbacks of a {@link SidebarModel}. */
@@ -783,7 +785,7 @@ export class SidebarModel {
 		for (let i = 0; i < listHeight; i++) visible.push(list[this.#top + i]);
 		visible.push(...pinned);
 		this.#visibleRows = visible.slice(0, height);
-		return { rows: this.#visibleRows.map(placed => placed?.row ?? { kind: "blank" }) };
+		return { rows: this.#visibleRows.map(placed => placed?.row ?? { kind: "blank" }), focused };
 	}
 
 	#toggleRow(width: number): PlacedRow {
