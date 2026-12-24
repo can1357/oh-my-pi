@@ -195,6 +195,14 @@ interface ImagePasteSink {
 	attachAudio?(path: string): Promise<void>;
 }
 
+/** A submission's text and attachments as the input hooks left them. */
+interface HookedInput {
+	text: string;
+	images?: ImageContent[];
+	imageLinks?: (string | undefined)[];
+	richText?: readonly RichTextPart[];
+}
+
 /** An image paste's hold on later input, until the paste is in the draft (`InputController#trackImagePaste`). */
 interface PasteHold {
 	/** Let input through before the paste settles: its chip is in the draft. */
@@ -891,6 +899,7 @@ export class InputController {
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
 			["app.session.resume", () => this.ctx.showSessionSelector()],
 			["app.message.followUp", () => void this.handleFollowUp()],
+			["app.message.aside", () => void this.handleAside()],
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
 			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
@@ -1612,15 +1621,7 @@ export class InputController {
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
 		richText?: readonly RichTextPart[],
-	): Promise<
-		| {
-				text: string;
-				images?: ImageContent[];
-				imageLinks?: (string | undefined)[];
-				richText?: readonly RichTextPart[];
-		  }
-		| undefined
-	> {
+	): Promise<HookedInput | undefined> {
 		const masked = this.ctx.session.obfuscator?.obfuscate(text) ?? text;
 		const result = await this.ctx.session.extensionRunner?.emitInput(masked, images, "interactive");
 		if (result?.handled) return undefined;
@@ -2898,6 +2899,75 @@ export class InputController {
 		}
 	}
 
+	/**
+	 * Pass a detached draft through the input hooks in submission order (shared with Enter, see
+	 * `#submissionHookOrder`). Undefined when a hook consumed it, or threw and it went back to the composer.
+	 */
+	async #passInputHooks(
+		text: string,
+		richText?: readonly RichTextPart[],
+		images?: ImageContent[],
+		imageLinks?: (string | undefined)[],
+	): Promise<HookedInput | undefined> {
+		const earlier = this.#submissionHookOrder;
+		const hooksDone = Promise.withResolvers<void>();
+		this.#submissionHookOrder = hooksDone.promise;
+		try {
+			await earlier;
+			if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+			if (!this.ctx.session.extensionRunner?.hasHandlers("input")) return { text, richText, images, imageLinks };
+			try {
+				return await this.#runInputHandlers(text, images, imageLinks, richText);
+			} catch (error) {
+				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				return undefined;
+			}
+		} finally {
+			hooksDone.resolve();
+		}
+	}
+
+	/**
+	 * Send the draft as an aside whatever `steeringTarget` says. With no run to answer beside, or while an
+	 * approval or a question waits (an aside's request would steer main past it), it is a `/btw` question.
+	 */
+	async handleAside(): Promise<void> {
+		const composer = this.ctx.composer;
+		// Sent with its attachments: one still loading holds the aside until it is in.
+		if (composer.afterAttachments(() => void this.handleAside())) return;
+		const draft = this.#captureDraft(composer.expandedText().trim(), composer.richText());
+		if (!draft.text && !draft.images && !draft.audios) return;
+		// Only a plain message can be an aside; commands and audio (a side turn cannot hear it) go as Enter sends them.
+		if (
+			draft.audios ||
+			draft.text.startsWith("/") ||
+			isCommandDraft(draft.text, draft.richText) ||
+			parseQueueShorthand(draft.text) !== undefined ||
+			parseBtwShortcutInput(draft.text) !== undefined
+		) {
+			composer.submit();
+			return;
+		}
+		// Detach before the first await: a second press cannot send the same draft.
+		this.#clearDraft();
+		const input = await this.#passInputHooks(draft.text, draft.richText, draft.images, draft.imageLinks);
+		if (!input) return;
+		const { text, richText, images, imageLinks } = input;
+		composer.addToHistory(text, richText);
+		const question = richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator });
+		const working =
+			this.ctx.session.isStreaming &&
+			!this.ctx.session.isCompacting &&
+			!this.ctx.approvalOwnsComposer &&
+			!this.ctx.isAskWaiting;
+		if (working && (await this.ctx.askBtwWhileWorking({ question, images, draft: { text, richText, imageLinks } }))) {
+			return;
+		}
+		if (await this.ctx.handleBtwCommand(question, images)) return;
+		restoreDetachedDraft(composer, richText ?? text, images, imageLinks);
+	}
+
 	/** Send editor text as a follow-up message (queued behind current stream). */
 	async handleFollowUp(): Promise<void> {
 		// Sent with its attachments: one still loading holds the follow-up until it is in.
@@ -2927,29 +2997,11 @@ export class InputController {
 			if (this.#submissionDispatches.delete(dispatch.promise)) dispatch.resolve();
 		};
 		try {
-			// Input hooks pass in submission order (shared with Enter, see `#submissionHookOrder`), so a
-			// slow hook on a queued `/compact` cannot let later input reach the queues first. Dispatch past
-			// this point decides queue placement synchronously.
-			const earlier = this.#submissionHookOrder;
-			const hooksDone = Promise.withResolvers<void>();
-			this.#submissionHookOrder = hooksDone.promise;
-			try {
-				await earlier;
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
-					try {
-						const input = await this.#runInputHandlers(text, images, imageLinks, richText);
-						if (!input) return;
-						({ text, richText, images, imageLinks } = input);
-					} catch (error) {
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-						return;
-					}
-				}
-			} finally {
-				hooksDone.resolve();
-			}
+			// In submission order, so a slow hook on a queued `/compact` cannot let later input reach the
+			// queues first. Dispatch past this point decides queue placement synchronously.
+			const input = await this.#passInputHooks(text, richText, images, imageLinks);
+			if (!input) return;
+			({ text, richText, images, imageLinks } = input);
 			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, audios);
 		} finally {
 			admitted();

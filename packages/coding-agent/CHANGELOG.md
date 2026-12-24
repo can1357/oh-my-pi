@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Bind a key to `app.message.aside` to send one message as an aside while the agent works, whatever `steeringTarget` is set to; when the agent is idle it asks a `/btw` question. Unbound by default.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

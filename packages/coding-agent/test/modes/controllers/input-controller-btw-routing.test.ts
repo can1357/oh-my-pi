@@ -78,6 +78,67 @@ describe("Enter while main works", () => {
 		expect(t.session.prompt).not.toHaveBeenCalled();
 	});
 
+	describe("app.message.aside", () => {
+		/** Main streaming with Alt+Enter bound to the aside key; `press` settles once the message is routed. */
+		const bound = (...args: Parameters<typeof streaming>) => {
+			const t = streaming(...args);
+			t.setKeys({ "app.message.aside": "alt+enter" });
+			const controller = new InputController(t.ctx);
+			controller.setupKeyHandlers();
+			controller.setupEditorSubmitHandler();
+			const handled = vi.spyOn(controller, "handleAside");
+			return {
+				...t,
+				send: async (text: string) => {
+					t.editor.setText(text);
+					t.press("alt+enter");
+					await handled.mock.results.at(-1)!.value;
+				},
+			};
+		};
+
+		it("asks the side conversation at once with steeringTarget: steer, and Enter still steers", async () => {
+			const t = bound({ steeringTarget: "steer" });
+			await t.send("why this approach?");
+			expect(t.askBtwWhileWorking.mock.calls.map(([message]) => message.question)).toEqual(["why this approach?"]);
+			expect(t.editor.text()).toBe("");
+			expect(t.session.prompt).not.toHaveBeenCalled();
+
+			await t.submit("use the other parser");
+			expect(t.askBtwWhileWorking).toHaveBeenCalledTimes(1);
+			expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		});
+
+		it("asks a /btw question when idle, while an approval waits, and when no side turn took it", async () => {
+			const idle = bound();
+			idle.session.isStreaming = false;
+			const approval = bound();
+			approval.ctx.approvalOwnsComposer = true;
+			for (const t of [idle, approval, bound({}, { takes: false })]) {
+				await t.send("what does this do?");
+				expect(t.ctx.handleBtwCommand).toHaveBeenCalledWith("what does this do?", undefined);
+				expect(t.session.prompt).not.toHaveBeenCalled();
+			}
+			expect(approval.askBtwWhileWorking).not.toHaveBeenCalled();
+		});
+
+		it("gives the draft back when nothing took it", async () => {
+			const t = bound({}, { takes: false });
+			t.ctx.handleBtwCommand = async () => false;
+			await t.send("what does this do?");
+			expect(t.editor.text()).toBe("what does this do?");
+			expect(t.session.prompt).not.toHaveBeenCalled();
+		});
+
+		it("does not interrupt queued work on an empty draft", async () => {
+			const t = bound();
+			Object.assign(t.session, { hasInterruptibleInput: true });
+			await t.send("");
+			expect(t.session.abort).not.toHaveBeenCalled();
+			expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		});
+	});
+
 	it("prompts main when the run ends while the message is held", async () => {
 		const t = streaming();
 		const sent = t.submit("also add new arrivals");
