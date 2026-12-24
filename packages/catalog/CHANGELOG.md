@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+
 ### Fixed
 
 - Fixed GitHub Copilot `mai-code-2` failing with HTTP 400 on MCP routing hints and title requests that set a temperature ([#24166](https://github.com/can1357/oh-my-pi/issues/24166), [#24176](https://github.com/can1357/oh-my-pi/pull/24176) by [@koeria](https://github.com/koeria)).
