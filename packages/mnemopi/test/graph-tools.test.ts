@@ -117,6 +117,18 @@ describe("EpisodicGraph gist participants", () => {
 		graph.storeGist(gist, "mem_openers");
 		expect(graph.findGistsByParticipant("Bob")).toHaveLength(1);
 	});
+
+	it.each([
+		"Wait… The one I met was Bob.",
+		'He said "Stop." The one I met was Bob.',
+		"(Done.) The one I met was Bob.",
+	])("ranks a mid-sentence name before an opener in %s", text => {
+		using db = openDatabase(":memory:");
+		const { participants } = new EpisodicGraph({ db }).extractGist(text, "mem_closers");
+		expect(participants).toContain("Bob");
+		expect(participants).toContain("The");
+		expect(participants.indexOf("Bob")).toBeLessThan(participants.indexOf("The"));
+	});
 });
 
 describe("EpisodicGraph links and traversal", () => {
