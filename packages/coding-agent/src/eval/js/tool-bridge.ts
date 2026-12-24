@@ -10,7 +10,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
 import { parseMCPProgress } from "../../tools/mcp-progress";
-import { ToolError } from "../../tools/tool-errors";
+import { ToolAbortError, ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 import { type EvalPreludeCallInfo, findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
@@ -554,7 +554,10 @@ async function runSessionTool(
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		recordCellToolCall(options, toolCallId, name, validatedArgs, failedCallResult(message));
+		// An interrupted call is no failure of the call: an aborted parallel cell must not look like a loop.
+		if (!options.signal?.aborted && !(error instanceof ToolAbortError)) {
+			recordCellToolCall(options, toolCallId, name, validatedArgs, failedCallResult(message));
+		}
 		options.emitStatus?.({ op: name, error: message });
 		throw error;
 	}

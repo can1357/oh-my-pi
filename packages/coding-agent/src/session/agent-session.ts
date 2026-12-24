@@ -5695,6 +5695,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#loopGuards.resetCellCalls();
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
+			// The yield ends the run, and with it the streak of its cells' calls.
+			this.#loopGuards.resetCellCalls();
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
 			if (!alreadyTerminated) {
 				this.#advisors.prepareForTerminalYieldAdvisorDrain();
@@ -15450,6 +15452,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
+			// An interrupted run records no final turn, so its cells' streak ends here.
+			if (userInterrupt) this.#loopGuards.resetCellCalls();
 			this.#persistToolResultsEndedWhileDisconnected();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
 			// Keep the abort barrier up until those handlers settle, then cancel
@@ -15643,6 +15647,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
+		// The agent_end that would settle these never reaches this session.
+		this.#loopGuards.dropCellCalls();
 		this.#cancelOwnAsyncJobs();
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
@@ -18068,6 +18074,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		this.#disconnectFromAgent();
 		await this.abort({ goalReason: "internal" });
+		// The agent_end that would settle these never reaches this session.
+		this.#loopGuards.dropCellCalls();
 		await this.#sessionBeforeSwitchReconciler?.();
 
 		await this.#bash.flushPending();

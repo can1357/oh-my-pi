@@ -237,6 +237,13 @@ export class LoopGuards {
 		this.#cellCallLoopGuard.reset();
 	}
 
+	/** Drops everything the cells' calls left behind, so none of it reaches another session. */
+	dropCellCalls(): void {
+		this.#cellCallDetection = undefined;
+		this.#pendingCellRedirect = undefined;
+		this.resetCellCalls();
+	}
+
 	/** Hands the pending redirect to the running request, whose `message_end` persists it. */
 	takePendingCellRedirect(): CustomMessage | null {
 		const redirectMessage = this.#pendingCellRedirect ?? null;

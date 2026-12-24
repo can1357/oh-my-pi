@@ -10,6 +10,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { cfgModelToolCallLoopGuardThreshold } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
@@ -330,6 +331,24 @@ describe("AgentSession tool-call loop guard", () => {
 			redirects: 1,
 		},
 		{
+			scenario: "does not count the calls of an interrupted cell",
+			steps: times(3, ["echo", {}]),
+			tools: [
+				{
+					...echoTool,
+					execute: async () => {
+						throw new ToolAbortError();
+					},
+				},
+			],
+			tolerant: true,
+			threshold: 3,
+			models: 2,
+			marker: false,
+			redirects: 0,
+			refusals: 3,
+		},
+		{
 			scenario: "does not carry a cell's streak into the next prompt",
 			steps: [lookupCall],
 			prompts: 2,
@@ -455,6 +474,28 @@ describe("AgentSession tool-call loop guard", () => {
 		const entries = session.sessionManager.getEntries();
 		return { mock, redirects, entries, refusals, executions };
 	}
+
+	it("does not carry a cell's streak into a new session", async () => {
+		const mock = createMockModel({ provider: "openai", responses: [] });
+		const { session } = harness.create({
+			mock,
+			model: mock,
+			tools: [],
+			settings: { "model.toolCallLoopGuard.enabled": true, "model.toolCallLoopGuard.threshold": 2 },
+		});
+		const cellSession = {
+			getToolByName: () => lookupTool,
+			recordCellToolCall: (...args: Parameters<AgentSession["recordCellToolCall"]>) =>
+				session.recordCellToolCall(...args),
+		} as unknown as ToolSession;
+		const call = () => callSessionTool(...lookupCall, { session: cellSession, parentToolCallId: "tc-cell" });
+
+		await call();
+		await session.newSession();
+		await call();
+
+		expect(session.agent.state.messages).toHaveLength(0);
+	});
 
 	it.each(cellCases)("$scenario", async row => {
 		const { mock, redirects, entries, refusals, executions } = await runCell(row);
