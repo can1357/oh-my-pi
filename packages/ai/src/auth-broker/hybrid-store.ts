@@ -265,8 +265,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		this.#broker.setCache(key, value, expiresAtSec);
 	}
 
-	deleteCachePrefix(prefix: string): void {
-		this.#broker.deleteCachePrefix(prefix);
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
+		this.#broker.deleteCachePrefix(prefix, except);
+	}
+
+	listCacheKeys(prefix: string): string[] {
+		return this.#broker.listCacheKeys(prefix);
 	}
 
 	cleanExpiredCache(): void {

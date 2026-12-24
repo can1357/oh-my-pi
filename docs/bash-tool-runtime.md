@@ -90,7 +90,7 @@ A hoisted host `cd` target is resolved relative to session cwd and validated via
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
 
-The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
+The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when a supplied `timeout` differs from the resolved one.
 
 ## 4) Artifact allocation
 
@@ -211,7 +211,7 @@ A `python`, `python3` or `python3.N` command does not wait for Python to start: 
 A waiting interpreter serves a command for the same interpreter binary, options and environment; per-command variables (`PI_*`, `OMP_*`, `PWD`, `OLDPWD`) may differ. These start Python the ordinary way instead:
 
 - the first command for an interpreter and environment, and one that arrives while the next interpreter is still starting;
-- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims);
+- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims) or a program that starts another interpreter (mise shims);
 - interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
 - a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
 - `ulimit` limits, and Linux while file-change tracking is on;
