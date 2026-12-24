@@ -63,6 +63,7 @@
 - An `lsp` request that the server cancels because files keep changing is now retried up to six times instead of once ([#24090](https://github.com/can1357/oh-my-pi/pull/24090) by [@alphastorm](https://github.com/alphastorm)).
 - When an `apply_patch` hunk does not match, the error now shows the lines that differ from the closest block instead of repeating the whole hunk ([#24091](https://github.com/can1357/oh-my-pi/pull/24091) by [@alphastorm](https://github.com/alphastorm)).
 - `apply_patch` no longer drops hunk rows that look like diff headers, such as the removal of an SQL `-- comment` ([#24092](https://github.com/can1357/oh-my-pi/pull/24092) by [@alphastorm](https://github.com/alphastorm)).
+- Edits to a valid Dockerfile no longer warn about a syntax error at `RUN --mount` options without a value or at some heredocs ([#24093](https://github.com/can1357/oh-my-pi/pull/24093) by [@alphastorm](https://github.com/alphastorm)).
 
 ## [19.8.12] - 2026-12-23
 
