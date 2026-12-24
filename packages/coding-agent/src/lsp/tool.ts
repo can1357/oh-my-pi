@@ -1195,13 +1195,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Apply the reference edits and move as one unit: a failed move rolls
 			// the reference edits back so the source, destination, and every
 			// reference file are left unchanged.
-			// The gate judged the two paths the call names, not the references or what a directory holds.
+			// The gate judged the two paths the call names, not the references, what a directory holds, or the text the
+			// server writes to a file that then moves.
 			const ops: WorkspaceEditOp[] = referenceEdits.map(({ filePath, edits }) => ({
 				kind: "text",
 				uri: fileToUri(filePath),
 				edits,
 			}));
-			if (sourceStat.isDirectory()) {
+			if (sourceStat.isDirectory() || ops.length > 0) {
 				ops.push({ kind: "rename", oldUri: fileToUri(source), newUri: fileToUri(dest) });
 			}
 			await judgeWorkspaceEdit(ops, judgeFiles, signal);

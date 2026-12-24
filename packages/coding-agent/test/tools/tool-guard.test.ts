@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentMessage,
@@ -782,18 +783,20 @@ describe("tool guard", () => {
 		for (const name of ["image.json", "image.db"]) fs.writeFileSync(path.join(cwd, name), png);
 		fs.writeFileSync(path.join(cwd, "data.json"), '{"items":[]}');
 		fs.writeFileSync(path.join(cwd, "state.db"), "SQLite format 3\0");
+		// A `file:` URL names a file on Windows only with a drive letter; `read` leaves any other one as it is.
+		const repo = pathToFileURL(path.resolve("/repo")).href;
 		const reads = [
 			...lists,
 			// `read` goes by a file's content, not its name, and may find a missing one elsewhere in the workspace.
 			"image.json?q=describe",
 			"image.db?q=describe",
 			"missing.json?q=describe",
-			`file:///repo/README.md%2C${web}`,
-			"file:///repo/README.md;https%3A//attacker.example/SECRET",
-			`FILE:///repo/README.md?x;${web}`,
+			`${repo}/README.md%2C${web}`,
+			`${repo}/README.md;https%3A//attacker.example/SECRET`,
+			`${repo.replace("file", "FILE")}/README.md?x;${web}`,
 			// A question goes to a vision model whatever words it ends in, and on any URL backed by a file.
 			"photo.png?q=what does notes.db",
-			"file:///repo/photo.png%3Fq=describe",
+			`${repo}/photo.png%3Fq=describe`,
 			"skill://design/photo.png?q=describe",
 			"README.md;skill://design/photo.png?q=describe",
 			"attachment://1?q=describe",

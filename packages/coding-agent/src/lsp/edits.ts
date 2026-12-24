@@ -327,7 +327,8 @@ export async function judgeWorkspaceEdit(
 
 /**
  * The files `ops` change, create, move or delete, with the text they write to each. A directory they move or delete
- * counts with every file in it, a moved one at both ends, and so does a directory that a move overwrites.
+ * counts with every file in it, a moved one at both ends, and so does a directory that a move overwrites. Where a file
+ * moves to also counts with the text written to it before the move.
  *
  * All of it is read from the disk before the first operation runs. An edit is refused when its earlier operations can
  * make that wrong for a later one: when they change a link, when a move takes along what they put there, or when a path
@@ -336,6 +337,8 @@ export async function judgeWorkspaceEdit(
 async function changedFiles(ops: readonly WorkspaceEditOp[]): Promise<ChangedFile[]> {
 	const written: ChangedFile[] = [];
 	const moved = new Map<string, ChangedFile>();
+	/** The text written so far, by the file it is in. */
+	const texts = new Map<string, readonly string[]>();
 	/** Where the operations so far put a file or directory. */
 	const placed: string[] = [];
 	const assertKnown = (index: number, file: string, destination: string | undefined) => {
@@ -349,7 +352,10 @@ async function changedFiles(ops: readonly WorkspaceEditOp[]): Promise<ChangedFil
 			const destination = await writeDestination(file);
 			assertKnown(index, file, destination);
 			if (op.kind === "text") {
-				written.push({ path: file, text: op.edits.map(({ newText }) => newText), destination });
+				const text = op.edits.map(({ newText }) => newText);
+				written.push({ path: file, text, destination });
+				const key = foldPath(destination ?? file);
+				texts.set(key, [...(texts.get(key) ?? []), ...text]);
 			} else {
 				written.push({ path: file, destination });
 				placed.push(destination ?? file);
@@ -370,7 +376,7 @@ async function changedFiles(ops: readonly WorkspaceEditOp[]): Promise<ChangedFil
 			throw unreadableEdit(`moves ${source.root} after it created or moved files there`);
 		}
 		addMoved(moved, dest, dest.names);
-		addMoved(moved, dest, source.names);
+		addMoved(moved, dest, source.names, name => texts.get(foldPath(path.join(source.entry ?? source.root, name))));
 		placed.push(dest.entry ?? dest.root);
 	}
 	return [...written, ...moved.values()];
@@ -411,18 +417,30 @@ async function readTree(root: string): Promise<Tree> {
 	return tree;
 }
 
-/** Adds the files `names` in the directory `root`, really at `entry`, to `moved`. */
-function addMoved(moved: Map<string, ChangedFile>, { root, entry }: Tree, names: readonly string[]): void {
+/** Adds the files `names` in the directory `root`, really at `entry`, to `moved`, with the text they bring along. */
+function addMoved(
+	moved: Map<string, ChangedFile>,
+	{ root, entry }: Tree,
+	names: readonly string[],
+	textOf?: (name: string) => readonly string[] | undefined,
+): void {
 	for (const name of names) {
 		const file = path.join(root, name);
 		const destination = entry === undefined ? undefined : path.join(entry, name);
-		moved.set(`${file}\0${destination}`, { path: file, moved: true, destination });
+		const key = `${file}\0${destination}`;
+		const text = textOf?.(name) ?? moved.get(key)?.text;
+		moved.set(key, { path: file, ...(text && { text }), moved: true, destination });
 	}
 }
 
-/** Whether one path is the other or below it. Case and Unicode form are ignored, as some filesystems do. */
+/** `file` without its case and Unicode form, which some filesystems ignore. */
+function foldPath(file: string): string {
+	return file.normalize("NFC").toLowerCase();
+}
+
+/** Whether one path is the other or below it, whatever their case and Unicode form. */
 function pathsOverlap(a: string, b: string): boolean {
-	const [first, second] = [a, b].map(file => file.normalize("NFC").toLowerCase());
+	const [first, second] = [foldPath(a), foldPath(b)];
 	return pathIsWithinLexical(first, second) || pathIsWithinLexical(second, first);
 }
 

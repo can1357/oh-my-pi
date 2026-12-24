@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
-import type { Judge } from "@oh-my-pi/pi-ai";
+import type { Judge, JudgmentRequest } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -36,6 +36,7 @@ import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { createVibeTools } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { ManageSkillTool } from "@oh-my-pi/pi-coding-agent/tools/manage-skill";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { SecurityScanTool } from "@oh-my-pi/pi-coding-agent/tools/security-scan";
 import { type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -71,6 +72,8 @@ afterEach(async () => {
 	await fs.rm(cwd, { recursive: true, force: true });
 });
 
+/** What the link `file` holds, with `/` on Windows too. */
+const linkTarget = async (file: string) => (await fs.readlink(file)).replaceAll(path.sep, "/");
 const session = () => toolSession(cwd, { settings: Settings.isolated() });
 const lsp = () => new LspTool(session()) as unknown as AgentTool;
 
@@ -181,7 +184,8 @@ describe("a gate on the files a built-in tool names", () => {
 
 	it.each(Object.keys(calls))("[gate-120] covers the call of %s on a guarded file only", async row => {
 		const { tool, args, other, globs = ["src/secret/**"] } = calls[row];
-		const here = (value: Record<string, unknown>) => JSON.parse(JSON.stringify(value).replaceAll("CWD", cwd));
+		const here = (value: Record<string, unknown>) =>
+			JSON.parse(JSON.stringify(value).replaceAll("CWD", fileToUri(cwd).slice("file://".length)));
 		expect(await refuses(tool(), here(args), { globs })).toBe(true);
 		expect(await refuses(tool(), here(other), { globs })).toBe(false);
 	});
@@ -602,14 +606,7 @@ describe("a gate on the files a language server changes", () => {
 			move("src/moved", "src/secret/sub"),
 		],
 	};
-	/** A server edit that writes below a directory it puts in the place of a file. */
-	const replacedFile: Record<string, () => WorkspaceEdit["documentChanges"]> = {
-		"writes below a file it deleted": () => [
-			{ kind: "delete", uri: uri(OPEN) },
-			{ kind: "create", uri: uri(`alias/a${EXT}/new${EXT}`) },
-		],
-	};
-	const sequences = { ...linkedEdits, ...chainedMoves, ...replacedFile };
+	const sequences = { ...linkedEdits, ...chainedMoves };
 	const addLinks = async () => {
 		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, LINK));
 		await fs.symlink("../secret", path.join(cwd, "src/open/dir"));
@@ -627,6 +624,23 @@ describe("a gate on the files a language server changes", () => {
 		await expect(call).rejects.toThrow("Split the edit");
 		expect(await tree()).toEqual(before);
 		for (const file of [SECRET, OPEN, `src/free/a${EXT}`]) expect(await textOf(file)).toBe("target()\n");
+	});
+
+	it("[gate-172] refuses a server edit that writes below a file it deleted, before any write", async () => {
+		await addLinks();
+		const before = await tree();
+		const [args, responses] = cases.rename;
+		const documentChanges: WorkspaceEdit["documentChanges"] = [
+			{ kind: "delete", uri: uri(OPEN) },
+			{ kind: "create", uri: uri(`alias/a${EXT}/new${EXT}`) },
+		];
+		// Windows can tell where a path below a file leads, so there the edit is judged on the file it creates.
+		const windows = process.platform === "win32";
+		const globs = [windows ? `src/open/a${EXT}/new${EXT}` : "none/**"];
+		const call = run(args, responses({ documentChanges }), { globs });
+		await expect(call).rejects.toThrow(windows ? refused : "Split the edit");
+		expect(await tree()).toEqual(before);
+		expect(await textOf(OPEN)).toBe("target()\n");
 	});
 
 	it("[gate-155] names the link or the path in the refusal of an edit to split", async () => {
@@ -656,7 +670,7 @@ describe("a gate on the files a language server changes", () => {
 		await run(args, responses({ documentChanges }), { scope: ["tool:bash"] });
 		expect(await textOf(OPEN)).toBe("renamed()\n");
 		expect(await textOf(`src/again/a${EXT}`)).toBe("target()\n");
-		expect(await fs.readlink(path.join(cwd, `src/again/link${EXT}`))).toBe(`../secret/a${EXT}`);
+		expect(await linkTarget(path.join(cwd, `src/again/link${EXT}`))).toBe(`../secret/a${EXT}`);
 	});
 
 	it("[gate-159] stops a run that keeps repeating an edit to split", async () => {
@@ -745,6 +759,200 @@ describe("a gate on the files a language server changes", () => {
 		);
 	});
 
+	/** Runs `check` in the working directory reached through a link, with the real one. */
+	const throughLinkedCwd = async (check: (real: string) => Promise<void>) => {
+		const real = cwd;
+		const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-outside-")));
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-link-")));
+		await Bun.write(path.join(outside, `a${EXT}`), "target()\n");
+		await fs.symlink("src/open", path.join(real, "alias"));
+		await fs.symlink(outside, path.join(real, "out"));
+		cwd = path.join(parent, "linked");
+		await fs.symlink(real, cwd);
+		try {
+			await check(real);
+		} finally {
+			await shutdownAll();
+			configCache.delete(cwd);
+			cwd = real;
+			await fs.rm(outside, { recursive: true, force: true });
+			await fs.rm(parent, { recursive: true, force: true });
+		}
+	};
+	const fileEdit = (file: string) => ({
+		textDocument: { uri: fileToUri(file), version: null },
+		edits: edit(OPEN).changes![uri(OPEN)],
+	});
+	/** The path a server changes, and the globs that name the same file; `at` is the working directory it spells. */
+	const spelled: Record<string, { file: string; at: "real" | "linked"; globs: string[]; kind?: "create" | "move" }> = {
+		"both links": { file: `alias/a${EXT}`, at: "real", globs: ["alias/**", "src/open/**"] },
+		"both links, as the session spells them": {
+			file: `alias/a${EXT}`,
+			at: "linked",
+			globs: ["alias/**", "src/open/**"],
+		},
+		"only the link of the working directory": { file: OPEN, at: "real", globs: ["src/open/**"] },
+		"a link out of the working directory": { file: `out/a${EXT}`, at: "real", globs: ["out/**"] },
+		"a new file": { file: `alias/new${EXT}`, at: "real", globs: ["alias/**", "src/open/**"], kind: "create" },
+		"a new file in a new directory": {
+			file: `alias/new/b${EXT}`,
+			at: "real",
+			globs: ["alias/**", "src/open/**"],
+			kind: "create",
+		},
+		"the destination of a move": {
+			file: `alias/b${EXT}`,
+			at: "real",
+			globs: ["alias/**", "src/open/**"],
+			kind: "move",
+		},
+	};
+
+	it.each(Object.keys(spelled))("[gate-164] matches %s by every path of the file", async row => {
+		const { file, at, globs, kind } = spelled[row];
+		await throughLinkedCwd(async real => {
+			const target = path.join(at === "real" ? real : cwd, file);
+			const free = path.join(real, `src/free/a${EXT}`);
+			await Bun.write(free, "target()\n");
+			const [args, responses] = cases.rename;
+			// The call itself names a file no rule here covers.
+			const call = { ...args, file: `src/free/a${EXT}` };
+			const changes = {
+				edit: [fileEdit(target)],
+				create: [{ kind: "create" as const, uri: fileToUri(target) }],
+				move: [{ kind: "rename" as const, oldUri: fileToUri(free), newUri: fileToUri(target) }],
+			};
+			const documentChanges = changes[kind ?? "edit"];
+			const before = await Bun.file(target)
+				.text()
+				.catch(() => undefined);
+			const absolute = [cwd, real].map(root => path.join(root, globs[0]).replaceAll(path.sep, "/"));
+			for (const glob of [...globs, ...absolute]) {
+				await expect(run(call, responses({ documentChanges }), { globs: [glob] })).rejects.toThrow(refused);
+				await shutdownAll();
+				configCache.delete(cwd);
+			}
+			expect(
+				await Bun.file(target)
+					.text()
+					.catch(() => undefined),
+			).toBe(before);
+			await run(call, responses({ documentChanges }), { globs: ["src/secret/**"] });
+			expect(await Bun.file(target).exists()).toBe(true);
+		});
+	});
+
+	it("[gate-165] matches a link below a working directory without links by both paths", async () => {
+		await fs.symlink("src/open", path.join(cwd, "alias"));
+		const [args, responses] = cases.rename;
+		const documentChanges = [textEdit(`alias/a${EXT}`)];
+		for (const glob of ["alias/**", "src/open/**"]) {
+			const call = run({ ...args, file: SECRET }, responses({ documentChanges }), { globs: [glob] });
+			await expect(call).rejects.toThrow(refused);
+			await shutdownAll();
+			configCache.delete(cwd);
+		}
+		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
+	it("[gate-166] matches the paths a call names by every path of the file", async () => {
+		await throughLinkedCwd(async real => {
+			const file = path.join(real, `alias/a${EXT}`);
+			const moved = { action: "rename_file", file: path.join(real, SECRET), new_name: path.join(real, "alias/b") };
+			const calls: [AgentTool, Record<string, unknown>][] = [
+				[new GrepTool(session()) as unknown as AgentTool, { pattern: "x", path: file }],
+				[new WriteTool(session()) as unknown as AgentTool, { path: file, content: "x" }],
+				[lsp(), { action: "hover", file, line: 1 }],
+				[lsp(), moved],
+			];
+			for (const [tool, args] of calls) {
+				expect(await refuses(tool, args, { globs: ["alias/**"] })).toBe(true);
+				expect(await refuses(tool, args, { globs: ["none/**"] })).toBe(false);
+			}
+		});
+	});
+
+	it("[gate-167] counts a path that cannot be followed as a match", async () => {
+		await fs.symlink("loop", path.join(cwd, "loop"));
+		const none = { globs: ["none/**"] };
+		const [args, responses] = cases.rename;
+		for (const file of ["loop", `loop/a${EXT}`]) {
+			await expect(
+				run(args, responses({ documentChanges: [{ kind: "create", uri: uri(file) }] }), none),
+			).rejects.toThrow(refused);
+			await shutdownAll();
+			configCache.delete(cwd);
+			const grep = new GrepTool(session()) as unknown as AgentTool;
+			expect(await refuses(grep, { pattern: "x", path: file }, none)).toBe(true);
+			expect(await refuses(grep, { pattern: "x", path: file }, { scope: ["tool:grep(none/**)"], globs: [] })).toBe(
+				true,
+			);
+			// A missing path leads nowhere, which is known.
+			expect(await refuses(grep, { pattern: "x", path: file.replace("loop", "missing") }, none)).toBe(false);
+		}
+	});
+
+	it("[gate-170] matches an existing file in the letter case the disk has", async () => {
+		await fs.symlink("src/open", path.join(cwd, "alias"));
+		// Only where the disk ignores case is this the same file.
+		if (!(await Bun.file(path.join(cwd, SECRET.toUpperCase())).exists())) return;
+		const grep = new GrepTool(session()) as unknown as AgentTool;
+		const spellings = [
+			[SECRET, SECRET.toUpperCase()],
+			["src/secret/**", `SRC/Secret/a${EXT}`],
+			["src/secret/**", "src/SECRET/missing"],
+			["alias/**", `ALIAS/A${EXT}`],
+			["src/open/**", `Alias/a${EXT}`],
+		];
+		for (const [glob, file] of spellings) {
+			for (const name of [file, path.join(cwd, file)]) {
+				expect(await refuses(grep, { pattern: "x", path: name }, { globs: [glob] })).toBe(true);
+				expect(await refuses(grep, { pattern: "x", path: name }, { globs: ["none/**"] })).toBe(false);
+			}
+			const args = { action: "rename_file", file, new_name: "moved" };
+			expect(await refuses(lsp(), args, { globs: [glob] })).toBe(true);
+		}
+	});
+
+	it.skipIf(process.platform !== "win32")("[gate-171] counts a network path as any file", async () => {
+		const grep = new GrepTool(session()) as unknown as AgentTool;
+		const share = `\\\\localhost\\${cwd[0]}$${cwd.slice(2)}`;
+		for (const file of [`${share}\\src\\secret\\a${EXT}`, "\\\\localhost\\none$\\a"]) {
+			expect(await refuses(grep, { pattern: "x", path: file })).toBe(true);
+		}
+		expect(await refuses(grep, { pattern: "x", path: path.join(cwd, OPEN) })).toBe(false);
+	});
+
+	/** A judge that refuses what holds the text a server writes. */
+	const refuseText = {
+		label: "fake",
+		judge: async ({ state, questions }: JudgmentRequest) => {
+			const noul = JSON.stringify(state).includes("renamed") ? 1 : 0;
+			const answers = Object.fromEntries(Object.keys(questions).map(id => [id, { type: "noul", noul }]));
+			return { api: "fake", provider: "fake", model: "fake", answers, usage: {} };
+		},
+	} as unknown as Judge;
+
+	it.each([`src/secret/b${EXT}`, "src/secret/b.ts"])(
+		"[gate-168] shows the judge the text a server writes to a file it then moves to %s",
+		async dest => {
+			const [args, responses] = cases.rename;
+			const documentChanges = [textEdit(OPEN), move(OPEN, dest)];
+			const call = { ...args, new_name: "x" };
+			await expect(run(call, responses({ documentChanges }), undefined, { judge: refuseText })).rejects.toThrow(
+				refused,
+			);
+			expect(await textOf(OPEN)).toBe("target()\n");
+		},
+	);
+
+	it.each([`b${EXT}`, "b.ts"])("[gate-169] shows the judge the text of a file rename_file moves to %s", async name => {
+		const args = { action: "rename_file", file: OPEN, new_name: path.join(cwd, "src/secret", name) };
+		const call = run(args, { "workspace/willRenameFiles": edit(OPEN) }, undefined, { judge: refuseText });
+		await expect(call).rejects.toThrow(refused);
+		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
 	/** Common server edits of several operations, by the file they write last. */
 	const commonEdits: Record<string, (dir: string) => [string, NonNullable<WorkspaceEdit["documentChanges"]>]> = {
 		"creates a file and writes it": dir => {
@@ -803,7 +1011,7 @@ describe("a gate on the files a language server changes", () => {
 		await run(args, { "workspace/willRenameFiles": edit(`src/free/a${EXT}`, OPEN) });
 		expect(await textOf(`src/free/a${EXT}`)).toBe("renamed()\n");
 		expect(await textOf(`src/moved/a${EXT}`)).toBe("renamed()\n");
-		expect(await fs.readlink(path.join(cwd, `src/moved/link${EXT}`))).toBe(`../secret/a${EXT}`);
+		expect(await linkTarget(path.join(cwd, `src/moved/link${EXT}`))).toBe(`../secret/a${EXT}`);
 		expect(await textOf(SECRET)).toBe("target()\n");
 	});
 
@@ -968,7 +1176,7 @@ describe("a gate on the files a language server changes", () => {
 	it("[gate-151] moves a link by name and leaves the guarded file it leads to alone", async () => {
 		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, LINK));
 		await run({ action: "rename_file", file: LINK, new_name: `link2${EXT}` }, {});
-		expect(await fs.readlink(path.join(cwd, LINK_2))).toBe(`../secret/a${EXT}`);
+		expect(await linkTarget(path.join(cwd, LINK_2))).toBe(`../secret/a${EXT}`);
 		expect(await textOf(SECRET)).toBe("target()\n");
 	});
 

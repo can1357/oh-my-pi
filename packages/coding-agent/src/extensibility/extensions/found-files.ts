@@ -29,10 +29,9 @@ function describeChange(
 	const below = pathIsWithinLexical(realCwd, destination)
 		? path.resolve(cwd, path.relative(realCwd, destination))
 		: destination;
-	// The file the path leads to comes first: its extension tells the language of the text.
-	const names = [...new Set([destination, below, shown.path])];
 	const linked = shown.path !== destination && shown.path !== below;
-	return { change: linked ? { ...shown, realPath: destination } : shown, names };
+	// The file the path leads to comes first: its extension tells the language of the text.
+	return { change: linked ? { ...shown, realPath: destination } : shown, names: [destination, shown.path] };
 }
 
 /**

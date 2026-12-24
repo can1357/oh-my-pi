@@ -44,6 +44,8 @@ export interface TtsrMatchContext {
 	streamKey?: string;
 	/** The call also writes text to these files that the matched content does not hold. */
 	partial?: boolean;
+	/** Where one of the files is cannot be told, so it may be any file: every path glob matches. */
+	unresolved?: boolean;
 }
 
 /** Options for {@link TtsrManager.checkDelta} and {@link TtsrManager.checkSnapshot}. */
@@ -746,7 +748,7 @@ export class TtsrManager {
 
 	/** With `lookups`, also whether a name they may find could match. */
 	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext, lookups: readonly NameLookup[] = []): boolean {
-		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0) {
+		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0 || context.unresolved) {
 			return true;
 		}
 
@@ -784,7 +786,12 @@ export class TtsrManager {
 				continue;
 			}
 			const { pathGlob, pathPattern = "" } = toolScope;
-			if (pathGlob && !matchesRulePathGlob(pathGlob, context.filePaths) && !mayMatchNames(pathPattern, lookups)) {
+			if (
+				pathGlob &&
+				!context.unresolved &&
+				!matchesRulePathGlob(pathGlob, context.filePaths) &&
+				!mayMatchNames(pathPattern, lookups)
+			) {
 				continue;
 			}
 			return true;

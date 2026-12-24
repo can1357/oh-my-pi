@@ -8,12 +8,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, pathIsWithinLexical, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
 import { InternalUrlRouter } from "../internal-urls";
 import type { ResolveContext } from "../internal-urls/types";
 import type { FoundTarget } from "../tools/earlier-calls";
-import { resolveToCwd } from "../tools/path-utils";
+import { type PathSpellings, resolveToCwd, spellingsOf } from "../tools/path-utils";
 
 /** Tool surface TTSR reads: identity plus the optional matcher hooks. */
 export type TtsrTool = Pick<
@@ -37,6 +37,9 @@ export interface GateOutput {
 	output: TtsrOutput;
 	judged: TtsrOutput;
 }
+
+/** The files an output names, as rules match them. */
+type NamedPaths = Pick<TtsrMatchContext, "filePaths" | "languagePaths" | "unresolved">;
 
 /** What each matcher hook answers. */
 interface MatcherHookResults {
@@ -114,7 +117,7 @@ export class TtsrToolInspector {
 	readonly #onHookError: TtsrHookErrorHandler | undefined;
 	#reportedHookErrors = new Set<string>();
 	/** Set on an inspector for a gate, which also matches a call by the files it opens. */
-	#gate: { context: ResolveContext | undefined } | undefined;
+	#gate: { context: ResolveContext | undefined; spellings: Map<string, PathSpellings> } | undefined;
 	/**
 	 * Streaming providers re-parse a call's arguments only as its JSON grows, so one
 	 * arguments object spans many deltas; hooks are pure in their arguments, so
@@ -137,7 +140,7 @@ export class TtsrToolInspector {
 	forGate(context: ResolveContext | undefined): TtsrToolInspector {
 		const inspector = new TtsrToolInspector(this.#tools, this.#cwd, this.#onHookError);
 		inspector.#reportedHookErrors = this.#reportedHookErrors;
-		inspector.#gate = { context };
+		inspector.#gate = { context, spellings: new Map() };
 		return inspector;
 	}
 
@@ -195,6 +198,7 @@ export class TtsrToolInspector {
 				...base,
 				filePaths: filePaths.length > 0 ? filePaths : [filePath],
 				languagePaths: this.#gate && this.#openedNames(filePath),
+				unresolved: this.#unresolved([filePath]),
 				streamKey: base.streamKey ? `${base.streamKey}#${filePath}` : undefined,
 			};
 			cache.byPath.set(filePath, context);
@@ -405,7 +409,7 @@ export class TtsrToolInspector {
 	}
 
 	/** The files a call names, and the paths telling its text's language when they are not those. */
-	#callPaths(toolCall: ToolCall, tool: TtsrTool | undefined): Pick<TtsrMatchContext, "filePaths" | "languagePaths"> {
+	#callPaths(toolCall: ToolCall, tool: TtsrTool | undefined): NamedPaths {
 		const args = toolCall.arguments ?? {};
 		const opened = this.#gate && this.#namedPaths(this.#callHook(tool, "openedPaths", args));
 		return (
@@ -416,12 +420,13 @@ export class TtsrToolInspector {
 		);
 	}
 
-	#namedPaths(named: readonly string[] = []): Pick<TtsrMatchContext, "filePaths" | "languagePaths"> | undefined {
+	#namedPaths(named: readonly string[] = []): NamedPaths | undefined {
 		const filePaths = new Set(named.flatMap(filePath => this.#normalizePathCandidates(filePath)));
 		if (filePaths.size === 0) return undefined;
 		return {
 			filePaths: Array.from(filePaths),
 			languagePaths: this.#gate && named.flatMap(filePath => this.#openedNames(filePath)),
+			unresolved: this.#unresolved(named),
 		};
 	}
 
@@ -454,27 +459,62 @@ export class TtsrToolInspector {
 
 	/**
 	 * The file a tool opens for `rawPath`, by the tools' own path and URL resolution: its extension tells the language,
-	 * which the spelling can hide. A gate also learns where the tool found a local file, see {@link withTargets}.
+	 * which the spelling can hide. A gate also learns where the tool found a local file, see {@link withTargets}, and
+	 * matches a file by each path the links of its directory and of the working directory give it.
 	 */
 	#openedNames(rawPath: string): string[] {
 		const urls = this.#gate && InternalUrlRouter.instance().openedNames(rawPath, this.#gate.context);
 		if (urls) return urls;
-		const trimmed = rawPath.trim();
-		if (trimmed.length === 0) return [];
+		const absolutePath = this.#absolutePath(rawPath);
+		if (absolutePath === undefined) return [];
 		const cwd = this.#cwd();
-		let absolutePath: string;
+		const files = this.#gate ? spellingsOf(absolutePath, this.#gate.spellings).entries : [absolutePath];
+		const roots = this.#gate ? spellingsOf(cwd, this.#gate.spellings).paths : [cwd];
+		const names = new Set<string>();
+		for (const file of files) {
+			names.add(file.replaceAll("\\", "/"));
+			for (const root of roots) {
+				const below = relativePathWithinNormalizedRoot(root, file);
+				if (!below) continue;
+				names.add(below.replaceAll("\\", "/"));
+				names.add(path.join(cwd, below).replaceAll("\\", "/"));
+			}
+		}
+		return Array.from(names);
+	}
+
+	/**
+	 * Whether a gate cannot tell where one of `named` leads: a link loop, a directory that may not be searched, or a
+	 * Windows network path outside the working directory, since a share can be a local directory under another name.
+	 */
+	#unresolved(named: readonly string[]): boolean | undefined {
+		if (!this.#gate) return undefined;
+		const { context, spellings } = this.#gate;
+		return named.some(name => {
+			if (InternalUrlRouter.instance().openedNames(name, context)) return false;
+			const file = this.#absolutePath(name);
+			if (file === undefined) return false;
+			const { paths, unresolved } = spellingsOf(file, spellings);
+			if (unresolved || process.platform !== "win32" || !paths.some(name => name.startsWith("\\\\")))
+				return unresolved;
+			const roots = spellingsOf(this.#cwd(), spellings).paths;
+			return !paths.some(name => roots.some(root => pathIsWithinLexical(root, name)));
+		});
+	}
+
+	/** The local file a tool opens for `rawPath`; undefined when it names none. */
+	#absolutePath(rawPath: string): string | undefined {
+		const trimmed = rawPath.trim();
+		if (trimmed.length === 0) return undefined;
+		const cwd = this.#cwd();
 		try {
 			// `file://` and `~` expanded, so globs see the path that is written.
-			absolutePath = path.normalize(
+			return path.normalize(
 				this.#gate ? resolveToCwd(trimmed, cwd) : path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed),
 			);
 		} catch {
 			// A path that only holds an internal URL (`file:///a/local://b`) names no file.
-			return [];
+			return undefined;
 		}
-		const names = [absolutePath.replaceAll("\\", "/")];
-		const relative = path.relative(cwd, absolutePath).replaceAll("\\", "/");
-		if (relative && relative !== "." && !relative.startsWith("../") && relative !== "..") names.push(relative);
-		return names;
 	}
 }
