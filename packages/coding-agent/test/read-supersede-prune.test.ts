@@ -2,11 +2,15 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { type AgentMessage, type AgentToolResult, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
+	prepareBranchEntries,
 	pruneSupersededToolResults,
 	readToolSupersedeKey,
-	type SessionEntry,
+	SUPERSEDED_NOTICE,
+	type SessionMessageEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { localHandoff } from "@oh-my-pi/pi-coding-agent/session/compaction/local-handoff";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { isCompleteReadResult } from "@oh-my-pi/pi-coding-agent/tools/read-supersede";
@@ -29,6 +33,12 @@ let reader: ReadTool;
 beforeAll(async () => {
 	await Bun.write(path.join(cwd, "code.ts"), `${codeFile}\n`);
 	await Bun.write(path.join(cwd, "notes.txt"), Array.from({ length: 20 }, (_, i) => `note ${i + 1}`).join("\n"));
+	await Bun.write(path.join(cwd, "notes"), "plain notes line 1\nplain notes line 2\n");
+	await Bun.write(path.join(cwd, "notes:-60"), "distinct literal colon file\n");
+	await Bun.write(
+		path.join(cwd, "logo.svg"),
+		'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="7"><rect width="12" height="7"/></svg>\n',
+	);
 	await Bun.write(path.join(cwd, "long.txt"), Array.from({ length: 1_000 }, (_, i) => `row ${i + 1}`).join("\n"));
 	await Bun.write(path.join(cwd, "wide.txt"), ["short", "x".repeat(5_000), "short"].join("\n"));
 	await Bun.write(
@@ -73,9 +83,9 @@ beforeAll(async () => {
 
 afterAll(() => tmp.remove());
 
-function readEntries(id: string, readPath: string, result: AgentToolResult<ReadToolDetails>): SessionEntry[] {
+function readEntries(id: string, readPath: string, result: AgentToolResult<ReadToolDetails>): SessionMessageEntry[] {
 	const timestamp = Date.now();
-	const entry = (suffix: string, message: AgentMessage): SessionEntry => ({
+	const entry = (suffix: string, message: AgentMessage): SessionMessageEntry => ({
 		type: "message",
 		id: `${id}-${suffix}`,
 		parentId: null,
@@ -121,5 +131,84 @@ describe("real read results through the supersede pass", () => {
 			now: Date.now(),
 		});
 		expect(result.prunedCount).toBe(pruned);
+	});
+
+	test("a complete bare read discards an earlier tail read while retaining an earlier :img read", async () => {
+		const tailResult = await reader.execute("tail", { path: "notes.txt:-5" });
+		const fullNotesResult = await reader.execute("full-notes", { path: "notes.txt" });
+		const imgResult = await reader.execute("svg-img", { path: "logo.svg:img" });
+		const fullSvgResult = await reader.execute("svg-text", { path: "logo.svg" });
+		expect(imgResult.content.some(block => block.type === "image")).toBe(true);
+
+		const entries = [
+			...readEntries("tail", "notes.txt:-5", tailResult),
+			...readEntries("full-notes", "notes.txt", fullNotesResult),
+			...readEntries("svg-img", "logo.svg:img", imgResult),
+			...readEntries("svg-text", "logo.svg", fullSvgResult),
+		];
+		const tokenizer = new Tokenizer();
+		const pruned = pruneSupersededToolResults(entries, tokenizer, {
+			supersedeKey: readToolSupersedeKey,
+			supersedeComplete: isCompleteReadResult,
+			protectedTools: [],
+			now: Date.now(),
+		});
+
+		expect(pruned.prunedCount).toBe(1);
+		const resultAt = (index: number) =>
+			entries[index]?.type === "message" ? (entries[index].message as ToolResultMessage) : undefined;
+		expect(resultAt(1)?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
+		expect(JSON.stringify(resultAt(3)?.content)).toContain("note 1");
+		expect(resultAt(5)?.content.some(block => block.type === "image")).toBe(true);
+		expect(JSON.stringify(resultAt(7)?.content)).toContain("<svg");
+		expect([...prepareBranchEntries(entries, tokenizer).fileOps.read].sort()).toEqual(["logo.svg", "notes.txt"]);
+	});
+
+	test("keeps a literal colon-suffixed file separate from its prefix in pruning and compaction file lists", async () => {
+		const literalResult = await reader.execute("literal", { path: "notes:-60" });
+		const plainResult = await reader.execute("plain", { path: "notes" });
+
+		const entries: SessionMessageEntry[] = [
+			{
+				type: "message",
+				id: "user-1",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				message: { role: "user", content: "Inspect notes files", timestamp: Date.now() },
+			},
+			...readEntries("literal", "notes:-60", literalResult),
+			...readEntries("plain", "notes", plainResult),
+		];
+		const tokenizer = new Tokenizer();
+		const pruned = pruneSupersededToolResults(entries, tokenizer, {
+			supersedeKey: readToolSupersedeKey,
+			supersedeComplete: isCompleteReadResult,
+			protectedTools: [],
+			now: Date.now(),
+		});
+
+		expect(pruned.prunedCount).toBe(0);
+		const literalMsg = entries[2]?.type === "message" ? (entries[2].message as ToolResultMessage) : undefined;
+		const plainMsg = entries[4]?.type === "message" ? (entries[4].message as ToolResultMessage) : undefined;
+		expect(JSON.stringify(literalMsg?.content)).toContain("distinct literal colon file");
+		expect(JSON.stringify(plainMsg?.content)).toContain("plain notes line 1");
+
+		expect([...prepareBranchEntries(entries, tokenizer).fileOps.read].sort()).toEqual(["notes", "notes:-60"]);
+		const handoff = JSON.parse(localHandoff(entries, cwd) ?? "{}") as {
+			pathsNamedByCalls?: { read?: string[] };
+		};
+		expect(handoff.pathsNamedByCalls?.read).toEqual(["notes", "notes:-60"]);
+
+		// Re-reading the literal file itself still supersedes its earlier copy.
+		const literalReread = await reader.execute("literal-2", { path: "notes:-60" });
+		entries.push(...readEntries("literal-2", "notes:-60", literalReread));
+		const repruned = pruneSupersededToolResults(entries, tokenizer, {
+			supersedeKey: readToolSupersedeKey,
+			supersedeComplete: isCompleteReadResult,
+			protectedTools: [],
+			now: Date.now(),
+		});
+		expect(repruned.prunedCount).toBe(1);
+		expect(literalMsg?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
 	});
 });
