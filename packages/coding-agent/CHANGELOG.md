@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- One-shot Public Web searches such as `omp q --model web/public "query"` no longer stay alive just to wait out their soft or hard deadline after the search returns ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+- One-shot Public Web searches such as `omp q --model web/public "query"` no longer stay alive just to wait out their soft or hard deadline after the search returns ([#24245](https://github.com/can1357/oh-my-pi/pull/24245) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.14] - 2026-12-24
 
