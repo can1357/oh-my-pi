@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The exit and fatal-error banners, and the hint after `/fork`, no longer suggest an `omp --resume <id>` that cannot find a session opened by path from outside the sessions folder (such as a pi transcript); they print the shell-quoted file path instead (double-quoted on Windows) ([#9544](https://github.com/can1357/oh-my-pi/issues/9544), [#19969](https://github.com/can1357/oh-my-pi/pull/19969) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

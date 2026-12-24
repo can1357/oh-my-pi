@@ -7,7 +7,10 @@ import { extractProfileFlags } from "@oh-my-pi/pi-coding-agent/cli/profile-boots
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { resumeCommand } from "@oh-my-pi/pi-coding-agent/utils/resume-command";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { Settings } from "../../../src/config/settings";
 import {
 	createTerminalLauncher,
@@ -444,6 +447,31 @@ describe("/fork terminal placement", () => {
 		});
 		await controller.handleForkCommand("pane");
 		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("TMUX_PANE"));
+	});
+});
+
+describe("/fork in place", () => {
+	beforeAll(() => initTheme());
+
+	it("names the original session file in the return hint when id resolution cannot find it", async () => {
+		const { controller, ctx, session } = createContext({ settings: Settings.isolated() });
+		const forkedFile = path.join(tempDirectory, "forked-session.jsonl");
+		vi.spyOn(ctx.sessionManager, "getSessionFile").mockImplementation(() =>
+			session.fork.mock.calls.length > 0 ? forkedFile : sourceSessionFile,
+		);
+		const present = vi.spyOn(ctx, "present");
+		await controller.handleForkCommand();
+
+		const factory = present.mock.calls[0]?.[0] as unknown as () => JSXNode;
+		const term = createTestTerminal(() => ({ main: factory() }), { columns: 1000, rows: 24 });
+		try {
+			const hint = Bun.stripANSI([...term.rows()].join("\n"));
+			expect(hint).toContain(resumeCommand("parent-session-id", sourceSessionFile));
+			expect(hint).toContain(sourceSessionFile);
+			expect(hint).not.toContain(forkedFile);
+		} finally {
+			term.dispose();
+		}
 	});
 });
 
