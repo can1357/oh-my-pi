@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Upgrading an older judgment cache no longer stalls when billed requests reference missing answers, so pruning and compaction can finish.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

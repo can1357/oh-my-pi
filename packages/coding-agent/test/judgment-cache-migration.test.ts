@@ -137,6 +137,97 @@ JOIN judgment_question q ON q.id=a.question ORDER BY r.key`)
 	).toEqual([{ name: "a" }, { name: "q512" }]);
 });
 
+it("keeps billed requests whose legacy answers are missing, dropping only the unresolvable references", async () => {
+	using temp = TempDir.createSync("omp-judgment-missing-");
+	const path = temp.join("cache.db");
+	using db = new Database(path);
+	const hash = judgmentStateId(seed(db, "missing"));
+	const usage = db.query("INSERT INTO usage VALUES(?,?,?,?,?,?,?,?,?)");
+	usage.run(2, hash, "[100,7,90,8]", "partial", "model-2", 11, 21, 2.5, 6);
+	usage.run(3, hash, "[7,8]", "none", "model-3", 12, 22, 5, 7);
+
+	await migrateJudgmentCache(path);
+	expect(
+		db
+			.query(`SELECT (SELECT json_group_array(q.name ORDER BY r.key) FROM json_each(u.results) r
+ LEFT JOIN judgment_answer a ON a.id=r.value LEFT JOIN judgment_question q ON q.id=a.question) AS names,
+ provider,model,input_tokens,output_tokens,price,created_at FROM judgment_usage u ORDER BY price`)
+			.values(),
+	).toEqual([
+		['["b","a"]', "provider", "served-model", 10, 20, 1.25, 5],
+		['["b","a"]', "partial", "model-2", 11, 21, 2.5, 6],
+		["[]", "none", "model-3", 12, 22, 5, 7],
+	]);
+});
+
+it("finishes a multi-batch migration when requests with missing answers precede intact ones", async () => {
+	using temp = TempDir.createSync("omp-judgment-missing-batches-");
+	const path = temp.join("cache.db");
+	using db = new Database(path);
+	seed(db, "batches");
+	const bad = 600; // Cross a maintenance batch boundary.
+	db.run(`UPDATE usage SET id=${bad + 1};
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${bad})
+INSERT INTO usage SELECT i,state,'[7,8]',provider,model,input_tokens,output_tokens,price,created_at FROM n,usage WHERE id=${bad + 1}`);
+
+	await migrateJudgmentCache(path);
+	expect(
+		db
+			.query(
+				"SELECT count(*) AS requests,sum(input_tokens) AS input,sum(output_tokens) AS output,sum(price) AS price FROM judgment_usage",
+			)
+			.get(),
+	).toEqual({ requests: 601, input: 6010, output: 12020, price: 751.25 });
+	expect(
+		db
+			.query(
+				"SELECT json_array_length(results) AS answers,count(*) AS requests FROM judgment_usage GROUP BY 1 ORDER BY 1",
+			)
+			.all(),
+	).toEqual([
+		{ answers: 0, requests: bad },
+		{ answers: 2, requests: 1 },
+	]);
+	expect(
+		db
+			.query(
+				"SELECT name FROM sqlite_schema WHERE name IN ('states','oracle','usage','judgment_legacy_answer','judgment_vacuum_pending')",
+			)
+			.all(),
+	).toEqual([]);
+	expect(db.query("PRAGMA auto_vacuum").get()).toEqual({ auto_vacuum: 2 });
+
+	const version = db.query("PRAGMA data_version").get();
+	await migrateJudgmentCache(path);
+	expect(db.query("PRAGMA data_version").get()).toEqual(version);
+});
+
+it("completes when a legacy state has no answers left, then prunes that state with its billed requests", async () => {
+	using temp = TempDir.createSync("omp-judgment-missing-state-");
+	const path = temp.join("cache.db");
+	using db = new Database(path);
+	const kept = judgmentStateId(seed(db, "answered"));
+	const orphan = judgmentStateId({ state: "unanswered", questions: {} });
+	db.query("INSERT INTO states VALUES(?,?,3)").run(orphan, JSON.stringify("unanswered"));
+	db.query("INSERT INTO usage VALUES(2,?,'[7,8]','provider','served-model',10,20,1.25,5)").run(orphan);
+
+	await migrateJudgmentCache(path);
+	// Retention policy: a state without answers is dropped together with its billing rows.
+	expect(
+		db
+			.query(
+				"SELECT lower(hex(s.hash)) AS state,u.price FROM judgment_state s LEFT JOIN judgment_usage u ON u.state=s.id",
+			)
+			.all(),
+	).toEqual([{ state: kept, price: 1.25 }]);
+	expect(db.query("SELECT count(*) AS requests FROM judgment_usage").get()).toEqual({ requests: 1 });
+	expect(
+		db
+			.query("SELECT name FROM sqlite_schema WHERE name IN ('states','oracle','usage','judgment_vacuum_pending')")
+			.all(),
+	).toEqual([]);
+});
+
 it("migrates and compacts old judgments without losing billed references or hiding later legacy writes", async () => {
 	using temp = TempDir.createSync("omp-judgment-migrate-");
 	const path = temp.join("cache.db");
