@@ -30,7 +30,7 @@ import {
 import type { Skill, SkillFrontmatter } from "../capability/skill";
 import type { CustomTool } from "../capability/tool";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
-import type { MCPRequestIdFormat } from "../mcp/types";
+import { MCP_PLATFORMS, type MCPRequestIdFormat } from "../mcp/types";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { normalizeToolNames } from "../tools/builtin-names";
@@ -95,21 +95,6 @@ export function parseRequestIdFormat(value: unknown): MCPRequestIdFormat | undef
 	if (value === "string" || value === "number") return value;
 	return undefined;
 }
-
-/** `process.platform` values an MCP server's `platforms` list may name. */
-const MCP_PLATFORMS: Record<NodeJS.Platform, true> = {
-	aix: true,
-	android: true,
-	cygwin: true,
-	darwin: true,
-	freebsd: true,
-	haiku: true,
-	linux: true,
-	netbsd: true,
-	openbsd: true,
-	sunos: true,
-	win32: true,
-};
 
 /**
  * Parse an MCP `platforms` list. Anything but an array of known `process.platform`

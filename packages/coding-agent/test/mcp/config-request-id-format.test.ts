@@ -100,8 +100,6 @@ it.each([
 	{ type: "http", url: "https://example.com/mcp" },
 	{ type: "sse", url: "https://example.com/sse" },
 ])("$type schema accepts every shared server field and rejects invalid values and unknown keys", server => {
-	// Each transport closes its properties with `additionalProperties: false`, which does
-	// not see `serverBase` through `allOf`; shared fields must stay allowlisted there.
 	const valid = (extra: Record<string, unknown>) =>
 		validateJsonSchemaValue(mcpSchema, { mcpServers: { fixture: { ...server, ...extra } } }).success;
 	expect(
