@@ -286,15 +286,17 @@ import {
 	ImageEvictionMemory,
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
+import { loadProviderMedia } from "./session/provider-media";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
+	getRetryFallbackRevertPolicy,
 	installRetryFallbackRole,
 	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
-import { describeUsageFallback } from "./session/retry-fallback-reason";
+import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
@@ -1097,9 +1099,10 @@ export interface CreateAgentSessionOptions {
 	requireYieldTool?: boolean;
 	/**
 	 * Whether this top-level session takes over, until disposed, the process-global state that
-	 * follows one settings instance: setting effects and capability provider toggles. Helper
-	 * sessions a host session spawns on its behalf (security scan, agent-spec generation) pass
-	 * `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
+	 * follows one settings instance (setting effects and capability provider toggles), and publishes
+	 * its skills and rules as the lists `skill://` and `rule://` read for a caller that names no
+	 * session. Helper sessions a host session spawns on its behalf (security scan, agent-spec
+	 * generation) pass `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
 	 */
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
@@ -3332,20 +3335,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 
 		// Wire process-wide internal URL singletons owned by their real classes.
-		// Top-level sessions install the active snapshots; subagents inherit them.
+		// Top-level sessions that bind process state install the active snapshots;
+		// subagents inherit them, and helper sessions leave the host's.
 		// Artifact and agent-output URLs resolve via `AgentRegistry.global()` —
 		// the protocol handlers walk each ref's `sessionManager.getArtifactsDir()`,
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
-		if (!options.parentTaskPrefix) {
+		if (bindsProcessState) {
 			setActiveSkills(skills);
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 			// addressable and `rule://` reports "Available: none".
 			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
-			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
+		}
+		if (!options.parentTaskPrefix && asyncJobManager && !AsyncJobManager.instance()) {
+			AsyncJobManager.setInstance(asyncJobManager);
 		}
 		const localProtocolOptions = options.localProtocolOptions ?? {
 			getArtifactsDir,
@@ -3937,8 +3943,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			)
 				? availableModels
 				: allEnabledModels;
-			let usageFallbackTriggered = false;
-			let usageFallbackReason: { from: string; reason: string } | undefined;
+			// A role's primary need not be the first selector the preflight skipped.
+			type UsageSkip = {
+				from: string;
+				thinkingLevel: ConfiguredThinkingLevel | undefined;
+				health: ModelUsageHealth;
+			};
+			let usageSkips: Map<string, UsageSkip> | undefined;
+			const noteUsageFallback = (
+				pattern: string,
+				model: Model,
+				thinkingLevel: ConfiguredThinkingLevel | undefined,
+				health: ModelUsageHealth,
+			) => {
+				usageSkips ??= new Map();
+				usageSkips.set(pattern, {
+					from: formatModelSelectorValue(formatModelStringWithRouting(model), thinkingLevel),
+					thinkingLevel,
+					health,
+				});
+			};
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
@@ -3962,7 +3986,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
 				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
 				if (
-					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
+					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageSkips)) ||
 						usageReservePolicy === "fail-closed") &&
 					cfgRetryUsageAwareFallback.get(settings)
 				) {
@@ -3987,14 +4011,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 						}
 						if (modelFallbackEnabled) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -4008,14 +4025,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							modelFallbackEnabled &&
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -4084,8 +4094,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				// Only a skip of the chain's own primary holds; a model skipped later in the chain is not
+				// what the session returns to.
+				const primarySkip = retryFallback && usageSkips?.get(retryFallback.originalSelector);
 				initialRetryFallback =
-					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
+					retryFallback && primarySkip
+						? {
+								...retryFallback,
+								originalSelector: primarySkip.from,
+								originalThinkingLevel: primarySkip.thinkingLevel ?? retryFallback.originalThinkingLevel,
+								usageResetAt: earliestUsageReset(primarySkip.health, Date.now()) ?? null,
+							}
+						: retryFallback;
+				const usageFallbackReason = primarySkip ?? usageSkips?.values().next().value;
 				modelFallbackMessage = undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
@@ -4096,7 +4117,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						formatModelStringWithRouting(selectedModel),
 						effectiveThinkingLevel,
 					);
-					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
+					const reason = describeUsageFallback(
+						usageFallbackReason.health,
+						cfgRetryUsageReservePct.get(settings),
+						primarySkip !== undefined && getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
+					);
+					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
@@ -5007,7 +5033,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// the read tool rejects and hand children the stale set.
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
-				if (!options.parentTaskPrefix) {
+				if (bindsProcessState) {
 					setActiveRules(nextActiveRules);
 				}
 			}
@@ -5569,6 +5595,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					transformModel,
 					!cfgImagesNoAutoResize.get(settings),
+				);
+				transformed = await loadProviderMedia(
+					transformed,
+					transformModel,
+					cfgImagesEvictionStep.get(settings),
+					sessionManager,
+					signal,
 				);
 				// After the model-specific normalizers: they carry better wording for the
 				// cases they own (STB WebP), so this stays the backstop for everything
@@ -6325,6 +6358,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			publishesSkills: bindsProcessState,
 			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
@@ -6409,6 +6443,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
+			},
+			setHostMcpManager: manager => {
+				if (restrictToolNames || mcpServers?.length === 0) return;
+				if (manager) {
+					toolSession.mcpManager = scopeMCPManager(manager, mcpServers);
+					toolSession.enableMCP = true;
+				} else {
+					toolSession.mcpManager = mcpManager;
+					toolSession.enableMCP = enableMCP;
+				}
 			},
 			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
 			reloadOwnedMcpServers,
@@ -7034,6 +7078,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await logger.time("prewarmOpenAICodexResponses", prewarmOpenAICodexResponses, codexModel, {
 							apiKey: codexPrewarmApiKey,
 							sessionId: providerSessionId,
+							cacheAffinitySessionId: session.forkCacheAffinitySessionId(codexModel),
+							cacheRetention: configuredCacheRetention(settings),
 							preferWebsockets: session.preferWebsockets,
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
@@ -7211,6 +7257,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					temperature: agent.temperature,
 					topP: agent.topP,
 					topK: agent.topK,
+					doses: agent.doses,
 					minP: agent.minP,
 					presencePenalty: agent.presencePenalty,
 					repetitionPenalty: agent.repetitionPenalty,

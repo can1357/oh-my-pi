@@ -534,6 +534,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#getCacheIncludingExpiredStmt: Statement;
 	#upsertCacheStmt: Statement;
 	#deleteCachePrefixStmt: Statement;
+	#deleteCachePrefixExceptStmt: Statement;
+	#listCacheKeysStmt: Statement;
 	#deleteExpiredCacheStmt: Statement;
 	#getCredentialBlockStmt: Statement;
 	#listCredentialBlockScopesStmt: Statement;
@@ -610,6 +612,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 			);
 			this.#deleteCachePrefixStmt = prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+			this.#deleteCachePrefixExceptStmt = prepare(
+				"DELETE FROM cache WHERE substr(key, 1, ?) = ? AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE substr(cache.key, 1, length(value)) = value)",
+			);
+			this.#listCacheKeysStmt = prepare(
+				`SELECT key FROM cache WHERE substr(key, 1, ?) = ? AND expires_at > ${SQLITE_NOW_EPOCH}`,
+			);
 			this.#deleteExpiredCacheStmt = prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
 			this.#getCredentialBlockStmt = prepare(
 				"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
@@ -2046,20 +2054,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// Sealed rows differ byte-wise on every write, so the compare-and-set runs on
 		// opened `data` under the write lock instead of in the UPDATE's WHERE clause.
 		let rewrittenProvider: string | undefined;
-		const matched = this.#db
-			.transaction((): boolean => {
-				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
-				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
-				const serialized = serializeCredential(row.provider, credential);
-				if (!serialized) return false;
-				// Rewriting identical bytes would only churn the revision.
-				if (storesSerializedCredential(row, serialized)) return true;
-				this.#updateRow(id, serialized);
-				rewrittenProvider = row.provider;
-				return true;
-			})
-			.immediate();
+		const update = (locked: boolean): boolean | undefined => {
+			const row = this.#credentialState(id);
+			if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
+			if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+			const serialized = serializeCredential(row.provider, credential);
+			if (!serialized) return false;
+			// Rewriting identical bytes would only churn the revision.
+			if (storesSerializedCredential(row, serialized)) return true;
+			if (!locked) return undefined;
+			this.#updateRow(id, serialized);
+			rewrittenProvider = row.provider;
+			return true;
+		};
+		// Requests save the credential they selected, which is usually already stored. Settle
+		// that by reading, so a peer holding the write lock cannot fail a request with nothing to write.
+		const matched = update(false) ?? this.#db.transaction(() => update(true) === true).immediate();
 		if (rewrittenProvider) {
 			this.#purgeSupersededDisabledRows(rewrittenProvider, this.listAuthCredentials(rewrittenProvider));
 		}
@@ -2123,12 +2133,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix(prefix: string): void {
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix(prefix: string, except?: readonly string[]): void {
 		try {
-			this.#deleteCachePrefixStmt.run(prefix.length, prefix);
+			if (except?.length) this.#deleteCachePrefixExceptStmt.run(prefix.length, prefix, JSON.stringify(except));
+			else this.#deleteCachePrefixStmt.run(prefix.length, prefix);
 		} catch {
 			// Ignore cache delete failures
+		}
+	}
+
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys(prefix: string): string[] {
+		try {
+			return (this.#listCacheKeysStmt.all(prefix.length, prefix) as { key: string }[]).map(row => row.key);
+		} catch {
+			return [];
 		}
 	}
 

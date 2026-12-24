@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
+- Fixed slow Bash command launches and UI freezes in Linux sessions with high memory usage ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
+- Fixed the built-in `perl` corrupting existing non-ASCII text when inserting an environment variable’s value into a file ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed the built-in `awk` rejecting slashes inside regular expression bracket expressions, such as `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
+- Fixed Computer Use screenshot capture on affected Wayland compositors, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Added
@@ -2368,25 +2381,4 @@
 
 - Changed `MacOSPowerAssertion.stop()` documentation to indicate it releases all held assertions and is safe to call repeatedly as a no-op
 
-## [14.9.2] - 2026-05-10
-
-### Added
-
-- Added `listWorkspace`, a native single-pass workspace walker that returns bounded tree entries and AGENTS.md directory-context candidates together.
-
-## [14.7.1] - 2026-05-06
-
-### Added
-
-- Added `size` property to `GlobMatch` for regular files to expose their byte size
-
-### Changed
-
-- Sped up native `grep` files-with-matches searches by stopping after the first match per file, reading small files without mmap overhead, and relying on grep-searcher binary detection instead of a separate full-file NUL scan.
-
-### Fixed
-
-- Fixed native `grep` `filesWithMatches` mode so `totalMatches` reports the number of matching files rather than line-match totals
-- Fixed native `grep` count-mode limits applying to files instead of matches, and restored timeout/abort cancellation checks for small native filesystem scans.
-
-Older entries are archived in [packages/natives/CHANGELOG.md@0bf5d691e740](https://github.com/can1357/oh-my-pi/blob/0bf5d691e740451cc370cce765b5dc1f41259e97/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@c8c16c38bce7](https://github.com/can1357/oh-my-pi/blob/c8c16c38bce7ac649c4227f382191ffecfee8274/packages/natives/CHANGELOG.md).

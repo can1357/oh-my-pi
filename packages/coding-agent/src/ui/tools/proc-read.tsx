@@ -10,9 +10,8 @@
 
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { type TspSpan, type TspTone, toolIntentLabel } from "@oh-my-pi/pi-wire";
-import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { ErrorText } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
 import { type ReadArgs, registerReadScheme } from "./read";

@@ -5,6 +5,36 @@
 ### Added
 
 - The Stencil provider policy carries the Codex-only live-voice ids its public GPT-Live API rejects, so the transport validates against catalog data instead of a hardcoded roster ([#24063](https://github.com/can1357/oh-my-pi/pull/24063) by [@koeria](https://github.com/koeria)).
+- Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+
+### Fixed
+
+- Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+
+## [19.8.14] - 2026-12-24
+
+### Changed
+
+- Changed the default OpenAI API model from GPT-5.5 to GPT-6.1 Sol. With both an OpenAI API key and a ChatGPT sign-in, omp now starts on the ChatGPT subscription instead of the paid API.
+
+### Fixed
+
+- Fixed new Baseten, Novita, and ChatGPT (Codex) sign-ins starting on an arbitrary model because their default was retired; they now start on Kimi K3, Kimi K3.1 Pro, and GPT-6.1 Sol.
+- Fixed Novita login checking API keys against a model Novita no longer serves.
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Added `supportsDoses` to identify models whose host accepts neuron doses, and a `dose-presets` rule for defining named doses per model.
+
+### Changed
+
+- `/login neuralwatt` now opens the Neuralwatt API key page before prompting for a key ([#23930](https://github.com/can1357/oh-my-pi/pull/23930) by [@thmtz](https://github.com/thmtz)).
+
+### Fixed
+
+- Fixed HTTP 400 errors in auxiliary requests to the bundled `mistral-5-nano` and `mistral-5-flash` models when reasoning effort is set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
 
 ## [19.8.12] - 2026-12-23
 

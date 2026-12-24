@@ -88,6 +88,7 @@ export function mapStencilModel(
 		...(reasoning && reference?.thinking && { thinking: reference.thinking }),
 		input,
 		supportsTools: capabilities.includes("tools"),
+		...(capabilities.includes("steering") && { supportsDoses: true }),
 		// An explicit empty list revokes tiers on refresh, including during catalog merges.
 		serviceTiers: [
 			...(capabilities.includes("fast") ? ["priority"] : []),
