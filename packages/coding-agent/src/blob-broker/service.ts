@@ -19,9 +19,10 @@ import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
 import { clampProviderContextImageBytes } from "../session/provider-image-budget";
 import { lineReader } from "../utils/line-reader";
+import { BackendBreaker, GuardedBlobBackend, MAX_BACKEND_FAILURES } from "./backend-breaker";
 import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
-import { isServeKind } from "./destinations";
+import { BUILTIN_BLOB_DESTINATIONS, isServeKind } from "./destinations";
 import {
 	contextHasImages,
 	contextHasImageUrls,
@@ -506,6 +507,9 @@ export class ImageUrlService {
 	#projectDir: string;
 	#configs: readonly BlobBrokerWorkerConfig[];
 	#backendPromises = new Map<string, Promise<BlobBackend | null>>();
+	/** One breaker per destination, shared by the backend ranges that contain it. */
+	#breakers = new Map<BlobBrokerWorkerConfig, BackendBreaker>();
+	#notify: ((message: string) => void) | undefined;
 	#quarantined = new Set<string>();
 	/** Session-side producers answering lazy renders, keyed by blob key. */
 	#producers = new Map<string, LazyBlobFetcher>();
@@ -532,6 +536,8 @@ export class ImageUrlService {
 			providerFiles?: ProviderFileManager;
 			providerFilePosition?: number;
 			savingsJournal?: BlobBrokerSavingsJournal;
+			/** Shows the user a warning, e.g. that a failing backend was dropped. */
+			notify?: (message: string) => void;
 		},
 	) {
 		this.#projectDir = projectDir;
@@ -540,6 +546,7 @@ export class ImageUrlService {
 		this.#providerFiles = options?.providerFiles;
 		this.#providerFilePosition = options?.providerFilePosition ?? configs.length;
 		this.#savingsJournal = options?.savingsJournal;
+		this.#notify = options?.notify;
 	}
 
 	/** Kick off unit/exposure startup in the background to hide latency. */
@@ -562,18 +569,37 @@ export class ImageUrlService {
 		return pending;
 	}
 
+	#breakerFor(config: BlobBrokerWorkerConfig): BackendBreaker {
+		let breaker = this.#breakers.get(config);
+		if (!breaker) {
+			breaker = new BackendBreaker(() => {
+				logger.warn("blob-broker: backend dropped for this session after repeated failures", {
+					destination: config.kind,
+				});
+				this.#notify?.(
+					`Image URL backend ${BUILTIN_BLOB_DESTINATIONS[config.kind].label} failed ${MAX_BACKEND_FAILURES} times in a row and is off for this session. Images use the next backend in images.urls.backends, or are sent inline.`,
+				);
+			});
+			this.#breakers.set(config, breaker);
+		}
+		return breaker;
+	}
+
 	async #resolveBackend(configs: readonly BlobBrokerWorkerConfig[]): Promise<BlobBackend | null> {
 		const daemon = this.#daemonEnabled ? await blobDaemon() : null;
 		const backends: BlobBackend[] = [];
 		for (const config of configs) {
+			const breaker = this.#breakerFor(config);
 			if (daemon) {
-				backends.push(new DaemonBlobBackend(daemon, this.#projectDir, config));
+				const backend = new DaemonBlobBackend(daemon, this.#projectDir, config);
+				if (backends.length === 0 && !breaker.open) backend.prewarm();
+				backends.push(new GuardedBlobBackend(backend, breaker));
 				continue;
 			}
 			try {
 				// The daemon hosts these servers and uploaders unless the local fallback is needed.
 				const { LocalBlobBackend }: typeof LocalBroker = require("./broker");
-				backends.push(new LocalBlobBackend(config));
+				backends.push(new GuardedBlobBackend(new LocalBlobBackend(config), breaker));
 			} catch (error) {
 				logger.warn("blob-broker: backend unavailable; trying next backend", {
 					destination: config.kind,
@@ -581,8 +607,6 @@ export class ImageUrlService {
 				});
 			}
 		}
-		const first = backends[0];
-		if (first instanceof DaemonBlobBackend) first.prewarm();
 		if (backends.length === 0) return null;
 		return backends.length === 1 ? backends[0] : new FallbackBlobBackend(backends);
 	}
@@ -1050,6 +1074,7 @@ export function createImageUrlServiceFromSettings(
 	settings: Settings,
 	projectDir: string,
 	resolveCredential: ProviderFileCredentialResolver,
+	notify: (message: string) => void,
 ): ImageUrlService | undefined {
 	if (!cfgImagesUrlsEnabled.get(settings)) return undefined;
 	const configs = resolveBlobBrokerConfigs(settings, projectDir);
@@ -1075,5 +1100,6 @@ export function createImageUrlServiceFromSettings(
 		providerFiles,
 		providerFilePosition: providerFilePosition ?? configs.length,
 		savingsJournal,
+		notify,
 	});
 }

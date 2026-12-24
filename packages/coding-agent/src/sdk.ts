@@ -5528,6 +5528,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			() => sessionManager.getCwd(),
 			model => resolveProviderFileCredential(modelRegistry, model, providerSessionId),
+			message => session?.emitNotice("warning", message, "images"),
 		);
 		disposeCallbacks.add(() => blobBroker.dispose());
 		// Always installed; the getter-backed options are snapshotted per request,

@@ -61,7 +61,7 @@ interface UploadEdge {
 	readonly uploadSizes: number[];
 }
 
-function startUploadEdge(): UploadEdge {
+function startUploadEdge(accepts: (size: number) => boolean = () => true): UploadEdge {
 	const uploadSizes: number[] = [];
 	let origin = "";
 	const server = Bun.serve({
@@ -77,6 +77,7 @@ function startUploadEdge(): UploadEdge {
 				const source = form.get("source");
 				if (!(source instanceof File)) return new Response("missing source", { status: 400 });
 				uploadSizes.push(source.size);
+				if (!accepts(source.size)) return new Response("forbidden", { status: 403 });
 				return Response.json({
 					image: { id: `upload-${uploadSizes.length}`, url: `${origin}/uploaded/${uploadSizes.length}.png` },
 				});
@@ -109,8 +110,11 @@ function cheveretoConfig(origin: string): BlobBrokerWorkerConfig {
 	};
 }
 
-function service(configs: readonly BlobBrokerWorkerConfig[]): ImageUrlService {
-	const instance = new ImageUrlService(process.cwd(), configs, { daemon: false });
+function service(
+	configs: readonly BlobBrokerWorkerConfig[],
+	notify: (message: string) => void = () => {},
+): ImageUrlService {
+	const instance = new ImageUrlService(process.cwd(), configs, { daemon: false, notify });
 	cleanups.push(() => instance.stop());
 	return instance;
 }
@@ -236,6 +240,73 @@ describe("FallbackBlobBackend", () => {
 		expect(await fallback.ensureLazy("lazy", "image/png", fetcher)).toEqual(result);
 		expect(calls).toEqual(["dead", "healthy"]);
 		expect(produced).toBe(0);
+	});
+});
+
+/** One user message with an image of each given byte size. */
+function imagesOfSizes(...sizes: number[]): Context {
+	return {
+		messages: [
+			{
+				role: "user",
+				content: sizes.map(size => ({ type: "image", data: btoa("x".repeat(size)), mimeType: "image/png" })),
+				timestamp: 0,
+			},
+		],
+	};
+}
+
+describe("ImageUrlService repeated backend failures", () => {
+	it("drops a failing backend for the session, says so once, and keeps using the next one", async () => {
+		const failing = startUploadEdge(() => false);
+		const healthy = startUploadEdge();
+		const notices: string[] = [];
+		const broker = service([cheveretoConfig(failing.origin), directConfig(healthy.origin)], message =>
+			notices.push(message),
+		);
+
+		// Five new images per request: the first alone must not drop the backend.
+		for (let request = 0; request < 6; request++) {
+			const sizes = Array.from({ length: 5 }, (_, index) => request * 5 + index + 1);
+			const image = onlyImage(await broker.decorateContext(imagesOfSizes(...sizes), model));
+			expect(image.url).toStartWith(`${healthy.origin}/`);
+		}
+
+		expect(failing.uploadSizes).toHaveLength(15);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Chevereto");
+	});
+
+	it("sends images inline once the only backend is dropped", async () => {
+		const failing = startUploadEdge(() => false);
+		const broker = service([cheveretoConfig(failing.origin)]);
+		const context = imageContext();
+		for (let request = 0; request < 6; request++) {
+			expect(onlyImage(await broker.decorateContext(context, model)).url).toBeUndefined();
+		}
+		expect(failing.uploadSizes).toHaveLength(3);
+	});
+
+	it("counts failures across cached publications but starts over after a new upload succeeds", async () => {
+		const edge = startUploadEdge(size => size < 100);
+		const notices: string[] = [];
+		const broker = service([cheveretoConfig(edge.origin)], message => notices.push(message));
+
+		await broker.decorateContext(imagesOfSizes(1), model);
+		await broker.decorateContext(imagesOfSizes(1, 100), model);
+		await broker.decorateContext(imagesOfSizes(1, 100), model);
+		// A new upload works, so the two failures before it no longer count.
+		await broker.decorateContext(imagesOfSizes(1, 2), model);
+		await broker.decorateContext(imagesOfSizes(1, 100), model);
+		await broker.decorateContext(imagesOfSizes(1, 100), model);
+		expect(notices).toEqual([]);
+
+		// The cached image is answered on every request and must not hide the third failure in a row.
+		await broker.decorateContext(imagesOfSizes(1, 100), model);
+		expect(notices).toHaveLength(1);
+		const uploads = edge.uploadSizes.length;
+		await broker.decorateContext(imagesOfSizes(1, 100), model);
+		expect(edge.uploadSizes).toHaveLength(uploads);
 	});
 });
 

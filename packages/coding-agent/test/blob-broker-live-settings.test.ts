@@ -14,6 +14,7 @@ describe("LiveImageUrlService", () => {
 			settings,
 			() => os.tmpdir(),
 			async () => undefined,
+			() => {},
 		);
 		try {
 			expect(live.current).toBeUndefined();

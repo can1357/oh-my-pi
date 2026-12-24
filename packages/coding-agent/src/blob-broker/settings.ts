@@ -31,7 +31,7 @@ export const cfgImagesUrlsEnabled = register({
 		group: "Vision",
 		label: "Serve Images as URLs",
 		description:
-			"Publish outgoing images through the configured backend chain and send URL-fetching providers short URLs instead of inline base64. Falls back to inline automatically when every backend or a provider fetch fails",
+			"Publish outgoing images through the configured backend chain and send URL-fetching providers short URLs instead of inline base64. The default chain ends with the public host litterbox.catbox.moe. Falls back to inline automatically when every backend or a provider fetch fails",
 	},
 });
 

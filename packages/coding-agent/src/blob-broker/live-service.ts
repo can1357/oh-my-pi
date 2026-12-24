@@ -16,14 +16,22 @@ export class LiveImageUrlService implements SnapcompactFrameSink {
 	#settings: Settings;
 	#projectDir: () => string;
 	#resolveCredential: ProviderFileCredentialResolver;
+	#notify: (message: string) => void;
 	#current: ImageUrlService | undefined;
 	#generation = 0;
 	#unwatch: () => void;
 
-	constructor(settings: Settings, projectDir: () => string, resolveCredential: ProviderFileCredentialResolver) {
+	/** `notify` shows the user a warning from the service, e.g. that a failing backend was dropped. */
+	constructor(
+		settings: Settings,
+		projectDir: () => string,
+		resolveCredential: ProviderFileCredentialResolver,
+		notify: (message: string) => void,
+	) {
 		this.#settings = settings;
 		this.#projectDir = projectDir;
 		this.#resolveCredential = resolveCredential;
+		this.#notify = notify;
 		this.#current = this.#build();
 		this.#unwatch = cfgImagesUrls.listen(settings, () => this.#rebuild());
 	}
@@ -66,7 +74,12 @@ export class LiveImageUrlService implements SnapcompactFrameSink {
 		if (!cfgImagesUrlsEnabled.get(this.#settings)) return undefined;
 		// Backend clients and transports are only needed when image URL publishing is enabled.
 		const { createImageUrlServiceFromSettings }: typeof Broker = require("./service");
-		const service = createImageUrlServiceFromSettings(this.#settings, this.#projectDir(), this.#resolveCredential);
+		const service = createImageUrlServiceFromSettings(
+			this.#settings,
+			this.#projectDir(),
+			this.#resolveCredential,
+			this.#notify,
+		);
 		service?.prewarm();
 		return service;
 	}
