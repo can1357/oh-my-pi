@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+- OpenCode commands in `.opencode/commands` now show their frontmatter description in the slash command list and ACP commands ([#24234](https://github.com/can1357/oh-my-pi/pull/24234) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.14] - 2026-12-24
 
