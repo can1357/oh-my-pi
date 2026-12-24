@@ -80,7 +80,11 @@ export interface MarkdownOptions {
 	 * extension link marker (`./links`) the host takes out of the rows.
 	 */
 	readonly linkSchemes?: readonly string[];
-	/** Literal runs drawn as these spans wherever they occur in prose. */
+	/**
+	 * Runs of the source drawn as these spans in prose: each over its `from`/`to` range, else wherever its
+	 * literal text occurs. Their punctuation is not Markdown; runs the caller styles itself go through
+	 * {@link shieldLiteral}.
+	 */
 	readonly marks?: readonly TspSpan[];
 	/**
 	 * The source is a prefix of a document still arriving: an open link or
@@ -1503,13 +1507,76 @@ function withHostLook(options: MarkdownOptions): MarkdownOptions {
 }
 
 /**
+ * Stand-ins for printable ASCII, U+10FF21 to U+10FF7E: one cell wide, nothing to Markdown, and in the last
+ * private-use page, where icon fonts put no glyphs. All share the high surrogate {@link SHIELD}.
+ */
+const SHIELD = "\udbff";
+const SHIELD_LOW = 0xdf00;
+const SHIELDED = /\udbff([\udf21-\udf7e])/g;
+
+/** `text` for a Markdown source where it is not Markdown: {@link renderMarkdownFrame} draws it as written. */
+export function shieldLiteral(text: string): string {
+	return text.replace(/[!-~]/g, char => SHIELD + String.fromCharCode(SHIELD_LOW + char.charCodeAt(0)));
+}
+
+function unshield(text: string): string {
+	if (!text.includes(SHIELD)) return text;
+	return text.replace(SHIELDED, (_, low: string) => String.fromCharCode(low.charCodeAt(0) - SHIELD_LOW));
+}
+
+/**
+ * `source` with the runs of `marks` shielded, and the marks by their shielded text: a ranged mark then
+ * matches its own run, never the same letters elsewhere (`sec` in `seconds`).
+ */
+function shieldMarks(source: string, marks: readonly TspSpan[]): { source: string; marks: TspSpan[] } {
+	const ranged = marks.filter(mark => mark.from !== undefined && mark.to !== undefined);
+	ranged.sort((a, b) => a.from! - b.from!);
+	const shielded = new Map<string, TspSpan>();
+	const add = (mark: TspSpan, run: string): string => {
+		const t = shieldLiteral(run);
+		if (!shielded.has(t)) shielded.set(t, { ...mark, t });
+		return t;
+	};
+	let text = "";
+	let at = 0;
+	for (const mark of ranged) {
+		const run = source.slice(mark.from, mark.to);
+		if (run === "") continue;
+		text += source.slice(at, mark.from) + add(mark, run);
+		at = mark.to!;
+	}
+	text += source.slice(at);
+	if (ranged.length < marks.length) {
+		// Longest first: a label inside a longer one must not take part of it.
+		const unranged = marks.filter(mark => mark.t !== "" && (mark.from === undefined || mark.to === undefined));
+		unranged.sort((a, b) => b.t.length - a.t.length);
+		for (const mark of unranged) if (text.includes(mark.t)) text = text.replaceAll(mark.t, add(mark, mark.t));
+	}
+	return { source: text, marks: [...shielded.values()] };
+}
+
+/**
  * Rows of `source` at `width` and the stable prefix among them: the rows of
  * every block before the last one being written (and the blank row after
  * them), plus the top padding, plus the finished lines when that last block
  * is a fenced code block ({@link streamingFence}). With `stream` off nothing is
  * stable: the caller owns the whole document.
  */
-export function renderMarkdownFrame(source: string, width: number, given: MarkdownOptions): MarkdownFrame {
+export function renderMarkdownFrame(source: string, width: number, options: MarkdownOptions): MarkdownFrame {
+	const shown = options.marks?.length ? shieldMarks(source, options.marks) : undefined;
+	const text = shown?.source ?? source;
+	const marks = shown?.marks.length ? shown.marks : undefined;
+	if (!text.includes(SHIELD)) return renderFrame(text, width, { ...options, marks });
+	const { linkTarget } = options;
+	const { rows, stable } = renderFrame(text, width, {
+		...options,
+		marks,
+		linkTarget: linkTarget && (href => linkTarget(unshield(href))),
+	});
+	return { rows: rows.map(unshield), stable };
+}
+
+function renderFrame(source: string, width: number, given: MarkdownOptions): MarkdownFrame {
 	if (!source.trim()) return { rows: [], stable: 0 };
 	const options = withHostLook(given);
 	const stream = options.stream ?? false;
