@@ -153,7 +153,8 @@ describe("fitAvailableCommandsFrame", () => {
 
 	test("drops skill descriptions and then input hints as the budget tightens", () => {
 		const commands = [builtin, ...skillCommands(20)];
-		const noDescriptions = fitAvailableCommandsFrame(commands, 2048);
+		// Tight enough that even 1-char truncated descriptions cannot fit, so descriptions go.
+		const noDescriptions = fitAvailableCommandsFrame(commands, 1900);
 		expect(noDescriptions.every(command => command.source !== "skill" || command.description === undefined)).toBe(
 			true,
 		);
@@ -165,5 +166,38 @@ describe("fitAvailableCommandsFrame", () => {
 	test("returns the input unchanged when the frame already fits the budget", () => {
 		const commands = [builtin, ...skillCommands(2)];
 		expect(fitAvailableCommandsFrame(commands, AVAILABLE_COMMANDS_FRAME_BUDGET_BYTES)).toBe(commands);
+	});
+
+	test("cuts skill descriptions on code point boundaries, never splitting an astral character", () => {
+		// 99 ASCII chars + 🚀 + more text: a UTF-16 slice would end in a lone high surrogate,
+		// which strict JSON decoders (the repo's Rust client) reject and close the RPC session.
+		const commands: InternalAvailableSlashCommand[] = [
+			{
+				name: "skill:rocket",
+				description: `${"a".repeat(99)}🚀${"b".repeat(50)}`,
+				input: { hint: "arguments" },
+				source: "skill",
+			},
+		];
+		const fitted = fitAvailableCommandsFrame(commands, 200);
+		const description = fitted[0].description ?? "";
+		// The serialized frame must decode cleanly: no lone surrogates on the wire.
+		expect(JSON.stringify(fitted)).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+		expect(description.endsWith("…")).toBe(true);
+	});
+
+	test("measures the frame in UTF-8 bytes so CJK catalogs still fit the host cap", () => {
+		// 500 skills x 150 CJK chars: UTF-16 length (~125k units) hides a ~275 KB UTF-8 frame
+		// that blows the ~256 KB host stdout cap from #23961.
+		const commands = Array.from({ length: 500 }, (_, i) => ({
+			name: `skill:skill-${i}`,
+			description: "汉".repeat(150),
+			input: { hint: "arguments" },
+			source: "skill" as const,
+		}));
+		const fitted = fitAvailableCommandsFrame(commands, 128 * 1024);
+		expect(Buffer.byteLength(JSON.stringify(fitted), "utf8")).toBeLessThanOrEqual(128 * 1024);
+		// Budget-derived caps keep short descriptions instead of dropping them wholesale.
+		expect(fitted[0].description).not.toBeUndefined();
 	});
 });

@@ -23,34 +23,50 @@ export const AVAILABLE_COMMANDS_FRAME_BUDGET_BYTES = 128 * 1024;
 
 const SKILL_DESCRIPTION_KEEP = 100;
 
-const skillFrameBytes = (commands: readonly InternalAvailableSlashCommand[]): number => JSON.stringify(commands).length;
+const commandsFrameBytes = (commands: readonly InternalAvailableSlashCommand[]): number =>
+	Buffer.byteLength(JSON.stringify(commands), "utf8");
+
+/** Cut on a code point boundary: UTF-16 `slice` can split an astral character into a lone surrogate. */
+const truncateDescription = (description: string, keepCodePoints: number): string =>
+	`${Array.from(description).slice(0, keepCodePoints).join("")}…`;
+
+const capSkillDescriptions = (commands: InternalAvailableSlashCommand[], keepCodePoints: number) =>
+	commands.map(command =>
+		command.source === "skill" && command.description && Array.from(command.description).length > keepCodePoints
+			? { ...command, description: truncateDescription(command.description, keepCodePoints) }
+			: command,
+	);
 
 /**
  * Degrade skill-command entries until the commands array fits `budgetBytes`.
  * Non-skill commands are bounded by configuration, so only skill entries are
- * trimmed: first descriptions, then the whole description, then the input hint.
- * Command names survive every level, so typed `/skill:<name>` dispatch keeps
- * working and clients only see shorter catalog entries.
+ * trimmed: descriptions first, with a per-description cap derived from the
+ * remaining budget so a small overshort does not strip every description;
+ * then the whole description, then the input hint. Command names survive
+ * every level, so typed `/skill:<name>` dispatch keeps working and clients
+ * only see shorter catalog entries. Sizes are UTF-8 bytes; best-effort when
+ * names alone exceed the budget.
  */
 export function fitAvailableCommandsFrame(
 	commands: InternalAvailableSlashCommand[],
 	budgetBytes: number = AVAILABLE_COMMANDS_FRAME_BUDGET_BYTES,
 ): InternalAvailableSlashCommand[] {
-	if (skillFrameBytes(commands) <= budgetBytes) return commands;
+	if (commandsFrameBytes(commands) <= budgetBytes) return commands;
 
-	const isSkill = (command: InternalAvailableSlashCommand): boolean => command.source === "skill";
+	let fitted = commands;
+	let keep = SKILL_DESCRIPTION_KEEP;
+	while (keep > 0) {
+		fitted = capSkillDescriptions(commands, keep);
+		const bytes = commandsFrameBytes(fitted);
+		if (bytes <= budgetBytes) return fitted;
+		// Derive the next cap from the overshoot; shrink by at least one code point to converge.
+		keep = Math.min(keep - 1, Math.floor((keep * budgetBytes) / bytes));
+	}
 
-	let fitted = commands.map(command =>
-		isSkill(command) && command.description && command.description.length > SKILL_DESCRIPTION_KEEP
-			? { ...command, description: `${command.description.slice(0, SKILL_DESCRIPTION_KEEP)}…` }
-			: command,
-	);
-	if (skillFrameBytes(fitted) <= budgetBytes) return fitted;
+	fitted = fitted.map(command => (command.source === "skill" ? { ...command, description: undefined } : command));
+	if (commandsFrameBytes(fitted) <= budgetBytes) return fitted;
 
-	fitted = fitted.map(command => (isSkill(command) ? { ...command, description: undefined } : command));
-	if (skillFrameBytes(fitted) <= budgetBytes) return fitted;
-
-	return fitted.map(command => (isSkill(command) ? { ...command, input: undefined } : command));
+	return fitted.map(command => (command.source === "skill" ? { ...command, input: undefined } : command));
 }
 
 export interface InternalAvailableSlashCommand {
