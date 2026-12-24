@@ -74,6 +74,11 @@ describe("resumeCommand for a session file", () => {
 		);
 		const session = await SessionManager.open(file);
 		expect(await resolveResumableSession(session.getSessionId(), "/home/user/project")).toBeUndefined();
-		expect(resumeCommand(session.getSessionId(), file)).toBe(`${APP_NAME} --resume '${file}'`);
+		expect(resumeCommand(session.getSessionId(), file, "linux")).toBe(`${APP_NAME} --resume '${file}'`);
+	});
+
+	it("double-quotes the foreign file path on win32, where cmd.exe does not quote with '", () => {
+		const file = path.join(tempDir, "pi sessions", `2026-01-01T00-00-00-000Z_${SESSION_ID}.jsonl`);
+		expect(resumeCommand(SESSION_ID, file, "win32")).toBe(`${APP_NAME} --resume "${file}"`);
 	});
 });
