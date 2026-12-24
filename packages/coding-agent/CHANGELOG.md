@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `history://` and `session://` now accept a turn range written with a dash, such as `?turns=3-5`, as well as `?turns=3,5`.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

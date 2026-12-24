@@ -344,6 +344,14 @@ describe("history:// protocol", () => {
 			expect(last).toContain("second ask");
 			expect(last).toContain("reply after compaction");
 			expect(last).not.toContain("first ask");
+			const both = await read("turns=1,2");
+			expect(both).toContain("first ask");
+			expect(both).toContain("second ask");
+			for (const range of ["1-2", "-2--1"]) expect(await read(`turns=${range}`)).toBe(both);
+			expect(await read("turns=2-2")).not.toContain("first ask");
+			for (const malformed of ["1-", "1-2-3", "1,2,3"]) {
+				await expect(read(`turns=${malformed}`)).rejects.toThrow("a turn or a range like 3-5");
+			}
 		}
 	});
 

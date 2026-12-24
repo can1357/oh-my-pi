@@ -8,7 +8,7 @@
  * - `session://<id>` — whole transcript of that session, compacted turns included
  *   (accepts full id or unique prefix). Supports
  *   `?detail=brief|normal|full|user:full,call:brief|brief,user:full`, `?budget=<chars>`,
- *   and `?turns=-5|1,3` (one turn or an inclusive range).
+ *   and `?turns=-5|1-3` (one turn or an inclusive range).
  */
 import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -95,11 +95,11 @@ function parseBudget(text: string): number {
 	return value;
 }
 
-/** `3` (one turn), `3,5` (inclusive); negatives count back from the last turn. */
+/** `3` (one turn), `3-5` or `3,5` (inclusive); negatives count back from the last turn. */
 function parseTurns(text: string): number | [number, number] {
-	const match = /^(-?\d+)(?:,(-?\d+))?$/.exec(text.trim());
+	const match = /^(-?\d+)(?:[-,](-?\d+))?$/.exec(text.trim());
 	if (!match) {
-		throw new Error(`Invalid session:// turns "${text}". Expected a turn or range like 3,5 or -3,-1.`);
+		throw new Error(`Invalid session:// turns "${text}". Expected a turn or range like 3-5 or -3,-1.`);
 	}
 	return match[2] === undefined ? Number(match[1]) : [Number(match[1]), Number(match[2])];
 }
