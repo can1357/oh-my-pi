@@ -117,34 +117,29 @@ export class AgentAwaits implements AgentAwaitsApi {
 	blockedVia(agent: string, target: string, sentAt: number): readonly string[] | undefined {
 		const stands = (hold: AwaitHold, waiter: string) =>
 			waiter !== agent || !hold.interruptible || hold.since >= sentAt;
-		return this.#waiters(target, [agent], stands).get(agent)?.via;
+		return this.#waiters(target, stands).get(agent)?.via;
 	}
 
 	waitersOn(target: string): AwaitWaiter[] {
 		// `target` ending its turn releases a hold that waits for it to finish.
 		const stands = (hold: AwaitHold) => hold.message || !hold.awaited.includes(target);
-		return [...this.#waiters(target, this.#holds.keys(), stands).values()];
+		return [...this.#waiters(target, stands).values()];
 	}
 
 	/**
-	 * The agents among `from`, and those they wait on, that only `target` can
-	 * unblock, nearest first, each with its shortest chain of blocks. A hold that
-	 * `stands` blocks its agent while everyone it awaits is `target` or blocked
-	 * too, so agents that wait on each other in a ring are no way out for one
-	 * another.
+	 * The agents that only `target` can unblock, nearest first, each with its
+	 * shortest chain of blocks. A hold that `stands` blocks its agent while
+	 * everyone it awaits is `target` or blocked too, so agents that wait on each
+	 * other in a ring are no way out for one another.
 	 */
-	#waiters(
-		target: string,
-		from: Iterable<string>,
-		stands: (hold: AwaitHold, waiter: string) => boolean,
-	): Map<string, AwaitWaiter> {
+	#waiters(target: string, stands: (hold: AwaitHold, waiter: string) => boolean): Map<string, AwaitWaiter> {
 		const blocked = new Map<string, AwaitHold[]>();
-		const involved = new Set(from);
-		for (const waiter of involved) {
-			if (waiter === target) continue;
-			const holds = [...(this.#holds.get(waiter) ?? [])].filter(hold => stands(hold, waiter));
-			if (holds.length > 0) blocked.set(waiter, holds);
-			for (const { awaited } of holds) for (const id of awaited) involved.add(id);
+		for (const [waiter, holds] of this.#holds) {
+			if (waiter !== target)
+				blocked.set(
+					waiter,
+					[...holds].filter(hold => stands(hold, waiter)),
+				);
 		}
 		// Drop the holds with a way out and the agents left without one; each agent dropped may be another's way out.
 		let size: number;
