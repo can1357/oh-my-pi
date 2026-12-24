@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A daemon that stops answering now stalls session startup and writes for a few seconds instead of 10 ([#22907](https://github.com/can1357/oh-my-pi/pull/22907) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- `omp gc` now leaves sessions alone while the daemon is not answering, instead of treating them as unused ([#22907](https://github.com/can1357/oh-my-pi/pull/22907) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Changing a session's directory now fails when the daemon does not answer in time, instead of proceeding without it ([#22907](https://github.com/can1357/oh-my-pi/pull/22907) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Session lease checks now report `unknown` instead of free when the daemon cannot answer them ([#22907](https://github.com/can1357/oh-my-pi/pull/22907) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
