@@ -783,13 +783,16 @@ export async function loadStandaloneContextFiles(
 		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
 		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
 			let candidate = path.join(current, fileName);
-			let content = options.overrideFileName
-				? await readFile(path.join(current, options.overrideFileName))
-				: null;
-			if (content === null || content === "") {
+			let content: string | null = null;
+			if (options.overrideFileName !== undefined) {
+				const overrideContent = await readFile(path.join(current, options.overrideFileName));
+				if (overrideContent !== null && overrideContent !== "") {
+					candidate = path.join(current, options.overrideFileName);
+					content = overrideContent;
+				}
+			}
+			if (content === null) {
 				content = await readFile(candidate);
-			} else {
-				candidate = path.join(current, options.overrideFileName);
 			}
 
 			// Empty files contribute nothing and must not claim the depth scope:
