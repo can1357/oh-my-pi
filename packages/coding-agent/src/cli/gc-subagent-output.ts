@@ -21,6 +21,7 @@ import {
 	spillUrl,
 	spillUrlIds,
 } from "@oh-my-pi/pi-utils";
+import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { sessionArtifactsPath } from "../session/session-db-purge";
 import { CURRENT_SESSION_VERSION, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
@@ -262,6 +263,20 @@ class FamilyLogs {
 	}
 }
 
+/**
+ * Whether a header can be a Task's. One older than `forkTrigger` names its parent's transcript, the
+ * one `file`'s folder belongs to, or no parent; a clone names a session id, and a branch the transcript it left.
+ */
+function isTaskHeader(header: JsonRecord, file: string): boolean {
+	if (header.forkTrigger !== undefined) return header.forkTrigger === "task";
+	const { parentSession } = header;
+	if (parentSession === undefined) return true;
+	return (
+		typeof parentSession === "string" &&
+		path.basename(parentSession) === `${path.basename(path.dirname(file))}${JSONL_SUFFIX}`
+	);
+}
+
 /** Plan expiring `file`; undefined unless it is a finished Task subagent's with output to expire. */
 async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<SubagentOutputPlan | undefined> {
 	const stat = await fs.lstat(file, { bigint: true });
@@ -283,8 +298,7 @@ async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<Sub
 		if (!isRecord(record)) return undefined;
 		if (record.type === "session") {
 			if (typeof record.version === "number" && record.version > CURRENT_SESSION_VERSION) return undefined;
-			// Headers older than `forkTrigger` have none; the entry order below still tells a clone apart.
-			if (record.forkTrigger !== undefined && record.forkTrigger !== "task") return undefined;
+			if (!isTaskHeader(record, file)) return undefined;
 			sawHeader = true;
 			continue;
 		}

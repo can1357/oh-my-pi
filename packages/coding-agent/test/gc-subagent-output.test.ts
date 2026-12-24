@@ -331,8 +331,29 @@ describe("omp gc subagent output", () => {
 	});
 
 	test.each([
+		["its parent's transcript", { parentSession: "/sessions/project/root.jsonl" }],
+		["no parent", {}],
+	])("expires a Task transcript from before fork triggers that names %s", async (_name, header) => {
+		await writeFamily({
+			"Sub.jsonl": transcript([user("go"), call("a"), result("a"), say("ok")], [INIT], header),
+		});
+		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 1 });
+	});
+
+	test.each([
 		["a /tan clone", transcript([user("go"), call("a"), result("a", 1), say("ok")], [], { forkTrigger: "tan" })],
 		["an older clone", transcript([user("go"), call("a"), result("a", 1), say("ok")])],
+		// These copied the subagent's `session_init` ahead of its messages.
+		[
+			"an older clone of a subagent",
+			transcript([user("go"), call("a"), result("a", 1), say("ok")], [INIT], { parentSession: Bun.randomUUIDv7() }),
+		],
+		[
+			"an older branch of a subagent",
+			transcript([user("go"), call("a"), result("a", 1), say("ok")], [INIT], {
+				parentSession: "/sessions/project/root/Other.jsonl",
+			}),
+		],
 		["an unfinished run", subagent(user("go"), call("a"), result("a", 1))],
 		["a transcript with a damaged line", `${finished(call("a"), result("a", 1))}KLUv/QRYsealed\n`],
 		["a newer session format", finished(call("a"), result("a", 1)).replace('"version":3', '"version":999')],
