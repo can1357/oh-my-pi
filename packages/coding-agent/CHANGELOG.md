@@ -4,14 +4,14 @@
 
 ### Added
 
-- Long chats are now grouped into named topics in the background with the `tiny` model role, saved in the session, for terminals that mark topics on the scroll bar. Turn it off together with automatic titles using `--no-title`.
+- Long chats are now grouped into named topics in the background with the `tiny` model role, saved in the session, for terminals that mark topics on the scroll bar. Turn it off together with automatic titles using `--no-title`. ([#24237](https://github.com/can1357/oh-my-pi/pull/24237) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
-- You can branch a `/btw` answer again after its usage is saved to the session, instead of seeing "session changed since /btw started".
-- After a rewind, background usage records no longer change the branch position in the status line or add a "nothing new yet" branch to `/tree`.
-- When you cancel compaction on a cold resume, a background request that finishes afterwards no longer brings it back.
-- A suggested next message now survives a resume when another background request finished while it was being written.
+- You can branch a `/btw` answer again after its usage is saved to the session, instead of seeing "session changed since /btw started". ([#24237](https://github.com/can1357/oh-my-pi/pull/24237) by [@Xytronix](https://github.com/Xytronix))
+- After a rewind, background usage records no longer change the branch position in the status line or add a "nothing new yet" branch to `/tree`. ([#24237](https://github.com/can1357/oh-my-pi/pull/24237) by [@Xytronix](https://github.com/Xytronix))
+- When you cancel compaction on a cold resume, a background request that finishes afterwards no longer brings it back. ([#24237](https://github.com/can1357/oh-my-pi/pull/24237) by [@Xytronix](https://github.com/Xytronix))
+- A suggested next message now survives a resume when another background request finished while it was being written. ([#24237](https://github.com/can1357/oh-my-pi/pull/24237) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
