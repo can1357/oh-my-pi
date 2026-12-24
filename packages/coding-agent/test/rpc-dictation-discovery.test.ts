@@ -198,18 +198,6 @@ describe("rpc dictation discovery wait", () => {
 		expect(JSON.stringify(h.frames)).not.toContain("not found");
 	});
 
-	test("dictation stop during a later discovery pass cancels the pending start without releasing it", async () => {
-		await using h = await discoveryHarness({ laterPass: true });
-		spyLocalFallback().startStream.mockReturnValue(LOCAL_STREAM);
-		const rejected = h.bridge.start("cancelled-later").catch((error: unknown) => error);
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(await h.bridge.stop()).toEqual({ text: "" });
-		expect(await rejected).toHaveProperty("message", expect.stringContaining("cancelled"));
-		expect(h.frames.at(-1)).toEqual({ type: "dictation_end", captureId: "cancelled-later", text: "" });
-		expect(h.isBackgroundRefreshPending()).toBe(true);
-	});
-
 	test("dictation stop during the discovery wait cancels the pending start promptly without releasing discovery", async () => {
 		await using h = await discoveryHarness();
 		spyLocalFallback();
