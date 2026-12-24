@@ -239,22 +239,64 @@ describe("openai-responses parseRequest", () => {
 		]);
 	});
 
-	it("preserves encrypted reasoning when replaying a completed tool turn", () => {
-		const reasoning = { type: "reasoning", id: "rs_tool", encrypted_content: "opaque-test-data", summary: [] };
+	it.each([
+		[
+			"function",
+			{ type: "function_call", call_id: "call_check", name: "check", arguments: "{}" },
+			{ type: "function_call_output", call_id: "call_check", output: "42" },
+		],
+		[
+			"custom",
+			{ type: "custom_tool_call", call_id: "call_check", name: "apply_patch", input: "patch" },
+			{ type: "custom_tool_call_output", call_id: "call_check", output: "42" },
+		],
+	])("replays an answered %s call with its encrypted reasoning and no item ids", (_kind, call, output) => {
+		const reasoning = { type: "reasoning", encrypted_content: "opaque-test-data", summary: [] };
 		const { context } = parseRequest({
 			model: "gpt-5.6-sol",
 			input: [
 				{ role: "user", content: "Check the result" },
-				reasoning,
-				{ type: "function_call", id: "fc_check", call_id: "call_check", name: "check", arguments: "{}" },
-				{ type: "function_call_output", call_id: "call_check", output: "42" },
+				{ ...reasoning, id: "rs_tool" },
+				{ ...call, id: "fc_check" },
+				output,
 				{ role: "assistant", content: "The result is 42." },
 				{ role: "user", content: "Continue" },
 			],
 		});
-		const replay = replayInput(context);
-		expect(replay.filter(item => item.type === "reasoning")).toMatchObject([reasoning]);
-		expect(replay.find(item => item.type === "function_call")).toMatchObject({ call_id: "call_check" });
+		const replay = replayInput(context, responsesModel("gpt-5.6-sol", { applyPatchToolType: "freeform" }));
+		expect(replay.slice(1, 4) as unknown[]).toEqual([reasoning, call, output]);
+	});
+
+	it("drops reasoning that has only an item id from an answered tool turn", () => {
+		const { context } = parseRequest({
+			model: "gpt-5.6-sol",
+			input: [
+				{ type: "reasoning", id: "rs_tool", summary: [] },
+				{ type: "function_call", id: "fc_check", call_id: "call_check", name: "check", arguments: "{}" },
+				{ type: "function_call_output", call_id: "call_check", output: "42" },
+			],
+		});
+		expect(replayInput(context) as unknown[]).toEqual([
+			{ type: "function_call", call_id: "call_check", name: "check", arguments: "{}" },
+			{ type: "function_call_output", call_id: "call_check", output: "42" },
+		]);
+	});
+
+	it("keeps both item ids when a call carries the id the server issued", () => {
+		const reasoning = { type: "reasoning", id: "rs_tool", encrypted_content: "opaque-test-data", summary: [] };
+		const replay = replayInput({
+			messages: [
+				responsesAssistant(
+					[
+						{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify(reasoning) },
+						{ type: "toolCall", id: "call_check|fc_check", name: "check", arguments: {} },
+					],
+					{ model: "gpt-5.6-sol", stopReason: "toolUse" },
+				),
+			],
+		});
+		expect(replay[0] as unknown).toEqual(reasoning);
+		expect(replay[1]).toMatchObject({ type: "function_call", id: "fc_check", call_id: "call_check" });
 	});
 
 	it("does not mark an unanswered call as executed for an unrelated result", () => {

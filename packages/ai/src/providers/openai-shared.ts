@@ -1695,6 +1695,11 @@ export function encodeResponsesToolCallId(callId: string, itemId: string | null 
 	return `${callId}|${stableItemId}`;
 }
 
+/** Whether a tool call id carries the Responses item id next to its call id (`call_id|item_id`). */
+function hasResponsesItemId(id: string): boolean {
+	return id.search(/[\n|]/) > 0;
+}
+
 export function normalizeResponsesToolCallIdForTransform(
 	id: string,
 	model?: Model<Api>,
@@ -3042,6 +3047,13 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		);
 	const isDifferentModel =
 		assistantMsg.model !== model.id && assistantMsg.provider === model.provider && assistantMsg.api === model.api;
+	// Calls from auth-gateway clients carry a bare call id, so the item id the
+	// server issued is unknown. A stored `rs_` id must be followed by the item it
+	// was issued with, so replay the reasoning without its id too, as native
+	// stateless replay does. Computer and video calls keep their ids and need it.
+	const omitReasoningItemId =
+		assistantMsg.content.some(block => block.type === "toolCall" && !hasResponsesItemId(block.id)) &&
+		!assistantMsg.content.some(block => block.type === "toolCall" && block.providerMetadata);
 	// DeepSeek-family Responses targets (e.g. opencode-go) reject a thinking-mode
 	// continuation whose replayed assistant turns carry no reasoning item: "The
 	// reasoning_text in the thinking mode must be passed back to the API." After a
@@ -3077,9 +3089,17 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			if (!includeThinkingSignatures) {
 				continue;
 			}
-			const reasoningItem = parseResponseReasoningReplayItem(block.thinkingSignature);
-			if (reasoningItem) {
-				outputItems.push(requiresReasoningItem ? withRequiredReasoningText(reasoningItem) : reasoningItem);
+			const parsedItem = parseResponseReasoningReplayItem(block.thinkingSignature);
+			if (parsedItem) {
+				const reasoningItem = requiresReasoningItem ? withRequiredReasoningText(parsedItem) : parsedItem;
+				if (!omitReasoningItemId) {
+					outputItems.push(reasoningItem);
+				} else if (reasoningItem.encrypted_content || reasoningItem.content?.length) {
+					// Without its id, only an item that carries its reasoning is worth sending.
+					const { id: _id, ...item } = reasoningItem;
+					// The vendored SDK type marks `id` required; the wire accepts its absence.
+					outputItems.push(item as ResponseReasoningItem);
+				}
 			}
 			continue;
 		}
@@ -3202,7 +3222,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			continue;
 		}
 		const normalized = normalizeResponsesToolCallId(block.id, block.customWireName ? "ctc" : "fc");
-		let itemId: string | undefined = normalized.itemId;
+		let itemId: string | undefined = hasResponsesItemId(block.id) ? normalized.itemId : undefined;
 		if (
 			!hasReplayableReasoningItem &&
 			(itemId?.startsWith("fc_") || itemId?.startsWith("fcr_") || itemId?.startsWith("ctc_"))
