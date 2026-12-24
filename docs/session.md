@@ -142,6 +142,7 @@ All non-header entries include:
 - `credential_pin`
 - `session_init`
 - `mode_change`
+- `topics`
 
 ### `message`
 
@@ -414,6 +415,26 @@ If branching from root (`branchFromId === null`), `fromId` is the literal string
 
 A payload-free marker appended by `/clear`. The collapsed live transcript and rebuilt model context begin after the latest applicable boundary; full-history transcript export still retains entries before it.
 
+### `topics`
+
+```json
+{
+	"type": "topics",
+	"id": "a7b8c9d0",
+	"parentId": "f1a2b3c4",
+	"timestamp": "2026-02-16T10:24:00.000Z",
+	"activeLeafId": "e1f2a3b4",
+	"topics": [
+		{ "startId": "a1b2c3d4", "name": "Login page redesign" },
+		{ "startId": "b1c2d3e4", "name": "Slow image uploads" }
+	]
+}
+```
+
+Named topics of the chat's prompts, for terminals that mark them on the scroll bar. `parentId` is the last prompt the topics cover, `startId` the entry id of a topic's first prompt; a topic runs to the next one's start. `activeLeafId` holds the leaf the session was at, so the entry never moves the conversation, `/tree` or `/btw`. `SessionTopics` appends one per grouping while the terminal draws topics. Only omp itself writes this type: extensions append `custom` entries.
+
+A branch's topics are read from all `topics` entries in file order. Each entry replaces the topics from its first `startId` on, as far as its prompts are on the branch, and is skipped when it covers no further prompt of it. So the prompts a rewind keeps also keep their topics. A session branched off with only one path's entries gets one `topics` entry for that path.
+
 ### `custom`
 
 Opaque, non-LLM records owned by core subsystems or extensions. `buildSessionContext` does not directly turn them into model messages, but subsystem-specific replay code can consume `customType` values to restore runtime state or diagnose an interrupted turn.
@@ -439,7 +460,6 @@ Current core-owned values include:
 | `tool_approval_resolved` | `{ toolCallId: string, toolName: string, approved: boolean, reason?: string, resolvedAt: string }` | Ends that wait: approved, denied (`reason: "denied by user"`), aborted, or refused because no interactive UI is available. |
 | `user_todo_edit`         | `{ phases: TodoPhase[] }`                                                                                                                                                                                                                                | SDK/UI todo editing persists the complete phase snapshot. Todo restoration scans backward for the latest snapshot (or a successful `todo` tool result) and restores its phases.                                                                                                                                                                                                                                                                                        |
 | `scheduled_prompts`      | Latest-wins snapshot `{ nextId, prompts: { id, text, dueAt, createdAt }[] }` of the prompts `/schedule` will send (epoch ms); the newest entry anywhere in the file wins.                                                                                |
-| `topics`                 | `{ topics: { start: string, name: string }[], through: string }`: named topics of the branch's user prompts. `start` is the entry id of a topic's first prompt, `through` that of the last grouped one. | `SessionTopics` appends one per grouping while the terminal draws topics, and one after a rewind that left the newest of them off the branch. Read along the active branch in order: each entry replaces the topics from its first `start` on. The first prompt after a `/clear` always starts a topic, and leading topics whose `start` is not on the branch are skipped, so a collab guest, whose branch begins there, reads the same names. An entry naming any other prompt that is not on the branch is ignored. |
 | `vibe-session-lifecycle` | Version-1 event with `{ version: 1, id, ownerId, parentSessionId, action, ... }`; `spawn` adds `cli`, `agent`, `childSessionFile`, and `createdAt`; turn events add `turn`; tombstone events add `reason`.                                               | Vibe runtime persists and replays child spawn, turn-started/settled, tombstone, and tombstone-revoked transitions to recover owned child sessions and in-flight state. Invalid or out-of-scope events are ignored.                                                                                                                                                                                                                                                     |
 | `autoresearch-control`   | `{ mode: "on" \| "off" \| "clear", goal?: string }`                                                                                                                                                                                                      | The built-in autoresearch command writes mode/goal changes, and experiment-limit shutdown writes `mode: "off"`. `reconstructControlState()` replays valid records on resume to restore whether autoresearch is active and its goal; `clear` removes the goal. See [Autoresearch](./autoresearch.md).                                                                                                                                                                   |
 | `committed-head`         | `{ modelKey: string, systemPrompt: string[], wire?: { modelKey, tools, standby, dialect?, intentTracing, pruned }, parameterHashes?: Record<string, string> }` | `AgentSession` appends it when the first primary model call after a head fold (the request head — base system prompt and the tool specs sent on the wire — changed) goes out; a call stopped before it is sent writes nothing. `parameterHashes` records each declared tool's schema hash, so a restored head still announces a schema changed under the same name. Resume, branch moves, session switches and a switch back to a model whose cache is still warm adopt the branch's newest entry for that model, so a resumed transcript is sent with the head it was cached under until a fold is allowed (cold cache, compaction or another forced event). |

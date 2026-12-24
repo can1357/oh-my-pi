@@ -166,7 +166,6 @@ import {
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { standsAtLeaf } from "./session-topics";
 import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
@@ -3776,7 +3775,7 @@ export class SessionMaintenance {
 		if (!suppressed) return false;
 		if (
 			suppressed.sessionId !== this.#host.sessionManager.getSessionId() ||
-			!standsAtLeaf(this.#host.sessionManager.getBranchView(), suppressed.leafId)
+			suppressed.leafId !== this.#host.sessionManager.getLeafId()
 		) {
 			this.#coldCompactionSuppressed = undefined;
 			return false;

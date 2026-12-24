@@ -5,20 +5,19 @@
  * A model groups the prompts in steps of {@link STEP}. Each step sends the new prompts and the last
  * {@link OPEN_TOPICS} topics, which it may still change; every older topic is final.
  *
- * Each step appends one `custom` entry ({@link TOPICS_CUSTOM_TYPE}) to the active branch, holding
- * only the topics that changed and naming prompts by entry id. Replaying a branch's entries gives
- * its topics, also after a resume or on a fork. A rewind can leave the newest entry off the branch:
- * the topics of the prompts that stay are then recorded again where the branch goes on.
+ * Each step appends one `topics` entry ({@link TopicsEntry}) under the last prompt it covers, beside the
+ * conversation: the session's leaf stays. It holds every topic the step sent, by entry id. A branch's
+ * topics are read from all of the session's entries ({@link branchTopics}), so the prompts a rewind, a
+ * resume or a fork keeps also keep their topics.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import topicsUserPrompt from "../prompts/system/topics-user.md" with { type: "text" };
 import { readColdTransiently } from "./cold-store";
-import type { CustomEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
+import type { ChatTopic, CustomMessageEntry, SessionEntry, SessionMessageEntry, TopicsEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { textContent } from "./transcript/transcript-entry";
-
-/** `customType` of the entries that record a branch's topics ({@link TopicsEntryData}). */
-export const TOPICS_CUSTOM_TYPE = "topics";
 
 /** Ungrouped prompts that start a request. */
 const STEP = 8;
@@ -42,14 +41,6 @@ const REQUEST_TIMEOUT_MS = 60_000;
 /** `N-M name`, or `N name` for a topic of one prompt. */
 const SECTION_LINE = /^\W*(\d+)(?:\s*[-\u2013]\s*(\d+))?[\s.:|)\]]+(\S.*)$/;
 
-/** What one {@link TOPICS_CUSTOM_TYPE} entry records. */
-export interface TopicsEntryData {
-	/** Topics replacing those from the first one's `start` on, in order. */
-	topics: { start: string; name: string }[];
-	/** Entry id of the last grouped prompt. */
-	through: string;
-}
-
 /** A topic by the index of its first prompt on the branch. */
 interface Topic {
 	readonly start: number;
@@ -70,97 +61,79 @@ interface Section {
 }
 
 export interface SessionTopicsHost {
-	sessionManager(): Pick<SessionManager, "getBranchView" | "appendCustomEntry">;
-	/** The model's reply to `input`, or `undefined` when no model answers. */
-	generate(input: string, signal: AbortSignal): Promise<string | undefined>;
+	sessionManager(): Pick<SessionManager, "getBranchView" | "getEntriesView" | "getEntry" | "appendTopics">;
+	/** The model's reply to `input`, whose first prompt is the entry `first`, or `undefined` when no model answers. */
+	generate(input: string, signal: AbortSignal, first: string): Promise<string | undefined>;
 	/** `text` with its secrets replaced: applied to what is sent before it is cut, and to the names that come back. */
 	redact(text: string): string;
 }
 
-/** The active branch's prompts with the grouping its entries record. */
-interface BranchTopics {
-	readonly branch: readonly SessionEntry[];
-	/** Branch index of each prompt. */
-	readonly at: readonly number[];
-	/**
-	 * The prompts that follow a `/clear`, each of which starts a topic: a collab guest's branch begins
-	 * there, so the entries after it must name every later prompt on their own.
-	 */
-	readonly breaks: readonly number[];
-	readonly saved: Grouping;
+/** Topic names of the active branch's prompts. */
+export interface TopicNames {
+	/** The topic of the prompt drawn from `message`; `undefined` when it is in none (yet). */
+	of(message: AgentMessage): string | undefined;
 }
 
-/** A prompt as the transcript draws it: a message the user sent, not agent-attributed input. */
-function isPrompt(entry: SessionEntry): boolean {
+type PromptEntry = SessionMessageEntry | CustomMessageEntry;
+
+/** The active branch's prompts with the grouping the session's entries record. */
+interface BranchPrompts {
+	readonly branch: readonly SessionEntry[];
+	readonly prompts: readonly PromptEntry[];
+	/** Branch index of each prompt. */
+	readonly at: readonly number[];
+	readonly grouping: Grouping;
+}
+
+/** A prompt as the transcript draws it: a message the user or a collab guest sent, not agent-attributed input. */
+function isPrompt(entry: SessionEntry): entry is PromptEntry {
+	if (entry.type === "custom_message") return entry.customType === COLLAB_PROMPT_MESSAGE_TYPE;
 	return (
 		entry.type === "message" && entry.message.role === "user" && !entry.message.synthetic && !entry.message.parentIrc
 	);
 }
 
-/** A session entry, as far as telling background records apart reads it. */
-interface RecordLike {
-	readonly type: string;
-	readonly customType?: string;
-	readonly data?: unknown;
-}
-
-/**
- * Whether `entry` records topics. The data counts, not the name alone: an extension can save its own
- * state under any `customType`, and collab hosts send guests every entry this accepts. For the same
- * reason data with any other field is refused.
- */
-export function isTopicsEntry(entry: RecordLike): entry is CustomEntry<TopicsEntryData> {
-	return entry.type === "custom" && entry.customType === TOPICS_CUSTOM_TYPE && isTopicsEntryData(entry.data);
-}
-
-/**
- * Whether `entry` records background work: the usage of a side request or the chat's topics. These move
- * the leaf at any time, also while the user does nothing, but not the conversation.
- */
-export function isBackgroundRecord(entry: RecordLike): boolean {
-	return entry.type === "model_usage" || isTopicsEntry(entry);
-}
-
-/** Whether the conversation on `branch` still stands at `leafId`: only background records follow that entry. */
-export function standsAtLeaf(branch: readonly SessionEntry[], leafId: string | null): boolean {
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (entry.id === leafId) return true;
-		if (!isBackgroundRecord(entry)) return false;
-	}
-	return leafId === null;
-}
-
-function isTopicsEntryData(data: unknown): data is TopicsEntryData {
+/** Whether `entry` records topics. A session file can hold anything: a malformed entry records none. */
+function isTopicsEntry(entry: SessionEntry): entry is TopicsEntry & { parentId: string } {
 	return (
-		isRecord(data) &&
-		Object.keys(data).length === 2 &&
-		typeof data.through === "string" &&
-		Array.isArray(data.topics) &&
-		data.topics.length > 0 &&
-		data.topics.every(
-			topic =>
-				isRecord(topic) &&
-				Object.keys(topic).length === 2 &&
-				typeof topic.start === "string" &&
-				typeof topic.name === "string",
+		entry.type === "topics" &&
+		entry.parentId !== null &&
+		Array.isArray(entry.topics) &&
+		entry.topics.every(
+			(topic: unknown) => isRecord(topic) && typeof topic.startId === "string" && typeof topic.name === "string",
 		)
 	);
 }
 
-/** `grouping` with one entry applied; unchanged when the entry does not fit the branch. */
-function applyEntry(grouping: Grouping, data: TopicsEntryData, position: ReadonlyMap<string, number>): Grouping {
-	const through = position.get(data.through);
-	if (through === undefined) return grouping;
+/**
+ * `grouping` with one entry applied, as far as its prompts are on the branch; unchanged when it covers no
+ * further prompt. `position` maps the branch's prompts to their index.
+ */
+function applyEntry(
+	grouping: Grouping,
+	{ parentId, topics }: TopicsEntry & { parentId: string },
+	position: ReadonlyMap<string, number>,
+	getEntry: (id: string) => SessionEntry | undefined,
+): Grouping {
+	// An entry of another branch covers the prompts both share: walk back to the last of them.
+	const elsewhere = new Set<string>();
+	let through = position.get(parentId);
+	for (let id: string | null | undefined = parentId; through === undefined; through = position.get(id)) {
+		elsewhere.add(id);
+		id = getEntry(id)?.parentId;
+		if (!id || elsewhere.has(id)) return grouping;
+	}
+	if (through < grouping.covered) return grouping;
 	const added: Topic[] = [];
-	let previous = -1;
-	for (const { start: id, name } of data.topics) {
-		const start = position.get(id);
-		// The branch of a collab guest begins after the host's last `/clear`; earlier topics are not on it.
-		if (start === undefined && added.length === 0) continue;
-		if (start === undefined || start <= previous || start > through) return grouping;
+	for (const { startId: id, name } of topics) {
+		if (elsewhere.has(id)) break;
+		// A collab guest's branch begins after the host's last `/clear`: a topic from before it starts there.
+		const start = position.get(id) ?? 0;
+		if (start > through) break;
+		const previous = added.at(-1)?.start ?? 0;
+		if (start < previous) return grouping;
+		if (added.length > 0 && start === previous) added.pop();
 		added.push({ start, name });
-		previous = start;
 	}
 	const first = added[0]?.start;
 	// A topic runs to the next one's start, so the first must begin the chat or follow grouped prompts.
@@ -168,23 +141,40 @@ function applyEntry(grouping: Grouping, data: TopicsEntryData, position: Readonl
 	return { topics: [...grouping.topics.filter(topic => topic.start < first), ...added], covered: through + 1 };
 }
 
-function readBranch(branch: readonly SessionEntry[]): BranchTopics {
+function readBranch(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+	getEntry: (id: string) => SessionEntry | undefined,
+): BranchPrompts {
+	const prompts: PromptEntry[] = [];
 	const at: number[] = [];
-	const breaks: number[] = [];
 	const position = new Map<string, number>();
-	let saved: Grouping = { topics: [], covered: 0 };
 	for (let i = 0; i < branch.length; i++) {
 		const entry = branch[i];
-		if (isPrompt(entry)) {
-			position.set(entry.id, at.length);
-			at.push(i);
-		} else if (entry.type === "reset_boundary") {
-			breaks.push(at.length);
-		} else if (isTopicsEntry(entry) && entry.data) {
-			saved = applyEntry(saved, entry.data, position);
-		}
+		if (!isPrompt(entry)) continue;
+		position.set(entry.id, prompts.length);
+		prompts.push(entry);
+		at.push(i);
 	}
-	return { branch, at, breaks, saved };
+	let grouping: Grouping = { topics: [], covered: 0 };
+	for (const entry of entries) {
+		if (isTopicsEntry(entry)) grouping = applyEntry(grouping, entry, position, getEntry);
+	}
+	return { branch, prompts, at, grouping };
+}
+
+/** The topics `entries` record for the prompts of `branch`, up to the prompt `through`; `undefined` when none. */
+export function branchTopics(
+	entries: readonly SessionEntry[],
+	branch: readonly SessionEntry[],
+	getEntry: (id: string) => SessionEntry | undefined,
+): { topics: ChatTopic[]; through: string } | undefined {
+	const { prompts, grouping } = readBranch(entries, branch, getEntry);
+	if (grouping.covered === 0) return undefined;
+	return {
+		topics: grouping.topics.map(({ start, name }) => ({ startId: prompts[start].id, name })),
+		through: prompts[grouping.covered - 1].id,
+	};
 }
 
 /** The sections of a reply, or `undefined` unless they cover prompts 1 to `count` exactly once, in order. */
@@ -211,22 +201,21 @@ function oneLine(text: string): string {
 function describePrompt(
 	branch: readonly SessionEntry[],
 	index: number,
+	entry: PromptEntry,
 	redact: SessionTopicsHost["redact"],
 ): { text: string; before?: string } {
-	const entry = branch[index] as SessionMessageEntry;
-	const message = entry.message;
-	const full = message.role === "user" ? textContent(message.content, " ") : "";
+	const content =
+		entry.type === "custom_message" ? entry.content : entry.message.role === "user" ? entry.message.content : "";
 	// Redacted whole: a cut through a secret would leave a part that no longer matches it.
-	const text = oneLine(redact(full).trimStart().slice(0, SCAN_CHARS));
+	const text = oneLine(redact(textContent(content, " ")).trimStart().slice(0, SCAN_CHARS));
 	const shown = text.slice(0, PROMPT_CHARS).toWellFormed() || "(attachment)";
 	if (text.length >= SHORT_PROMPT_CHARS) return { text: shown };
 	for (let i = index - 1; i >= 0; i--) {
 		const earlier = branch[i];
-		if (earlier.type !== "message") continue;
-		if (isPrompt(earlier)) break;
-		if (earlier.message.role !== "assistant") continue;
-		const reply = oneLine(redact(textContent(earlier.message.content, " ")).trimEnd().slice(-SCAN_CHARS));
-		if (reply) return { text: shown, before: reply.slice(-REPLY_TAIL_CHARS).toWellFormed() };
+		if (earlier.type === "message" && earlier.message.role === "assistant") {
+			const reply = oneLine(redact(textContent(earlier.message.content, " ")).trimEnd().slice(-SCAN_CHARS));
+			if (reply) return { text: shown, before: reply.slice(-REPLY_TAIL_CHARS).toWellFormed() };
+		} else if (isPrompt(earlier)) break;
 	}
 	return { text: shown };
 }
@@ -235,6 +224,8 @@ function describePrompt(
 interface Step {
 	/** Topics before the ones sent, final. */
 	readonly kept: readonly Topic[];
+	/** First prompt of the topics sent. */
+	readonly start: number;
 	/** The sent topic whose beginning was left out, which keeps its start and name. */
 	readonly cut: Topic | undefined;
 	/** Prompt range sent: `[from, to)`. */
@@ -244,15 +235,14 @@ interface Step {
 }
 
 function planStep(
-	{ branch, at }: BranchTopics,
-	{ topics, covered }: Grouping,
+	{ branch, prompts, at, grouping: { topics, covered } }: BranchPrompts,
 	redact: SessionTopicsHost["redact"],
 ): Step {
 	let open = Math.max(0, topics.length - OPEN_TOPICS);
 	while (open < topics.length - 1 && covered - topics[open].start > MAX_REGROUPED) open++;
 	const start = topics[open]?.start ?? 0;
 	const from = Math.max(start, covered - MAX_REGROUPED);
-	const to = Math.min(at.length, covered + MAX_NEW);
+	const to = Math.min(prompts.length, covered + MAX_NEW);
 	const kept = topics.slice(0, open);
 	const current = topics.slice(open).map((topic, i, all) => ({
 		first: Math.max(topic.start, from) - from + 1,
@@ -263,10 +253,13 @@ function planStep(
 	const earlier = [...new Set(kept.map(topic => topic.name).reverse())].slice(0, MAX_EARLIER_NAMES).reverse();
 	// Compaction may have moved old text to disk: read it without keeping it in memory.
 	const messages = readColdTransiently(() =>
-		at.slice(from, to).map((index, i) => ({ number: i + 1, ...describePrompt(branch, index, redact) })),
+		prompts
+			.slice(from, to)
+			.map((entry, i) => ({ number: i + 1, ...describePrompt(branch, at[from + i], entry, redact) })),
 	);
 	return {
 		kept,
+		start,
 		cut: from > start ? topics[open] : undefined,
 		from,
 		to,
@@ -282,11 +275,6 @@ export class SessionTopics {
 	#running: Promise<void> | undefined;
 	/** Newest prompt of a failed request: the next try waits for {@link STEP} more. */
 	#failedAt: string | undefined;
-	/**
-	 * The last grouping made here or read from the session, with the ids of the prompts it covers: what
-	 * {@link #keep} records again for the prompts a rewind left without the entry that named them.
-	 */
-	#latest: { ids: readonly string[]; topics: readonly Topic[] } = { ids: [], topics: [] };
 
 	constructor(host: SessionTopicsHost) {
 		this.#host = host;
@@ -298,13 +286,13 @@ export class SessionTopics {
 		void this.update();
 	}
 
-	/** Calls `listener` whenever the recorded topics changed without a transcript rebuild. */
+	/** Calls `listener` whenever the active branch's topics changed without a transcript rebuild. */
 	subscribe(listener: () => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
 	}
 
-	/** Tells listeners the branch gained a {@link TOPICS_CUSTOM_TYPE} entry. */
+	/** Tells listeners that the session gained a `topics` entry or moved to another branch. */
 	changed(): void {
 		for (const listener of this.#listeners) listener();
 	}
@@ -314,28 +302,32 @@ export class SessionTopics {
 		this.#listeners.clear();
 	}
 
-	/** Topic name of each grouped prompt on the active branch, by the prompt's `timestamp`. */
-	names(): Map<number, string> {
-		const read = readBranch(this.#host.sessionManager().getBranchView());
-		const { topics, covered } = this.#grouping(read);
-		const names = new Map<number, string>();
+	/** Topic names of the prompts on the active branch. */
+	names(): TopicNames {
+		const { prompts, grouping } = this.#read();
+		const byMessage = new Map<AgentMessage, string>();
+		const byTime = new Map<number, string | undefined>();
 		let topic = -1;
-		for (let i = 0; i < covered; i++) {
-			if (topics[topic + 1]?.start === i) topic++;
-			names.set((read.branch[read.at[i]] as SessionMessageEntry).message.timestamp, topics[topic].name);
+		for (let i = 0; i < prompts.length; i++) {
+			if (grouping.topics[topic + 1]?.start === i) topic++;
+			const name = i < grouping.covered ? grouping.topics[topic].name : undefined;
+			const entry = prompts[i];
+			if (entry.type === "message" && name !== undefined) byMessage.set(entry.message, name);
+			const time = entry.type === "message" ? entry.message.timestamp : Date.parse(entry.timestamp);
+			// Prompts sent at the same time in different topics: the time alone names neither.
+			byTime.set(time, byTime.has(time) && byTime.get(time) !== name ? undefined : name);
 		}
-		return names;
+		// A collab guest draws its host's events, and guest prompts are restored from their entries: those
+		// messages are not the entries' own.
+		return { of: message => byMessage.get(message) ?? byTime.get(message.timestamp) };
 	}
 
 	/**
-	 * Records the topics a rewind left without an entry, then groups the prompts sent since the last
-	 * request once there are enough. Requests run in the background, one at a time; the promise settles
-	 * when none is left and never rejects.
+	 * Groups the prompts sent since the last request once there are enough. Requests run in the background,
+	 * one at a time; the promise settles when none is left and never rejects.
 	 */
 	update(): Promise<void> {
 		if (!this.#wanted || this.#abort.signal.aborted) return Promise.resolve();
-		// Not part of the run: a rewind during a request must not wait for its reply.
-		this.#keep();
 		this.#running ??= this.#run()
 			.catch((error: unknown) => {
 				logger.debug("Failed to group the chat into topics", { error: String(error) });
@@ -346,51 +338,59 @@ export class SessionTopics {
 		return this.#running;
 	}
 
+	#read(): BranchPrompts {
+		const manager = this.#host.sessionManager();
+		return readBranch(manager.getEntriesView(), manager.getBranchView(), id => manager.getEntry(id));
+	}
+
 	async #run(): Promise<void> {
 		const { signal } = this.#abort;
 		while (this.#wanted && !signal.aborted) {
-			const read = readBranch(this.#host.sessionManager().getBranchView());
-			const { branch, at } = read;
-			const grouping = this.#grouping(read);
-			if (at.length - grouping.covered < STEP) return;
-			const failed = at.findLastIndex(index => branch[index].id === this.#failedAt);
-			if (failed >= 0 && at.length - 1 - failed < STEP) return;
+			const read = this.#read();
+			const { prompts, grouping } = read;
+			if (prompts.length - grouping.covered < STEP) return;
+			const failed = prompts.findLastIndex(entry => entry.id === this.#failedAt);
+			if (failed >= 0 && prompts.length - 1 - failed < STEP) return;
 
-			const step = planStep(read, grouping, text => this.#host.redact(text));
-			const newest = branch[at[at.length - 1]].id;
-			const lastSent = branch[at[step.to - 1]].id;
+			const step = planStep(read, text => this.#host.redact(text));
+			const newest = prompts[prompts.length - 1].id;
+			const lastSent = prompts[step.to - 1].id;
 			const reply = await this.#host.generate(
 				step.input,
 				AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+				prompts[step.from].id,
 			);
 			if (signal.aborted) return;
-			const topics = reply === undefined ? undefined : this.#merge(step, reply, read.breaks);
+			// A rewind took prompts away meanwhile: the reply, also a failed one, says nothing about the new branch.
+			// One path leads to an entry, so the prompts before the last one sent are the same too.
+			if (this.#read().prompts[step.to - 1]?.id !== lastSent) continue;
+			const topics = reply === undefined ? undefined : this.#merge(step, reply);
 			if (!topics) {
 				this.#failedAt = newest;
 				return;
 			}
-			const now = readBranch(this.#host.sessionManager().getBranchView());
-			// One path leads to an entry, so the prompts before the last one sent are the same too.
-			if (now.branch[now.at[step.to - 1]]?.id !== lastSent) continue;
-			this.#save(now, { topics, covered: step.to });
+			this.#host.sessionManager().appendTopics(
+				topics.map(topic => ({ startId: prompts[topic.start].id, name: topic.name })),
+				lastSent,
+			);
+			this.changed();
 		}
 	}
 
-	/** The topics after `step`, or `undefined` when the reply does not divide what was sent. */
-	#merge(step: Step, reply: string, breaks: readonly number[]): Topic[] | undefined {
+	/** The topics that take the place of those sent, or `undefined` when the reply does not divide what was sent. */
+	#merge(step: Step, reply: string): Topic[] | undefined {
 		const sections = parseSections(reply, step.to - step.from);
 		if (!sections) return undefined;
-		const topics = [...step.kept];
+		const topics: Topic[] = [];
 		for (const section of sections) {
 			const continued = section.first === 1 ? step.cut : undefined;
 			const name = continued?.name ?? this.#name(section.name);
 			if (!name) return undefined;
-			const start = continued?.start ?? step.from + section.first - 1;
-			if (topics.at(-1)?.name !== name || breaks.includes(start)) topics.push({ start, name });
-			const end = step.from + section.last;
-			for (const next of breaks) {
-				if (next > start && next < end && topics.at(-1)?.start !== next) topics.push({ start: next, name });
-			}
+			if (topics.at(-1)?.name === name) continue;
+			// The first section may go on with the last final topic.
+			const last = topics.length === 0 ? step.kept.at(-1) : undefined;
+			if (last?.name === name) topics.push(last);
+			else topics.push({ start: section.first === 1 ? step.start : step.from + section.first - 1, name });
 		}
 		return topics;
 	}
@@ -398,70 +398,5 @@ export class SessionTopics {
 	#name(raw: string): string {
 		const name = oneLine(raw.replace(/^["'`*\s]+|["'`*\s]+$/g, ""));
 		return this.#host.redact(name).slice(0, NAME_CHARS).toWellFormed().trim();
-	}
-
-	/** The branch's recorded grouping, or the last one made here where that covers more of the branch. */
-	#grouping(read: BranchTopics): Grouping {
-		const covered = this.#matched(read);
-		if (covered <= read.saved.covered) return read.saved;
-		return { topics: this.#latest.topics.filter(topic => topic.start < covered), covered };
-	}
-
-	/** How many prompts, from the first, the branch shares with {@link #latest}. */
-	#matched({ branch, at }: BranchTopics): number {
-		const { ids } = this.#latest;
-		let count = 0;
-		while (count < ids.length && count < at.length && branch[at[count]].id === ids[count]) count++;
-		return count;
-	}
-
-	#remember({ branch, at }: BranchTopics, { topics, covered }: Grouping): void {
-		this.#latest = { ids: at.slice(0, covered).map(index => branch[index].id), topics };
-	}
-
-	/**
-	 * Records the topics known only from {@link #latest}, so a resume and collab guests, which read the
-	 * entries, name the same prompts. `#latest` stays: the user may yet move to a later prompt it covers.
-	 * Where the entries name more prompts of this branch, as after a resume, they become `#latest`.
-	 */
-	#keep(): void {
-		try {
-			const read = readBranch(this.#host.sessionManager().getBranchView());
-			const grouping = this.#grouping(read);
-			if (grouping !== read.saved) this.#record(read, grouping);
-			else if (grouping.covered > this.#matched(read)) this.#remember(read, grouping);
-		} catch (error) {
-			// The session takes no entries while its project moves; the next update tries again.
-			logger.debug("Failed to record the topics a rewind kept", { error: String(error) });
-		}
-	}
-
-	/** Records the grouping a reply made. */
-	#save(read: BranchTopics, grouping: Grouping): void {
-		this.#remember(read, grouping);
-		this.#record(read, grouping);
-	}
-
-	/** Appends one entry holding the topics that differ from the branch's recorded ones. */
-	#record({ branch, at, saved }: BranchTopics, { topics, covered }: Grouping): void {
-		let from = 0;
-		while (
-			from < topics.length - 1 &&
-			topics[from].start === saved.topics[from]?.start &&
-			topics[from].name === saved.topics[from].name
-		) {
-			from++;
-		}
-		// The entry replaces topics from its first start on, so that must lie neither behind the topic it
-		// replaces nor past the prompts the branch has recorded topics for.
-		while (from > 0 && topics[from].start > Math.min(saved.topics[from]?.start ?? saved.covered, saved.covered)) {
-			from--;
-		}
-		const data: TopicsEntryData = {
-			topics: topics.slice(from).map(topic => ({ start: branch[at[topic.start]].id, name: topic.name })),
-			through: branch[at[covered - 1]].id,
-		};
-		this.#host.sessionManager().appendCustomEntry(TOPICS_CUSTOM_TYPE, data);
-		this.changed();
 	}
 }

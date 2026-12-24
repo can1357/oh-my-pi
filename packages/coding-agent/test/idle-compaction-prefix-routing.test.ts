@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
-import * as ai from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -397,46 +396,6 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Cancelling suppresses the cold-resume pass on the next user turn.
 		expect(session.cancelPendingColdCompaction()).toBe(true);
-		expect(session.getPendingColdCompaction()).toBeUndefined();
-		await session.prompt("continue without compacting");
-		expect(shake).not.toHaveBeenCalled();
-	});
-
-	it("keeps a cancelled cold-resume compaction cancelled when the chat's topics are saved after it", async () => {
-		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
-		const sessionManager = SessionManager.inMemory(harness.cwd);
-		for (let i = 0; i < 8; i++) {
-			sessionManager.appendMessage({ ...userMessage(`old task ${i}`), timestamp: tenDaysAgo + i * 2 });
-			sessionManager.appendMessage(assistantMessage(`old reply ${i}`, { timestamp: tenDaysAgo + i * 2 + 1 }));
-		}
-		const { session } = harness.create({
-			sessionManager,
-			settings: {
-				"compaction.idleEnabled": true,
-				"compaction.idleMethodOrder": ["shake"],
-				"compaction.idleThresholdTokens": 1,
-				"compaction.idleTimeoutSeconds": 300,
-			},
-		});
-		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const shake = vi.spyOn(session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 1,
-			blocksDropped: 0,
-			tokensFreed: 100,
-		});
-		const reply = Promise.withResolvers<ai.AssistantMessage>();
-		vi.spyOn(ai, "completeSimple").mockReturnValue(reply.promise);
-
-		session.topics.setWanted(true);
-		const grouped = session.topics.update();
-		expect(session.getPendingColdCompaction()?.method).toBe("shake");
-		expect(session.cancelPendingColdCompaction()).toBe(true);
-		reply.resolve(assistantMessage("1-8 Old tasks"));
-		await grouped;
-		expect(session.topics.names().size).toBe(8);
-
 		expect(session.getPendingColdCompaction()).toBeUndefined();
 		await session.prompt("continue without compacting");
 		expect(shake).not.toHaveBeenCalled();

@@ -33,7 +33,6 @@ import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
-import { TOPICS_CUSTOM_TYPE } from "../session/session-topics";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
@@ -683,6 +682,7 @@ export class CollabGuestLink {
 				// Entries are never rendered directly — rendering is events-only
 				// (prevents double-render). They keep the replica file, the agent's
 				// message array (/dump, context estimates), and todos current.
+				const leafId = this.#ctx.sessionManager.getLeafId();
 				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
 				if (frame.entry.type === "message") {
 					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
@@ -694,9 +694,9 @@ export class CollabGuestLink {
 					// exactly as the host does after appendCompaction/branchWithSummary
 					// (session-maintenance.ts, agent-session.ts).
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
-				} else if (frame.entry.type === "custom" && frame.entry.customType === TOPICS_CUSTOM_TYPE) {
-					this.#ctx.session.topics.changed();
 				}
+				// Topics came, or the host went on from an earlier entry: other prompts may stand on the branch now.
+				if (frame.entry.type === "topics" || frame.entry.parentId !== leafId) this.#ctx.session.topics.changed();
 				break;
 			}
 			case "event":

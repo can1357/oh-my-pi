@@ -216,6 +216,9 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			case "label":
 				add(entry.label);
 				return;
+			case "topics":
+				for (const topic of entry.topics) add(topic.name);
+				return;
 			case TITLE_CHANGE_ENTRY_TYPE:
 				add(entry.title);
 				add(entry.previousTitle);
@@ -343,6 +346,14 @@ function redactShareEntry(
 			return {
 				...entry,
 				label: entry.label === undefined ? undefined : o.obfuscate(entry.label, sharedRegexSecretValues),
+			};
+		case "topics":
+			return {
+				...entry,
+				topics: entry.topics.map(topic => ({
+					...topic,
+					name: o.obfuscate(topic.name, sharedRegexSecretValues),
+				})),
 			};
 		case TITLE_CHANGE_ENTRY_TYPE:
 			return {

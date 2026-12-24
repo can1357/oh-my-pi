@@ -654,7 +654,7 @@ import {
 	type SessionForkTrigger,
 	type SessionMessageEntry,
 } from "./session-entries";
-import { SessionTopics, standsAtLeaf } from "./session-topics";
+import { SessionTopics } from "./session-topics";
 import {
 	type CompactionMethod,
 	type PendingColdCompaction,
@@ -3037,7 +3037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disposers.push(() => this.#scheduledPrompts.stop());
 		this.topics = new SessionTopics({
 			sessionManager: () => this.sessionManager,
-			generate: (input, signal) => this.#generateTopics(input, signal),
+			generate: (input, signal, first) => this.#generateTopics(input, signal, first),
 			redact: text => {
 				const clean = sanitizeText(text);
 				return this.#providerBoundary.obfuscateText(clean) ?? clean;
@@ -6594,7 +6594,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
-			void this.topics.update();
 
 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
 			const successfulYieldMessage = yieldOnThisMessage
@@ -7628,6 +7627,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pauseLoop(this.#loopEnd);
 			return;
 		}
+		// Once per loop, and only when it has settled: recovery may have removed its empty reply and asked again.
+		if (!this.#loopEnd.paused) void this.topics.update();
 		if (this.#wakeSources()) {
 			this.#pauseLoop(this.#loopEnd, true);
 			return;
@@ -15172,18 +15173,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * One topic request for {@link topics}, on the title models and under the title requests' policies:
-	 * cost cap, credential redaction, side-request identity and usage journal.
+	 * cost cap, credential redaction, side-request identity and usage journal. The usage is recorded under
+	 * `first`, the first prompt sent, so neither the leaf moves nor can a discarded reply take the record along.
 	 */
-	async #generateTopics(input: string, signal: AbortSignal): Promise<string | undefined> {
+	async #generateTopics(input: string, signal: AbortSignal, first: string): Promise<string | undefined> {
 		const costGate = this.#costGate;
 		if (costGate.check()) return undefined;
 		const credentialSourceSessionId = this.sessionId;
 		const sessionId = this.#resolveTitleProviderSessionId(credentialSourceSessionId);
-		const { sessionManager } = this;
-		const journalOptions = { purpose: "topics", role: "tiny" };
-		const journal = journalCompletion(sessionManager, journalOptions);
-		const journalSessionId = sessionManager.getSessionId();
-		const startedAt = sessionManager.getLeafId();
+		const journal = journalCompletion(this.sessionManager, {
+			purpose: "topics",
+			role: "tiny",
+			usageOnly: true,
+			under: first,
+		});
 		return withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
 			generateTopics({
 				input,
@@ -15196,12 +15199,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				signal,
 				onUsage: message => {
 					costGate.record(message.usage.cost.total);
-					// Recovery deletes an empty reply, also the one this request started after: book it at the leaf then.
-					const startRemoved =
-						startedAt !== null &&
-						sessionManager.getSessionId() === journalSessionId &&
-						!sessionManager.getEntry(startedAt);
-					(startRemoved ? journalCompletion(sessionManager, journalOptions) : journal)?.(message);
+					journal?.(message);
 				},
 			}),
 		);
@@ -18800,11 +18798,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("Cannot branch /btw: session is not persisted");
 		}
 
-		if (
-			!leafId ||
-			this.sessionManager.getSessionId() !== sessionId ||
-			!standsAtLeaf(this.sessionManager.getBranchView(), leafId)
-		) {
+		if (!leafId || this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
 
@@ -18822,10 +18816,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		if (
-			this.sessionManager.getSessionId() !== sessionId ||
-			!standsAtLeaf(this.sessionManager.getBranchView(), leafId)
-		) {
+		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
 
@@ -18860,10 +18851,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
-				if (
-					this.sessionManager.getSessionId() !== sessionId ||
-					!standsAtLeaf(this.sessionManager.getBranchView(), leafId)
-				) {
+				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
 				}
 				// A prompt may have been admitted during the flush/drain awaits

@@ -74,7 +74,10 @@ describe("chat topic requests", () => {
 		await target.prompt("prompt 8");
 		await grouped.promise;
 
-		expect(new Set(target.topics.names().values())).toEqual(new Set(["Login page"]));
+		const names = target.topics.names();
+		expect(
+			target.sessionManager.getBranch().map(entry => entry.type === "message" && names.of(entry.message)),
+		).toContain("Login page");
 		expect(request).toHaveBeenCalledTimes(1);
 		expect(request.mock.calls[0]?.[1].messages[0]?.content).toEqual(expect.stringContaining("[8] prompt 8"));
 		expect(target.sessionManager.getEntries()).toContainEqual(
@@ -83,7 +86,7 @@ describe("chat topic requests", () => {
 		expect(target.costGate.spent - spent).toBeGreaterThanOrEqual(USAGE.cost.total);
 	});
 
-	it("books a request whose starting reply was empty and removed before the topics came", async () => {
+	it("asks only once the turn has settled, and leaves the leaf where the turn left it", async () => {
 		const target = await createSession({
 			replies: [{ content: [], stopReason: "stop" }, { content: ["done after a retry"] }],
 		});
@@ -93,17 +96,27 @@ describe("chat topic requests", () => {
 		target.topics.subscribe(grouped.resolve);
 		target.topics.setWanted(true);
 
+		const repliesWhenAsked: string[] = [];
+		request.mockImplementation(() => {
+			repliesWhenAsked.push(JSON.stringify(target.messages.at(-1)));
+			return pending.promise;
+		});
 		await target.prompt("prompt 8");
 		await target.waitForIdle();
-		expect(request).toHaveBeenCalledTimes(1);
+		expect(repliesWhenAsked).toEqual([expect.stringContaining("done after a retry")]);
+		const leaf = target.sessionManager.getLeafId();
 		const spent = target.sessionManager.getUsageStatistics().cost;
 		pending.resolve({ ...createAssistantMessage("1-8 Login page"), usage: USAGE });
 		await grouped.promise;
 
-		expect(target.sessionManager.getBranch()).toContainEqual(
-			expect.objectContaining({ type: "model_usage", purpose: "topics", role: "tiny", usage: USAGE }),
-		);
+		const usage = target.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "model_usage" && entry.purpose === "topics");
+		expect(usage).toMatchObject({ role: "tiny", usage: USAGE });
+		// The reply is not kept: it can hold text the redaction of the names took out.
+		expect(JSON.stringify(usage)).not.toContain("Login page");
 		expect(target.sessionManager.getUsageStatistics().cost - spent).toBeCloseTo(USAGE.cost.total, 9);
+		expect(target.sessionManager.getLeafId()).toBe(leaf);
 	});
 
 	it("books nothing in a new session for a request the previous one started", async () => {
@@ -139,7 +152,7 @@ describe("chat topic requests", () => {
 		await target.topics.update();
 
 		expect(request).not.toHaveBeenCalled();
-		expect(target.topics.names().size).toBe(0);
+		expect(target.sessionManager.getEntries().some(entry => entry.type === "topics")).toBe(false);
 		expect(notices).toEqual([]);
 	});
 });

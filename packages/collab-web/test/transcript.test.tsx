@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import type { SessionEntry } from "@oh-my-pi/pi-wire";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../../coding-agent/src/session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../../coding-agent/src/session/compaction/types";
@@ -140,4 +141,12 @@ it("mounts only the newest 100 entries and offers the rest", () => {
 	expect(html).toContain("message-2-end");
 	expect(html).not.toContain("message-1-end");
 	expect(html).toContain("show 2 earlier");
+});
+
+it("gives the host's topics no place among the newest entries", () => {
+	const entries: SessionEntry[] = Array.from({ length: 100 }, (_, i) => userEntry(`message-${i}-end`));
+	entries.push({ type: "topics", id: "topics", parentId: "message-99-end", timestamp: TIMESTAMP, topics: [] });
+	const html = render({ entries });
+	expect(html).toContain("message-0-end");
+	expect(html).not.toContain("earlier");
 });

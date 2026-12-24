@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { sessionConversationPaths } from "@oh-my-pi/pi-coding-agent/session/conversation-tree";
 import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionTopics, TOPICS_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-topics";
+import { SessionTopics } from "@oh-my-pi/pi-coding-agent/session/session-topics";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
@@ -52,14 +54,13 @@ function shown(manager: SessionManager, topics: SessionTopics): string[] {
 	return manager
 		.getBranch()
 		.flatMap(entry =>
-			entry.type === "message" && entry.message.role === "user" ? [names.get(entry.message.timestamp) ?? "-"] : [],
+			entry.type === "message" && entry.message.role === "user" ? [names.of(entry.message) ?? "-"] : [],
 		);
 }
 
 const run = (count: number, name: string): string[] => Array.from({ length: count }, () => name);
 
-const topicEntries = (manager: SessionManager) =>
-	manager.getEntries().filter(entry => entry.type === "custom" && entry.customType === TOPICS_CUSTOM_TYPE);
+const topicEntries = (manager: SessionManager) => manager.getEntries().filter(entry => entry.type === "topics");
 
 async function onDisk(): Promise<{ manager: SessionManager; dir: string }> {
 	const temp = TempDir.createSync("@omp-session-topics-");
@@ -256,7 +257,7 @@ describe("session topics", () => {
 		expect(shown(manager, topicsOver(manager, []).topics)).toEqual([...run(4, "Alpha"), ...run(4, "Beta")]);
 	});
 
-	it("saves the topics a rewind keeps before there is enough to group again", async () => {
+	it("keeps the topics of a rewound chat after a resume without saving them again", async () => {
 		const { manager } = await onDisk();
 		const { topics, inputs } = topicsOver(manager, ["1-4 Alpha\n5-8 Beta"]);
 		const ids = chat(manager, 1, 8);
@@ -269,107 +270,76 @@ describe("session topics", () => {
 		await topics.update();
 		const kept = [...run(4, "Alpha"), ...run(3, "Beta"), "-"];
 		expect(shown(manager, topics)).toEqual(kept);
-		await topics.update();
-		expect(topicEntries(manager)).toHaveLength(2);
+		expect(topicEntries(manager)).toHaveLength(1);
 		expect(inputs).toHaveLength(1);
+
 		await manager.flush();
-
-		const resumed = await SessionManager.open(manager.getSessionFile()!);
-		cleanups.push(() => resumed.close());
-		const after = topicsOver(resumed, []);
-		expect(shown(resumed, after.topics)).toEqual(kept);
-		after.topics.setWanted(true);
-		await after.topics.update();
-		expect(after.inputs).toHaveLength(0);
-		expect(shown(resumed, after.topics)).toEqual(kept);
-	});
-
-	it("keeps the topics when a chat resumed from its file is rewound past the entry that recorded them", async () => {
-		const { manager } = await onDisk();
-		const { topics } = topicsOver(manager, ["1-8 Alpha\n9-16 Beta\n17-24 Gamma"]);
-		const ids = chat(manager, 1, 24);
-		topics.setWanted(true);
-		await topics.update();
-		await manager.flush();
-
 		const resumed = await SessionManager.open(manager.getSessionFile()!);
 		cleanups.push(() => resumed.close());
 		const after = topicsOver(resumed, []);
 		after.topics.setWanted(true);
 		await after.topics.update();
-		expect(topicEntries(resumed)).toHaveLength(1);
-
-		resumed.branch(resumed.getEntry(ids[23])!.parentId!);
-		await after.topics.update();
-		const kept = [...run(8, "Alpha"), ...run(8, "Beta"), ...run(7, "Gamma")];
 		expect(shown(resumed, after.topics)).toEqual(kept);
-		expect(after.inputs).toHaveLength(0);
-		// Recorded again, for the next resume and for collab guests.
-		expect(shown(resumed, topicsOver(resumed, []).topics)).toEqual(kept);
 	});
 
-	it("still counts the turns ahead after a topic request booked its usage and saved its topics", async () => {
+	it("moves neither the leaf nor the branch, turns ahead or tree", async () => {
 		const manager = SessionManager.inMemory();
 		const ids = chat(manager, 1, 12);
 		manager.branch(manager.getEntry(ids[10])!.parentId!);
-		const position = manager.getTreePosition();
-		expect(position).toEqual({ ahead: 2 });
+		const where = () => ({
+			leaf: manager.getLeafId(),
+			position: manager.getTreePosition(),
+			paths: sessionConversationPaths(manager.getTree(), manager.getLeafId()).map(path => path.key),
+		});
+		const before = where();
+		expect(before.position).toEqual({ ahead: 2 });
 
 		const { topics } = topicsOver(manager, [
 			async () => {
-				journalCompletion(manager, { purpose: "topics", role: "tiny" })?.(createAssistantMessage("1-10 Alpha"));
+				journalCompletion(manager, { purpose: "topics", under: ids[0] })?.(createAssistantMessage("1-10 Alpha"));
 				return "1-10 Alpha";
 			},
 		]);
 		topics.setWanted(true);
 		await topics.update();
-		expect(topicEntries(manager)).toHaveLength(1);
-		expect(manager.getTreePosition()).toEqual(position);
+		expect(
+			manager
+				.getEntries()
+				.slice(-2)
+				.map(entry => entry.type),
+		).toEqual(["model_usage", "topics"]);
+		expect(where()).toEqual(before);
 
 		// A prompt sent from there does make a second branch.
 		chat(manager, 100, 1);
 		expect(manager.getTreePosition()).toEqual({ branch: { index: 2, count: 2 }, ahead: 0 });
 	});
 
-	it("still counts the turns ahead after a rewind saved its topics, and saves none once disposed", async () => {
+	it("tells prompts of one time apart, and names none of them by the time alone", async () => {
 		const manager = SessionManager.inMemory();
+		const sent = Array.from({ length: 8 }, (_, i) => ({
+			role: "user" as const,
+			content: `prompt ${i}`,
+			timestamp: i === 4 ? 3 : i,
+		}));
+		for (const message of sent) manager.appendMessage(message);
 		const { topics } = topicsOver(manager, ["1-4 Alpha\n5-8 Beta"]);
-		const ids = chat(manager, 1, 8);
 		topics.setWanted(true);
 		await topics.update();
 
-		manager.branch(ids[5]);
-		const position = manager.getTreePosition();
-		expect(position).toEqual({ ahead: 2 });
-		await topics.update();
-		expect(topicEntries(manager)).toHaveLength(2);
-		expect(manager.getTreePosition()).toEqual(position);
-
-		topics.dispose();
-		manager.branch(ids[2]);
-		await topics.update();
-		expect(topicEntries(manager)).toHaveLength(2);
+		const names = topics.names();
+		expect(shown(manager, topics)).toEqual([...run(4, "Alpha"), ...run(4, "Beta")]);
+		expect(names.of({ ...sent[3] })).toBeUndefined();
+		expect(names.of({ ...sent[2] })).toBe("Alpha");
 	});
 
-	it("saves the topics a rewind keeps while a request is on its way", async () => {
+	it("reads no topics from what an extension saves, whatever it calls it", async () => {
 		const manager = SessionManager.inMemory();
-		const pending = Promise.withResolvers<string | undefined>();
-		const { topics } = topicsOver(manager, ["1-4 Alpha\n5-8 Beta", () => pending.promise]);
-		const ids = chat(manager, 1, 8);
-		topics.setWanted(true);
-		await topics.update();
-		chat(manager, 9, 8);
-		const running = topics.update();
-		manager.branch(ids[4]);
-		void topics.update();
-		expect(shown(manager, topicsOver(manager, []).topics)).toEqual([...run(4, "Alpha"), "Beta"]);
-
-		// A later prompt of the old branch keeps its name too.
-		manager.branch(ids[6]);
-		void topics.update();
-		expect(shown(manager, topicsOver(manager, []).topics)).toEqual([...run(4, "Alpha"), ...run(3, "Beta")]);
-		pending.resolve(undefined);
-		await running;
+		const ids = chat(manager, 1, 4);
+		// Also the form a prerelease saved topics in.
+		manager.appendCustomEntry("topics", { topics: [{ start: ids[0], name: "Alpha" }], through: ids[3] });
+		manager.appendCustomEntry("topics", { topics: [{ startId: ids[0], name: "Alpha" }] });
+		expect(shown(manager, topicsOver(manager, []).topics)).toEqual(run(4, "-"));
 	});
 
 	it("drops a reply for prompts that a rewind took away while it was on its way", async () => {
@@ -384,6 +354,20 @@ describe("session topics", () => {
 
 		expect(topicEntries(manager)).toHaveLength(0);
 		expect(shown(manager, topics)).toEqual(run(4, "-"));
+	});
+
+	it("groups the prompts that took the place of ones a rewind took away, also when that request failed", async () => {
+		const manager = SessionManager.inMemory();
+		const pending = Promise.withResolvers<string | undefined>();
+		const { topics } = topicsOver(manager, [() => pending.promise, "1-8 Beta"]);
+		const ids = chat(manager, 1, 8);
+		topics.setWanted(true);
+		manager.branch(ids[0]);
+		chat(manager, 100, 7);
+		pending.resolve(undefined);
+		await topics.update();
+
+		expect(shown(manager, topics)).toEqual(run(8, "Beta"));
 	});
 
 	it("restores topics on resume, on a fork and after a compaction without a request", async () => {
@@ -425,25 +409,27 @@ describe("session topics", () => {
 		expect(after.startsWith(before)).toBe(true);
 		const added = after.slice(before.length).trimEnd().split("\n");
 		expect(added).toHaveLength(1);
-		// A type every version of the file format knows, with data only its writer reads.
-		expect(JSON.parse(added[0])).toMatchObject({ type: "custom", customType: "topics" });
+		// Readers that do not know the type go on from the leaf it names.
+		expect(JSON.parse(added[0])).toMatchObject({ type: "topics", activeLeafId: manager.getLeafId() });
 		expect(manager.buildSessionContext().messages).toEqual(context);
 	});
 
-	it("ignores a malformed or foreign topics entry", () => {
+	it("ignores a malformed topics entry", () => {
 		const manager = SessionManager.inMemory();
 		const ids = chat(manager, 1, 4);
-		manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, {
-			topics: [{ start: ids[0], name: "Alpha" }],
-			through: ids[3],
-		});
-		manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [{ start: 3 }], through: ids[3] });
-		manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [], through: ids[3] });
-		manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, {
-			topics: [{ start: "gone", name: "Beta" }],
-			through: ids[3],
-		});
-		manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, null);
-		expect(shown(manager, topicsOver(manager, []).topics)).toEqual(run(4, "Alpha"));
+		manager.appendTopics([{ startId: ids[0], name: "Alpha" }], ids[3]);
+		chat(manager, 5, 1);
+		const last = manager.getLeafId();
+		const base = {
+			type: "topics" as const,
+			parentId: last,
+			timestamp: new Date(0).toISOString(),
+			activeLeafId: last,
+		};
+		const malformed: unknown[] = [undefined, null, [], [null], [{ startId: 3 }], [{ startId: ids[2], name: 1 }]];
+		for (const [i, topics] of malformed.entries()) {
+			manager.ingestReplicatedEntry({ ...base, id: `bad-${i}`, topics } as SessionEntry);
+		}
+		expect(shown(manager, topicsOver(manager, []).topics)).toEqual([...run(4, "Alpha"), "-"]);
 	});
 });

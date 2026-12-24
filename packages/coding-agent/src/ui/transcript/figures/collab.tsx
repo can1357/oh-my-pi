@@ -27,6 +27,8 @@ export type CollabPromptTerm = {
 export function CollabPrompt(props: {
 	readonly message: CollabPromptMessage;
 	readonly obfuscator?: () => SecretObfuscator | undefined;
+	/** Name of the chat topic the prompt belongs to, for a host that marks topics. */
+	readonly topic?: Reactive<string | undefined>;
 }): JSXNode {
 	const message = props.message;
 	const sender = sanitizeText(message.details?.from ?? "").trim() || "guest";
@@ -36,8 +38,17 @@ export function CollabPrompt(props: {
 			: message.content.map(part => (part.type === "text" ? (part.text ?? "") : "")).join("");
 	const view = providerTextView(text, props.obfuscator?.());
 	const term: CollabPromptTerm = { sender };
+	// Compared by value: a new grouping describes again only the prompts whose topic changed.
+	const topic = computed(() => read(props.topic));
 	return (
-		<card role="omp.user.collab" tone="user" head={[{ t: `«${sender}» ›`, s: "accent strong" }]} term={term}>
+		<card
+			role="omp.user.collab"
+			chatPart="prompt"
+			tone="user"
+			topic={topic}
+			head={[{ t: `«${sender}» ›`, s: "accent strong" }]}
+			term={term}
+		>
 			<md text={view?.text ?? text} marks={view?.marks} term={view && { chips: view.termChips }} />
 		</card>
 	);

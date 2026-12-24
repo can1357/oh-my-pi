@@ -271,7 +271,9 @@ const WINDOW = 100;
 const EARLIER_TRIGGER_PX = 200;
 
 export function Transcript(props: TranscriptProps): ReactNode {
-	const { entries, stream, streamDone, activeTools, working, compact, host, phase } = props;
+	const { stream, streamDone, activeTools, working, compact, host, phase } = props;
+	// Topics draw no row, so they must not take the place of one in the window.
+	const entries = useMemo(() => props.entries.filter(entry => entry.type !== "topics"), [props.entries]);
 
 	// null follows the tail. A number pins the first mounted entry while the
 	// reader is scrolled away from the bottom, so appended entries never

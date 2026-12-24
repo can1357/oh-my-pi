@@ -100,8 +100,8 @@ export interface MessageFaceEnv {
 	readonly promptZones: Accessor<boolean>;
 	/** The enabled magic keywords a sent prompt glows. */
 	readonly magicKeywords: Accessor<readonly GlowingKeyword[]>;
-	/** Topic of the main chat's prompt sent at `timestamp`; none when absent or not grouped yet. */
-	readonly topic?: (timestamp: number) => string | undefined;
+	/** Topic of the main chat's prompt `message`; none when absent or not grouped yet. */
+	readonly topic?: (message: AgentMessage) => string | undefined;
 	/** A prompt's transcript action (`copy-message`, `edit-turn`, `rewind-turn`, …). */
 	onUserAction(act: string, prompt: SentPrompt): void;
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
@@ -213,7 +213,9 @@ function customFace(
 	}
 	if (customType === COLLAB_PROMPT_MESSAGE_TYPE) {
 		const prompt = message as CustomMessage<{ from?: string }>;
-		return { face: () => <CollabPrompt message={prompt} obfuscator={env.obfuscator} /> };
+		return {
+			face: () => <CollabPrompt message={prompt} obfuscator={env.obfuscator} topic={() => env.topic?.(prompt)} />,
+		};
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card shows it, through rebuilds during its run too; once a later rebuild dropped the card, it draws here.
@@ -395,7 +397,7 @@ function promptFace(
 					synthetic,
 					liveSteered,
 					timestamp: message.timestamp,
-					topic: () => env.topic?.(message.timestamp),
+					topic: () => env.topic?.(message),
 					hour12: env.hour12,
 					reaction,
 					actions: env.actions,

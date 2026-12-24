@@ -469,4 +469,10 @@ describe("SessionAnonymizer", () => {
 		// Equal stamps stay comparable after anonymization, so build changes remain visible.
 		expect(at(second, "runtime")).toEqual(at(first, "runtime"));
 	});
+
+	test("hides the names of chat topics and keeps the prompts they start at", () => {
+		const output = anonymizer.entry({ type: "topics", topics: [{ startId: "a1b2c3d4", name: "Bill acme" }] });
+		expect(at(output, "topics", 0, "startId")).toBe("a1b2c3d4");
+		expect(at(output, "topics", 0, "name")).toMatch(PLACEHOLDER);
+	});
 });

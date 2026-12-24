@@ -137,7 +137,7 @@ export interface CustomMessageEntry extends EntryBase {
 	display: boolean;
 }
 
-/** Bookkeeping in raw subagent transcripts. Of the session's own, collab hosts send only the chat's `topics`. */
+/** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
 export interface CustomEntry extends EntryBase {
 	type: "custom";
 	customType: string;
@@ -173,6 +173,13 @@ export interface ThinkingLevelChangeEntry extends EntryBase {
 	thinkingLevel?: string | null;
 }
 
+/** Named topics of the chat's prompts up to the one with entry id `parentId`; never a row of the transcript. */
+export interface TopicsEntry extends EntryBase {
+	type: "topics";
+	/** In order; each runs from the prompt with entry id `startId` to the next one's start. */
+	topics: readonly { readonly startId: string; readonly name: string }[];
+}
+
 export type SessionEntry =
 	| MessageEntry
 	| CustomMessageEntry
@@ -180,7 +187,8 @@ export type SessionEntry =
 	| CompactionEntry
 	| BranchSummaryEntry
 	| ModelChangeEntry
-	| ThinkingLevelChangeEntry;
+	| ThinkingLevelChangeEntry
+	| TopicsEntry;
 
 /** customType of collab guest prompts injected on the host. */
 export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";

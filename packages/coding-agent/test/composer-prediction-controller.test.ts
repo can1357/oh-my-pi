@@ -19,7 +19,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/composer-prediction";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TOPICS_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-topics";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
@@ -547,61 +546,6 @@ describe("ComposerPredictionController resume", () => {
 		} finally {
 			await reopened.close();
 		}
-	});
-
-	/** What a topic request that settles first leaves on the branch: its usage, then the topics. */
-	function saveTopics(manager: SessionManager): void {
-		const prompt = manager.getBranch().find(entry => entry.type === "message")!.id;
-		const { usage } = createAssistantMessage("");
-		manager.appendModelUsage(
-			{ purpose: "topics", api: MODEL.api, provider: MODEL.provider, model: MODEL.id, usage, stopReason: "stop" },
-			{ sessionId: manager.getSessionId(), parentId: manager.getLeafId() },
-		);
-		manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [{ start: prompt, name: "Fix" }], through: prompt });
-	}
-
-	it("restores an offered reply that settled after the chat's topics were saved", async () => {
-		using dir = TempDir.createSync("pi-prediction-topics-");
-		const manager = SessionManager.create(dir.path(), dir.path());
-		manager.appendMessage(userMessage("fix the bug", 1));
-		const answer = manager.appendMessage(createAssistantMessage("The change is ready."));
-		const original = harness({ sessionManager: manager });
-		original.controller.request();
-		saveTopics(manager);
-		await original.reply(0, "run the tests");
-		expect(original.controller.choices).toEqual(["run the tests"]);
-		original.controller.cancel();
-		manager.appendCustomEntry("session_exit", { reason: "dispose" });
-		const file = manager.getSessionFile()!;
-		await manager.close();
-
-		const reopened = await SessionManager.open(file);
-		try {
-			const resumed = harness({ sessionManager: reopened });
-			resumed.controller.restore();
-			expect(resumed.controller.choices).toEqual(["run the tests"]);
-			expect(resumed.turns).toEqual([]);
-			const leaf = reopened.getLeafId()!;
-			reopened.branch(answer);
-			reopened.appendCustomEntry("sibling", {});
-			expect(resumed.controller.choices).toBeUndefined();
-			reopened.branch(leaf);
-			expect(resumed.controller.choices).toEqual(["run the tests"]);
-		} finally {
-			await reopened.close();
-		}
-	});
-
-	it("revives no older reply when the latest one settled after the topics and was not offered", async () => {
-		const manager = savedPrediction("run the tests");
-		const original = harness({ sessionManager: manager });
-		original.controller.request();
-		saveTopics(manager);
-		original.controller.cancel();
-		await original.reply(0, "cancelled prediction");
-		const resumed = harness({ sessionManager: manager });
-		resumed.controller.restore();
-		expect(resumed.controller.choices).toBeUndefined();
 	});
 
 	it("journals whether a reply was offered, with the offered text when the final message lacks it", async () => {

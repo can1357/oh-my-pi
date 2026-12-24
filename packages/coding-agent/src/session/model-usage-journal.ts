@@ -64,6 +64,8 @@ export interface CompletionJournalOptions {
 	role?: string;
 	/** Omit `completion` (prompt/reply payloads) while still recording usage, timing, and error status (e.g. compaction summaries or calls carrying file content). */
 	usageOnly?: boolean;
+	/** Entry the usage is recorded under, leaving the session's leaf in place. Without it, the current leaf. */
+	under?: string;
 }
 
 /** Receives each settled attempt of a side-channel completion, with the user-turn text it was sent. */
@@ -82,7 +84,11 @@ export function journalCompletion(
 	options: CompletionJournalOptions,
 ): CompletionJournal | undefined {
 	if (!isModelUsageLedger(manager)) return undefined;
-	const owner = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
+	const owner = {
+		sessionId: manager.getSessionId(),
+		parentId: options.under ?? manager.getLeafId(),
+		keepLeaf: options.under !== undefined,
+	};
 	return (message, prompt) => {
 		try {
 			manager.appendModelUsage(

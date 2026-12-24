@@ -32,7 +32,6 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
-import { isTopicsEntry } from "../session/session-topics";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -123,6 +122,7 @@ const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom
 	branch_summary: true,
 	model_change: true,
 	thinking_level_change: true,
+	topics: true,
 };
 const COLLAB_BUS_CHANNELS = [
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
@@ -134,7 +134,7 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 }
 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
-	return entry.type in WIRE_SESSION_ENTRY_TYPES || isTopicsEntry(entry);
+	return entry.type in WIRE_SESSION_ENTRY_TYPES;
 }
 
 /**

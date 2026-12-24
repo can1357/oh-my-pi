@@ -354,6 +354,21 @@ export interface SamplingChangeEntry extends SessionEntryBase {
 	sampling: SamplingOverrides;
 }
 
+/** A named topic of a chat, from the prompt with entry id `startId` to the next topic's start. */
+export interface ChatTopic {
+	readonly startId: string;
+	readonly name: string;
+}
+
+/**
+ * Named topics of the chat's prompts up to `parentId`, the last prompt they cover, recorded without moving the
+ * conversation leaf. They replace the topics earlier entries record from the first one's `startId` on.
+ */
+export interface TopicsEntry extends SessionEntryBase {
+	type: "topics";
+	topics: readonly ChatTopic[];
+}
+
 export interface ServiceTierChangeEntry extends SessionEntryBase {
 	type: "service_tier_change";
 	serviceTier: ServiceTierByFamily | null;
@@ -433,6 +448,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
 		samplingChange: SamplingChangeEntry;
+		topics: TopicsEntry;
 		modelPreset: ModelPresetEntry;
 	}
 }
@@ -595,6 +611,7 @@ export type SessionEntry =
 	| ServiceTierChangeEntry
 	| ModelPresetEntry
 	| SamplingChangeEntry
+	| TopicsEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| CustomEntry

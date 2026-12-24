@@ -462,3 +462,13 @@ describe("share command", () => {
 		expect(await Bun.file(missingSession).exists()).toBe(false);
 	});
 });
+
+test("a share redacts secrets in the names of chat topics", () => {
+	const secret = "customer-hunter2-key";
+	const entries = [
+		messageEntry("a", null, "hello"),
+		entry("b", { type: "topics", topics: [{ startId: "a", name: `Rotate ${secret}` }] }, "a"),
+	];
+	expect(snapshot(entries, redactor(secret))).toContain("Rotate ");
+	expect(snapshot(entries, redactor(secret))).not.toContain(secret);
+});

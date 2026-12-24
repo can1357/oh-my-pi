@@ -8,8 +8,6 @@ import type {
 	SessionBeforeBranchResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
-import { TOPICS_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-topics";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -176,23 +174,6 @@ it("honors session_before_branch cancellation without creating a branch", async 
 	expect(session.sessionFile).toBe(originalFile);
 	const entryId = session.sessionManager.getLeafId();
 	expect(events).toEqual([expect.objectContaining({ type: "session_before_branch", reason: "btw", entryId })]);
-});
-
-it("branches when the chat's topics are saved after the question was asked", async () => {
-	const { session, originalFile } = await btwSession();
-	const { sessionManager } = session;
-	const leafId = sessionManager.getLeafId()!;
-	journalCompletion(sessionManager, { purpose: "topics", role: "tiny" })?.(createAssistantMessage("1-8 Seed"));
-	sessionManager.appendCustomEntry(TOPICS_CUSTOM_TYPE, {
-		topics: [{ start: leafId, name: "Seed" }],
-		through: leafId,
-	});
-	expect(sessionManager.getLeafId()).not.toBe(leafId);
-
-	await session.branchFromBtw("why?", btwAssistant(), leafId, sessionManager.getSessionId());
-
-	expect(session.sessionFile).not.toBe(originalFile);
-	expectPromoted(session, "why?");
 });
 
 it("refuses when the session leaf advances while a branch hook is pending", async () => {

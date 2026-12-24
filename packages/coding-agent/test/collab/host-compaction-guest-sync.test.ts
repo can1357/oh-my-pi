@@ -18,7 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SessionTopics, TOPICS_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-topics";
+import { SessionTopics } from "@oh-my-pi/pi-coding-agent/session/session-topics";
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { defer, guestContext, hostContext, runDeferred, startHost, until } from "../helpers/tcodingagen21";
@@ -177,7 +177,15 @@ describe("collab host → guest: chat topics", () => {
 		topics.dispose();
 	}
 
-	const named = (from: number, ...names: string[]) => new Map(names.map((name, i) => [from + i, name]));
+	/** Topic of each prompt on the guest's branch, `-` for one without. */
+	function namesOf({ sessionManager, topics }: AgentSession): string[] {
+		const names = topics.names();
+		return sessionManager
+			.getBranch()
+			.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "user" ? [names.of(entry.message) ?? "-"] : [],
+			);
+	}
 	const run = (count: number, name: string): string[] => Array(count).fill(name);
 
 	it("names a guest's prompts as the host does, when the host saves topics and when a guest joins later", async () => {
@@ -186,32 +194,44 @@ describe("collab host → guest: chat topics", () => {
 		const changed = Promise.withResolvers<void>();
 		live.topics.subscribe(changed.resolve);
 		await groupEight(manager, 1, "1-5 Login page\n6-8 Slow uploads");
-		await until(() => live.topics.names().size > 0, "the guest never received the host's topics");
+		await until(() => namesOf(live).includes("Slow uploads"), "the guest never received the host's topics");
 		await changed.promise;
-		const expected = named(1, ...run(5, "Login page"), ...run(3, "Slow uploads"));
-		expect(live.topics.names()).toEqual(expected);
+		const expected = [...run(5, "Login page"), ...run(3, "Slow uploads")];
+		expect(namesOf(live)).toEqual(expected);
 
 		const later = await joinedGuest(manager);
-		expect(later.topics.names()).toEqual(expected);
+		expect(namesOf(later)).toEqual(expected);
 	});
 
-	it("sends a guest no other custom entry, not even an extension's own state under the same name", async () => {
+	it("sends a guest no custom entry, not even an extension's own state called topics", async () => {
 		const { manager, ids } = seeded("seed");
-		const topic = { start: ids[0], name: "Seed" };
-		const kept = [
-			manager.appendCustomEntry("my-extension", { token: "private" }),
-			manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { token: "private" }),
-			manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [topic], through: ids[0], token: "private" }),
-			manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [{ ...topic, token: "private" }], through: ids[0] }),
-		];
-		const sent = manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [topic], through: ids[0] });
+		const state = { topics: [{ startId: ids[0], name: "Seed" }] };
+		const kept = [manager.appendCustomEntry("my-extension", state), manager.appendCustomEntry("topics", state)];
 		const session = await joinedGuest(manager);
-		await until(() => session.sessionManager.getEntry(sent) !== undefined, "guest never received the topics");
-		kept.push(manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { token: "private" }));
+		kept.push(manager.appendCustomEntry("topics", state));
 		const lastId = manager.appendMessage({ role: "user", content: "after", timestamp: 9 });
 		await until(() => session.sessionManager.getEntry(lastId) !== undefined, "guest never received the last entry");
 
 		expect(kept.filter(id => session.sessionManager.getEntry(id) !== undefined)).toEqual([]);
+		expect(namesOf(session)).toEqual(["-", "-"]);
+	});
+
+	it("tells the guest when the host goes on from an earlier prompt", async () => {
+		const manager = SessionManager.inMemory();
+		const live = await joinedGuest(manager);
+		await groupEight(manager, 1, "1-5 Login page\n6-8 Slow uploads");
+		await until(() => namesOf(live).includes("Slow uploads"), "the guest never received the host's topics");
+		let changes = 0;
+		live.topics.subscribe(() => changes++);
+		const next = manager.appendMessage(createAssistantMessage("reply"));
+		await until(() => live.sessionManager.getEntry(next) !== undefined, "guest never received the reply");
+		expect(changes).toBe(0);
+
+		manager.branch(manager.getBranch()[2].id);
+		const last = manager.appendMessage({ role: "user", content: "instead", timestamp: 50 });
+		await until(() => live.sessionManager.getEntry(last) !== undefined, "guest never received the new prompt");
+		expect(changes).toBe(1);
+		expect(namesOf(live)).toEqual([...run(3, "Login page"), "-"]);
 	});
 
 	it("names the prompts after the host's /clear, where the guest's branch begins", async () => {
@@ -225,10 +245,10 @@ describe("collab host → guest: chat topics", () => {
 		const lastId = manager.appendMessage({ role: "user", content: "after", timestamp: 25 });
 		await until(() => live.sessionManager.getEntry(lastId) !== undefined, "guest never received the last entry");
 
-		const expected = named(9, ...run(10, "Login page"), ...run(6, "Slow uploads"));
-		expect(live.topics.names()).toEqual(expected);
+		const expected = [...run(10, "Login page"), ...run(6, "Slow uploads"), "-"];
+		expect(namesOf(live)).toEqual(expected);
 		const later = await joinedGuest(manager);
-		expect(later.topics.names()).toEqual(expected);
+		expect(namesOf(later)).toEqual(expected);
 	});
 });
 

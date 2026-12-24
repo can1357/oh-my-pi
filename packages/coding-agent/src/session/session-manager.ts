@@ -70,7 +70,6 @@ import {
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
-import { isBackgroundRecord } from "./session-topics";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
@@ -97,6 +96,7 @@ import {
 	parseSessionOrigin,
 	type ResetBoundaryEntry,
 	type SamplingChangeEntry,
+	type ChatTopic,
 	type SamplingOverrides,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
@@ -118,6 +118,7 @@ import {
 } from "./session-entries";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
+import { branchTopics } from "./session-topics";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
 	allProjectsRootFor,
@@ -924,12 +925,8 @@ export class SessionEntryIndex {
 
 	#computeTreePosition(): SessionTreePosition | undefined {
 		const path = this.branchView();
-		// Background records saved after a rewind do not move the conversation off the entry it went back to.
-		// One with a user turn below it is part of that turn's branch.
-		let end = path.length - 1;
-		while (end >= 0 && isBackgroundRecord(path[end]!) && !this.#withUserTurn.has(path[end]!.id)) end--;
 		let branch: SessionTreePosition["branch"];
-		for (let index = end; index >= 0 && branch === undefined; index--) {
+		for (let index = path.length - 1; index >= 0 && branch === undefined; index--) {
 			const entry = path[index]!;
 			const siblings = this.#children.get(entry.parentId);
 			if (!siblings || siblings.length < 2) continue;
@@ -941,7 +938,7 @@ export class SessionEntryIndex {
 
 		let ahead = 0;
 		const seen = new Set<string>();
-		let cursor = path[end]?.id ?? null;
+		let cursor = this.#leaf;
 		while (true) {
 			const next = this.#children
 				.get(cursor)
@@ -4809,12 +4806,13 @@ export class SessionManager {
 	/** Record usage on its initiating branch without moving a successor branch or session. */
 	appendModelUsage(
 		usage: ModelUsageRecord,
-		owner: { sessionId: string; parentId: string | null },
+		owner: { sessionId: string; parentId: string | null; keepLeaf?: boolean },
 	): string | undefined {
 		if (this.#sessionId !== owner.sessionId || (owner.parentId !== null && !this.#index.has(owner.parentId))) {
 			return undefined;
 		}
 		const activeLeafId = this.#index.leafId();
+		const movesLeaf = activeLeafId === owner.parentId && !owner.keepLeaf;
 		const entry: ModelUsageEntry = {
 			type: "model_usage",
 			id: generateId(this.#index),
@@ -4822,11 +4820,11 @@ export class SessionManager {
 			timestamp: nowIso(),
 			runtime: currentRuntimeIdentity(),
 			...usage,
-			...(activeLeafId !== owner.parentId ? { activeLeafId } : {}),
+			...(movesLeaf ? {} : { activeLeafId }),
 		};
 		this.#recordEntry(entry);
 		// Through #setLeaf so an in-flight atomic batch restores this leaf, not the usage entry, on rollback.
-		if (activeLeafId !== owner.parentId) this.#setLeaf(activeLeafId);
+		if (!movesLeaf) this.#setLeaf(activeLeafId);
 		return entry.id;
 	}
 
@@ -4900,6 +4898,12 @@ export class SessionManager {
 	appendSamplingChange(sampling: SamplingOverrides): void {
 		const fields = this.#freshEntryFields();
 		this.#recordEntry({ type: "sampling_change", ...fields, sampling, activeLeafId: fields.parentId });
+	}
+
+	/** Journal the chat's topics up to the prompt `through` without changing the active conversation branch. */
+	appendTopics(topics: readonly ChatTopic[], through: string): void {
+		const fields = this.#freshEntryFields();
+		this.#recordEntry({ type: "topics", ...fields, parentId: through, topics, activeLeafId: fields.parentId });
 	}
 
 	appendModeChange(mode: string, data?: Record<string, unknown>): string {
@@ -5498,6 +5502,8 @@ export class SessionManager {
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
 		const samplingChange = this.#latestSamplingChange();
+		// The topics' entries lie beside the path: one entry records what they say about it.
+		const topics = branchTopics(this.#entries, branchPath, id => this.#index.get(id));
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
@@ -5565,6 +5571,17 @@ export class SessionManager {
 
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels];
+		if (topics) {
+			this.#entries.push({
+				type: "topics",
+				id: generateId(new Set([...keptIds, ...labels.map(entry => entry.id)])),
+				parentId: topics.through,
+				timestamp: nowIso(),
+				runtime: currentRuntimeIdentity(),
+				topics: topics.topics,
+				activeLeafId: parentId,
+			});
+		}
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}

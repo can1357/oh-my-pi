@@ -123,6 +123,7 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
+import type { TopicNames } from "../session/session-topics";
 import {
 	type AgentSessionHandle,
 	type AgentViewSession,
@@ -826,8 +827,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly statusLine: SessionStatusLine;
 	readonly #presenter: TranscriptPresenter;
 	readonly #messageEnv: MessageFaceEnv;
-	/** Topic names of the main chat's prompts, by prompt timestamp. */
-	readonly #topicNames = signal<ReadonlyMap<number, string>>(new Map());
+	/** Topic names of the main chat's prompts; none while topics are not shown or turned off. */
+	readonly #topicNames = signal<TopicNames | undefined>(undefined);
 	/** The host draws topics (terminal feature `topics`). */
 	#topicsShown = false;
 	readonly #working: WorkingRows;
@@ -1901,7 +1902,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			hour12: this.shell.hour12,
 			promptZones: promptZonesEnabled,
 			magicKeywords: () => enabledMagicKeywords(this.settings),
-			topic: at => this.#topicNames().get(at),
+			topic: message => this.#topicNames()?.of(message),
 			onUserAction: (act, prompt) => this.#onPromptAction(act, prompt),
 			get fleet() {
 				return host.#fleet;
@@ -7665,7 +7666,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	readonly #refreshTopicNames = (): void => {
-		this.#topicNames.set(this.#topicsShown ? this.session.topics.names() : new Map());
+		this.#topicNames.set(this.#topicsShown && !$env.PI_NO_TITLE ? this.session.topics.names() : undefined);
 	};
 
 	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */

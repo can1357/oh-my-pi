@@ -15,7 +15,6 @@ import {
 } from "../../session/composer-prediction";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
-import { standsAtLeaf } from "../../session/session-topics";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -330,13 +329,7 @@ export class ComposerPredictionController {
 					completion.reply = offeredReply;
 				}
 			}
-			// The usage of another side request or the chat's topics can have moved the leaf since the request.
-			// This record then goes after them: beside the branch, `restore()` would not find it.
-			const { sessionManager } = source.session;
-			const parentId = standsAtLeaf(sessionManager.getBranch(), source.leafId)
-				? sessionManager.getLeafId()
-				: source.leafId;
-			sessionManager.appendModelUsage(
+			source.session.sessionManager.appendModelUsage(
 				{
 					purpose: COMPOSER_PREDICTION_USAGE_PURPOSE,
 					api: message.api,
@@ -349,7 +342,7 @@ export class ComposerPredictionController {
 					ttft: message.ttft,
 					completion,
 				},
-				{ sessionId: source.sessionId, parentId },
+				{ sessionId: source.sessionId, parentId: source.leafId },
 			);
 		} catch (error) {
 			logger.debug("Failed to persist composer prediction usage", { error: String(error) });

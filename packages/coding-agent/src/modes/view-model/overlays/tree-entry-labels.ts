@@ -288,6 +288,9 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 		case "label":
 			parts.push("label", typeof record.label === "string" ? record.label : "");
 			break;
+		case "topics":
+			parts.push("topics");
+			break;
 		case "sampling_change":
 			parts.push("sampling change");
 			break;
