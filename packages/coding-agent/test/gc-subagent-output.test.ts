@@ -488,6 +488,22 @@ describe("omp gc subagent output", () => {
 		["a search that could not parse a file", { matchCount: 1, parseErrors: ["a.ts: parse error"] }],
 		["a job read", { proc: { job: { id: "j", status: "completed" } } }],
 		[
+			"a job stream read",
+			{
+				contentType: "text/plain",
+				totalLines: 200,
+				meta: { source: { type: "internal", value: "proc://j/streams/1" }, pagedSource: true },
+			},
+		],
+		[
+			"a list read that includes a job",
+			{
+				notes: ["Note: interpreted as 2 paths: src/one.ts, proc://j"],
+				displayReadTargets: ["src/one.ts", "proc://j"],
+				displayReadTargetLinks: ["/work/src/one.ts", null],
+			},
+		],
+		[
 			"a command of a tool whose results stay",
 			{ toolCommands: [{ tool: "github", mode: "execute", exitCode: 0, inner: { watch: { failedLogs: [] } } }] },
 		],

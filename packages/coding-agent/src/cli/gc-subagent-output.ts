@@ -15,6 +15,7 @@ import * as fs from "node:fs/promises";
 import { errorMessage, isEnoent, isRecord, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
 import { formatExpiredOutputNotice } from "@oh-my-pi/pi-utils/expired-output";
 import { insideSurrogatePair } from "@oh-my-pi/pi-utils/regex/alphabet";
+import { extractUriScheme } from "../internal-urls/parse";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { sessionArtifactsPath } from "../session/session-db-purge";
 import { CURRENT_SESSION_VERSION } from "../session/session-entries";
@@ -95,6 +96,20 @@ function isOutputTool(toolName: unknown, details: unknown): boolean {
 }
 
 /**
+ * Whether `details` are those of a `proc://` read, alone or in a path list. Its text can be the
+ * only copy: job output lives in the process, and a resumed session reads job states back. Only
+ * job and service snapshots record `proc`; a stream page and a list name their URLs instead.
+ */
+function readsProc({ proc, meta, displayReadTargets }: JsonRecord): boolean {
+	const isProcUrl = (target: unknown) => typeof target === "string" && extractUriScheme(target) === "proc";
+	return (
+		proc !== undefined ||
+		(isRecord(meta) && isRecord(meta.source) && isProcUrl(meta.source.value)) ||
+		(Array.isArray(displayReadTargets) && displayReadTargets.some(isProcUrl))
+	);
+}
+
+/**
  * Whether `details` record a failure, work still running when the result was
  * written, or a tool command whose own result would stay.
  */
@@ -113,8 +128,7 @@ function mustStay(details: JsonRecord): boolean {
 		// Paths a search skipped, and files it could not parse.
 		(Array.isArray(details.missingPaths) && details.missingPaths.length > 0) ||
 		(Array.isArray(details.parseErrors) && details.parseErrors.length > 0) ||
-		// A `proc://` read reports jobs, whose states a resumed session reads back.
-		details.proc !== undefined ||
+		readsProc(details) ||
 		// A service outlives the call that started it; its result is a start or readiness report.
 		details.service !== undefined ||
 		(isRecord(details.meta) && details.meta.artifactError !== undefined) ||
