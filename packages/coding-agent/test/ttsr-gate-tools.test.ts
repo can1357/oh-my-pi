@@ -517,10 +517,6 @@ describe("a gate on the files a language server changes", () => {
 		"overwrites a directory of guarded files": () => [
 			{ kind: "rename", oldUri: uri("src/open"), newUri: uri("src/secret"), options: { overwrite: true } },
 		],
-		"moves a file through an unguarded directory": () => [
-			{ kind: "rename", oldUri: uri("src/open"), newUri: uri("src/moved") },
-			{ kind: "rename", oldUri: uri("src/moved"), newUri: uri("src/secret/sub") },
-		],
 	};
 
 	it.each(Object.keys(resourceEdits))("[gate-135] refuses a server edit that %s", async row => {
@@ -544,78 +540,172 @@ describe("a gate on the files a language server changes", () => {
 		newUri: uri(to),
 		options,
 	});
-	/** Server edits that write through a link, by whether the write lands in the guarded file. */
-	const linkedWrites: Record<string, { changes: () => WorkspaceEdit["documentChanges"]; guarded: boolean }> = {
-		"a link it moved": { guarded: true, changes: () => [move(LINK, LINK_2), textEdit(LINK_2)] },
-		"a link it moved twice": {
-			guarded: true,
-			changes: () => [move(LINK, LINK_2), move(LINK_2, `src/open/link3${EXT}`), textEdit(`src/open/link3${EXT}`)],
-		},
-		"a link in a directory it moved": {
-			guarded: true,
-			changes: () => [move("src/open", "src/moved"), textEdit(`src/moved/link${EXT}`)],
-		},
-		"a directory link it moved": {
-			guarded: true,
-			changes: () => [move("src/open/dir", "src/open/dir2"), textEdit(`src/open/dir2/a${EXT}`)],
-		},
-		"a link it moved, named through another directory": {
-			// The text edit is declared first and still runs last, since no move names its URI.
-			guarded: true,
-			changes: () => [textEdit(`alias/a${EXT}`), move(OPEN, `src/open/b${EXT}`), move(LINK, OPEN)],
-		},
-		"a link that a skipped move left in place": {
-			guarded: true,
-			changes: () => [move(OPEN, LINK, { ignoreIfExists: true }), textEdit(LINK)],
-		},
-		"a link whose move is skipped for a directory made earlier": {
-			guarded: true,
-			changes: () => [
-				{ kind: "create", uri: uri(`src/made/x${EXT}`) },
-				{ kind: "delete", uri: uri(`src/made/x${EXT}`) },
-				move("src/open/dir", "src/made", { ignoreIfExists: true }),
-				textEdit(`src/open/dir/a${EXT}`),
-			],
-		},
-		"a link that leads elsewhere from its new place": {
-			guarded: false,
-			changes: () => [move(LINK, `src/free/sub/link${EXT}`), textEdit(`src/free/sub/link${EXT}`)],
-		},
-		"the old name of a link it replaced": {
-			guarded: false,
-			changes: () => [move(LINK, LINK_2), { kind: "create", uri: uri(LINK) }, textEdit(LINK)],
-		},
+	/** Server edits that change a link and go on: which file a later operation changes depends on the earlier ones. */
+	const linkedEdits: Record<string, () => WorkspaceEdit["documentChanges"]> = {
+		"writes to a link it moved": () => [move(LINK, LINK_2), textEdit(LINK_2)],
+		"writes to a link in a directory it moved": () => [
+			move("src/open", "src/moved"),
+			textEdit(`src/moved/link${EXT}`),
+		],
+		"writes below a directory link it moved": () => [
+			move("src/open/dir", "src/open/dir2"),
+			textEdit(`src/open/dir2/a${EXT}`),
+		],
+		// The text edit is declared first and still runs last, since no move names its URI.
+		"writes to a link it moved, named through another directory": () => [
+			textEdit(`alias/a${EXT}`),
+			move(OPEN, `src/open/b${EXT}`),
+			move(LINK, OPEN),
+		],
+		"deletes a file below a directory link it moved": () => [
+			move("src/open/dir", "src/open/dir2"),
+			{ kind: "delete", uri: uri(`src/open/dir2/a${EXT}`) },
+		],
+		"writes to a file that replaced a link": () => [move(OPEN, LINK, { overwrite: true }), textEdit(LINK)],
+		"writes to a file it created in place of a link": () => [
+			{ kind: "delete", uri: uri(LINK) },
+			{ kind: "create", uri: uri(LINK) },
+			textEdit(LINK),
+		],
+		"moves a link and writes to another file": () => [move(LINK, LINK_2), textEdit(OPEN)],
 	};
-
-	it.each(Object.keys(linkedWrites))("[gate-148] judges a server edit that writes to %s", async row => {
+	/** Server edits that move what they put there: the disk does not have it there yet. */
+	const chainedMoves: Record<string, () => WorkspaceEdit["documentChanges"]> = {
+		"moves a directory twice": () => [move("src/free", "src/moved"), move("src/moved", "src/secret/sub")],
+		"moves a file out of a directory it moved": () => [
+			move("src/free", "src/moved"),
+			move(`src/moved/a${EXT}`, `src/secret/b${EXT}`),
+		],
+		"moves a directory it created a file in": () => [
+			{ kind: "create", uri: uri(`src/free/new${EXT}`) },
+			move("src/free", "src/secret/sub"),
+		],
+		"moves a directory twice, named through a link": () => [
+			move("src/free", "src/open/moved"),
+			move("alias/moved", "src/secret/sub"),
+		],
+		"moves a directory twice, in another case": () => [
+			move("src/free", "src/Moved"),
+			move("src/moved", "src/secret/sub"),
+		],
+	};
+	/** A server edit that writes below a directory it puts in the place of a file. */
+	const replacedFile: Record<string, () => WorkspaceEdit["documentChanges"]> = {
+		"writes below a file it deleted": () => [
+			{ kind: "delete", uri: uri(OPEN) },
+			{ kind: "create", uri: uri(`alias/a${EXT}/new${EXT}`) },
+		],
+	};
+	const sequences = { ...linkedEdits, ...chainedMoves, ...replacedFile };
+	const addLinks = async () => {
 		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, LINK));
 		await fs.symlink("../secret", path.join(cwd, "src/open/dir"));
 		await fs.symlink("src/open", path.join(cwd, "alias"));
-		await Bun.write(path.join(cwd, `src/free/secret/a${EXT}`), "target()\n");
-		const { changes, guarded } = linkedWrites[row];
+		await Bun.write(path.join(cwd, `src/free/a${EXT}`), "target()\n");
+	};
+	const tree = async () => (await fs.readdir(cwd, { recursive: true })).filter(name => name.includes("src")).sort();
+
+	it.each(Object.keys(sequences))("[gate-148] refuses a server edit that %s, before any write", async row => {
+		await addLinks();
+		const before = await tree();
 		const [args, responses] = cases.rename;
-		const call = run(args, responses({ documentChanges: changes() }));
-		if (guarded) await expect(call).rejects.toThrow(refused);
-		else await call;
-		expect(await textOf(SECRET)).toBe("target()\n");
-		// A refused edit ran none of its moves.
-		expect(await fs.readlink(path.join(cwd, LINK)).catch(() => undefined)).toBe(
-			guarded ? `../secret/a${EXT}` : undefined,
+		// No file matches the rule: that it covers `lsp` is enough.
+		const call = run(args, responses({ documentChanges: sequences[row]() }), { globs: ["none/**"] });
+		await expect(call).rejects.toThrow("Split the edit");
+		expect(await tree()).toEqual(before);
+		for (const file of [SECRET, OPEN, `src/free/a${EXT}`]) expect(await textOf(file)).toBe("target()\n");
+	});
+
+	it("[gate-155] names the link or the path in the refusal of an edit to split", async () => {
+		await addLinks();
+		const [args, responses] = cases.rename;
+		const refusal = (changes: WorkspaceEdit["documentChanges"]) =>
+			run(args, responses({ documentChanges: changes }), { globs: ["none/**"] });
+		await expect(refusal(linkedEdits["writes to a link in a directory it moved"]())).rejects.toThrow(
+			`deletes the link ${path.join(cwd, "src/open")}`,
+		);
+		await shutdownAll();
+		configCache.delete(cwd);
+		await expect(refusal(chainedMoves["moves a directory twice"]())).rejects.toThrow(
+			`moves ${path.join(cwd, "src/moved")} after`,
 		);
 	});
 
-	it.each([
-		["deletes a file", () => [{ kind: "delete" as const, uri: uri(`src/open/dir2/a${EXT}`) }]],
-		["moves a directory", () => [move("src/open/dir2/sub", "src/open/sub")]],
-	])("[gate-150] refuses a server edit that %s below a directory link it moved", async (_row, changes) => {
-		await fs.symlink("../secret", path.join(cwd, "src/open/dir"));
-		await Bun.write(path.join(cwd, `src/secret/sub/b${EXT}`), "target()\n");
+	it("[gate-156] refuses to split nothing when no gate rule covers lsp", async () => {
+		await addLinks();
 		const [args, responses] = cases.rename;
-		const documentChanges = [move("src/open/dir", "src/open/dir2"), ...changes()];
-		const fields = { globs: [SECRET, `src/secret/sub/b${EXT}`] };
-		await expect(run(args, responses({ documentChanges }), fields)).rejects.toThrow(refused);
+		const documentChanges = [
+			move(LINK, `src/free/link${EXT}`),
+			textEdit(OPEN),
+			move("src/free", "src/moved"),
+			move("src/moved", "src/again"),
+		];
+		await run(args, responses({ documentChanges }), { scope: ["tool:bash"] });
+		expect(await textOf(OPEN)).toBe("renamed()\n");
+		expect(await textOf(`src/again/a${EXT}`)).toBe("target()\n");
+		expect(await fs.readlink(path.join(cwd, `src/again/link${EXT}`))).toBe(`../secret/a${EXT}`);
+	});
+
+	/** Common server edits of several operations, by the file they write last. */
+	const commonEdits: Record<string, (dir: string) => [string, NonNullable<WorkspaceEdit["documentChanges"]>]> = {
+		"creates a file and writes it": dir => {
+			const file = `${dir}/new${EXT}`;
+			const { textDocument } = textEdit(file);
+			const start = { line: 0, character: 0 };
+			const edits = [{ range: { start, end: start }, newText: "renamed()\n" }];
+			return [
+				file,
+				[
+					{ kind: "create", uri: uri(file) },
+					{ textDocument, edits },
+				],
+			];
+		},
+		"moves a file and writes it": dir => [
+			`${dir}/b${EXT}`,
+			[move(`src/free/a${EXT}`, `${dir}/b${EXT}`), textEdit(`${dir}/b${EXT}`)],
+		],
+		"moves a directory and writes a file in it": dir => [
+			`${dir}/sub/a${EXT}`,
+			[move("src/free", `${dir}/sub`), textEdit(`${dir}/sub/a${EXT}`)],
+		],
+		"writes a file and moves it": dir => [
+			`${dir}/b${EXT}`,
+			[textEdit(`src/free/a${EXT}`), move(`src/free/a${EXT}`, `${dir}/b${EXT}`)],
+		],
+		"deletes a file, moves another there and writes it": dir => [
+			`${dir}/a${EXT}`,
+			[
+				{ kind: "delete", uri: uri(`${dir}/a${EXT}`) },
+				move(`src/free/a${EXT}`, `${dir}/a${EXT}`),
+				textEdit(`${dir}/a${EXT}`),
+			],
+		],
+	};
+
+	it.each(Object.keys(commonEdits))("[gate-157] judges a server edit that %s", async row => {
+		await addLinks();
+		const before = await tree();
+		const [args, responses] = cases.rename;
+		const [, guarded] = commonEdits[row]("src/secret");
+		await expect(run(args, responses({ documentChanges: guarded }))).rejects.toThrow(refused);
+		expect(await tree()).toEqual(before);
+		await shutdownAll();
+		configCache.delete(cwd);
+		const [file, allowed] = commonEdits[row]("src/open");
+		await run(args, responses({ documentChanges: allowed }));
+		expect(await textOf(file)).toBe("renamed()\n");
 		expect(await textOf(SECRET)).toBe("target()\n");
-		expect(await textOf(`src/secret/sub/b${EXT}`)).toBe("target()\n");
+	});
+
+	it("[gate-158] moves a directory with links by rename_file after writing the references to it", async () => {
+		await addLinks();
+		const args = { action: "rename_file", file: "src/open", new_name: "src/moved" };
+		await run(args, { "workspace/willRenameFiles": edit(`src/free/a${EXT}`, OPEN) });
+		expect(await textOf(`src/free/a${EXT}`)).toBe("renamed()\n");
+		expect(await textOf(`src/moved/a${EXT}`)).toBe("renamed()\n");
+		expect(await fs.readlink(path.join(cwd, `src/moved/link${EXT}`))).toBe(`../secret/a${EXT}`);
+		expect(await textOf(SECRET)).toBe("target()\n");
 	});
 
 	it("[gate-136] judges each file a server changes in its own language, whatever the order", async () => {
@@ -633,20 +723,14 @@ describe("a gate on the files a language server changes", () => {
 		}
 	});
 
-	it("[gate-153] judges a path written before and after a link replaces it as each file it leads to", async () => {
+	it("[gate-153] judges a link that is written through and then deleted as the file and as the link", async () => {
 		const [args, responses] = cases.rename;
-		await Bun.write(path.join(cwd, "src/secret/a.ts"), "target()\n");
-		await Bun.write(path.join(cwd, "src/open/n.txt"), "target()\n");
-		await fs.symlink("../secret/a.ts", path.join(cwd, "src/open/link.ts"));
-		const documentChanges = [
-			textEdit("src/open/n.txt"),
-			move("src/open/link.ts", "src/open/n.txt", { overwrite: true }),
-			textEdit("src/open/n.txt"),
-		];
-		const call = run(args, responses({ documentChanges }), { astCondition: ["dropAll()"] });
-		await expect(call).rejects.toThrow(refused);
-		expect(await textOf("src/secret/a.ts")).toBe("target()\n");
-		expect(await textOf("src/open/n.txt")).toBe("target()\n");
+		await Bun.write(path.join(cwd, "src/free/n.txt"), "target()\n");
+		await fs.symlink("../free/n.txt", path.join(cwd, "src/open/link.ts"));
+		const documentChanges = [textEdit("src/open/link.ts"), { kind: "delete" as const, uri: uri("src/open/link.ts") }];
+		const fields = { globs: ["src/open/link.ts"], astCondition: ["dropAll()"] };
+		await expect(run(args, responses({ documentChanges }), fields)).rejects.toThrow(refused);
+		expect(await textOf("src/free/n.txt")).toBe("target()\n");
 	});
 
 	it.each([false, true])("[gate-154] lists a moved directory only for a rule that can cover lsp: %s", async covers => {

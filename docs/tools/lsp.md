@@ -320,7 +320,7 @@ Uses the same location normalization and output shape as `definition`, but sends
    - `rename` and `code_actions` may edit/create/delete/rename files via `applyWorkspaceEdit()`.
    - `rename_file` always renames the source path on disk in apply mode.
    - Server-initiated `workspace/applyEdit` requests also mutate files through `applyWorkspaceEdit()`, but only while a command or raw `request` runs on that server; otherwise nothing is written.
-   - Active [`gate: before` rules](../ttsr-injection-lifecycle.md#11-pre-execution-gates-gate-before) judge the files of every server-provided edit before it is written.
+   - Active [`gate: before` rules](../ttsr-injection-lifecycle.md#11-pre-execution-gates-gate-before) judge the files of every server-provided edit before it is written, and refuse an edit whose files cannot be told before it runs.
 - Network / IPC
    - With `lsp.shared=true` (the default), SDK sessions try a local Unix socket or Windows named pipe to the broker-managed per-project LSP mux. If the mux cannot be reached or started, the client silently falls back to a private subprocess.
    - Private and externally multiplexed servers communicate over local stdio JSON-RPC; the tool itself does not make remote network requests.
