@@ -147,7 +147,9 @@ function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
 	}
 	const hostPrefixed = dottedHost
 		? parts.length >= 2
-		: parts.length >= 3 && parsePositiveDecimalInt(parts[2]) !== undefined;
+		: parsePositiveDecimalInt(host) === undefined &&
+			parts.length >= 3 &&
+			parsePositiveDecimalInt(parts[2]) !== undefined;
 	if (hostPrefixed) {
 		repoHost = host;
 		host = parts[0] ?? "";

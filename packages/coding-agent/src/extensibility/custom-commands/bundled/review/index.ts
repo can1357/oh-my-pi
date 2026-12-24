@@ -112,15 +112,23 @@ interface ShortPrRef {
 
 type ParsedReviewRef = ReviewPrRef | ShortPrRef;
 
+function isValidPrRepo(repo: string, rawHost: string): boolean {
+	const parts = repo.split("/");
+	if (parts.length === 2) return parts.every(isValidRepoSegment);
+	if (parts.length === 3) return parts[0] === rawHost && parts.every(isValidRepoSegment);
+	return false;
+}
+
 /** `pr://[host/][owner/repo/]<N>[/diff…]`; short `pr://<N>` carries no repo and resolves against the checkout. */
 function parsePrScheme(text: string): ParsedReviewRef | undefined {
 	if (!text.startsWith("pr://")) return undefined;
 	try {
-		const parsed = parsePrUrl(parseInternalUrl(text));
+		const url = parseInternalUrl(text);
+		const parsed = parsePrUrl(url);
 		if (parsed.kind === "list") return undefined;
-		return parsed.repo
-			? { forge: "github", repo: parsed.repo, number: parsed.number, raw: text, kind: "pr-url" }
-			: { kind: "short-pr-url", number: parsed.number, raw: text };
+		if (!parsed.repo) return { kind: "short-pr-url", number: parsed.number, raw: text };
+		if (!isValidPrRepo(parsed.repo, url.rawHost)) return undefined;
+		return { forge: "github", repo: parsed.repo, number: parsed.number, raw: text, kind: "pr-url" };
 	} catch {
 		return undefined;
 	}
