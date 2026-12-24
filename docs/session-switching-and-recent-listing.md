@@ -79,6 +79,8 @@ For `SessionInfo` list entries:
 
 Terminal ID derivation prefers TTY path and falls back to env-based identifiers (`ZELLIJ_PANE_ID`, `TMUX_PANE`, `CMUX_SURFACE_ID`, `KITTY_WINDOW_ID`, `WEZTERM_PANE`, `TERM_SESSION_ID`, `WT_SESSION`). Zellij IDs also include `ZELLIJ_SESSION_NAME` when present, with path separators normalized.
 
+The OS gives a closed terminal's TTY path to a later terminal, so a breadcrumb written on a TTY also records the terminal's session leader (normally its shell; Linux and macOS). A breadcrumb from another leader is ignored, and `--continue` picks a session as in a terminal that has none. In a Rex pane outside any multiplexer, a second copy is stored under `REX_BLOCK`, which survives a Rex server restart; it is used when the TTY breadcrumb is not from this terminal.
+
 Breadcrumb writes are best-effort and non-fatal.
 
 `-c <value>` is normalized to an explicit resume target when the sole positional value matches the session-id shape; other positional text remains the initial prompt for `--continue`.

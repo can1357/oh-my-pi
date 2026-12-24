@@ -705,6 +705,7 @@ These are read as runtime signals; they are usually set by the terminal/OS rathe
 | `COLORFGBG`                                                                        | Terminal background light/dark auto-detection |
 | `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `TERMINAL_EMULATOR`                        | Terminal identity in system prompt/context    |
 | `TMUX_PANE`, `CMUX_SURFACE_ID`, `KITTY_WINDOW_ID`, `TERM_SESSION_ID`, `WT_SESSION` | Stable per-terminal session breadcrumb IDs    |
+| `REX_BLOCK`                                                                        | Session breadcrumb ID of a Rex pane, kept across Rex server restarts |
 | `SHELL`, `ComSpec`, `TERM_PROGRAM`, `TERM`                                         | System info diagnostics                       |
 | `APPDATA`, `XDG_CONFIG_HOME`                                                       | lspmux config path resolution                 |
 | `HOME`                                                                             | Path shortening in MCP command UI             |

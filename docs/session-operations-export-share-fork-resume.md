@@ -527,7 +527,7 @@ its own for the current session.
 `SessionManager.continueRecent(cwd, sessionDir)`:
 
 1. Resolves the session directory for the current cwd.
-2. Reads the terminal-scoped breadcrumb. A fresh breadcrumb whose lazy JSONL is still absent starts fresh rather than reopening an older conversation. Explicit `newSession()` boundaries already have a durable header.
+2. Reads the terminal-scoped breadcrumb, ignoring one that a closed terminal left under the same TTY path. A fresh breadcrumb whose lazy JSONL is still absent starts fresh rather than reopening an older conversation. Explicit `newSession()` boundaries already have a durable header.
 3. If it points into a nested artifact/subagent session, resolution walks up to the top-level interactive parent session (up to eight levels).
 4. A matching-cwd breadcrumb is used when it lies within an explicitly supplied session directory, if any. Otherwise discovery chooses the newest session with resumable content, skipping untitled, prompt-less zero-turn stubs.
 5. For a different, missing recorded cwd, automatic re-rooting additionally requires the current directory's device/inode to match the breadcrumb's recorded directory identity and no genuine current-project session to take precedence. A deleted/unmounted path, legacy breadcrumb without identity, or cross-filesystem move is not enough evidence to relocate history.

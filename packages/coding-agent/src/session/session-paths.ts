@@ -1,7 +1,13 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getTerminalId } from "../utils/ttyid";
+import {
+	getPersistentPaneId,
+	getTerminalId,
+	getTtySessionLeader,
+	isSameSessionLeader,
+	type TtySessionLeader,
+} from "../utils/ttyid";
 import {
 	getCustomSessionFilesDir,
 	getSessionsDir,
@@ -407,6 +413,9 @@ function* prepareProjectSessionDir(
 /** Prefix for the optional cwd device+inode line in a terminal breadcrumb. */
 const CWDSTAT_PREFIX = "cwdstat ";
 
+/** Prefix for the optional terminal session leader line (pid, start time) in a terminal breadcrumb. */
+const LEADER_PREFIX = "leader ";
+
 export interface CwdIdentity {
 	dev: string;
 	ino: string;
@@ -446,9 +455,11 @@ export function hasPositiveMovedProjectEvidence(cwdIdentity: CwdIdentity | undef
 function parseBreadcrumbExtras(lines: string[]): {
 	fresh: boolean;
 	cwdIdentity: CwdIdentity | undefined;
+	leader: TtySessionLeader | undefined;
 } {
 	let fresh = false;
 	let cwdIdentity: CwdIdentity | undefined;
+	let leader: TtySessionLeader | undefined;
 	for (const extra of lines.slice(2)) {
 		if (extra === "fresh") {
 			fresh = true;
@@ -457,9 +468,14 @@ function parseBreadcrumbExtras(lines: string[]): {
 		if (extra.startsWith(CWDSTAT_PREFIX)) {
 			const [dev, ino] = extra.slice(CWDSTAT_PREFIX.length).split(" ");
 			if (dev && ino) cwdIdentity = { dev, ino };
+			continue;
+		}
+		if (extra.startsWith(LEADER_PREFIX)) {
+			const [pid, startedAt] = extra.slice(LEADER_PREFIX.length).split(" ").map(Number);
+			if (pid && startedAt) leader = { pid, startedAt };
 		}
 	}
-	return { fresh, cwdIdentity };
+	return { fresh, cwdIdentity, leader };
 }
 
 /** A terminal breadcrumb's recorded fields, before any check against the filesystem. */
@@ -469,6 +485,8 @@ export interface ParsedTerminalBreadcrumb {
 	sessionFile: string;
 	fresh: boolean;
 	cwdIdentity: CwdIdentity | undefined;
+	/** Leader of the TTY session that wrote the breadcrumb, when known. */
+	leader: TtySessionLeader | undefined;
 }
 
 /** Parse breadcrumb file content; null when it lacks the cwd and session lines. */
@@ -590,6 +608,10 @@ function recordCustomSessionFile(cwd: string, sessionFile: string, scope: Custom
  * When `cwd` exists, the breadcrumb also records its device+inode so
  * `--continue` can tell a rename/move from a deleted or unmounted path.
  *
+ * On a TTY it also records the terminal's session leader, since the OS reuses
+ * device names, and is written a second time under the id of a pane that
+ * outlives its device ({@link getPersistentPaneId}).
+ *
  * `scope` describes the writing manager's storage so the custom-files registry
  * skips transcripts a marker cannot help gc read (see {@link CustomSessionFileScope}).
  */
@@ -607,11 +629,12 @@ export function writeTerminalBreadcrumb(
 	const terminalId = getTerminalId();
 	if (!terminalId) return;
 
-	const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
 	const extras: string[] = [];
 	if (fresh) extras.push("fresh");
 	const identity = readCwdIdentity(cwd);
 	if (identity) extras.push(`${CWDSTAT_PREFIX}${identity.dev} ${identity.ino}`);
+	const leader = getTtySessionLeader();
+	if (leader) extras.push(`${LEADER_PREFIX}${leader.pid} ${leader.startedAt}`);
 	const extraBlock = extras.length > 0 ? `${extras.join("\n")}\n` : "";
 	const content = `${cwd}\n${sessionFile}\n${extraBlock}`;
 	// Synchronous + best-effort. Infrequent (session create/switch/reset, never
@@ -621,7 +644,9 @@ export function writeTerminalBreadcrumb(
 	// materialized session marked fresh. Re-recording the same session (resume,
 	// cwd re-adoption) leaves an identical crumb alone instead of rewriting it.
 	try {
-		writeIfChangedSync(breadcrumbFile, content);
+		writeIfChangedSync(path.join(getTerminalSessionsDir(), terminalId), content);
+		const paneId = getPersistentPaneId();
+		if (paneId) writeIfChangedSync(path.join(getTerminalSessionsDir(), paneId), content);
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("Terminal breadcrumb write failed", { err });
 	}
@@ -638,11 +663,39 @@ export interface TerminalBreadcrumb {
 	cwdIdentity?: CwdIdentity;
 }
 
+/** Parse the breadcrumb recorded under `id`; null when there is none. */
+async function readBreadcrumbFile(id: string): Promise<ParsedTerminalBreadcrumb | null> {
+	try {
+		return parseTerminalBreadcrumb(await Bun.file(path.join(getTerminalSessionsDir(), id)).text());
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Terminal breadcrumb read failed", { err });
+		return null;
+	}
+}
+
+/**
+ * The breadcrumb this terminal wrote. One under its TTY device from the same
+ * session leader is certainly its own. Otherwise the terminal is new to the
+ * device, and the pane's record counts first; a device record from another
+ * leader belongs to a closed terminal and is ignored. A device record is
+ * trusted when either leader is unknown.
+ */
+async function findOwnBreadcrumb(terminalId: string): Promise<ParsedTerminalBreadcrumb | null> {
+	const crumb = await readBreadcrumbFile(terminalId);
+	const leader = getTtySessionLeader();
+	const sameLeader = crumb?.leader && leader ? isSameSessionLeader(crumb.leader, leader) : undefined;
+	if (sameLeader) return crumb;
+	const paneId = getPersistentPaneId();
+	const paneCrumb = paneId ? await readBreadcrumbFile(paneId) : null;
+	return paneCrumb ?? (sameLeader === false ? null : crumb);
+}
+
 /**
  * Read the raw terminal breadcrumb for the current terminal.
  * Returns the recorded cwd + session file regardless of whether the recorded
  * cwd still matches the current one. Callers decide how to interpret a cwd
- * mismatch (e.g. a moved/renamed worktree).
+ * mismatch (e.g. a moved/renamed worktree). A record that a closed terminal
+ * left under a reused TTY device yields `null`.
  *
  * A missing target file yields `null` UNLESS the breadcrumb is a `fresh`
  * boundary — a lazy session whose JSONL was never written — in which case the
@@ -653,20 +706,18 @@ export async function readTerminalBreadcrumbEntry(): Promise<TerminalBreadcrumb 
 	const terminalId = getTerminalId();
 	if (!terminalId) return null;
 
+	const parsed = await findOwnBreadcrumb(terminalId);
+	if (!parsed) return null;
+	const { cwd: breadcrumbCwd, sessionFile, fresh, cwdIdentity } = parsed;
 	try {
-		const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
-		const parsed = parseTerminalBreadcrumb(await Bun.file(breadcrumbFile).text());
-		if (!parsed) return null;
-		const { cwd: breadcrumbCwd, sessionFile, fresh, cwdIdentity } = parsed;
-
 		const stat = fs.statSync(sessionFile, { throwIfNoEntry: false });
 		const exists = stat?.isFile() === true;
 		// A materialized target resumes normally; a missing target is honored only
 		// for a never-written lazy fresh-session boundary.
 		if (exists || fresh) return { cwd: breadcrumbCwd, sessionFile, exists, fresh, cwdIdentity };
 	} catch (err) {
-		if (!isEnoent(err)) logger.debug("Terminal breadcrumb read failed", { err });
-		// Breadcrumb doesn't exist or is corrupt — fall through
+		// A corrupt breadcrumb can name a path stat rejects.
+		logger.debug("Terminal breadcrumb target check failed", { err });
 	}
 	return null;
 }

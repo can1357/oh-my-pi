@@ -1,6 +1,8 @@
 import { CString, dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { classifyMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { isSameProcess, processStartTime } from "../daemon/children";
 
 /** Resolve the TTY device path for stdin (fd 0) via POSIX `ttyname(3)`. */
 export function getTtyPath(): string | null {
@@ -33,22 +35,81 @@ export function getTtyPath(): string | null {
 	return null;
 }
 
+/** The stdin TTY device as a filename (`/dev/pts/3` → `pts-3`), or null when stdin is not a terminal. */
+function getTtyId(): string | null {
+	if (!process.stdin.isTTY) return null;
+	const ttyPath = getTtyPath();
+	return ttyPath?.startsWith("/dev/") ? ttyPath.slice(5).replace(/\//g, "-") : null;
+}
+
+/** This process's POSIX session id, or null where it cannot be read. */
+function getSessionId(): number | null {
+	try {
+		if (process.platform === "linux") {
+			const stat = fs.readFileSync("/proc/self/stat", "utf8");
+			// The command name (field 2) may hold spaces and parens; the session is the 4th field after it.
+			return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[3]) || null;
+		}
+		if (process.platform === "darwin") {
+			const lib = dlopen("libSystem.B.dylib", { getsid: { args: [FFIType.i32], returns: FFIType.i32 } });
+			try {
+				const sid = lib.symbols.getsid(0);
+				return sid > 0 ? sid : null;
+			} finally {
+				lib.close();
+			}
+		}
+	} catch {}
+	return null;
+}
+
+/** The process leading a terminal's session, normally its shell. */
+export interface TtySessionLeader {
+	pid: number;
+	/** Start time in ms since the epoch; tells the leader from a later process with its pid. */
+	startedAt: number;
+}
+
 /**
- * Get a stable identifier for the current terminal.
+ * The leader of the session on the stdin TTY. The OS gives a closed terminal's
+ * device name to a later one, so the name alone does not identify a terminal.
+ * Undefined without a TTY, after the leader exited, or where the OS does not say.
+ */
+export function getTtySessionLeader(): TtySessionLeader | undefined {
+	if (!getTtyId()) return undefined;
+	const pid = getSessionId();
+	if (pid === null) return undefined;
+	const startedAt = processStartTime(pid);
+	return startedAt === undefined ? undefined : { pid, startedAt };
+}
+
+/** Whether `recorded` is the process `current` names. */
+export function isSameSessionLeader(recorded: TtySessionLeader, current: TtySessionLeader): boolean {
+	return recorded.pid === current.pid && isSameProcess(current.pid, recorded.startedAt);
+}
+
+/**
+ * Id of the terminal pane when its host keeps one across restarts, which the
+ * TTY device does not survive (Rex: `REX_BLOCK`). Null without a TTY, so a
+ * piped `omp` started in the pane does not pass for it, and inside a
+ * multiplexer, whose panes all inherit the outer pane's id.
+ */
+export function getPersistentPaneId(): string | null {
+	const rexBlock = process.env.REX_BLOCK;
+	if (!rexBlock || !getTtyId() || classifyMultiplexer(process.env)) return null;
+	return `rex-${rexBlock.replace(/[^\w-]/g, "-")}`;
+}
+
+/**
+ * Get an identifier for the current terminal.
  * Uses the TTY device path (e.g., /dev/pts/3), falling back to environment
  * variables for terminal multiplexers or terminal emulators.
+ * Unique among open terminals only: see {@link getTtySessionLeader}.
  * Returns null if no terminal can be identified (e.g., piped input).
  */
 export function getTerminalId(): string | null {
-	// TTY device path — most reliable, unique per terminal tab
-	if (process.stdin.isTTY) {
-		try {
-			const ttyPath = getTtyPath();
-			if (ttyPath?.startsWith("/dev/")) {
-				return ttyPath.slice(5).replace(/\//g, "-"); // /dev/pts/3 -> pts-3
-			}
-		} catch {}
-	}
+	const ttyId = getTtyId();
+	if (ttyId) return ttyId;
 
 	// Fallback to terminal-specific env vars
 	// Prefer inner multiplexers over host terminal emulators when stdin has no TTY path.
