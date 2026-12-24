@@ -56,7 +56,7 @@ import type {
 } from "./auth/types";
 import { UsageService } from "./auth/usage";
 import { DEFAULT_USAGE_REQUEST_TIMEOUT_MS, UsageCache } from "./auth/usage-cache";
-import type { UsageLogger } from "./usage";
+import type { AutoSpentResetWindows, UsageLogger } from "./usage";
 import { defaultRankingStrategy, defaultUsageProvider } from "./usage/registry";
 
 export { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "./auth/blocks";
@@ -117,6 +117,8 @@ export interface AuthStorageBackend {
 	readonly blocks: BlocksApi;
 	/** See {@link AuthStorage.setAccountPolicies}. */
 	setAccountPolicies(config: AuthAccountPolicyConfig): void;
+	/** See {@link AuthStorage.setAutoSpentResetWindows}. */
+	setAutoSpentResetWindows(windows: AutoSpentResetWindows): void;
 	/** See {@link AuthStorage.replaceStore}. */
 	replaceStore(store: AuthCredentialStore, options?: { sourceLabel?: string }): Promise<void>;
 	/** See {@link AuthStorage.close}. */
@@ -196,6 +198,17 @@ export class AuthStorage {
 	 */
 	setAccountPolicies(config: AuthAccountPolicyConfig): void {
 		this.#backend.setAccountPolicies(config);
+	}
+
+	/**
+	 * Tell account ranking which saved resets this process spends without asking.
+	 * When such a reset expires before its window ends, its expiry replaces the window's
+	 * end as the moment the account's unused quota expires. Only a host that regularly
+	 * checks for expiring resets and spends them may set this: without it, saved resets
+	 * do not affect ranking.
+	 */
+	setAutoSpentResetWindows(windows: AutoSpentResetWindows): void {
+		this.#backend.setAutoSpentResetWindows(windows);
 	}
 
 	/**
@@ -299,6 +312,10 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		const stored = new Map<string, AuthCredential[]>();
 		for (const provider of pool.providers()) stored.set(provider, pool.credentials(provider));
 		this.#policies.replace(config.accountPolicies, config.defaultReservePct, stored);
+	}
+
+	setAutoSpentResetWindows(windows: AutoSpentResetWindows): void {
+		this.#policies.autoSpentResetWindows = windows;
 	}
 
 	async replaceStore(store: AuthCredentialStore, options: { sourceLabel?: string } = {}): Promise<void> {

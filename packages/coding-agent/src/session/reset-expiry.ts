@@ -3,33 +3,28 @@
  * will spend them first. Shared by `omp usage` and the TUI status line so both
  * warn about the accounts the salvage planners would act on.
  */
-import type {
-	UsageLimit,
-	UsageReport,
-	UsageResetCredit,
-	UsageResetCreditDetail,
-	UsageResetCredits,
+import {
+	IMMINENT_RESET_EXPIRY_MS,
+	type ResetWindow,
+	type UsageLimit,
+	type UsageReport,
+	type UsageResetCredit,
+	type UsageResetCreditDetail,
+	type UsageResetCredits,
 } from "@oh-my-pi/pi-ai";
+import { claudeCoveredLimits, claudeResetWindow, fullestClaudeLimit } from "@oh-my-pi/pi-ai/usage/claude-reset";
+import { codexChatWindows, fullestCodexChatWindow } from "@oh-my-pi/pi-ai/usage/openai-codex-reset";
 import { truncateToWidth } from "../utils/text-width";
 import { bankedResetCreditExpiryMs } from "./usage-display";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { formatActiveAccountLabel, usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import {
-	type ClaudeResetAction,
-	type ClaudeResetSkip,
-	claudeCoveredLimits,
-	claudeResetWindow,
-	fullestClaudeLimit,
-	planClaudeResetRedemptions,
-} from "./claude-auto-reset";
+import { type ClaudeResetAction, type ClaudeResetSkip, planClaudeResetRedemptions } from "./claude-auto-reset";
 import {
 	type CodexResetAction,
 	type CodexResetSkip,
 	DEBOUNCE_BUCKET_MS,
-	fullestCodexChatWindow,
-	IMMINENT_RESET_EXPIRY_MS,
 	planCodexResetRedemptions,
 	resetAccountLockKey,
 	resetPlanSettings,
@@ -41,7 +36,6 @@ import {
 	cfgCodexResets,
 	cfgCodexResetsExpirySalvage,
 	type ResetAutoRedeemMode,
-	type ResetWindow,
 	resetWindowModes,
 	resetWindowSettings,
 } from "./settings";
@@ -91,7 +85,7 @@ export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetEx
 
 	// Codex measures one account-wide chat window; each Claude grant clears its own windows,
 	// so only Claude grants whose covered windows are worth restoring warn and count.
-	const codexWindow = provider === "openai-codex" ? fullestCodexChatWindow(report) : undefined;
+	const codexWindow = provider === "openai-codex" ? fullestCodexChatWindow(codexChatWindows(report)) : undefined;
 	const worth = (credit: UsageResetCreditDetail): { limit: UsageLimit; usedFraction: number } | undefined => {
 		if (provider === "openai-codex") {
 			return codexWindow?.usedFraction !== undefined && codexWindow.usedFraction >= SALVAGE_MIN_USED_FRACTION

@@ -339,6 +339,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"blocks.deleteAll": (storage, credentialId) => storage.blocks.deleteAll(credentialId),
 
 		setAccountPolicies: (storage, config) => storage.setAccountPolicies(config),
+		setAutoSpentResetWindows: (storage, windows) => storage.setAutoSpentResetWindows(windows),
 	};
 }
 

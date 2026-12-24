@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { CacheRetention } from "@oh-my-pi/pi-ai";
+import type { AutoSpentResetWindows, CacheRetention, ResetWindow } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
 import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
@@ -1686,9 +1686,6 @@ export const cfgProvidersWebKeyless = register({
 	},
 });
 
-/** A saved-reset window with its own auto-redeem consent. */
-export type ResetWindow = "5h" | "weekly" | "fable";
-
 function resetWindowSetting<const Id extends string>(id: Id, label: string, description: string) {
 	return register({
 		id,
@@ -1879,6 +1876,25 @@ export function resetWindowModes(provider: "openai-codex" | "anthropic", scope: 
 	}
 	return modes;
 }
+
+/**
+ * Windows whose saved resets a session spends without asking, for account ranking.
+ * `unset` asks first, so it does not count. Codex needs expiry salvage as well: without
+ * it an expiring reset is left to lapse unless its account blocks the session.
+ */
+export const cfgAutoSpentResetWindows = combine(
+	{ codex: cfgCodexResets, claude: cfgClaudeResets },
+	({ codex, claude }): AutoSpentResetWindows => {
+		const codexWindows: ResetWindow[] = [];
+		if (codex.expirySalvage && codex.autoRedeem5h === "yes") codexWindows.push("5h");
+		if (codex.expirySalvage && codex.autoRedeemWeekly === "yes") codexWindows.push("weekly");
+		const claudeWindows: ResetWindow[] = [];
+		if (claude.autoRedeem5h === "yes") claudeWindows.push("5h");
+		if (claude.autoRedeemWeekly === "yes") claudeWindows.push("weekly");
+		if (claude.autoRedeemFable === "yes") claudeWindows.push("fable");
+		return { "openai-codex": codexWindows, anthropic: claudeWindows };
+	},
+);
 
 export const cfgThinkingBudgetsMinimal = register({ id: "thinkingBudgets.minimal", type: "number", default: 1024 });
 

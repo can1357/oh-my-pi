@@ -59,6 +59,8 @@ export type UsageRankedCandidate<T extends AuthCredential> = UsageCandidate<T> &
 	planPriority: number;
 	secondaryUsed: number;
 	secondaryRequiredDrain: number;
+	/** Expiry of the saved reset that replaced the secondary window's own reset as its drain deadline. */
+	secondaryResetDeadline?: number;
 	primaryUsed: number;
 	primaryRequiredDrain: number;
 	orderPos: number;
@@ -91,7 +93,8 @@ function compareUsageRankingMetric(left: number, right: number): number {
 	return Math.abs(delta) <= tolerance ? 0 : delta;
 }
 
-function compareUsageRankedCandidatePriority(
+/** Everything that ranks ahead of drain urgency. */
+function compareUsageRankedCandidateStanding(
 	left: UsageRankedCandidate<AuthCredential>,
 	right: UsageRankedCandidate<AuthCredential>,
 	planGated: boolean,
@@ -135,28 +138,79 @@ function compareUsageRankedCandidatePriority(
 	const leftMeasured = left.usageMeasured;
 	const rightMeasured = right.usageMeasured;
 	if (leftMeasured !== rightMeasured) return leftMeasured ? -1 : 1;
+	return 0;
+}
+
+/** Accounts whose saved resets expire within a minute of the first, placed by their most urgent member. */
+type ResetDeadlineGroup = { firstExpiryMs: number; leader: UsageRankedCandidate<AuthCredential> };
+
+/**
+ * Group equally placed accounts whose saved resets expire together. Ranked one by one they
+ * would take turns as each is used, and every reset would restore a half-used account. The
+ * minute runs from the earliest expiry, so no clock boundary can split near-equal ones.
+ */
+function groupByResetDeadline(
+	candidates: readonly UsageRankedCandidate<AuthCredential>[],
+	planGated: boolean,
+): Map<UsageRankedCandidate<AuthCredential>, ResetDeadlineGroup> | undefined {
+	const expiring: { candidate: UsageRankedCandidate<AuthCredential>; expiryMs: number }[] = [];
+	for (const candidate of candidates) {
+		if (candidate.blocked || candidate.secondaryResetDeadline === undefined) continue;
+		expiring.push({ candidate, expiryMs: candidate.secondaryResetDeadline });
+	}
+	if (expiring.length === 0) return undefined;
+	expiring.sort((left, right) => left.expiryMs - right.expiryMs);
+	const groupOf = new Map<UsageRankedCandidate<AuthCredential>, ResetDeadlineGroup>();
+	const groups: ResetDeadlineGroup[] = [];
+	for (const { candidate, expiryMs } of expiring) {
+		let group = groups.find(
+			({ firstExpiryMs, leader }) =>
+				expiryMs - firstExpiryMs < 60_000 &&
+				compareUsageRankedCandidateStanding(leader, candidate, planGated) === 0,
+		);
+		if (!group) {
+			group = { firstExpiryMs: expiryMs, leader: candidate };
+			groups.push(group);
+		} else if (candidate.secondaryRequiredDrain > group.leader.secondaryRequiredDrain) {
+			group.leader = candidate;
+		}
+		groupOf.set(candidate, group);
+	}
+	return groupOf;
+}
+
+function compareUsageRankedCandidatePriority(
+	left: UsageRankedCandidate<AuthCredential>,
+	right: UsageRankedCandidate<AuthCredential>,
+	planGated: boolean,
+	groupOf: ReadonlyMap<UsageRankedCandidate<AuthCredential>, ResetDeadlineGroup> | undefined,
+): number {
+	const standing = compareUsageRankedCandidateStanding(left, right, planGated);
+	if (standing !== 0 || left.blocked) return standing;
+	const leftGroup = groupOf?.get(left);
+	const rightGroup = groupOf?.get(right);
+	const leftLeader = leftGroup?.leader ?? left;
+	const rightLeader = rightGroup?.leader ?? right;
 	// Required drain, descending: the account whose remaining quota must
 	// burn fastest to avoid expiring unused at its reset comes first, so
 	// staggered resets land at ~100% utilization instead of stranding
 	// headroom that a cooler sibling could have absorbed.
-	let metric = compareUsageRankingMetric(right.secondaryRequiredDrain, left.secondaryRequiredDrain);
+	let metric = compareUsageRankingMetric(rightLeader.secondaryRequiredDrain, leftLeader.secondaryRequiredDrain);
 	if (metric !== 0) return metric;
-	metric = compareUsageRankingMetric(left.secondaryUsed, right.secondaryUsed);
+	metric = compareUsageRankingMetric(leftLeader.secondaryUsed, rightLeader.secondaryUsed);
+	if (metric !== 0) return metric;
+	if (leftGroup !== rightGroup) {
+		return (
+			(leftGroup?.firstExpiryMs ?? Number.POSITIVE_INFINITY) -
+			(rightGroup?.firstExpiryMs ?? Number.POSITIVE_INFINITY)
+		);
+	}
+	// Within a group the most used account goes first, so one is used up before the next starts.
+	metric = compareUsageRankingMetric(right.secondaryUsed, left.secondaryUsed);
 	if (metric !== 0) return metric;
 	metric = compareUsageRankingMetric(right.primaryRequiredDrain, left.primaryRequiredDrain);
 	if (metric !== 0) return metric;
-	metric = compareUsageRankingMetric(left.primaryUsed, right.primaryUsed);
-	if (metric !== 0) return metric;
-	return 0;
-}
-
-function compareUsageRankedCandidates(
-	left: UsageRankedCandidate<AuthCredential>,
-	right: UsageRankedCandidate<AuthCredential>,
-	planGated: boolean,
-): number {
-	const priority = compareUsageRankedCandidatePriority(left, right, planGated);
-	return priority !== 0 ? priority : left.orderPos - right.orderPos;
+	return compareUsageRankingMetric(left.primaryUsed, right.primaryUsed);
 }
 
 /** Sort ranked candidates by blocks, plan, service tier, spent allowance, reserve, boost, hot window, usage and drain. */
@@ -164,7 +218,11 @@ export function orderUsageRankedCandidates<T extends AuthCredential>(
 	candidates: UsageRankedCandidate<T>[],
 	planGated: boolean,
 ): UsageCandidate<T>[] {
-	candidates.sort((left, right) => compareUsageRankedCandidates(left, right, planGated));
+	const groupOf = groupByResetDeadline(candidates, planGated);
+	candidates.sort(
+		(left, right) =>
+			compareUsageRankedCandidatePriority(left, right, planGated, groupOf) || left.orderPos - right.orderPos,
+	);
 	return candidates.map(candidate => ({
 		selection: candidate.selection,
 		usage: candidate.usage,

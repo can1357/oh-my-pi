@@ -44,6 +44,7 @@ import {
 	isUsageLimitReached,
 	normalizeUsageFraction,
 	remainingUsageFraction,
+	savedResetDeadline,
 	scopedUsageLimits,
 	usageResetAtMs,
 	windowRequiredDrain,
@@ -686,6 +687,7 @@ export class CredentialSelector {
 			}
 		}
 
+		const autoSpentResets = this.#deps.policies.autoSpentResetWindows[args.provider];
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
@@ -707,6 +709,9 @@ export class CredentialSelector {
 			const serviceTierOffered = args.tier
 				? this.#offersServiceTier(args.provider, args.providerKey, selection, usage, args.tier, currentIndex)
 				: undefined;
+			const secondaryResetDeadline =
+				strategy &&
+				savedResetDeadline(strategy, usage, secondary, autoSpentResets, nowMs, strategy.windowDefaults.secondaryMs);
 			ranked.push({
 				selection,
 				usage,
@@ -732,10 +737,27 @@ export class CredentialSelector {
 				serviceTierOffered,
 				secondaryUsed: strategy ? normalizeUsageFraction(secondary) : 0,
 				secondaryRequiredDrain:
-					strategy === undefined ? 0 : windowRequiredDrain(secondary, nowMs, strategy.windowDefaults.secondaryMs),
+					strategy === undefined
+						? 0
+						: windowRequiredDrain(secondary, nowMs, strategy.windowDefaults.secondaryMs, secondaryResetDeadline),
+				secondaryResetDeadline,
 				primaryUsed: strategy ? normalizeUsageFraction(primary) : 0,
 				primaryRequiredDrain:
-					strategy === undefined ? 0 : windowRequiredDrain(primary, nowMs, strategy.windowDefaults.primaryMs),
+					strategy === undefined
+						? 0
+						: windowRequiredDrain(
+								primary,
+								nowMs,
+								strategy.windowDefaults.primaryMs,
+								savedResetDeadline(
+									strategy,
+									usage,
+									primary,
+									autoSpentResets,
+									nowMs,
+									strategy.windowDefaults.primaryMs,
+								),
+							),
 				orderPos,
 			});
 		}
