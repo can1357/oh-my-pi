@@ -14,12 +14,12 @@ import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import { errorMessage, isEnoent, isRecord, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
 import { insideSurrogatePair } from "@oh-my-pi/pi-utils/regex/alphabet";
+import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { sessionArtifactsPath } from "../session/session-db-purge";
 import { CURRENT_SESSION_VERSION } from "../session/session-entries";
 import type { FileSessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import { endsRunOnYield, yieldItem } from "../task/yield-sections";
-import { normalizeToolName } from "../tools/builtin-names";
 import { formatExpiredOutputNotice } from "../tools/output-meta-format";
 import { parseRecord, rewriteTranscript, transcriptLines } from "./gc-strip";
 
@@ -88,7 +88,8 @@ function isOutputTool(toolName: unknown, details: unknown): boolean {
 	if (isRecord(details) && typeof details.serverName === "string" && typeof details.mcpToolName === "string") {
 		return true;
 	}
-	return typeof toolName === "string" && OUTPUT_TOOLS[normalizeToolName(toolName)] === true;
+	// The recorded name as it is: an extension's `search` or `Read` is not the built-in.
+	return typeof toolName === "string" && Object.hasOwn(OUTPUT_TOOLS, toolName);
 }
 
 /**
@@ -175,6 +176,13 @@ function endsRun(message: JsonRecord): boolean {
 	return item !== undefined && endsRunOnYield(item, false);
 }
 
+/** Ids of the entries whose result text `record`, a shake pass, replaced in the model's context. */
+function shakenResults(record: JsonRecord): unknown[] {
+	if (record.type !== "custom" || record.customType !== SHAKE_DELTA_TYPE) return [];
+	if (!isRecord(record.data) || !Array.isArray(record.data.ops)) return [];
+	return record.data.ops.flatMap(op => (isRecord(op) && op.kind === "toolResult" ? [op.entryId] : []));
+}
+
 /** Plan expiring `file`; undefined unless it is a finished Task subagent's with output to expire. */
 async function planTranscript(file: string): Promise<SubagentOutputPlan | undefined> {
 	const stat = await fs.lstat(file, { bigint: true });
@@ -183,6 +191,8 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 	const plan: SubagentOutputPlan = { file, stat, markers: new Map(), bytes: 0, expiredAt: Date.now() };
 	/** Parent of each entry, and for a turn entry whether the run ended there. */
 	const entries = new Map<string, { parent: unknown; ended?: boolean }>();
+	const expirable: { index: number; id: unknown; marker: string; saved: number }[] = [];
+	const shaken = new Set<unknown>();
 	let leaf: unknown;
 	let sawHeader = false;
 	let index = -1;
@@ -207,6 +217,7 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 			});
 			leaf = record.activeLeafId !== undefined ? record.activeLeafId : record.id;
 		}
+		for (const id of shakenResults(record)) shaken.add(id);
 		const result = message && expirableResult(message);
 		if (!result) continue;
 		const ids = new Set(spillUrlIds(text));
@@ -217,6 +228,12 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 		const saved = bytes.length - Buffer.byteLength(rewritten);
 		// Dropping the last reference to a blob would let the blob sweep delete it.
 		if (saved <= 0 || text.match(BLOB_REF_RE)?.some(ref => !rewritten.includes(ref))) continue;
+		expirable.push({ index, id: record.id, marker, saved });
+	}
+	for (const { index, id, marker, saved } of expirable) {
+		// A shake edit applies only to the text it was made for: without it, a resume would
+		// send the marker and the kept end in place of the shorter text the edit left.
+		if (shaken.has(id)) continue;
 		plan.markers.set(index, marker);
 		plan.bytes += saved;
 	}

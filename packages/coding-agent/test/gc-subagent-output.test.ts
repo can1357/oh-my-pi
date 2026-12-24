@@ -9,8 +9,10 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
+import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SHAKE_DELTA_TYPE, shakePlanDelta } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import { getSessionsDir, spillUrl } from "@oh-my-pi/pi-utils";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -85,9 +87,11 @@ const named = (id: string, name: string, args: Entry): Entry => ({
 
 const INIT = { type: "session_init", systemPrompt: ["sys"], task: "do it", tools: ["bash"] };
 
+const toEntry = (message: Entry): Entry => ({ type: "message", message });
+
 /** A transcript: header, `before` entries, then `messages`, chained by parent id. */
 function transcript(messages: Entry[], before: Entry[] = [], header: Entry = {}): string {
-	const entries = [...before, ...messages.map(message => ({ type: "message", message }))];
+	const entries = [...before, ...messages.map(toEntry)];
 	const records = [
 		{ type: "session", version: 3, id: Bun.randomUUIDv7(), timestamp: TS, cwd: "/tmp", ...header },
 		...entries.map((entry, i) => ({
@@ -299,6 +303,53 @@ describe("omp gc subagent output", () => {
 		const before = await snapshot();
 		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, errors: [] });
 		expect(await snapshot()).toEqual(before);
+	});
+
+	test("a result the model already sees shortened stays so on resume", async () => {
+		const placeholder = `[shaken ~1500 tokens — recover: ${spillUrl(7)} (region 1)]`;
+		const before = [INIT, ...[user("go"), call("a"), result("a"), call("b"), result("b")].map(toEntry)];
+		const entry = { id: "e3", parentId: "e2", timestamp: TS, ...before[3] } as unknown as SessionMessageEntry;
+		const data = shakePlanDelta([
+			{
+				region: {
+					kind: "toolResult",
+					entry,
+					entryIndex: 3,
+					turnIndex: 1,
+					inProtectTail: false,
+					tokens: 1500,
+					originalText: BIG,
+					label: "bash",
+					toolCallId: "a",
+					toolName: "bash",
+					toolArgsSummary: "",
+					isError: false,
+					useless: false,
+					superseded: false,
+				},
+				level: "elide",
+				regionNumber: 1,
+				score: 0,
+				replacement: placeholder,
+				replacementTokens: 15,
+			},
+		]);
+		const shake = { type: "custom", customType: SHAKE_DELTA_TYPE, data };
+		await writeFamily({
+			"Sub.jsonl": transcript([call("answer", "yield"), yielded("done")], [...before, shake], {
+				forkTrigger: "task",
+			}),
+		});
+		await expireGc();
+		const messages = await reopen("Sub.jsonl");
+		expect(toolResultOf(messages, "a").content).toEqual(texts(placeholder));
+		expect(toolResultOf(messages, "b").content).toEqual(expired(BIG));
+	});
+
+	test.each(["search", "Read"])("keeps the output of another tool named %s", async toolName => {
+		await writeFamily({ "Sub.jsonl": finished(call("a", toolName), result("a", undefined, { toolName })) });
+		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0 });
+		expect(toolResultOf(await readMessages("Sub.jsonl"), "a").content).toEqual(texts(BIG));
 	});
 
 	test("expires a transcript an earlier build wrote", async () => {
