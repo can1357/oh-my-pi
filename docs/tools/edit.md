@@ -182,6 +182,10 @@ or after the previous hunk; unmatched context rejects the entire envelope
 before any writes. Numeric prefixes in old and new lines remain literal text,
 not recovered line-number annotations.
 
+When a hunk misses, the error shows up to three differing lines of the closest
+block, or the line where the hunk matches above the search start. The closest
+block is never edited.
+
 An `*** Update File` followed only by `*** Move to:` renames a UTF-8 file
 without changing its bytes or permissions. An empty update without a move
 still rejects, as do missing sources and occupied destinations.

@@ -343,3 +343,59 @@ async fn delete_then_add_keeps_its_replacement_semantics() {
 		.unwrap();
 	assert_eq!(workspace.read("fixture.txt").as_deref(), Some("replacement\n"));
 }
+
+async fn mismatch(before: &str, body: &str) -> String {
+	let workspace = common::Workspace::new(EditMode::ApplyPatch);
+	workspace.write("fixture.txt", before);
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_raw(&update(body), &writer)
+		.await
+		.unwrap_err()
+		.to_string();
+	assert!(writer.requests.lock().is_empty());
+	error
+}
+
+#[tokio::test]
+async fn a_near_miss_shows_only_the_rows_that_differ() {
+	let mut rows = (1..=100).map(|i| format!("record {i}")).collect::<Vec<_>>();
+	let before = format!("header\n{}\n", rows.join("\n"));
+	rows[90] = "record 9l".to_owned();
+	let one = mismatch(&before, &format!("@@\n-{}\n+replacement", rows.join("\n-"))).await;
+	assert_eq!(
+		one,
+		"Failed to find expected lines in fixture.txt:\nClosest match near line 2:\n  line 92:\n    \
+		 expected: record 9l\n    actual:   record 91"
+	);
+
+	for row in &mut rows[25..35] {
+		row.push_str(" changed");
+	}
+	let many = mismatch(&before, &format!("@@\n-{}\n+replacement", rows.join("\n-"))).await;
+	assert!(many.contains("line 27:") && many.contains("record 28 changed"), "{many}");
+	assert!(!many.contains("record 29") && many.ends_with('…'), "{many}");
+}
+
+#[tokio::test]
+async fn a_long_row_is_shown_around_its_first_difference() {
+	let (prefix, suffix) = ("界".repeat(540), "語".repeat(60));
+	let before = format!("header\n{prefix};{suffix}\n");
+	let error = mismatch(&before, &format!("@@\n-{prefix}.{suffix}\n+replacement")).await;
+	assert!(error.contains("界.語") && error.contains("界;語"), "{error}");
+	assert!(error.chars().count() < 350, "{error}");
+}
+
+#[tokio::test]
+async fn a_hunk_that_matches_above_the_search_start_is_not_called_a_near_miss() {
+	let before = "header\nfirst item\nsecond item\nfirst items\n";
+	let error = mismatch(before, "@@\n-second item\n+second\n@@\n-first item\n+first").await;
+	assert!(error.contains("They match at line 2") && error.contains("(line 4)"), "{error}");
+	assert!(!error.contains("first items"), "{error}");
+}
+
+#[tokio::test]
+async fn an_unrelated_file_keeps_the_expected_rows_in_the_error() {
+	let error = mismatch("unrelated\n", "@@\n-const limit = 1200;\n+const limit = 800;").await;
+	assert_eq!(error, "Failed to find expected lines in fixture.txt:\nconst limit = 1200;");
+}
