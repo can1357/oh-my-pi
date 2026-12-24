@@ -477,6 +477,57 @@ type OpenAICompletionsAssistantMessageParam = ChatCompletionAssistantMessagePara
 		thinking_blocks?: LiteLLMThinkingBlock[];
 	};
 
+/** Identity of a signed or encrypted thinking entry across requests; undefined for unsigned entries. */
+function thinkingReplayKey(entry: unknown): string | undefined {
+	if (!isRecord(entry)) return undefined;
+	if (typeof entry.signature === "string" && entry.signature.length > 0) return `thinking:${entry.signature}`;
+	if (typeof entry.data === "string" && entry.data.length > 0) return `redacted:${entry.data}`;
+	return undefined;
+}
+
+/** Replay keys of the signed thinking an assistant wire message carries. */
+function assistantThinkingReplayKeys(message: OpenAICompletionsAssistantMessageParam): string[] {
+	const keys: string[] = [];
+	for (const entries of [message.reasoning_details, message.thinking_blocks]) {
+		for (const entry of entries ?? []) {
+			const key = thinkingReplayKey(entry);
+			if (key !== undefined) keys.push(key);
+		}
+	}
+	return keys;
+}
+
+/** The entries not in `dropped`, as a new list; undefined when none remain. */
+function withoutDroppedEntries<T>(entries: readonly T[], dropped: ReadonlySet<string>): T[] | undefined {
+	const kept = entries.filter(entry => {
+		const key = thinkingReplayKey(entry);
+		return key === undefined || !dropped.has(key);
+	});
+	return kept.length > 0 ? kept : undefined;
+}
+
+/**
+ * Removes thinking entries whose key is in `dropped`. `messages` must be fresh
+ * from {@link convertMessages}: its assistant messages are updated in place,
+ * while the entry lists are replaced so stored entries stay untouched.
+ */
+function stripDroppedThinking(messages: ChatCompletionMessageParam[], dropped: ReadonlySet<string>): void {
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		const assistantMsg = message as OpenAICompletionsAssistantMessageParam;
+		if (assistantMsg.reasoning_details) {
+			const kept = withoutDroppedEntries(assistantMsg.reasoning_details, dropped);
+			if (kept) assistantMsg.reasoning_details = kept;
+			else delete assistantMsg.reasoning_details;
+		}
+		if (assistantMsg.thinking_blocks) {
+			const kept = withoutDroppedEntries(assistantMsg.thinking_blocks, dropped);
+			if (kept) assistantMsg.thinking_blocks = kept;
+			else delete assistantMsg.thinking_blocks;
+		}
+	}
+}
+
 type OpenAICompletionsToolMessageParam = ChatCompletionToolMessageParam & {
 	name?: string;
 };
@@ -852,7 +903,14 @@ const OPENAI_COMPLETIONS_PROVIDER_SESSION_STATE_PREFIX = "openai-completions:";
 
 type OpenAICompletionsProviderSessionState = ProviderSessionState &
 	OpenAIStrictToolsState &
-	OpenAIReasoningEffortFallbackState;
+	OpenAIReasoningEffortFallbackState & {
+		/**
+		 * Replay keys of signed thinking a prefix-binding rejection made us strip, per routing session: later
+		 * requests omit it up front. Side requests share this state but replay the main transcript after
+		 * another prefix, so what they strip can still be valid on the main session.
+		 */
+		prefixDroppedThinkingBlocks: Map<string, Set<string>>;
+	};
 
 function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProviderSessionState {
 	const strictToolsState = createOpenAIStrictToolsState();
@@ -860,9 +918,14 @@ function createOpenAICompletionsProviderSessionState(): OpenAICompletionsProvide
 	const state: OpenAICompletionsProviderSessionState = {
 		...strictToolsState,
 		...reasoningEffortFallbackState,
+		prefixDroppedThinkingBlocks: new Map(),
+		releaseSession: sessionId => {
+			state.prefixDroppedThinkingBlocks.delete(sessionId);
+		},
 		close: () => {
 			clearOpenAIStrictToolsState(state);
 			clearOpenAIReasoningEffortFallbackState(state);
+			state.prefixDroppedThinkingBlocks.clear();
 		},
 	};
 	return state;
@@ -1022,9 +1085,19 @@ const streamOpenAICompletionsOnce = (
 			const completionsUrl = query
 				? `${trimmedBaseUrl}/chat/completions?${new URLSearchParams(query)}`
 				: `${trimmedBaseUrl}/chat/completions`;
-			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
+			const droppedThinkingScope = options?.sessionId ?? "";
+			const droppedThinkingBlocks =
+				providerSessionState?.prefixDroppedThinkingBlocks.get(droppedThinkingScope) ?? new Set<string>();
+			let prefixBindingRetryAttempted = false;
+			const sendCompletionsRequest = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
-				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
+				const builtParams = buildParams(
+					model,
+					context,
+					options,
+					effectiveToolStrictModeOverride,
+					droppedThinkingBlocks,
+				);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
 				encryptedReasoningTrace = builtParams.encryptedReasoningTrace;
@@ -1104,6 +1177,40 @@ const streamOpenAICompletionsOnce = (
 					// Headers arrived (or the request failed); from here the
 					// first-event deadline is enforced by `iterateWithIdleTimeout`.
 					clearTimeout(requestTimeout);
+				}
+			};
+			// Wraps every send, so the reasoning-effort and strict-tools fallbacks below recover too.
+			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
+				try {
+					return await sendCompletionsRequest(toolStrictModeOverride);
+				} catch (error) {
+					if (
+						prefixBindingRetryAttempted ||
+						requestSignal.aborted ||
+						options?.anthropicPrefixMismatchBehavior === "error" ||
+						!AIError.isThinkingPrefixBindingError(error instanceof Error ? error.message : String(error))
+					) {
+						throw error;
+					}
+					// Strip all signed thinking: the error's message index counts the gateway's
+					// translated messages, and removing one block invalidates every later one.
+					const keys = (activeRequestParams?.messages ?? []).flatMap(message =>
+						message.role === "assistant" ? assistantThinkingReplayKeys(message) : [],
+					);
+					if (keys.length === 0) throw error;
+					prefixBindingRetryAttempted = true;
+					const droppedBefore = droppedThinkingBlocks.size;
+					for (const key of keys) droppedThinkingBlocks.add(key);
+					providerSessionState?.prefixDroppedThinkingBlocks.set(droppedThinkingScope, droppedThinkingBlocks);
+					if (providerSessionState && droppedThinkingBlocks.size > droppedBefore) {
+						reportProviderLatch(options, model, "thinking-prefix-drop");
+					}
+					logger.warn("openai-completions: thinking prefix changed, stripping bound thinking and retrying", {
+						provider: model.provider,
+						model: model.id,
+						baseUrl,
+					});
+					return await sendCompletionsRequest(toolStrictModeOverride);
 				}
 			};
 			// Cache-read details can arrive on the `fireworks-cached-prompt-tokens`
@@ -2339,6 +2446,7 @@ function buildParams(
 	context: Context,
 	options: OpenAICompletionsOptions | undefined,
 	toolStrictModeOverride?: ToolStrictModeOverride,
+	droppedThinkingBlocks?: ReadonlySet<string>,
 ): {
 	params: OpenAICompletionsParams;
 	toolStrictMode: AppliedToolStrictMode;
@@ -2508,6 +2616,7 @@ function buildParams(
 				.map(tool => tool.function)
 		: [];
 	const messages = convertMessages(model, context, compat, emittedTools);
+	if (droppedThinkingBlocks?.size) stripDroppedThinking(messages, droppedThinkingBlocks);
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
