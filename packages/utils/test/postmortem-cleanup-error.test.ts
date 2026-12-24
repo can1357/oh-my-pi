@@ -160,6 +160,30 @@ describe("postmortem expected cleanup errors", () => {
 		for (const text of absent) expect(result.stderr).not.toContain(text);
 	});
 
+	it("names the log file that holds the fatal record when a rotation was due behind a background write", async () => {
+		const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
+		try {
+			const result = await runProbe(`import { logger } from "${postmortemModuleUrl}";
+				for (const stream of [process.stdin, process.stdout, process.stderr]) {
+					Object.defineProperty(stream, "isTTY", { value: true });
+				}
+				logger.setTransports({ console: false, file: ${JSON.stringify(logs)} });
+				logger.setBackgroundWrites(true);
+				queueMicrotask(() => {
+					// Fills the log past its 10 MiB limit, so the next record belongs to the next file.
+					logger.warn("x".repeat(10 * 1024 * 1024));
+					throw new Error("fatal behind a rotation");
+				});
+				await Promise.withResolvers<void>().promise;`);
+			expect(result.exitCode).toBe(1);
+			const file = /^Details: (.+)$/m.exec(result.stderr)?.[1];
+			expect(file, result.stderr).toBeDefined();
+			expect((await Bun.file(file!).text()).includes("fatal behind a rotation"), file).toBe(true);
+		} finally {
+			await rm(logs, { recursive: true, force: true });
+		}
+	});
+
 	it("prints recovery commands for a session that fatal cleanup saved, after the async handoff", async () => {
 		const result = await runProbe(`${SAVED_HINT}
 			postmortem.register("session", async () => {

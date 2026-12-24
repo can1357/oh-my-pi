@@ -724,6 +724,8 @@ async function exitAfterFatal(
 	// Persist the cause even when teardown hangs. Terminal output, unlike the log,
 	// must wait for an asynchronous owner to close its surface and restore echo.
 	logger.error(logMessage, { err });
+	// Behind a background log write the record is only queued, and its file not yet chosen.
+	logger.flush();
 	// Capture the actual file that received the stack (including a rotation suffix).
 	// A pipe or redirected stderr retains the detailed report for its consumer.
 	const interactive =
