@@ -4,7 +4,10 @@
 
 ### Changed
 
-- The running-work counter, status line and waiting line now all show an agent icon and a job icon, each with its count: an agent no longer counts as a job too, and the unlabelled figure beside the job count is gone ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- The waiting line and the Background jobs heading show agent and job counts with icons; the waiting line no longer lists job ids ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- The status line says `3 agents` or `6 jobs` when a theme blanks the icon, instead of a bare number ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- A job that runs an agent counts only as that agent ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+- The unlabelled widget figure beside the job count is gone ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 - Stopping a running job in Background jobs (`x` or the tab's ×) now asks first, with Keep running preselected ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
