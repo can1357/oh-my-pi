@@ -34,6 +34,7 @@ import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
@@ -1958,6 +1959,9 @@ describe("TTSR gate rules", () => {
 			const calls: [AgentTool, Record<string, unknown>][] = [
 				[new GrepTool(session) as unknown as AgentTool, { pattern: "x", path: "src/a.ts:1-2;README.md" }],
 				[new AstGrepTool(session) as unknown as AgentTool, { pat: "x", path: "src/a.ts;README.md" }],
+				[new GlobTool(session) as unknown as AgentTool, { path: "README.md;src/*.ts" }],
+				[new GlobTool(session) as unknown as AgentTool, { path: ".", pattern: "src/*.ts" }],
+				[new GlobTool(session) as unknown as AgentTool, { path: "docs;src", pattern: "*.md;*.ts" }],
 				[
 					new AstEditTool(session) as unknown as AgentTool,
 					{ ops: [{ pat: "x", out: "y" }], paths: ["src/a.ts;README.md"] },

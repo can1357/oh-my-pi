@@ -1947,6 +1947,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 	}
 
+	waitsFor(args: unknown) {
+		return (args as Partial<BashToolInput>).pty === true ? everyCall : OBSERVED_BY.exec;
+	}
+
 	async execute(
 		toolCallId: string,
 		input: BashToolInput,
@@ -1997,7 +2001,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
-		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
+		const earlier = earlierCalls(ctx, signal, this.waitsFor({ pty }));
 		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working

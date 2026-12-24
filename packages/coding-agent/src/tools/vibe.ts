@@ -2,6 +2,7 @@
  * Vibe mode tools: the director's non-read surface over {@link VibeSessionRegistry}. Spawns and sends return
  * immediately; turn results self-deliver through the async job manager.
  */
+import { assertNamesFiles } from "./opened-paths";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -255,11 +256,12 @@ export class VibeListTool implements AgentTool<typeof vibeListSchema, VibeToolDe
 
 /** Creates the ephemeral tools installed while `/vibe` mode is active. */
 export function createVibeTools(session: ToolSession): Tool[] {
-	return [
+	const tools: Tool[] = [
 		new VibeSpawnTool(session),
 		new VibeSendTool(session),
 		new VibeWaitTool(session),
 		new VibeKillTool(session),
 		new VibeListTool(session),
 	];
+	return tools.map(assertNamesFiles);
 }

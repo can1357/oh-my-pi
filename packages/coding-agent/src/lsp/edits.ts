@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
+import type { ChangedFile } from "../tools/earlier-calls";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
@@ -300,6 +301,21 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 	}
 
 	return ops;
+}
+
+/** The files `edit` changes, creates, moves or deletes, with the text it writes to each. */
+export function workspaceEditFiles(edit: WorkspaceEdit): ChangedFile[] {
+	const files = Object.entries(edit.changes ?? {}).map(([uri, edits]) => changedFile(uri, edits));
+	for (const change of edit.documentChanges ?? []) {
+		if (!("kind" in change)) files.push(changedFile(change.textDocument.uri, change.edits));
+		else if (change.kind === "rename") files.push(changedFile(change.oldUri), changedFile(change.newUri));
+		else files.push(changedFile(change.uri));
+	}
+	return files;
+}
+
+function changedFile(uri: string, edits?: readonly { newText?: string }[]): ChangedFile {
+	return { path: uriToFile(uri), text: edits?.map(({ newText = "" }) => newText) };
 }
 
 /** One filesystem mutation actually performed by {@link applyWorkspaceEdit}. */

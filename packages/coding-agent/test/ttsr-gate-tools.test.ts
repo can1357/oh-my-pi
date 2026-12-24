@@ -1,0 +1,400 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentTool, AgentToolContext, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
+import { shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { configCache } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import type { WorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
+import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { GatedCall } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
+import { BUILTIN_TOOLS, createTools, HIDDEN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
+import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
+import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { DebugTool } from "@oh-my-pi/pi-coding-agent/tools/debug";
+import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { createVibeTools } from "@oh-my-pi/pi-coding-agent/tools/vibe";
+import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
+import { ManageSkillTool } from "@oh-my-pi/pi-coding-agent/tools/manage-skill";
+import { SecurityScanTool } from "@oh-my-pi/pi-coding-agent/tools/security-scan";
+import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import type { FakeLspOptions } from "./fixtures/fake-lsp-server";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { judgedRule, setup } from "./helpers/ttsr-judged-rules";
+import { toolSession } from "./helpers/ucodingagen7";
+
+const EXT = ".gated";
+const SECRET = `src/secret/a${EXT}`;
+const OPEN = `src/open/a${EXT}`;
+
+let cwd: string;
+let agentDir: string;
+
+beforeEach(async () => {
+	cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-tools-")));
+	agentDir = getAgentDir();
+	setAgentDir(path.join(cwd, "agent"));
+	await Bun.write(path.join(cwd, SECRET), "target()\n");
+	await Bun.write(path.join(cwd, OPEN), "target()\n");
+});
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await shutdownAll();
+	configCache.delete(cwd);
+	setAgentDir(agentDir);
+	await fs.rm(cwd, { recursive: true, force: true });
+});
+
+const session = () => toolSession(cwd, { settings: Settings.isolated() });
+const lsp = () => new LspTool(session()) as unknown as AgentTool;
+
+/** Has a rule without a judge, which blocks whatever it covers, gate calls below `src/secret`. */
+const guardSecret = (fields: Partial<Rule> = {}) => {
+	const rule = judgedRule("guarded", {
+		gate: "before",
+		question: "Is this file guarded?",
+		scope: ["tool"],
+		onJudgeError: "block",
+		globs: ["src/secret/**"],
+		...fields,
+	});
+	return setup([rule], undefined, Settings.isolated(), [], cwd).coordinator;
+};
+const refuses = async (tool: AgentTool, args: Record<string, unknown>, fields?: Partial<Rule>) =>
+	(await guardSecret(fields).gateToolCall({ tool, args, toolCallId: "call-1" })).refusal !== undefined;
+
+describe("a gate on the files a built-in tool names", () => {
+	/** `args` name a file the gate covers, `other` one it does not. */
+	const calls: Record<
+		string,
+		{ tool: () => AgentTool; args: Record<string, unknown>; other: Record<string, unknown>; globs?: string[] }
+	> = {
+		"lsp file": {
+			tool: lsp,
+			args: { action: "code_actions", file: SECRET, apply: true },
+			other: { action: "code_actions", file: OPEN, apply: true },
+		},
+		"lsp file glob": {
+			tool: lsp,
+			args: { action: "diagnostics", file: "src/secret/*.ts" },
+			other: { action: "diagnostics", file: "*" },
+		},
+		"lsp rename_file source": {
+			tool: lsp,
+			args: { action: "rename_file", file: SECRET, new_name: "src/moved.ts" },
+			other: { action: "rename_file", file: OPEN, new_name: "src/moved.ts" },
+		},
+		"lsp rename_file destination": {
+			tool: lsp,
+			args: { action: "rename_file", file: OPEN, new_name: "src/secret/b.ts" },
+			other: { action: "rename_file", file: OPEN, new_name: "secret" },
+		},
+		"lsp rename_file bare destination": {
+			tool: lsp,
+			args: { action: "rename_file", file: "src/secret.ts", new_name: "b.ts" },
+			other: { action: "rename_file", file: "src/secret.ts", new_name: "c.ts" },
+			globs: ["src/b.ts"],
+		},
+		"lsp request payload": {
+			tool: lsp,
+			args: { action: "request", query: "x", payload: '{"uri":"file:\\/\\/CWD/src/secret/a.ts"}' },
+			other: { action: "request", query: "x", payload: '{"uri":"file:\\/\\/CWD/src/open/a.ts"}' },
+		},
+		"debug breakpoint": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: { action: "set_breakpoint", file: SECRET, line: 1 },
+			other: { action: "set_breakpoint", file: OPEN, line: 1 },
+		},
+		"debug program": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: { action: "launch", program: "secret/a", cwd: "src" },
+			other: { action: "launch", program: "src/secret/a", cwd: "src" },
+		},
+		security_scan: {
+			tool: () => new SecurityScanTool(session()) as unknown as AgentTool,
+			args: { action: "preflight", output_root: "src/secret/out" },
+			other: { action: "preflight", include_paths: ["src/open"], exclude_paths: ["src/secret/a"] },
+		},
+		manage_skill: {
+			tool: () => new ManageSkillTool(session()) as unknown as AgentTool,
+			args: { action: "delete", name: " Guarded " },
+			other: { action: "delete", name: "../guarded" },
+			globs: ["**/managed-skills/guarded/SKILL.md"],
+		},
+		learn: {
+			tool: () => new LearnTool(session()) as unknown as AgentTool,
+			args: { memory: "x", skill: { action: "create", name: "guarded", description: "d", body: "b" } },
+			other: { memory: "x", skill: null },
+			globs: ["**/managed-skills/guarded/SKILL.md"],
+		},
+	};
+
+	it.each(Object.keys(calls))("[gate-120] covers the call of %s on a guarded file only", async row => {
+		const { tool, args, other, globs = ["src/secret/**"] } = calls[row];
+		const here = (value: Record<string, unknown>) => JSON.parse(JSON.stringify(value).replaceAll("CWD", cwd));
+		expect(await refuses(tool(), here(args), { globs })).toBe(true);
+		expect(await refuses(tool(), here(other), { globs })).toBe(false);
+	});
+
+	it("[gate-121] covers a glob below a linked directory as the directory it leads to", async () => {
+		await fs.symlink(path.join(cwd, "src/secret"), path.join(cwd, "link"));
+		await fs.symlink(path.join(cwd, "src/open"), path.join(cwd, "free"));
+		const tools: [AgentTool, (target: string) => Record<string, unknown>][] = [
+			[new GrepTool(session()) as unknown as AgentTool, target => ({ pattern: "x", path: target })],
+			[new AstGrepTool(session()) as unknown as AgentTool, target => ({ pat: "x", path: target })],
+			[new GlobTool(session()) as unknown as AgentTool, target => ({ path: target })],
+			[
+				new AstEditTool(session()) as unknown as AgentTool,
+				target => ({ ops: [{ pat: "x", out: "y" }], paths: [target] }),
+			],
+			[lsp(), target => ({ action: "diagnostics", file: target })],
+		];
+		for (const [tool, args] of tools) {
+			for (const target of ["link/*.ts", "link/**/*.ts", "link/missing.ts", "src/../link/*.ts"]) {
+				expect([tool.name, target, await refuses(tool, args(target))]).toEqual([tool.name, target, true]);
+			}
+			expect([tool.name, await refuses(tool, args("free/*.ts"))]).toEqual([tool.name, false]);
+		}
+	});
+
+	it("[gate-122] does not rule out a file an lsp call moves by its text", async () => {
+		const fields = { condition: ["SECRET_TEXT"] };
+		expect(await refuses(lsp(), { action: "rename_file", file: SECRET, new_name: "src/moved.ts" }, fields)).toBe(
+			true,
+		);
+		expect(await refuses(lsp(), { action: "hover", file: SECRET }, fields)).toBe(false);
+	});
+
+	it.each(["lsp", "debug"])("[gate-123] judges a call of %s after the earlier calls it waits for", async name => {
+		const tool = name === "lsp" ? lsp() : (new DebugTool(session()) as unknown as AgentTool);
+		const bash = { name: "bash", effect: "exec" } as unknown as EarlierToolCall;
+		const link = path.join(cwd, "link");
+		const earlier = (matches: (call: EarlierToolCall) => boolean) =>
+			matches(bash) ? fs.symlink(path.join(cwd, "src/secret"), link) : undefined;
+		const args = { action: "set_breakpoint", file: `link/a${EXT}`, line: 1 };
+		const { refusal } = await guardSecret().gateToolCall({ tool, args, toolCallId: "call-1", earlier });
+		expect(refusal).toContain("guarded guidance");
+	});
+});
+
+it.each([
+	["openedPaths", "does not say which files its calls name"],
+	["matcherSections", undefined],
+])("[gate-124] checks at registration that a built-in tool has %s", async (hook, problem) => {
+	const naming = Object.getOwnPropertyDescriptor(LspTool.prototype, hook);
+	Object.defineProperty(LspTool.prototype, hook, { ...naming, configurable: true, value: undefined });
+	try {
+		const made = createTools({ ...session(), enableLsp: true, restrictToolNames: true }, ["lsp"]).then(
+			tools => tools.map(tool => tool.name).join(),
+			(error: Error) => error.message,
+		);
+		expect(await made).toContain(problem ?? "lsp");
+	} finally {
+		if (naming) Object.defineProperty(LspTool.prototype, hook, naming);
+		else Reflect.deleteProperty(LspTool.prototype, hook);
+	}
+});
+
+it.each([
+	["bash", () => new BashTool(session()) as unknown as AgentTool, { command: "rm a" }],
+	["eval", () => new EvalTool(session()) as unknown as AgentTool, { language: "js", code: "rm a" }],
+])("[gate-131] judges the text of a %s call after the earlier calls it waits for", async (_name, tool, args) => {
+	const write = { name: "write", effect: "write" } as unknown as EarlierToolCall;
+	const written = Promise.withResolvers<void>();
+	const order: string[] = [];
+	const verdict = guardSecret({ globs: undefined, condition: ["rm a"] })
+		.gateToolCall({
+			tool: tool(),
+			args,
+			toolCallId: "call-1",
+			earlier: matches => (matches(write) ? written.promise : undefined),
+		})
+		.then(({ refusal }) => order.push(refusal === undefined ? "passed" : "refused"));
+	await Bun.sleep(5);
+	order.push("written");
+	written.resolve();
+	await verdict;
+	expect(order).toEqual(["written", "refused"]);
+});
+
+describe("in a session", () => {
+	/** A tool from outside OMP that takes a file and declares nothing. */
+	const outside = (name: string, extra: Partial<CustomTool> = {}) =>
+		({
+			name,
+			label: name,
+			description: name,
+			parameters: { type: "object", properties: { file: { type: "string" }, path: { type: "string" } } },
+			execute: async () => ({ content: [] }),
+			...extra,
+		}) as CustomTool;
+
+	it("[gate-132] accepts custom, MCP, RPC and extension tools that do not declare their files", async () => {
+		await using kit = new LeanSessionKit("ttsr-gate-tools-");
+		const mcp = outside("mcp__test__open", { mcpServerName: "test", mcpToolName: "open" });
+		const live = await kit.start({
+			toolNames: ["read", "lsp"],
+			enableLsp: true,
+			// `lsp` and `custom_open` come from a custom tool, `ext_open` and `read` from an extension.
+			customTools: [mcp, outside("custom_open"), outside("lsp")],
+			extensions: [
+				pi => {
+					for (const name of ["ext_open", "read"]) pi.registerTool(outside(name) as never);
+				},
+			],
+		});
+		await live.refreshRpcHostTools([outside("rpc_open") as unknown as AgentTool]);
+		for (const name of ["read", "lsp", "custom_open", "ext_open", "rpc_open", mcp.name]) {
+			const tool = live.getToolByName(name);
+			expect([name, tool !== undefined, live.hasBuiltInTool(name)]).toEqual([name, true, false]);
+			// Their files are still read from arguments named like `path`.
+			expect([name, await refuses(tool!, { path: SECRET })]).toEqual([name, true]);
+		}
+	});
+
+	it("[gate-133] covers the files generate_image reads and tts writes", async () => {
+		await using kit = new LeanSessionKit("ttsr-gate-tools-");
+		const settings = Settings.isolated({ "generate_image.enabled": true, "speechgen.enabled": true });
+		const live = await kit.start({ cwd, settings });
+		const image = live.getToolByName("generate_image")!;
+		const tts = live.getToolByName("tts")!;
+		expect(await refuses(image, { subject: "x", input: [{ data: "" }, { path: "src/secret/a.png" }] })).toBe(true);
+		expect(await refuses(image, { subject: "x", input: [{ path: "src/open/a.png" }] })).toBe(false);
+		expect(await refuses(image, { subject: "x" })).toBe(false);
+		expect(await refuses(tts, { text: "x", output_path: "src/secret/a.mp3" })).toBe(true);
+		expect(await refuses(tts, { text: "x", output_path: "src/open/a.mp3" })).toBe(false);
+	});
+});
+
+it("[gate-130] finds no undeclared file argument in the schema of a built-in tool", async () => {
+	const undeclared: string[] = [];
+	const made = Object.values({ ...BUILTIN_TOOLS, ...HIDDEN_TOOLS }).map(create => create(session()));
+	for (const tool of [...(await Promise.all(made)), ...createVibeTools(session())]) {
+		if (!tool || tool.matcherPaths || "openedPaths" in tool) continue;
+		const { properties = {} } = toolWireSchema(tool) as { properties?: Record<string, unknown> };
+		for (const key of Object.keys(properties)) {
+			if (/path|file|dir|cwd|root/i.test(key)) undeclared.push(`${tool.name}.${key}`);
+		}
+	}
+	// The directory a command runs in, and files of the remote repository, matched as they are written.
+	expect(undeclared.filter(name => !["bash.cwd", "github.path", "gitlab.path"].includes(name))).toEqual([]);
+});
+
+describe("a gate on the files a language server changes", () => {
+	const edit = (...files: string[]): WorkspaceEdit => ({
+		changes: Object.fromEntries(
+			files.map(file => [
+				fileToUri(path.join(cwd, file)),
+				[{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } }, newText: "renamed" }],
+			]),
+		),
+	});
+
+	/** Runs `args` through the session's wrapper, against a server that answers `responses`. */
+	const run = async (
+		args: Record<string, unknown>,
+		responses: FakeLspOptions["responses"],
+		fields?: Partial<Rule>,
+	) => {
+		const server = {
+			command: process.execPath,
+			args: ["run", path.join(import.meta.dir, "fixtures/fake-lsp-server.ts")],
+			fileTypes: [EXT],
+			rootMarkers: ["lsp.json"],
+			isLinter: true,
+			initOptions: { capabilities: { renameProvider: true, codeActionProvider: true }, responses },
+		};
+		await Bun.write(path.join(cwd, "lsp.json"), JSON.stringify({ servers: { fake: server } }));
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			cwd,
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		const coordinator = guardSecret(fields);
+		const wrapped = new ExtensionToolWrapper(lsp(), runner) as ExtensionToolWrapper<any>;
+		const context = {
+			settings,
+			toolGuard: {
+				check: async (call: GatedCall, signal?: AbortSignal) =>
+					(await coordinator.gateToolCall(call, signal)).refusal,
+			},
+		} as unknown as AgentToolContext;
+		return wrapped.execute("call-1", args, undefined, undefined, context).then(
+			({ content }) => (content[0]?.type === "text" ? content[0].text : ""),
+			(error: Error) => error.message,
+		);
+	};
+	const textOf = (file: string) => Bun.file(path.join(cwd, file)).text();
+
+	const rename = { action: "rename", file: OPEN, line: 1, symbol: "target", new_name: "renamed" };
+	const cases: Record<string, [Record<string, unknown>, (changed: WorkspaceEdit) => FakeLspOptions["responses"]]> = {
+		rename: [rename, changed => ({ "textDocument/rename": changed })],
+		"code action": [
+			{ action: "code_actions", file: OPEN, line: 1, apply: true, query: "Fix" },
+			changed => ({ "textDocument/codeAction": [{ title: "Fix", edit: changed }] }),
+		],
+		"rename_file with references": [
+			{ action: "rename_file", file: OPEN, new_name: `b${EXT}` },
+			changed => ({ "workspace/willRenameFiles": changed }),
+		],
+	};
+
+	it.each(Object.keys(cases))("[gate-125] refuses a %s that changes a guarded file, before any write", async row => {
+		const [args, responses] = cases[row];
+		expect(await run(args, responses(edit(OPEN, SECRET)))).toContain("guarded guidance");
+		expect(await textOf(OPEN)).toBe("target()\n");
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it.each(Object.keys(cases))("[gate-126] runs a %s that changes other files only", async row => {
+		const [args, responses] = cases[row];
+		const output = await run(args, responses(edit(OPEN)));
+		expect(output).not.toContain("guarded guidance");
+		const moved = args.action === "rename_file" ? `src/open/b${EXT}` : OPEN;
+		expect(await textOf(moved)).toBe("renamed()\n");
+	});
+
+	it("[gate-127] refuses an edit the server sends back while a request runs", async () => {
+		// The payload names the file too: only the check of the edit itself is tested here.
+		vi.spyOn(LspTool.prototype, "openedPaths").mockReturnValue(undefined);
+		const applyEdit = (file: string) => ({
+			action: "request",
+			file: OPEN,
+			query: "test/serverRequest",
+			payload: JSON.stringify({ method: "workspace/applyEdit", params: { edit: edit(file) } }),
+		});
+		expect(await run(applyEdit(SECRET), {})).toContain("guarded guidance");
+		expect(await textOf(SECRET)).toBe("target()\n");
+		expect(await run(applyEdit(OPEN), {})).not.toContain("guarded guidance");
+		expect(await textOf(OPEN)).toBe("renamed()\n");
+	});
+
+	it("[gate-128] covers a directory move by the guarded files in it", async () => {
+		expect(await run({ action: "rename_file", file: "src", new_name: "lib" }, {})).toContain("guarded guidance");
+		expect(await textOf(SECRET)).toBe("target()\n");
+	});
+
+	it("[gate-129] does not rule out a file the server changes by the text it writes", async () => {
+		const [args, responses] = cases.rename;
+		const fields = { globs: ["src/open/**"], scope: ["tool:lsp"], condition: ["renamed\\(never"] };
+		// The text an edit removes is not known, so the rule cannot be ruled out.
+		expect(await run({ ...args, new_name: "x" }, responses(edit(OPEN)), fields)).toContain("guarded guidance");
+	});
+});

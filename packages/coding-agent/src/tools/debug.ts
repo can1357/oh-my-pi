@@ -37,6 +37,7 @@ import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import type { OutputMeta } from "./output-meta-format";
+import { openedPaths } from "./opened-paths";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
@@ -594,6 +595,18 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		return cfgDebugEnabled.get(session.settings) ? new DebugTool(session) : null;
 	}
 
+	/** The source file of a breakpoint and the program, which is found from the call's own `cwd`. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { program, file, cwd } = args as Partial<DebugParams>;
+		const names = typeof file === "string" ? [file] : [];
+		if (typeof program === "string") {
+			names.push(cwd ? resolveToCwd(program, resolveToCwd(cwd, this.session.cwd)) : program);
+		}
+		return openedPaths(names, this.session);
+	}
+
+	readonly waitsFor = () => everyCall;
+
 	async execute(
 		_toolCallId: string,
 		params: DebugParams,
@@ -602,7 +615,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<DebugExecutionDetails>> {
 		// One debugger session drives a live program the batch's earlier calls may have rebuilt or changed.
-		const earlier = earlierCalls(context, signal, everyCall);
+		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
 		// Keep adapter config and transport off the startup graph while leaving
 		// the wrapper, schema, and approval available to the tool registry.

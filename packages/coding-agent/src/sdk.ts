@@ -422,13 +422,14 @@ import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
 import { isIrcEnabled } from "./irc/messaging";
-import { imageGenTool } from "./tools/image-gen";
+import { imageGenFiles, imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
 import { isFilesystemSourcePath } from "./tools/path-utils";
 import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
-import { ttsTool } from "./tools/tts";
+import { ttsFiles, ttsTool } from "./tools/tts";
+import { assertNamesFiles, openedPaths } from "./tools/opened-paths";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus, emitSubagentFrame } from "./utils/event-bus";
@@ -4637,7 +4638,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					extensionRunner,
 				);
 				if (!adapted) continue;
-				const entry = new ExtensionToolWrapper(wrapToolWithMetaNotice(adapted), extensionRunner) as Tool;
+				const files = tool.name === ttsTool.name ? ttsFiles : imageGenFiles;
+				const native = Object.assign(adapted, {
+					openedPaths: (args: unknown) => openedPaths(files(args), toolSession),
+					waitsFor: () => undefined,
+				});
+				const entry = new ExtensionToolWrapper(
+					wrapToolWithMetaNotice(assertNamesFiles(native)),
+					extensionRunner,
+				) as Tool;
 				toolRegistry.set(tool.name, entry);
 				settingsGatedCustomEntries.set(tool.name, entry);
 				added.push(entry);

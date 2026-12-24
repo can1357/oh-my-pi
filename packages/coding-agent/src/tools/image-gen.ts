@@ -55,6 +55,12 @@ export const imageGenSchema = type({
 });
 export type ImageGenParams = typeof imageGenSchema.infer;
 
+/** The files a call reads. */
+export function imageGenFiles(args: unknown): string[] {
+	const { input = [] } = args as Partial<ImageGenParams>;
+	return input.flatMap(({ path }) => path ?? []);
+}
+
 interface ImageGenToolDetails {
 	provider: string;
 	model: string;

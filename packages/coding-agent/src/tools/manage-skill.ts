@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
+	managedSkillFile,
 	deleteManagedSkill,
 	getManagedSkillsDir,
 	sanitizeSkillName,
@@ -41,6 +42,14 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	readonly summary = "Create, update, or delete an isolated managed skill";
 
 	constructor(private readonly session: ToolSession) {}
+
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { name } = args as Partial<ManageSkillParams>;
+		const file = typeof name === "string" ? managedSkillFile(name) : undefined;
+		return file ? [file] : undefined;
+	}
+
+	readonly waitsFor = () => undefined;
 
 	static createIf(session: ToolSession): ManageSkillTool | null {
 		if (!cfgAutolearnEnabled.get(session.settings)) return null;

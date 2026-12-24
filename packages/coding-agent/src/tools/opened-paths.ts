@@ -2,13 +2,14 @@
  * The files a path argument can open, for rules that match a call by its files. The tools themselves decide with the
  * async splitters of `path-utils`, on the files that exist when they run.
  */
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { splitPathAndSel } from "@oh-my-pi/pi-utils";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { resolveEquivalentPath, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
 import { splitTopLevelDelimitedPath } from "../utils/render-utils";
 import type { ToolSession } from ".";
 import { recoverConflictUriPrefix } from "./conflict-detect";
+import { findsTargets, waitsForCalls } from "./earlier-calls";
 import { expandPath, normalizePathLikeInput, probeLiteralPathExistsSync, resolveReadPathSync } from "./path-utils";
 
 const URL_RE = /^@?[a-z][a-z0-9+.-]*:\/\//i;
@@ -51,14 +52,17 @@ function existsLiterally(target: string, cwd: string): boolean {
 	}
 }
 
-/** The existing file `name` leads to, links followed, relative to the working directory when it is below it. */
-function linkedFile(name: string, cwd: string): string | undefined {
+/**
+ * The file `name` leads to, links followed, relative to the working directory when it is below it. A missing file and a
+ * glob are followed as far as their directories exist.
+ */
+function linkedFile(name: string, cwd: string, cache: Map<string, string>): string | undefined {
 	try {
-		const real = fs.realpathSync(resolveReadPathSync(name, cwd));
-		const below = path.relative(fs.realpathSync(cwd), real);
+		const real = resolveEquivalentPath(resolveReadPathSync(name, cwd), { throughMissing: true, cache });
+		const below = path.relative(resolveEquivalentPath(cwd, { throughMissing: true, cache }), real);
 		return below === ".." || below.startsWith(`..${path.sep}`) || path.isAbsolute(below) ? real : below || undefined;
 	} catch {
-		// No such file.
+		// A name no file can have.
 		return undefined;
 	}
 }
@@ -131,9 +135,36 @@ export function openedPaths(entries: readonly string[], session: ToolSession): s
 		if (internal || (queried !== undefined && existsLiterally(splitPathAndSel(queried).path, cwd))) continue;
 		for (const separator of LOCAL_LIST_SEPARATORS) pending.push(...splitTopLevelDelimitedPath(target, separator));
 	}
+	const links = new Map<string, string>();
 	for (const name of local) {
-		const file = linkedFile(name, cwd);
+		const file = linkedFile(name, cwd, links);
 		if (file !== undefined) names.add(file);
 	}
 	return names.size > 0 ? Array.from(names) : undefined;
+}
+
+/**
+ * The built-in tools without a file argument. A command, code or prompt can still name files in its text, which only
+ * the calls it makes in turn are matched by; `path` of `github` and `gitlab` is a file of the remote repository, matched
+ * as it is written.
+ */
+const TOOLS_WITHOUT_FILES: ReadonlySet<string> = new Set(
+	`bash eval task github gitlab web_search ask todo wait checkpoint rewind context_notes new_context
+	memory_edit retain recall reflect think yield goal video_read vibe_spawn vibe_send vibe_wait
+	vibe_kill vibe_list resolve reject propose report_issue`.split(/\s+/),
+);
+
+/**
+ * Refuses a built-in tool that does not say which files a call names (`openedPaths` or `matcherPaths`), or which earlier
+ * calls it waits for when that answer depends on the disk: a gate rule on a file would silently miss its calls. Tools
+ * from outside OMP are not checked; their files are read from arguments named like `path`.
+ */
+export function assertNamesFiles<T extends AgentTool>(tool: T): T {
+	const { openedPaths: opened } = tool as { openedPaths?: unknown };
+	if (typeof opened !== "function" && !tool.matcherPaths) {
+		if (TOOLS_WITHOUT_FILES.has(tool.name)) return tool;
+		throw new Error(`Built-in tool "${tool.name}" does not say which files its calls name: openedPaths is missing`);
+	}
+	if (waitsForCalls(tool) || findsTargets(tool)) return tool;
+	throw new Error(`Built-in tool "${tool.name}" does not say which earlier calls it waits for: waitsFor is missing`);
 }

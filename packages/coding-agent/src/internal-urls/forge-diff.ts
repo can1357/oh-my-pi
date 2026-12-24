@@ -3,6 +3,8 @@
  * resolution, URL-segment splitting, and diff-family rendering (`…/diff`,
  * `…/diff/all`, `…/diff/<i>`).
  */
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { errorMessage } from "@oh-my-pi/pi-utils";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { PrDiffFile, PrDiffPayload } from "../tools/gh-pr-diff";
 import type { ViewLookupResult } from "../tools/gh-view";
@@ -22,6 +24,18 @@ export function resolveCwd(context: ResolveContext | undefined, explicitTarget?:
 		if (cwd) return cwd;
 	}
 	return process.cwd();
+}
+
+/**
+ * Whether the lookup of the default repository of `cwd` that failed with `error` can never succeed: `cwd` is in no git
+ * repository, or in one without a remote on that forge.
+ */
+export async function lacksRemotes(cwd: string, error: unknown, signal?: AbortSignal): Promise<boolean> {
+	// `gh` and `glab` say so for remotes that are all on hosts they do not know.
+	if (errorMessage(error).includes("none of the git remotes configured for this repository")) return true;
+	// `gh` and `glab` also work in a bare repository.
+	const repository = vcs.git(cwd, { gitDirs: true });
+	return !repository || (await repository.remoteList(signal)).length === 0;
 }
 
 /**
@@ -66,6 +80,11 @@ export function forgeNames(scheme: string, repos: readonly string[], { number, m
 	const item = number === undefined ? [] : [String(number), ...(diff ?? [])];
 	const spellings = new Set(repos.flatMap(repo => [decodeURIComponent(repo), decodeURIComponent(repo).toLowerCase()]));
 	return Array.from(spellings, repo => `${scheme}://${[...(repo ? [repo] : []), ...item].join("/")}`);
+}
+
+/** The last segment of every name of `target`; undefined for a list, which ends in the repository's name. */
+export function forgeNameEnd(target: ForgeTarget): string | undefined {
+	return target.number === undefined ? undefined : forgeNames("", [""], target)[0]?.split("/").at(-1);
 }
 
 export interface DiffFamilyLabels {

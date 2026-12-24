@@ -29,7 +29,9 @@ import { formatFreshnessNote } from "../tools/github-cache";
 import { GITLAB_HOST_PATTERN, gitlab, isGitlabHostSegment } from "../utils/gitlab";
 import {
 	type ForgeTarget,
+	forgeNameEnd,
 	forgeNames,
+	lacksRemotes,
 	renderDiffFamilyResource,
 	resolveCwd,
 	splitInternalUrlSegments,
@@ -283,17 +285,22 @@ export class MrProtocolHandler implements ProtocolHandler {
 	}
 
 	/** The names with the default project spelled out, or left out when the URL names that one. */
-	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[] | undefined> {
 		const parsed = parseMrUrl(url);
+		const cwd = resolveCwd(context);
 		let project: string;
 		try {
-			project = await resolveDefaultGitlabProjectMemoized(resolveCwd(context), context?.signal);
-		} catch {
+			project = await resolveDefaultGitlabProjectMemoized(cwd, context?.signal);
+		} catch (error) {
 			// Without a default project a URL that names none opens nothing.
-			return [];
+			return (await lacksRemotes(cwd, error, context?.signal)) ? [] : undefined;
 		}
 		if (parsed.project && parsed.project.toLowerCase() !== project.toLowerCase()) return [];
 		return forgeNames("mr", [parsed.project ? "" : project], forgeTarget(parsed));
+	}
+
+	otherNamesEnd(url: InternalUrl): string | undefined {
+		return forgeNameEnd(forgeTarget(parseMrUrl(url)));
 	}
 
 	promptDoc(): string | undefined {

@@ -41,6 +41,12 @@ export function sanitizeSkillName(raw: string): string {
 	return name;
 }
 
+/** The `SKILL.md` a write or deletion of the managed skill `rawName` changes; undefined when the name is refused. */
+export function managedSkillFile(rawName: string): string | undefined {
+	const name = rawName.trim().toLowerCase();
+	return isValidManagedSkillName(name) ? path.join(getManagedSkillsDir(), name, "SKILL.md") : undefined;
+}
+
 /**
  * Whether `name` is a safe managed-skill name (the exact post-sanitize shape).
  * Used to validate names read from disk at discovery time — a managed

@@ -1,3 +1,4 @@
+import { $ } from "bun";
 import { afterEach, beforeEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -22,7 +23,9 @@ import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-path
 import type { GatedCall } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
@@ -385,15 +388,57 @@ describe("a gate on the file an internal URL opens", () => {
 		expect((await gate({ globs: ["ssh://root%40host/etc/a.ts"] }, call)).refusal).toBeDefined();
 	});
 
-	it("[gate-105] lets a forge URL pass when no default repository is found", async () => {
-		vi.spyOn(github, "text").mockRejectedValue(new Error("no repository"));
-		vi.spyOn(gitlab, "json").mockRejectedValue(new Error("no project"));
-		for (const [path, glob] of [
-			["issue://7", "issue://acme/widget/7"],
-			["mr://7", "mr://gitlab.com/acme/widget/7"],
-		]) {
-			expect((await gate({ globs: [glob] }, { args: { path } })).refusal).toBeUndefined();
-		}
+	it("[gate-105] lets a forge URL pass only when the checkout has no default repository", async () => {
+		vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
+		vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
+		const refusals = async () => {
+			const refused: string[] = [];
+			for (const [path, glob] of [
+				["issue://7", "issue://acme/widget/7"],
+				["issue://acme/widget/7", "issue://7"],
+				["pr://acme/widget/7", "pr://7"],
+				["mr://7", "mr://gitlab.com/acme/widget/7"],
+				["mr://gitlab.com/acme/widget/7", "mr://7"],
+			]) {
+				if ((await gate({ globs: [glob] }, { args: { path } })).refusal !== undefined) refused.push(path);
+			}
+			return refused;
+		};
+		expect(await refusals()).toEqual([]);
+		await $`git init -q ${cwd}`.quiet();
+		expect(await refusals()).toEqual([]);
+		// With a remote there is a default repository to find, so a failed lookup proves nothing.
+		await $`git -C ${cwd} remote add origin https://example.com/acme/widget.git`.quiet();
+		expect(await refusals()).toEqual([
+			"issue://7",
+			"issue://acme/widget/7",
+			"pr://acme/widget/7",
+			"mr://7",
+			"mr://gitlab.com/acme/widget/7",
+		]);
+	});
+
+	it("[gate-106] lets a forge URL pass a gate no name of it can match when the lookup fails", async () => {
+		const failure = (forge: string) =>
+			`none of the git remotes configured for this repository point to a known ${forge} host`;
+		const text = vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
+		const json = vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
+		await $`git init -q ${cwd}`.quiet();
+		await $`git -C ${cwd} remote add origin https://example.com/acme/widget.git`.quiet();
+		const urls = ["issue://acme/widget/7", "issue://7", "pr://7/diff/2", "mr://7", "mr://gitlab.com/acme/widget/7"];
+		const covered = async (glob: string) => {
+			const passed = urls.map(async path => (await gate({ globs: [glob] }, { args: { path } })).covered && path);
+			return (await Promise.all(passed)).filter(Boolean);
+		};
+		for (const glob of ["*.ts", "**/*.ts", "src/**", "**/{a,b}.ts"]) expect(await covered(glob)).toEqual([]);
+		// Globs that a name of the URL can match are still kept.
+		expect(await covered("**/7")).toEqual(urls.filter(url => !url.includes("diff")));
+		expect(await covered("pr://**")).toEqual(["pr://7/diff/2"]);
+		// With no remote on that forge there is no default repository to find, now or later.
+		text.mockRejectedValue(new Error(failure("GitHub")));
+		json.mockRejectedValue(new Error(failure("GitLab")));
+		expect(await covered("issue://acme/other/7")).toEqual([]);
+		expect(await covered("mr://gitlab.com/acme/other/7")).toEqual([]);
 	});
 
 	it("[gate-103] names an agent by its registered id in any case", async () => {
@@ -502,6 +547,11 @@ describe("a gate on a read or search in a batch", () => {
 		ast_grep: () => ({
 			tool: new AstGrepTool(session()) as unknown as AgentTool,
 			args: { pat: "x", path: "link.md" },
+		}),
+		glob: () => ({ tool: new GlobTool(session()) as unknown as AgentTool, args: { path: "link.md" } }),
+		find: () => ({
+			tool: new FindTool(session()) as unknown as AgentTool,
+			args: { query: "x", grep_keywords: [], path: "link.md" },
 		}),
 		ast_edit: () => ({
 			tool: new AstEditTool(session()) as unknown as AgentTool,

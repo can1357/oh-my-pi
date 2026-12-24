@@ -18,8 +18,10 @@ import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors"
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
 import { getIdleTimeoutMs } from "./config";
+import type { JudgeFiles } from "../tools/earlier-calls";
 import {
 	applyWorkspaceEdit,
+	workspaceEditFiles,
 	type ExecutedWorkspaceChange,
 	flattenWorkspaceTextEdits,
 	type RecordFileChange,
@@ -1167,28 +1169,42 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 /** A `workspace/executeCommand` request awaiting its response. */
 interface RunningCommand {
 	recordFileChange: RecordFileChange | undefined;
+	judgeFiles: JudgeFiles | undefined;
+	/** Why {@link judgeFiles} kept an edit of the command from being applied. */
+	refusal?: unknown;
 }
 
 const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
 
 /**
- * Run a server command for an agent. The server makes the command's edits by sending
- * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
+ * Run a server command, or the request `method`, for an agent. The server makes its edits by sending
+ * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`. One that `judgeFiles`
+ * rejects is not applied, and fails the command.
  */
 export async function executeCommand(
 	client: LspClient,
 	params: unknown,
-	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+	options: {
+		signal?: AbortSignal;
+		recordFileChange?: RecordFileChange;
+		judgeFiles?: JudgeFiles;
+		method?: string;
+	} = {},
 ): Promise<unknown> {
 	let running = runningCommands.get(client);
 	if (!running) {
 		running = new Set();
 		runningCommands.set(client, running);
 	}
-	const command: RunningCommand = { recordFileChange: options.recordFileChange };
+	const { recordFileChange, judgeFiles, method = "workspace/executeCommand" } = options;
+	const command: RunningCommand = { recordFileChange, judgeFiles };
 	running.add(command);
 	try {
-		return await sendRequest(client, "workspace/executeCommand", params, options.signal);
+		const result = await sendRequest(client, method, params, options.signal);
+		if (command.refusal !== undefined) throw command.refusal;
+		return result;
+	} catch (err) {
+		throw command.refusal ?? err;
 	} finally {
 		running.delete(command);
 	}
@@ -1196,7 +1212,7 @@ export async function executeCommand(
 
 /**
  * Handle workspace/applyEdit requests from the server. The request does not name the command it
- * belongs to, so its edits are journaled only while a single command runs on the client.
+ * belongs to, so its edits are journaled only while a single command runs on the client, and judged for every one.
  */
 async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { edit?: WorkspaceEdit };
@@ -1213,6 +1229,14 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	try {
 		const [command, ...others] = runningCommands.get(client) ?? [];
 		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
+		for (const running of runningCommands.get(client) ?? []) {
+			try {
+				await running.judgeFiles?.(workspaceEditFiles(params.edit));
+			} catch (err) {
+				running.refusal = err;
+				throw err;
+			}
+		}
 		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
@@ -1297,14 +1321,16 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
- * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
+ * Pass the session's `recordFileChange` to journal the changes as the calling agent's, and the call's `judgeFiles` to
+ * have the rule gates judge every file of the edit before any changes.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange; judgeFiles?: JudgeFiles } = {},
 ): Promise<string[]> {
 	const { signal, recordFileChange } = options;
+	await options.judgeFiles?.(workspaceEditFiles(edit));
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
