@@ -1,84 +1,77 @@
 /**
  * The model call that divides a chat into topics, on the models that title sessions.
  */
-import { type Api, type AssistantMessage, completeSimple, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
-import type { ModelRegistry } from "../config/model-registry";
-import type { Settings } from "../config/settings";
 import topicsSystemPrompt from "../prompts/system/topics-system.md" with { type: "text" };
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
+import type { AgentSession } from "../session/agent-session";
+import { journalCompletion } from "../session/model-usage-journal";
+import { completeSideRequest } from "../session/side-request";
 import { textContent } from "../session/transcript/transcript-entry";
-import { getTitleModels, pinForegroundCredential } from "./title-generator";
+import { getTitleModels } from "./title-generator";
 
 const TOPICS_SYSTEM_PROMPT = prompt.render(topicsSystemPrompt);
 
 /** Room for one short line per section, and for a backend that thinks although told not to. */
 const TOPICS_MAX_TOKENS = 2048;
 
-export interface TopicRequest {
-	/** The rendered messages to divide. */
-	readonly input: string;
-	readonly registry: ModelRegistry;
-	readonly settings: Settings;
-	/** Isolated provider session, so the request never advances the conversation's own. */
-	readonly sessionId: string;
-	/** The conversation's session, whose selected OAuth credential the request uses. */
-	readonly credentialSourceSessionId: string;
-	readonly currentModel?: Model<Api>;
-	readonly metadata: (provider: string) => Record<string, unknown> | undefined;
-	readonly signal: AbortSignal;
-	/** Receives every attempt a provider billed. */
-	readonly onUsage: (message: AssistantMessage) => void;
-}
-
 /**
- * The reply of the first title model that answers, or `undefined` when none does. A local model is
- * an explicit no-billing choice and too small for this task, so selecting one means no topics.
+ * The reply to `input` of the first title model that answers, or `undefined` when none does. A local model
+ * is an explicit no-billing choice and too small for this task, so selecting one means no topics.
+ *
+ * Runs under `owner`'s credentials, cost gate and credential redaction. The usage is recorded under `first`,
+ * the first prompt sent, so neither the leaf moves nor can a discarded reply take the record along.
  */
-export async function generateTopics(request: TopicRequest): Promise<string | undefined> {
-	const { registry, sessionId, signal } = request;
-	const models = getTitleModels(registry, request.settings, request.currentModel);
+export async function generateTopics(
+	owner: AgentSession,
+	input: string,
+	signal: AbortSignal,
+	first: string,
+): Promise<string | undefined> {
+	const { settings, sessionId } = owner;
+	const models = getTitleModels(owner.modelRegistry, settings, owner.model);
 	if (models[0]?.api === "local-inference") return undefined;
-	for (const model of models) {
-		if (signal.aborted) return undefined;
-		if (model.api === "local-inference") continue;
-		const context = { sessionId, model: `${model.provider}/${model.id}` };
-		try {
-			pinForegroundCredential(registry, model.provider, sessionId, request.credentialSourceSessionId);
-			if (!(await registry.getApiKey(model, sessionId))) continue;
-			// After getApiKey, so it names the account this request is sent with.
-			const metadata = request.metadata(model.provider);
-			const response = await retryTransientCompletion(
-				async () => {
-					const message = await completeSimple(
-						model,
-						{
-							systemPrompt: [TOPICS_SYSTEM_PROMPT],
-							messages: [{ role: "user", content: request.input, timestamp: Date.now() }],
-						},
-						{
-							apiKey: registry.resolver(model, sessionId),
-							sessionId,
-							maxTokens: TOPICS_MAX_TOKENS,
-							disableReasoning: true,
-							temperature: 0,
-							metadata,
-							signal,
-							oneOff: true,
-						},
-					);
-					request.onUsage(message);
-					return message;
+	const journal = journalCompletion(owner.sessionManager, {
+		purpose: "topics",
+		role: "tiny",
+		usageOnly: true,
+		under: first,
+	});
+	try {
+		const response = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
+			completeSideRequest(
+				{
+					settings,
+					modelRegistry: owner.modelRegistry,
+					// Credentials resolve under the session's own id, so topics use its sticky or pinned account.
+					sessionId: () => sessionId,
+					telemetry: () => owner.agent.telemetry,
+					costGate: () => owner.costGate,
+					prepareStreamOptions: (options, provider) => owner.prepareSimpleStreamOptions(options, provider),
+					onUsage: message => journal?.(message),
 				},
-				{ signal, provider: model.provider, baseUrl: model.baseUrl },
-			);
-			if (response.stopReason !== "error" && response.stopReason !== "aborted") return textContent(response.content);
-			logger.debug("topic-generator: response error", { ...context, error: response.errorMessage });
-		} catch (error) {
-			logger.debug("topic-generator: request failed", {
-				...context,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
+				{
+					models: models.filter(model => model.api !== "local-inference"),
+					systemPrompt: TOPICS_SYSTEM_PROMPT,
+					prompt: input,
+					maxTokens: TOPICS_MAX_TOKENS,
+					temperature: 0,
+					// A dedicated routing id keeps the request out of the conversation's provider state.
+					routingSessionId: `${sessionId}-topics`,
+					oneshotKind: "chat_topics",
+					// Marks on a scroll bar never take a rationed slot the user's next prompt could be waiting for.
+					avoidCappedProviders: true,
+				},
+				signal,
+			),
+		);
+		return response && textContent(response.content);
+	} catch (error) {
+		logger.debug("topic-generator: request failed", {
+			sessionId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
 	}
-	return undefined;
 }

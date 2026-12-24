@@ -25,7 +25,12 @@ afterEach(async () => {
 async function createSession({
 	signedIn = true,
 	replies = [{ content: ["done"] }],
-}: { signedIn?: boolean; replies?: MockResponse[] } = {}): Promise<AgentSession> {
+	settings = {},
+}: {
+	signedIn?: boolean;
+	replies?: MockResponse[];
+	settings?: Record<string, unknown>;
+} = {}): Promise<AgentSession> {
 	authStorage = await AuthStorage.create(":memory:");
 	if (signedIn) authStorage.keys.setRuntime("anthropic", "test-key");
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -45,6 +50,7 @@ async function createSession({
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			modelRoles: { tiny: `${model.provider}/${model.id}` },
+			...settings,
 		}),
 		modelRegistry: new ModelRegistry(authStorage),
 	});
@@ -79,7 +85,7 @@ describe("chat topic requests", () => {
 			target.sessionManager.getBranch().map(entry => entry.type === "message" && names.of(entry.message)),
 		).toContain("Login page");
 		expect(request).toHaveBeenCalledTimes(1);
-		expect(request.mock.calls[0]?.[1].messages[0]?.content).toEqual(expect.stringContaining("[8] prompt 8"));
+		expect(JSON.stringify(request.mock.calls[0]?.[1].messages)).toContain("[8] prompt 8");
 		expect(target.sessionManager.getEntries()).toContainEqual(
 			expect.objectContaining({ type: "model_usage", purpose: "topics", role: "tiny", usage: USAGE }),
 		);
@@ -133,6 +139,38 @@ describe("chat topic requests", () => {
 		await target.topics.update();
 
 		expect(target.sessionManager.getEntries().filter(entry => entry.type === "model_usage")).toEqual([]);
+	});
+
+	it("leaves a provider with an in-flight limit to the conversation", async () => {
+		const target = await createSession({ settings: { "providers.maxInFlightRequests": { anthropic: 1 } } });
+		const request = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("1-8 Login page"));
+		target.topics.setWanted(true);
+		await target.prompt("prompt 8");
+		await target.waitForIdle();
+		await target.topics.update();
+
+		expect(request).not.toHaveBeenCalled();
+	});
+
+	it("tries no further model once a failed one spent the rest of the cost cap", async () => {
+		const target = await createSession({
+			settings: {
+				"session.maxCost": USAGE.cost.total,
+				modelRoles: { tiny: "anthropic/claude-haiku-4-5" },
+			},
+		});
+		const request = vi.spyOn(ai, "completeSimple").mockResolvedValue({
+			...createAssistantMessage(""),
+			stopReason: "error",
+			errorMessage: "400 invalid request",
+			usage: USAGE,
+		});
+		target.topics.setWanted(true);
+		await target.prompt("prompt 8");
+		await target.waitForIdle();
+		await target.topics.update();
+
+		expect(request.mock.calls.map(([model]) => model.id)).toEqual(["claude-haiku-4-5"]);
 	});
 
 	it("makes no topics and shows no error when no model can be used", async () => {

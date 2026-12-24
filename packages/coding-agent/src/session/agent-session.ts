@@ -3037,7 +3037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disposers.push(() => this.#scheduledPrompts.stop());
 		this.topics = new SessionTopics({
 			sessionManager: () => this.sessionManager,
-			generate: (input, signal, first) => this.#generateTopics(input, signal, first),
+			generate: (input, signal, first) => generateTopics(this, input, signal, first),
 			redact: text => {
 				const clean = sanitizeText(text);
 				return this.#providerBoundary.obfuscateText(clean) ?? clean;
@@ -15169,40 +15169,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return !titleSignal.aborted && this.sessionId === parentSessionId && title !== null
 			? (this.#providerBoundary.obfuscateText(title) ?? title)
 			: null;
-	}
-
-	/**
-	 * One topic request for {@link topics}, on the title models and under the title requests' policies:
-	 * cost cap, credential redaction, side-request identity and usage journal. The usage is recorded under
-	 * `first`, the first prompt sent, so neither the leaf moves nor can a discarded reply take the record along.
-	 */
-	async #generateTopics(input: string, signal: AbortSignal, first: string): Promise<string | undefined> {
-		const costGate = this.#costGate;
-		if (costGate.check()) return undefined;
-		const credentialSourceSessionId = this.sessionId;
-		const sessionId = this.#resolveTitleProviderSessionId(credentialSourceSessionId);
-		const journal = journalCompletion(this.sessionManager, {
-			purpose: "topics",
-			role: "tiny",
-			usageOnly: true,
-			under: first,
-		});
-		return withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
-			generateTopics({
-				input,
-				registry: this.#modelRegistry,
-				settings: this.settings,
-				sessionId,
-				credentialSourceSessionId,
-				currentModel: this.model,
-				metadata: provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
-				signal,
-				onUsage: message => {
-					costGate.record(message.usage.cost.total);
-					journal?.(message);
-				},
-			}),
-		);
 	}
 
 	/**

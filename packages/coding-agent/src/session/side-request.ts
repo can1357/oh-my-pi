@@ -1,8 +1,9 @@
 /**
  * Cheap-model side requests that run beside a session's own stream: job
- * widgets and captions (the `widget` role) and step summaries (the `tiny`
- * role). One request is tried against each usable model of the role's chain,
- * under the session's credentials, cost gate, telemetry, and offline policy.
+ * widgets and captions (the `widget` role), step summaries (the `tiny` role)
+ * and chat topics (the models that title sessions). One request is tried
+ * against each usable model of its chain, under the session's credentials,
+ * cost gate, telemetry, and offline policy.
  */
 import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -45,10 +46,11 @@ export interface SideRequestOptions {
 	onUsage?: (message: AssistantMessage, prompt: string) => void;
 }
 
+/** Which models serve a request: the chain of a role (`widget`, `tiny`), or the given ones in order. */
+type SideRequestModels = { role: string; models?: undefined } | { role?: undefined; models: readonly Model[] };
+
 /** One request, sent unchanged to each candidate {@link completeSideRequest} tries. */
-export interface SideRequest {
-	/** Model role whose chain serves the request (`widget`, `tiny`). */
-	role: string;
+export type SideRequest = SideRequestModels & {
 	systemPrompt: string;
 	/** The user turn: text that never repeats across requests. */
 	prompt: string;
@@ -58,7 +60,7 @@ export interface SideRequest {
 	temperature?: number;
 	/** Provider-side routing id of the request's stream, when it should not share the session's own. */
 	routingSessionId?: string;
-	/** Telemetry kind of the request (`job_widget`, `job_caption`, `step_summary`). */
+	/** Telemetry kind of the request (`job_widget`, `job_caption`, `step_summary`, `chat_topics`). */
 	oneshotKind: string;
 	/**
 	 * Treat a local primary as an explicit on-device boundary, like session titles do: when the chain's first
@@ -71,18 +73,34 @@ export interface SideRequest {
 	 * the transcript never takes a rationed slot the session's own next request could be waiting for.
 	 */
 	avoidCappedProviders?: boolean;
+};
+
+/**
+ * The chain of `role`: the primary (configured, or resolved like the role's
+ * alias), then `retry.fallbackChains.<role>`, else the role's built-in
+ * defaults. Offline mode (`models.offline`) keeps it on
+ * `getSessionProvider`'s provider, and leaves none without one.
+ */
+function roleModels(role: string, { settings, modelRegistry, getSessionProvider }: SideRequestOptions): Model[] {
+	let pool: Model[] = [];
+	if (!cfgOffline.get(settings)) {
+		pool = roleCandidatePool(role, settings, modelRegistry);
+	} else {
+		// Offline mode reads only the session provider's catalog, and none without one.
+		const provider = getSessionProvider?.();
+		if (provider) pool = providerRoleCandidatePool(role, settings, modelRegistry, provider);
+	}
+	return resolveRoleChain(role, settings, pool).map(candidate => candidate.model);
 }
 
 /**
- * Sends a side request. Tries each model of the role's chain with a usable
- * credential in order: the primary (configured, or resolved like the role's
- * alias), then `retry.fallbackChains.<role>`, else the role's built-in
- * defaults. A request with `localBoundary` whose primary is a local model
+ * Sends a side request. Tries each model of the role's chain
+ * ({@link roleModels}), or of the request's own `models`, with a usable
+ * credential in order. A request with `localBoundary` whose primary is a local model
  * tries only that model; one with `avoidCappedProviders` skips capped
  * providers. Stops at the first reply that is not an error, so one request
  * may reach several models. Every attempt passes the cost gate and reaches
- * `onUsage`. Offline mode (`models.offline`) keeps the chain on
- * `getSessionProvider`'s provider, and tries none without one.
+ * `onUsage`.
  *
  * Resolves `undefined` when no candidate is left to try or has a credential.
  * Throws `CostCapError` at the cost cap, an error on an aborted reply, and the
@@ -106,18 +124,10 @@ export async function completeSideRequest(
 	// never repeats, so a cache breakpoint on it would only bill a cache write.
 	markPerCallContextMessage(message);
 	const context = { systemPrompt: [request.systemPrompt], messages: [message], tools: request.tools };
-	let pool: Model[] = [];
-	if (!cfgOffline.get(settings)) {
-		pool = roleCandidatePool(request.role, settings, modelRegistry);
-	} else {
-		// Offline mode reads only the session provider's catalog, and none without one.
-		const provider = options.getSessionProvider?.();
-		if (provider) pool = providerRoleCandidatePool(request.role, settings, modelRegistry, provider);
-	}
-	const chain = resolveRoleChain(request.role, settings, pool);
-	const candidates = request.localBoundary && chain[0]?.model.api === "local-inference" ? chain.slice(0, 1) : chain;
+	const chain = request.models ?? roleModels(request.role, options);
+	const candidates = request.localBoundary && chain[0]?.api === "local-inference" ? chain.slice(0, 1) : chain;
 	const capped = request.avoidCappedProviders ? cfgProvidersMaxInFlightRequests.get(settings) : undefined;
-	for (const { model } of candidates) {
+	for (const model of candidates) {
 		if (capped && providerHasInFlightLimit(model.provider, capped)) {
 			logger.debug("side request: skipping a provider with an in-flight request limit", {
 				kind: request.oneshotKind,

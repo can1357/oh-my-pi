@@ -169,18 +169,6 @@ const LEADING_THINKING_FENCE_RE = /^\s*```(?:thinking|reasoning)\b[\s\S]*?```\s*
 const LEADING_PROSE_THINKING_PREAMBLE_RE =
 	/^[ \t]*(?:(?:here(?:['’]s| is)[ \t]+(?:a|the|my)[ \t]+)|my[ \t]+)?(?:thinking|thought|reasoning)[ \t]+process[ \t]*:?[ \t]*(?:\r?\n|$)/i;
 
-/** Send an isolated side request with the OAuth account the conversation's own session uses. */
-export function pinForegroundCredential(
-	registry: ModelRegistry,
-	provider: string,
-	sessionId: string,
-	sourceSessionId: string,
-): void {
-	if (sourceSessionId === sessionId) return;
-	const foreground = registry.authStorage.oauth.accounts(provider, sourceSessionId).find(account => account.active);
-	if (foreground) registry.authStorage.sessions.pin(provider, sessionId, foreground.credentialId);
-}
-
 /** The models a title request tries, in order. */
 export function getTitleModels(registry: ModelRegistry, settings: Settings, currentModel?: Model<Api>): Model<Api>[] {
 	const offline = cfgOffline.get(settings);
@@ -423,8 +411,13 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId) {
-				pinForegroundCredential(registry, model.provider, sessionId, credentialSourceSessionId);
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
 			}
 			const apiKey = await registry.getApiKey(model, sessionId);
 			if (!apiKey) {

@@ -148,7 +148,7 @@ describe("chat topics in the transcript", () => {
 			attribution: "user",
 		});
 		await grouped.promise;
-		expect(request.mock.calls[0]?.[1].messages[0]?.content).toEqual(expect.stringContaining("[8] from the guest"));
+		expect(JSON.stringify(request.mock.calls[0]?.[1].messages)).toContain("[8] from the guest");
 		expect(await received()).toEqual([...run(3, "Alpha"), ...run(5, "Beta")]);
 	});
 
