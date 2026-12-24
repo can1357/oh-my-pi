@@ -451,6 +451,10 @@ export type AuthStorageOptions = {
  * permanent cap alongside a timed window (or no report at all) leaves it
  * unset, and the heuristic fallback alone must never authorize a wait.
  *
+ * `reportResetElapsed` is `true` when every exhausted window carries a reset
+ * stamp but at least one has already passed: a stale report, so a deadline
+ * learned earlier still stands. An untimed window leaves it unset.
+ *
  * `earliestResetAtMs` (epoch ms) is present only under the same complete
  * authority and when the first exhausted window resets before the last one. The
  * provider may serve requests again from then; the stored block is unchanged.
@@ -464,6 +468,7 @@ export interface UsageLimitMarkResult {
 	priorBlockedUntilMs?: number;
 	priorBlockedUntilTimed?: boolean;
 	reportResetAtMs?: number;
+	reportResetElapsed?: boolean;
 	earliestResetAtMs?: number;
 }
 

@@ -419,6 +419,8 @@ export class RateLimits implements LimitsApi {
 		// independently of whether the report extends the hint so a shorter
 		// authoritative window still counts as provider timing.
 		let reportResetAtMs: number | undefined;
+		// Every exhausted window is timed, but some stamp already passed: the report is stale.
+		let reportResetElapsed = false;
 		// First of those resets, when it is earlier than the last one.
 		let earliestResetAtMs: number | undefined;
 		// The account's usage report cannot extend a model-only limit: its windows
@@ -441,9 +443,12 @@ export class RateLimits implements LimitsApi {
 					}
 					const nowMs = Date.now();
 					const exhaustedLimits = scopedLimits.filter(limit => isUsageLimitExhausted(limit));
-					const futureResets = exhaustedLimits
+					const timedResets = exhaustedLimits
 						.map(limit => windowResetAt(limit.window))
-						.filter((reset): reset is number => reset !== undefined && reset > nowMs);
+						.filter(reset => reset !== undefined);
+					const futureResets = timedResets.filter(reset => reset > nowMs);
+					reportResetElapsed =
+						timedResets.length === exhaustedLimits.length && futureResets.length < timedResets.length;
 					if (exhaustedLimits.length > 0 && futureResets.length === exhaustedLimits.length) {
 						reportResetAtMs = Math.max(...futureResets);
 						const first = Math.min(...futureResets);
@@ -473,6 +478,7 @@ export class RateLimits implements LimitsApi {
 			...rotation,
 			requestedBlockedUntilMs,
 			...(reportResetAtMs === undefined ? {} : { reportResetAtMs }),
+			...(reportResetElapsed ? { reportResetElapsed } : {}),
 			...(earliestResetAtMs === undefined ? {} : { earliestResetAtMs }),
 		};
 	}

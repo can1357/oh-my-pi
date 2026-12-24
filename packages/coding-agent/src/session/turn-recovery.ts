@@ -482,12 +482,15 @@ type UsageLimitOutcome = {
 	priorBlockedUntilMs: number | undefined;
 	priorBlockedUntilTimed: boolean | undefined;
 	reportResetAtMs: number | undefined;
+	reportResetElapsed: boolean | undefined;
 	earliestResetAtMs: number | undefined;
 };
 
-/** A wait cut short to the first of several window resets, until a usage limit answers it. */
+/** A wait cut short to the first of several window resets, until the request it probes with is answered. */
 type EarlyResetWait = {
 	provider: string;
+	/** The stored credential the probe is meant to test. */
+	credentialId: number | undefined;
 	triedResetAtMs: number;
 	/** When the wait would have ended had it not been cut short. */
 	fullResetAtMs: number;
@@ -1124,6 +1127,8 @@ export class TurnRecovery {
 	async recordUsageLimitOutcome(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
+		// Any other failure answers an early probe too, including ones recovered without the retry policy.
+		if (!AIError.is(id, AIError.Flag.UsageLimit)) this.#earlyResetWait = undefined;
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		if (AIError.isSignedContentRejection(activeModel.api, message)) return false;
@@ -1165,6 +1170,7 @@ export class TurnRecovery {
 						priorBlockedUntilMs: outcome.priorBlockedUntilMs,
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
+						reportResetElapsed: outcome.reportResetElapsed,
 						earliestResetAtMs: outcome.earliestResetAtMs,
 					};
 					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
@@ -1179,6 +1185,7 @@ export class TurnRecovery {
 						priorBlockedUntilMs: undefined,
 						priorBlockedUntilTimed: undefined,
 						reportResetAtMs: undefined,
+						reportResetElapsed: undefined,
 						earliestResetAtMs: undefined,
 					};
 					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
@@ -3307,6 +3314,14 @@ export class TurnRecovery {
 		return true;
 	}
 
+	/** The stored credential that served `message`'s request. */
+	#servingCredentialId(message: AssistantMessage): number | undefined {
+		return (
+			message.credentialId ??
+			this.#host.modelRegistry.authStorage.sessions.sticky?.(message.provider, this.#host.sessionId())?.credentialId
+		);
+	}
+
 	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {
 		// Single call into the provider-aware parser: it merges every supported
 		// form (account resets, retry-after-ms, legacy retry-after /
@@ -3393,14 +3408,17 @@ export class TurnRecovery {
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
 		// An early attempt probes an account already known to be blocked: its refusal is not a spent retry.
+		// Whatever answers the probe consumes it; only that account's own quota refusal is refunded.
+		const probe = this.#earlyResetWait;
+		this.#earlyResetWait = undefined;
 		const refusedEarly =
-			AIError.is(id, AIError.Flag.UsageLimit) && this.#earlyResetWait?.provider === message.provider
-				? this.#earlyResetWait
+			probe &&
+			AIError.is(id, AIError.Flag.UsageLimit) &&
+			probe.provider === message.provider &&
+			probe.credentialId === this.#servingCredentialId(message)
+				? probe
 				: undefined;
-		if (refusedEarly) {
-			this.#earlyResetWait = undefined;
-			this.#retryAttempt--;
-		}
+		if (refusedEarly) this.#retryAttempt--;
 		// Stencil has already tried the upstream chain. Allow one fresh generation, not ten
 		// repeats of a multi-minute wait. Rate limits keep their own reset and rotation policy.
 		const stencilFailure =
@@ -3449,12 +3467,7 @@ export class TurnRecovery {
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
 		// The report can lag behind the reset just tried; the full deadline still stands.
-		if (
-			refusedEarly &&
-			recordedUsageLimitOutcome &&
-			recordedUsageLimitOutcome.reportResetAtMs === undefined &&
-			refusedEarly.fullResetAtMs > Date.now()
-		) {
+		if (refusedEarly && recordedUsageLimitOutcome?.reportResetElapsed && refusedEarly.fullResetAtMs > Date.now()) {
 			recordedUsageLimitOutcome = { ...recordedUsageLimitOutcome, reportResetAtMs: refusedEarly.fullResetAtMs };
 		}
 		const limitedModel = this.#host.model();
@@ -4035,10 +4048,12 @@ export class TurnRecovery {
 			const earlyWaitMs = Math.max(
 				earliestResetAtMs - Date.now() + SIBLING_UNBLOCK_BUFFER_MS,
 				EARLY_RESET_MIN_WAIT_MS * 2 ** refusals,
+				parsedRetryAfterMs ?? 0,
 			);
 			if (earlyWaitMs < delayMs) {
 				this.#earlyResetWait = {
 					provider: currentModel.provider,
+					credentialId: this.#servingCredentialId(message),
 					triedResetAtMs: earliestResetAtMs,
 					fullResetAtMs: Date.now() + delayMs,
 					refusals,

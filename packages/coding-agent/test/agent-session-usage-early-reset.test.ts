@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { ApiKey, AuthStorageOptions, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AuthStorageOptions, SimpleStreamOptions, UsageProvider } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
@@ -21,15 +21,25 @@ const SESSION = "early-reset-session";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const QUOTA_ERROR = "429 quota exceeded for this account";
+const OTHER_KEY = "opencode-go-second-key";
 
 interface Window {
 	limited: boolean;
 	resetsAtMs: number;
+	/** The window is reported without any reset stamp. */
+	untimed?: boolean;
+}
+
+interface RunOptions {
+	waitForUsageReset?: boolean;
+	maxRetries?: number;
+	/** Sign in a second account while the first early wait runs. */
+	loginDuringWait?: boolean;
 }
 
 /** The bearer the provider stream was called with. */
 function keyOf(options: SimpleStreamOptions | undefined): string {
-	const apiKey = options?.apiKey as ApiKey | undefined;
+	const apiKey = options?.apiKey;
 	const resolved = typeof apiKey === "function" ? apiKey({ lastChance: false, error: undefined }) : apiKey;
 	const bearer =
 		typeof resolved === "string" ? resolved : resolved && "apiKey" in resolved ? resolved.apiKey : undefined;
@@ -47,13 +57,15 @@ describe("usage-limit wait with several exhausted windows", () => {
 
 	/**
 	 * One OpenCode Go key whose usage endpoint reports `report(now - start)`; the
-	 * first `refusals` provider requests hit a hintless usage limit.
+	 * first provider requests are refused: `refusals` of them with a hintless usage
+	 * limit, or one per listed error message.
 	 */
 	async function run(
 		report: (start: number) => { rolling: Window; weekly: Window },
-		refusals: number,
-		waitForUsageReset = true,
+		refusals: number | readonly string[],
+		{ waitForUsageReset = true, maxRetries = 1, loginDuringWait = false }: RunOptions = {},
 	) {
+		const errors = typeof refusals === "number" ? Array<string>(refusals).fill(QUOTA_ERROR) : refusals;
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		// Clock first: the report's reset stamps must be on the advancing clock.
 		mockSchedulerWaitWithClock();
@@ -65,18 +77,35 @@ describe("usage-limit wait with several exhausted windows", () => {
 			percent: limited ? 100 : 12,
 			resetsAt: new Date(resetsAtMs).toISOString(),
 		});
+		// OpenCode Go drops a window without a reset stamp, so untimed ones are stripped after parsing.
+		const usageProvider: UsageProvider = {
+			...opencodeGoUsageProvider,
+			fetchUsage: async (params, context) => {
+				const parsed = await opencodeGoUsageProvider.fetchUsage(params, context);
+				if (parsed && report(start).rolling.untimed) {
+					for (const limit of parsed.limits) {
+						if (limit.id.startsWith("rolling")) delete limit.window?.resetsAt;
+					}
+				}
+				return parsed;
+			},
+		};
+		const respond = async (_input: string | URL | Request, init?: RequestInit) => {
+			// The account signed in during a wait still has quota.
+			const fresh = new Headers(init?.headers).get("authorization")?.includes(OTHER_KEY) === true;
+			const healthy = { limited: false, resetsAtMs: start + HOUR };
+			const { rolling, weekly } = fresh ? { rolling: healthy, weekly: healthy } : report(start);
+			return Response.json({
+				usage: {
+					rolling: window(rolling),
+					weekly: window(weekly),
+					monthly: window({ limited: false, resetsAtMs: start + 30 * DAY }),
+				},
+			});
+		};
 		const options: AuthStorageOptions = {
-			usageProviderResolver: provider => (provider === PROVIDER ? opencodeGoUsageProvider : undefined),
-			usageFetch: (async () => {
-				const { rolling, weekly } = report(start);
-				return Response.json({
-					usage: {
-						rolling: window(rolling),
-						weekly: window(weekly),
-						monthly: window({ limited: false, resetsAtMs: start + 30 * DAY }),
-					},
-				});
-			}) as unknown as typeof fetch,
+			usageProviderResolver: provider => (provider === PROVIDER ? usageProvider : undefined),
+			usageFetch: Object.assign(respond, { preconnect: fetch.preconnect }),
 		};
 		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), options);
 		disposers.push(() => storage.close());
@@ -97,7 +126,8 @@ describe("usage-limit wait with several exhausted windows", () => {
 				times.push(Date.now() - start);
 				keys.push(keyOf(streamOptions));
 				blockedUntil.push(storage.limits.credentialBlocks(PROVIDER, SESSION, model.id)[0]?.blockedUntilMs);
-				const reply: MockResponse = times.length <= refusals ? { throw: QUOTA_ERROR } : { content: ["resumed"] };
+				const error = errors[times.length - 1];
+				const reply: MockResponse = error === undefined ? { content: ["resumed"] } : { throw: error };
 				mock.push(reply);
 				return mock.stream(target, context, streamOptions);
 			},
@@ -106,7 +136,7 @@ describe("usage-limit wait with several exhausted windows", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxDelayMs": waitForUsageReset ? 100 : 0,
-			"retry.maxRetries": 1,
+			"retry.maxRetries": maxRetries,
 			"retry.modelFallback": false,
 			"retry.waitForUsageReset": waitForUsageReset,
 		});
@@ -120,6 +150,14 @@ describe("usage-limit wait with several exhausted windows", () => {
 		});
 		disposers.push(() => session.dispose());
 		const events = recordEvents(session);
+		if (loginDuringWait) {
+			let signedIn = false;
+			session.subscribe(async event => {
+				if (event.type !== "auto_retry_start" || signedIn) return;
+				signedIn = true;
+				await storage.credentials.upsert(PROVIDER, { type: "api_key", key: OTHER_KEY });
+			});
+		}
 		await turn(session, "Go");
 		const delays = events("auto_retry_start").map(event => event.delayMs);
 		return { session, events, times, keys, delays, blockedUntil, start };
@@ -206,11 +244,65 @@ describe("usage-limit wait with several exhausted windows", () => {
 				weekly: { limited: true, resetsAtMs: start + 3 * DAY },
 			}),
 			1,
-			waitForUsageReset,
+			{ waitForUsageReset },
 		);
 
 		expect(result.times).toHaveLength(2);
 		expectNear(result.times[1], 3 * DAY);
 		expectNear(result.delays[0], 3 * DAY);
+	});
+
+	it("never retries before the retry-after the refusal states", async () => {
+		const result = await run(
+			start => ({
+				rolling: { limited: true, resetsAtMs: start + HOUR },
+				weekly: { limited: true, resetsAtMs: start + 3 * DAY },
+			}),
+			[`${QUOTA_ERROR} retry-after-ms=${DAY}`],
+		);
+
+		expect(result.times).toHaveLength(2);
+		expectNear(result.times[1], DAY);
+	});
+
+	it("does not refund a refusal that follows a probe answered by another error", async () => {
+		const result = await run(
+			start => ({
+				rolling: { limited: true, resetsAtMs: start + HOUR },
+				weekly: { limited: true, resetsAtMs: start + 3 * DAY },
+			}),
+			[QUOTA_ERROR, "503 service unavailable", QUOTA_ERROR],
+			{ maxRetries: 2 },
+		);
+
+		expect(result.times).toHaveLength(3);
+		expect(result.events("auto_retry_end")).toEqual([expect.objectContaining({ success: false })]);
+	});
+
+	it("does not refund a refusal from an account signed in during the early wait", async () => {
+		const result = await run(
+			start => ({
+				rolling: { limited: true, resetsAtMs: start + HOUR },
+				weekly: { limited: true, resetsAtMs: start + 3 * DAY },
+			}),
+			2,
+			{ loginDuringWait: true },
+		);
+
+		expect(result.keys).toEqual([KEY, OTHER_KEY]);
+		expect(result.events("auto_retry_end")).toEqual([expect.objectContaining({ success: false })]);
+	});
+
+	it("fails at the delay cap when the probe meets an exhausted window with no reset", async () => {
+		const result = await run(
+			start => ({
+				rolling: { limited: true, resetsAtMs: start + HOUR, untimed: Date.now() >= start + HOUR },
+				weekly: { limited: true, resetsAtMs: start + 3 * DAY },
+			}),
+			2,
+		);
+
+		expect(result.times).toHaveLength(2);
+		expect(result.events("auto_retry_end")).toEqual([expect.objectContaining({ success: false })]);
 	});
 });

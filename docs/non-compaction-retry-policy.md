@@ -84,7 +84,7 @@ Flow (`#handleRetryableError`):
 2. Increment the retry attempt and create the shared retry lifecycle promise on the first attempt.
 3. Calculate whether the current model's retry budget is exhausted.
 4. Classify the error, parse retry timing, and compute capped jittered backoff: `min(retry.baseDelayMs * 2^(attempt-1), 8000ms) * (75–100% jitter)`. Stale OpenAI Responses replay errors reset the provider session and use delay `0`.
-5. For usage limits, apply a successful credential switch or banked Claude/Codex reset immediately when the corresponding reset policy permits it; otherwise wait for the earlier of the provider hint and the next temporarily blocked sibling credential.
+5. For usage limits, apply a successful credential switch or banked Claude/Codex reset immediately when the corresponding reset policy permits it; otherwise wait for the earlier of the provider hint and the next temporarily blocked sibling credential, shortened to the first exhausted window reset when `retry.waitForUsageReset` is on and several windows are exhausted.
 6. A `reasoning_extraction` refusal gets a same-model retry if the request carried demoted reasoning (omit it) or stopped mid-stream with replay-safe output (resample). If the same model refuses that retry, the configured fallback chain gets the next attempt. If no fallback takes over, only a refusal that streamed reasoning alone qualifies for one further request at a lower supported effort, within `retry.maxRetries`. No user instructions or tool results are rewritten or sent to an auxiliary model. The effort change is for one inference, not the rest of the session; an unchanged minimum effort or a further refusal ends recovery.
 7. When allowed, consult configured model fallback chains. `retry.fallbackOn` decides whether this error class may (`any`, `usage-limit`, `except-usage-limit`). A switch uses delay `0`; classifier refusals and account-policy denials otherwise only continue when a credential or model switch succeeds. Thinking-loop redirects stay on the same model; a temporarily blocked sibling credential within the wait cap is preferred over model fallback.
 8. If the current model's retry budget is exhausted, stop unless a model switch or confirmed credential reset permits continuation. A fallback model receives a fresh retry budget; credential recovery keeps the cumulative count. Known thinking-only stream-close routes have a one-retry cap rather than the full configured budget.
@@ -137,6 +137,8 @@ If the delay exceeds `retry.maxDelayMs` and no switch succeeds, retry normally f
 
 Usage-limit waits run to a wall-clock deadline, so time the machine spends asleep counts toward the reset; ordinary backoff stays monotonic. They end early when an account signed in during the wait, in this or another omp process, can serve the request.
 
+With `retry.waitForUsageReset` on and several exhausted windows, the wait is cut short to the first of their resets (`earliestResetAtMs` from a complete usage report) so the account can be tried as soon as one window clears. Only this session's wait shortens; the stored credential block still ends at the last reset. The shortened wait is at least `60 s × 2^refusals` for repeated refusals and at least a parsed retry-after, and it is only used when it is shorter than the full wait. The early attempt probes an account already known to be blocked: whatever answers the probe consumes it, and only a usage-limit refusal from the same provider and serving credential is refunded (its attempt is not charged to the retry budget). When the report is stale — every exhausted window is timed and at least one reset already passed — a refused early probe reuses the full deadline learned earlier rather than the report's stale reset.
+
 ## Abort mechanics
 
 ### Explicit retry abort
@@ -159,12 +161,12 @@ If abort hits while sleeping, catch path emits:
 
 On `auto_retry_start`, EventController (`#handleAutoRetryStart`):
 
-- stops the working loader and clears the status container
-- renders a `retryLoader` with text: `Retrying (attempt/maxAttempts) in Ns… (esc to cancel)`
+- replaces the turn's working row with the `retry` variant (`Retrying (attempt/maxAttempts)`), counting down `delayMs` with `Esc` to cancel
+- for a usage limit with a positive delay, sets the row's `resetAt` to the scheduled retry deadline (`startedAt + delayMs`), so the row's live `resets in …` counts down to the retry rather than freezing at a provider hint read from the error text
 
 `Esc` cancellation dispatches on live session state rather than a swapped handler: the input controller checks `viewSession.isRetrying` and calls `viewSession.abortRetry()` (alongside its compaction/handoff abort checks).
 
-On `auto_retry_end` (`#handleAutoRetryEnd`), it stops and clears the `retryLoader` and status container.
+On `auto_retry_end` (`#handleAutoRetryEnd`), it clears the `retry` working row and unpins or restores the failed turn's error as the retry outcome requires.
 
 ## Streaming and prompt completion behavior
 
