@@ -127,8 +127,8 @@ function prefixRows(rows: readonly Row[], first: string, rest: string): Row[] {
 const MAX_RULE = 80;
 /** Cells a nested list is indented by under its item. */
 const NESTED_LIST_INDENT = 2;
-/** Cells a fold's body is indented by under its summary. */
-const FOLD_INDENT = 2;
+/** Cells a fold's body is indented by under its summary, here and where a host draws a fold's blocks itself. */
+export const FOLD_INDENT = 2;
 /** Blank cells between columns drawn side by side. */
 const COLUMN_GUTTER = 2;
 /** Narrowest a column draws side by side; narrower columns stack. */

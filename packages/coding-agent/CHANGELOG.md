@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Images, page embeds, and SVG figures inside a `:::details` or `<details>` block of a reply now display inline instead of printing their source ([#24139](https://github.com/can1357/oh-my-pi/issues/24139)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

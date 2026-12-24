@@ -439,6 +439,89 @@ test("embeds at a reply's edges keep their image rows in the transcript block", 
 	expect(await view.draw()).toMatch(/^\x1bP[\d;]*q[^\n]*\n\n[^\n]*Between[^\n]*\n\n\x1bP[\d;]*q[^\n]*$/);
 });
 
+test("a picture inside a details block draws under its summary, between the prose around it", async () => {
+	const text = [
+		img("Top"),
+		"",
+		":::details More **screenshots**",
+		"Before it",
+		"",
+		img("Inside"),
+		"",
+		"See [the docs][d].",
+		"",
+		"::::details Deeper",
+		img("Nested"),
+		"::::",
+		"",
+		"```html",
+		'<img src="sample.png">',
+		"```",
+		":::",
+		"",
+		"Tail",
+		"",
+		"[d]: https://example.com/docs",
+	].join("\n");
+	const view = mountSixel(() => (
+		<AssistantMessageBlock
+			model={{ message: assistant([{ type: "text", text }], 2), finalized: true, renderEmbeds: true }}
+		/>
+	));
+	const drawn = await view.draw();
+	const picture = /\x1bP[\d;]*q/;
+	const rows = drawn
+		.split("\n")
+		.map(row => (picture.test(row) ? `${/^ */.exec(row)![0]}<picture>` : stripEscapes(row).trimEnd()));
+	const summary = rows.findIndex(row => row.includes("More screenshots"));
+	expect(rows[summary]).toMatch(/^ *▾ More screenshots$/);
+	expect(rows.slice(0, summary)).toEqual(["<picture>", ""]);
+	expect(rows.slice(summary + 1).map(row => row.trim())).toEqual([
+		"Before it",
+		"",
+		"<picture>",
+		"",
+		"See the docs (https://example.com/docs).",
+		"",
+		"▾ Deeper",
+		"<picture>",
+		"",
+		"```html",
+		'<img src="sample.png">',
+		"```",
+		"",
+		"Tail",
+	]);
+	// Each fold sets its pictures in under its summary.
+	expect(rows.filter(row => row.endsWith("<picture>"))).toEqual(["<picture>", "  <picture>", "    <picture>"]);
+});
+
+test("in Tern a details block with a picture stays a closed fold, and keeps the reader's choice as the reply grows", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const finalized = signal(false);
+	const open = `Look:\n\n<details>\n<summary>More **screenshots**</summary>\n\n${img("a")}\n\n`;
+	const message = signal(assistant([{ type: "text", text: open }], 2));
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, renderEmbeds: true, now: () => 0 }} />
+	));
+	const fold = ui.node("section");
+	expect(fold.p).toMatchObject({ collapsible: true, collapsed: true });
+	expect(ui.get(String(fold.p.head)).p.text).toBe("More **screenshots**");
+	const gallery = ui.node("col", "embeds:t0.2");
+	expect(gallery.parent).toBe(fold.id);
+	expect(ui.children(gallery).map(n => n.p.alt)).toEqual(["a"]);
+
+	ui.send({ ev: "toggle", sf: ui.sf, id: fold.id, collapsed: false });
+	message.set(assistant([{ type: "text", text: `${open}${img("b")}\n\n</details>\n\nAfter` }], 2));
+	finalized.set(true);
+	expect(ui.children(ui.get(gallery.id)).map(n => n.p.alt)).toEqual(["a", "b"]);
+	expect(ui.node("section").id).toBe(fold.id);
+	expect(ui.get(fold.id).p.collapsed).toBe(false);
+	expect(ui.node("md", "t0.3").p.text).toBe("After");
+	expect(ui.node("md", "t0.3").parent).toBe(fold.parent);
+});
+
 test("an embedded picture taller than the figure room is fitted within its rows, following the room", async () => {
 	const tall = await new Bun.Image(Buffer.from(PNG_1X1, "base64")).resize(16, 320).png().toBase64();
 	const figureRows = signal(5);

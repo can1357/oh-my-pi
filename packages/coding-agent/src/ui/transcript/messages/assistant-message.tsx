@@ -14,7 +14,8 @@
  *   in a terminal once the reply settles, in a native terminal as soon as
  *   its tag closes (so a picture streams in at the size it keeps). There,
  *   consecutive pictures share a `col` (role `omp.embeds`) Tern lays out
- *   side by side.
+ *   side by side. A `details` block holding a figure becomes a collapsible
+ *   `section` (role `omp.details`) of its own parts.
  * - A run of thinking items shares one collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
@@ -78,7 +79,15 @@ import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
-import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
+import {
+	DetailsFold,
+	detailsSummary,
+	type FigureSegment,
+	figureSegments,
+	holdPartialEmbed,
+	mightHaveFigures,
+	SvgFence,
+} from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
@@ -229,6 +238,8 @@ type Part =
 	| { kind: "embed"; html: string }
 	/** Consecutive `<img>` embeds a native terminal lays out side by side. */
 	| { kind: "embeds"; html: readonly string[] }
+	/** A `details` block holding figures: its summary under `head`, then its parts by slot. */
+	| { kind: "details"; parts: ReadonlyMap<string, Part> }
 	| { kind: "thinkingStatus"; start: number; tokens: number }
 	| {
 			kind: "thinking";
@@ -530,7 +541,13 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 								return target === undefined || providerDisplayText(target) !== target ? undefined : target;
 							})
 						: text;
-				const markdown = (text: string, stream: boolean, deferFigures = false, maskTokens = false): void => {
+				const markdown = (
+					into: Map<string, Part>,
+					text: string,
+					stream: boolean,
+					deferFigures = false,
+					maskTokens = false,
+				): void => {
 					const original = text.trim();
 					const source = native && stream ? holdPartialTableRow(text).trim() : original;
 					// Chart or figure generation must not derive an asset or URL from a raw secret token.
@@ -544,7 +561,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 								? terminalView
 								: providerTextView(nativeSource, obfuscator, stream, wireRefs);
 						const shown = nativeView?.text ?? nativeSource;
-						out.set(slot(), {
+						into.set(slot(), {
 							kind: "text",
 							source: terminalView?.text ?? original,
 							native: stream && !nativeView?.marks.length ? speculativeStreamingSource(shown) : shown,
@@ -562,13 +579,13 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 							const key = slot();
 							const chart = lookupTableChart(segment.table);
 							if (chart instanceof Promise) awaitChart(chart);
-							if (!native && chart) out.set(`chart:${key}`, { kind: "chart", source: chart });
+							if (!native && chart) into.set(`chart:${key}`, { kind: "chart", source: chart });
 							else if (typeof chart === "string")
-								out.set(key, { kind: "text", source: "", native: chartFence(chart), stream: false });
+								into.set(key, { kind: "text", source: "", native: chartFence(chart), stream: false });
 						} else {
 							const tail = stream && at === segments.length - 1;
 							const prose = segment.text.trim();
-							out.set(slot(), {
+							into.set(slot(), {
 								kind: "text",
 								source: prose,
 								native: native && tail ? speculativeStreamingSource(prose) : linked(prose),
@@ -579,34 +596,46 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						}
 					}
 				};
+				const place = (into: Map<string, Part>, figures: readonly FigureSegment[], stream: boolean): void => {
+					let pictures: string[] | undefined;
+					for (const [at, figure] of figures.entries()) {
+						const tail = stream && at === figures.length - 1;
+						const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
+						if (!picture) pictures = undefined;
+						if (figure.kind === "md") markdown(into, figure.text, tail);
+						else if (figure.kind === "svg" && !showFigureImages())
+							markdown(into, "SVG figure · `/copy` for source", false);
+						else if (figure.kind === "details") {
+							const key = `details:${slot()}`;
+							const { head, source } = detailsSummary(figure.title);
+							const parts = new Map<string, Part>([
+								["head", { kind: "text", source, native: linked(head), stream: false, links }],
+							]);
+							place(parts, figure.body, tail);
+							into.set(key, { kind: "details", parts });
+						} else if (picture) {
+							if (pictures) pictures.push(figure.html);
+							else into.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });
+						} else if (figure.kind !== "chart") into.set(`${figure.kind}:${slot()}`, figure);
+					}
+				};
 				if (providerTextView(rendered, obfuscator, streaming, wireRefs)) {
-					markdown(rendered, streaming, false, true);
+					markdown(out, rendered, streaming, false, true);
 					continue;
 				}
 				const candidate = mightHaveFigures(rendered, renderSvg, renderEmbeds);
 				// A terminal keeps a streaming reply one run: its figures would commit placeholders to scrollback.
 				if (!candidate || (live && !native)) {
-					markdown(rendered, streaming, candidate);
+					markdown(out, rendered, streaming, candidate);
 					continue;
 				}
 				const text = streaming && renderEmbeds ? holdPartialEmbed(rendered) : rendered;
 				const figures = figureSegments(text, { charts: false, showImages, renderSvg, renderEmbeds });
 				if (figures.every(figure => figure.kind === "md")) {
-					if (text.trim()) markdown(text, streaming);
+					if (text.trim()) markdown(out, text, streaming);
 					continue;
 				}
-				let pictures: string[] | undefined;
-				for (const [at, figure] of figures.entries()) {
-					const picture = native && figure.kind === "embed" && parseEmbed(figure.html)?.kind === "img";
-					if (!picture) pictures = undefined;
-					if (figure.kind === "md") markdown(figure.text, streaming && at === figures.length - 1);
-					else if (figure.kind === "svg" && !showFigureImages())
-						markdown("SVG figure · `/copy` for source", false);
-					else if (picture) {
-						if (pictures) pictures.push(figure.html);
-						else out.set(`embeds:${slot()}`, { kind: "embeds", html: (pictures = [figure.html]) });
-					} else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
-				}
+				place(out, figures, streaming);
 			} else if (content.type === "thinking") {
 				const ordinal = thinkingIndex++;
 				const text = hide ? undefined : thinkingText(content, proseOnly);
@@ -1027,6 +1056,18 @@ function ReplyPart(props: {
 					)}
 				</Index>
 			</col>
+		);
+	}
+	if (kind === "details") {
+		const parts = computed(() => {
+			const part = props.part();
+			return part?.kind === "details" ? part.parts : undefined;
+		});
+		const slots = computed(() => [...(parts()?.keys() ?? [])], { equals: sameSlots });
+		return (
+			<DetailsFold nodeKey={slot}>
+				<For each={slots}>{child => <ReplyPart {...props} slot={child} part={() => parts()?.get(child)} />}</For>
+			</DetailsFold>
 		);
 	}
 	if (kind === "thinkingStatus") {

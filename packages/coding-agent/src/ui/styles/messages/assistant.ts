@@ -5,6 +5,8 @@
  * - Text: Markdown with the standard inset, code fences drawn literally at column 0,
  *   and prose in `assistantMessageText` when the theme sets it. Spoken replies use
  *   plain text with accent and italic styling.
+ * - A `details` fold holding figures (`omp.details`): open, as Markdown draws
+ *   a fold, its blocks indented under the summary.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
  *   by a blank row. Hidden thinking draws nothing; while it streams, a
  *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
@@ -32,6 +34,7 @@ import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import {
+	FOLD_INDENT,
 	type MarkdownLook,
 	markdownLook,
 	renderMarkdownFrame,
@@ -127,13 +130,14 @@ interface MarkdownNode extends UiNode {
 	};
 }
 
-function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
+/** `child` as Markdown rows, `indent` cells further in than the standard inset (code stays at column 0). */
+function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean, indent = 0): ReplyFrame {
 	const props = propsOf<{ text: string; stream: boolean }>(child);
 	const term = termOf<ProseTerm>(child);
 	const { width, theme, hyperlinks } = cx;
 	const text = term.source ?? props.text ?? "";
 	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
-	const paddingX = terminalPaddingX();
+	const paddingX = terminalPaddingX() + indent;
 	const textStyle = thinking
 		? "thinkingText em"
 		: theme.has("assistantMessageText")
@@ -186,6 +190,30 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 	}
 	if (cacheable) child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, look, frame };
 	return frame;
+}
+
+/** A `details` fold holding figures: its summary, then its blocks set in under it, folds in it further. */
+function foldBlock(node: UiNode, cx: PaintContext, indent: number): Block {
+	const rows: string[] = [];
+	const hits: Hit[] = [];
+	const inset = indent + FOLD_INDENT;
+	const pad = " ".repeat(inset);
+	let summary = 0;
+	for (const child of node.children()) {
+		const { role } = propsOf<{ role: string }>(child);
+		let block: Block;
+		if (child.key() === "head") {
+			block = markdownRows(child, cx, false, indent);
+			summary = block.rows.length;
+		} else if (role === "omp.details") block = foldBlock(child, cx, inset);
+		else if (child.kind === "md" && role === undefined) block = markdownRows(child, cx, false, inset);
+		else block = { rows: cx.paint(child, Math.max(1, cx.width - inset)).rows.map(row => pad + row) };
+		if (block.rows.length === 0) continue;
+		if (rows.length > summary) rows.push("");
+		for (const hit of block.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
+		rows.push(...block.rows);
+	}
+	return { rows, ...(hits.length > 0 ? { hits } : {}) };
 }
 
 function pulseRow(cx: PaintContext, dots: { tokens: number; rate: number }): string {
@@ -275,6 +303,13 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			} else if (role === "omp.figure.chart") {
 				afterFigure = rendered;
 			}
+		} else if (role === "omp.details") {
+			const fold = foldBlock(child, cx, 0);
+			if (rendered) rows.push("");
+			for (const hit of fold.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
+			rows.push(...fold.rows);
+			rendered = true;
+			afterFigure = true;
 		} else if (child.kind === "md") {
 			const frame = markdownRows(child, cx, false);
 			if (afterFigure && frame.rows.length) rows.push("");
@@ -355,3 +390,4 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 
 defineRolePainter("col", "omp.assistant", paintAssistant);
 defineRolePainter("col", "omp.assistant.rewound", paintAssistant);
+defineRolePainter("section", "omp.details", (node, cx) => foldBlock(node, cx, 0));

@@ -2,7 +2,8 @@
 /**
  * A reply's Markdown with its figures: ```` ```svg ```` fences drawn as
  * rasters, chartable tables followed by their chart, and HTML `<img>` /
- * `<iframe>` blocks as embeds; the prose between them stays Markdown.
+ * `<iframe>` blocks as embeds; the prose between them stays Markdown. A
+ * `details` fold holding figures becomes a fold of its own runs.
  *
  * While the reply streams it is one streaming `md` node (figures appear once
  * it settles). With images off, SVG fences and tables stay code and tables;
@@ -12,18 +13,26 @@
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.figures`).
  */
 import { computed, effect, For, type JSXNode, type Reactive, read, Show, untrack } from "@oh-my-pi/pi-tui";
-import { lexMarkdown, linkDefinitions } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import {
+	DIRECTIVES,
+	isDirective,
+	lexMarkdown,
+	linkDefinitions,
+	type Token,
+} from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { cardExpansion } from "../expansion";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "./embed";
 import { fenced, type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
 import type { FigureTerm } from "./svg-figure";
 import { TableChart, tableChartSvg } from "./table-chart";
 
-/** One run of a reply: prose, an SVG fence, a table's chart, or an embed. */
-type Segment =
+/** One run of a reply: prose, an SVG fence, a table's chart, an embed, or a `details` fold holding any of those. */
+export type FigureSegment =
 	| { readonly kind: "md"; readonly text: string }
 	| { readonly kind: "svg"; readonly source: string }
 	| { readonly kind: "chart"; readonly table: string }
-	| { readonly kind: "embed"; readonly html: string };
+	| { readonly kind: "embed"; readonly html: string }
+	| { readonly kind: "details"; readonly title: string; readonly body: readonly FigureSegment[] };
 
 export interface FigureMarkdownOptions extends FigureOptions {
 	/** Chart tables. */
@@ -60,12 +69,22 @@ function closedFence(raw: string): boolean {
 	return !!opener && !!closer && closer[0] === opener[0] && closer.length >= opener.length;
 }
 
+type SegmentOptions = Pick<FigureMarkdownOptions, "charts" | "showImages" | "renderSvg" | "renderEmbeds">;
+
 /** `text` split into its runs. */
-export function figureSegments(
-	text: string,
-	options: Pick<FigureMarkdownOptions, "charts" | "showImages" | "renderSvg" | "renderEmbeds">,
-): Segment[] {
-	const segments: Segment[] = [];
+export function figureSegments(text: string, options: SegmentOptions): FigureSegment[] {
+	const tokens = lexMarkdown(text);
+	// Reference links can use definitions on either side of a figure, or in a fold.
+	return segmentsOf(tokens, linkDefinitions(unfolded(tokens)), options);
+}
+
+/** `tokens` with each `details` fold replaced by its body's. */
+function unfolded(tokens: readonly Token[]): Token[] {
+	return tokens.flatMap(token => (isDirective(token) && token.name === "details" ? unfolded(token.tokens) : [token]));
+}
+
+function segmentsOf(tokens: readonly Token[], definitions: string, options: SegmentOptions): FigureSegment[] {
+	const segments: FigureSegment[] = [];
 	let prose = "";
 	const flush = (): void => {
 		const trimmed = prose.replace(/^\n+/, "").trimEnd();
@@ -78,10 +97,15 @@ export function figureSegments(
 		segments.push({ kind: "embed", html: html.trim() });
 		return true;
 	};
-	const tokens = lexMarkdown(text);
-	// Reference links can use definitions on either side of a figure.
-	const definitions = linkDefinitions(tokens);
 	for (const token of tokens) {
+		if (isDirective(token) && token.name === "details") {
+			const body = segmentsOf(token.tokens, definitions, options);
+			if (body.some(segment => segment.kind !== "md")) {
+				flush();
+				segments.push({ kind: "details", title: token.title, body });
+				continue;
+			}
+		}
 		if (
 			options.showImages &&
 			options.renderSvg !== false &&
@@ -134,7 +158,7 @@ export function figureSegments(
 }
 
 /** A segment as an identity key (equal runs keep their node, and its raster, across edits). */
-function keyOf(segment: Segment): string {
+function keyOf(segment: FigureSegment): string {
 	switch (segment.kind) {
 		case "md":
 			return `md\0${segment.text}`;
@@ -144,7 +168,27 @@ function keyOf(segment: Segment): string {
 			return `chart\0${segment.table}`;
 		case "embed":
 			return `embed\0${segment.html}`;
+		case "details":
+			return `details\0${JSON.stringify([segment.title, ...segment.body.map(keyOf)])}`;
 	}
+}
+
+/** A fold's summary line: its Markdown for a native head, and the empty fold a terminal draws it as. */
+export function detailsSummary(title: string): { readonly head: string; readonly source: string } {
+	return { head: title || DIRECTIVES.details.label, source: `:::details ${title}\n:::` };
+}
+
+/**
+ * A `details` fold holding figures: its summary (the child keyed `head`), then its runs. A native
+ * terminal folds it, closed until the reader opens it; a plain terminal draws it open, as Markdown does.
+ */
+export function DetailsFold(props: { readonly nodeKey?: string; readonly children: JSXNode }): JSXNode {
+	const { expanded, toggle } = cardExpansion(false);
+	return (
+		<section key={props.nodeKey} role="omp.details" collapsible collapsed={() => !expanded()} onToggle={toggle}>
+			{props.children}
+		</section>
+	);
 }
 
 /** An SVG fence of a reply: its raster once drawn, its code until then (and wherever it cannot be drawn). */
@@ -184,6 +228,16 @@ export function FigureMarkdown(
 				return <SvgFence source={body} cell={props.cell} maxRows={props.maxRows} theme={props.theme} />;
 			case "chart":
 				return <TableChart markdown={body} inline cell={props.cell} maxRows={props.maxRows} theme={props.theme} />;
+			case "details": {
+				const [title = "", ...runs]: string[] = JSON.parse(body);
+				const { head, source } = detailsSummary(title);
+				return (
+					<DetailsFold>
+						<md key="head" text={head} term={{ source }} />
+						{runs.map(segment)}
+					</DetailsFold>
+				);
+			}
 			default:
 				return (
 					<EmbedFigure
