@@ -2525,6 +2525,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
 				// interleave here.
+				// A /join can install the replica header during the wait: repeat the entry gate.
+				// The records were shown at delivery, to the transcript the replica replaced.
+				if (this.sessionManager.getHeader()?.forkTrigger === "collab") {
+					logger.warn("IRC wake dropped: the session became a collab replica", { records: records.length });
+					return;
+				}
 				if (this.#workPoolYieldItems.length > 0) {
 					// A pooled turn owns this worker (installed, running, or
 					// dispatch-imminent): park wake-intended records where pooled
