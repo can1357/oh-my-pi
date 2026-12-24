@@ -74,6 +74,7 @@ import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
 	type BranchSummaryEntry,
+	COMMITTED_HEAD_CUSTOM_TYPE,
 	type CompactionEntry,
 	type CredentialPinEntry,
 	CURRENT_SESSION_VERSION,
@@ -693,6 +694,8 @@ export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
 	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
+	/** Ids of the `committed-head` entries another one names in `withdraws`, on any branch. */
+	#withdrawnHeads = new Set<string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
@@ -732,6 +735,7 @@ export class SessionEntryIndex {
 		this.#children.clear();
 		this.#withUserTurn.clear();
 		this.#labels.clear();
+		this.#withdrawnHeads.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
@@ -783,6 +787,13 @@ export class SessionEntryIndex {
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
 			else this.#labels.delete(entry.targetId);
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === COMMITTED_HEAD_CUSTOM_TYPE &&
+			isRecord(entry.data) &&
+			typeof entry.data.withdraws === "string"
+		) {
+			this.#withdrawnHeads.add(entry.data.withdraws);
 		}
 
 		const usage = entryUsage(entry);
@@ -810,6 +821,10 @@ export class SessionEntryIndex {
 
 	get(id: string): SessionEntry | undefined {
 		return this.#entriesById.get(id);
+	}
+
+	isWithdrawnHead(id: string): boolean {
+		return this.#withdrawnHeads.has(id);
 	}
 
 	/**
@@ -5272,6 +5287,12 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
+
+	/** Whether `entryId` holds a request head that was never sent; the entry saying so may be on another branch. */
+	isWithdrawnHead(entryId: string): boolean {
+		return this.#index.isWithdrawnHead(entryId);
+	}
+
 	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
 	getModelBranch(): SessionEntry[] {
 		return this.getModelBranchView().slice();
@@ -5522,6 +5543,11 @@ export class SessionManager {
 		const entriesToKeep: SessionEntry[] = [];
 		for (const entry of branchPath) {
 			if (entry.type === "label") continue;
+			// The entry that withdraws a head may stay behind, so the copy of that head keeps only its place.
+			if (entry.type === "custom" && this.#index.isWithdrawnHead(entry.id)) {
+				entriesToKeep.push({ ...entry, activeLeafId: undefined, data: undefined });
+				continue;
+			}
 			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));

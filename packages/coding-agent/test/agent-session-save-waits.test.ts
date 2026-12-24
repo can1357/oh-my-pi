@@ -381,10 +381,17 @@ describe("saving before going on", () => {
 		},
 	);
 
-	it.each(["navigateTree", "branch"] as const)(
-		"does not take the head of a stopped request as sent when its prompt is edited after %s",
-		async move => {
+	it.each([
+		{ move: "navigateTree", goal: false },
+		{ move: "branch", goal: false },
+		// The goal's context message stays on the branch, between the unsent head and the cut.
+		{ move: "navigateTree", goal: true },
+		{ move: "branch", goal: true },
+	] as const)(
+		"does not take the head of a stopped request as sent when its prompt is edited after $move (goal: $goal)",
+		async ({ move, goal }) => {
 			const { session, sessionManager, backend, mock } = await sessionWithHeads(CACHED);
+			if (goal) await session.goalRuntime.createGoal({ objective: "ship it" });
 			await session.setActiveToolPresentation(["read"], []);
 			await session.prompt("first");
 			await session.setActiveToolPresentation(["read", "bash"], []);
@@ -397,7 +404,6 @@ describe("saving before going on", () => {
 			await stopped;
 			backend.release();
 			await session[move](userEntry(sessionManager, "second"));
-			expect(newestHeadOf(sessionManager)).toMatchObject({ systemPrompt: ["tools:read"] });
 			await session.prompt("edited");
 			expect(mock.calls.map(call => call.context.systemPrompt)).toEqual([["tools:read"], ["tools:read"]]);
 		},

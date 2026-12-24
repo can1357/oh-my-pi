@@ -8111,7 +8111,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return model && this.#persistedHeadUnder(wireModelKey(model));
 	}
 
-	/** {@link #persistedHeadFor} by {@link wireModelKey}. */
+	/** {@link #persistedHeadFor} by {@link wireModelKey}. Passes over a head whose request was stopped before it went out. */
 	#persistedHeadUnder(key: string): PersistedHead | undefined {
 		const branch = this.sessionManager.getBranchView();
 		const memo = this.#persistedHeadMemo;
@@ -8121,6 +8121,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary") break;
 			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+			if (this.sessionManager.isWithdrawnHead(entry.id)) continue;
 			const found = persistedHeadOf(entry.data);
 			if (found?.modelKey === key) {
 				head = found;
