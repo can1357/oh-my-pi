@@ -86,19 +86,20 @@ describe("agy conversation ledger", () => {
 	it("keeps reading records appended after a torn one", () => {
 		const state = liveStore();
 		exitAgy(state);
-		appendLedger(state.dir, state.id, { entries: [entry("a")] }, 0);
+		appendLedger(state.dir, state.id, { entries: [entry("a")], developers: [] }, 0);
 		// An append interrupted mid-write, then a full re-record after it.
 		fs.appendFileSync(`${state.file}.ledger`, '{"at":1,"entries":[{"digest":"x"');
-		appendLedger(state.dir, state.id, { entries: [entry("a"), entry("b")] }, 0);
+		appendLedger(state.dir, state.id, { entries: [entry("a"), entry("b")], developers: [] }, 0);
 		appendLedger(
 			state.dir,
 			state.id,
-			{ entries: [entry("a"), entry("b"), entry("c")], pendingToolCallId: "call" },
+			{ entries: [entry("a"), entry("b"), entry("c")], developers: [], pendingToolCallId: "call" },
 			2,
 		);
 
 		expect(readLedger(state.dir, state.id)).toEqual({
 			entries: [entry("a"), entry("b"), entry("c")],
+			developers: [],
 			pendingToolCallId: "call",
 		});
 	});
@@ -106,18 +107,25 @@ describe("agy conversation ledger", () => {
 	it("round-trips ownerSessionId across incremental appends and resets on an ownerless at=0 rewrite", () => {
 		const state = liveStore();
 		exitAgy(state);
-		appendLedger(state.dir, state.id, { entries: [entry("a")], ownerSessionId: "sess-1" }, 0);
-		appendLedger(state.dir, state.id, { entries: [entry("a"), entry("b")], ownerSessionId: "sess-1" }, 1);
+		appendLedger(state.dir, state.id, { entries: [entry("a")], developers: [], ownerSessionId: "sess-1" }, 0);
+		appendLedger(
+			state.dir,
+			state.id,
+			{ entries: [entry("a"), entry("b")], developers: [], ownerSessionId: "sess-1" },
+			1,
+		);
 
 		expect(readLedger(state.dir, state.id)).toEqual({
 			entries: [entry("a"), entry("b")],
+			developers: [],
 			pendingToolCallId: undefined,
 			ownerSessionId: "sess-1",
 		});
 
-		appendLedger(state.dir, state.id, { entries: [entry("c")] }, 0);
+		appendLedger(state.dir, state.id, { entries: [entry("c")], developers: [] }, 0);
 		expect(readLedger(state.dir, state.id)).toEqual({
 			entries: [entry("c")],
+			developers: [],
 			pendingToolCallId: undefined,
 		});
 	});

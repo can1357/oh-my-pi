@@ -13,7 +13,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { ledgerDevelopers, ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -653,7 +653,11 @@ describe("provider context image budgets", () => {
 				stopReason: "toolUse",
 			}),
 		);
-		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: "agy_5" };
+		const ledger = {
+			entries: ledgerEntries(messages),
+			developers: ledgerDevelopers(messages),
+			pendingToolCallId: "agy_5",
+		};
 		const sixth = toolResult(6, [text("Read shot-5.png"), image("PNG_5")], { toolCallId: "agy_5", toolName: "read" });
 
 		const clamped = clampProviderContextImages(ctx([...messages, sixth]), agyModel);

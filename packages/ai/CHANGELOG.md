@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI losing its live conversation when a rebuilt transcript drops plan, vibe, prewalk or continuation instructions that were never saved ([#22908](https://github.com/can1357/oh-my-pi/pull/22908) by [@JamieJ5926](https://github.com/JamieJ5926); fixes #22793).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

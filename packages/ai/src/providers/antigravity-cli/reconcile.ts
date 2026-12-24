@@ -14,6 +14,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "../../types";
+import { kTransientControl } from "../../utils/block-symbols";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
@@ -37,9 +38,26 @@ export interface LedgerEntry {
 	/** Tool results may be pruned locally while agy keeps the original. */
 	toolResult?: { id: string; name: string; isError: boolean };
 }
-/** The leading transcript represented by the live conversation, one entry per message. */
+/**
+ * A transient developer row the live conversation holds, placed after `afterIndex` durable rows
+ * (the rows {@link ledgerEntries} counts, durable developers included).
+ * Only transient rows are recorded here: durable developers carry ledger entries, so a changed or
+ * inserted durable row already fails the prefix walk. A recorded continuation row absent from a rebuilt
+ * transcript is tolerated (agy already holds it); a dropped plan, vibe, or prewalk row forces a fresh
+ * reseed (see {@link midPrefixDevelopers}); every other mismatch reseeds.
+ */
+export interface LedgerDeveloper {
+	afterIndex: number;
+	digest: string;
+	/** Content parts, so a shaken developer note still matches the row agy holds (as {@link holds} allows for held entries). */
+	parts: LedgerPart[];
+	transient: NonNullable<DeveloperMessage[typeof kTransientControl]>;
+}
+/** The leading transcript represented by the live conversation, one entry per durable message. */
 export interface Ledger {
 	entries: LedgerEntry[];
+	/** Transient developer rows held mid-prefix. */
+	developers: LedgerDeveloper[];
 	pendingToolCallId?: string;
 	/** Owning omp session id recorded when the ledger was written; only that session may resume in place. */
 	ownerSessionId?: string;
@@ -59,29 +77,60 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
+function transientControl(message: Message | undefined): DeveloperMessage[typeof kTransientControl] {
+	return message?.role === "developer" ? message[kTransientControl] : undefined;
+}
+
+/**
+ * Length of the durable prefix `entries` holds, walking raw messages and skipping transient
+ * developers (they stay in the resume tail when new, and are tolerated mid-prefix only when
+ * recorded — see {@link midPrefixDevelopers}). `-1` when an entry does not hold.
+ */
+function prefixLength(messages: readonly Message[], entries: readonly LedgerEntry[]): number {
+	let index = 0;
+	for (const entry of entries) {
+		while (transientControl(messages[index])) index++;
+		const message = messages[index++];
+		if (!message || !holds(entry, message)) return -1;
+	}
+	return index;
+}
+
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
-	if (
-		ledger &&
-		messages.length > ledger.entries.length &&
-		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
-	) {
-		const tail = messages.slice(ledger.entries.length);
-		const first = tail[0];
-		const toolResult =
-			ledger.pendingToolCallId !== undefined &&
-			first?.role === "toolResult" &&
-			first.toolCallId === ledger.pendingToolCallId
-				? first
-				: undefined;
-		const input = toolResult ? tail.slice(1) : tail;
-		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
-			return { kind: "resume", toolResult, input };
+	if (ledger) {
+		// Agy holds exactly the ledger: durable entries in order, plus the transient
+		// developers recorded mid-prefix. A rebuilt transcript that drops a recorded
+		// continuation row resumes (agy already got it); one that drops a recorded plan,
+		// vibe, or prewalk row (mode exited) reseeds fresh, bypassing checkpoint restore,
+		// whose native history still holds the stale directive; one that inserts, reorders,
+		// or changes a transient row mid-prefix, or touches any durable row, reseeds.
+		const end = prefixLength(messages, ledger.entries);
+		const developers = midPrefixDevelopers(messages, ledger);
+		// A superseded plan/vibe/prewalk row forces fresh even when the walk also mismatches:
+		// falling through could restore or resume a native history that still holds the stale
+		// directive while the replacement never reaches it.
+		if (developers === "dropped-mode-context" || developers === "mismatch-after-dropped-mode")
+			return { kind: "fresh", replay: [...messages] };
+		if (end >= 0 && end < messages.length && developers === "match") {
+			const tail = messages.slice(end);
+			const first = tail[0];
+			const toolResult =
+				ledger.pendingToolCallId !== undefined &&
+				first?.role === "toolResult" &&
+				first.toolCallId === ledger.pendingToolCallId
+					? first
+					: undefined;
+			const input = toolResult ? tail.slice(1) : tail;
+			if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
+				return { kind: "resume", toolResult, input };
+			}
 		}
 	}
 
 	// Hash only through the last checkpoint. Finalize copies so later prefixes retain the earlier bytes.
 	let hash: Bun.CryptoHasher | undefined;
+	let legacy: Bun.CryptoHasher | undefined;
 	let hashed = 0;
 	let latest: AntigravityCliPayload | undefined;
 	let replayStart = 0;
@@ -91,8 +140,19 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
 		hash ??= new Bun.CryptoHasher("sha256");
-		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
-		if (hash.copy().digest("hex") !== payload.digest) continue;
+		for (; hashed <= index; hashed++) {
+			const row = messages[hashed]!;
+			const continuation = transientControl(row) === "continuation";
+			// The legacy (raw) hash only differs from the first continuation row on.
+			if (continuation) legacy ??= hash.copy();
+			else updateTranscriptHash(hash, row);
+			if (legacy) updateTranscriptHash(legacy, row);
+		}
+		// New digests count mode directives and exclude only continuation rows; legacy digests
+		// (pre-transient-marking) included every row. Accept either so old checkpoints still
+		// fork. A legacy match cannot resurrect a dropped or swapped directive: its digest
+		// counted the mode rows as recorded.
+		if (hash.copy().digest("hex") !== payload.digest && legacy?.copy().digest("hex") !== payload.digest) continue;
 		latest = payload;
 		replayStart = hashed;
 	}
@@ -122,31 +182,119 @@ export function latestConversationId(messages: readonly Message[]): string | und
 	return undefined;
 }
 
-/** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
+/**
+ * Fingerprint ordered content reproducible from the saved transcript. Mode directives
+ * (plan/vibe/prewalk) count: they are not persisted, so a rebuilt slice that dropped or
+ * swapped one hashes differently and cannot validate the checkpoint recorded under it,
+ * even with no ledger after a session reload. Continuation rows alone are skipped (never
+ * persisted and never change the mode already in the native history); durable developer
+ * rows count as before. A continuation-only slice digests to the empty hash.
+ */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
-	for (const message of messages) updateTranscriptHash(hash, message);
+	for (const message of messages) {
+		if (transientControl(message) !== "continuation") updateTranscriptHash(hash, message);
+	}
 	return hash.digest("hex");
 }
 
-/** Record `messages` as the transcript the live conversation now holds. */
+/**
+ * Raw single-message digest, developer rows included (the pre-#22793 per-message digest).
+ * Session maintenance keys replayed-message lookups by this so a developer note agy holds
+ * matches for every role; {@link transcriptDigest} skips transient-marked rows, so it alone
+ * cannot key a single transient developer row.
+ */
+export function messageDigest(message: Message): string {
+	const hash = new Bun.SHA256();
+	updateTranscriptHash(hash, message);
+	return hash.digest("hex");
+}
+
+/** Transient developer rows in `messages`, each placed after the count of preceding durable rows. */
+export function ledgerDevelopers(messages: readonly Message[]): LedgerDeveloper[] {
+	const developers: LedgerDeveloper[] = [];
+	let afterIndex = 0;
+	for (const message of messages) {
+		// Count every durable row, durable developers included, so `afterIndex` shares the
+		// ledger-entry unit {@link midPrefixDevelopers} compares it against.
+		const transient = transientControl(message);
+		if (transient)
+			developers.push({ afterIndex, digest: messageDigest(message), parts: ledgerParts(message), transient });
+		else afterIndex++;
+	}
+	return developers;
+}
+
+/** Outcome of matching current mid-prefix transient rows against the recorded rows. */
+type MidPrefixDevelopers =
+	| "match"
+	/** A recorded plan, vibe, or prewalk row was dropped (mode exited): reseed fresh, never restore. */
+	| "dropped-mode-context"
+	/** A mode row was dropped while trying to match a replaced one: dropped wins over mismatch, reseed fresh. */
+	| "mismatch-after-dropped-mode"
+	| "mismatch";
+
+/**
+ * Current mid-prefix transient rows must match the recorded rows as an ordered subsequence
+ * (same afterIndex, kind, digest or shaken parts). Recorded rows the walk never consumes were
+ * dropped from the rebuilt transcript: a dropped continuation is tolerated (agy already holds
+ * it), while a dropped plan, vibe, or prewalk row yields `"dropped-mode-context"` so the caller
+ * reseeds fresh instead of resuming or restoring a checkpoint whose native history still holds
+ * the stale directive. Durable developers hold entries, so they never appear here.
+ */
+function midPrefixDevelopers(messages: readonly Message[], ledger: Ledger): MidPrefixDevelopers {
+	const recorded = ledger.developers.filter(row => row.afterIndex < ledger.entries.length);
+	let cursor = 0;
+	let droppedModeContext = false;
+	const noteUnconsumed = (row: LedgerDeveloper): void => {
+		if (row.transient === "plan" || row.transient === "vibe" || row.transient === "prewalk")
+			droppedModeContext = true;
+	};
+	for (const row of ledgerDevelopers(messages).filter(row => row.afterIndex < ledger.entries.length)) {
+		let matched = false;
+		while (cursor < recorded.length) {
+			const candidate = recorded[cursor++]!;
+			if (
+				candidate.afterIndex === row.afterIndex &&
+				candidate.transient === row.transient &&
+				(candidate.digest === row.digest ||
+					matchesParts(row.parts, candidate.parts, { allowTextElision: true }) === 0)
+			) {
+				matched = true;
+				break;
+			}
+			noteUnconsumed(candidate);
+		}
+		if (!matched) return droppedModeContext ? "mismatch-after-dropped-mode" : "mismatch";
+	}
+	while (cursor < recorded.length) noteUnconsumed(recorded[cursor++]!);
+	if (!recorded.every(row => row.transient !== undefined)) return "mismatch";
+	return droppedModeContext ? "dropped-mode-context" : "match";
+}
+
+/** Record `messages` as the transcript the live conversation now holds. Transient controls hold no entry (see {@link transcriptDigest}). */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map(message => ({
-		digest: transcriptDigest([message]),
-		role: message.role,
-		parts:
-			message.role !== "toolResult" || message.content.some(part => part.type === "image")
-				? ledgerParts(message)
-				: undefined,
-		turnDigest:
-			message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
-				? message.providerPayload.digest
-				: undefined,
-		toolResult:
-			message.role === "toolResult"
-				? { id: message.toolCallId, name: message.toolName, isError: message.isError }
-				: undefined,
-	}));
+	const entries: LedgerEntry[] = [];
+	for (const message of messages) {
+		if (transientControl(message)) continue;
+		entries.push({
+			digest: transcriptDigest([message]),
+			role: message.role,
+			parts:
+				message.role !== "toolResult" || message.content.some(part => part.type === "image")
+					? ledgerParts(message)
+					: undefined,
+			turnDigest:
+				message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
+					? message.providerPayload.digest
+					: undefined,
+			toolResult:
+				message.role === "toolResult"
+					? { id: message.toolCallId, name: message.toolName, isError: message.isError }
+					: undefined,
+		});
+	}
+	return entries;
 }
 
 /** Local elisions keep the live conversation intact only when agy still holds the retained content. */
