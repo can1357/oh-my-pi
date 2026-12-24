@@ -105,10 +105,11 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 	 */
 	async lookup(model: string, request: JudgmentRequest): Promise<CachedAnswers> {
 		const key = stateKey(request);
-		const answers = idMap<Answer>();
-		if (!this.#worker || this.#closed) return { ...key, answers };
+		if (!this.#worker || this.#closed) return { ...key, answers: idMap() };
 		// Taken now: a write can finish after the reader looked and before its reply arrives.
-		const queued = this.#queuedAnswers(key.stateId, model, request.questions);
+		const answers = this.#queuedAnswers(key.stateId, model, request.questions);
+		const questions = Object.entries(request.questions).filter(([name]) => !answers[name]);
+		if (questions.length === 0) return { ...key, answers };
 		const id = this.#nextLookup++;
 		const { promise, resolve } = Promise.withResolvers<[string, Answer][]>();
 		this.#lookups.set(id, resolve);
@@ -121,14 +122,13 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 			id,
 			stateId: key.stateId,
 			model,
-			questions: Object.entries(request.questions),
+			questions,
 		};
 		this.#send(message);
 		const readerTimer = setTimeout(() => {
 			if (this.#records.length > 0) this.#startReader()?.postMessage(message);
 		}, READER_DELAY_MS);
 		for (const [name, answer] of await promise) answers[name] = answer;
-		for (const [name, answer] of queued) answers[name] = answer;
 		clearTimeout(timer);
 		clearTimeout(readerTimer);
 		this.#lookups.delete(id);
@@ -188,14 +188,14 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 	}
 
 	/** What the queued writes will store for `questions`. */
-	#queuedAnswers(stateId: string, model: string, questions: Questions): [string, Answer][] {
-		const found: [string, Answer][] = [];
+	#queuedAnswers(stateId: string, model: string, questions: Questions): Record<string, Answer> {
+		const found = idMap<Answer>();
 		for (const record of this.#records) {
 			if (record.stateId !== stateId || record.model !== model) continue;
 			for (const name in questions) {
 				const asked = record.questions[name];
 				const answer = record.answers[name];
-				if (asked && answer && sameQuestion(name, asked, questions[name])) found.push([name, answer]);
+				if (asked && answer && sameQuestion(name, asked, questions[name])) found[name] = answer;
 			}
 		}
 		return found;

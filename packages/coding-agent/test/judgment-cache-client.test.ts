@@ -33,6 +33,13 @@ async function openClient(dbPath: string): Promise<JudgmentCacheClient> {
 	return client;
 }
 
+/** Resolves on the next event loop task: a result that needs another thread or a timer comes later. */
+function nextTask(): Promise<string> {
+	const { promise, resolve } = Promise.withResolvers<string>();
+	setImmediate(() => resolve("still waiting"));
+	return promise;
+}
+
 describe("judgment cache client", () => {
 	it("returns recorded answers under ids that name object members", async () => {
 		using temp = TempDir.createSync("omp-judgment-shared-");
@@ -42,8 +49,11 @@ describe("judgment cache client", () => {
 			const first = await client.lookup(MODEL, request("state", ids));
 			expect(Object.keys(first.answers)).toEqual([]);
 			client.record(MODEL, first, request("state", ids).questions, billed(ids));
-			const second = await client.lookup(MODEL, request("state", ids));
-			expect(Object.keys(second.answers).sort()).toEqual(ids);
+			const queued = await client.lookup(MODEL, request("state", ids));
+			expect(Object.keys(queued.answers).sort()).toEqual(ids);
+			await client.flush();
+			const stored = await client.lookup(MODEL, request("state", ids));
+			expect(Object.keys(stored.answers).sort()).toEqual(ids);
 		} finally {
 			await client.close();
 		}
@@ -57,11 +67,13 @@ describe("judgment cache client", () => {
 		const client = await openClient(dbPath);
 		using other = new Database(dbPath);
 		try {
-			client.record(MODEL, await client.lookup(MODEL, request("stored")), { done: QUESTION }, billed());
+			const stored = await client.lookup(MODEL, request("stored"));
+			client.record(MODEL, stored, { done: QUESTION }, billed());
 			await client.flush();
 			const unrelated = await client.lookup(MODEL, request("waiting"));
 			other.run("BEGIN IMMEDIATE");
 			client.record(MODEL, unrelated, { done: QUESTION }, billed());
+			client.record(MODEL, stored, { next: QUESTION }, billed(["next"]));
 			// On a loaded machine the thread that answers now may need longer to start than one lookup waits.
 			for (let i = 0; i < 2; i++) {
 				if ("done" in (await client.lookup(MODEL, request("stored"))).answers) break;
@@ -69,13 +81,37 @@ describe("judgment cache client", () => {
 			for (const state of ["stored", "stored", "waiting"]) {
 				expect((await client.lookup(MODEL, request(state))).answers, state).toEqual(billed().answers);
 			}
+			const both = ["done", "next"];
+			expect((await client.lookup(MODEL, request("stored", both))).answers).toEqual(billed(both).answers);
 			other.run("COMMIT");
 		} finally {
 			await client.close();
 			setInteractiveHost(previousHost);
 		}
-		expect(other.query<{ n: number }, []>("SELECT count(*) AS n FROM judgment_answer").get()?.n).toBe(2);
+		expect(other.query<{ n: number }, []>("SELECT count(*) AS n FROM judgment_answer").get()?.n).toBe(3);
 	}, 20_000);
+
+	it("answers a lookup at once when the queued writes hold every answer", async () => {
+		using temp = TempDir.createSync("omp-judgment-shared-");
+		const dbPath = temp.join("cache.db");
+		const previousHost = setInteractiveHost(true);
+		const client = await openClient(dbPath);
+		using other = new Database(dbPath);
+		try {
+			const cached = await client.lookup(MODEL, request("state"));
+			other.run("BEGIN IMMEDIATE");
+			client.record(MODEL, cached, { done: QUESTION }, billed());
+			const found = await Promise.race([
+				client.lookup(MODEL, request("state")).then(({ answers }) => answers),
+				nextTask(),
+			]);
+			expect(found).toEqual(billed().answers);
+			other.run("COMMIT");
+		} finally {
+			await client.close();
+			setInteractiveHost(previousHost);
+		}
+	});
 
 	it("drops answers instead of queueing without limit while the database is blocked", async () => {
 		using temp = TempDir.createSync("omp-judgment-shared-");

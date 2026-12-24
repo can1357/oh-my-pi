@@ -181,21 +181,15 @@ describe("shared judgment cache", () => {
 				`print("opening");
 				const cache = sharedJudgmentCache();
 				const cached = await cache.lookup(MODEL, request);
-				cache.record(MODEL, cached, request.questions, billed);
-				const deadline = Date.now() + 8_000;
-				let answers = {};
-				while (Object.keys(answers).length === 0 && Date.now() < deadline) {
-					await Bun.sleep(50);
-					({ answers } = await cache.lookup(MODEL, request));
-				}
-				print(JSON.stringify(answers));
-				await postmortem.quit(0);`,
+				cache.record(MODEL, cached, request.questions, billed);`,
 			);
 			await omp.printed("opening");
 			// Longer than the 1 s a headless host waits, shorter than an interactive host's 5 s.
 			await Bun.sleep(2_500);
 			other.run("COMMIT");
-			expect((await omp.lines()).at(-1)).toBe(JSON.stringify({ done: { type: "noul", noul: 0.9 } }));
+			// The process ends by itself once its queued write is done.
+			await omp.lines();
+			expect(storedRows(other)).toEqual({ answers: 1, usage: 1 });
 		},
 		TEST_TIMEOUT_MS,
 	);
