@@ -13,6 +13,7 @@ import type {
 	UsageReport,
 } from "../usage";
 import { isRecord } from "../utils";
+import { alibabaTokenPlanCookieError } from "../utils/alibaba-token-plan-cookie";
 import { HOUR_MS, parsePositiveTimestamp, WEEK_MS } from "./shared";
 
 const PROVIDER = "alibaba-token-plan";
@@ -127,6 +128,15 @@ async function fetchAlibabaTokenPlanUsage(
 	const credential = parseAlibabaTokenPlanCredential(params.credential.apiKey);
 	if (!credential?.cookie) return null;
 	const cookie = credential.cookie;
+	const cookieError = alibabaTokenPlanCookieError(cookie);
+	if (cookieError) {
+		ctx.logger?.warn("Alibaba Token Plan usage skipped: invalid stored Cookie", {
+			provider: PROVIDER,
+			reason: cookieError,
+			action: "Run /login alibaba-token-plan again with the complete Cookie value.",
+		});
+		return null;
+	}
 	const isChina = credential.baseUrl === ALIBABA_TOKEN_PLAN_CN_BASE_URL;
 	const consoleConfig = isChina ? CHINA_CONSOLE : INTERNATIONAL_CONSOLE;
 
