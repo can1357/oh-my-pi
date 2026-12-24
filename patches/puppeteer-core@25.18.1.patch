@@ -626,7 +626,7 @@ index 48a575b08b525d4dfe514483f0a53af4e5e1b13c..f22269643a70016f795c638635877b60
      constructor(frameOrWorker, timeoutSettings, worldId, logger) {
          super(timeoutSettings);
          this.#frameOrWorker = frameOrWorker;
-@@ -74,6 +81,19 @@ export class IsolatedWorld extends Realm {
+@@ -74,6 +81,22 @@ export class IsolatedWorld extends Realm {
       * Waits for the next context to be set on the isolated world.
       */
      async #waitForExecutionContext() {
@@ -641,6 +641,9 @@ index 48a575b08b525d4dfe514483f0a53af4e5e1b13c..f22269643a70016f795c638635877b60
 +            }
 +            if (this.#context) {
 +                return this.#context;
++            }
++            if (this.disposed) {
++                throw new Error('Execution context was destroyed');
 +            }
 +        }
          const error = new Error('Execution context was destroyed');

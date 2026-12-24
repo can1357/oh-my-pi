@@ -167,6 +167,24 @@ it("stops a wait whose page context is gone without waiting for a new context", 
 	expect(world.emitter.listenerCount("context")).toBe(0);
 });
 
+it("fails at once when the page closes while its context is being looked up", async () => {
+	const frame = { client: {}, url: () => "https://example.com/" };
+	const timeouts = new TimeoutSettings();
+	timeouts.setDefaultTimeout(500);
+	const world = new IsolatedWorld(frame as never, timeouts, MAIN_WORLD, {} as never);
+	const lookup = Promise.withResolvers<void>();
+	// Added by the repo's Puppeteer patch, so the package types don't list it.
+	(world as unknown as { setContextProvider(provider: () => Promise<void>): void }).setContextProvider(
+		() => lookup.promise,
+	);
+	const evaluated = rejectionOf(world.evaluate(() => undefined));
+
+	world[Symbol.dispose]();
+	lookup.resolve();
+
+	expect(String(await evaluated)).toContain("Execution context was destroyed");
+});
+
 it("keeps Puppeteer source attribution usable when compiled binaries expose one stack frame", () => {
 	const stackTraceLimit = Error.stackTraceLimit;
 	Error.stackTraceLimit = 1;
