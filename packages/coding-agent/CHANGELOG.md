@@ -10,7 +10,7 @@
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
 ### Added
 
-- Extensions can run a `tool_call` handler in its own process with `pi.onIsolated("tool_call", "./gate.ts")`; when it blocks, the tool call is refused at the timeout and the session keeps running
+- Extensions can run a `tool_call` handler in its own process with `pi.onIsolated("tool_call", "./gate.ts")`; when it blocks, the tool call is refused at the timeout and the session keeps running ([#24283](https://github.com/can1357/oh-my-pi/pull/24283) by [@wolfiesch](https://github.com/wolfiesch))
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
 - Pasted and `@`-mentioned MKV, AVI, WMV and M4V videos are converted to MP4 for models that take video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
