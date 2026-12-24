@@ -7232,14 +7232,14 @@ export class SessionMaintenance {
 					armedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
 				}
 				// Awaiting a remote speculation that failed permanently populates
-				// `#failedRemoteSpeculation`; advance to the next configured method
+				// `#failedSpeculations`; advance to the next configured method
 				// instead of re-sending the same failing request.
 				const liveModelAfterWait = this.#model;
 				if (
 					!armedSpec &&
 					method === "remote" &&
 					liveModelAfterWait &&
-					this.#remoteSpeculationFailed(liveModelAfterWait) &&
+					this.#failedSpeculationMethods(liveModelAfterWait).has("remote") &&
 					laterMethodUsable(methodIndex)
 				) {
 					logger.debug("In-flight remote speculation failed permanently; trying next preference", {
