@@ -485,6 +485,31 @@ it("still reports a finished step when the runtime limit passes during its save"
 	]);
 });
 
+it("sends no further step when a turn during a step's save uses up the request budget", async () => {
+	vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Parent", outcome: "injected" });
+	const { asked, fake, run, save } = heldRun(
+		{
+			parentAgentId: "Parent",
+			outputSchema: {},
+			steps: ["first", "second"],
+			settings: Settings.isolated({ "task.softRequestBudget": 2, "task.softRequestBudgetNotice": false }),
+		},
+		undefined,
+		{ sessionManager: { appendSessionInit: () => {}, appendCustomEntry: () => {} } },
+	);
+	await asked;
+	const abortsBefore = fake.aborts;
+	// The run is stopped at 1.5 times its budget.
+	for (const text of ["looking", "still looking", "almost there"]) fake.say(answer(text));
+	expect(fake.aborts).toBe(abortsBefore + 1);
+	fake.say({ ...answer(""), stopReason: "aborted" });
+	save.resolve();
+	const result = await run;
+	expect(fake.prompts).toHaveLength(1);
+	expect(result).toMatchObject({ exitCode: 0, aborted: false });
+	expect(result.output).toContain("done");
+});
+
 it("does not take the yield of a turn the parent starts during a step's save as the next step's", async () => {
 	const send = vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Parent", outcome: "injected" });
 	const yieldTool = stubTool("yield", async (_id, args) => {

@@ -3510,8 +3510,12 @@ async function driveSessionToResult(
 					const sent = sendStepReport(stepReports, report);
 					sent.catch(() => {});
 					await awaitAbortable(sent);
-					// A message can start a turn during the wait; its `yield` must not count for the next step.
-					if (saves) await settle();
+					// A message can start a turn during the wait; its `yield` must not count for the next step,
+					// and a stop that fell in it ends the chain.
+					if (saves) {
+						await settle();
+						if (abortSignal.aborted || monitor.budgetStopRequested()) break;
+					}
 				}
 			}
 			stepYieldStart = recordedYields(monitor.progress).length;
