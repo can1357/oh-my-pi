@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `busyTimeoutMs` option to `openSqliteReader`, for readers that must not wait for another connection's lock.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

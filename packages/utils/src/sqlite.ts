@@ -448,6 +448,8 @@ export interface SqliteReaderOptions {
 	 * `VACUUM INTO`, which SQLite refuses on a query-only connection even though it writes another file.
 	 */
 	queryOnly?: boolean;
+	/** How long a read waits for another connection's lock (default 3000); 0 fails at once with `SQLITE_BUSY`. */
+	busyTimeoutMs?: number;
 }
 
 /**
@@ -459,12 +461,19 @@ export interface SqliteReaderOptions {
  * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
  * open (Windows then refuses to delete it).
  */
-export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
+export function openSqliteReader(
+	filePath: string,
+	{ queryOnly = true, busyTimeoutMs = 3000 }: SqliteReaderOptions = {},
+): Database {
 	const openReadWrite = () =>
-		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
+		configureSqliteReader(
+			new Database(filePath, { readwrite: true, create: false, strict: true }),
+			queryOnly,
+			busyTimeoutMs,
+		);
 	if (walSidecarsMissing(filePath)) return openReadWrite();
 	try {
-		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
+		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly, busyTimeoutMs);
 	} catch (error) {
 		if (!isSqliteCantOpenError(error)) throw error;
 	}
@@ -484,10 +493,10 @@ function walSidecarsMissing(filePath: string): boolean {
 	return !fs.existsSync(`${filePath}-wal`) || !fs.existsSync(`${filePath}-shm`);
 }
 
-function configureSqliteReader(db: Database, queryOnly: boolean): Database {
+function configureSqliteReader(db: Database, queryOnly: boolean, busyTimeoutMs: number): Database {
 	try {
 		if (queryOnly) db.run("PRAGMA query_only = ON");
-		db.run("PRAGMA busy_timeout = 3000");
+		db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		db.query("SELECT name FROM sqlite_master LIMIT 1").get();
 		return db;
 	} catch (error) {
