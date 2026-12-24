@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { applyBinaryPatch } from "@oh-my-pi/pi-natives";
 import {
 	$which,
+	$whichAll,
 	APP_NAME,
 	compareVersions,
 	formatBytes,
@@ -273,20 +274,41 @@ async function getMiseBinDirs(tool: string): Promise<string[]> {
 	}
 }
 
+function isMiseShim(filePath: string): boolean {
+	return isPathInDirectory(filePath, path.join(getMiseDataDir(), "shims"));
+}
+
 /**
- * Name of the mise tool that owns the `omp` launcher at `ompPath`, or
- * `undefined` when mise does not own it. omp can be configured under any tool
- * name (the `oh-my-pi` registry shorthand, `github:`, `npm:`, an alias), so the
- * name comes from mise rather than a fixed list.
+ * The launcher that `ompPath` runs: the active install's when `ompPath` is a
+ * mise shim, else `ompPath` itself. A shim mise cannot resolve is returned as is.
  */
-async function getMiseTool(ompPath: string): Promise<string | undefined> {
+async function followMiseShim(ompPath: string): Promise<string> {
+	if (!isMiseShim(ompPath) || !$which("mise")) return ompPath;
+	const which = await $`mise which ${APP_NAME}`.quiet().nothrow();
+	return (which.exitCode === 0 && which.text().trim()) || ompPath;
+}
+
+/**
+ * Name of the mise tool that owns the `omp` at `ompPath`, or `undefined` when
+ * mise does not own it. `launcher` is what `ompPath` runs ({@link followMiseShim}).
+ * omp can be configured under any tool name (the `oh-my-pi` registry shorthand,
+ * `github:`, `npm:`, an alias), so the name comes from mise rather than a fixed
+ * list. mise also names the runtime (`node`) for a global package installed into
+ * it; that omp belongs to the package manager, and upgrading the runtime would
+ * drop it. A shim is owned only while a mise tool providing omp is active;
+ * otherwise it runs the next `omp` on PATH.
+ */
+async function getMiseTool(ompPath: string, launcher: string): Promise<string | undefined> {
 	if (!$which("mise")) return undefined;
-	const dataDir = getMiseDataDir();
-	const isShim = isPathInDirectory(ompPath, path.join(dataDir, "shims"));
-	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(dataDir))) return undefined;
+	const isShim = isMiseShim(ompPath);
+	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(getMiseDataDir()))) return undefined;
+	// Only a runtime's bin dir holds npm or bun next to omp. The shims dir holds
+	// every tool, so an unresolved shim says nothing about its owner.
+	const binDir = path.dirname(launcher);
+	if (!isMiseShim(launcher) && ($which("npm", { PATH: binDir }) || $which("bun", { PATH: binDir }))) return undefined;
 	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
 	const active = which.exitCode === 0 ? which.text().trim() : "";
-	if (isShim) return active || MISE_TOOL;
+	if (isShim) return active || undefined;
 	// With several tools providing omp, PATH can select a different install than `mise which`.
 	for (const tool of new Set([active, MISE_SHORTHAND, MISE_TOOL])) {
 		if (!tool) continue;
@@ -586,6 +608,32 @@ export function resolveUpdateTargetFromPath(
 	if (method === "bun" || method === "npm") return { method, path: ompPath };
 	return { method };
 }
+/** The omp an update acts on: what it runs and the mise tool that owns it, if any. */
+interface EffectiveOmp {
+	launcher: string;
+	miseTool: string | undefined;
+}
+
+/** Resolve the effective `omp` on PATH, or `undefined` when there is none. */
+async function resolveEffectiveOmp(): Promise<EffectiveOmp | undefined> {
+	const ompPath = resolveOmpPath();
+	if (!ompPath) return undefined;
+	let launcher = await followMiseShim(ompPath);
+	let miseTool = await getMiseTool(ompPath, launcher);
+	// A shim with no active mise tool forwards to the next omp on PATH: update that one.
+	// With none, stay on mise; a binary update would overwrite mise through the shim.
+	if (!miseTool && $which("mise") && isMiseShim(launcher)) {
+		const next = $whichAll(APP_NAME).find(candidate => !isMiseShim(candidate));
+		if (next) {
+			launcher = next;
+			miseTool = await getMiseTool(next, next);
+		} else {
+			miseTool = MISE_TOOL;
+		}
+	}
+	return { launcher, miseTool };
+}
+
 /**
  * Resolve how the running install should be updated.
  *
@@ -597,25 +645,28 @@ export function resolveUpdateTargetFromPath(
  * Homebrew/mise detection always runs: both managers install the standalone
  * release binaries and stay valid regardless of how the release is distributed.
  */
-async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
+async function resolveUpdateTarget(options: {
+	allowPackageManagers: boolean;
+	omp: EffectiveOmp | undefined;
+}): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
-	const ompPath = resolveOmpPath();
+	const launcher = options.omp?.launcher;
 
 	// Binary-only releases skip package-manager routing, but a symlinked
 	// launcher still needs the manager bin dirs to tell a bun/npm launcher
 	// (taken over in place) from a foreign symlink (resolved to its real
 	// binary). A plain-file install never needs the distinction, so the common
 	// case stays probe-free.
-	const probeManagers = options.allowPackageManagers || (ompPath !== undefined && isSymlinkPath(ompPath));
+	const probeManagers = options.allowPackageManagers || (launcher !== undefined && isSymlinkPath(launcher));
 	const bunBinDir = probeManagers ? await getBunGlobalBinDir() : undefined;
 	const npmBinDir = probeManagers ? await getNpmGlobalBinDir() : undefined;
 
-	if (ompPath) {
-		return resolveUpdateTargetFromPath(ompPath, bunBinDir, {
+	if (launcher) {
+		return resolveUpdateTargetFromPath(launcher, bunBinDir, {
 			allowPackageManagers: options.allowPackageManagers,
 			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
-			miseTool: await getMiseTool(ompPath),
+			miseTool: options.omp?.miseTool,
 			npmBinDir,
 		});
 	}
@@ -1079,7 +1130,10 @@ export async function verifyInstalledVersion(expectedVersion: string): Promise<I
 	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
 	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
 	if (!ompPath) return { ok: false };
-	const binaryPath = tryRealpath(ompPath) ?? ompPath;
+	// A mise shim is a symlink to mise itself, which only acts as omp when run by the
+	// shim's name: follow it to the install, or run an unresolved shim as is.
+	const launcher = await followMiseShim(ompPath);
+	const binaryPath = isMiseShim(launcher) ? launcher : (tryRealpath(launcher) ?? launcher);
 	return await verifyBinaryAtPath(binaryPath, expectedVersion);
 }
 
@@ -2368,7 +2422,7 @@ async function updateToStandaloneBinary(
 	channel: UpdateChannel,
 	onProgress?: UpdateProgressListener,
 ): Promise<string> {
-	const target = await resolveUpdateTarget({ allowPackageManagers: false });
+	const target = await resolveUpdateTarget({ allowPackageManagers: false, omp: await resolveEffectiveOmp() });
 	const fromVersion = target.method === "binary" ? await installedBuildVersion(target.path) : VERSION;
 	const build = await fetchBuild({ channel }, { fromVersion });
 	if (compareVersions(build.version, release.version) < 0 && compareVersions(build.version, VERSION) <= 0) {
@@ -2474,10 +2528,10 @@ async function runManagedUpdate(
  * fails, or when another update holds the install lock.
  */
 export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
-	const ompPath = resolveOmpPath();
-	const manager = ompPath ? await managedInstallName(ompPath) : undefined;
-	if (manager) {
-		const reason = `${ompPath} is installed and kept up to date by ${manager}; update it from ${manager}.`;
+	const omp = await resolveEffectiveOmp();
+	const manager = omp ? await managedInstallName(omp.launcher) : undefined;
+	if (omp && manager) {
+		const reason = `${omp.launcher} is installed and kept up to date by ${manager}; update it from ${manager}.`;
 		console.log(chalk.yellow(reason));
 		return { kind: "unsupported", reason };
 	}
@@ -2501,7 +2555,7 @@ export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutco
 		let target: UpdateTarget | undefined;
 		let targetError: unknown;
 		try {
-			target = await resolveUpdateTarget({ allowPackageManagers: true });
+			target = await resolveUpdateTarget({ allowPackageManagers: true, omp });
 		} catch (err) {
 			targetError = err;
 		}

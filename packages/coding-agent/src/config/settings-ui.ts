@@ -1,6 +1,7 @@
 import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost } from "./settings-defs";
 import { isSettingsInitialized, Settings, settings } from "./settings";
 import { orderedSettings } from "./all-settings";
+import { acknowledgeDefaultIfTracked } from "../modes/default-changes";
 import { type AnySetting, lookup } from "./registry";
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
@@ -20,6 +21,7 @@ import { cfgToolsRestrictedFolders } from "../tools/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
 import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
 import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
+import { cfgToolsTextToolCalls } from "../session/context-settings";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 
@@ -49,6 +51,7 @@ const CONDITIONS: Record<string, () => boolean> = {
 	restrictedFoldersNotProject: whenSettings(s => cfgToolsRestrictedFolders.provenance(s) !== "project"),
 	perCallModelAllowNotProject: whenSettings(s => cfgTaskPerCallModelAllow.provenance(s) !== "project"),
 	unpausedProvidersNotProject: whenSettings(s => cfgAuthUnpausedProviders.provenance(s) !== "project"),
+	textToolCallsNotProject: whenSettings(s => cfgToolsTextToolCalls.provenance(s) !== "project"),
 	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
 	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
@@ -101,7 +104,11 @@ export function createSettingsHost(): SettingsHost {
 	return {
 		entries,
 		get: path => lookup(path)?.layered(settings),
-		set: (path, value) => resolve(path).set(settings, value),
+		set: (path, value) => {
+			const setting = resolve(path);
+			setting.set(settings, value);
+			void acknowledgeDefaultIfTracked(settings, setting);
+		},
 		unset: path => resolve(path).unset(settings),
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,
 		validateProviderLimits: validateProviderMaxInFlightRequests,

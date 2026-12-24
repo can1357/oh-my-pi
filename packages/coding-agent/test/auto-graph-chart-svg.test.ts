@@ -863,4 +863,57 @@ describe("chart label column", () => {
 		expect(end(head!.x, head!.content)).toBeLessThan(name!.x);
 		expect(end(name!.x, name!.content)).toBeLessThan(Number(bars[0]![1]));
 	});
+
+	// Issue #23654: a group head that misses the label column wrapped to one clipped line while
+	// member names and scorecard heads in the same column wrap over two lines.
+	it("wraps a long group head over two lines like the member names beside it", () => {
+		const table = analyzeTable(
+			["Category", "Process", "Memory"],
+			[
+				["background applications running", "Chrome Helper (Renderer)", "812"],
+				["background applications running", "Slack Helper (GPU process)", "410"],
+				["background applications running", "Telegram Desktop updater", "250"],
+				["message queue processing workers", "Chrome Helper (Renderer)", "200"],
+				["message queue processing workers", "Slack Helper (GPU process)", "120"],
+			],
+		);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		const heads = [...svg.matchAll(/<text [^>]*font-weight="600"[^>]*>([^<]*)<\/text>/g)].map(match => match[1]!);
+		// Both lines fit without losing any of the original words.
+		expect(heads).toEqual(["background", "applications running", "message queue", "processing workers"]);
+	});
+
+	function groupedRows(count: number, heading: string, member: string) {
+		const rows = Array.from({ length: count }, (_, i) => [
+			i < Math.ceil(count / 2) ? heading : "Other Services",
+			`${member}${i}`,
+			count > 12 && i < Math.ceil(count / 2) ? "100000" : String(100 - i),
+		]);
+		const table = analyzeTable(["Category", "Process", "Memory"], rows);
+		return buildChart(table, planChart(table)!)!;
+	}
+	const longHead = "background applications running in the foreground on every workstation";
+	it("wraps the original heading without splitting a neighboring heading that fits", () => {
+		const spec = groupedRows(6, "background applications", "W".repeat(27));
+		const heads = labels(renderChartSvg(spec))
+			.filter(label => label.bold)
+			.map(label => label.content);
+		expect(heads).toEqual(["background", "applications", "Other Services"]);
+	});
+	it("keeps headings on one line across two stacked bands with thirteen rows in total", () => {
+		const spec = groupedRows(13, longHead, "Task");
+		const svg = renderChartSvg({ ...spec, kind: "stacked" });
+		const heads = labels(svg).filter(label => label.bold);
+		expect(heads.map(label => label.content)).toHaveLength(2);
+		expect(heads[0]!.content).toEndWith("…");
+	});
+	it("reserves a full wrapped row for a heading even with single-line members", () => {
+		const items = labels(renderChartSvg(groupedRows(6, longHead, "T")));
+		const members = items.filter(item => /^T[0-5]$/.test(item.content));
+		const heads = items.filter(item => item.bold);
+		expect(heads).toHaveLength(3);
+		expect(members).toHaveLength(6);
+		expect(members[1]!.y - members[0]!.y).toBeGreaterThanOrEqual(30);
+		expect(heads[1]!.y + heads[1]!.size).toBeLessThan(members[1]!.y);
+	});
 });

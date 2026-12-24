@@ -1,8 +1,9 @@
 // #19456: quota reports need the durable row ID for the session that actually consumed quota.
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
+import { logger } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import { oauthCredential, seededAuthStore } from "./helpers/uai1";
 
@@ -106,4 +107,28 @@ it("reports the sticky row the session resolved, and nothing once an env key tak
 it("attributes a usesRequestKey probe to the stored row the resolved key belongs to", async () => {
 	const { find } = await setup([apiKeyRow(2, "account-two")], "anthropic", true);
 	expect((await find()).map(report => report.metadata?.credentialId)).toEqual([2]);
+});
+
+it("skips a usage provider whose support check throws and still reports the others", async () => {
+	const broken = (id: number): StoredAuthCredential => ({
+		...apiKeyRow(id, `secret-${id}`),
+		provider: "acme-broken",
+	});
+	const { storage, find } = await setup([apiKeyRow(2, "account-two"), broken(4), broken(5)]);
+	storage.usage.setProvider("acme-broken", {
+		id: "acme-broken",
+		supports: ({ credential }) => {
+			throw new Error(`unexpected ${credential.apiKey}`);
+		},
+		fetchUsage: async () => null,
+	});
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	try {
+		expect(await find()).toHaveLength(1);
+		expect(await find()).toHaveLength(1);
+		expect(warn.mock.calls.filter(call => JSON.stringify(call).includes("acme-broken"))).toHaveLength(1);
+		expect(JSON.stringify(warn.mock.calls)).not.toContain("secret-");
+	} finally {
+		warn.mockRestore();
+	}
 });
