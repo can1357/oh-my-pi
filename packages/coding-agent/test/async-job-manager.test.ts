@@ -656,6 +656,30 @@ describe("AsyncJobManager", () => {
 			}),
 	);
 
+	test("keeps a row a watcher takes while its eviction waits on a failed delivery attempt", () =>
+		withFakeTimers(async () => {
+			// Retention already elapsed behind a parked push the foreground consumed; a watch that begins before
+			// that attempt settles must still find its row, and the release of the watch must expire it.
+			const { manager, gate } = parkedMainManager({ retentionMs: 60_000, consumedResultEvictionMs: 25 });
+			const jobId = manager.register("task", "parked", async () => "done", { ownerId: "Main" });
+			await manager.waitForAll();
+			await waitForCondition(() => manager.getDeliveryState({ ownerId: "Main" }).delivering);
+
+			expect(manager.consumeJobResults([jobId])).toBe(1);
+			vi.advanceTimersByTime(120_000);
+			manager.watchJobs([jobId]);
+
+			gate.reject(new Error("sink failed"));
+			await scheduler.yield();
+
+			expect(manager.getJob(jobId)?.status).toBe("completed");
+
+			expect(manager.unwatchJobs([jobId])).toBe(1);
+			vi.advanceTimersByTime(25);
+			expect(manager.getJob(jobId)).toBeUndefined();
+			await manager.dispose();
+		}));
+
 	test("still evicts an unconsumed row on retention while its delivery hangs", () =>
 		withFakeTimers(async () => {
 			const manager = new AsyncJobManager({ retentionMs: 60_000, consumedResultEvictionMs: 25 });

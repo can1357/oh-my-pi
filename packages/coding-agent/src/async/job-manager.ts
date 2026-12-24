@@ -478,12 +478,7 @@ export interface AsyncJobRunContext {
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
 export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJobRunResult>;
 
-/**
- * The job surface sessions, tools and subagents use on their root's manager.
- * {@link AsyncJobManager} implements it on the root's thread; a subagent worker
- * holds a remote implementation (`thread/services/async-jobs-remote.ts`) whose
- * job ids, rows and deliveries stay on the root's manager.
- */
+/** Options for {@link AsyncJobManagerApi.watchJobs} and {@link AsyncJobManagerApi.unwatchJobs}. */
 export interface AsyncJobWatchOptions {
 	/**
 	 * Keep settled job rows from expiring while watched. Defaults to true.
@@ -493,6 +488,12 @@ export interface AsyncJobWatchOptions {
 	holdEviction?: boolean;
 }
 
+/**
+ * The job surface sessions, tools and subagents use on their root's manager.
+ * {@link AsyncJobManager} implements it on the root's thread; a subagent worker
+ * holds a remote implementation (`thread/services/async-jobs-remote.ts`) whose
+ * job ids, rows and deliveries stay on the root's manager.
+ */
 export interface AsyncJobManagerApi {
 	/** Refuse if this owner's jobs (or their retained cleanups) can still write; otherwise fence new jobs. */
 	freezeProjectJobs(ownerId?: string): void;
@@ -1808,7 +1809,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// The settled attempt may re-arm this job's timer (consumed grace);
 			// only evict when nothing replaced this one in the meantime.
 			void inFlight.then(() => {
-				if (this.#evictionTimers.get(jobId) === timer) this.#evictJob(jobId, "expired");
+				if (this.#evictionTimers.get(jobId) !== timer) return;
+				if (this.#evictionWatchedJobs.has(jobId)) {
+					// Watched while the attempt was in flight: whoever releases the watch arms eviction anew.
+					this.#evictionTimers.delete(jobId);
+					return;
+				}
+				this.#evictJob(jobId, "expired");
 			});
 		}, delay);
 		timer.unref();
@@ -2193,16 +2200,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * not settled (a cancelled job still unwinding) is skipped: its settle path arms its own eviction.
 	 */
 	#armWaveEviction(jobId: string): void {
-		const row = this.#jobs.get(jobId);
-		if (row?.deliveryGroup === undefined || row.endTime === undefined || this.#evictionTimers.has(jobId)) return;
-		this.#scheduleEviction(
-			jobId,
-			this.#consumedJobResults.has(jobId) && this.#consumedResultMayShorten(row)
-				? this.#consumedResultEvictionMs
-				: undefined,
-		);
+		if (this.#jobs.get(jobId)?.deliveryGroup === undefined) return;
+		this.#armDeferredEviction(jobId);
 	}
 
+	/**
+	 * Arm the eviction {@link #scheduleEviction} put off while a settled row was owed or watched. A row whose run has
+	 * not settled (a cancelled job still unwinding) is skipped: its settle path arms its own eviction. A consumed
+	 * result whose row may shorten takes the short grace instead of full retention.
+	 */
 	#armDeferredEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
 		if (!row || row.endTime === undefined || this.#evictionWatchedJobs.has(jobId) || this.#evictionTimers.has(jobId))

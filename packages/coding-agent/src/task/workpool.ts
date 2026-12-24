@@ -50,6 +50,8 @@ export interface WorkPoolBatch {
 	agentId: string;
 	items: WorkPoolItem[];
 	jobId: string;
+	/** Generation the manager gave {@link jobId}'s row when this batch registered it; the pool accepts a row only under both. */
+	jobGeneration?: number;
 	startedAt: number;
 	status: "running" | "completed" | "failed" | "cancelled";
 	output?: string;
@@ -132,7 +134,6 @@ export class WorkPool {
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
-	readonly #batchJobRefs = new Map<WorkPoolBatch, { id: string; generation: number }>();
 	readonly #freshQueue: WorkPoolItem[] = [];
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
@@ -441,8 +442,7 @@ export class WorkPool {
 		);
 		batch.jobId = jobId;
 		agent.jobId = jobId;
-		const job = manager.getJob(jobId);
-		if (job) this.#batchJobRefs.set(batch, { id: job.id, generation: job.generation });
+		batch.jobGeneration = manager.getJob(jobId)?.generation;
 		// The pool keeps each batch's result for its aggregate summary, so these
 		// watches only silence per-batch deliveries; they must not pin finished rows.
 		manager.watchJobs([jobId], { holdEviction: false });
@@ -457,10 +457,9 @@ export class WorkPool {
 	 * so comparing object references would never match over a worker link.
 	 */
 	#liveBatchJob(batch: WorkPoolBatch): AsyncJob | undefined {
-		const ref = this.#batchJobRefs.get(batch);
-		if (!ref) return undefined;
-		const job = this.session.asyncJobManager?.getJob(ref.id);
-		return job?.generation === ref.generation ? job : undefined;
+		if (batch.jobGeneration === undefined) return undefined;
+		const job = this.session.asyncJobManager?.getJob(batch.jobId);
+		return job?.generation === batch.jobGeneration ? job : undefined;
 	}
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {

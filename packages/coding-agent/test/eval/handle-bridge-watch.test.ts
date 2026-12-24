@@ -7,6 +7,7 @@ import * as taskDiscovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as taskExecutor from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
 const managers = new Set<AsyncJobManager>();
 const pendingGates: Array<() => void> = [];
@@ -177,6 +178,59 @@ describe("eval wait job watching", () => {
 
 		vi.advanceTimersByTime(30);
 		expect(manager.getJob(fast.id)).toBeUndefined();
+	});
+
+	it("delivers an early finisher exactly once when the wait is aborted while another handle runs", async () => {
+		vi.useFakeTimers();
+		mockTaskAgent();
+		const fastGate = makeGate("fast", "fast ok");
+		const slowGate = makeGate("slow", "slow ok");
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
+			const gate = options.task.includes("JOB_FAST") ? fastGate : slowGate;
+			return await Promise.race([
+				gate.promise,
+				// A cancelled agent stops where it is; without this the aborted wait would hang on it.
+				new Promise<SingleResult>((_, reject) => {
+					const signal = options.signal;
+					if (!signal) return;
+					const fail = (): void => reject(new Error("aborted"));
+					if (signal.aborted) fail();
+					else signal.addEventListener("abort", fail, { once: true });
+				}),
+			]);
+		});
+
+		const delivered: string[] = [];
+		const ownerId = `Main-${++ownerSeq}`;
+		const manager = createOwnedManager(ownerId, { retentionMs: 1_000, consumedResultEvictionMs: 25 }, jobId =>
+			delivered.push(jobId),
+		);
+		const session = makeSession(manager, ownerId);
+		const fast = await runEvalAgent({ prompt: "JOB_FAST" }, { session });
+		const slow = await runEvalAgent({ prompt: "JOB_SLOW" }, { session });
+
+		const controller = new AbortController();
+		const waiting = runEvalWait(
+			{
+				items: [
+					{ kind: "agent", id: fast.id },
+					{ kind: "agent", id: slow.id },
+				],
+			},
+			{ session, signal: controller.signal },
+		);
+
+		fastGate.resolve(makeResult(fast.id, "fast ok"));
+		await manager.getJob(fast.id)?.promise;
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		expect(delivered).toEqual([]);
+
+		controller.abort(new Error("eval cancelled"));
+		await expect(waiting).rejects.toBeInstanceOf(ToolAbortError);
+
+		// The aborted wait consumed nothing, so unwatching must hand the finished result back once.
+		await manager.drainDeliveries({ timeoutMs: 1_000 });
+		expect(delivered).toEqual([fast.id]);
 	});
 
 	it("unwatches still-running jobs when runEvalWait times out so they deliver on settlement", async () => {
