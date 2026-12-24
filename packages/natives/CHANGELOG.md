@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed compacting a session into images keeping every glyph of the chosen font in memory until exit: about 230 MB per process with a large CJK font such as WenQuanYi Zen Hei.
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
