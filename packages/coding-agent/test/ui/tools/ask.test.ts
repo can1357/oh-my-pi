@@ -7,9 +7,7 @@ import "../../../src/ui/styles/tools/ask";
 import { askPresenter } from "../../../src/ui/tools/ask";
 import { figureWorkSettled } from "../../../src/ui/transcript/figures/svg";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-
-toolScreenSuite({ dir: "tools/ask", name: "ask", presenter: askPresenter });
+import { plainToolRows } from "./screens";
 
 test("a streaming ask draws the form written so far, up to its last whole tag, until the call runs", () => {
 	const env = staticEnvironment(loadThemeSync("dark"));

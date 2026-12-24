@@ -1,5 +1,7 @@
 import * as path from "node:path";
 
+const GLSL: readonly [string, string] = ["glsl", "glsl"];
+
 /**
  * Extension segment → [highlight language id, LSP language id].
  * Highlight ids match tree-sitter / native highlighter; LSP ids match Language Server Protocol.
@@ -35,6 +37,25 @@ const EXTENSION_LANG: Record<string, readonly [string, string]> = {
 	cuh: ["cpp", "cpp"],
 	ino: ["cpp", "cpp"],
 	zig: ["zig", "zig"],
+
+	// GLSL shaders
+	glsl: GLSL,
+	comp: GLSL,
+	vert: GLSL,
+	frag: GLSL,
+	geom: GLSL,
+	tesc: GLSL,
+	tese: GLSL,
+	mesh: GLSL,
+	task: GLSL,
+	rgen: GLSL,
+	rchit: GLSL,
+	rahit: GLSL,
+	rmiss: GLSL,
+	rint: GLSL,
+	rcall: GLSL,
+	vsh: GLSL,
+	fsh: GLSL,
 
 	// Scripting
 	py: ["python", "python"],

@@ -53,7 +53,7 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
@@ -1740,7 +1740,7 @@ export class SelectorController {
 			await this.#rewindTo(prompt.id, { turn: "edit", silent: true, mergeDraft: true });
 			return;
 		}
-		// No user request on the branch (a continue shortcut): still stop the unstarted turn.
+		// The prompt has not reached the branch yet: still stop the unstarted turn.
 		await this.ctx.session.abortForRewind();
 		await this.#rebuildEditedTranscript();
 	}
@@ -2311,7 +2311,8 @@ export class SelectorController {
 				historyMatcher,
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
-				loadAllSessions: () => SessionManager.listAllForPicker(),
+				loadAllSessions: () =>
+					SessionManager.listAllForPicker(undefined, this.ctx.sessionManager.getLaunchSessionDir()),
 				loadFamilyTree: paths => readFamilyTree(paths),
 				pinnedIds,
 				// Tolerant of partial contexts and in-memory sessions (undefined file means no marker).
@@ -3028,7 +3029,7 @@ export class SelectorController {
 						? undefined
 						: () => {
 								const session = AgentRegistry.global().get(agentId)?.session;
-								return session && isLocalAgentSession(session) ? session.obfuscator : undefined;
+								return session ? localObfuscator(session) : undefined;
 							},
 					settings: this.ctx.settings,
 				});
