@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming sessions with large saved Bash or eval diffs now shows a bounded set of previews and a count of the remaining files instead of freezing the TUI, and a cut-short imported Codex patch now says so on its card ([#23061](https://github.com/can1357/oh-my-pi/issues/23061)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

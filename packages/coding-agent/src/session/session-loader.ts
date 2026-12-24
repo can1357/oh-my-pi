@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
+import { boundLoadedFileChanges } from "../tools/file-change-limits";
 import {
 	BlobStore,
 	isBlobRef,
@@ -38,6 +39,7 @@ import {
 	type SessionTitleUpdate,
 	titleUpdateFromSlot,
 } from "./session-title-slot";
+import { jobResultOf } from "./transcript/tool-execution";
 
 const LF = new Uint8Array([0x0a]);
 
@@ -171,6 +173,16 @@ function applyTitleSlot(entry: FileEntry | undefined, slot: SessionTitleUpdate |
 	}
 }
 
+/** Trim legacy previews before keeping or handing off a parsed entry. */
+function boundEntryFileChanges(entry: FileEntry): void {
+	if (entry?.type === "message" && entry.message?.role === "toolResult") {
+		boundLoadedFileChanges(entry.message.toolName, entry.message.details);
+	} else if (entry?.type === "custom") {
+		const job = jobResultOf(entry);
+		if (job) boundLoadedFileChanges(job.toolName, job.result.details);
+	}
+}
+
 function sessionContentReader(content: string) {
 	const { body, slot } = splitTitleSlot(content);
 	let malformedRecords = 0;
@@ -181,6 +193,7 @@ function sessionContentReader(content: string) {
 		},
 		result(entries: FileEntry[]): SessionLoadResult {
 			applyTitleSlot(entries[0], slot);
+			for (const entry of entries) boundEntryFileChanges(entry);
 			return {
 				entries,
 				titleSlot: slot,
@@ -296,6 +309,7 @@ export async function visitEntriesFromFileStream(
 					applyTitleSlot(entry, titleSlot);
 				}
 				try {
+					boundEntryFileChanges(entry);
 					if (visit(entry) === false) {
 						stopped = true;
 						break;

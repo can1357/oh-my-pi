@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { jobResultOf } from "../src/session/transcript/tool-execution";
 
 // Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
 // parseSessionContent on identical content. loadEntriesFromFileStream works on any file size (8MiB is only
@@ -106,6 +107,56 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		const stream = await sessionLoader.loadEntriesFromFileStream(writeTemp(content));
 		expect(stream).toEqual(sessionLoader.parseSessionContent(content));
 		expect(JSON.stringify(stream.entries)).not.toContain("\uFFFD");
+	});
+
+	it("bounds saved bash previews by count and UTF-8 bytes before restoring calls and background jobs", async () => {
+		const edit = (index: number, diff: string) => ({
+			tool: "edit",
+			args: { path: `/tmp/file-${index}` },
+			inner: { diff },
+		});
+		const changes = Array.from({ length: 35 }, (_, index) => edit(index, "-1 old\n+1 new"));
+		const text = "界".repeat(20 * 1024);
+		const jobChanges = [
+			...Array.from({ length: 3 }, (_, index) => edit(index, text)),
+			{ tool: "write", args: { path: "/tmp/created", content: text } },
+			edit(4, text),
+			{ tool: "edit", args: { path: "/tmp/from" }, inner: { diff: "", move: "/tmp/to" } },
+		];
+		const output = { content: [{ type: "text", text: "command output" }], isError: false };
+		const content = [
+			HEADER_LINE,
+			JSON.stringify({
+				type: "message",
+				id: "foreground",
+				parentId: null,
+				timestamp: ISO,
+				message: { ...output, role: "toolResult", toolName: "bash", toolCallId: "call", details: { changes } },
+			}),
+			JSON.stringify({
+				type: "custom",
+				id: "background",
+				parentId: "foreground",
+				timestamp: ISO,
+				customType: "job_result",
+				data: {
+					toolName: "bash",
+					toolCallId: "job",
+					result: { ...output, details: { changes: jobChanges, changesOmitted: 2 } },
+				},
+			}),
+		].join("\n");
+		const file = writeTemp(content);
+		const loaded = await sessionLoader.loadSessionFile(file);
+		expect(await sessionLoader.loadEntriesFromFileStream(file)).toEqual(loaded);
+		expect(sessionLoader.parseSessionContent(content)).toEqual(loaded);
+		expect(loaded.entries[1]).toMatchObject({
+			message: { ...output, details: { changes: changes.slice(0, 32), changesOmitted: 3 } },
+		});
+		expect(jobResultOf(loaded.entries[2]!)?.result).toMatchObject({
+			...output,
+			details: { changes: jobChanges.slice(0, 4), changesOmitted: 5 },
+		});
 	});
 
 	it("preserves a large multibyte record and its signature around malformed records", async () => {

@@ -435,6 +435,10 @@ function paintEdit(node: UiNode, cx: PaintContext): Block {
 		if (index > 0) rows.push("");
 		rows.push(...cardRows(state, card, width));
 	});
+	if (edit.notes && edit.notes.length > 0) {
+		if (rows.length > 0) rows.push("");
+		for (const note of edit.notes) rows.push(truncate(cx.theme.fg("dim", note), width));
+	}
 	const pending = edit.pending ?? 0;
 	if (pending > 0) {
 		if (rows.length > 0) rows.push("");

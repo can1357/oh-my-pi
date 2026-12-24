@@ -69,6 +69,8 @@ export interface EditToolDetails extends Pick<ToolFileTargets, "editedPaths"> {
 	diff: string;
 	/** The file changed, but its diff would exceed the transcript preview budget. */
 	diffOmitted?: boolean;
+	/** Number of changed files with no card, for imported Codex patches. */
+	changesOmitted?: number;
 	/** Why the edit failed, as the engine classed it (`unseen_lines`, `stale_tag`, `parse`, …) */
 	errorKind?: string;
 	/** Operations the engine rejected while the payload's others applied (the result is an error, but `diff` landed). */
