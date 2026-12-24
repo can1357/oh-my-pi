@@ -313,6 +313,7 @@ import type {
 } from "./types";
 import type { ConversationPosition } from "./utils/conversation-position";
 import { feedback, type ShowStatusOptions } from "./view-model/chrome/status-notice";
+import type { FigureDisplay } from "../ui/overlays/panels/btw-figures";
 import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
@@ -1567,8 +1568,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showWarning("That command is unavailable for a subagent running on a worker thread");
 		return undefined;
 	}
-	get assistantImagesVisible(): boolean {
-		return this.#display.showImages();
+	get figureDisplay(): FigureDisplay {
+		return this.#display;
 	}
 	get tableChartsVisible(): boolean {
 		return this.#focusController.target === undefined;
