@@ -67,6 +67,7 @@ import {
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { validateAgentSpotlightOverrides } from "../config/agent-spotlight";
 import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -202,6 +203,7 @@ import {
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
+	cfgTaskAgentSpotlightOverrides,
 	cfgTaskCapEffortAtParent,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
@@ -222,6 +224,7 @@ import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } fro
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getRetryFallbackRole, installRetryFallbackRole } from "../session/retry-fallback-chains";
+import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
 import {
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionThresholdPercent,
@@ -1439,8 +1442,9 @@ function inheritedSubagentServiceTiers(
 /**
  * Values of the root (non-subagent) settings a subagent chain started from.
  * Per-agent entries (`task.agentCompactionThresholdOverrides`,
- * `task.agentCacheRetentionOverrides`) apply only to the agent they name; every
- * other descendant resolves against these root values, not an ancestor's override.
+ * `task.agentCacheRetentionOverrides`, `task.agentSpotlightOverrides`) apply only
+ * to the agent they name; every other descendant resolves against these root
+ * values, not an ancestor's override.
  */
 const kChainRoot = Symbol("task.chainRoot");
 
@@ -1457,6 +1461,11 @@ export interface RootCompactionThresholds extends CompactionThresholdPair {
 interface SubagentChainRoot {
 	compactionThresholds: RootCompactionThresholds;
 	cacheRetention: CacheRetentionSettingValue;
+	/**
+	 * `spotlight.experiment.enabled`, recorded only below an agent with its own `task.agentSpotlightOverrides`
+	 * entry. Other descendants read the switch live, so turning it off mid-session still stops their requests.
+	 */
+	spotlightEnabled?: boolean;
 }
 
 /** Settings from {@link createSubagentSettings}, tagged with its chain's root values. */
@@ -1469,6 +1478,17 @@ export function cacheRetentionSettings(
 	retention: CacheRetentionSettingValue | undefined,
 ): Readonly<Record<string, unknown>> | undefined {
 	return retention === undefined ? undefined : { "providers.cacheRetention": retention };
+}
+
+/** Settings overrides applying `agentName`'s exact-name `task.agentSpotlightOverrides` entry, at spawn and cold revive. */
+export function agentSpotlightSettings(
+	settings: Settings,
+	agentName: string | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+	const overrides = validateAgentSpotlightOverrides(cfgTaskAgentSpotlightOverrides.get(settings));
+	return agentName !== undefined && Object.hasOwn(overrides, agentName)
+		? { "spotlight.experiment.enabled": overrides[agentName] }
+		: undefined;
 }
 
 /**
@@ -1518,10 +1538,10 @@ export function createSubagentSettings(
 	const subagentTiers = resolveSubagentServiceTier(cfgTierSubagent.get(baseSettings), inheritedTiers);
 	// A parent subagent's own per-agent threshold must not leak to its children: descendants
 	// of a subagent pin the root's thresholds. A root parent's children read them through live.
-	// The same holds for a parent subagent's own cache retention entry.
+	// The same holds for a parent subagent's own cache retention and Spotlight entries.
 	const inheritedRoot = baseSettings[kChainRoot];
 	const inheritedRootThresholds = inheritedRoot?.compactionThresholds;
-	const chainRoot: SubagentChainRoot = inheritedRoot ?? {
+	let chainRoot: SubagentChainRoot = inheritedRoot ?? {
 		compactionThresholds: {
 			thresholdPercent: cfgCompactionThresholdPercent.get(baseSettings),
 			thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
@@ -1529,6 +1549,9 @@ export function createSubagentSettings(
 		},
 		cacheRetention: cfgProvidersCacheRetention.get(baseSettings),
 	};
+	if (chainRoot.spotlightEnabled === undefined && overrides?.["spotlight.experiment.enabled"] !== undefined) {
+		chainRoot = { ...chainRoot, spotlightEnabled: cfgSpotlightExperimentEnabled.get(baseSettings) };
+	}
 	// Every other setting reads through to the parent live; writes on the overlay stay local.
 	const subagentSettings: SubagentChainSettings = baseSettings.overlay(
 		{
@@ -1538,6 +1561,9 @@ export function createSubagentSettings(
 				"compaction.modelThresholdsEnabled": inheritedRootThresholds.modelThresholdsEnabled,
 			}),
 			...cacheRetentionSettings(inheritedRoot?.cacheRetention),
+			...(inheritedRoot?.spotlightEnabled !== undefined && {
+				"spotlight.experiment.enabled": inheritedRoot.spotlightEnabled,
+			}),
 			// A subagent's thinking level is chosen at spawn (agent definition, `effort`, or this
 			// snapshot of the parent default); a later parent default edit must not re-steer it.
 			defaultThinkingLevel: cfgDefaultThinkingLevel.get(baseSettings),
@@ -1662,6 +1688,8 @@ interface SubagentRunMonitor {
 	yieldTurnStopRequested(): boolean;
 	/** Resolves when the yield turn-stop session abort has settled (immediately when none fired). */
 	waitForYieldTurnStop(): Promise<void>;
+	/** Calls `listener` each time a yield or budget turn-stop fires, until the returned unsubscribe runs or the run finishes. */
+	onTurnStop(listener: () => void): () => void;
 	/**
 	 * While held, a successful terminal `yield` stops the free-running turn
 	 * (like a yield while something can still wake the run) instead of ending the run,
@@ -1809,6 +1837,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let yieldAcceptedAt: number | undefined;
 	let yieldTurnStopRequested = false;
 	let yieldTurnStopPromise: Promise<void> | null = null;
+	const turnStopListeners = new Set<() => void>();
+	const notifyTurnStop = () => {
+		for (const listener of turnStopListeners) listener();
+	};
 	/** Later steps remain: see {@link SubagentRunMonitor.holdForSteps}. */
 	let stepsHeld = false;
 	/** The latest yield reported an error (`status: "aborted"`). */
@@ -1938,6 +1970,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					});
 				})
 			: Promise.resolve();
+		notifyTurnStop();
 	};
 
 	const failWithError = (message: string) => {
@@ -1964,6 +1997,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					});
 				})
 			: Promise.resolve();
+		notifyTurnStop();
 	};
 
 	// Handle abort signal
@@ -2962,6 +2996,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 			}
 		},
+		onTurnStop: listener => {
+			turnStopListeners.add(listener);
+			return () => {
+				turnStopListeners.delete(listener);
+			};
+		},
 		holdForSteps: (held: boolean) => {
 			stepsHeld = held;
 		},
@@ -3025,6 +3065,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		scheduleProgress,
 		finish: () => {
 			resolved = true;
+			turnStopListeners.clear();
 			listenerController.abort();
 			if (runtimeTimeoutId !== undefined) {
 				clearTimeout(runtimeTimeoutId);
@@ -3296,7 +3337,12 @@ async function driveSessionToResult(
 		// loop: a turn without a yield first waits for its run to end, then
 		// spends reminders only after there is nothing left to wait for.
 		// A yield also waits for the run to end; each delivered result
-		// supersedes the previous yield and demands a fresh one.
+		// supersedes the previous yield and demands a fresh one. A turn-stop
+		// that lands during either wait ends it early: after a yield, the
+		// branches below hand off or announce the jobs still running; after a
+		// budget stop, the ladder demands the forced final yield now, while
+		// jobs still run, instead of letting more wake turns spend requests
+		// past the budget before the run ends.
 		//
 		// A final yield while something can still wake the run (an owned
 		// background job, a live child agent, a queued peer message) is a
@@ -3335,6 +3381,20 @@ async function driveSessionToResult(
 					label,
 					error: err instanceof Error ? err.message : String(err),
 				});
+			}
+		};
+		const waitForRunEndOrTurnStop = async (): Promise<void> => {
+			checkAbort();
+			if (monitor.yieldTurnStopRequested()) return;
+			const wake = Promise.withResolvers<void>();
+			const unsubscribe = monitor.onTurnStop(wake.resolve);
+			let runEnd: Promise<void> | undefined;
+			try {
+				runEnd = session.waitForRunEnd();
+				await awaitAbortable(Promise.race([runEnd, wake.promise]));
+			} finally {
+				unsubscribe();
+				void runEnd?.catch(() => {});
 			}
 		};
 		const settle = async (): Promise<void> => {
@@ -3392,7 +3452,7 @@ async function driveSessionToResult(
 					break;
 				}
 				if (!yielded) {
-					await awaitAbortable(session.waitForRunEnd());
+					await waitForRunEndOrTurnStop();
 					continue;
 				}
 				if (!asyncPendingNoticeSent) {
@@ -3414,7 +3474,7 @@ async function driveSessionToResult(
 						continue;
 					}
 				}
-				await awaitAbortable(session.waitForRunEnd());
+				await waitForRunEndOrTurnStop();
 				// Results delivered before the run ended invalidated the
 				// recorded yield: the next iteration's ladder demands a fresh one.
 			}
@@ -5561,6 +5621,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		{
 			...compactionThresholdSettings(options.compactionThresholdOverride),
 			...cacheRetentionSettings(options.cacheRetentionOverride),
+			...agentSpotlightSettings(settings, agent.name),
 			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),

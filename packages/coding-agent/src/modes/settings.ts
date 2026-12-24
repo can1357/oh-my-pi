@@ -1274,7 +1274,7 @@ export const cfgSteeringTarget = register({
 		group: "Input",
 		label: "Steering Target",
 		description:
-			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on (press Enter twice quickly to send straight to the agent)",
 	},
 });
 

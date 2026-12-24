@@ -89,8 +89,10 @@ export interface CredentialRowStore {
 export interface CredentialCacheStore {
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
 	setCache(key: string, value: string, expiresAtSec: number): void;
-	/** Drop all cache rows whose keys start with the supplied prefix. */
-	deleteCachePrefix?(prefix: string): void;
+	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */
+	deleteCachePrefix?(prefix: string, except?: readonly string[]): void;
+	/** Keys of the unexpired cache rows that start with `prefix`. */
+	listCacheKeys?(prefix: string): string[];
 	cleanExpiredCache(): void;
 }
 
