@@ -219,9 +219,22 @@ export function splitServers(servers: Array<[string, ServerConfig]>): {
 }
 
 export function getLspServers(config: LspConfig): Array<[string, ServerConfig]> {
-	return (Object.entries(config.servers) as Array<[string, ServerConfig]>).filter(
-		([, serverConfig]) => !isCustomLinter(serverConfig),
-	);
+	const entries: Array<[string, ServerConfig]> = [];
+	const seen = new Set<string>();
+	const add = (name: string, serverConfig: ServerConfig): void => {
+		if (isCustomLinter(serverConfig)) return;
+		const key = `${name}\0${serverConfig.resolvedCommand ?? serverConfig.command}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		entries.push([name, serverConfig]);
+	};
+	for (const [name, serverConfig] of Object.entries(config.servers)) add(name, serverConfig);
+	if (config.nested) {
+		for (const { servers } of config.nested.pythonProjects.values()) {
+			for (const [name, serverConfig] of Object.entries(servers)) add(name, serverConfig);
+		}
+	}
+	return entries;
 }
 
 export function getLspServersForFile(config: LspConfig, filePath: string): Array<[string, ServerConfig]> {
