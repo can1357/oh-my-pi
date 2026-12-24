@@ -20,7 +20,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
-import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
+import { CHANGE_JOURNAL_ARCHIVE_FILE, LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import { type AgentDebugSnapshot, formatAgentSnapshots, rawSseFileName } from "./agents";
@@ -227,7 +227,8 @@ async function addDirectoryToArchive(
 		}
 		if (!entry.isFile()) continue;
 		try {
-			data[archivePath] = await Bun.file(entryPath).text();
+			const file = Bun.file(entryPath);
+			data[archivePath] = entry.name === CHANGE_JOURNAL_ARCHIVE_FILE ? await file.bytes() : await file.text();
 			files.push(archivePath);
 		} catch {
 			// Skip files we can't read

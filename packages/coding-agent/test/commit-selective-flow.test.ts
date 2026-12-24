@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/commit/selective/apply";
 import { createDraft, type Draft, type DraftSource } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { compressJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal-file";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -171,6 +172,23 @@ describe("selective commit flow", () => {
 		await expect(repo.draft()).rejects.toThrow(/Jujutsu.*`jj`/);
 		await expect(repo.commit(staleDraft, "describe the edit")).rejects.toThrow(/Jujutsu.*`jj`/);
 		expect(await repo.head()).toBe(before);
+	});
+
+	it("drafts and commits the same lines once the journal is compressed", async () => {
+		const repo = await sharedWorkspace();
+		const before = await repo.draft();
+		await compressJournal(repo.artifacts, 0o600, () => true);
+		const after = await repo.draft({ journal: new ChangeJournal(repo.artifacts) });
+
+		expect(paths(before)).toContain("a.ts");
+		expect(after.selection()).toEqual(before.selection());
+		expect(after.summary()).toBe(before.summary());
+
+		await repo.edit({ "a.ts": "export const a = 2;\nexport const c = 3;\n" });
+		await repo.commit(await repo.draft(), "feat: resumed work");
+		expect(await repo.git("show", "HEAD:a.ts")).toBe("export const a = 2;\nexport const c = 3;\n");
+		expect(await repo.git("show", "HEAD:CHANGELOG.md")).not.toContain("theme flicker");
+		expect(await repo.git("show", "HEAD:b.ts")).toBe("export const b = 1;\n");
 	});
 
 	it("commits an inserted statement before a return changed only in the worktree", async () => {

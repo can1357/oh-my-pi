@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
+import { syncDirectory } from "../utils/sync-directory";
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { writeFileAtomically } from "../utils/atomic-file";
@@ -689,16 +690,5 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 		return valid ? { file, body, event, published } : undefined;
 	} catch {
 		return undefined;
-	}
-}
-
-async function syncDirectory(dir: string): Promise<void> {
-	// Windows cannot open a directory for fsync; file contents are still synced before rename.
-	if (process.platform === "win32") return;
-	const handle = await fs.open(dir, "r");
-	try {
-		await handle.sync();
-	} finally {
-		await handle.close();
 	}
 }

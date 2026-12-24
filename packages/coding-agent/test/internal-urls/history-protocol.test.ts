@@ -1150,7 +1150,9 @@ describe("history:// protocol", () => {
 	it("does not list, complete or resolve the change journal as an agent", async () => {
 		using tmp = TempDir.createSync("history-protocol-");
 		const artifacts = await diskRoot(tmp, "Sub1");
-		await Bun.write(path.join(artifacts, "changes.jsonl"), '{"type":"change","agent":"Main","tool":"write"}\n');
+		const record = '{"type":"change","agent":"Main","tool":"write"}\n';
+		await Bun.write(path.join(artifacts, "changes.jsonl"), record);
+		await Bun.write(path.join(artifacts, "changes.jsonl.zst"), Bun.zstdCompressSync(record));
 
 		const router = InternalUrlRouter.instance();
 		const index = await router.resolve("history://");

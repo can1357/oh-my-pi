@@ -3,7 +3,8 @@
  *
  * The journal lives beside the session artifacts (`<artifacts>/changes.jsonl`, large payloads under
  * `<artifacts>/blobs/`). Subagents adopt the root's artifact manager, so one journal covers the
- * whole agent tree. Edit tools append a {@link ChangeRecord} per write. Nothing else is recorded: what
+ * whole agent tree. Records of an idle session may sit compressed beside it (`journal-file.ts`).
+ * Edit tools append a {@link ChangeRecord} per write. Nothing else is recorded: what
  * other programs, formatters, and processes change shows up only as the difference between recorded writes.
  *
  * The embedded shell reports what its own builtins and redirections wrote ({@link shellChangeSnapshots}),
@@ -22,6 +23,7 @@ import type { ShellFileChange } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, parseJsonlLenient, withFileLock } from "@oh-my-pi/pi-utils";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
 import { changedRegionsWithin, fromLines, toLines } from "./attribution";
+import { readJournalLines } from "./journal-file";
 
 /** Larger snapshots are not stored; their record leaves the path without replayable history. */
 const MAX_SNAPSHOT_CHARS = 8 * 1024 * 1024;
@@ -248,13 +250,7 @@ export class ChangeJournal {
 	/** Every record, oldest first. Waits for queued appends. */
 	async read(): Promise<ChangeRecord[]> {
 		await this.flush();
-		let text: string;
-		try {
-			text = await Bun.file(path.join(this.dir, CHANGE_JOURNAL_FILE)).text();
-		} catch (error) {
-			if (isEnoent(error)) return [];
-			throw error;
-		}
+		const text = UTF8.decode(await readJournalLines(this.dir));
 		// Skip torn lines and the commit records written by older versions.
 		return parseJsonlLenient<ChangeRecord | null>(text).filter(
 			(record): record is ChangeRecord => record?.type === "change",
@@ -314,6 +310,9 @@ export class ChangeJournal {
 			text = await Bun.file(journal).text();
 		} catch (error) {
 			if (isEnoent(error)) {
+				// The records may have been compressed, with later writes than these tips among them.
+				this.#tips.clear();
+				this.#tipChars = 0;
 				this.#journalSize = 0;
 				return;
 			}
