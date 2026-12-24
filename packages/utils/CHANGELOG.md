@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- `readSseEvents` no longer delivers buffered SSE frames or invokes the `[DONE]` callback after the abort signal fires ([#23000](https://github.com/can1357/oh-my-pi/pull/23000) by [@Yahiro025](https://github.com/Yahiro025)).
 - Fixed login retries that occurred too early when a provider reported a rate-limit wait time in multiple units, such as minutes and seconds or days and hours ([#24423](https://github.com/can1357/oh-my-pi/pull/24423) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
