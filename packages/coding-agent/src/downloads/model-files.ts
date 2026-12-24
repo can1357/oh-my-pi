@@ -32,7 +32,7 @@ async function readJsonObject(file: string): Promise<Record<string, unknown> | u
 	}
 }
 
-/** ONNX file suffix transformers.js uses for each precision; `auto` depends on the device. */
+/** ONNX file suffix transformers.js uses for each precision; {@link autoDtype} resolves `auto`. */
 const DTYPE_SUFFIX: Record<Exclude<TinyModelDtype, "auto">, string> = {
 	fp32: "",
 	fp16: "_fp16",
@@ -67,6 +67,19 @@ export const WHISPER_LAYOUT: TransformersModelLayout = {
 	graphs: ["encoder_model", "decoder_model_merged"],
 };
 
+/**
+ * The precision transformers.js loads `graph` at for `auto`: the one `config.json` names, else
+ * fp32 on every device its Node runtime accepts (it refuses `wasm`, so workers fall back to CPU).
+ */
+function autoDtype(config: Record<string, unknown>, graph: string): keyof typeof DTYPE_SUFFIX {
+	const settings = config["transformers.js_config"];
+	const dtype = isRecord(settings) ? settings.dtype : undefined;
+	const named = isRecord(dtype) ? dtype[graph] : dtype;
+	return typeof named === "string" && Object.hasOwn(DTYPE_SUFFIX, named)
+		? (named as keyof typeof DTYPE_SUFFIX)
+		: "fp32";
+}
+
 /** How many `<graphFile>_data*` weight files `config.json` declares for one graph. */
 function externalDataFiles(config: Record<string, unknown>, graph: string, graphFile: string): number {
 	const settings = config["transformers.js_config"];
@@ -76,8 +89,7 @@ function externalDataFiles(config: Record<string, unknown>, graph: string, graph
 
 /**
  * Whether transformers.js can load the model cached in `repoDir` at `dtype`
- * without a download. The precision `auto` stands for is only known once the
- * runtime picked a device, so there any cached precision counts.
+ * without a download.
  */
 export async function transformersModelPresent(
 	repoDir: string,
@@ -87,15 +99,8 @@ export async function transformersModelPresent(
 	const config = await readJsonObject(path.join(repoDir, "config.json"));
 	if (!config) return false;
 	const files = [...layout.files];
-	if (dtype === "auto") {
-		const cached = await fs.readdir(path.join(repoDir, "onnx")).catch(() => [] as string[]);
-		if (!layout.graphs.every(graph => cached.some(file => file.startsWith(graph) && file.endsWith(".onnx")))) {
-			return false;
-		}
-		return modelFilesPresent(repoDir, files);
-	}
 	for (const graph of layout.graphs) {
-		const graphFile = `${graph}${DTYPE_SUFFIX[dtype]}.onnx`;
+		const graphFile = `${graph}${DTYPE_SUFFIX[dtype === "auto" ? autoDtype(config, graph) : dtype]}.onnx`;
 		files.push(`onnx/${graphFile}`);
 		const count = externalDataFiles(config, graph, graphFile);
 		for (let i = 0; i < count; i++) files.push(`onnx/${graphFile}_data${i === 0 ? "" : `_${i}`}`);

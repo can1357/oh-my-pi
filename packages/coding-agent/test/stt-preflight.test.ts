@@ -76,6 +76,33 @@ describe("isSttModelCached completeness", () => {
 			await fs.rename(`${cached}.part`, cached);
 		}
 	});
+
+	// The Node runtime refuses `wasm`, so the worker falls back to the CPU and its precision there too.
+	it.each(["cpu", "wasm"])("needs the precision `auto` loads on %s, not any cached one", async device => {
+		process.env.PI_TINY_DEVICE = device;
+		process.env.PI_TINY_DTYPE = "auto";
+		const dir = path.join(cacheDir, WHISPER_BASE_REPO);
+		for (const file of [...WHISPER_BASE_FILES, "../../istupakov/silero-vad-onnx/silero_vad.onnx"]) {
+			await touch(path.join(dir, file));
+		}
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		await touch(path.join(dir, "onnx/encoder_model.onnx"));
+		await touch(path.join(dir, "onnx/decoder_model_merged.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+	});
+
+	it("follows the precision a model's config names for `auto`", async () => {
+		process.env.PI_TINY_DTYPE = "auto";
+		const dir = path.join(cacheDir, WHISPER_BASE_REPO);
+		for (const file of [...WHISPER_BASE_FILES, "../../istupakov/silero-vad-onnx/silero_vad.onnx"]) {
+			await touch(path.join(dir, file));
+		}
+		const dtype = { encoder_model: "fp16", decoder_model_merged: "q8" };
+		await Bun.write(path.join(dir, "config.json"), JSON.stringify({ "transformers.js_config": { dtype } }));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		await touch(path.join(dir, "onnx/encoder_model_fp16.onnx"));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(true);
+	});
 });
 
 describe("missingSttModel", () => {
