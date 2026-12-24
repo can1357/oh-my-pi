@@ -272,14 +272,20 @@ describe("TTSR gate command probes", () => {
 		},
 	);
 
-	it("[probe-10] runs the probe through the operator's configured shell", async () => {
-		const shell = path.join(dir, "probe-shell");
-		fs.writeFileSync(shell, '#!/bin/sh\necho "$@" > shell-args\nexit 0\n', { mode: 0o755 });
-		const { coordinator } = probeSetup([probeRule("no-rm", "exit 9")], Settings.isolated({ shellPath: shell }));
+	// The shell is a `#!/bin/sh` script, which Windows cannot run.
+	it.skipIf(process.platform === "win32")(
+		"[probe-10] runs the probe through the operator's configured shell",
+		async () => {
+			const shell = path.join(dir, "probe-shell");
+			fs.writeFileSync(shell, '#!/bin/sh\necho "$@" > shell-args\nexit 0\n', { mode: 0o755 });
+			const { coordinator } = probeSetup([probeRule("no-rm", "exit 9")], Settings.isolated({ shellPath: shell }));
 
-		expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" })).toEqual({ covered: true });
-		expect(fs.readFileSync(path.join(dir, "shell-args"), "utf8").trim()).toMatch(/-c exit 9$/);
-	});
+			expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" })).toEqual({
+				covered: true,
+			});
+			expect(fs.readFileSync(path.join(dir, "shell-args"), "utf8").trim()).toMatch(/-c exit 9$/);
+		},
+	);
 
 	it.each([
 		["a call", "write"],
