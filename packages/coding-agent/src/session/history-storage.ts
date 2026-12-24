@@ -975,6 +975,19 @@ END;
 		}
 	}
 
+	/** Whether the full-text index matches the stored row `id`; a failed query does not. */
+	#ftsMatches(words: WordQuery, id: number): boolean {
+		try {
+			const stmt = this.#db.query<{ rowid: number }, [string, number]>(
+				"SELECT rowid FROM history_fts WHERE history_fts MATCH ?1 AND rowid = ?2",
+			);
+			return stmt.get(words.match, id) !== null;
+		} catch (error) {
+			logger.debug("HistoryStorage FTS row check failed", { error: String(error) });
+			return false;
+		}
+	}
+
 	/**
 	 * What the queued writes will leave, one change per prompt, newest first: its latest provenance, and its
 	 * stored use count plus the queued submissions. A prompt that gets a new row has a negative provisional
@@ -1095,11 +1108,13 @@ END;
 
 		const changes = this.#queuedChanges();
 		const queued = changes
-			.flatMap(change => change.entry ?? [])
-			.filter(
-				entry =>
-					(!sessionIds || (entry.sessionId !== undefined && sessionIds.has(entry.sessionId))) &&
-					words.test(entry.prompt),
+			.flatMap(({ entry, storedId }) =>
+				entry?.sessionId &&
+				(!sessionIds || sessionIds.has(entry.sessionId)) &&
+				// The full-text index folds more letters than `words.test`.
+				(words.test(entry.prompt) || (storedId !== undefined && this.#ftsMatches(words, storedId)))
+					? entry
+					: [],
 			)
 			.sort((a, b) => b.created_at - a.created_at);
 		const overridden = changes.length ? new Set(changes.map(change => change.storedId)) : undefined;
