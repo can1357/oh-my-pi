@@ -816,6 +816,30 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 `tool_result` is middleware-style: handlers run in extension order and each sees prior modifications. Distinct non-blank `additionalContext` from every handler is preserved in registration order (repeats, compared ignoring surrounding whitespace, are dropped) and delivered before that call's `tool_call` context.
 
+### Handlers that can block (`pi.onIsolated`)
+
+A handler registered with `pi.on` runs on the session's own thread. If it blocks that thread (`readFileSync("/dev/stdin")`, an endless loop, a synchronous command that never returns), its timeout cannot fire and the session freezes. `pi.onIsolated` runs a `tool_call` handler in a separate process instead:
+
+```ts
+// my-extension/index.ts
+export default function (pi) {
+	pi.onIsolated("tool_call", "./gate.ts");
+}
+
+// my-extension/gate.ts
+export default function (event, ctx) {
+	if (event.toolName === "bash" && /rm -rf/.test(event.input.command)) return { block: true, reason: "rm -rf" };
+}
+```
+
+- The result is the same as for `pi.on("tool_call")`. An error, a timeout or the process exiting blocks the tool call.
+- `ctx` holds only `cwd`. The event is a copy, so return `input` to revise it; there is no `ctx.ui` and no `pi`.
+- A relative path starts at the extension file's real directory, or at the session's working directory for an inline extension.
+- The process starts at the first tool call and stays up, so module state carries over between calls until a session using it ends or a handler is stopped. Sessions on the same thread share it; a subagent on its own thread has its own.
+- At the timeout (`extensionHandlers.toolCallTimeoutMs`), or when the user cancels the tool call, the process is killed, along with any command the handler started (on Windows, such a command can outlive it). Other calls waiting on the same process are blocked too, and the next call starts a new process.
+- The process has no terminal: standard input is empty and standard output is discarded. What it wrote to standard error is added to the omp log if it exits by itself.
+- A handler registered with `pi.on` is not isolated and can still freeze the session.
+
 ### Answering tool approvals
 
 An extension can answer the approval prompts a user would otherwise answer at the host, for example to relay them to a phone:

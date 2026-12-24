@@ -1,7 +1,7 @@
 /**
  * Extension loader - loads TypeScript extension modules using native Bun import.
  */
-import type * as fs1 from "node:fs";
+import * as fs1 from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -247,6 +247,19 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		const list = this.extension.handlers.get(event) ?? [];
 		list.push(handler);
 		this.extension.handlers.set(event, list);
+	}
+
+	onIsolated(event: "tool_call", modulePath: string): void {
+		// Beside the real file, as its imports resolve. An inline factory has no file: use the session's directory.
+		const source = this.extension.resolvedPath;
+		const directory = path.isAbsolute(source) ? path.dirname(fs1.realpathSync(source)) : this.cwd;
+		const module = path.resolve(directory, modulePath);
+		const entry: HandlerFn = async () => {
+			throw new Error(`${module} only runs in its own process`);
+		};
+		this.extension.isolatedModules ??= new Map();
+		this.extension.isolatedModules.set(entry, module);
+		this.on(event, entry);
 	}
 
 	registerTool<TParams extends TSchema = TSchema, TDetails = unknown>(tool: ToolDefinition<TParams, TDetails>): void {

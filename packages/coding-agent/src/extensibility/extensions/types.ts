@@ -2181,6 +2181,12 @@ export interface TodoBackendDefinition {
 /** Handler function type for events */
 export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContext) => Promise<R | void> | R | void;
 
+/** Default export of a module registered with {@link ExtensionAPI.onIsolated}. */
+export type IsolatedToolCallHandler = (
+	event: ToolCallEvent,
+	ctx: { cwd: string },
+) => Promise<ToolCallEventResult | void> | ToolCallEventResult | void;
+
 /** Service tiers accepted by each provider family. */
 export type ExtensionServiceTier<Family extends ServiceTierFamily> = Family extends "anthropic" | "devin"
 	? "priority"
@@ -2310,6 +2316,13 @@ export interface ExtensionAPI {
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
 	on(event: "mcp_notification", handler: ExtensionHandler<McpNotificationEvent>): void;
 	on(event: "link_activate", handler: ExtensionHandler<LinkActivateEvent>): void;
+
+	/**
+	 * Handle `tool_call` with the default export of `modulePath` (an {@link IsolatedToolCallHandler}),
+	 * run in a separate process so a handler that blocks can be stopped at its timeout. A relative
+	 * path starts at the extension file's directory.
+	 */
+	onIsolated(event: "tool_call", modulePath: string): void;
 
 	// =========================================================================
 	// Tool Registration
@@ -2915,6 +2928,8 @@ export interface Extension {
 	resolvedPath: string;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
+	/** Module paths registered with `onIsolated`, by the entry that holds their place in `handlers`. */
+	isolatedModules?: Map<HandlerFn, string>;
 	tools: Map<string, RegisteredTool<any, any>>;
 	toolRegistrationListeners?: Set<ToolRegistrationListener>;
 	assistantThinkingRenderers: AssistantThinkingRenderer[];

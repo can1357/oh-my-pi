@@ -56,6 +56,7 @@ import { startExtensionAgent } from "./agent-run";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
+import { type IsolatedHandlerProcess, isolatedHandlerProcess } from "./isolated-handler";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import { sanitizeDisplayLine } from "../inventory/display-text";
@@ -579,6 +580,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 	} finally {
 		extensionRunner.disposeFileFallbacks();
 		extensionRunner.clearManagedTimers();
+		extensionRunner.retireIsolatedHandlers();
 		await extensionRunner.closeExtensionAgents();
 	}
 }
@@ -753,6 +755,8 @@ export class ExtensionRunner {
 	#reportedTodoBackend: string | undefined;
 	/** Selected todo backend ids whose shadowed registrations were already reported. */
 	#shadowedTodoBackends = new Set<string>();
+	/** The handler process this session last used for each `onIsolated` module. */
+	#isolatedProcesses = new Map<string, IsolatedHandlerProcess>();
 	/** Notified after {@link setSuspendedExtensions} suspends or resumes any extension. */
 	#suspensionListeners = new Set<() => void>();
 	/** Fail-open wrappers of transcript presenters, kept so their identity is stable. */
@@ -2325,6 +2329,20 @@ export class ExtensionRunner {
 		this.#managedTimers.clearAll();
 	}
 
+	/** Let go of the processes behind this session's `onIsolated` handlers, suspended extensions' included. */
+	retireIsolatedHandlers(): void {
+		for (const handlerProcess of this.#isolatedProcesses.values()) handlerProcess.retire();
+		this.#isolatedProcesses.clear();
+	}
+
+	async #callIsolated(module: string, event: ToolCallEvent, cwd: string): Promise<ToolCallEventResult | undefined> {
+		const signal = this.#toolRegistrationScope.getStore()?.signal;
+		if (!signal) throw new Error(`${module} was called outside a handler dispatch`);
+		const handlerProcess = isolatedHandlerProcess(module);
+		this.#isolatedProcesses.set(module, handlerProcess);
+		return handlerProcess.call(event, cwd, signal);
+	}
+
 	/** Close `ctx.startAgent` agents idle between turns; running ones end with their job at teardown. */
 	async closeExtensionAgents(): Promise<void> {
 		const closers = [...this.#agentTeardowns];
@@ -2819,8 +2837,12 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
+				const isolatedModule = ext.isolatedModules?.get(handler);
 				const handlerResult = (await this.#runHandlerWithTimeout(
-					handler,
+					isolatedModule === undefined
+						? handler
+						: (toolCall: ToolCallEvent, handlerCtx: ExtensionContext) =>
+								this.#callIsolated(isolatedModule, toolCall, handlerCtx.cwd),
 					event,
 					ctx,
 					ext,

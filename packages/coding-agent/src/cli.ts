@@ -58,6 +58,13 @@ import {
 	TRANSCRIPT_INDEX_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
+import type * as IsolatedHandler from "./extensibility/extensions/isolated-handler";
+import type * as IsolatedHandlerWorker from "./extensibility/extensions/isolated-handler-worker";
+import {
+	ISOLATED_HANDLER_WORKER_ARG,
+	type IsolatedHandlerRequest,
+	type IsolatedHandlerResponse,
+} from "./extensibility/extensions/isolated-handler-protocol";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
@@ -184,6 +191,7 @@ async function runSmokeTest(): Promise<void> {
 	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
 	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
+	const { smokeTestIsolatedHandler }: typeof IsolatedHandler = require("./extensibility/extensions/isolated-handler");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
 	try {
@@ -222,6 +230,7 @@ async function runSmokeTest(): Promise<void> {
 			leasePeer.close();
 		}
 		await smokeTestSubagentWorker();
+		await smokeTestIsolatedHandler();
 	} finally {
 		await cleanupDaemon();
 	}
@@ -309,6 +318,16 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 			transport => startJsEvalProcess(transport, interceptUnhandledRejections),
 			{ rethrowConnectedSendErrors: true },
 		);
+		return true;
+	}
+	if (arg === ISOLATED_HANDLER_WORKER_ARG) {
+		// Synchronous for the same reason as the JS evaluator above.
+		const {
+			startIsolatedHandlerWorker,
+		}: typeof IsolatedHandlerWorker = require("./extensibility/extensions/isolated-handler-worker");
+		await runIpcSubprocessWorker<IsolatedHandlerRequest, IsolatedHandlerResponse>(startIsolatedHandlerWorker, {
+			rethrowConnectedSendErrors: true,
+		});
 		return true;
 	}
 	if (arg === STT_WORKER_ARG) {

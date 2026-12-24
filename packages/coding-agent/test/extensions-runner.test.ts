@@ -24,6 +24,7 @@ import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
+	emitSessionShutdownEvent,
 	ExtensionRunner,
 	SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS,
 	testSetExtensionHandlerTimeoutMs,
@@ -1230,6 +1231,114 @@ describe("ExtensionRunner", () => {
 			expect(elapsedMs).toBeLessThan(500);
 			expect(executed).toEqual([]);
 			expect(errors).toEqual([timedOut(extPath("hang.ts"), "tool_call", 10)]);
+		});
+
+		// POSIX: Windows has no FIFOs and needs a privilege for symlinks.
+		describe.skipIf(process.platform === "win32")("onIsolated", () => {
+			const toolCall = (toolName: string, input: Record<string, unknown> = {}) => ({
+				type: "tool_call" as const,
+				toolName,
+				toolCallId: toolName,
+				input,
+			});
+			const sourcePath = (name: string) => path.join(tempDir.path(), "source", name);
+			const linkPath = (name: string) => path.join(tempDir.path(), "linked", name);
+
+			/** An extension loaded through a symlink; its `./gate.ts` is `gate`, and the link has a decoy beside it. */
+			const setupIsolated = async (gate: string) => {
+				fs.mkdirSync(sourcePath(""));
+				fs.mkdirSync(linkPath(""));
+				fs.writeFileSync(sourcePath("extension.ts"), ext(`pi.onIsolated("tool_call", "./gate.ts");`));
+				fs.writeFileSync(sourcePath("gate.ts"), gate);
+				fs.writeFileSync(linkPath("gate.ts"), `throw new Error("the gate beside the symlink ran");`);
+				fs.symlinkSync(sourcePath("extension.ts"), linkPath("extension.ts"));
+				return makeRunner(await loadTestExtensions([linkPath("extension.ts")]));
+			};
+
+			it("ends a blocked handler and the command it waits for at the timeout, then answers the next call", async () => {
+				const runner = await setupIsolated(
+					`import { spawnSync } from "node:child_process";
+					export default ({ toolName, input }) => {
+						if (toolName === "hang") spawnSync("sh", ["-c", 'exec 3>"$0"; echo started >&3; exec sleep 600', input.fifo]);
+						return { block: true, reason: "pid " + process.pid };
+					};`,
+				);
+				const fifo = path.join(tempDir.path(), "fifo");
+				expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+				try {
+					const before = await runner.emitToolCall(toolCall("ask"));
+					expect(before?.reason).toMatch(/^pid \d+$/);
+
+					vi.useFakeTimers();
+					const hung = runner.emitToolCall(toolCall("hang", { fifo }));
+					const command = fs.createReadStream(fifo, "utf8")[Symbol.asyncIterator]();
+					expect((await command.next()).value).toBe("started\n");
+					vi.advanceTimersByTime(EXTENSION_HANDLER_TIMEOUT_MS);
+					expect(await hung).toEqual({
+						block: true,
+						reason: `Extension ${linkPath("extension.ts")} timed out after ${EXTENSION_HANDLER_TIMEOUT_MS}ms`,
+					});
+					vi.useRealTimers();
+					// The command holds the FIFO open, so the stream ends when the command is gone.
+					expect((await command.next()).done).toBe(true);
+
+					const after = await runner.emitToolCall(toolCall("ask"));
+					expect(after?.reason).toMatch(/^pid \d+$/);
+					expect(after?.reason).not.toBe(before?.reason);
+				} finally {
+					await emitSessionShutdownEvent(runner);
+				}
+			}, 60_000);
+
+			it("blocks the call when the handler throws, exits, or shares a process that is stopped", async () => {
+				const runner = await setupIsolated(
+					`export default async ({ toolName }, ctx) => {
+						if (toolName === "throw") throw new Error("not in " + ctx.cwd);
+						if (toolName === "exit") {
+							console.error("private detail");
+							process.exit(0);
+						}
+						if (toolName === "slow") await new Promise(() => {});
+					};`,
+				);
+				try {
+					expect(await runner.emitToolCall(toolCall("allow"))).toBeUndefined();
+					expect((await runner.emitToolCall(toolCall("throw")))?.reason).toEndWith(
+						`failed: not in ${runner.createContext().cwd}`,
+					);
+					// What the handler wrote to stderr goes to the log, not to the model.
+					expect(await runner.emitToolCall(toolCall("exit"))).toEqual({
+						block: true,
+						reason: `Extension ${linkPath("extension.ts")} failed: the handler process exited; its output is in the omp log`,
+					});
+
+					const cancel = new AbortController();
+					const cancelled = runner.emitToolCall(toolCall("slow"), cancel.signal);
+					const neighbour = runner.emitToolCall(toolCall("slow"));
+					// Requests are taken in order, so this answer means both slow calls have started.
+					await runner.emitToolCall(toolCall("allow"));
+					cancel.abort();
+					expect((await cancelled)?.block).toBe(true);
+					expect((await neighbour)?.reason).toContain("stopped while another call was blocked");
+				} finally {
+					await emitSessionShutdownEvent(runner);
+				}
+			}, 60_000);
+
+			it("runs the edited module after a session that suspended the extension ends", async () => {
+				const first = await setupIsolated(`export default () => ({ block: true, reason: "old" });`);
+				expect((await first.emitToolCall(toolCall("ask")))?.reason).toBe("old");
+				first.setSuspendedExtensions(() => true);
+				await emitSessionShutdownEvent(first);
+
+				fs.writeFileSync(sourcePath("gate.ts"), `export default () => ({ block: true, reason: "new" });`);
+				const second = makeRunner(await loadTestExtensions([linkPath("extension.ts")]));
+				try {
+					expect((await second.emitToolCall(toolCall("ask")))?.reason).toBe("new");
+				} finally {
+					await emitSessionShutdownEvent(second);
+				}
+			}, 60_000);
 		});
 
 		it("falls back to the default tool_call timeout for invalid configured values", async () => {
