@@ -39,6 +39,8 @@ interface BackgroundWrite {
 	readonly startedAt: number;
 	/** Its callback has run; only the file's new size is still being asked for. */
 	reported: boolean;
+	/** Its callback reported that not all of it was written. */
+	failed: boolean;
 	/** `records` do not start before this file offset. */
 	lookFrom: number;
 	/** What looks read from `lookFrom` on; a pool thread fills it even while this thread is blocked. */
@@ -113,8 +115,9 @@ export interface RotatingFileOptions {
  * calling thread, one at a time.
  */
 export class RotatingFileSink {
-	/** Write batches without blocking the caller; {@link flush} and {@link close} still block. */
-	background = false;
+	#background = false;
+	/** Set by the first {@link background} mode: from then on flushes wait for the disk only so long. */
+	#boundedFlush = false;
 	readonly #directory: string;
 	readonly #filenamePrefix: string;
 	readonly #filenameSuffix: string;
@@ -156,6 +159,16 @@ export class RotatingFileSink {
 		this.#maxFiles = options.maxFiles;
 		this.#batch = options.batch;
 		this.#onRotate = options.onRotate;
+	}
+
+	/** Write batches without blocking the caller; {@link flush} and {@link close} still block. */
+	get background(): boolean {
+		return this.#background;
+	}
+
+	set background(on: boolean) {
+		this.#background = on;
+		if (on) this.#boundedFlush = true;
 	}
 
 	/** The file currently open for records, including any size-rotation suffix. */
@@ -216,7 +229,10 @@ export class RotatingFileSink {
 
 	/** Start writing the queued records, or do it before returning unless in {@link background} mode. */
 	#writeOut(): void {
-		if (!this.background) return this.flush();
+		if (!this.#background) {
+			this.#flushBlocking();
+			return;
+		}
 		while (!this.#writing && this.#queue.length > 0) {
 			try {
 				this.#writeInBackground();
@@ -227,12 +243,43 @@ export class RotatingFileSink {
 	}
 
 	/**
-	 * Write every queued record to its file now. Records behind a background
-	 * write that is still not done after {@link BACKGROUND_WAIT_MS} stay queued
-	 * and follow it: a blocking write to the same file could hang as long as it does.
+	 * Write every queued record to its file now; false when some may not have
+	 * reached it. A sink that was ever in {@link background} mode waits at most
+	 * {@link BACKGROUND_WAIT_MS} for its writes, and what they hold up stays queued.
 	 */
-	flush(): void {
-		if (!this.#awaitBackgroundWrite()) return;
+	flush(): boolean {
+		return this.#boundedFlush ? this.#flushBounded() : this.#flushBlocking();
+	}
+
+	/** Flush through background writes, which this thread can stop waiting for. */
+	#flushBounded(): boolean {
+		let deadline = performance.now() + BACKGROUND_WAIT_MS;
+		let complete = true;
+		for (;;) {
+			const writing = this.#writing;
+			if (writing) {
+				writing.deadline ??= deadline;
+				deadline = Math.min(deadline, writing.deadline);
+				if (!this.#awaitBackgroundWrite()) return false;
+				if (writing.failed) complete = false;
+			}
+			if (this.#queue.length === 0) return complete;
+			try {
+				this.#writeInBackground();
+			} catch {
+				// A file that cannot be opened loses its own batch, not the ones after it.
+				complete = false;
+			}
+		}
+	}
+
+	/**
+	 * Records behind a background write that is still not done at its deadline stay
+	 * queued: a blocking write to the same file could hang as long as it does.
+	 */
+	#flushBlocking(): boolean {
+		if (!this.#awaitBackgroundWrite()) return false;
+		let complete = true;
 		try {
 			const buf = this.#takeBatch();
 			let off = 0;
@@ -242,10 +289,12 @@ export class RotatingFileSink {
 				off += written;
 				this.#landedBytes += written;
 			}
+			if (buf && off < buf.length) complete = false;
 		} finally {
 			// What is left belongs to the next file.
-			if (this.#queue.length > 0) this.flush();
+			if (this.#queue.length > 0 && !this.#flushBlocking()) complete = false;
 		}
+		return complete;
 	}
 
 	/**
@@ -295,6 +344,7 @@ export class RotatingFileSink {
 			file,
 			startedAt: performance.now(),
 			reported: false,
+			failed: false,
 			lookFrom: this.#landedBytes,
 			window: undefined,
 			lookedAt: 0,
@@ -310,6 +360,7 @@ export class RotatingFileSink {
 					this.#landedBytes += written;
 					if (written > 0 && off + written < buf.length) return writeFrom(off + written);
 				}
+				writing.failed = error !== null || off + written < buf.length;
 				writing.reported = true;
 				// Redirected output may have moved the end of the file. The next batch must
 				// not be looked for before it, where an equal batch may already be.

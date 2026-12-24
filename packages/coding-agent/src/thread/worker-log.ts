@@ -31,7 +31,7 @@ interface LogMessagePort {
 /** A worker's log forwarder: posts every record on the parent port. */
 export class WorkerLogPort implements logger.LogForwarder {
 	readonly #port: LogMessagePort;
-	#flush: (() => void) | undefined;
+	#flush: (() => boolean) | undefined;
 
 	constructor(port: LogMessagePort) {
 		this.#port = port;
@@ -43,13 +43,13 @@ export class WorkerLogPort implements logger.LogForwarder {
 		this.#port.postMessage(message);
 	}
 
-	/** Block until main wrote every record posted so far; a no-op until {@link connectFlush}. */
-	flush(): void {
-		this.#flush?.();
+	/** Block until main wrote every record posted so far; does nothing and returns false until {@link connectFlush}. */
+	flush(): boolean {
+		return this.#flush?.() ?? false;
 	}
 
 	/** Install the synchronous main-side flush (a call over the same port, so it follows every posted record). */
-	connectFlush(flush: () => void): void {
+	connectFlush(flush: () => boolean): void {
 		this.#flush = flush;
 	}
 }

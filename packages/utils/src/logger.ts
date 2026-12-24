@@ -53,8 +53,8 @@ export interface LogForwarder {
 	 * a structured clone; `timestamp` is when the record was logged.
 	 */
 	emit(event: LogEvent): void;
-	/** Write every record emitted so far on the receiving side; backs {@link flush}. */
-	flush(): void;
+	/** Write every record emitted so far on the receiving side; backs {@link flush} and returns the same. */
+	flush(): boolean;
 }
 
 const logSinks = new Set<LogSink>();
@@ -434,7 +434,6 @@ let exiting = false;
 
 function flushOnExit(): void {
 	exiting = true;
-	setBackgroundWrites(false);
 	flush();
 }
 
@@ -467,10 +466,11 @@ let backgroundWrites = false;
 
 /**
  * While `on`, file records are written off this thread, so a slow disk cannot
- * stop its event loop; for a process that reads keys. {@link flush} and process
- * exit still write everything before they return, unless a write is stuck: they
- * wait at most 2 s for it. A write that has already failed can look the same to
- * them, because they block the thread that would hear of it.
+ * stop its event loop; for a process that reads keys. Once it was on, {@link flush}
+ * and the flush at process exit wait at most 2 s for their writes, also after it is
+ * turned off. A write that fails can look the same to them, because they block the
+ * thread that would hear of it. Opening a log file is not covered by the limit, nor
+ * is a `warn` or `error` record logged while this is off: both still block.
  */
 export function setBackgroundWrites(on: boolean): void {
 	backgroundWrites = on;
@@ -498,14 +498,16 @@ function resolveLevelRank(): number {
  * Write buffered file records to disk now. The file transport batches records
  * (one write per second or per 64 KiB) and writes `warn`/`error` records
  * immediately (see {@link setBackgroundWrites}); process exit flushes on its own. Call this before handing the
- * log file to something that reads it in-process. Never throws.
+ * log file to something that reads it in-process. Returns false when
+ * some of them may not have reached the file. Never throws.
  */
-export function flush(): void {
+export function flush(): boolean {
 	try {
-		if (logForwarder) logForwarder.flush();
-		else activeTransports?.file?.flush();
+		if (logForwarder) return logForwarder.flush();
+		return activeTransports?.file?.flush() ?? true;
 	} catch {
 		// Flushing diagnostics must never mask the caller's own work or failure.
+		return false;
 	}
 }
 
@@ -561,7 +563,8 @@ function emitLocally(
 	const now = new Date();
 	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
 	const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
-	transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK || exiting, localDay(now));
+	transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK && !exiting, localDay(now));
+	if (exiting) flush();
 	if (transports.console) fs.writeSync(1, `${line}${os.EOL}`);
 }
 

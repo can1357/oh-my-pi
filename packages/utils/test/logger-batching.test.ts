@@ -238,6 +238,7 @@ describe("background log writes", () => {
 		});
 		expect(writeSpy).not.toHaveBeenCalled();
 		for (const look of blockingLooks) expect(look).not.toHaveBeenCalled();
+		while (stuck.length > 0) takeStuck().finish();
 	});
 
 	test("flush waits for the running write and puts the newest record after it", () => {
@@ -267,6 +268,39 @@ describe("background log writes", () => {
 		expect(fs.readFileSync(path.join(dir, "other"), "utf8")).toBe("");
 		expect(fs.readFileSync(log(), "utf8")).toBe(`${redirected}late${os.EOL}behind it${os.EOL}`);
 		expect(() => fs.fstatSync(first.fd)).toThrow("EBADF");
+	});
+
+	test.each([
+		["while background mode is on", true],
+		["after it was turned off", false],
+	])("flush gives up on a stuck disk with only buffered records waiting, %s", (_name, background) => {
+		sink.write("buffered", false, DAY);
+		sink.background = background;
+		withClock(clock => {
+			expect(sink.flush()).toBe(false);
+			expect(sink.flush()).toBe(false);
+			expect(clock.ms).toBeWithin(1_990, 2_010);
+		});
+		expect(writeSpy).not.toHaveBeenCalled();
+		takeStuck().finish();
+		expect(lines()).toEqual(["buffered"]);
+		expect(sink.flush()).toBe(true);
+	});
+
+	test("one flush waits 2 s in total, not once for each write", () => {
+		sink.write("running", true, DAY);
+		sink.write("next day", false, "2026-01-02");
+		withClock(
+			clock => {
+				expect(sink.flush()).toBe(false);
+				expect(clock.ms).toBeWithin(1_990, 2_010);
+			},
+			clock => {
+				if (clock.ms >= 1_500 && stuck.length === 1 && lines().length === 0) stuck.shift()!.land();
+			},
+		);
+		takeStuck().finish();
+		expect(lines(log("2026-01-02"))).toEqual(["next day"]);
 	});
 
 	test("flush finds its running write behind any amount of redirected output", () => {
@@ -373,11 +407,20 @@ describe("background log writes", () => {
 		// The first write reaches the file, but its callback is still due when flush moves on to the next day.
 		const first = takeStuck();
 		const landed = first.land();
-		withClock(() => sink.flush());
+		const reports = [() => first.report(landed)];
+		withClock(
+			() => expect(sink.flush()).toBe(true),
+			() => {
+				const next = stuck.shift();
+				if (!next) return;
+				const written = next.land();
+				reports.push(() => next.report(written));
+			},
+		);
 		expect(lines(log("2026-01-02"))).toEqual(["new"]);
 		const other = fs.openSync(path.join(dir, "other"), "w");
 		expect(other).not.toBe(first.fd);
-		first.report(landed);
+		for (const report of reports) report();
 		expect(() => fs.fstatSync(first.fd)).toThrow("EBADF");
 		sink.write("newer", true, "2026-01-02");
 		takeStuck().finish();
