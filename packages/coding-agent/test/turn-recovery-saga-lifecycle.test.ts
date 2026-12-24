@@ -123,6 +123,7 @@ function createRecovery(options: { current?: Model; settings?: Record<string, un
 	const events: AgentSessionEvent[] = [];
 	const continuations: ScheduledContinuation[] = [];
 	const waits: ArmedWait[] = [];
+	const resetRedemptions = { calls: 0 };
 	const state = { active: options.current ?? sonnet };
 	const messages: { messages: AgentMessage[]; systemPrompt: string[]; tools: never[] } = {
 		messages: [],
@@ -197,6 +198,7 @@ function createRecovery(options: { current?: Model; settings?: Record<string, un
 		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => {
+			resetRedemptions.calls++;
 			await gates.redeem.pass();
 			return { restored: false };
 		},
@@ -243,7 +245,7 @@ function createRecovery(options: { current?: Model; settings?: Record<string, un
 		}
 		return dispatchedForClosedSaga;
 	};
-	return { recovery, host, gates, events, waits, state, ends, answer, failTail, runContinuations };
+	return { recovery, host, gates, events, waits, state, ends, resetRedemptions, answer, failTail, runContinuations };
 }
 
 const microtasks = async (count: number) => {
@@ -594,5 +596,45 @@ describe("TurnRecovery retry saga lifecycle", () => {
 			events: sagaEvents(run.events).map(({ type, saga, attempt }) => ({ type, saga, attempt })),
 			retryPromise: run.recovery.retryPromise,
 		}).toEqual({ events: [{ type: "auto_retry_end", saga: 1, attempt: 1 }], retryPromise: undefined });
+	});
+
+	// Failure mode: a cancel lands while the policy awaits the usage-limit record, before its reset wait is armed. The
+	// wait starts aborted, but the policy asks the host to redeem a saved reset before it reads that, so a retry the
+	// user cancelled can spend the reset.
+	it("redeems no reset for a retry cancelled while its policy call read the usage-limit record", async () => {
+		const run = createRecovery();
+		for (const gate of Object.values(run.gates)) gate.release();
+		const marking = Promise.withResolvers<void>();
+		const marked = Promise.withResolvers<void>();
+		spyOn(authStorage.limits, "markReached").mockImplementation(async () => {
+			marking.resolve();
+			await marked.promise;
+			return { switched: false };
+		});
+		const limited = assistant(sonnet, {
+			stopReason: "error",
+			errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+			errorModelScoped: true,
+		});
+		const recording = run.recovery.recordUsageLimitOutcome(limited);
+		await marking.promise;
+		const retrying = run.recovery.handleRetryableError(limited);
+		run.recovery.abortRetry();
+		marked.resolve();
+		await recording;
+		const retried = await retrying;
+		await Promise.all(run.ends);
+
+		expect({
+			retried,
+			resetRedemptions: run.resetRedemptions.calls,
+			events: sagaEvents(run.events).map(({ type, saga }) => ({ type, saga })),
+			retryPromise: run.recovery.retryPromise,
+		}).toEqual({
+			retried: false,
+			resetRedemptions: 0,
+			events: [{ type: "auto_retry_end", saga: 1 }],
+			retryPromise: undefined,
+		});
 	});
 });

@@ -2348,4 +2348,70 @@ describe("AgentSession retry recovery", () => {
 			ends: [{ saga: 1, success: false, attempt: 1, finalError: "Retry cancelled" }],
 		});
 	});
+
+	/** One family of `auto_retry_end` publishers, reached by a prompt's run. */
+	interface HeldEndCase {
+		family: string;
+		responses: MockHandler[];
+		retry?: Record<string, unknown>;
+		/** Cancel the retry as its start is published, so the policy publishes the cancelled end. */
+		cancelOnStart?: boolean;
+		end: { success: boolean; attempt: number; finalError?: string };
+	}
+	const heldEndCases: HeldEndCase[] = [
+		{
+			family: "the error tail",
+			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { throw: "unrecoverable model quirk" }],
+			end: { success: false, attempt: 1 },
+		},
+		{
+			family: "an exhausted retry's close",
+			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { throw: RETRIABLE_SERVER_ERROR }],
+			end: { success: false, attempt: 1 },
+		},
+		{
+			family: "the empty-stop cap",
+			responses: [EMPTY_STOP, EMPTY_STOP, EMPTY_STOP, EMPTY_STOP],
+			end: { success: false, attempt: 3 },
+		},
+		{
+			family: "a cancelled retry",
+			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }],
+			cancelOnStart: true,
+			end: { success: false, attempt: 1, finalError: "Retry cancelled" },
+		},
+	];
+
+	// Failure mode: an extension still hears a failed retry's end when the user aborts. The end is published from the
+	// run's end handling, which the abort waits for, so an end that waits for that extension holds the abort until the
+	// extension returns or its handler budget runs out.
+	it.each(heldEndCases)(
+		"settles an abort while an extension still hears the failed end of $family",
+		async ({ responses, retry, cancelOnStart, end }) => {
+			const endHeard = Promise.withResolvers<void>();
+			const endReleased = Promise.withResolvers<void>();
+			const { session, retryEndEvents } = await startJobSession({ mock: { responses }, retry }, pi => {
+				pi.on("auto_retry_end", async event => {
+					if (event.success) return;
+					endHeard.resolve();
+					await endReleased.promise;
+				});
+			});
+			if (cancelOnStart) {
+				session.subscribe(event => {
+					if (event.type === "auto_retry_start") session.abortRetry();
+				});
+			}
+			const prompting = session.prompt("Fail, then abort while the failed end is heard").catch(() => {});
+			try {
+				await endHeard.promise;
+				const abortOutcome = await settledWithin(session.abort());
+
+				expect({ abortOutcome, ends: retryEndEvents }).toMatchObject({ abortOutcome: "idle", ends: [end] });
+			} finally {
+				endReleased.resolve();
+				await prompting;
+			}
+		},
+	);
 });

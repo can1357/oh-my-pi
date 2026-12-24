@@ -510,8 +510,6 @@ export type RetrySaga = {
 	ending: boolean;
 	/** Its `auto_retry_start` was published: its end must be published too, or a retry window stays open. */
 	announced: boolean;
-	/** Set while the saga's close waits for extensions to hear its end; an abort calls it to stop that wait. */
-	releaseEndDelivery: (() => void) | undefined;
 };
 
 /**
@@ -576,6 +574,8 @@ export class TurnRecovery {
 	readonly #takenSagas = new Set<RetrySaga>();
 	/** Settles when {@link #takenSagas} empties. */
 	#takenSagasEnded: PromiseWithResolvers<void> | undefined;
+	/** Stops the extension wait of each retry end being delivered ({@link #deliverRetryEnd}); a session abort calls them. */
+	readonly #endDeliveryReleases = new Set<() => void>();
 	#retrySagaCount = 0;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
@@ -1002,7 +1002,7 @@ export class TurnRecovery {
 		const ended = this.#takeRetrySaga(saga);
 		if (!ended) return;
 		await this.#endTakenSaga(ended, () =>
-			this.#host.emitSessionEvent({
+			this.#deliverRetryEnd({
 				type: "auto_retry_end",
 				saga: ended.id,
 				success: false,
@@ -1408,31 +1408,48 @@ export class TurnRecovery {
 		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
 		await this.#endTakenSaga(saga, async () => {
-			const extensionWaitReleased = Promise.withResolvers<void>();
-			saga.releaseEndDelivery = extensionWaitReleased.resolve;
-			if (this.#host.abortInProgress()) extensionWaitReleased.resolve();
 			let retryErrors: RetryErrorUpdate[] | undefined;
 			try {
 				if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
 				if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(saga.pending, record.retryErrors);
 			} finally {
-				const delivery = this.#host.emitSessionEvent({
+				await this.#deliverRetryEnd({
 					type: "auto_retry_end",
 					saga: saga.id,
 					...end,
 					...(retryErrors ? { retryErrors } : {}),
 				});
-				const released = extensionWaitReleased.promise.then(() => {
-					// Abort stopped waiting on extension observers; nothing awaits this delivery any more.
-					delivery.catch(error => {
-						logger.warn("Retry end extension delivery failed after abort", {
-							error: error instanceof Error ? error.message : String(error),
-						});
-					});
-				});
-				await Promise.race([delivery, released]);
 			}
 		});
+	}
+
+	/**
+	 * Publishes a retry's `auto_retry_end` and waits for the extensions that hear it, unless a session abort is or
+	 * becomes active. A session abort can wait for retry-end processing, so an end that kept waiting would hold the
+	 * abort until the extension returned or its handler budget ran out. The caller awaits its own records before
+	 * this; only the extension wait is released.
+	 */
+	async #deliverRetryEnd(
+		end: Extract<AgentSessionEvent, { type: "auto_retry_end" }>,
+		options?: { detachExtensions?: boolean },
+	): Promise<void> {
+		const delivery = this.#host.emitSessionEvent(end, options);
+		const extensionWaitReleased = Promise.withResolvers<void>();
+		this.#endDeliveryReleases.add(extensionWaitReleased.resolve);
+		if (this.#host.abortInProgress()) extensionWaitReleased.resolve();
+		const released = extensionWaitReleased.promise.then(() => {
+			// Abort stopped waiting on extension observers; nothing awaits this delivery any more.
+			delivery.catch(error => {
+				logger.warn("Retry end extension delivery failed after abort", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+		});
+		try {
+			await Promise.race([delivery, released]);
+		} finally {
+			this.#endDeliveryReleases.delete(extensionWaitReleased.resolve);
+		}
 	}
 
 	/**
@@ -1654,7 +1671,7 @@ export class TurnRecovery {
 					// this turn, and would take a prompt that started meanwhile off the branch with it.
 					await this.#dropAssistantTurnDurably(assistantMessage);
 				} finally {
-					await this.#host.emitSessionEvent({
+					await this.#deliverRetryEnd({
 						type: "auto_retry_end",
 						saga: sagaId,
 						success: false,
@@ -3586,7 +3603,6 @@ export class TurnRecovery {
 			id: ++this.#retrySagaCount,
 			ending: false,
 			announced: false,
-			releaseEndDelivery: undefined,
 		};
 		this.#saga = saga;
 		joined.saga = saga;
@@ -3715,6 +3731,9 @@ export class TurnRecovery {
 				const unblockAtMs = parsedRetryAfterMs === undefined ? undefined : startedAtMs + parsedRetryAfterMs;
 				try {
 					for (let attempt = 0; ; attempt++) {
+						// A redemption spends a saved reset: none may start once a cancel or a take aborted this wait,
+						// including one that landed during the policy's earlier awaits and armed it aborted.
+						resetAbortController.signal.throwIfAborted();
 						const result = await this.#host.maybeAutoRedeemReset(unblockAtMs);
 						resetAbortController.signal.throwIfAborted();
 						if (result.restored) {
@@ -4369,7 +4388,7 @@ export class TurnRecovery {
 	async #publishCancelledEnd(cancelled: RetrySaga, options?: { detachExtensions?: boolean }): Promise<void> {
 		await this.#endTakenSaga(cancelled, async () => {
 			cancelled.abortController = undefined;
-			await this.#host.emitSessionEvent(
+			await this.#deliverRetryEnd(
 				{
 					type: "auto_retry_end",
 					saga: cancelled.id,
@@ -4472,8 +4491,8 @@ export class TurnRecovery {
 	 */
 	abortRetry(): void {
 		const saga = this.#saga;
-		// The abort waits for every taken saga's end, so no close may wait for extensions meanwhile.
-		if (this.#host.abortInProgress()) for (const taken of this.#takenSagas) taken.releaseEndDelivery?.();
+		// During a session abort no retry end may keep waiting for its extensions.
+		if (this.#host.abortInProgress()) for (const release of this.#endDeliveryReleases) release();
 		if (!saga) return;
 		saga.abortController?.abort();
 		saga.cancelRequested = true;
