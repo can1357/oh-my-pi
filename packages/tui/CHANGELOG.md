@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- In Orca terminals, the theme now follows light/dark appearance switches, including in panes that were hidden or reattached during the switch.
+- In Orca terminals, the theme now follows light/dark appearance switches, including in panes that were hidden or reattached during the switch ([#24188](https://github.com/can1357/oh-my-pi/pull/24188) by [@dansolombrino](https://github.com/dansolombrino)).
 
 ## [19.8.13] - 2026-12-24
 
