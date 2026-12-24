@@ -9,43 +9,60 @@
  */
 import "../src/config/all-settings";
 import { all } from "../src/config/registry";
-import { CURRENT_SETUP_VERSION } from "../src/config/setup-version";
-import { DEFAULT_CHANGES } from "../src/modes/default-changes";
+import { DEFAULT_CHANGES, type DefaultChange, storedDefault } from "../src/modes/default-changes";
 import released from "./setting-defaults.json" with { type: "json" };
 
 const SNAPSHOT = `${import.meta.dir}/setting-defaults.json`;
 
-/** A default as JSON keeps it; no default reads as null. */
-function stored(value: unknown): unknown {
-	return value === undefined ? null : JSON.parse(JSON.stringify(value));
+export interface ReleasedDefaultsSnapshot {
+	readonly defaults: Readonly<Record<string, unknown>>;
+	readonly entryCounts?: Readonly<Record<string, number>>;
 }
 
-export function findProblems(): string[] {
+export function findProblems(
+	changes: readonly DefaultChange[] = DEFAULT_CHANGES,
+	snapshot: ReleasedDefaultsSnapshot = released,
+): string[] {
 	const problems: string[] = [];
-	const defaults: Record<string, unknown> = released.defaults;
+	const bySetting = Map.groupBy(changes, change => change.setting);
+	const defaults = snapshot.defaults;
+	const entryCounts = snapshot.entryCounts ?? {};
 	for (const setting of all()) {
 		if (!setting.ui || !(setting.id in defaults)) continue;
 		const before = defaults[setting.id];
-		const now = stored(setting.default);
+		const now = storedDefault(setting.default);
 		if (Bun.deepEquals(before, now)) continue;
 		const flip = `${setting.id}: default changed from ${JSON.stringify(before)} to ${JSON.stringify(now)}`;
-		// Entries up to the released version describe changes users already passed. The first newer one
-		// starts from the released default.
-		const change = DEFAULT_CHANGES.find(
-			candidate => candidate.setting === setting && candidate.setupVersion > released.setupVersion,
-		);
-		if (!change) {
-			problems.push(`${flip}, but no entry with a setup version above ${released.setupVersion} tells users.`);
-		} else if (!Bun.deepEquals(stored(change.previous), before)) {
-			problems.push(`${flip}, but its entry says it was ${JSON.stringify(change.previous)}.`);
+		// Entries recorded at the last release describe changes users already passed; the first new
+		// entry since then starts from the released default.
+		const steps = bySetting.get(setting) ?? [];
+		const added = steps.slice(entryCounts[setting.id] ?? 0);
+		if (added.length === 0) {
+			problems.push(`${flip}, but no new entry in DEFAULT_CHANGES tells users.`);
+		} else if (!Bun.deepEquals(storedDefault(added[0]!.previous), before)) {
+			problems.push(`${flip}, but its first new entry says it was ${JSON.stringify(added[0]!.previous)}.`);
 		}
 	}
-	let version = 0;
-	for (const { setting, setupVersion, text } of DEFAULT_CHANGES) {
-		if (setupVersion < version) problems.push(`${setting.id}: entries must be in setup version order.`);
-		version = setupVersion;
-		for (const [field, words] of Object.entries(text)) {
-			if (words.trim() === "") problems.push(`${setting.id}: \`${field}\` is empty.`);
+	for (const [setting, steps] of bySetting) {
+		const now = storedDefault(setting.default);
+		let prevStored: unknown;
+		let hasPrev = false;
+		for (const { previous, text } of steps) {
+			const stored = storedDefault(previous);
+			if (hasPrev && Bun.deepEquals(prevStored, stored)) {
+				problems.push(`${setting.id}: consecutive duplicate \`previous\` value ${JSON.stringify(stored)}.`);
+			}
+			prevStored = stored;
+			hasPrev = true;
+			for (const [field, words] of Object.entries(text)) {
+				if (words.trim() === "") problems.push(`${setting.id}: \`${field}\` is empty.`);
+			}
+		}
+		const latest = steps[steps.length - 1]!;
+		if (Bun.deepEquals(storedDefault(latest.previous), now)) {
+			problems.push(
+				`${setting.id}: latest entry \`previous\` matches current default ${JSON.stringify(now)} (stale or reverted change).`,
+			);
 		}
 	}
 	return problems;
@@ -67,8 +84,12 @@ the entry \`{ unannounced: "<reason>" }\` instead.`);
 		const visible = all()
 			.filter(setting => setting.ui)
 			.toSorted((a, b) => (a.id < b.id ? -1 : 1));
-		const defaults = Object.fromEntries(visible.map(setting => [setting.id, stored(setting.default)]));
-		await Bun.write(SNAPSHOT, `${JSON.stringify({ setupVersion: CURRENT_SETUP_VERSION, defaults }, null, "\t")}\n`);
+		const defaults = Object.fromEntries(visible.map(setting => [setting.id, storedDefault(setting.default)]));
+		const counts = Map.groupBy(DEFAULT_CHANGES, change => change.setting.id);
+		const entryCounts = Object.fromEntries(
+			[...counts.entries()].toSorted(([a], [b]) => (a < b ? -1 : 1)).map(([id, entries]) => [id, entries.length]),
+		);
+		await Bun.write(SNAPSHOT, `${JSON.stringify({ defaults, entryCounts }, null, "\t")}\n`);
 		console.log(`Recorded ${visible.length} released defaults.`);
 	}
 }
