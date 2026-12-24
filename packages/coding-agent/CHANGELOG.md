@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
