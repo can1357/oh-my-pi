@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `omp q` and other one-shot web searches no longer stay open about 30 seconds after printing when they give up on a slow engine's Chrome page ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+- `omp q` and other one-shot web searches no longer stay open about 30 seconds after printing when they give up on a slow engine's Chrome page ([#24241](https://github.com/can1357/oh-my-pi/pull/24241) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.14] - 2026-12-24
 
