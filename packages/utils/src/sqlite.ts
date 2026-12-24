@@ -448,10 +448,19 @@ export interface SqliteReaderOptions {
 	 * `VACUUM INTO`, which SQLite refuses on a query-only connection even though it writes another file.
 	 */
 	queryOnly?: boolean;
+	/**
+	 * Set it when a connection of this process, in any thread, may have the database open. The default
+	 * open reads the file header through a descriptor outside SQLite, and closing that releases every
+	 * POSIX lock this process holds on the file; another process may then delete the WAL the live
+	 * connection still uses. With this set, the header is not read and the file always opens
+	 * read-write, never created.
+	 */
+	heldOpen?: boolean;
 }
 
 /**
- * Open an existing database to read it, including another program's live store. Read-only while its
+ * Open an existing database to read it, including another program's live store (for one this process
+ * may hold open itself, set {@link SqliteReaderOptions.heldOpen}). Read-only while its
  * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
  * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
  * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
@@ -459,10 +468,13 @@ export interface SqliteReaderOptions {
  * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
  * open (Windows then refuses to delete it).
  */
-export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
+export function openSqliteReader(
+	filePath: string,
+	{ queryOnly = true, heldOpen = false }: SqliteReaderOptions = {},
+): Database {
 	const openReadWrite = () =>
 		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
-	if (walSidecarsMissing(filePath)) return openReadWrite();
+	if (heldOpen || walSidecarsMissing(filePath)) return openReadWrite();
 	try {
 		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
 	} catch (error) {

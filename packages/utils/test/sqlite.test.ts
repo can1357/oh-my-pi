@@ -324,6 +324,48 @@ function salvagedIds(dbPath: string, columns = "id", unreadable = "SELECT count(
 
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
+describe("openSqliteReader", () => {
+	test.skipIf(process.platform !== "linux")(
+		"heldOpen keeps the locks of this process's other connection to the file",
+		async () => {
+			await using dir = await TempDir.create("omp-sqlite-reader-held-");
+			// A process of its own: a connection opened before the lock shim is installed holds POSIX locks,
+			// as every connection does where the shim is unavailable. A lost lock lets a peer delete the live WAL.
+			const probe = `
+import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
+import { openSqliteReader } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/sqlite.ts"))};
+const file = ${JSON.stringify(dir.join("store.db"))};
+const live = new Database(file);
+live.run("PRAGMA journal_mode=WAL");
+live.run("CREATE TABLE live (x)");
+const inode = ":" + fs.statSync(file).ino;
+const locked = () =>
+	fs.readFileSync("/proc/locks", "utf8").split("\\n").some(line => line.trim().split(/\\s+/).at(-3)?.endsWith(inode));
+if (!locked()) throw new Error("expected the live connection to hold a lock");
+const reader = openSqliteReader(file, { heldOpen: true });
+if (!locked()) throw new Error("opening the reader released the live connection's lock");
+let refused = false;
+try {
+	reader.run("INSERT INTO live VALUES (1)");
+} catch {
+	refused = true;
+}
+if (!refused) throw new Error("the reader accepted a write");
+reader.close();
+if (!locked()) throw new Error("closing the reader released the live connection's lock");
+live.close();`;
+			const child = Bun.spawn([process.execPath, "--eval", probe], {
+				cwd: import.meta.dir,
+				stdout: "ignore",
+				stderr: "pipe",
+			});
+			const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+			expect(exitCode, stderr).toBe(0);
+		},
+	);
+});
+
 describe("readSalvageableRows", () => {
 	test.each<[string, number, (leafCount: number) => number[]]>([
 		["a damaged first leaf", 200, () => [0]],
