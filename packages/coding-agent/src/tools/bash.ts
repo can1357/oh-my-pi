@@ -623,7 +623,7 @@ const NO_PIDS = (): readonly number[] => [];
  */
 const FORK_STATE_LOST_NOTICE = "[shell busy; state not kept]";
 /** Shown when such a call left background jobs running: they stay in the copy. */
-const FORK_JOBS_NOTICE = "[jobs invisible to later calls]";
+const FORK_JOBS_NOTICE = "[jobs invisible to later bash calls' wait, jobs and %N]";
 /**
  * Shown when `exit` or `set -e` ended the call: names the termination path
  * only. It makes no claim about what was left, since a trailing `exit` sets
@@ -1445,7 +1445,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const published = "backgroundJobs" in result ? result.backgroundJobs : undefined;
 		if (published?.length)
 			notices.push(shellJobNotice(published, this.session.backgroundLifecycle === "interactive"));
-		else if (fork?.jobs && !published) notices.push(FORK_JOBS_NOTICE);
+		if (fork?.jobs) notices.push(FORK_JOBS_NOTICE);
 		if (notices.length > 0) outputLines.push("", ...notices);
 		// Shaped output already leads with its exit status.
 		if (failedExit && !shaped?.text?.startsWith("[exit code ")) outputLines.push("", formatExitCodeNotice(exitCode));
