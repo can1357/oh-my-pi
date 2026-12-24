@@ -226,7 +226,7 @@ type SessionPicker = (
 ) => Promise<SessionInfo | null>;
 
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
-async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionPicker> {
+async function loadSessionPicker(init?: { foreign?: boolean; sessionDir?: string }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
 		await Promise.all([
 			import("./cli/session-picker"),
@@ -256,7 +256,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
-						loadAllSessions: () => SessionManager.listAllForPicker(storage),
+						loadAllSessions: () => SessionManager.listAllForPicker(storage, init?.sessionDir),
 					}),
 		});
 	};
@@ -1945,7 +1945,8 @@ export async function runRootCommand(
 			() => new ModelRegistry(authStorage, undefined, { settings: settingsInstance }),
 		);
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
-		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
+		// The tool UIs of rpc-ui and ACP cannot show the PTY overlay: their `custom()` resolves to undefined.
+		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui" || parsedArgs.mode === "acp") Bun.env.PI_NO_PTY = "1";
 		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
@@ -2146,12 +2147,15 @@ export async function runRootCommand(
 				preloadedAllSessions = await logger.time(
 					"SessionManager.listAllForPicker",
 					SessionManager.listAllForPicker,
+					undefined,
+					parsedArgs.sessionDir,
 				);
 				if (preloadedAllSessions.sessions.length === 0) exitWithNotice(parsedArgs, "No sessions found");
 			}
 			if (outputSchema !== undefined) throw schemaLaunchPickerError("--resume");
 			pauseStartupWatchdog();
-			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
+			const selectSessionImpl =
+				deps.selectSession ?? (await loadSessionPicker({ sessionDir: parsedArgs.sessionDir }));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
 				allSessions: preloadedAllSessions,
@@ -2167,7 +2171,9 @@ export async function runRootCommand(
 				forkIfMovedAway(
 					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
+						: await SessionManager.open(chosen.path, undefined, undefined, {
+								launchSessionDir: parsedArgs.sessionDir,
+							}),
 					parsedArgs.sessionDir,
 				),
 			);
