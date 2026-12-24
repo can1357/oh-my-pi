@@ -106,6 +106,7 @@ import {
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
+	cfgAsideArmDelayMs,
 	cfgSteeringTarget,
 	isContinueShortcut,
 	TOOL_ACTIVITY_MODES,
@@ -2006,10 +2007,14 @@ export class InputController {
 				// answers without interrupting and steers the agent only with what it must act on.
 				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
 				// turn took steer as usual. So does one sent while an approval or a question waits: it answers that.
+				// So does a quick follow-up to the prompt that started the run, within `aside.armDelayMs`; a run
+				// still being set up has no start time yet.
+				const now = Date.now();
 				if (
 					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
 					!this.ctx.approvalOwnsComposer &&
 					!this.ctx.isAskWaiting &&
+					now - (this.ctx.session.runStartedAt ?? now) >= cfgAsideArmDelayMs.get(this.ctx.settings) &&
 					submittedMode !== "loop" &&
 					!inputAudios?.length &&
 					!text.startsWith("/") &&

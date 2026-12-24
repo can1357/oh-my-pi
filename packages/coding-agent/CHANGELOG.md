@@ -51,6 +51,7 @@
 ### Changed
 
 - Reverted the default `steeringTarget` setting to `steer`, so messages sent while the agent works go straight into the running task again; set `steeringTarget: aside` to keep side answers.
+- With `steeringTarget: aside`, messages you send in the first 20 seconds of a run now steer the agent directly, so you can quickly follow up on a prompt; later ones are answered as asides. Change the delay with `aside.armDelayMs` (`0` turns it off).
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
 - Automatic compaction now prefers a handoff over snapcompact when server compaction is unavailable. The handoff reuses the warm prompt cache and is prepared in the background, so the session keeps running. To keep the old order, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
