@@ -5,7 +5,7 @@
 import type { JamoWidth } from "../../text/width";
 import type { EmojiSupport } from "../../theme/contract";
 import type { TerminalIdentity } from "../io";
-import { classifyMultiplexer, type Env, insideMultiplexer, isSsh } from "../mux/detect";
+import { classifyMultiplexer, type Env, hasMultiplexerSession, insideMultiplexer, isSsh } from "../mux/detect";
 
 /** Static facts about one emulator. */
 export interface TerminalProfile {
@@ -269,6 +269,19 @@ export function emojiSupportFor(id: TerminalId, env: Env): EmojiSupport {
 /** Tern names itself in `TERM_PROGRAM`; a multiplexer started in a Tern pane may leave it behind. */
 export function isTernPane(env: Env): boolean {
 	return env.TERM_PROGRAM?.toLowerCase() === "tern";
+}
+
+/**
+ * Orca's own pane, with no grid-owning multiplexer in between. An emulator launched from an Orca
+ * shell inherits both `TERM_PROGRAM=Orca` and the pane ids, so the detected terminal decides
+ * (Kitty and Alacritty, which set no `TERM_PROGRAM`, are told apart by their own markers); the
+ * ids alone count only when nothing names or marks any emulator.
+ */
+export function isOrcaPane(env: Env): boolean {
+	if (insideMultiplexer(env)) return false;
+	const id = detectTerminalId(env);
+	if (id === "orca") return true;
+	return !env.TERM_PROGRAM && (id === "base" || id === "trueColor") && hasMultiplexerSession("orca", env);
 }
 
 /**

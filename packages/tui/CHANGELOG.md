@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In Orca terminals, the theme now follows light/dark appearance switches, including in panes that were hidden or reattached during the switch.
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
