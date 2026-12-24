@@ -228,10 +228,7 @@ struct CandidateFaces {
 }
 
 static CANDIDATE_FACES: LazyLock<CandidateFaces> = LazyLock::new(|| {
-	let mut installed: Vec<_> = system_font_db()
-		.faces()
-		.filter(|face| !is_last_resort(face))
-		.collect();
+	let mut installed: Vec<_> = system_font_db().faces().collect();
 	installed.sort_by_key(|&face| face_rank(face, true));
 	let mut latin_order: Vec<_> = (0..installed.len()).collect();
 	latin_order.sort_by_key(|&index| face_rank(installed[index], false));
@@ -248,20 +245,6 @@ static CANDIDATE_FACES: LazyLock<CandidateFaces> = LazyLock::new(|| {
 		latin_order,
 	}
 });
-
-fn is_last_resort(face: &FaceInfo) -> bool {
-	// LastResort maps entire Unicode blocks to generic placeholder outlines.
-	let is_placeholder = |name: &str| {
-		let name = name.trim_start_matches('.');
-		["LastResort", "Last Resort"].iter().any(|prefix| {
-			name
-				.get(..prefix.len())
-				.is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-		})
-	};
-	is_placeholder(&face.post_script_name)
-		|| face.families.iter().any(|(name, _)| is_placeholder(name))
-}
 
 fn face_rank(face: &FaceInfo, cjk: bool) -> (usize, bool, u16, bool, &str, &str) {
 	let cjk_families = [

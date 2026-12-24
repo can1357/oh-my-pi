@@ -11,7 +11,7 @@ use resvg::{
 	tiny_skia,
 	usvg::{
 		self,
-		fontdb::{Database, Family, Query},
+		fontdb::{Database, FaceInfo, Family, Query},
 	},
 };
 
@@ -23,10 +23,33 @@ pub(crate) fn system_font_db() -> &'static Arc<Database> {
 	static FONT_DB: LazyLock<Arc<Database>> = LazyLock::new(|| {
 		let mut database = Database::new();
 		database.load_system_fonts();
+		// LastResort claims entire Unicode blocks. On a single missing character
+		// usvg can replace the whole run with its placeholder outlines.
+		let placeholders: Vec<_> = database
+			.faces()
+			.filter(|face| is_last_resort(face))
+			.map(|face| face.id)
+			.collect();
+		for id in placeholders {
+			database.remove_face(id);
+		}
 		repoint_dangling_generic_families(&mut database);
 		Arc::new(database)
 	});
 	&FONT_DB
+}
+
+fn is_last_resort(face: &FaceInfo) -> bool {
+	let is_placeholder = |name: &str| {
+		let name = name.trim_start_matches('.');
+		["LastResort", "Last Resort"].iter().any(|prefix| {
+			name
+				.get(..prefix.len())
+				.is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+		})
+	};
+	is_placeholder(&face.post_script_name)
+		|| face.families.iter().any(|(name, _)| is_placeholder(name))
 }
 
 /// Common families to stand in for a dangling generic, best match first.
@@ -188,7 +211,7 @@ fn rasterize_svg_sync(
 
 #[cfg(test)]
 mod tests {
-	use resvg::usvg::fontdb::{FaceInfo, ID, Language, Source, Stretch, Style, Weight};
+	use resvg::usvg::fontdb::{ID, Language, Source, Stretch, Style, Weight};
 
 	use super::*;
 
@@ -251,6 +274,19 @@ mod tests {
 		assert_eq!(database.family_name(&Family::SansSerif), "Aardvark");
 		// With no known family installed, spacing picks the substitute.
 		assert_eq!(database.family_name(&Family::Monospace), "Courier Prime");
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn subscript_fallback_preserves_distinct_letters() {
+		// LastResort draws the same box for both letters.
+		let render = |label: &str| {
+			let svg = format!(
+				r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="32"><text y="24" font-family="sans-serif" font-size="20">{label}</text></svg>"#
+			);
+			rasterize_svg_sync(svg.as_bytes(), 80, 32, 1.0, None).unwrap()
+		};
+		assert_ne!(render("Aₕ"), render("Bₕ"));
 	}
 
 	#[test]
