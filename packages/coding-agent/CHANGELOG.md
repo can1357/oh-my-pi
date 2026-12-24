@@ -5,6 +5,17 @@
 ### Breaking Changes
 
 - Moved `splitPathAndSel`, `splitInternalUrlSel`, `InternalUrlSelectorSpec`, `LINE_RANGE_CHUNK_SOURCE`, and `splitUrlScheme` to `@oh-my-pi/pi-utils`, and recorded the literal file and selector `read` opened so filenames like `notes:-60` stay separate from `notes` during compaction and stale-read pruning ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+- A failed `tool.<name>()` call in eval now sets `isError` instead of `hasError`; rename the check in your own cells and tools. In Python, `result.isError` is `False` on success ([#24099](https://github.com/can1357/oh-my-pi/pull/24099) by [@alphastorm](https://github.com/alphastorm)).
+
+### Added
+
+- Added `spotlight.experiment.find`: set it to `false` to keep the judge ranking files in `find` while Spotlight shapes tool output ([#24102](https://github.com/can1357/oh-my-pi/pull/24102) by [@alphastorm](https://github.com/alphastorm)).
+- When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- Added `task.agentSpotlightOverrides` to turn the Spotlight experiment on or off for a subagent by exact name, so a reviewer can read complete tool output ([#23691](https://github.com/can1357/oh-my-pi/issues/23691), [#24103](https://github.com/can1357/oh-my-pi/pull/24103) by [@alphastorm](https://github.com/alphastorm)).
+
+### Changed
+
+- A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
 
 ### Fixed
 
@@ -47,15 +58,33 @@
 - `/mcp list` now shows servers force-enabled via `/mcp enable` or `enabledServers` as active instead of inactive, and servers listed in `disabledServers` as inactive. `/mcp test`, `/mcp reauth` and server-name completion follow the same rule, instead of refusing a force-enabled server as disabled ([#23373](https://github.com/can1357/oh-my-pi/issues/23373), [#23467](https://github.com/can1357/oh-my-pi/pull/23467) by [@azharpratama](https://github.com/azharpratama)).
 - Codex forks now reuse the parent's prompt-cache route for turns and compaction while keeping their own response history ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 - An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
+- `read` with a comma list such as `:1-5,151-` now says when a range stops at the line limit and how to continue ([#24088](https://github.com/can1357/oh-my-pi/pull/24088) by [@alphastorm](https://github.com/alphastorm)).
+- An `lsp` action whose `symbol` is not on the given line now names the nearest lines that have it ([#24089](https://github.com/can1357/oh-my-pi/pull/24089) by [@alphastorm](https://github.com/alphastorm)).
+- An `lsp` request that the server cancels because files keep changing is now retried up to six times instead of once ([#24090](https://github.com/can1357/oh-my-pi/pull/24090) by [@alphastorm](https://github.com/alphastorm)).
+- When an `apply_patch` hunk does not match, the error now shows the lines that differ from the closest block instead of repeating the whole hunk ([#24091](https://github.com/can1357/oh-my-pi/pull/24091) by [@alphastorm](https://github.com/alphastorm)).
+- `apply_patch` no longer drops hunk rows that look like diff headers, such as the removal of an SQL `-- comment` ([#24092](https://github.com/can1357/oh-my-pi/pull/24092) by [@alphastorm](https://github.com/alphastorm)).
+- Edits to a valid Dockerfile no longer warn about a syntax error at `RUN --mount` options without a value or at some heredocs ([#24093](https://github.com/can1357/oh-my-pi/pull/24093) by [@alphastorm](https://github.com/alphastorm)).
+- `grep` now says when a pattern is not a valid regex and was searched as literal text ([#24096](https://github.com/can1357/oh-my-pi/pull/24096) by [@alphastorm](https://github.com/alphastorm)).
+- Printing a `commit` draft in eval shows only its summary, without the receipt of the last `take()` or `commit()` ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm)).
+- `d.commit(subject, amend=True)` in eval now rewords HEAD when nothing is selected; while changes await review it also needs `allow_empty=True` ([#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
+- A bash call that runs while another is still busy now says that later calls' `wait`, `jobs` and `%N` cannot see the background jobs it leaves running ([#24101](https://github.com/can1357/oh-my-pi/pull/24101) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed the date/cwd reminder keeping the first message, images included, of compacted-away conversations in memory ([#23896](https://github.com/can1357/oh-my-pi/issues/23896), [#24110](https://github.com/can1357/oh-my-pi/pull/24110) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Changed
 
+- Reverted the default `steeringTarget` setting to `steer`, so messages sent while the agent works go straight into the running task again; set `steeringTarget: aside` to keep side answers.
+- With `steeringTarget: aside`, messages you send in the first 20 seconds of a run now steer the agent directly, so you can quickly follow up on a prompt; later ones are answered as asides. Change the delay with `aside.armDelayMs` (`0` turns it off).
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
+- Automatic compaction now prefers a handoff over snapcompact when server compaction is unavailable. The handoff reuses the warm prompt cache and is prepared in the background, so the session keeps running. To keep the old order, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- `/dose` changes how Muse Glimmer 1.5 on Stencil Cloud behaves by pushing single neurons: pick a preset (`/dose cheese`), scale or mix them (`/dose french*0.5 caps`), or name neurons yourself (`/dose L43N1087+0.2 L46N9231-0.2`). `/dose off` stops.
+
+### Fixed
+
+- A background handoff that times out or returns no usable document is no longer requested again at every tool step; compaction moves on to the next method.
 
 ## [19.8.12] - 2026-12-23
 
