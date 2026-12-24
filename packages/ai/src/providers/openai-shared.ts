@@ -1376,7 +1376,13 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 	const reasoning = policy.reasoning;
 	if ((!reasoning.modelSupported && !reasoning.disabled) || !reasoning.supportsParams) return;
 	if (reasoning.enabled) {
-		switch (reasoning.disableMode) {
+		// The dialect picks the on encoding: a `qwen` host that disables through
+		// template kwargs still enables through the `qwen` fields.
+		const enableMode =
+			reasoning.disableMode === "qwen-template-false" && reasoning.dialect === "qwen"
+				? "qwen-enable-thinking-false"
+				: reasoning.disableMode;
+		switch (enableMode) {
 			case "zai-thinking-disabled":
 				if (reasoning.wireEffort === "none") {
 					encodeChatCompletionsDisabledReasoning(params, reasoning.disableMode);
