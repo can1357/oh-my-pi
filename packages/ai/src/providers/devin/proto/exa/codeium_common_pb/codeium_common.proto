@@ -2653,7 +2653,10 @@ message PlanStatus {
   int64 weekly_quota_reset_at_unix = 18;
   double acu_consumed = 19;
   double acu_limit = 20;
+  double dollars_consumed = 21;
+  double dollars_limit = 22;
   double primary_acu_limit = 23;
+  double primary_dollars_limit = 24;
 }
 
 message UserStatus {
