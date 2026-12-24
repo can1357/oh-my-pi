@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Classified Responses `stream_incomplete` error diagnostics as transient stream drops so retry and committed-text continuation recover them ([#16539](https://github.com/can1357/oh-my-pi/pull/16539) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

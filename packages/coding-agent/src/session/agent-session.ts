@@ -1104,6 +1104,8 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	delayMs?: number;
 	generation?: number;
 	shouldContinue?: () => boolean;
+	/** Runs once, right before `agent.continue()`; skipped requests never run it. */
+	beforeContinue?: () => void;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
@@ -7084,7 +7086,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
+					if (!this.agent.state.isStreaming) {
+						onStart?.();
+						request.options.beforeContinue?.();
+					}
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
@@ -7157,7 +7162,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					for (;;) {
 						const active = this.#activeAgentContinue;
 						if (!active) break;
-						if (!active.turnEnded) {
+						// Do not coalesce a request that carries a `beforeContinue` hook: coalescing
+						// drops the hook even though the caller already spent continuation budget.
+						if (!active.turnEnded && !options.beforeContinue) {
 							active.coalescedSources.add(options.source);
 							logger.debug("agent.continue coalesced after scheduling", {
 								source: options.source,
