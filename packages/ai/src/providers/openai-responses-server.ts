@@ -1206,6 +1206,21 @@ export function encodeStream(
 				const item = openItemForContentIndex(contentIndex);
 				return item?.kind === "function_call" || item?.kind === "computer_call" ? item : undefined;
 			};
+			// Raw custom input cannot show whether the output limit cut it, and clients run a call
+			// whose `.done` arrived. So the `.done` waits for the next event; at a `length` stop the
+			// last call may be the cut one and closes without it.
+			let heldCustomCall: OpenFunctionCall | undefined;
+			const finishHeldCustomCall = (): void => {
+				if (!heldCustomCall) return;
+				emit("response.custom_tool_call_input.done", {
+					item_id: heldCustomCall.signature ?? heldCustomCall.itemId,
+					output_index: heldCustomCall.outputIndex,
+					input: heldCustomCall.argsText,
+					name: heldCustomCall.name,
+				});
+				closeFunctionCall(heldCustomCall);
+				heldCustomCall = undefined;
+			};
 			let finalMessage: AssistantMessage | undefined;
 			let failureMessage: AssistantMessage | undefined;
 			try {
@@ -1215,6 +1230,7 @@ export function encodeStream(
 				}
 				for await (const ev of events) {
 					if (cancelled) return;
+					if (ev.type !== "done" || ev.reason !== "length") finishHeldCustomCall();
 					switch (ev.type) {
 						case "start": {
 							createdAt = Math.floor((ev.partial.timestamp || Date.now()) / 1000);
@@ -1376,35 +1392,25 @@ export function encodeStream(
 							if (tc.namespace) cur.namespace = tc.namespace;
 							// A signature can land only now (OpenRouter's encrypted Gemini details).
 							if (tc.thoughtSignature) cur.signature = tc.thoughtSignature;
-							const itemId = cur.signature ?? cur.itemId;
 							cur.callId = wireCallId(tc.id);
 							cur.name = cur.customWireName ?? tc.name;
 							if (cur.customWireName) {
 								// Custom tool: raw input string. Streamed deltas accumulated
 								// the wire-level body; fall back to `arguments.input` from
 								// the finalized ToolCall when nothing streamed (rare).
-								const rawInput =
-									cur.argsText ||
-									(typeof tc.arguments?.input === "string" ? (tc.arguments.input as string) : "");
-								cur.argsText = rawInput;
-								emit("response.custom_tool_call_input.done", {
-									item_id: itemId,
-									output_index: cur.outputIndex,
-									input: rawInput,
-									name: cur.name,
-								});
-							} else {
-								// Standard JSON tool: arguments object on the omp side, the
-								// wire wants the JSON string the model emitted (= streamed deltas).
-								const argsJson = cur.argsText || JSON.stringify(tc.arguments ?? {});
-								cur.argsText = argsJson;
-								emit("response.function_call_arguments.done", {
-									item_id: itemId,
-									output_index: cur.outputIndex,
-									arguments: argsJson,
-									name: cur.name,
-								});
+								cur.argsText ||= typeof tc.arguments?.input === "string" ? tc.arguments.input : "";
+								heldCustomCall = cur;
+								break;
 							}
+							// Standard JSON tool: arguments object on the omp side, the
+							// wire wants the JSON string the model emitted (= streamed deltas).
+							cur.argsText ||= JSON.stringify(tc.arguments ?? {});
+							emit("response.function_call_arguments.done", {
+								item_id: cur.signature ?? cur.itemId,
+								output_index: cur.outputIndex,
+								arguments: cur.argsText,
+								name: cur.name,
+							});
 							closeFunctionCall(cur);
 							break;
 						}

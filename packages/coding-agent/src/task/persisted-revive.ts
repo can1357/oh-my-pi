@@ -39,6 +39,7 @@ import { extractSessionInit, hasConversationalHistory, SessionManager } from "..
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
+	agentSpotlightSettings,
 	attachIrcWakeTurnMonitor,
 	cacheRetentionSettings,
 	compactionThresholdSettings,
@@ -422,6 +423,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			: undefined),
 		...compactionThresholdSettings(init.compactionThreshold),
 		...cacheRetentionSettings(init.cacheRetention),
+		// Like the experiment switch itself, read live: a resumed session follows the current settings.
+		...agentSpotlightSettings(spec.settings, init.agent),
 	});
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
@@ -553,8 +556,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
+						// Own discovery only runs when both mcpManager and mcpServers are unset (sdk.ts: ownsMCPDiscovery);
+						// keeping enableMCP enabled lets the session expose the reused process manager to mcp:// and skill://.
+						enableMCP: mcpServers?.length !== 0,
 						mcpManager,
 						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
