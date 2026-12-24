@@ -66,6 +66,7 @@ import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as ComposedCatalogModule from "./config/composed-catalog";
 import type * as SessionLeaseClient from "./session/lease-client";
 import type * as WorkerClient from "./subprocess/worker-client";
 import { captureHibernationWake } from "./utils/hibernation-wake";
@@ -179,12 +180,12 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
-	const { smokeTestComposedCatalogWorker } = await import("./config/composed-catalog");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
 	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
 	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
+	const { smokeTestComposedCatalogWorker }: typeof ComposedCatalogModule = require("./config/composed-catalog");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
 	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
 	const cleanupDaemon = await isolateDaemonForSmokeTest();
@@ -357,7 +358,7 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 	if (arg === COMPOSED_CATALOG_WORKER_ARG) {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
-		await import("./config/composed-catalog-worker");
+		require("./config/composed-catalog-worker");
 		return true;
 	}
 	if (arg === TRANSCRIPT_INDEX_WORKER_ARG) {

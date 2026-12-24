@@ -1,7 +1,7 @@
 /**
  * The composed model catalog kept between launches: several MB that any launch can rebuild. It has a
- * database of its own, because a slow write there must not hold the lock `models.db` needs, and the
- * main thread leaves the write to a worker (`./composed-catalog-worker`).
+ * database of its own, because a slow write there must not hold the lock `models.db` needs, and every
+ * thread leaves the write to a worker (`./composed-catalog-worker`): subagent threads must not stop either.
  */
 import type { Database } from "bun:sqlite";
 import * as path from "node:path";
@@ -127,11 +127,6 @@ export function writeComposedCatalog(catalog: ComposedCatalog, cacheDbPath?: str
 	if (cacheDbPath === IN_MEMORY) return;
 	const request: ComposedCatalogRequest = { dbPath: composedCatalogDbPath(cacheDbPath), catalog };
 	try {
-		// Other threads read no keys, and need no second thread.
-		if (!Bun.isMainThread) {
-			storeComposedCatalog(request.dbPath, catalog).catch(notStored);
-			return;
-		}
 		worker ??= startWorker();
 		worker.postMessage(request);
 		writing++;

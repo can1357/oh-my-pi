@@ -55,6 +55,31 @@ it("keeps the event loop running while another process holds the lock, then stor
 	expect(readComposedCatalog("second", now, cacheDbPath)).toEqual(catalog("second").payload);
 });
 
+it("does not block another thread either while the lock is held, and stores its catalog", async () => {
+	const dbPath = composedCatalogDbPath(cacheDbPath);
+	await storeComposedCatalog(dbPath, catalog("old", now - 1));
+	const peer = new Database(dbPath);
+	peer.run("BEGIN IMMEDIATE");
+	const thread = new Worker(path.join(import.meta.dir, "fixtures/composed-catalog-thread.ts"));
+	const blocked = Promise.withResolvers<number>();
+	const stored = Promise.withResolvers<void>();
+	thread.addEventListener("message", ({ data }: MessageEvent<number | "stored">) => {
+		if (data === "stored") stored.resolve();
+		else blocked.resolve(data);
+	});
+	thread.addEventListener("error", (event: ErrorEvent) => blocked.reject(new Error(event.message)));
+	thread.postMessage({ catalog: catalog("new"), cacheDbPath });
+	try {
+		expect(await blocked.promise).toBeLessThan(500);
+	} finally {
+		peer.run("COMMIT");
+		peer.close();
+	}
+	await stored.promise;
+	thread.terminate();
+	expect(kept()).toBe("new");
+}, 20_000);
+
 it("never replaces a catalog with one read earlier, except one dated in the future", async () => {
 	const dbPath = composedCatalogDbPath(cacheDbPath);
 	await storeComposedCatalog(dbPath, catalog("newer"));
