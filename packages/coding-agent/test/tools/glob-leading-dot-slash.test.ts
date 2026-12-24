@@ -30,11 +30,9 @@ describe("glob patterns with a leading ./", () => {
 		await fs.rm(dir, { recursive: true, force: true });
 	});
 
-	async function matches(pattern: string): Promise<string[]> {
-		const result = await new GlobTool(session).execute("glob-leading-dot-slash", {
-			path: pattern,
-			gitignore: false,
-		});
+	async function matches(searchPath: string, pattern?: string): Promise<string[]> {
+		const params = { path: searchPath, pattern, gitignore: false };
+		const result = await new GlobTool(session).execute("glob-leading-dot-slash", params);
 		return result.details?.files?.toSorted() ?? [];
 	}
 
@@ -47,6 +45,12 @@ describe("glob patterns with a leading ./", () => {
 		// A bare "*.json" matches at any depth; a leading ./ must not narrow it to the root.
 		expect(await matches("*.json")).toEqual(["package.json", "src/data.json"]);
 		expect(await matches("./*.json")).toEqual(["package.json", "src/data.json"]);
+	});
+
+	it("keeps a separate pattern under the root path in the root", async () => {
+		expect(await matches(".", "*.json")).toEqual(["package.json"]);
+		expect(await matches("./", "*.json")).toEqual(["package.json"]);
+		expect(await matches(".", "./*.json")).toEqual(["package.json", "src/data.json"]);
 	});
 
 	it("treats any number of leading ./ before a glob like the bare glob", async () => {
