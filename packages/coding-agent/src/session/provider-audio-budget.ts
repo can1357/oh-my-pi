@@ -88,13 +88,8 @@ function recordVideoReadCall(
 	});
 }
 
-function collectRecordings(
-	context: Context,
-	model: Model,
-	bytesPerSecond: number,
-): { recordings: Recording[]; total: number } {
+function collectRecordings(context: Context, model: Model, bytesPerSecond: number): Recording[] {
 	const recordings: Recording[] = [];
-	let total = 0;
 	const add = (
 		messageIndex: number,
 		site: RecordingSite,
@@ -103,7 +98,6 @@ function collectRecordings(
 		sourcePath?: string,
 	) => {
 		const bytes = Math.ceil(length.seconds * bytesPerSecond);
-		total += bytes;
 		recordings.push({ messageIndex, site, bytes, estimated: length.estimated, durationSeconds, sourcePath });
 	};
 	const sendsSoundtracks = modelSupportsVideoRead(model);
@@ -200,7 +194,7 @@ function collectRecordings(
 			);
 		}
 	}
-	return { recordings, total };
+	return recordings;
 }
 
 function chooseEvictions(
@@ -213,7 +207,9 @@ function chooseEvictions(
 	let newestIndex = -1;
 	for (let i = 0; i < recordings.length; i++) {
 		const recording = recordings[i]!;
-		if (!recording.estimated && recording.bytes > budget) {
+		// A session's earlier model may have taken a longer recording than OpenAI does.
+		const tooLong = (recording.durationSeconds ?? 0) > MAX_AUDIO_DURATION_SEC;
+		if (tooLong || (!recording.estimated && recording.bytes > budget)) {
 			reasons[i] = "oversize";
 		} else {
 			kept += recording.bytes;
@@ -324,8 +320,7 @@ export function clampProviderContextAudio(
 	if (!model.input.includes("audio")) return context;
 	const budget = resolveDecodedAudioBudget(model);
 	if (!budget) return context;
-	const { recordings, total } = collectRecordings(context, model, budget.bytesPerSecond);
-	if (total <= budget.byteBudget) return context;
+	const recordings = collectRecordings(context, model, budget.bytesPerSecond);
 
 	const reasons = chooseEvictions(recordings, budget.byteBudget, evictionStepPercent);
 	const notesByMessage = new Map<number, Array<[RecordingSite, string]>>();

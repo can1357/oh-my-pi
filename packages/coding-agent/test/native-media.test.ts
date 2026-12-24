@@ -101,6 +101,37 @@ describe("request media", () => {
 		}
 	});
 
+	it("converts only the formats a transport does not take", async () => {
+		const convert = spyOn(audioModule, "transcodeToMp3").mockResolvedValue(Buffer.from("mp3"));
+		try {
+			for (const mimeType of ["audio/mp4", "audio/ogg", "audio/webm", "audio/flac"]) {
+				const block: AudioContent = { type: "audio", data: "AAAA", mimeType };
+				const sentTo = async (model: Model) => {
+					const [sent] = blocksOf(await loadProviderMedia(request(block), model, 0, files));
+					return sent?.type === "audio" ? sent.mimeType : sent?.type;
+				};
+				const ultra = getBundledModel("google-ai-ultra", "gemini-4-neon");
+				expect(await sentTo(ultra)).toBe(mimeType === "audio/flac" ? "audio/mpeg" : mimeType);
+				expect(await sentTo(gemini)).toBe("audio/mpeg");
+			}
+		} finally {
+			convert.mockRestore();
+		}
+	});
+
+	it("asks for ffmpeg, not a smaller file, when a clip cannot be cut", async () => {
+		const missing = spyOn(videoModule, "findMediaBinary").mockReturnValue(undefined);
+		try {
+			const file = tmp.join("small.m4a");
+			await Bun.write(file, "bytes");
+			const clip = audioModule.prepareAudioContent(file, { range: { start: 2, end: 5 } });
+			expect(clip).rejects.toThrow("requires ffmpeg");
+			await clip.catch(() => {});
+		} finally {
+			missing.mockRestore();
+		}
+	});
+
 	it("prices clips by length only for models that are sent them", () => {
 		const tokens = (model: Model, block: UserContentBlock) =>
 			new Tokenizer(model).countMessage({ role: "user", content: [block], timestamp: 1 });
@@ -313,5 +344,37 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 		const [again] = blocksOf(await loadProviderMedia(request(block), gemini, 0, files));
 		expect(first).toMatchObject({ type: "audio", mimeType: "audio/mpeg" });
 		expect(again).toBe(first!);
+	});
+
+	it("limits recordings to 20 minutes for OpenAI models only", async () => {
+		const lecture = tmp.join("lecture.mp3");
+		await runFfmpeg(["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=1260", "-b:a", "8k", lecture]);
+		const { content } = await read(lecture);
+		expect(content.find(item => item.type === "audio")?.durationSeconds).toBeCloseTo(1260, 0);
+		expect(read(lecture, getBundledModel("openai-codex", "gpt-6.3-astra"))).rejects.toThrow("20m 0s limit");
+
+		const mentioned = async (model?: Model) => {
+			const [message] = await generateFileMentionMessages(["lecture.mp3"], tmp.path(), { model });
+			return message?.role === "fileMention" && message.files.some(file => file.audio !== undefined);
+		};
+		expect(await mentioned(gemini)).toBe(true);
+		expect(await mentioned()).toBe(false);
+	});
+
+	it("measures recordings whose format states no length", async () => {
+		// Noise then silence, so a guess from the opening bitrate is far too short.
+		const noise = ["-f", "lavfi", "-i", "anoisesrc=duration=5"];
+		const silence = ["-f", "lavfi", "-i", "anullsrc=d=55"];
+		for (const [name, ...codec] of [
+			["take.aac", "-c:a", "aac"],
+			["take.mp3", "-q:a", "2", "-write_xing", "0"],
+		] as const) {
+			const file = tmp.join(name);
+			await runFfmpeg([...noise, ...silence, "-filter_complex", "concat=v=0:a=1", ...codec, file]);
+			const { content } = await read(file);
+			expect(content.find(item => item.type === "audio")?.durationSeconds).toBeCloseTo(60, 0);
+			const clip = (await read(`${file}:40-50`)).content.find(item => item.type === "audio");
+			expect(clip?.durationSeconds).toBe(10);
+		}
 	});
 });

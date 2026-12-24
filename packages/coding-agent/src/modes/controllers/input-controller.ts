@@ -3490,6 +3490,7 @@ export class InputController {
 				signal,
 				sourcePath: kept?.url ?? absolutePath,
 				mimeType: mimeOverride,
+				model: this.ctx.session.model,
 			});
 			load.progress(0.95);
 			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);

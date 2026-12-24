@@ -160,15 +160,18 @@ describe("clampProviderContextAudio", () => {
 	});
 
 	it("drops an oversize recording wherever it sits while keeping the rest", () => {
-		const context: Context = {
-			messages: [readResult("short", 30), readResult("huge", BUDGET_SECONDS + 60), readResult("newest", 30)],
-		};
+		// The first is over the 20 minutes one recording may have, the second over the request's total too.
+		for (const seconds of [1250, BUDGET_SECONDS + 60]) {
+			const context: Context = {
+				messages: [readResult("short", 30), readResult("huge", seconds), readResult("newest", 30)],
+			};
 
-		expect(texts(clampProviderContextAudio(context, CODEX_ASTRA))).toEqual([
-			"runtime/short.wav|<audio>",
-			"runtime/huge.wav|[audio omitted: recording exceeds the provider audio limit; 1371s; source: runtime/huge.wav]",
-			"runtime/newest.wav|<audio>",
-		]);
+			expect(texts(clampProviderContextAudio(context, CODEX_ASTRA))).toEqual([
+				"runtime/short.wav|<audio>",
+				`runtime/huge.wav|[audio omitted: recording exceeds the provider audio limit; ${Math.round(seconds)}s; source: runtime/huge.wav]`,
+				"runtime/newest.wav|<audio>",
+			]);
+		}
 	});
 
 	it("evicts audio from replayed native Responses history", async () => {
