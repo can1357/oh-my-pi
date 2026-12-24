@@ -43,6 +43,7 @@ export function setup(
 	settings = {} as Settings,
 	tools: AgentTool[] = [],
 	cwd = "/work",
+	urlContext?: TtsrCoordinatorHost["urlContext"],
 ) {
 	const manager = new TtsrManager({
 		enabled: true,
@@ -60,6 +61,7 @@ export function setup(
 		agent: { state: { messages: [], tools }, abort } as unknown as Agent,
 		sessionManager: { getCwd: () => cwd, appendTtsrInjection: vi.fn() } as unknown as SessionManager,
 		settings,
+		urlContext,
 		emitSessionEvent: async (event: AgentSessionEvent) => {
 			events.push(event);
 		},

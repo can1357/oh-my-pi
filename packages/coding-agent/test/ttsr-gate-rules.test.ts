@@ -1050,7 +1050,7 @@ describe("TTSR gate rules", () => {
 			["ssh://host/src/*.ts", "ssh://host/src/.a/./b.ts"],
 			["ssh://host/~/*.ts", "ssh://host/%7E/a.ts"],
 			["ssh://host/~/*.ts", "ssh://host//~/a.ts"],
-			["ssh://root@host/src/*.ts", "ssh://root%40host/src/a.ts"],
+			["ssh://root@host/src/*.ts", "ssh://admin%40host/src/a.ts"],
 		];
 
 		it.each(Object.keys(calls).flatMap(kind => spellings.map(url => [kind, url] as const)))(

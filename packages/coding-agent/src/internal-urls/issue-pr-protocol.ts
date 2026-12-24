@@ -33,9 +33,10 @@ import {
 	parsePositiveDecimalInt,
 	resolveDefaultRepoMemoized,
 } from "../tools/gh";
+import { defaultGhHost, githubRepoSlugEquals, parseRepoRef } from "../tools/gh-common";
 import { type CacheStatus, formatFreshnessNote } from "../tools/github-cache";
 import { github } from "../utils/github";
-import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
+import { forgeNames, renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
 type Scheme = "issue" | "pr";
@@ -251,6 +252,33 @@ function diffSnapshotQuery(fetchedAt: number | undefined): string {
 	return fetchedAt === undefined ? "" : `?at=${fetchedAt}`;
 }
 
+/** `repo` with and without its host when that is the one `gh` takes for a repository without a host. */
+function repoSpellings(repo: string | undefined): string[] {
+	if (!repo) return [""];
+	const { host = defaultGhHost(), slug } = parseRepoRef(repo);
+	const full = formatRepoRef(host.toLowerCase(), slug);
+	return host.toLowerCase() === defaultGhHost() ? [slug, full] : [full];
+}
+
+function openedNames(url: InternalUrl, scheme: Scheme): string[] {
+	const parsed = parseUrl(url, scheme);
+	return forgeNames(scheme, repoSpellings(parsed.repo), parsed.kind === "list" ? {} : parsed);
+}
+
+/** The names with the default repository spelled out, or left out when the URL names that one. */
+async function otherNames(url: InternalUrl, scheme: Scheme, context: ResolveContext | undefined): Promise<string[]> {
+	const parsed = parseUrl(url, scheme);
+	let repo: string;
+	try {
+		repo = await resolveDefaultRepoMemoized(resolveCwd(context), context?.signal);
+	} catch {
+		// Without a default repository a URL that names none opens nothing.
+		return [];
+	}
+	if (parsed.repo && !githubRepoSlugEquals(parsed.repo, repo)) return [];
+	return forgeNames(scheme, repoSpellings(parsed.repo ? undefined : repo), parsed.kind === "list" ? {} : parsed);
+}
+
 async function resolveListRepo(
 	scheme: Scheme,
 	parsedRepo: string | undefined,
@@ -463,6 +491,14 @@ export class IssueProtocolHandler implements ProtocolHandler {
 	readonly scheme = "issue";
 	readonly spec: SchemeSpec = { backing: "remote", selectors: "lines", immutable: true };
 
+	openedNames(url: InternalUrl): string[] {
+		return openedNames(url, "issue");
+	}
+
+	otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+		return otherNames(url, "issue", context);
+	}
+
 	/** Advertised when `gh` is on PATH; the entry documents `pr://` too. */
 	promptDoc(): string | undefined {
 		return github.available() ? issueDoc.trim() : undefined;
@@ -520,6 +556,14 @@ export class IssueProtocolHandler implements ProtocolHandler {
 export class PrProtocolHandler implements ProtocolHandler {
 	readonly scheme = "pr";
 	readonly spec: SchemeSpec = { backing: "remote", selectors: "lines", immutable: true };
+
+	openedNames(url: InternalUrl): string[] {
+		return openedNames(url, "pr");
+	}
+
+	otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+		return otherNames(url, "pr", context);
+	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		if (context?.signal?.aborted) {

@@ -241,6 +241,12 @@ export class McpProtocolHandler implements ProtocolHandler {
 	readonly scheme = "mcp";
 	readonly spec: SchemeSpec = { backing: "remote", selectors: "opaque", immutable: true };
 
+	/** The resource by its own URI too, which reads it without the `mcp://` wrapper. */
+	openedNames(url: InternalUrl): string[] {
+		const uri = extractResourceUri(url);
+		return uri ? [`mcp://${uri}`, uri] : [];
+	}
+
 	/**
 	 * Advertised whether or not servers are connected yet: the system prompt is built before MCP discovery settles
 	 * (`MCPManager.instance()` and its server set are populated asynchronously),

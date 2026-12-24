@@ -801,12 +801,13 @@ export class TtsrCoordinator {
 		// Read from the operator layers only; a project layer does not set the gate's wait.
 		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
-		const inspector = this.#inspector.forGate(this.#host.urlContext?.());
+		const urlContext = this.#host.urlContext?.();
+		const inspector = this.#inspector.forGate(urlContext);
 		const verdicts = await Promise.all(
 			inspector
 				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
 				.flatMap(output => inspector.withTargets(output, targets, call.sanitizeText))
-				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases)),
+				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases, urlContext)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
 		// between still rejects.
@@ -841,8 +842,12 @@ export class TtsrCoordinator {
 		signal: AbortSignal | undefined,
 		deadline: AbortSignal,
 		toolAliases: readonly string[] | undefined,
+		urlContext: ResolveContext | undefined,
 	): Promise<OutputVerdict | undefined> {
-		const lookups = InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], deadline);
+		const lookups = InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], {
+			...urlContext,
+			signal: deadline,
+		});
 		const ready: GateCandidate[] = [];
 		const waiting: GateCandidate[] = [];
 		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases, lookups)) {
