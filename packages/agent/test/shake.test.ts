@@ -395,7 +395,6 @@ describe("planProgressiveShake", () => {
 
 		const changed = new Set(plan.items.map(item => item.region.entry));
 		expect(changed.has(entries[2])).toBe(false);
-		// The older paste and the tool output still make room.
 		expect(changed.has(entries[0])).toBe(true);
 		expect(changed.has(entries[3])).toBe(true);
 	});

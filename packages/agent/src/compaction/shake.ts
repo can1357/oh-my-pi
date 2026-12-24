@@ -14,7 +14,8 @@
  *    always keeping the newest user message and latest assistant reply intact.
  *
  * Text the user typed is never trimmed; only large fenced/XML blocks inside
- * their older messages are.
+ * their older messages are. The rescue preset may drop such a block from the
+ * newest message too.
  *
  * Assistant thinking is a candidate whenever the caller measures what dropping
  * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
