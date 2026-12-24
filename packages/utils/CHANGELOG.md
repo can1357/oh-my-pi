@@ -6,6 +6,10 @@
 
 - `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
 
+### Fixed
+
+- `abortableSource` now cancels the underlying source stream when called with an already-aborted signal ([#24120](https://github.com/can1357/oh-my-pi/pull/24120) by [@brixtonpham](https://github.com/brixtonpham)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
