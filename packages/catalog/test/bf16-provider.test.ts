@@ -19,9 +19,10 @@ const SEED_IDS = [
 	"qwen/qwen4-35b-a3b-uncensored",
 	"zai-org/glm-5.3-flash-uncensored",
 	"zai-org/glm-5.3-uncensored",
+	"zai-org/glm-5.4-uncensored",
 ];
 
-/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-24). */
+/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-25). */
 const DEEPSEEK_ROW = {
 	id: "deepseek/deepseek-v4.1-flash-uncensored",
 	name: "DeepSeek V4.1 Flash 1214 (Uncensored)",
@@ -44,6 +45,19 @@ const GLM_FLAGSHIP_ROW = {
 	supports_reasoning: true,
 	supports_vision: false,
 	pricing: { prompt: "0.00000135", completion: "0.0000042", input_cache_read: "0.00000025" },
+};
+
+const GLM_54_ROW = {
+	id: "zai-org/glm-5.4-uncensored",
+	name: "GLM-5.4 (Uncensored)",
+	context_window: 1048576,
+	max_output_tokens: 131072,
+	input_modalities: ["text", "image"],
+	supports_reasoning: true,
+	supports_vision: true,
+	bf16: {
+		pricing_usd_per_1m: { input: "2.00", cached_input: "0.28", output: "4.40" },
+	},
 };
 
 const KIMI_ROW = {
@@ -83,7 +97,7 @@ const AUTO_ROUTER_ROW = {
 };
 
 describe("BF16 provider support", () => {
-	test("bundles the 10 live 1M-context models and smart routers with expected lineage", () => {
+	test("bundles the 11 live 1M-context models and smart routers with expected lineage", () => {
 		const bundled = getBundledModels("bf16");
 		expect(bundled.map(model => model.id).sort()).toEqual(SEED_IDS);
 
@@ -106,6 +120,13 @@ describe("BF16 provider support", () => {
 		expect(deepseek?.contextWindow).toBe(1048576);
 		expect(deepseek?.maxTokens).toBe(131072);
 		expect(deepseek?.cost).toEqual({ input: 0.14, output: 0.55, cacheRead: 0.045, cacheWrite: 0 });
+
+		const glm54 = getBundledModel<"openai-completions">("bf16", "zai-org/glm-5.4-uncensored");
+		expect(glm54?.identity).toMatchObject({ class: "glm", revision: "5.4.0" });
+		expect(glm54?.input).toEqual(["text", "image"]);
+		expect(glm54?.contextWindow).toBe(1048576);
+		expect(glm54?.maxTokens).toBe(131072);
+		expect(glm54?.cost).toEqual({ input: 2, output: 4.4, cacheRead: 0.28, cacheWrite: 0 });
 	});
 
 	test("maps live /v1/models pricing, modalities, and limits with seed fallback", async () => {
@@ -113,6 +134,7 @@ describe("BF16 provider support", () => {
 			AUTO_ROUTER_ROW,
 			DEEPSEEK_ROW,
 			GLM_FLAGSHIP_ROW,
+			GLM_54_ROW,
 			KIMI_ROW,
 			QWEN_ROW,
 			{ id: "zai-org/glm-5.3-flash-uncensored" },
@@ -148,6 +170,15 @@ describe("BF16 provider support", () => {
 			contextWindow: 1048576,
 			maxTokens: 131072,
 			cost: { input: expect.closeTo(1.35, 8), output: expect.closeTo(4.2, 8), cacheRead: 0.25, cacheWrite: 0 },
+		});
+
+		expect(models.get(GLM_54_ROW.id)).toMatchObject({
+			name: "GLM-5.4 (Uncensored)",
+			input: ["text", "image"],
+			reasoning: true,
+			contextWindow: 1048576,
+			maxTokens: 131072,
+			cost: { input: 2, output: 4.4, cacheRead: 0.28, cacheWrite: 0 },
 		});
 
 		expect(models.get(QWEN_ROW.id)).toMatchObject({
