@@ -18,7 +18,7 @@ import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import type { TspTone, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { HubRecentLine } from "../pickers/agent-hub";
 
-/** Terminal-only facts on a `tool` node's `term` prop (the tool block's plus the view's). */
+/** Local facts on a `tool` node's `term` prop, omitted from the native wire. */
 export interface ToolTerm {
 	/** The look that paints the node (`bash`, `default`); defaults to the tool name. */
 	readonly look?: string;
@@ -26,6 +26,10 @@ export interface ToolTerm {
 	readonly label?: string;
 	/** Application clock time the call started executing; running clocks count from it. */
 	readonly startedAt?: number;
+	/** Applied lines for a grouped step, independent of the card's display text. */
+	readonly lineChanges?: { readonly added: number; readonly removed: number };
+	/** File length, only an addition when the change reporter identified a new file. */
+	readonly writtenLines?: number;
 	/**
 	 * A one-row presentation: an extension presenter's own label and rows, its bare summary row, or
 	 * the concise row ({@link activityLine}, `display.toolActivity: concise`).
