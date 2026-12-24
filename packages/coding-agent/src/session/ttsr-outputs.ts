@@ -143,6 +143,15 @@ export class TtsrToolInspector {
 		return context;
 	}
 
+	/** Looks up every name of the files a call's URLs open, so the contexts made after it hold them all. */
+	async loadNames(toolCall: ToolCall, tool: TtsrTool, signal: AbortSignal | undefined): Promise<void> {
+		const { filePaths = [] } = this.matchContext(toolCall, 0, tool);
+		// The context made to find the URLs, or while the call streamed, lacks the names just loaded.
+		if (await InternalUrlRouter.instance().loadNames(filePaths, { signal })) {
+			this.#inspections.delete(toolCall.arguments);
+		}
+	}
+
 	/** Combined reconstructed source snapshot, for tools exposing `matcherDigest`. */
 	digest(toolCall: ToolCall | undefined, tool?: TtsrTool): string | undefined {
 		if (!toolCall) return undefined;

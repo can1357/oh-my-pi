@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which } from "@oh-my-pi/pi-utils";
+import { $which, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, settings } from "../config/settings";
 
 import vaultDoc from "../prompts/internal-urls/vault.md" with { type: "text" };
@@ -642,10 +642,45 @@ export class VaultProtocolHandler implements ProtocolHandler {
 		return hasObsidian() ? vaultDoc.trim() : undefined;
 	}
 
+	/**
+	 * The URL as spelled and, once {@link loadNames} or an earlier call found the vaults, as every vault holding the
+	 * file names it: `_` and the active vault's own name, two names of one root, a vault inside another.
+	 */
 	openedNames(url: InternalUrl): string[] {
 		const { relativePath } = decodeVaultPath(url);
-		const { display } = makeVaultReference(url.rawHost || url.hostname);
-		return [`vault://${display}/${path.posix.normalize(relativePath)}`];
+		const ref = makeVaultReference(url.rawHost || url.hostname);
+		const names = new Set([`vault://${ref.display}/${path.posix.normalize(relativePath)}`]);
+		const root = getCachedVaultRoot(ref);
+		if (root === undefined) return Array.from(names);
+		// A link in the vault keeps its own name beside that of the file it leads to.
+		const named = path.join(resolveEquivalentPath(root), relativePath);
+		const files = new Set([named, resolveEquivalentPath(named, { throughMissing: true })]);
+		const vaults = [...(cachedVaultDirectory ?? [])];
+		if (cachedActiveVaultPath) vaults.push(["_", cachedActiveVaultPath]);
+		for (const [name, vaultRoot] of vaults) {
+			const realRoot = resolveEquivalentPath(vaultRoot);
+			for (const file of files) {
+				const below = path.relative(realRoot, file);
+				if (below === ".." || below.startsWith(`..${path.sep}`) || path.isAbsolute(below)) continue;
+				names.add(`vault://${name}/${below.replaceAll("\\", "/")}`);
+			}
+		}
+		return Array.from(names);
+	}
+
+	/** Asks the Obsidian CLI, once each, for the vaults' names and the active vault, as opening the URL would. */
+	async loadNames(context?: ResolveContext): Promise<void> {
+		if (!isVaultEnabled()) return;
+		const lookups = await Promise.allSettled([
+			this.#loadVaultDirectory(context),
+			this.#resolveVaultRoot(makeVaultReference("_"), context),
+		]);
+		for (const lookup of lookups) {
+			if (lookup.status === "fulfilled" || context?.signal?.aborted) continue;
+			logger.warn("Obsidian vaults could not be named; vault:// URLs match rules as they are written", {
+				error: lookup.reason instanceof Error ? lookup.reason.message : String(lookup.reason),
+			});
+		}
 	}
 
 	/**

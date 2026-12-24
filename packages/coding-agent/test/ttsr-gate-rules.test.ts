@@ -1984,6 +1984,54 @@ describe("TTSR gate rules", () => {
 			await fs.rm(vault, { recursive: true, force: true });
 		});
 
+		it.each([
+			{ glob: "vault://Work/notes/*.ts", url: "vault://_/notes/a.ts" },
+			{ glob: "vault://Work/notes/*.ts", url: "vault:///notes/a.ts" },
+			{ glob: "vault://_/notes/*.ts", url: "vault://Work/notes/a.ts" },
+		])("[gate-95] asks a rule on $glob about a call on $url in the active vault", async ({ glob, url }) => {
+			VaultProtocolHandler.setVaultDirectoryForTests({ Work: vault, Other: path.join(vault, "other") });
+			VaultProtocolHandler.setActiveVaultPathForTests(vault);
+			const session = toolSession(vault, { enableLsp: false, settings: Settings.isolated() });
+			const calls: [AgentTool, Record<string, unknown>][] = [
+				[new WriteTool(session) as unknown as AgentTool, { path: url, content: "new" }],
+				[new EditTool(session, "replace") as unknown as AgentTool, { path: url, old_string: "a", new_string: "b" }],
+				[new ReadTool(session) as unknown as AgentTool, { path: `${url}:1-2` }],
+			];
+			for (const [tool, args] of calls) {
+				const gate = (globs: string[]) => {
+					const scope = [`tool:${tool.name}`];
+					const rule = gateRule("no-vault", { scope, globs, onJudgeError: "block" });
+					const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [tool], vault);
+					return coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+				};
+				expect((await gate([glob])).refusal).toContain("no-vault guidance");
+				expect(await gate(["vault://Other/**"])).toEqual({ covered: false });
+			}
+		});
+
+		it("[gate-96] asks Obsidian for the vaults' names before it matches the first call on a vault URL", async () => {
+			VaultProtocolHandler.resetForTests();
+			vi.spyOn(vaultProtocol, "resolveObsidianBinary").mockReturnValue("/test/obsidian");
+			vi.spyOn(vaultProtocol, "spawnObsidian").mockImplementation(async (_bin, args) => ({
+				stdout: args[0] === "vaults" ? `Work\t${vault}\n` : `path\t${vault}\n`,
+				stderr: "",
+				exitCode: 0,
+			}));
+			InternalUrlRouter.resetForTests();
+			const read = new ReadTool(toolSession(vault, { settings: Settings.isolated() })) as unknown as AgentTool;
+			const rule = gateRule("no-vault", {
+				scope: ["tool:read"],
+				globs: ["vault://Work/notes/*.md"],
+				onJudgeError: "block",
+			});
+			const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [read], vault);
+
+			const args = { path: "vault://_/notes/a.md" };
+			const { refusal } = await coordinator.gateToolCall({ tool: read, args, toolCallId: "call-1" });
+
+			expect(refusal).toContain("no-vault guidance");
+		});
+
 		it.each<Partial<Rule>>([{ globs: ["**/*.ts"] }, { astCondition: ["dropAll()"] }])(
 			"[gate-81] judges a write of an archive member behind a URL with a selector by the member's name: %j",
 			async fields => {

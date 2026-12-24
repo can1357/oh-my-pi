@@ -500,10 +500,15 @@ export interface ProtocolHandler {
 	/**
 	 * The file a write or edit of `url` opens, as rules name it: parsed as {@link write} or {@link locate} parses it,
 	 * with every spelling that always names the same file (percent-encoding, `//`, `/./`) reduced to one. More than one
-	 * name when the host's letter case differs. Throws where the handler would refuse the URL. Absent on schemes that
-	 * open no file of their own.
+	 * name when the host's letter case differs or the scheme has several names for the file. Throws where the handler
+	 * would refuse the URL. Absent on schemes that open no file of their own.
 	 */
 	openedNames?(url: InternalUrl): string[];
+	/**
+	 * Looks up what {@link openedNames}, which is synchronous, needs to give every name of a file. A failed lookup is
+	 * logged, not thrown: the names it would add are then missing.
+	 */
+	loadNames?(context?: ResolveContext): Promise<void>;
 	/** Mirror-edit hooks: present exactly when `spec.write.edits` is set (the router enforces this at registration). */
 	readonly edit?: RemoteEditHooks;
 	/**

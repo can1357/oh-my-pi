@@ -430,6 +430,20 @@ export class InternalUrlRouter {
 		}
 	}
 
+	/**
+	 * Loads what {@link openedNames} needs to name the files of the URLs among `inputs` in full
+	 * ({@link ProtocolHandler.loadNames}); whether any of their schemes loads something.
+	 */
+	async loadNames(inputs: readonly string[], context?: ResolveContext): Promise<boolean> {
+		const handlers = new Set<ProtocolHandler>();
+		for (const input of inputs) {
+			const handler = this.#registered(input)?.handler;
+			if (handler?.loadNames) handlers.add(handler);
+		}
+		await Promise.all(Array.from(handlers, handler => handler.loadNames?.(context)));
+		return handlers.size > 0;
+	}
+
 	/** Parsed URL and scheme spec of a registered `input`, for the `write` tool's routing and gates; undefined for non-URLs. */
 	writeTarget(input: string): WriteUrlTarget | undefined {
 		const registered = this.#registered(input);

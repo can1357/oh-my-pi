@@ -789,6 +789,7 @@ export class TtsrCoordinator {
 			name: call.name ?? call.tool.name,
 			arguments: isRecord(call.args) ? call.args : {},
 		};
+		await untilAborted(signal, () => this.#inspector.loadNames(toolCall, tool, signal));
 		const settings = this.#host.settings;
 		// Read from the operator layers only; a project layer does not set the gate's wait.
 		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
