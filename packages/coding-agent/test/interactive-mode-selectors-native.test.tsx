@@ -49,10 +49,10 @@ describe("capped effort picker", () => {
 	it("explains hidden levels without making them selectable", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		h.mode.showThinkingSelector();
-		const picker = ui.node("picker").p as TspPickerProps;
-		expect(picker.subtitle).toContain("Session cap blocks:");
-		expect(picker.subtitle).toContain("high");
-		expect(picker.items!.map(item => item.id)).not.toContain("high");
+		const { subtitle, items } = ui.node("picker").p;
+		expect(subtitle).toContain("Session cap blocks: medium, high, xhigh");
+		expect(items).toContainEqual(expect.objectContaining({ id: "low" }));
+		expect(items).not.toContainEqual(expect.objectContaining({ id: "high" }));
 	});
 });
 
