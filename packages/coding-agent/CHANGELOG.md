@@ -6,6 +6,8 @@
 
 - Background jobs started by a `bash` call keep running their tool commands when the call returns instead of losing them to an abort ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
 - Stopping a background job, or a bash call that times out, stops the tool command that job is running; a foreground tool abandoned by `timeout` no longer runs after the call returns ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
+## [19.8.14] - 2026-12-24
+
 ### Added
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
