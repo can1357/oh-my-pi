@@ -4,7 +4,7 @@
  */
 import { Database } from "bun:sqlite";
 import { parentPort } from "node:worker_threads";
-import { getDbBusyTimeoutMs, isSqliteCorruptionError } from "@oh-my-pi/pi-utils";
+import { isSqliteCorruptionError } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { type InsertReply, type InsertRequest, InsertState, insertPrompts } from "./history-insert";
 
@@ -12,14 +12,14 @@ if (!parentPort) throw new Error("history insert worker: missing parent port");
 const port = parentPort;
 
 function handle(data: unknown): void {
-	const { dbPath, rows, cell } = data as InsertRequest;
+	const { dbPath, rows, cell, busyTimeoutMs } = data as InsertRequest;
 	const state = new Int32Array(cell);
 	if (Atomics.compareExchange(state, 0, InsertState.Queued, InsertState.Running) !== InsertState.Queued) return;
 	let reply: InsertReply = {};
 	let outcome = InsertState.Stored;
 	try {
 		using db = new Database(dbPath, { readwrite: true, create: false });
-		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+		db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		db.run("PRAGMA synchronous = NORMAL");
 		insertPrompts(db, rows);
 	} catch (caught) {

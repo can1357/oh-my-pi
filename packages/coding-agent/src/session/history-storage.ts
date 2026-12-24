@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import {
 	AsyncDrain,
 	checkpointWal,
+	getDbBusyTimeoutMs,
 	getHistoryDbPath,
 	isSqliteCorruptionError,
 	logger,
@@ -532,6 +533,7 @@ END;
 			dbPath: this.#dbPath,
 			rows: batch.rows,
 			cell: batch.state.buffer as SharedArrayBuffer,
+			busyTimeoutMs: getDbBusyTimeoutMs(),
 		};
 		this.#worker.postMessage(request);
 		return true;
@@ -1292,7 +1294,12 @@ export async function smokeTestHistoryInsertWorker(): Promise<void> {
 	worker.addEventListener("message", () => answered.resolve());
 	worker.addEventListener("error", (event: ErrorEvent) => answered.reject(new Error(event.message)));
 	try {
-		const request: InsertRequest = { dbPath: temp.join("history.db"), rows: [], cell: new SharedArrayBuffer(4) };
+		const request: InsertRequest = {
+			dbPath: temp.join("history.db"),
+			rows: [],
+			cell: new SharedArrayBuffer(4),
+			busyTimeoutMs: getDbBusyTimeoutMs(),
+		};
 		worker.postMessage(request);
 		await answered.promise;
 	} finally {

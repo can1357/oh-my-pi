@@ -25,6 +25,8 @@ export interface InsertRequest {
 	readonly dbPath: string;
 	readonly rows: readonly QueuedPrompt[];
 	readonly cell: SharedArrayBuffer;
+	/** How long to wait for a database lock; sent, as a worker cannot tell that its host is interactive. */
+	readonly busyTimeoutMs: number;
 }
 
 /** Sent after the cell left `Running`; `error` says why nothing was stored. */

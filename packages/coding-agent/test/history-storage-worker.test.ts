@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { type InsertRequest, InsertState } from "@oh-my-pi/pi-coding-agent/session/history-insert";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 
 const NativeWorker = globalThis.Worker;
 let temp: TempDir;
@@ -122,6 +122,26 @@ it("stores what waits before a close returns, also behind a write that runs", as
 		["running", 1],
 		["queued", 1],
 	]);
+});
+
+it("stores a prompt in the interactive host after another process held the database for over a second", async () => {
+	const begun = firstBatchBegun();
+	const failed = vi.fn();
+	storage.setErrorListener(failed);
+	const release = lock();
+	const previousHost = setInteractiveHost(true);
+	try {
+		const save = storage.add("patient");
+		await begun;
+		// Real time: SQLite in the worker counts its lock timeout on the system clock.
+		await Bun.sleep(1_500);
+		release();
+		await save;
+	} finally {
+		setInteractiveHost(previousHost);
+	}
+	expect(failed).not.toHaveBeenCalled();
+	expect(stored()).toEqual([["patient", 1]]);
 });
 
 it("gives up a close after its time limit while the worker's write hangs", async () => {
