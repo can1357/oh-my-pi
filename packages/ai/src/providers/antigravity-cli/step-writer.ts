@@ -5,7 +5,7 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
 import type { FinalizeResult } from "../../error/finalize";
-import { applyFinalizeResult } from "../assistant-stream";
+import { applyFinalizeResult, createInitialAssistantMessage } from "../assistant-stream";
 import type { Api, AntigravityCliPayload, AssistantMessage, Model, ToolCall } from "../../types";
 import type { AssistantMessageEventStream } from "../../utils/event-stream";
 
@@ -20,23 +20,7 @@ export class StepWriter {
 	constructor(model: Model<Api>, stream: AssistantMessageEventStream) {
 		this.#model = model;
 		this.#stream = stream;
-		this.output = {
-			role: "assistant",
-			content: [],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
+		this.output = createInitialAssistantMessage(model.api, model.provider, model.id);
 		stream.push({ type: "start", partial: this.output });
 	}
 
