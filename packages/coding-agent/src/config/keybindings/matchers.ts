@@ -52,6 +52,21 @@ export function appApproveKeys(keybindings: KeybindingsManager = getKeybindings(
 	return keys.length > 0 ? keys : UNBOUND_SUBMIT_KEYS;
 }
 
+/**
+ * The approve keys by what they do in an approval prompt. While the composer holds a draft
+ * (`drafting`), one that is also bound to `app.message.followUp` queues the draft, as in the
+ * composer, instead of approving.
+ */
+export function approveKeysFor(
+	drafting: boolean,
+	keybindings: KeybindingsManager = getKeybindings(),
+): { readonly approve: readonly KeyId[]; readonly queue: readonly KeyId[] } {
+	const keys = appApproveKeys(keybindings);
+	if (!drafting) return { approve: keys, queue: [] };
+	const queue = keys.filter(key => keybindings.matchesId(canonicalKeyId(key), "app.message.followUp"));
+	return { approve: keys.filter(key => !queue.includes(key)), queue };
+}
+
 /** Whether `event` (or a bare key id: a press) is an effective interrupt key ({@link appInterruptKeys}). */
 export function matchesAppInterrupt(
 	event: KeyEvent | string,

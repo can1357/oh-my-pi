@@ -711,7 +711,9 @@ export class ExtensionUiController {
 										...(sessionLabel ? { session: { label: sessionLabel } } : {}),
 										...(grants.length > 0 ? { grants } : {}),
 										draft: {
-											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
+											// Every attachment has a chip in the text; an image slot without one is a removed image kept for undo.
+											hasDraft: () => composer.text().length > 0,
+											queue: () => void this.ctx.handleFollowUp(),
 											handleInput: key => {
 												if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
 												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))

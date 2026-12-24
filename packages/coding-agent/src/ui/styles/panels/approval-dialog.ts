@@ -11,7 +11,7 @@ import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
 import { findNode } from "../../node-tree";
-import { appApproveKeys } from "../../../config/keybindings/matchers";
+import { approveKeysFor } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
 
 const DETAIL_ROWS = 8;
@@ -71,18 +71,21 @@ defineRolePainter("col", "omp.approval", (node, cx): Block => {
 			);
 		else content.push(`  ${label}`);
 	}
-	const approve = `${keyLabels(theme, appApproveKeys())} approve`;
-	const deny = `${bindingGlyph("tui.select.cancel", "escape", theme)} deny`;
-	// Strict: Enter and the arrows answer nothing, so only the approve and deny keys are hinted.
+	const keys = approveKeysFor(term.drafting === true);
+	const answers = [
+		...(keys.queue.length > 0 ? [`${keyLabels(theme, keys.queue)} queue`] : []),
+		...(keys.approve.length > 0 ? [`${keyLabels(theme, keys.approve)} approve`] : []),
+		`${bindingGlyph("tui.select.cancel", "escape", theme)} deny`,
+	];
+	// Strict: Enter and the arrows answer nothing, so only the approve (or queue) and deny keys are hinted.
 	const hints = term.strict
-		? [approve, deny]
+		? answers
 		: term.drafting
-			? [`${bindingGlyph("tui.input.submit", "enter", theme)} deny and send`, approve, deny]
+			? [`${bindingGlyph("tui.input.submit", "enter", theme)} deny and send`, ...answers]
 			: [
 					`${selectNavGlyphs(theme)} choose`,
 					`${bindingGlyph("tui.select.confirm", "enter", theme)} select`,
-					approve,
-					deny,
+					...answers,
 				];
 	if (term.expandable) hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
 	// A draft holds the keys: no scrolling, and typing already steers.

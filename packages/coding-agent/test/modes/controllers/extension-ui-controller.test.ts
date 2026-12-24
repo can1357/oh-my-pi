@@ -6,6 +6,7 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { KeybindingsManager, setKeybindings } from "../../../src/config/keybindings/keybindings";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
 	ExtensionAskDialogQuestion,
@@ -695,8 +696,8 @@ describe("ExtensionUiController tool approval", () => {
 				expect(h.composer.text()).toBe("axb");
 				expect(h.term.cursor()).toBeNull();
 				expect(h.term.rows()[row]).toContain("ax\x1b[7mb\x1b[27m");
-				h.press("ctrl+q");
-				expect(await pending).toBe("once");
+				h.press("escape");
+				expect(await pending).toBe("deny");
 			} else {
 				expect(await pending).toBe("deny");
 				expect(h.steering()).toEqual(["axb"]);
@@ -839,6 +840,179 @@ describe("ExtensionUiController tool approval", () => {
 		h.agent.clearSteeringQueue();
 		void h.controller.showCollabAwareApproval(prompt);
 		expect(h.approvalSlot()).toBe(true);
+	});
+
+	describe.each(["ctrl+q", "ctrl+enter"])("%s, bound to approve and to queue", key => {
+		/** An approval over a running turn whose composer queues through the real follow-up path. */
+		function queueing(draft?: (composer: InteractiveModeContext["composer"]) => void, settings?: Settings) {
+			const h = makeHarness(settings);
+			const queued = vi.fn(
+				async (_text: string, _options?: { images?: unknown[]; streamingBehavior?: string }) => true,
+			);
+			Object.assign(h.ctx.session, { isStreaming: true, prompt: queued, prewarmModelConnection: () => {} });
+			const input = new InputController(h.ctx);
+			Object.assign(h.ctx, {
+				handleFollowUp: () => input.handleFollowUp(),
+				withLocalSubmission: (_text: string, submit: () => Promise<unknown>) => submit(),
+			});
+			draft?.(h.composer);
+			const pending = h.controller.showCollabAwareApproval(prompt);
+			now = 2_000;
+			return { h, pending, queued };
+		}
+
+		const image = { type: "image" as const, data: "aGk=", mimeType: "image/png" };
+		it.each<[string, (composer: InteractiveModeContext["composer"]) => void, string]>([
+			["typed text", composer => composer.setText("also run the tests"), "also run the tests"],
+			["only whitespace", composer => composer.setText("  "), ""],
+			[
+				"a pasted block alone",
+				composer => composer.insertTextAttachment("line one\nline two"),
+				"line one\nline two",
+			],
+			["an image alone", composer => composer.attachImage(image), "<IMG"],
+		])("queues %s from before the prompt and leaves the call waiting", async (_name, draft, sent) => {
+			const { h, pending, queued } = queueing(draft);
+			h.press(key);
+			await h.ctx.composer.whenAttached();
+			await flushMicrotasks();
+			expect(queued).toHaveBeenCalledTimes(1);
+			const [text, options] = queued.mock.calls[0]!;
+			expect(text).toStartWith(sent);
+			expect(options?.streamingBehavior).toBe("followUp");
+			expect(options?.images ?? []).toHaveLength(sent === "<IMG" ? 1 : 0);
+			expect(h.composer.text()).toBe("");
+			expect(h.approvalSlot()).toBe(true);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		});
+
+		it.each(["default", "strict"] as const)("queues text typed into the open prompt with %s keys", async keys => {
+			const { h, pending, queued } = queueing(undefined, Settings.isolated({ "tools.approvalKeys": keys }));
+			h.term.type("use the staging folder");
+			h.press(key);
+			await flushMicrotasks();
+			expect(queued.mock.calls.map(call => call[0])).toEqual(["use the staging folder"]);
+			expect(h.approvalSlot()).toBe(true);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		});
+
+		it("queues a draft recalled from history", async () => {
+			const { h, pending, queued } = queueing(composer => {
+				composer.addToHistory("run it again");
+				composer.handleDraftKey({ id: "up", kind: "press", raw: "\x1b[A" });
+			});
+			expect(h.composer.text()).toBe("run it again");
+			h.press(key);
+			await flushMicrotasks();
+			expect(queued.mock.calls.map(call => call[0])).toEqual(["run it again"]);
+			expect(h.approvalSlot()).toBe(true);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		});
+
+		it("queues to the asking session while an agent's view is open", async () => {
+			const { h, pending, queued } = queueing(composer => composer.setText("check the logs first"));
+			Object.assign(h.ctx, { focusedAgentId: "Worker" });
+			h.press(key);
+			await flushMicrotasks();
+			expect(queued.mock.calls.map(call => call[0])).toEqual(["check the logs first"]);
+			expect(h.approvalSlot()).toBe(true);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		});
+
+		it("does not approve with the key held or pressed again right after it queued, then does", async () => {
+			const { h, pending, queued } = queueing(composer => composer.setText("also run the tests"));
+			h.press(key);
+			await flushMicrotasks();
+			now += 100;
+			h.press(key);
+			now += 5_000;
+			h.term.press(key, { kind: "repeat" });
+			await flushMicrotasks();
+			expect(h.approvalSlot()).toBe(true);
+			expect(queued).toHaveBeenCalledTimes(1);
+			now += 1_000;
+			h.press(key);
+			expect(await pending).toBe("once");
+		});
+
+		it("approves with an empty composer once armed, also after an attached image was removed", async () => {
+			const h = makeHarness();
+			const first = h.controller.showCollabAwareApproval(prompt);
+			h.press(key);
+			expect(h.approvalSlot()).toBe(true);
+			now = 2_000;
+			h.press(key);
+			expect(await first).toBe("once");
+			const second = queueing(composer => composer.attachImage(image));
+			// The space after the chip, then the chip.
+			second.h.press("backspace", "backspace");
+			expect(second.h.composer.text()).toBe("");
+			now = 4_000;
+			second.h.press(key);
+			expect(await second.pending).toBe("once");
+			expect(second.queued).not.toHaveBeenCalled();
+		});
+
+		it("approves by click while a draft exists and keeps the draft", async () => {
+			const { h, pending, queued } = queueing(composer => composer.setText("unfinished"));
+			const dialog = h.ctx.shell.focused()!;
+			const actions = dialog.children().find(node => node.key() === "actions")!;
+			const approve = actions.children().find(node => node.key() === "approve")!;
+			bubbleEvent([dialog, actions, approve], {
+				type: "action",
+				key: "ask/actions/approve",
+				act: "approve",
+				mods: [],
+			});
+			expect(await pending).toBe("once");
+			expect(h.composer.text()).toBe("unfinished");
+			expect(queued).not.toHaveBeenCalled();
+		});
+	});
+
+	it("follows custom keys: one bound to both queues a draft, one bound only to approve still approves", async () => {
+		const keybindings = KeybindingsManager.inMemory({
+			"app.approval.approve": ["alt+y", "alt+j"],
+			"app.message.followUp": ["alt+j"],
+		});
+		setKeybindings(keybindings);
+		try {
+			const h = makeHarness();
+			const handleFollowUp = vi.fn(async () => h.composer.clearDraft());
+			Object.assign(h.ctx, { keybindings, handleFollowUp });
+			h.composer.setText("draft");
+			const pending = h.controller.showCollabAwareApproval(prompt);
+			now = 2_000;
+			h.press("alt+j");
+			expect(handleFollowUp).toHaveBeenCalledTimes(1);
+			expect(h.approvalSlot()).toBe(true);
+			h.composer.setText("draft");
+			now = 4_000;
+			h.press("alt+y");
+			expect(await pending).toBe("once");
+			expect(h.composer.text()).toBe("draft");
+		} finally {
+			setKeybindings(KeybindingsManager.inMemory());
+		}
+	});
+
+	it.each(["default", "strict"] as const)("hints what the keys do with and without a draft (%s)", keys => {
+		const { h } = approving({}, Settings.isolated({ "tools.approvalKeys": keys }));
+		try {
+			expect(h.screen()).toMatch(/Ctrl\+Q\S* approve|⌃Q\S* approve/i);
+			expect(h.screen()).not.toContain(" queue");
+			h.term.type("draft");
+			expect(h.screen()).toMatch(/Ctrl\+Q\S* queue|⌃Q\S* queue/i);
+			expect(h.screen()).not.toContain(" approve");
+			h.press("ctrl+c");
+			expect(h.screen()).toMatch(/Ctrl\+Q\S* approve|⌃Q\S* approve/i);
+		} finally {
+			h.term.dispose();
+		}
 	});
 
 	it("denies when the countdown runs out", async () => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With a message in the composer, Ctrl+Q and Ctrl+Enter now queue it while a tool approval waits, instead of approving the call. With an empty composer they still approve.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
