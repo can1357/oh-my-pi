@@ -1736,6 +1736,13 @@ These unsolicited frames bypass `set_event_filter`:
 - `{ type: "dictation_levels", captureId, level: number }` — microphone RMS in `[0, 1]` while the capture is `recording`, at most one frame per 100 ms. Intermediate values are dropped. A value still pending when recording ends is dropped, so no level follows `transcribing` or `dictation_end`.
 - `{ type: "dictation_end", captureId, text, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
 
+A nonfatal advisory (the configured model was replaced by a fallback or the
+built-in local model, or an accelerated device fell back) is sent as it happens
+as `{ type: "notice", level: "warning", message, source: "dictation" }`, also
+unaffected by `set_event_filter`. The capture continues and `dictation_end`
+carries no `error` for it. `RpcClient` delivers it through `onSessionEvent()`,
+not `onDictation()`.
+
 Session changes stop and flush dictation before changing sessions, including
 extension-initiated transitions. A transcription failure is reported in the
 terminal frame but does not veto the session change once capture has been

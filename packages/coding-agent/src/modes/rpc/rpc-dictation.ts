@@ -1,5 +1,6 @@
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
+import type { AgentSessionEvent } from "../../session/agent-session-events";
 import { STTController, type SttCallbacks, type SttTarget } from "../../stt";
 import { RPC_LEVELS_INTERVAL_MS, RpcLevelsThrottle } from "./rpc-levels-throttle";
 import type { RpcDictationFrame } from "./rpc-types";
@@ -7,6 +8,8 @@ import type { RpcDictationFrame } from "./rpc-types";
 /** The controller surface used by RPC; tests can substitute the microphone boundary. */
 export type RpcDictationController = Pick<STTController, "state" | "start" | "stop" | "dispose">;
 export type RpcDictationControllerFactory = (session: AgentSession) => RpcDictationController;
+/** What the bridge writes to the RPC stream: its own frames, plus `notice` for nonfatal advisories. */
+export type RpcDictationOutput = RpcDictationFrame | Extract<AgentSessionEvent, { type: "notice" }>;
 
 interface Capture {
 	id: string;
@@ -17,7 +20,6 @@ interface Capture {
 	/** Throttles this capture's `dictation_levels`, so no level crosses into another capture. */
 	levels: RpcLevelsThrottle<number>;
 	error?: string;
-	warning?: string;
 	stopping: boolean;
 	ended: boolean;
 	startDone: Promise<void>;
@@ -27,7 +29,7 @@ interface Capture {
 /** Owns one draft-only native microphone capture for an RPC session. */
 export class RpcDictationBridge {
 	readonly #session: AgentSession;
-	readonly #output: (frame: RpcDictationFrame) => void;
+	readonly #output: (frame: RpcDictationOutput) => void;
 	readonly #createController: RpcDictationControllerFactory;
 	readonly #levelsIntervalMs: number;
 	#capture: Capture | undefined;
@@ -35,7 +37,7 @@ export class RpcDictationBridge {
 
 	constructor(
 		session: AgentSession,
-		output: (frame: RpcDictationFrame) => void,
+		output: (frame: RpcDictationOutput) => void,
 		createController: RpcDictationControllerFactory = current =>
 			new STTController({
 				settings: current.settings,
@@ -120,7 +122,7 @@ export class RpcDictationBridge {
 				if (!capture.ended && capture.controller.state === "recording") capture.levels.queue(level);
 			},
 			showAdvisory: message => {
-				if (!capture.ended) capture.warning = message;
+				if (!capture.ended) this.#output({ type: "notice", level: "warning", message, source: "dictation" });
 			},
 			onStateChange: state => {
 				if (capture.ended) return;
