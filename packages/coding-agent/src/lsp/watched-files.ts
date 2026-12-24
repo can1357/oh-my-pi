@@ -942,8 +942,10 @@ export class WatchedFilesForwarder {
 		const { onDirectory, onFiles } = options;
 		let level = [dir];
 		while (level.length > 0 && !this.#closed) {
-			if (onDirectory) for (const entry of level) onDirectory(entry);
 			const { results } = await mapWithConcurrencyLimit(level, WALK_CONCURRENCY, async parent => {
+				// Between reads, not for the whole level at once: watching a directory is synchronous, and a
+				// level of a large tree would hold up everything else the daemon serves for seconds (#22868).
+				onDirectory?.(parent);
 				const entries = await fs.promises.readdir(parent, { withFileTypes: true }).catch(() => []);
 				const files: string[] = [];
 				const subdirectories: string[] = [];

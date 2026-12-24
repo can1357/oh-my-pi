@@ -385,6 +385,35 @@ describe("WatchedFilesForwarder", () => {
 		},
 	);
 
+	it.skipIf(process.platform !== "linux")(
+		"lets other work of the process run while it starts watching a directory with many subdirectories",
+		async () => {
+			const { root, watch } = setup();
+			const count = 1_000;
+			for (let i = 0; i < count; i++) fsSync.mkdirSync(path.join(root, `d${i}`));
+			/** Directories watched since the event loop last came around. */
+			let inTurn = 0;
+			let most = 0;
+			let watched = 0;
+			const realWatch = fsSync.watch;
+			const spy = spyOn(fsSync, "watch").mockImplementation((...args: unknown[]) => {
+				watched++;
+				most = Math.max(most, ++inTurn);
+				return Reflect.apply(realWatch, fsSync, args);
+			});
+			cleanups.push(() => spy.mockRestore());
+			let turn = setImmediate(function next() {
+				inTurn = 0;
+				turn = setImmediate(next);
+			});
+			cleanups.push(() => clearImmediate(turn));
+			await watch("ts", root);
+			expect(watched).toBe(count + 1);
+			// A daemon answers session lease requests between turns (#22868).
+			expect(most).toBeLessThan(count / 4);
+		},
+	);
+
 	// Windows watches through the native DirectoryWatcher, which `fs.watch` cannot stand in for.
 	it.skipIf(process.platform === "win32")(
 		"rescans after the watcher lost changes, reporting only files touched since its last change",
