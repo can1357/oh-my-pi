@@ -71,6 +71,16 @@ describe("OpenCode and Claude slash-command frontmatter", () => {
 		expect(quoted.side).toBeUndefined();
 	});
 
+	test("OpenCode command description reaches loaded slash commands", async () => {
+		writeFile(
+			path.join(dirs.project, ".opencode", "commands", "sitrep.md"),
+			"---\ndescription: Situation report\n---\nReport status\n",
+		);
+
+		const commands = await loadSlashCommands({ cwd: dirs.project });
+		expect(commands.find(command => command.name === "sitrep")?.description).toBe("Situation report");
+	});
+
 	test("frontmatter-only command preview keeps an empty body", () => {
 		expect(commandPreview("---\ndescription: Deploy a service\nargument-hint: $ARGUMENTS\n---\n")).toMatchObject({
 			description: "Deploy a service",
