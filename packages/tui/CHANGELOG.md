@@ -5,13 +5,15 @@
 ### Fixed
 
 - Fixed an inline anchored (SIXEL) image leaving stale pixels after shifting up a row: every destination row is now erased and redrawn, like the alternate-screen path ([#22800](https://github.com/can1357/oh-my-pi/issues/22800), [#22922](https://github.com/can1357/oh-my-pi/pull/22922) by [@JamieJ5926](https://github.com/JamieJ5926)).
-- Terminal Markdown no longer reads punctuation inside `marks` labels as formatting. Marks with a `from`/`to` range draw over that range only, not over the same letters elsewhere. Pass labels you style yourself through `shieldLiteral` to protect them too. ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix))
-- Tern no longer shows a caret in the text field of an extension's `ctx.ui.custom` view while the view itself owns the keys. Clicking the field takes keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
-- Code previews now syntax-highlight GLSL shader files, including `.comp`, `.vert`, and `.frag` ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
+
+## [19.8.13] - 2026-12-24
 
 ### Fixed
 
-- Fixed agent views opening empty in Tern when the main chat was very long. ([#24032](https://github.com/can1357/oh-my-pi/pull/24032) by [@Xytronix](https://github.com/Xytronix))
+- Terminal Markdown displays punctuation in `marks` labels literally and applies marks with a `from`/`to` range only to that range, even when the same text appears elsewhere. Use `shieldLiteral` to preserve punctuation in labels you style yourself ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix)).
+- In Tern extension views opened with `ctx.ui.custom`, text fields no longer show a caret while the view handles keyboard input. Clicking a field gives it keyboard focus ([#23804](https://github.com/can1357/oh-my-pi/issues/23804)).
+- Code previews now syntax-highlight GLSL shader files, including `.comp`, `.vert`, and `.frag` ([#23853](https://github.com/can1357/oh-my-pi/issues/23853)).
+- Fixed an issue where Tern agent views could open blank when the main chat was very long ([#24032](https://github.com/can1357/oh-my-pi/pull/24032) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.7] - 2026-12-21
 
