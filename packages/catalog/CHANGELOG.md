@@ -9,6 +9,7 @@
 ### Fixed
 
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
+- Fixed self-hosted servers reached by a Docker service name, `host.docker.internal`, or another single-label hostname (`http://vllm:8000/v1`) losing past reasoning and prefix-cache reuse; they now get the same defaults as `localhost` ([#24254](https://github.com/can1357/oh-my-pi/issues/24254)).
 
 ## [19.8.14] - 2026-12-24
 

@@ -519,6 +519,15 @@ describe("resolved compat detection", () => {
 		[chatSpec({ baseUrl: "http://192.168.1.10:8080/v1" }), clamp],
 		[chatSpec({ baseUrl: "http://box.local:8080/v1" }), clamp],
 		[chatSpec({ baseUrl: "https://api.example.com./v1" }), noClamp],
+		// Docker service names and Docker's host alias; a dotless public IPv6 literal is not a short name.
+		[chatSpec({ ...qwenTemplate, baseUrl: "http://radiance:8080/v1" }), { ...localStreams, ...localQwen }],
+		[
+			chatSpec({ ...qwenTemplate, baseUrl: "http://host.docker.internal:8080/v1" }),
+			{ ...localStreams, ...localQwen },
+		],
+		[respSpec({ baseUrl: "http://radiance:8080/v1" }), localStreams],
+		[chatSpec({ baseUrl: "http://[2001:db8::1]:8080/v1" }), noClamp],
+		[chatSpec({ ...litellm, baseUrl: "http://litellm:4000/v1" }), { replayReasoningContent: false, ...noClamp }],
 		[chatSpec({ ...qwenTemplate, baseUrl: "http://box.local.:8133/v1" }), { ...localStreams, ...localQwen }],
 		[chatSpec({ ...qwenTemplate, baseUrl: "http://localhost.:8133/v1" }), { ...localStreams, ...localQwen }],
 		[respSpec({ provider: "llama.cpp", baseUrl: loopback }), clamp],
