@@ -6,6 +6,7 @@ import { type OAuthCredential, type UsageProvider, resolvedApiKeyBearer, withAut
 import * as oauth from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { createApiKeyResolver } from "../src/config/api-key-resolver";
@@ -67,7 +68,10 @@ describe("AuthStorage account rotation", () => {
 			sessionId ? { sessionId } : undefined,
 		);
 	const registryResolver = () =>
-		new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true }).resolver("openai-codex");
+		new ModelRegistry(authStorage, undefined, {
+			ignoreLocalModelConfig: true,
+			settings: Settings.isolated(),
+		}).resolver("openai-codex");
 
 	beforeEach(async () => {
 		usageExhausted = false;
@@ -143,7 +147,10 @@ describe("AuthStorage account rotation", () => {
 			getApiKey: credential => credential.access,
 		});
 		await authStorage.credentials.set(targetProvider, [cred("initial")]);
-		const registry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+		const registry = new ModelRegistry(authStorage, undefined, {
+			ignoreLocalModelConfig: true,
+			settings: Settings.isolated(),
+		});
 		const resolver = registry.resolver(targetProvider, { sessionId: "intent" });
 		expect(await registry.getApiKeyForProvider(targetProvider, "intent", { forceRefresh: true })).toBe("mint-1");
 		expect(await registry.getApiKeyForProvider(targetProvider, "intent", { forceRefresh: true })).toBe("mint-2");

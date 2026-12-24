@@ -160,7 +160,9 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	beforeAll(async () => {
 		registryAuthDir = path.join(os.tmpdir(), `pi-sdk-tool-activation-auth-${Snowflake.next()}`);
 		fs.mkdirSync(registryAuthDir, { recursive: true });
-		modelRegistry = new ModelRegistry(await discoverAuthStorage(registryAuthDir));
+		modelRegistry = new ModelRegistry(await discoverAuthStorage(registryAuthDir), undefined, {
+			settings: Settings.isolated(),
+		});
 	});
 
 	afterEach(async () => {

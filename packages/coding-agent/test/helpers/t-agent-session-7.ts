@@ -43,7 +43,10 @@ export function createTestRegistry(provider = "anthropic"): { authStorage: AuthS
 	const authStorage = createInMemoryAuthStorage();
 	onDispose(() => authStorage.close());
 	authStorage.keys.setRuntime(provider, "test-key");
-	return { authStorage, modelRegistry: new ModelRegistry(authStorage, harnessDir().join("models.yml")) };
+	return {
+		authStorage,
+		modelRegistry: new ModelRegistry(authStorage, harnessDir().join("models.yml"), { settings: Settings.isolated() }),
+	};
 }
 
 export interface TestSessionOptions {
