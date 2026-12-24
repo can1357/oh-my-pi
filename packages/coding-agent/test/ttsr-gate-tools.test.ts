@@ -31,6 +31,8 @@ import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { DebugTool } from "@oh-my-pi/pi-coding-agent/tools/debug";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { GithubTool } from "@oh-my-pi/pi-coding-agent/tools/gh";
+import { GitlabTool } from "@oh-my-pi/pi-coding-agent/tools/gl";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { createVibeTools } from "@oh-my-pi/pi-coding-agent/tools/vibe";
@@ -211,6 +213,14 @@ describe("a gate on the files a built-in tool names", () => {
 		}
 	});
 
+	it("[gate-176] does not follow a local link for a file of a remote repository", async () => {
+		await fs.symlink(SECRET, path.join(cwd, "link"));
+		for (const tool of [new GithubTool(session()), new GitlabTool(session())] as unknown as AgentTool[]) {
+			expect([tool.name, await refuses(tool, { op: "file_read", path: "link" })]).toEqual([tool.name, false]);
+			expect([tool.name, await refuses(tool, { op: "file_read", path: SECRET })]).toEqual([tool.name, true]);
+		}
+	});
+
 	it("[gate-122] does not rule out a file an lsp call moves by its text", async () => {
 		const fields = { condition: ["SECRET_TEXT"] };
 		expect(await refuses(lsp(), { action: "rename_file", file: SECRET, new_name: "src/moved.ts" }, fields)).toBe(
@@ -231,7 +241,9 @@ describe("a gate on the files a built-in tool names", () => {
 		const link = `src/open/link${EXT}`;
 		await fs.symlink(`../secret/a${EXT}`, path.join(cwd, link));
 		await fs.symlink("../secret", path.join(cwd, "src/open/dir"));
+		await fs.symlink("../secret/new", path.join(cwd, "src/open/dangling"));
 		const move = (file: string, newName: string) => ({ action: "rename_file", file, new_name: newName });
+		expect(await refuses(lsp(), move("src/open/dangling", "dangling2"))).toBe(false);
 		expect(await refuses(lsp(), move(link, `link2${EXT}`))).toBe(false);
 		expect(await refuses(lsp(), move("src/open/dir", "dir2"))).toBe(false);
 		expect(await refuses(lsp(), move(link, `link2${EXT}`), { globs: [link] })).toBe(true);
@@ -339,6 +351,103 @@ describe("in a session", () => {
 		expect(await refuses(tts, { text: "x", output_path: "src/secret/a.mp3" })).toBe(true);
 		expect(await refuses(tts, { text: "x", output_path: "src/open/a.mp3" })).toBe(false);
 	});
+
+	it("[gate-173] covers a tts call by the missing file a link leads to, which it creates", async () => {
+		await using kit = new LeanSessionKit("ttsr-gate-tools-");
+		const live = await kit.start({ cwd, settings: Settings.isolated({ "speechgen.enabled": true }) });
+		const tts = live.getToolByName("tts")!;
+		await fs.mkdir(path.join(cwd, "src/secret/sub"));
+		const links = {
+			"out.mp3": "src/secret/new.mp3",
+			"chain.mp3": "out.mp3",
+			sub: "src/secret/sub",
+			// The `..` leaves the directory `sub` leads to, not the one it is in.
+			"up.mp3": "sub/../new.mp3",
+			missing: "src/secret/missing",
+			"free.mp3": "src/open/new.mp3",
+			"lost.mp3": "gone/../lost.mp3",
+		};
+		for (const [link, to] of Object.entries(links)) await fs.symlink(to, path.join(cwd, link));
+		const covered = (file: string, glob = "src/secret/**") =>
+			refuses(tts, { text: "x", output_path: file }, { globs: [glob] });
+		for (const file of ["out.mp3", path.join(cwd, "out.mp3"), "chain.mp3", "up.mp3", "missing/a.mp3"]) {
+			expect([file, await covered(file)]).toEqual([file, true]);
+		}
+		expect(await covered("out.mp3", "out.mp3")).toBe(true);
+		expect(await covered("free.mp3")).toBe(false);
+		// Where a link that leads back to itself ends cannot be told, so it may be any file.
+		expect(await covered("lost.mp3")).toBe(true);
+	});
+
+	it("[gate-174] covers a link that a tool from outside OMP names as the file it leads to", async () => {
+		await using kit = new LeanSessionKit("ttsr-gate-tools-");
+		const mcp = outside("mcp__fs__write", { mcpServerName: "fs", mcpToolName: "write" });
+		const live = await kit.start({
+			cwd,
+			customTools: [mcp, outside("custom_open")],
+			extensions: [pi => pi.registerTool(outside("ext_open") as never)],
+		});
+		const links = { "there.txt": SECRET, "new.txt": "src/secret/new.ts", "free.txt": OPEN };
+		for (const [link, to] of Object.entries(links)) await fs.symlink(to, path.join(cwd, link));
+		for (const name of [mcp.name, "custom_open", "ext_open"]) {
+			const tool = live.getToolByName(name)!;
+			for (const file of ["there.txt", "new.txt", path.join(cwd, "new.txt")]) {
+				expect([name, file, await refuses(tool, { path: file })]).toEqual([name, file, true]);
+				expect([name, file, await refuses(tool, { paths: [OPEN, file] })]).toEqual([name, file, true]);
+			}
+			expect([name, await refuses(tool, { path: "there.txt" }, { globs: ["there.txt"] })]).toEqual([name, true]);
+			expect([name, await refuses(tool, { path: "free.txt" })]).toEqual([name, false]);
+		}
+	});
+
+	// Windows resolves each `..` before it follows links.
+	it.skipIf(process.platform === "win32")("[gate-177] covers a `..` after a link by the file it opens", async () => {
+		await using kit = new LeanSessionKit("ttsr-gate-tools-");
+		const mcp = outside("mcp__fs__write", { mcpServerName: "fs", mcpToolName: "write" });
+		const settings = Settings.isolated({ "speechgen.enabled": true });
+		const live = await kit.start({ cwd, settings, customTools: [mcp] });
+		const tts = live.getToolByName("tts")!;
+		await fs.mkdir(path.join(cwd, "src/secret/sub"));
+		await fs.mkdir(path.join(cwd, "src/open/sub"));
+		await fs.symlink("src/secret/sub", path.join(cwd, "sub"));
+		await fs.symlink("src/open/sub", path.join(cwd, "free"));
+		for (const [link, covered] of [
+			["sub", true],
+			["free", false],
+		] as const) {
+			const file = `${cwd}/${link}/../new.mp3`;
+			expect([link, await refuses(tts, { text: "x", output_path: file })]).toEqual([link, covered]);
+			for (const named of [file, `${link}/../new.mp3`, `${link}/..`]) {
+				const refused = await refuses(
+					live.getToolByName(mcp.name)!,
+					{ path: named },
+					{ globs: ["src/secret{,/**}"] },
+				);
+				expect([named, refused]).toEqual([named, covered]);
+			}
+			// A tool that resolves the path first opens the file beside the link.
+			expect(await refuses(tts, { text: "x", output_path: file }, { globs: ["/new.mp3", "new.mp3"] })).toBe(true);
+		}
+	});
+
+	it("[gate-175] covers a link that an extension tool reports itself as the file it leads to", async () => {
+		await fs.symlink("src/secret/new.ts", path.join(cwd, "link.ts"));
+		const base = outside("ext_write") as unknown as AgentTool;
+		const reports: Partial<AgentTool>[] = [
+			{ matcherPaths: () => ["link.ts"] },
+			{ matcherEntries: () => [{ path: "link.ts", digest: "x" }] },
+			{ matcherSections: () => [{ path: "link.ts", text: "x" }] },
+		];
+		for (const report of reports) {
+			const tool = { ...base, ...report } as AgentTool;
+			expect([Object.keys(report), await refuses(tool, {})]).toEqual([Object.keys(report), true]);
+			expect(await refuses(tool, {}, { globs: ["src/open/**"] })).toBe(false);
+		}
+		// The text is in the language of the file it is written to, not of the link.
+		await fs.symlink("src/secret/new.ts", path.join(cwd, "link.txt"));
+		const tool = { ...base, matcherDigest: () => "dropAll()" } as AgentTool;
+		expect(await refuses(tool, { path: "link.txt" }, { astCondition: ["dropAll()"] })).toBe(true);
+	});
 });
 
 it("[gate-130] finds no undeclared file argument in the schema of a built-in tool", async () => {
@@ -351,8 +460,8 @@ it("[gate-130] finds no undeclared file argument in the schema of a built-in too
 			if (/path|file|dir|cwd|root/i.test(key)) undeclared.push(`${tool.name}.${key}`);
 		}
 	}
-	// The directory a command runs in, and files of the remote repository, matched as they are written.
-	expect(undeclared.filter(name => !["bash.cwd", "github.path", "gitlab.path"].includes(name))).toEqual([]);
+	// The directory a command runs in.
+	expect(undeclared.filter(name => name !== "bash.cwd")).toEqual([]);
 });
 
 describe("a gate on the files a language server changes", () => {

@@ -2,16 +2,21 @@
  * The files a path argument can open, for rules that match a call by its files. The tools themselves decide with the
  * async splitters of `path-utils`, on the files that exist when they run.
  */
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { resolveEquivalentPath, splitPathAndSel } from "@oh-my-pi/pi-utils";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
 import { splitTopLevelDelimitedPath } from "../utils/render-utils";
 import type { ToolSession } from ".";
 import { recoverConflictUriPrefix } from "./conflict-detect";
 import { findsTargets, waitsForCalls } from "./earlier-calls";
-import { expandPath, normalizePathLikeInput, probeLiteralPathExistsSync, resolveReadPathSync } from "./path-utils";
+import {
+	expandPath,
+	normalizePathLikeInput,
+	type PathSpellings,
+	probeLiteralPathExistsSync,
+	resolveReadPathSync,
+	spellingsOf,
+} from "./path-utils";
 
 const URL_RE = /^@?[a-z][a-z0-9+.-]*:\/\//i;
 const FILE_URL_RE = /^@?file:\/\//i;
@@ -54,21 +59,17 @@ function existsLiterally(target: string, cwd: string): boolean {
 }
 
 /**
- * The file `name` leads to, links followed, relative to the working directory when it is below it. A missing file and a
- * glob are followed as far as their directories exist. With `moved`, a link that `name` itself is stays as it is.
+ * The absolute paths that lead to the file `name` opens, links followed. A missing file and a glob are followed as far
+ * as their directories exist, and a link to a missing file to that file. With `moved`, a link that `name` itself is
+ * stays as it is.
  */
-function linkedFile(name: string, cwd: string, cache: Map<string, string>, moved: boolean): string | undefined {
+function linkedFiles(name: string, cwd: string, cache: Map<string, PathSpellings>, moved: boolean): readonly string[] {
 	try {
-		const file = path.resolve(resolveReadPathSync(name, cwd));
-		const real =
-			moved && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()
-				? path.join(resolveEquivalentPath(path.dirname(file), { throughMissing: true, cache }), path.basename(file))
-				: resolveEquivalentPath(file, { throughMissing: true, cache });
-		const below = path.relative(resolveEquivalentPath(cwd, { throughMissing: true, cache }), real);
-		return below === ".." || below.startsWith(`..${path.sep}`) || path.isAbsolute(below) ? real : below || undefined;
+		const { entries, paths } = spellingsOf(resolveReadPathSync(name, cwd), cache);
+		return moved ? entries : paths;
 	} catch {
 		// A name no file can have.
-		return undefined;
+		return [];
 	}
 }
 
@@ -147,21 +148,19 @@ export function openedPaths(
 		if (internal || (queried !== undefined && existsLiterally(splitPathAndSel(queried).path, cwd))) continue;
 		for (const separator of LOCAL_LIST_SEPARATORS) pending.push(...splitTopLevelDelimitedPath(target, separator));
 	}
-	const links = new Map<string, string>();
+	const links = new Map<string, PathSpellings>();
 	for (const name of local) {
-		const file = linkedFile(name, cwd, links, moved);
-		if (file !== undefined) names.add(file);
+		for (const file of linkedFiles(name, cwd, links, moved)) names.add(file);
 	}
 	return names.size > 0 ? Array.from(names) : undefined;
 }
 
 /**
  * The built-in tools without a file argument. A command, code or prompt can still name files in its text, which only
- * the calls it makes in turn are matched by; `path` of `github` and `gitlab` is a file of the remote repository, matched
- * as it is written.
+ * the calls it makes in turn are matched by.
  */
 const TOOLS_WITHOUT_FILES: ReadonlySet<string> = new Set(
-	`bash eval task github gitlab web_search ask todo wait checkpoint rewind context_notes new_context
+	`bash eval task web_search ask todo wait checkpoint rewind context_notes new_context
 	memory_edit retain recall reflect think yield goal video_read vibe_spawn vibe_send vibe_wait
 	vibe_kill vibe_list resolve reject propose report_issue`.split(/\s+/),
 );

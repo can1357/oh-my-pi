@@ -122,6 +122,14 @@ export class GitlabTool implements AgentTool<typeof gitlabSchema, GlToolDetails>
 
 	constructor(private readonly session: ToolSession) {}
 
+	/** A file of the remote repository, so a local link of that name is not followed. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { path } = args as Partial<GitlabInput>;
+		return typeof path === "string" ? [path] : undefined;
+	}
+
+	readonly waitsFor = () => undefined;
+
 	static createIf(session: ToolSession): GitlabTool | null {
 		return gitlab.available() ? new GitlabTool(session) : null;
 	}

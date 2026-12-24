@@ -197,6 +197,14 @@ export class GithubTool implements AgentTool<typeof githubSchema, GhToolDetails>
 		this.#session = session;
 	}
 
+	/** A file of the remote repository, so a local link of that name is not followed. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { path } = args as Partial<GithubInput>;
+		return typeof path === "string" ? [path] : undefined;
+	}
+
+	readonly waitsFor = () => undefined;
+
 	static createIf(session: ToolSession): GithubTool | null {
 		return github.available() ? new GithubTool(session) : null;
 	}
