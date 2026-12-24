@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Antigravity CLI sign-in errors so expired credentials are refreshed or rotated instead of failing immediately ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed Antigravity CLI sign-in errors so expired credentials are refreshed or rotated instead of failing immediately ([#24172](https://github.com/can1357/oh-my-pi/pull/24172) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.13] - 2026-12-24
 
