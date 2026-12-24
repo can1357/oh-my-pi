@@ -52,6 +52,7 @@ import {
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
 	JUDGMENT_CACHE_WORKER_ARG,
+	JUDGMENT_CACHE_STORE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SESSION_LEASE_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
@@ -178,6 +179,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
+	const { smokeTestJudgmentCacheStoreWorker } = await import("./judgment/shared-cache");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
@@ -191,6 +193,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
 		await smokeTestJudgmentCacheWorker();
+		await smokeTestJudgmentCacheStoreWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -337,6 +340,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./judgment/cache-worker");
+		return true;
+	}
+	if (arg === JUDGMENT_CACHE_STORE_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./judgment/cache-store-worker");
 		return true;
 	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {

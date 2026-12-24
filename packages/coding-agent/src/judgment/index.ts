@@ -76,9 +76,11 @@ import { isModelUsageLedger, type ModelUsageLedger } from "../session/model-usag
 import { getTinyLocalModelSpec } from "../tiny/models";
 import localPromptTemplate from "../prompts/system/judgment-local.md" with { type: "text" };
 import { tinyModelClient } from "../tiny/title-client";
-import { type JudgmentCache, judgmentStateId, sharedJudgmentCache } from "./cache";
+import { judgmentStateId } from "./cache";
+import { type JudgmentAnswerCache, sharedJudgmentCache } from "./shared-cache";
 
 export * from "./cache";
+export * from "./shared-cache";
 
 /** Usage of one billed judgment attempt, recorded on the session ledger by callers. */
 export interface JudgmentUsage {
@@ -116,7 +118,7 @@ export interface JudgeDeps {
 	/** Host telemetry; every attempt, cache hits included, emits one `judgment` span. */
 	telemetry?: AgentTelemetryConfig;
 	/** Answer cache for native judgments; omitted runs every question against the provider. */
-	cache?: JudgmentCache;
+	cache?: JudgmentAnswerCache;
 	/** The session tree's cost gate: refuses each candidate attempt at the cap and adds billed attempts' cost. */
 	costGate?: CostGateApi;
 	/**
@@ -1045,7 +1047,7 @@ function servedCatalogModel(registry: ModelRegistry, requested: Model, route: Ju
 function nativeJudge(
 	judge: NativeJudge,
 	model: Model,
-	cache: JudgmentCache | undefined,
+	cache: JudgmentAnswerCache | undefined,
 	report: (attempt: JudgmentAttempt) => void,
 	servedModel: (route: JudgmentGatewayRoute) => Model | undefined,
 ): Judge {
@@ -1068,7 +1070,7 @@ function nativeJudge(
 								detail: judge.effectiveImageDetail(image.detail),
 							})),
 						};
-			const cached = cache?.lookup(cacheModel, cacheRequest);
+			const cached = cache && (await cache.lookup(cacheModel, cacheRequest));
 			const known = cached?.answers ?? idMap<Answer>();
 			const pending: Questions = idMap();
 			let questions = 0;

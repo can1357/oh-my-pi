@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Typing no longer freezes while the judge answer cache waits for a slow disk or for another omp process.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
