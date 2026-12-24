@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Centered sheets on a terminal too short for the composer lost their first rows ([#24001](https://github.com/can1357/oh-my-pi/pull/24001) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

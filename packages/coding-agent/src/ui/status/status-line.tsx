@@ -28,11 +28,12 @@ import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeHookStatusText, sanitizeStatusText } from "../../modes/view-model/chrome/shared";
+import { runningLabel } from "../../modes/view-model/overlays/running-subagent-badge";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "../../config/status-line-schema";
 import type { JobWidgetSparkBlock, JobWidgetView } from "../../tools/details/job-widget";
 import type { ComposerShape, ComposerStatusSource, StatusAttachment } from "../styles/composer/shapes";
-import { jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
+import { toneColor } from "../tools/jobs/widget";
 import "../styles/status";
 import type { StatusFacts, StatusPlacement } from "./facts";
 import { keyedItems } from "./keyed-items";
@@ -50,6 +51,7 @@ export interface StatusSeg {
 	readonly icon?: string;
 	readonly tone?: TspTone;
 	readonly title?: string;
+	readonly aria?: string;
 	readonly motion?: SegMotion;
 	readonly look: SegLook;
 }
@@ -82,33 +84,31 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const right = collect(effective.rightSegments);
 	const badges: StatusSeg[] = [];
 	if (badge) {
-		const count = `${facts.subagents}`;
+		const label = runningLabel(facts.subagents, "agent");
 		badges.push({
 			key: "subagent-badge",
 			side: "right",
 			priority: 0,
 			icon: "agents",
-			spans: [{ t: count, s: "statusLineSubagents" }],
-			look: {
-				pieces: [
-					{ icon: "agents", s: "statusLineSubagents" },
-					{ t: count, s: "statusLineSubagents" },
-				],
-			},
+			title: label,
+			aria: label,
+			spans: [{ t: String(facts.subagents), s: "statusLineSubagents" }],
+			look: { pieces: [{ noun: "agent", count: facts.subagents, s: "statusLineSubagents" }] },
 		});
 	}
 	if (facts.jobs > 0) {
-		const count = `${facts.jobs}`;
+		const label = runningLabel(facts.jobs, "job");
 		badges.push({
 			key: "jobs",
 			side: "right",
 			priority: 0,
 			icon: "job",
-			spans: [{ t: count, s: "statusLineSubagents" }],
+			title: label,
+			aria: label,
+			spans: [{ t: String(facts.jobs), s: "statusLineSubagents" }],
 			look: {
 				pieces: [
-					{ icon: "job", s: "statusLineSubagents" },
-					{ t: count, s: "statusLineSubagents" },
+					{ noun: "job", count: facts.jobs, s: "statusLineSubagents" },
 					...(facts.jobGlance ? jobGlancePieces(facts.jobGlance) : []),
 				],
 			},
@@ -204,17 +204,12 @@ export type StatusBarLook = {
 	readonly segs?: readonly UiNode[];
 };
 
-/** Sparkline cells the jobs badge draws after the freshest widget's headline. */
+/** Sparkline cells the jobs badge draws for the freshest widget. */
 const JOB_GLANCE_SPARK_CELLS = 8;
 
-/** The jobs badge's glance at a widget: ` headline trend sparkline`, as the terminal draws it. */
+/** The jobs badge's glance at a widget: its sparkline, as the terminal draws it. */
 function jobGlancePieces(view: JobWidgetView): LookPiece[] {
 	const pieces: LookPiece[] = [];
-	const glance = jobWidgetGlance(view);
-	if (glance) {
-		pieces.push({ t: " " }, { t: glance.text, s: "strong" });
-		if (glance.trend) pieces.push({ t: ` ${plainLine(glance.trend.text)}`, s: toneColor(glance.trend.tone) });
-	}
 	const spark = view.blocks.find((block): block is JobWidgetSparkBlock => block.kind === "spark");
 	if (spark && spark.values.length > 0) {
 		const values = spark.values.slice(-JOB_GLANCE_SPARK_CELLS);
@@ -313,6 +308,7 @@ export function createStatusLine(props: StatusLineProps): {
 								icon={() => seg()?.icon}
 								tone={() => seg()?.tone}
 								title={() => seg()?.title}
+								aria={() => seg()?.aria}
 								term={() => seg()?.look}
 							>
 								<Show when={() => seg()?.motion}>{motion => <SegMotionNode motion={motion} />}</Show>

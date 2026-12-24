@@ -1,8 +1,13 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
 import { createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	JobsPanel,
@@ -45,6 +50,12 @@ const GROUPED_JOBS: JobsPanelSnapshot = {
 	recent: [],
 };
 
+/** The same jobs, all the sheet's own. */
+const OWN_JOBS: JobsPanelSnapshot = {
+	...GROUPED_JOBS,
+	running: GROUPED_JOBS.running.map(job => ({ ...job, ownerId: "root" })),
+};
+
 const TABS_PATH = "bar/tabs";
 
 function withGroupedJobs(check: (root: UiNode, list: () => UiNode, cancelled: string[]) => void): void {
@@ -71,7 +82,7 @@ function withGroupedJobs(check: (root: UiNode, list: () => UiNode, cancelled: st
 	});
 }
 
-test("moves selection across a painted heading and cancels a tab without selecting it", () => {
+test("moves selection across a painted heading and stops a tab, once confirmed, without selecting it", () => {
 	withGroupedJobs((root, tabs, cancelled) => {
 		const theme = currentTheme();
 		const env = staticEnvironment(theme);
@@ -94,12 +105,235 @@ test("moves selection across a painted heading and cancels a tab without selecti
 
 		const strip = pathTo([root], tabs());
 		bubbleEvent(strip, { type: "action", key: TABS_PATH, act: "close-tab", value: "main", mods: [] });
+		expect(cancelled).toEqual([]);
+		bubbleEvent([root], { type: "action", key: "confirm/question/stop-confirm", act: "stop-confirm", mods: [] });
 		expect(cancelled).toEqual(["main"]);
 		expect(groupRows()[2]).toBe(`> ${last} running  bash 7.0s  check diff`);
 		expect(bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" })).toBe(true);
 		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
+		cancelled.length = 0;
+		const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+		const [DOWN, RIGHT, UP] = ["\x1b[B", "\x1b[C", "\x1b[A"];
+		type("x", "\r");
+		type("x", "x", "\r");
+		type("x", DOWN, "x", "\r");
+		type("x", RIGHT, UP, "\r");
+		type("x", DOWN, "\x1b");
+		expect(cancelled).toEqual([]);
+		type("x", DOWN, "\r", "\r");
+		expect(cancelled).toEqual(["main"]);
+		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
+	});
+});
+
+test("counts running work by icon in the terminal heading, by the ASCII set where a terminal has no icons", () => {
+	withGroupedJobs(root => {
+		for (const symbolPreset of ["ascii", "nerd"] as const) {
+			const theme = loadThemeSync("dark", { symbolPreset });
+			const icon = theme.symbols.symbol("icon.job");
+			const heading = stripEscapes(paintNode(staticEnvironment(theme), root, 80).rows[0]!);
+			expect(heading).toMatch(/^ Background jobs · .* running/);
+			expect(heading).toContain(`${icon} `);
+			expect(heading).not.toMatch(/\d (agents?|jobs?)\b/);
+		}
+	});
+});
+
+test("names the stop key in the terminal while the selected job can be stopped", () => {
+	withGroupedJobs((root, _tabs, cancelled) => {
+		const heading = () => paintNode(staticEnvironment(currentTheme()), root, 80).rows[0];
+		expect(heading()).not.toContain("stop");
+		const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+		bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" });
+		expect(stripEscapes(heading()!)).toMatch(/running · x stop$/i);
+		expect(cancelled).toEqual([]);
+	});
+});
+
+test("asks which job to stop and keeps it running on Escape, a tab switch or once it settles", () => {
+	createRoot(dispose => {
+		try {
+			const jobs = signal(OWN_JOBS);
+			const cancelled: string[] = [];
+			let closed = 0;
+			const source: JobsPanelSource = {
+				load: () => jobs(),
+				inspect: () => undefined,
+				cancel: id => void cancelled.push(id),
+				close: () => void closed++,
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} selected="main" now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const env = staticEnvironment(currentTheme());
+			const asks = (title: string) => paintNode(env, root, 80).rows.some(row => row.includes(`Stop “${title}”?`));
+			const strip = () => pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+			const press = (value: string) =>
+				bubbleEvent(strip(), { type: "action", key: TABS_PATH, act: "close-tab", value, mods: [] });
+
+			press("verify");
+			expect(asks("check diff")).toBe(true);
+			bubbleKey([root], keyFromRaw("\x1b"));
+			expect([asks("check diff"), closed]).toEqual([false, 0]);
+
+			press("verify");
+			bubbleEvent(strip(), { type: "select", key: TABS_PATH, item: "audit-1" });
+			expect(asks("check diff")).toBe(false);
+
+			press("verify");
+			bubbleKey([root], keyFromRaw("\x1b[B"));
+			jobs.set({ ...OWN_JOBS, running: OWN_JOBS.running.filter(job => job.id !== "verify") });
+			expect(asks("check diff")).toBe(false);
+			bubbleKey([root], keyFromRaw("\r"));
+			expect(cancelled).toEqual([]);
+
+			bubbleKey([root], keyFromRaw("\x1b"));
+			expect(closed).toBe(1);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("asks again, on Keep running, before stopping a later run of a job that settled while asked about", () => {
+	createRoot(dispose => {
+		try {
+			const run = (startTime: number): JobsPanelSnapshot => ({
+				running: [{ id: "Scout", type: "task", status: "running", label: "scan", startTime, ownerId: "root" }],
+				recent: [],
+				rootId: "root",
+			});
+			const jobs = signal(run(NOW - 9_000));
+			const cancelled: string[] = [];
+			const source: JobsPanelSource = {
+				load: () => jobs(),
+				inspect: () => undefined,
+				cancel: id => void cancelled.push(id),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const env = staticEnvironment(currentTheme());
+			const heading = () => stripEscapes(paintNode(env, root, 80).rows[0]!);
+			const type = (...keys: string[]) => keys.forEach(key => bubbleKey([root], keyFromRaw(key)));
+			const DOWN = "\x1b[B";
+
+			// The job settles and its row goes before the answer; the same id then runs again.
+			type("x", DOWN);
+			expect(heading()).toContain("Stop “scan”?");
+			jobs.set({ running: [], recent: [], rootId: "root" });
+			expect(heading()).not.toContain("Stop “");
+			jobs.set(run(NOW - 5_000));
+			expect(heading()).not.toContain("Stop “");
+			type("\r");
+			expect(cancelled).toEqual([]);
+
+			// The next run replaces the asked one between two reads of the session.
+			type("x", DOWN);
+			jobs.set(run(NOW - 1_000));
+			expect(heading()).not.toContain("Stop “");
+			type("\r");
+			expect(cancelled).toEqual([]);
+
+			type("x");
+			expect(heading()).toMatch(/\[\S+ keep running\]/);
+			type(DOWN, "\r");
+			expect(cancelled).toEqual(["Scout"]);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("names no home path in the stop question, the tab or its tooltip", () => {
+	createRoot(dispose => {
+		try {
+			const label = `bun ${path.join(os.homedir(), "maple", "build.ts")}`;
+			const source: JobsPanelSource = {
+				load: () => ({ running: [{ ...OWN_JOBS.running[0]!, label }], recent: [], rootId: "root" }),
+				inspect: () => ({ command: "bun build.ts", pids: [] }),
+				cancel() {},
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			bubbleKey([root], keyFromRaw("x"));
+			const env = staticEnvironment(currentTheme());
+			expect(paintNode(env, root, 80).rows[0]).toContain("~/maple/build.ts");
+			expect(JSON.stringify(describeTree(root, env, 80))).not.toContain(os.homedir());
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("names no home path in the detail pane of a task job", () => {
+	createRoot(dispose => {
+		try {
+			const label = `/tan fix ${path.join(os.homedir(), "maple", "build.ts")}`;
+			const source: JobsPanelSource = {
+				load: () => ({ running: [{ ...OWN_JOBS.running[0]!, type: "task", label }], recent: [], rootId: "root" }),
+				inspect: () => undefined,
+				cancel() {},
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			const native = JSON.stringify(describeTree(root, staticEnvironment(currentTheme()), 80));
+			// The window's detail pane, which the terminal does not draw, names the job in its text and its tooltip.
+			expect(native).toContain('"text":"/tan fix ~/maple/build.ts"');
+			expect(native).toContain('"title":"/tan fix ~/maple/build.ts"');
+			expect(native).not.toContain(os.homedir());
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("shows the stop question for a job that started after the sheet opened empty", () => {
+	createRoot(dispose => {
+		try {
+			const jobs = signal<JobsPanelSnapshot>({ running: [], recent: [] });
+			const cancelled: string[] = [];
+			const source: JobsPanelSource = {
+				load: () => jobs(),
+				inspect: () => undefined,
+				cancel: id => void cancelled.push(id),
+				close() {},
+			};
+			const [root] = resolveChildren(<JobsPanel source={source} now={() => NOW} />)();
+			if (!root) throw new Error("missing jobs panel");
+			jobs.set({
+				running: [{ id: "bg_1", type: "bash", status: "running", label: "run suite", startTime: NOW - 1_000 }],
+				recent: [],
+			});
+			const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+			bubbleEvent(strip, { type: "action", key: TABS_PATH, act: "close-tab", value: "bg_1", mods: [] });
+
+			const placed = root.children().find(child => child.key()?.toString().startsWith("confirm-"));
+			// The sheet may be scrolled down a long output: the question scrolls into view.
+			expect(placed?.reveal()).toBe("nearest");
+			const question = placed?.children()[0];
+			expect(question?.children()[0]?.props()).toMatchObject({ spans: [{ t: "Stop “run suite”?" }] });
+			expect(question?.children().map(child => child.key())).toEqual([undefined, "stop-cancel", "stop-confirm"]);
+			expect(cancelled).toEqual([]);
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("offers no stop for a subagent's job, which the sheet cannot cancel", () => {
+	withGroupedJobs((root, tabs, cancelled) => {
+		const env = staticEnvironment(currentTheme());
+		const strip = JSON.stringify(describeTree(tabs(), env, 80));
+		// Of the four jobs only the root's own, "run suite", has a stop control.
+		expect([...strip.matchAll(/"close":"([^"]*)"/g)].map(match => match[1])).toEqual(["Stop job: run suite"]);
+
+		// "audit-2", a subagent's job, is selected.
 		bubbleKey([root], keyFromRaw("x"));
-		expect(cancelled).toEqual(["main", "main"]);
+		expect(paintNode(env, root, 80).rows.join("\n")).not.toContain("Stop “");
+		bubbleKey([root], keyFromRaw("\r"));
+		expect(cancelled).toEqual([]);
 	});
 });
 

@@ -31,6 +31,7 @@ function blendHex(from: string, to: string, t: number): string {
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeInlineStatusText } from "../../../modes/view-model/chrome/shared";
+import { workCount } from "../../../modes/view-model/overlays/running-subagent-badge";
 import { sessionAccentHex } from "../../status/accent";
 import { BRAND_FADE_MS } from "../../status/facts";
 import type { IconPiece, LookPiece, SegLook } from "../../status/look";
@@ -115,6 +116,7 @@ class LookPainter {
 			if (!piece.bare) return icon;
 			return space === "after" ? `${icon} ` : ` ${icon}`;
 		}
+		if ("noun" in piece) return this.style(piece.s, workCount(piece.noun, piece.count, this.#theme.symbols));
 		if ("statuses" in piece) return this.statuses(piece.statuses, piece.s);
 		return this.brand(
 			piece.brand,

@@ -100,6 +100,7 @@ import type { TanDispatch } from "./tangents";
 import type { ConversationPosition } from "./utils/conversation-position";
 import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
+import type { WorkText } from "./view-model/overlays/running-subagent-badge";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
@@ -892,7 +893,7 @@ export interface InteractiveModeContext {
 	clearPendingExecRuns(): void;
 	flushPendingModelSwitch(): Promise<void>;
 	/** No argument restores the default; a function label is re-read on every frame. */
-	setWorkingMessage(message?: string | (() => string)): void;
+	setWorkingMessage(message?: string | (() => string | WorkText)): void;
 	applyPendingWorkingMessage(): void;
 	/** Show the turn's working row (default label, interrupt key, accent, tok/s trailer) unless one holds the row. */
 	ensureWorkingRow(): void;

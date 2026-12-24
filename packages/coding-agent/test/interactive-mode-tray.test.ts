@@ -556,6 +556,24 @@ describe("InteractiveMode tray", () => {
 		expect(mode.hud.jobs.lines()).toEqual([]);
 	});
 
+	it("counts an agent its job is about to start in the status line as in the pill", async () => {
+		const mode = await open();
+		await traySynced();
+		const counts = () => {
+			const { subagents, jobs } = mode.statusLine.facts();
+			const { agentsRunning, jobsRunning } = mode.hud.pills;
+			return { line: [subagents, jobs], pill: [agentsRunning(), jobsRunning()] };
+		};
+		expect(counts()).toEqual({ line: [0, 0], pill: [0, 0] });
+
+		// A cut-off subagent's revival: its job runs before the registry lists the agent as running.
+		sub("TrayNext");
+		await traySynced();
+		manager.register("task", "revive", hold, { id: "TrayNext", agentId: "TrayNext" });
+		await traySynced();
+		expect(counts()).toEqual({ line: [1, 0], pill: [1, 0] });
+	});
+
 	it("opens the Tape for /hub, only on a tray host", async () => {
 		const mode = await open();
 		await seed();

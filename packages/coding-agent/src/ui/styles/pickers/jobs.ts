@@ -1,15 +1,18 @@
 /**
  * The jobs sheet in the terminal (`term.role = "omp.jobs.sheet"`): a heading
- * with the running count, the job tree (`>` marks the selected job), then
- * the selected job's caption or command, its facts on one line, its widget
- * and the tail of the output it shows.
+ * with the running count (the question before a job is stopped takes its
+ * place), the job tree (`>` marks the selected job), then the selected job's
+ * caption or command, its facts on one line, its widget and the tail of the
+ * output it shows.
  */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
-import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { jobTreeGuide, type JobTreePlace } from "../../../modes/view-model/overlays/job-tree";
+import { describeRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { jobWidgetRows } from "../tools/jobs/widget";
-import { termOf } from "../panels/common";
+import { keyLabel } from "../../keys/hints";
+import { bindingGlyph, termOf } from "../panels/common";
 
 /** A job or subagent heading in the job tree. */
 export type JobsTermRow = {
@@ -35,10 +38,14 @@ export interface JobsTermDetail {
 /** The sheet's term facts. */
 export type JobsSheetTerm = {
 	readonly role: "omp.jobs.sheet";
-	readonly running: number;
+	readonly running: RunningWork;
 	readonly rows: readonly JobsTermRow[];
 	/** Index of the selected job, not counting headings (-1: none). */
 	readonly selected: number;
+	/** X asks to stop the selected job: the heading names the key. */
+	readonly stoppable: boolean;
+	/** The question before a job is stopped, while it is asked. */
+	readonly confirm?: StopQuestion;
 	readonly detail?: JobsTermDetail;
 };
 
@@ -51,11 +58,51 @@ const DETAIL_INDENT = "   ";
 /** The widget never draws wider. */
 const WIDGET_MAX_WIDTH = 80;
 
+/** Cells of a longer job title the stop question must show: fewer do not tell which job it asks about. */
+const STOP_TITLE_MIN = 12;
+
+/** An answer to the stop question; Enter picks the highlighted one. */
+export type StopAnswer = "keep" | "stop";
+
+/** The question before a job is stopped, cut to its row. */
+export interface StopQuestion {
+	readonly text: string;
+	/** The answers and their keys: Enter picks the bracketed one (alone on a narrow row). */
+	readonly keys: string;
+}
+
+/**
+ * The question for the job named `title` on a `columns` wide row, with `answer` highlighted; undefined when
+ * the name and what Enter does do not both fit, so nothing may be asked. It takes the sheet's first row, the
+ * one every terminal draws.
+ */
+export function stopQuestion(title: string, columns: number, answer: StopAnswer): StopQuestion | undefined {
+	const enter = bindingGlyph("tui.select.confirm", "enter");
+	const answers = (keep: string): string =>
+		answer === "keep"
+			? `  [${enter} ${keep}]  ${bindingGlyph("tui.select.down", "down")} stop`
+			: `  ${bindingGlyph("tui.select.up", "up")} ${keep}  [${enter} stop]`;
+	const least = Math.min(visibleWidth(title), STOP_TITLE_MIN);
+	for (const keys of [answers("keep running"), answers("keep"), `  ${enter} ${answer}`]) {
+		const room = columns - visibleWidth(` Stop “”?${keys}`);
+		if (room >= least) return { text: ` Stop “${truncate(title, room)}”?`, keys };
+	}
+	return undefined;
+}
+
 defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	const term = termOf<JobsSheetTerm>(node);
 	const width = cx.width;
 	const theme = cx.theme;
-	const rows = [truncate(` Background jobs · ${term.running ?? 0} running`, width)];
+	const running = term.running && describeRunningWork(term.running, theme.symbols);
+	const rows = [
+		term.confirm === undefined
+			? truncate(
+					` Background jobs · ${running ?? "none"} running${term.stoppable ? theme.fg("dim", ` · ${keyLabel(theme, "x")} stop`) : ""}`,
+					width,
+				)
+			: `${theme.fg("warning", term.confirm.text)}${theme.fg("dim", term.confirm.keys)}`,
+	];
 	const entries = term.rows ?? [];
 	if (entries.length === 0) {
 		rows.push(truncate(" No background jobs", width));

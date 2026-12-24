@@ -1120,12 +1120,14 @@ export class TermBackend {
 			const block = this.#paint(node, overlayCols);
 			const anchor = layerAnchor(node);
 			while (rows.length < Math.min(height, block.rows.length)) rows.unshift("");
+			// A dock taller than the terminal shows only its last `height` rows: center on those.
+			const cut = Math.max(0, rows.length - height);
 			const top =
 				anchor === "top"
 					? 0
 					: anchor === "bottom"
 						? Math.max(0, rows.length - block.rows.length)
-						: Math.max(0, Math.floor((rows.length - block.rows.length) / 2));
+						: cut + Math.max(0, Math.floor((rows.length - cut - block.rows.length) / 2));
 			const left = Math.max(0, Math.floor((width - overlayCols) / 2));
 			if (this.#window)
 				this.#pointerCovers.push({

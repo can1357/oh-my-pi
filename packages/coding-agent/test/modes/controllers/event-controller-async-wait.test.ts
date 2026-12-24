@@ -1,11 +1,13 @@
 /**
- * A run paused on outside work (`agent_pause { yielded: true }`) stays `working` and names
- * the awaited jobs/agents; ending the wait interrupts the session, and a job that finishes
+ * A run paused on outside work (`agent_pause { yielded: true }`) stays `working` and counts
+ * the running agents and jobs; ending the wait interrupts the session, and a job that finishes
  * afterwards lands in context without starting a model turn.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { WorkText } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/running-subagent-badge";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -38,8 +40,8 @@ beforeEach(() => {
 
 const yieldedPause = () => agentPause(true, [assistantMessage()]);
 
-/** Stub session paused on outside work; `cancel(id)` drops one job without a wake, `end()` closes the run. */
-function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
+/** Stub session paused on outside work, `detached` jobs running without holding it; `cancel(id)` drops one job without a wake, `end()` closes the run. */
+function makeAwaitingContext(jobIds: string[], agentIds: string[] = [], detached: string[] = []) {
 	const jobs = [...jobIds];
 	let runActive = true;
 	let streaming = false;
@@ -61,7 +63,14 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 			},
 			getAsyncJobSnapshot: () =>
 				({
-					running: jobs.map(id => ({ id, type: "bash", status: "running", label: `job ${id}`, startTime: 0 })),
+					running: [...jobs, ...detached].map(id => ({
+						id,
+						type: "bash",
+						status: "running",
+						label: `job ${id}`,
+						startTime: 0,
+						agentId: agentIds.includes(id) ? id : undefined,
+					})),
 					recent: [],
 					delivery: { queued: 0, inFlight: 0, deliveredRecently: 0 },
 				}) as unknown as AsyncJobSnapshot,
@@ -69,16 +78,21 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 		},
 	});
 	const setWorkingMessage = vi.spyOn(ctx, "setWorkingMessage");
-	/** What the working row shows now, as the loader reads it on a tick. */
-	const rowLabel = (): string | undefined => {
+	/** What the working row shows now, as the loader reads it on a tick, and the words it goes by. */
+	const rowText = (): string | WorkText | undefined => {
 		const message = setWorkingMessage.mock.calls.at(-1)?.[0];
 		return typeof message === "function" ? message() : message;
+	};
+	const rowLabel = (): string | undefined => {
+		const text = rowText();
+		return typeof text === "object" ? text.words : text;
 	};
 	const controller = new EventController(ctx);
 	return {
 		ctx,
 		abort,
 		setWorkingMessage,
+		rowText,
 		rowLabel,
 		controller,
 		/** Deliver `event` as the main session emits it to a subscribed UI, then let its handling settle. */
@@ -96,9 +110,9 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 }
 
 describe("EventController — run paused on outside work", () => {
-	it("keeps program status working and names the awaited jobs and agents, then hands the row back to a woken loop", async () => {
+	it("keeps program status working and counts agents and jobs apart, then hands the row back to a woken loop", async () => {
 		const { ctx, controller, emit, wake, rowLabel, setWorkingMessage } = makeAwaitingContext(
-			["bg_1", "bg_2"],
+			["bg_1", "bg_2", "Scout"],
 			["Scout"],
 		);
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
@@ -113,7 +127,7 @@ describe("EventController — run paused on outside work", () => {
 		expect(report).not.toHaveBeenCalled();
 		expect(markActivityEnd).not.toHaveBeenCalled();
 		expect(ensureWorkingRow).toHaveBeenCalled();
-		for (const name of ["bg_1", "bg_2", "Scout"]) expect(rowLabel()).toContain(name);
+		expect(rowLabel()).toBe("Waiting for 1 agent and 2 jobs");
 		expect(controller.isAwaitingAsyncWork()).toBe(true);
 
 		wake();
@@ -122,15 +136,29 @@ describe("EventController — run paused on outside work", () => {
 		expect(controller.isAwaitingAsyncWork()).toBe(false);
 	});
 
+	it("waits only for what holds the run and counts apart what else runs", async () => {
+		const { ctx, controller, end, emit, rowText } = makeAwaitingContext(["bg_1"], [], ["server"]);
+		controller.subscribeToAgent();
+		await emit(yieldedPause());
+		expect(rowText()).toEqual({
+			shown: `Waiting for ${currentTheme().symbols.symbol("icon.job")} 1 · 1 more running`,
+			words: "Waiting for 1 job · 1 more running",
+			drawn: ["Waiting for ", { icon: "job" }, "1 · 1 more running"],
+		});
+
+		await controller.stopAwaitingAsyncWork();
+		end();
+		await emit(agentEnd([assistantMessage()]));
+		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 2 jobs still running (/jobs)");
+	});
+
 	it("drops a job cancelled without a wake from the row on the next tick", async () => {
 		const { controller, cancel, rowLabel } = makeAwaitingContext(["bg_1", "bg_2"]);
 		await controller.handleEvent(yieldedPause());
-		expect(rowLabel()).toContain("bg_1");
+		expect(rowLabel()).toBe("Waiting for 2 jobs");
 
 		cancel("bg_1");
-		expect(rowLabel()).not.toContain("bg_1");
-		expect(rowLabel()).toContain("bg_2");
-		expect(rowLabel()).not.toContain("2 background jobs");
+		expect(rowLabel()).toBe("Waiting for 1 job");
 	});
 
 	it("ends the wait with a user interrupt; the run's agent_end tears down as interrupted while its jobs keep running", async () => {
@@ -153,7 +181,7 @@ describe("EventController — run paused on outside work", () => {
 		expect(controller.isAwaitingAsyncWork()).toBe(false);
 		expect(notify).not.toHaveBeenCalled();
 		expect(predict).not.toHaveBeenCalled();
-		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 1 background job still running (/jobs)");
+		expect(ctx.showStatus).toHaveBeenCalledWith("Stopped waiting · 1 job still running (/jobs)");
 	});
 
 	it("does not mount the wait row for a yielded pause nothing outside can resume", async () => {
@@ -225,7 +253,7 @@ describe("EventController — ending the wait on a real session", () => {
 		await controller.runSerialized(async () => {});
 		expect(session.isRunActive).toBe(false);
 		expect(ends()).toBe(1);
-		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("1 background job"));
+		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("1 job still running"));
 
 		gate.resolve("JOB_FINISHED");
 		await manager.waitForAll();
