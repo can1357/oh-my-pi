@@ -3096,45 +3096,50 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(setup.requestHeaders["x-litellm-session-id"]).toBe("rich-alias-session");
 	});
 
-	test.each(["rich", "fallback"] as const)(
-		"configured litellm %s discovery keeps only conversational modes",
-		async source => {
-			const dropped = [
-				"audio_speech",
-				"audio_transcription",
-				"batch",
-				"embedding",
-				"guardrail",
-				"image_edit",
-				"image_generation",
-				"moderation",
-				"ocr",
-				"rerank",
-				"search",
-				"vector_store",
-				"video_generation",
-			];
-			const kept: [string, unknown][] = [
-				["keep-chat", "chat"],
-				["keep-completion", "completion"],
-				["keep-realtime", "realtime"],
-				["keep-responses", "responses"],
-				["keep-null", null],
-				["keep-missing", undefined],
-				["keep-unknown", "future_mode"],
-				["keep-malformed", { unexpected: true }],
-			];
-			const modes = [...dropped.map((mode): [string, unknown] => [`drop-${mode}`, mode]), ...kept];
-			const data = modes.map(([id, mode]) => (source === "rich" ? { model_group: id, mode } : { id, mode }));
-			writeRawModelsJson({ "litellm-test": provider(`${GW}/v1`, "litellm") });
-			const registry = newRegistry(
-				routes({ [source === "rich" ? `${GW}/model_group/info` : `${GW}/v1/models`]: { data } }),
-			);
-			await registry.refresh();
+	test.each(["rich", "fallback"])("configured LiteLLM %s discovery separates runner and chat kinds", async source => {
+		const runners = [
+			{ mode: "audio_speech", api: "openai-speech", kind: "tts" },
+			{ mode: "audio_transcription", api: "openai-transcriptions", kind: "stt" },
+			{ mode: "embedding", api: "openai-embeddings", kind: "embedding" },
+			{ mode: "image_generation", api: "openai-images", kind: "image" },
+			{ mode: "rerank", api: "openrouter-rerank", kind: "rerank" },
+		] satisfies { mode: string; api: Api; kind: ModelKind }[];
+		const modes = ["chat", "moderation", "search", "video_generation", ...runners.map(({ mode }) => mode)];
+		const data = modes.map(mode =>
+			source === "rich"
+				? { model_group: mode, model_info: { mode } }
+				: { id: mode, model_info: { mode }, ...(mode === "rerank" && { output_modalities: ["embedding"] }) },
+		);
+		const providerId = "litellm-test";
+		writeRawModelsJson({ [providerId]: provider(`${GW}/v1`, "litellm", { apiKey: "sk-fixture", auth: "apiKey" }) });
+		const registry = newRegistry(
+			routes({ [source === "rich" ? `${GW}/model_group/info` : `${GW}/v1/models`]: { data } }),
+		);
+		await registry.refresh();
 
-			expect(providerIds(registry, "litellm-test")).toEqual(kept.map(([id]) => id).sort());
-		},
-	);
+		const listed = registry.getAll("all").filter(model => model.provider === providerId);
+		expect(listed.map(model => model.id).sort()).toEqual(["chat", ...runners.map(({ mode }) => mode)].sort());
+		const chat = registry.getAvailable("chat").filter(model => model.provider === providerId);
+		expect(chat.map(model => model.id)).toEqual(["chat"]);
+		for (const { mode, api, kind } of runners) {
+			const available = registry.getAvailable(kind).filter(model => model.provider === providerId);
+			expect(available.map(model => [model.id, model.api])).toEqual([[mode, api]]);
+		}
+	});
+
+	test("configured LiteLLM fallback discovery keeps a rerank row's token price", async () => {
+		writeRawModelsJson({ "litellm-test": provider(`${GW}/v1`, "litellm") });
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: {
+					data: [{ id: "reranker", mode: "rerank", pricing: { prompt: "0.000002" } }],
+				},
+			}),
+		);
+		await registry.refresh();
+
+		expect(registry.find("litellm-test", "reranker")).toMatchObject({ kind: "rerank", cost: { input: 2 } });
+	});
 
 	test.each(["configured", "built-in"] as const)(
 		"%s litellm discovery replaces partially and fully filtered rich refreshes",
@@ -3167,9 +3172,9 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await refresh([chat("chat-a"), chat("chat-b")], ["chat-a", "chat-b"])).toEqual(["chat-a", "chat-b"]);
 			expect(registry.getProviderDiscoveryState(providerId)?.status).toBe("ok");
 			expect(
-				await refresh([chat("chat-a"), { model_group: "chat-b", mode: "embedding" }], ["chat-a", "chat-b"]),
+				await refresh([chat("chat-a"), { model_group: "chat-b", mode: "moderation" }], ["chat-a", "chat-b"]),
 			).toEqual(["chat-a"]);
-			expect(await refresh([{ model_group: "chat-a", mode: "embedding" }], ["chat-a"])).toEqual([]);
+			expect(await refresh([{ model_group: "chat-a", mode: "moderation" }], ["chat-a"])).toEqual([]);
 		},
 	);
 

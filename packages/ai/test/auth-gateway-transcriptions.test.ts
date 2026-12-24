@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04]);
@@ -211,5 +212,27 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		const harness = await boot();
 		expect((await send(harness, form("missing-model"))).status).toBe(404);
 		expect(upstream).toHaveLength(0);
+	});
+});
+
+describe("transcription request headers", () => {
+	it("sends one configured Authorization and leaves Content-Type to the multipart body", async () => {
+		let sent = new Headers();
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			sent = new Headers(init?.headers);
+			return Response.json(UPSTREAM_RESULT);
+		};
+		const model: Model<Api> = {
+			...transcriptionModel("openai", "whisper-1"),
+			headers: { authorization: "Bearer configured", "content-type": "application/json" },
+		};
+		await transcribeAudio(
+			model,
+			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
+			{ apiKey: "k", fetch: fetchImpl },
+		);
+
+		expect(sent.get("authorization")).toBe("Bearer configured");
+		expect(sent.get("content-type")).toBeNull();
 	});
 });

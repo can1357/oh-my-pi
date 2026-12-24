@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI-compatible gateway video jobs with a null or structured `error` now return their status and provider message instead of failing to decode ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

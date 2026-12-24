@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp models PROVIDER --kind` now lists LiteLLM speech, transcription, embedding, image, and rerank models under their own kinds instead of dropping them ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
