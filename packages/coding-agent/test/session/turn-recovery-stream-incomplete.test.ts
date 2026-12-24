@@ -1,24 +1,54 @@
-import { describe, expect, it } from "bun:test";
-import type { Agent } from "@oh-my-pi/pi-agent-core";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-const STREAM_INCOMPLETE_MESSAGE =
-	"stream_incomplete: Upstream websocket closed before response.completed: Upstream websocket receive failed";
-const STREAM_INCOMPLETE_CLOSE_CODE_MESSAGE =
-	"stream_incomplete: Upstream websocket closed before response.completed (close_code=1000)";
-// Production persists Transient (0x20000) | Class (0x1000) for these drops.
-const STREAM_INCOMPLETE_ERROR_ID = 135168;
+const STREAM_INCOMPLETE_MESSAGE = "stream_incomplete: upstream reset";
+const WEBSOCKET_CLOSED_MESSAGE = "Upstream websocket closed before response.completed (close_code=1000)";
+const STREAM_INCOMPLETE_ERROR_ID = AIError.create(AIError.Flag.Transient);
 
-const ACTIVE_MODEL = {
+const ACTIVE_MODEL = buildModel({
 	api: "openai-responses",
 	provider: "codex-lb",
 	id: "gpt-6-sol",
+	name: "GPT-6 Sol",
+	baseUrl: "https://example.invalid/v1",
 	contextWindow: 200_000,
-} as Model;
+	maxTokens: 8_192,
+	input: ["text"],
+	reasoning: true,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+});
+
+const CODEX_MODEL = (() => {
+	const found = getBundledModel("openai-codex", "gpt-6-astra");
+	if (!found) throw new Error("Expected bundled model openai-codex/gpt-6-astra");
+	return found;
+})();
+
+let tempDir: TempDir;
+let authStorage: AuthStorage;
+let modelRegistry: ModelRegistry;
+
+beforeAll(async () => {
+	tempDir = TempDir.createSync("pi-turn-recovery-stream-incomplete-");
+	authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
+	modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() });
+});
+
+afterAll(() => {
+	authStorage.close();
+	tempDir.removeSync();
+});
 
 function assistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -37,7 +67,6 @@ function assistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage 
 		},
 		stopReason: "error",
 		errorId: 0,
-		errorStatus: null as unknown as undefined,
 		errorMessage: STREAM_INCOMPLETE_MESSAGE,
 		timestamp: Date.now(),
 		...overrides,
@@ -48,32 +77,52 @@ function failUnexpected(name: string): never {
 	throw new Error(`Unexpected TurnRecoveryHost call: ${name}`);
 }
 
-interface RecoveryCalls {
-	appended: unknown[];
-	continued: { source: string; beforeContinue?: () => void }[];
+interface ScheduledRequest {
+	source: string;
+	delayMs?: number;
+	generation?: number;
+	shouldContinue?: () => boolean;
+	beforeContinue?: () => void;
+	onSkip?: () => void;
+	onError?: (error: unknown) => void;
 }
 
-function recovery(options: { textOutputCommitted?: boolean; calls?: RecoveryCalls } = {}): TurnRecovery {
+interface RecoveryCalls {
+	appended: AgentMessage[];
+	continued: ScheduledRequest[];
+	events: AgentSessionEvent[];
+}
+
+function recovery(
+	options: {
+		textOutputCommitted?: boolean;
+		calls?: RecoveryCalls;
+		promptSequence?: () => number;
+		model?: Model;
+	} = {},
+): TurnRecovery {
 	const calls = options.calls;
+	const agent = new Agent({
+		initialState: { model: options.model ?? ACTIVE_MODEL },
+	});
+	const originalAppend = agent.appendMessage.bind(agent);
+	agent.appendMessage = (message: AgentMessage) => {
+		if (!calls) failUnexpected("agent.appendMessage");
+		calls.appended.push(message);
+		originalAppend(message);
+	};
 	const host: TurnRecoveryHost = {
-		agent: {
-			appendMessage: (message: unknown) => {
-				if (!calls) failUnexpected("agent.appendMessage");
-				calls.appended.push(message);
-			},
-		} as unknown as Agent,
-		sessionManager: {} as SessionManager,
+		agent,
+		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated({
 			"retry.modelFallback": false,
 			"retry.fallbackChains": {},
 		}),
-		modelRegistry: {
-			isProviderDiscoveryPending: () => false,
-		} as unknown as ModelRegistry,
+		modelRegistry,
 		configWarnings: [],
-		model: () => ACTIVE_MODEL,
+		model: () => options.model ?? ACTIVE_MODEL,
 		contextFitsModel: () => true,
-		textOutputCommitted: () => options.textOutputCommitted === true,
+		textOutput: () => (options.textOutputCommitted ? "committed" : "buffered"),
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
@@ -84,10 +133,12 @@ function recovery(options: { textOutputCommitted?: boolean; calls?: RecoveryCall
 		abortInProgress: () => false,
 		streamingEditAbortTriggered: () => false,
 		promptGeneration: () => 1,
-		promptSequence: () => 1,
+		promptSequence: options.promptSequence ?? (() => 1),
 		sessionId: () => "stream-incomplete-test",
-		emitSessionEvent: async () => {},
-		scheduleAgentContinue: (request: { source: string; beforeContinue?: () => void }) => {
+		emitSessionEvent: async event => {
+			calls?.events.push(event);
+		},
+		scheduleAgentContinue: request => {
 			calls?.continued.push(request);
 		},
 		waitForSessionMessagePersistence: async () => {},
@@ -133,29 +184,86 @@ describe("TurnRecovery stream_incomplete after committed text", () => {
 		{ type: "text", text: "committed answer" },
 	];
 
-	for (const errorMessage of [STREAM_INCOMPLETE_MESSAGE, STREAM_INCOMPLETE_CLOSE_CODE_MESSAGE]) {
+	for (const errorMessage of [STREAM_INCOMPLETE_MESSAGE, WEBSOCKET_CLOSED_MESSAGE]) {
 		for (const [label, content] of [
 			["text", textOnly],
 			["thinking+text", thinkingAndText],
 		] as const) {
 			it(`continues a ${label} turn that failed with ${JSON.stringify(errorMessage)}`, () => {
-				const calls: RecoveryCalls = { appended: [], continued: [] };
+				const calls: RecoveryCalls = { appended: [], continued: [], events: [] };
 				const subject = recovery({ textOutputCommitted: true, calls });
 				const message = assistant({ content: [...content], errorId: STREAM_INCOMPLETE_ERROR_ID, errorMessage });
 				expect(subject.isRetryableError(message)).toBe(false);
 				expect(subject.handleCommittedTextStreamStall(message)).toBe(true);
-				expect(calls.continued).toEqual([expect.objectContaining({ source: "stream-stall-continue" })]);
+				expect(calls.continued).toEqual([
+					expect.objectContaining({ source: "stream-stall-continue", delayMs: 2_000 }),
+				]);
+				expect(calls.events).toEqual([
+					expect.objectContaining({ type: "auto_retry_start", attempt: 1, maxAttempts: 5, delayMs: 2_000 }),
+				]);
 				// The reminder is appended only once the delayed continuation actually starts,
 				// so a cancelled wait leaves nothing behind.
 				expect(calls.appended).toEqual([]);
 				calls.continued[0]?.beforeContinue?.();
 				expect(calls.appended).toEqual([expect.objectContaining({ role: "developer" })]);
+				expect(calls.events.at(-1)).toEqual({ type: "auto_retry_end", success: true, attempt: 1 });
 			});
 		}
 	}
 
+	it("closes the wait notice when a paced continuation is skipped", () => {
+		const calls: RecoveryCalls = { appended: [], continued: [], events: [] };
+		let sequence = 1;
+		const subject = recovery({ textOutputCommitted: true, calls, promptSequence: () => sequence });
+		const message = assistant({ content: [...textOnly], errorId: STREAM_INCOMPLETE_ERROR_ID });
+		expect(subject.handleCommittedTextStreamStall(message)).toBe(true);
+		expect(calls.continued[0]?.shouldContinue?.()).toBe(true);
+		sequence = 2;
+		expect(calls.continued[0]?.shouldContinue?.()).toBe(false);
+		calls.continued[0]?.onSkip?.();
+		expect(calls.events.at(-1)).toMatchObject({ type: "auto_retry_end", success: false, attempt: 1 });
+		expect(calls.appended).toEqual([]);
+	});
+
+	it("keeps local idle-watchdog stalls immediate and capped at 3 without retry wait events", () => {
+		const calls: RecoveryCalls = { appended: [], continued: [], events: [] };
+		const subject = recovery({ textOutputCommitted: true, calls });
+		const message = assistant({
+			content: [...textOnly],
+			errorId: STREAM_INCOMPLETE_ERROR_ID,
+			errorMessage: "Anthropic stream stalled while waiting for the next event",
+		});
+		for (let i = 0; i < 3; i++) {
+			expect(subject.handleCommittedTextStreamStall(message)).toBe(true);
+		}
+		expect(subject.handleCommittedTextStreamStall(message)).toBe(false);
+		expect(calls.continued).toHaveLength(3);
+		expect(calls.continued.every(request => request.delayMs === undefined)).toBe(true);
+		expect(calls.events).toEqual([]);
+	});
+
+	it("keeps Codex steer rejections immediate and capped at 3 without retry wait events", () => {
+		const calls: RecoveryCalls = { appended: [], continued: [], events: [] };
+		const subject = recovery({ textOutputCommitted: true, calls, model: CODEX_MODEL });
+		const message = assistant({
+			content: [...textOnly],
+			api: CODEX_MODEL.api,
+			provider: CODEX_MODEL.provider,
+			model: CODEX_MODEL.id,
+			errorMessage:
+				"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)",
+		});
+		for (let i = 0; i < 3; i++) {
+			expect(subject.handleCommittedTextStreamStall(message)).toBe(true);
+		}
+		expect(subject.handleCommittedTextStreamStall(message)).toBe(false);
+		expect(calls.continued).toHaveLength(3);
+		expect(calls.continued.every(request => request.delayMs === undefined)).toBe(true);
+		expect(calls.events).toEqual([]);
+	});
+
 	it("does not continue a turn that carries a tool call", () => {
-		const subject = recovery({ textOutputCommitted: true, calls: { appended: [], continued: [] } });
+		const subject = recovery({ textOutputCommitted: true, calls: { appended: [], continued: [], events: [] } });
 		const message = assistant({
 			content: [...textOnly, { type: "toolCall", id: "call-1", name: "bash", arguments: { command: "true" } }],
 			errorId: STREAM_INCOMPLETE_ERROR_ID,
@@ -164,7 +272,7 @@ describe("TurnRecovery stream_incomplete after committed text", () => {
 	});
 
 	it("does not treat a terminal stream_incomplete-free error as a transport drop", () => {
-		const subject = recovery({ textOutputCommitted: true, calls: { appended: [], continued: [] } });
+		const subject = recovery({ textOutputCommitted: true, calls: { appended: [], continued: [], events: [] } });
 		const message = assistant({
 			content: [...textOnly],
 			errorId: STREAM_INCOMPLETE_ERROR_ID,
@@ -174,7 +282,7 @@ describe("TurnRecovery stream_incomplete after committed text", () => {
 	});
 
 	it("continues when the stream-drop diagnostic is only in errorClassificationMessage", () => {
-		const calls: RecoveryCalls = { appended: [], continued: [] };
+		const calls: RecoveryCalls = { appended: [], continued: [], events: [] };
 		const subject = recovery({ textOutputCommitted: true, calls });
 		const message = assistant({
 			content: [...textOnly],
@@ -183,6 +291,6 @@ describe("TurnRecovery stream_incomplete after committed text", () => {
 			errorClassificationMessage: STREAM_INCOMPLETE_MESSAGE,
 		});
 		expect(subject.handleCommittedTextStreamStall(message)).toBe(true);
-		expect(calls.continued).toEqual([expect.objectContaining({ source: "stream-stall-continue" })]);
+		expect(calls.continued).toEqual([expect.objectContaining({ source: "stream-stall-continue", delayMs: 2_000 })]);
 	});
 });

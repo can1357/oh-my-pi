@@ -754,34 +754,47 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		errorMessage = "Anthropic stream stalled while waiting for the next event",
 	) => msg(content, { errorMessage, errorId: AIError.create(AIError.Flag.Transient) });
 
-	it.each<[string, () => AssistantMessage, (r: TurnRecovery, m: AssistantMessage) => boolean, string, string]>([
+	it.each<[string, () => AssistantMessage, (r: TurnRecovery, m: AssistantMessage) => boolean, string, string, number]>(
 		[
-			"malformed function call",
-			malformedTextTurn,
-			(r, m) => r.handleMalformedFunctionCallStop(m),
-			"malformed",
-			"malformed-function-call-retry",
+			[
+				"malformed function call",
+				malformedTextTurn,
+				(r, m) => r.handleMalformedFunctionCallStop(m),
+				"malformed",
+				"malformed-function-call-retry",
+				3,
+			],
+			[
+				"schema enforcement failure after text",
+				() =>
+					msg([TEXT], {
+						errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+						errorId: AIError.create(AIError.Flag.ProviderFinishError),
+						stopDetails: { type: "schema_enforcement_failed" },
+					}),
+				(r, m) => r.handleMalformedFunctionCallStop(m),
+				"did not match that tool's input schema",
+				"malformed-function-call-retry",
+				3,
+			],
+			[
+				"committed-text stream stall",
+				stalledTextTurn,
+				(r, m) => r.handleCommittedTextStreamStall(m),
+				"Continue exactly where it stopped",
+				"stream-stall-continue",
+				3,
+			],
+			[
+				"committed-text provider stream drop",
+				() => stalledTextTurn(undefined, "stream_incomplete: upstream reset"),
+				(r, m) => r.handleCommittedTextStreamStall(m),
+				"Continue exactly where it stopped",
+				"stream-stall-continue",
+				5,
+			],
 		],
-		[
-			"schema enforcement failure after text",
-			() =>
-				msg([TEXT], {
-					errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
-					errorId: AIError.create(AIError.Flag.ProviderFinishError),
-					stopDetails: { type: "schema_enforcement_failed" },
-				}),
-			(r, m) => r.handleMalformedFunctionCallStop(m),
-			"did not match that tool's input schema",
-			"malformed-function-call-retry",
-		],
-		[
-			"committed-text stream stall",
-			stalledTextTurn,
-			(r, m) => r.handleCommittedTextStreamStall(m),
-			"Continue exactly where it stopped",
-			"stream-stall-continue",
-		],
-	])("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source) => {
+	)("continues a %s once replay is refused, capped per prompt", (_label, turn, handle, phrase, source, maxRetries) => {
 		const message = turn();
 		const { recovery, messages, continues, beforeContinue } = continuationHost(message);
 		expect(recovery.isRetryableError(message)).toBe(false);
@@ -876,11 +889,11 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 		// The successful turn restarted the sequence: a full fresh budget of
 		// continuations runs before the cap refuses again.
-		for (let i = 0; i < 5; i++) {
+		for (let i = 0; i < 3; i++) {
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
 		}
 		expect(recovery.handleCommittedTextStreamStall(message)).toBe(false);
-		expect(continues).toHaveLength(7);
+		expect(continues).toHaveLength(5);
 	});
 
 	// A mid-turn server-side fallback persists a `fallback` boundary before the fallback model emits anything; an

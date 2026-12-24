@@ -7084,10 +7084,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
-			request.options.beforeContinue?.();
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
+					if (!this.agent.state.isStreaming) {
+						onStart?.();
+						request.options.beforeContinue?.();
+					}
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
@@ -7160,7 +7162,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					for (;;) {
 						const active = this.#activeAgentContinue;
 						if (!active) break;
-						if (!active.turnEnded) {
+						// Do not coalesce a request that carries a `beforeContinue` hook: coalescing
+						// drops the hook even though the caller already spent continuation budget.
+						if (!active.turnEnded && !options.beforeContinue) {
 							active.coalescedSources.add(options.source);
 							logger.debug("agent.continue coalesced after scheduling", {
 								source: options.source,

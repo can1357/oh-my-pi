@@ -1004,7 +1004,13 @@ export class TurnRecovery {
 			AIError.retriable(id) &&
 			!this.#host.streamingEditAbortTriggered() &&
 			isUnexpectedSocketCloseMessage(message.errorMessage ?? "");
-		if (!socketClosed && !AIError.isCodexSteerRejection(message) && !this.#isMidStreamTransportFailure(message, id)) {
+		const localStall =
+			message.stopReason === "error" &&
+			AIError.retriable(id) &&
+			STREAM_STALL_ERROR_RE.test(message.errorMessage ?? "");
+		const steerRejection = AIError.isCodexSteerRejection(message);
+		const providerDrop = socketClosed || this.#isProviderMidStreamTransportDrop(message, id);
+		if (!providerDrop && !localStall && !steerRejection) {
 			this.#streamStallContinueCount = 0;
 			return false;
 		}
@@ -1017,8 +1023,13 @@ export class TurnRecovery {
 		}
 		if (!hasText) return false;
 
+		// Scope the 5-attempt paced ladder strictly to provider-reported mid-stream
+		// transport drops. Local idle-watchdog stalls and Codex steer rejections keep
+		// the immediate 3-attempt behavior.
+		const paced = providerDrop && !localStall && !steerRejection;
+		const maxRetries = paced ? STREAM_DROP_CONTINUE_MAX_RETRIES : STREAM_STALL_CONTINUE_MAX_RETRIES;
 		this.#streamStallContinueCount++;
-		if (this.#streamStallContinueCount > STREAM_STALL_CONTINUE_MAX_RETRIES) {
+		if (this.#streamStallContinueCount > maxRetries) {
 			logger.warn("Stream kept stalling after committed text past retry cap", {
 				attempts: this.#streamStallContinueCount - 1,
 				model: message.model,
@@ -1030,19 +1041,54 @@ export class TurnRecovery {
 
 		logger.info("Stream failed after committed text; continuing with resume reminder", {
 			attempt: this.#streamStallContinueCount,
+			maxAttempts: maxRetries,
+			paced,
 			model: message.model,
 			provider: message.provider,
 			errorMessage: message.errorMessage,
 		});
 		const retryCount = this.#streamStallContinueCount;
+		const delayMs = paced ? STREAM_DROP_CONTINUE_DELAYS_MS[retryCount - 1] : undefined;
+		const generation = this.#host.promptGeneration();
+		const sequence = this.#host.promptSequence();
+		let waitNoticeClosed = false;
+		const emitWaitEnd = (event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): void => {
+			if (!paced || waitNoticeClosed) return;
+			waitNoticeClosed = true;
+			void this.#host.emitSessionEvent(event).catch(error =>
+				logger.error("Closing a paced continuation status notice threw", {
+					error: error instanceof Error ? error.message : String(error),
+				}),
+			);
+		};
+		if (paced && delayMs !== undefined) {
+			void this.#host
+				.emitSessionEvent({
+					type: "auto_retry_start",
+					attempt: retryCount,
+					maxAttempts: maxRetries,
+					delayMs,
+					errorMessage: message.errorMessage ?? "Stream disconnected",
+					errorId: id,
+				})
+				.catch(error =>
+					logger.error("Publishing a paced continuation status notice threw", {
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+		}
 		this.#host.scheduleAgentContinue({
 			source: "stream-stall-continue",
-			delayMs: STREAM_STALL_CONTINUE_DELAYS_MS[retryCount - 1],
-			generation: this.#host.promptGeneration(),
-			// Append the reminder only when the delayed continuation really starts:
-			// an Esc during the wait must not leave a "resume the answer" instruction
-			// behind for the user's next, unrelated prompt.
-			beforeContinue: () =>
+			...(delayMs !== undefined ? { delayMs } : {}),
+			generation,
+			// A new prompt bumps promptSequence without bumping promptGeneration; fence on
+			// both so a delayed continuation never resumes a superseded answer.
+			shouldContinue: () => this.#host.promptSequence() === sequence,
+			// Append the reminder only when the continuation really claims the agent:
+			// an Esc, reset, new prompt, or busy-then-skip must not leave a "resume
+			// the answer" instruction behind.
+			beforeContinue: () => {
+				emitWaitEnd({ type: "auto_retry_end", success: true, attempt: retryCount });
 				this.#host.agent.appendMessage({
 					role: "developer",
 					content: [
@@ -1050,13 +1096,32 @@ export class TurnRecovery {
 							type: "text",
 							text: prompt.render(streamStallContinueTemplate, {
 								retryCount,
-								maxRetries: STREAM_STALL_CONTINUE_MAX_RETRIES,
+								maxRetries,
 							}),
 						},
 					],
 					attribution: "agent",
 					timestamp: Date.now(),
-				}),
+				});
+			},
+			...(paced
+				? {
+						onSkip: () =>
+							emitWaitEnd({
+								type: "auto_retry_end",
+								success: false,
+								attempt: retryCount,
+								finalError: "Continuation cancelled",
+							}),
+						onError: (error: unknown) =>
+							emitWaitEnd({
+								type: "auto_retry_end",
+								success: false,
+								attempt: retryCount,
+								finalError: error instanceof Error ? error.message : String(error),
+							}),
+					}
+				: {}),
 		});
 		return true;
 	}
@@ -2277,13 +2342,12 @@ export class TurnRecovery {
 	 * closed before `response.completed`). Resets and closes are ignored while a
 	 * deliberate abort, disposal, or streaming-edit abort owns the stream.
 	 */
-	#isMidStreamTransportFailure(message: AssistantMessage, id: number): boolean {
+	#isProviderMidStreamTransportDrop(message: AssistantMessage, id: number): boolean {
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
-		const errorMessage = message.errorMessage ?? "";
-		if (STREAM_STALL_ERROR_RE.test(errorMessage)) return true;
 		if (this.#host.abortInProgress() || this.#host.isDisposed() || this.#host.streamingEditAbortTriggered()) {
 			return false;
 		}
+		const errorMessage = message.errorMessage ?? "";
 		return (
 			AIError.isStreamEnvelopeTruncationText(errorMessage) ||
 			HTTP2_STREAM_RESET_ERROR_RE.test(errorMessage) ||
@@ -2295,6 +2359,12 @@ export class TurnRecovery {
 			RESPONSES_STREAM_DROP_ERROR_RE.test(errorMessage) ||
 			RESPONSES_STREAM_DROP_ERROR_RE.test(message.errorClassificationMessage ?? "")
 		);
+	}
+
+	#isMidStreamTransportFailure(message: AssistantMessage, id: number): boolean {
+		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
+		if (STREAM_STALL_ERROR_RE.test(message.errorMessage ?? "")) return true;
+		return this.#isProviderMidStreamTransportDrop(message, id);
 	}
 	/**
 	 * Retried turns remove the failed assistant message from active context.

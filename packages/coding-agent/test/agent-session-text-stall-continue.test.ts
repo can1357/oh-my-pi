@@ -1,11 +1,13 @@
 import { expect, it, vi } from "bun:test";
 import { type AssistantMessage, Effort, type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
+import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { InteractionsRequest } from "@oh-my-pi/pi-ai/providers/google-interactions";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
@@ -190,7 +192,7 @@ function createTrackedSession(responses: MockResponse[]) {
 
 it("paces successive continuations at 2s, 5s, 15s, 30s, 60s and then stops", async () => {
 	vi.useFakeTimers();
-	let activeSession: ReturnType<typeof h.create>["session"] | undefined;
+	let activeSession: AgentSession | undefined;
 	try {
 		const { session: created, callTimes } = createTrackedSession([
 			streamStallResponse("Here is the first half of the answ"),
@@ -201,6 +203,15 @@ it("paces successive continuations at 2s, 5s, 15s, 30s, 60s and then stops", asy
 			streamStallResponse("Still cut off five"),
 		]);
 		activeSession = created;
+		const retryStarts: Array<{ attempt: number; maxAttempts: number; delayMs: number }> = [];
+		const retryEnds: Array<{ attempt: number; success: boolean }> = [];
+		created.subscribe(event => {
+			if (event.type === "auto_retry_start") {
+				retryStarts.push({ attempt: event.attempt, maxAttempts: event.maxAttempts, delayMs: event.delayMs });
+			} else if (event.type === "auto_retry_end") {
+				retryEnds.push({ attempt: event.attempt, success: event.success });
+			}
+		});
 
 		let settled = false;
 		const promptDone = created.prompt("explain it");
@@ -220,6 +231,10 @@ it("paces successive continuations at 2s, 5s, 15s, 30s, 60s and then stops", asy
 		// turn ends and no seventh attempt is made.
 		await pumpUntil(() => settled, "prompt settlement");
 		expect(callTimes.length).toBe(6);
+		expect(retryStarts).toEqual(
+			STALL_DELAYS_MS.map((delayMs, index) => ({ attempt: index + 1, maxAttempts: 5, delayMs })),
+		);
+		expect(retryEnds).toEqual(STALL_DELAYS_MS.map((_, index) => ({ attempt: index + 1, success: true })));
 	} finally {
 		await activeSession?.abort();
 		vi.useRealTimers();
@@ -228,13 +243,17 @@ it("paces successive continuations at 2s, 5s, 15s, 30s, 60s and then stops", asy
 
 it("does not continue when the run is aborted during the pacing wait", async () => {
 	vi.useFakeTimers();
-	let activeSession: ReturnType<typeof h.create>["session"] | undefined;
+	let activeSession: AgentSession | undefined;
 	try {
 		const { session: created, callTimes } = createTrackedSession([
 			streamStallResponse("Here is the first half of the answ"),
 			{ content: ["never reached"], stopReason: "stop" },
 		]);
 		activeSession = created;
+		const retryEnds: Array<{ attempt: number; success: boolean }> = [];
+		created.subscribe(event => {
+			if (event.type === "auto_retry_end") retryEnds.push({ attempt: event.attempt, success: event.success });
+		});
 
 		let settled = false;
 		const promptDone = created.prompt("explain it");
@@ -253,6 +272,7 @@ it("does not continue when the run is aborted during the pacing wait", async () 
 		vi.advanceTimersByTime(600_000);
 		for (let tick = 0; tick < 100; tick++) await Promise.resolve();
 		expect(callTimes.length).toBe(1);
+		expect(retryEnds).toEqual([{ attempt: 1, success: false }]);
 		// The resume reminder is appended only when the continuation starts, so a
 		// cancelled wait leaves no stale instruction for the next prompt.
 		expect(created.agent.state.messages.some(message => message.role === "developer")).toBe(false);
@@ -264,7 +284,7 @@ it("does not continue when the run is aborted during the pacing wait", async () 
 
 it("drops the pending continuation when the conversation resets mid-wait", async () => {
 	vi.useFakeTimers();
-	let activeSession: ReturnType<typeof h.create>["session"] | undefined;
+	let activeSession: AgentSession | undefined;
 	try {
 		const { session: created, callTimes } = createTrackedSession([
 			streamStallResponse("Here is the first half of the answ"),
@@ -300,9 +320,87 @@ it("drops the pending continuation when the conversation resets mid-wait", async
 	}
 });
 
+it("skips beforeContinue without appending a reminder when a busy wait ends skipped", async () => {
+	vi.useFakeTimers();
+	let activeSession: AgentSession | undefined;
+	try {
+		const releaseBusy = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				streamStallResponse("Here is the first half of the answ"),
+				{ content: ["overlapping run"], stopReason: "stop" },
+				{ content: ["never reached"], stopReason: "stop" },
+			],
+		});
+		const callTimes: number[] = [];
+		const created = h.create({
+			streamFn: (context, options) => {
+				const callIndex = callTimes.length;
+				callTimes.push(Date.now());
+				if (callIndex === 1) {
+					const out = createAssistantMessageEventStream();
+					void (async () => {
+						await releaseBusy.promise;
+						for await (const event of mock.stream(context, options)) {
+							out.push(event);
+						}
+						out.end();
+					})();
+					return out;
+				}
+				return mock.stream(context, options);
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": true },
+		}).session;
+		activeSession = created;
+		const retryEnds: Array<{ attempt: number; success: boolean }> = [];
+		created.subscribe(event => {
+			if (event.type === "auto_retry_end") retryEnds.push({ attempt: event.attempt, success: event.success });
+		});
+
+		let firstSettled = false;
+		created.agent.prompt("explain it").then(
+			() => (firstSettled = true),
+			() => (firstSettled = true),
+		);
+		await pumpUntil(() => firstSettled && callTimes.length === 1, "first stalled turn");
+
+		// Start an overlapping run before the 2s pacing wait fires so the
+		// continuation hits AgentBusyError and waits for idle.
+		let busySettled = false;
+		created.agent.prompt("overlapping").then(
+			() => (busySettled = true),
+			() => (busySettled = true),
+		);
+		await pumpUntil(() => callTimes.length === 2 && created.agent.state.isStreaming, "busy run started");
+
+		// Let the 2s pacing delay expire while the overlapping run still holds the agent.
+		vi.advanceTimersByTime(2_100);
+		for (let tick = 0; tick < 50; tick++) await Promise.resolve();
+		expect(created.agent.state.messages.some(message => message.role === "developer")).toBe(false);
+
+		// Abort while the overlapping run finishes so the busy-wait revalidation skips.
+		releaseBusy.resolve();
+		let aborted = false;
+		created.abort().then(
+			() => (aborted = true),
+			() => (aborted = true),
+		);
+		await pumpUntil(() => aborted && busySettled, "busy abort settlement");
+		vi.advanceTimersByTime(60_000);
+		for (let tick = 0; tick < 50; tick++) await Promise.resolve();
+		expect(callTimes.length).toBe(2);
+		expect(created.agent.state.messages.some(message => message.role === "developer")).toBe(false);
+		expect(retryEnds).toEqual([{ attempt: 1, success: false }]);
+	} finally {
+		await activeSession?.abort();
+		vi.useRealTimers();
+	}
+});
+
 it("keeps the committed-text sequence across a generic empty-stream retry", async () => {
 	vi.useFakeTimers();
-	let activeSession: ReturnType<typeof h.create>["session"] | undefined;
+	let activeSession: AgentSession | undefined;
 	try {
 		const { session: created, callTimes } = createTrackedSession([
 			streamStallResponse("Committed partial answer"),
@@ -312,8 +410,15 @@ it("keeps the committed-text sequence across a generic empty-stream retry", asyn
 		]);
 		activeSession = created;
 		let genericRetries = 0;
+		const pacedDelays: number[] = [];
+		const retryEnds: Array<{ attempt: number; success: boolean }> = [];
 		created.subscribe(event => {
-			if (event.type === "auto_retry_start") genericRetries++;
+			if (event.type === "auto_retry_start") {
+				if (STALL_DELAYS_MS.includes(event.delayMs)) pacedDelays.push(event.delayMs);
+				else genericRetries++;
+			} else if (event.type === "auto_retry_end") {
+				retryEnds.push({ attempt: event.attempt, success: event.success });
+			}
 		});
 		let settled = false;
 		const promptDone = created.prompt("explain it");
@@ -322,6 +427,13 @@ it("keeps the committed-text sequence across a generic empty-stream retry", asyn
 		});
 		await pumpUntil(() => callTimes.length === 4 && settled, "alternating recovery settlement");
 		expect(genericRetries).toBe(1);
+		expect(pacedDelays).toEqual([2_000, 5_000]);
+		// Both paced waits and the generic empty-stream retry close cleanly.
+		expect(retryEnds).toEqual([
+			{ attempt: 1, success: true },
+			{ attempt: 2, success: true },
+			{ attempt: 1, success: true },
+		]);
 		expect(callTimes[1]! - callTimes[0]!).toBeGreaterThanOrEqual(2_000 - PUMP_STEP_MS);
 		expect(callTimes[3]! - callTimes[2]!).toBeGreaterThanOrEqual(5_000 - PUMP_STEP_MS);
 		expect(callTimes[3]! - callTimes[2]!).toBeLessThan(7_000);
@@ -384,7 +496,7 @@ it("recovers committed text from a structured local Responses stream_incomplete 
 		},
 	});
 	vi.useFakeTimers();
-	let activeSession: ReturnType<typeof h.create>["session"] | undefined;
+	let activeSession: AgentSession | undefined;
 	try {
 		const model = buildModel({
 			api: "openai-responses",

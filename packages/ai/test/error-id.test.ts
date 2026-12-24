@@ -54,15 +54,16 @@ describe("error-id classification", () => {
 		},
 	);
 
-	it("classifies OpenAI Responses stream_incomplete websocket drops as transient", () => {
+	it.each([
+		"stream_incomplete: upstream reset",
+		"stream_incomplete: Upstream websocket closed before response.completed: Upstream websocket receive failed",
+	])("classifies OpenAI Responses stream_incomplete drop %j as transient", errorMessage => {
 		const assistant = message({
 			api: "openai-responses",
 			provider: "codex-lb",
 			model: "gpt-6-sol",
 			errorId: 0,
-			errorStatus: null as unknown as undefined,
-			errorMessage:
-				"stream_incomplete: Upstream websocket closed before response.completed: Upstream websocket receive failed",
+			errorMessage,
 		});
 		const id = AIError.classifyMessage(assistant);
 		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
