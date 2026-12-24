@@ -115,10 +115,11 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	throw new Error(`Invalid daemon session lease ${request.method} reply`);
 }
 
-async function request(message: LeaseRequest): Promise<void> {
+async function request(message: LeaseRequest & { seq: number }): Promise<void> {
+	const { seq } = message;
 	let reply: LeaseReply;
 	try {
-		reply = { result: await call(message) };
+		reply = { seq, result: await call(message) };
 	} catch (error) {
 		if (error instanceof DaemonRestartingError) {
 			// The daemon refused this request on its way out (re-exec or shutdown) and granted nothing:
@@ -129,9 +130,9 @@ async function request(message: LeaseRequest): Promise<void> {
 				daemon = undefined;
 				nextProbeAt = performance.now() + PROBE_RETRY_MS;
 			}
-			reply = { result: null };
+			reply = { seq, result: null };
 		} else {
-			reply = { error: error instanceof Error ? error.message : String(error) };
+			reply = { seq, error: error instanceof Error ? error.message : String(error) };
 			// A refused claim/probe grants nothing; a transport failure can leave
 			// an unanswered claim live until the connection is closed.
 			if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);

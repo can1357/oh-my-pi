@@ -116,7 +116,7 @@ async function slowClaims(dir: string, key: string, slow: (nth: number) => boole
 }
 
 /** Run the client fixture as `role` against the daemon of the runtime dir `daemon`. */
-function spawnClient(role: "holder" | "late", daemon: string, profile: string, id: string, file: string) {
+function spawnClient(role: "holder" | "late" | "quitter", daemon: string, profile: string, id: string, file: string) {
 	const child = Bun.spawn([process.execPath, CLIENT, role, profile, id, file], {
 		env: { ...process.env, [DAEMON_DIR_ENV]: daemon },
 		stdin: "pipe",
@@ -179,7 +179,7 @@ describe("a session claim the daemon answers after the client stopped waiting", 
 		const profile = dir.join("sessions");
 		const file = dir.join("session.jsonl");
 		const id = Bun.randomUUIDv7();
-		// Only the first claim is slow, so the client can enroll again.
+		// Only the first claim is slow: a client that claimed again would be answered at once.
 		await using proxy = await slowClaims(proxied.dir, `session:${id}`, nth => nth === 1);
 
 		await using late = spawnClient("late", proxied.dir, profile, id, file);
@@ -187,7 +187,6 @@ describe("a session claim the daemon answers after the client stopped waiting", 
 		console.log("late grant claim:", JSON.stringify(claimed));
 		expect(claimed.granted).toBe(true);
 		expect(claimed.claimMs).toBeLessThan(6_000);
-		await waitFor(() => proxy.claims[1]?.granted !== undefined, "the claim to be enrolled again", 15_000);
 		const outcome = await late.next();
 		await waitFor(() => proxy.claims[0].lost !== undefined, "the first answer to come due");
 		console.log("late grant:", JSON.stringify({ claimed, outcome, claims: proxy.claims }));
@@ -198,5 +197,28 @@ describe("a session claim the daemon answers after the client stopped waiting", 
 		const peer = await daemonClient();
 		const params = { profile, key: `session:${id}` };
 		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", params)).toBe(false);
+	}, 60_000);
+
+	it("frees a session released before its grant arrived", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		await using proxied = await IsolatedDaemon.create();
+		process.env[DAEMON_DIR_ENV] = daemon.dir;
+		using dir = TempDir.createSync("omp-lease-late-");
+		const profile = dir.join("sessions");
+		const id = Bun.randomUUIDv7();
+		await using proxy = await slowClaims(proxied.dir, `session:${id}`, () => true);
+
+		await using quitter = spawnClient("quitter", proxied.dir, profile, id, dir.join("session.jsonl"));
+		expect(await quitter.next()).toEqual({ granted: true });
+		await waitFor(() => proxy.claims[0]?.delivered === true, "the late grant", 15_000);
+		const peer = await daemonClient();
+		const params = { profile, key: `session:${id}` };
+		await waitFor(
+			async () => await peer.call<boolean>(SESSION_LEASES_KIND, "claim", params),
+			"the released session to be free",
+		);
+		// The lease the bridge already held is untouched.
+		quitter.finish();
+		expect(await quitter.next()).toEqual({ fenced: null });
 	}, 60_000);
 });

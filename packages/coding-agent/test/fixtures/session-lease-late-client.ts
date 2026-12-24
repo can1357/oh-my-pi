@@ -6,8 +6,10 @@
  * `holder` claims, then reports whether it may still write once stdin closes.
  * `late` first claims and releases an unrelated session, so its bridge is connected and listening
  * before the claim under test, then claims `sessionId` and watches whether its own claim gets fenced.
- * The release matters: a warm-up claim still held when the bridge times out is re-claimed too, and a
- * refusal of it fences the whole profile, which would hide what happened to `sessionId`.
+ * The release matters: a warm-up claim refused later would fence the whole profile, which would hide
+ * what happened to `sessionId`.
+ * `quitter` holds an unrelated session, claims `sessionId` and releases it before the daemon answers,
+ * then reports whether it may still write the unrelated one once stdin closes.
  */
 import { claimLease, type LeaseHandle } from "../../src/session/lease-client";
 import { FileSessionStorage } from "../../src/session/session-storage";
@@ -56,6 +58,15 @@ if (role === "holder") {
 	}
 	report({ fenced: lease && fenced(lease) });
 	lease?.release();
+} else if (role === "quitter") {
+	const other = claim(Bun.randomUUIDv7())!;
+	const lease = claim(id);
+	report({ granted: lease !== null });
+	lease?.release();
+	for await (const _ of console) {
+	}
+	report({ fenced: fenced(other) });
+	other.release();
 } else {
 	claim(Bun.randomUUIDv7())!.release();
 	const started = performance.now();
