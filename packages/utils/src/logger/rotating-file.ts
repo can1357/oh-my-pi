@@ -39,8 +39,6 @@ interface BackgroundWrite {
 	readonly startedAt: number;
 	/** Its callback has run; only the file's new size is still being asked for. */
 	reported: boolean;
-	/** Its callback reported that not all of it was written. */
-	failed: boolean;
 	/** `records` do not start before this file offset. */
 	lookFrom: number;
 	/** What looks read from `lookFrom` on; a pool thread fills it even while this thread is blocked. */
@@ -149,6 +147,8 @@ export class RotatingFileSink {
 	#queuedBytes = 0;
 	/** Bytes dropped from the queue that no notice has reported yet. */
 	#droppedBytes = 0;
+	/** Records were lost since the last {@link flush}. */
+	#lost = false;
 	#flushTimer: NodeJS.Timeout | undefined;
 	/** The background write everything buffered waits for. */
 	#writing: BackgroundWrite | undefined;
@@ -236,53 +236,47 @@ export class RotatingFileSink {
 			this.#flushBlocking();
 			return;
 		}
-		while (!this.#writing && this.#queue.length > 0) {
-			try {
-				this.#writeInBackground();
-			} catch {
-				// A file that cannot be opened loses its own batch, not the ones after it.
-			}
-		}
+		while (!this.#writing && this.#queue.length > 0) this.#writeInBackground();
 	}
 
 	/**
-	 * Write every queued record to its file now; false when some may not have
-	 * reached it. A sink that was ever in {@link background} mode waits at most
-	 * {@link BACKGROUND_WAIT_MS} for its writes, and what they hold up stays queued.
+	 * Write every queued record to its file now; false when some record written
+	 * since the last flush may not have reached it. A sink that was ever in
+	 * {@link background} mode waits at most {@link BACKGROUND_WAIT_MS} for its
+	 * writes, and what they hold up stays queued.
 	 */
 	flush(): boolean {
-		return this.#boundedFlush ? this.#flushBounded() : this.#flushBlocking();
+		try {
+			const done = this.#boundedFlush ? this.#flushBounded() : this.#flushBlocking();
+			return done && !this.#lost;
+		} finally {
+			this.#lost = false;
+		}
 	}
 
-	/** Flush through background writes, which this thread can stop waiting for. */
+	/** Flush through background writes, which this thread can stop waiting for; false when it did. */
 	#flushBounded(): boolean {
 		let deadline = performance.now() + BACKGROUND_WAIT_MS;
-		let complete = true;
 		for (;;) {
 			const writing = this.#writing;
 			if (writing) {
 				writing.deadline ??= deadline;
 				deadline = Math.min(deadline, writing.deadline);
 				if (!this.#awaitBackgroundWrite()) return false;
-				if (writing.failed) complete = false;
 			}
-			if (this.#queue.length === 0) return complete;
-			try {
-				this.#writeInBackground();
-			} catch {
-				// A file that cannot be opened loses its own batch, not the ones after it.
-				complete = false;
-			}
+			if (this.#queue.length === 0) return true;
+			this.#writeInBackground();
 		}
 	}
 
 	/**
 	 * Records behind a background write that is still not done at its deadline stay
-	 * queued: a blocking write to the same file could hang as long as it does.
+	 * queued, and this returns false: a blocking write to the same file could hang
+	 * as long as it does.
 	 */
 	#flushBlocking(): boolean {
 		if (!this.#awaitBackgroundWrite()) return false;
-		let complete = true;
+		let complete = false;
 		try {
 			const buf = this.#takeBatch();
 			let off = 0;
@@ -292,12 +286,13 @@ export class RotatingFileSink {
 				off += written;
 				this.#landedBytes += written;
 			}
-			if (buf && off < buf.length) complete = false;
+			complete = !buf || off === buf.length;
 		} finally {
+			if (!complete) this.#lost = true;
 			// What is left belongs to the next file.
-			if (this.#queue.length > 0 && !this.#flushBlocking()) complete = false;
+			if (this.#queue.length > 0) this.#flushBlocking();
 		}
-		return complete;
+		return true;
 	}
 
 	/**
@@ -339,15 +334,21 @@ export class RotatingFileSink {
 
 	/** Hand the next batch to a pool thread; what is logged meanwhile follows it. */
 	#writeInBackground(): void {
-		const buf = this.#takeBatch();
+		let buf: Buffer | undefined;
+		try {
+			buf = this.#takeBatch();
+		} catch {
+			// A file that cannot be opened loses its own batch, not the ones after it.
+			this.#lost = true;
+		}
 		if (!buf) return;
+		const records = buf;
 		const file = this.#file!;
 		const writing: BackgroundWrite = {
-			records: buf,
+			records,
 			file,
 			startedAt: performance.now(),
 			reported: false,
-			failed: false,
 			lookFrom: this.#landedBytes,
 			window: undefined,
 			lookedAt: 0,
@@ -356,14 +357,14 @@ export class RotatingFileSink {
 		this.#writing = writing;
 		file.pending++;
 		const writeFrom = (off: number): void => {
-			fs.write(file.fd, buf, off, buf.length - off, null, (error, written) => {
+			fs.write(file.fd, records, off, records.length - off, null, (error, written) => {
 				// Once the records were seen in the file, only the descriptor is left to settle.
 				if (this.#writing !== writing) return this.#release(file);
 				if (!error) {
 					this.#landedBytes += written;
-					if (written > 0 && off + written < buf.length) return writeFrom(off + written);
+					if (written > 0 && off + written < records.length) return writeFrom(off + written);
 				}
-				writing.failed = error !== null || off + written < buf.length;
+				if (error || off + written < records.length) this.#lost = true;
 				writing.reported = true;
 				// Redirected output may have moved the end of the file. The next batch must
 				// not be looked for before it, where an equal batch may already be.
@@ -456,6 +457,7 @@ export class RotatingFileSink {
 		if (now < stuckAt || now - writing.lookedAt < LOOK_GRACE_MS || this.#queuedBytes <= MAX_WAITING_BYTES) return;
 		const newest = this.#queue.at(-1);
 		if (!newest || this.#queue.length === 1) return;
+		this.#lost = true;
 		this.#droppedBytes += this.#queuedBytes - newest.bytes;
 		this.#queue = [newest];
 		this.#queuedBytes = newest.bytes;
@@ -470,16 +472,21 @@ export class RotatingFileSink {
 		}
 	};
 
-	/** Write buffered records, then stop accepting records. What waits for a stuck write follows it, then the file closes. */
-	close(): void {
-		if (this.#closed) return;
+	/**
+	 * Write buffered records, then stop accepting records. What waits for a stuck
+	 * write follows it, then the file closes. Returns what the final {@link flush} did.
+	 */
+	close(): boolean {
+		if (this.#closed) return true;
+		let complete = false;
 		try {
-			this.flush();
+			complete = this.flush();
 		} catch {
 			// Best-effort: a failed final write must not keep the descriptor open.
 		}
 		this.#closed = true;
 		if (!this.#writing) this.#closeFd();
+		return complete;
 	}
 
 	#rotationDue(day: string): boolean {

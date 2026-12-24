@@ -287,6 +287,55 @@ describe("background log writes", () => {
 		expect(sink.flush()).toBe(true);
 	});
 
+	test.each<[string, () => void]>([
+		[
+			"a background write failed",
+			() => {
+				sink.write("lost", true, DAY);
+				takeStuck().fail();
+			},
+		],
+		[
+			"a blocking write fell short",
+			() => {
+				sink.background = false;
+				writeSpy.mockReturnValueOnce(0);
+				sink.write("lost", true, DAY);
+				sink.background = true;
+			},
+		],
+		[
+			"the log could not be opened",
+			() => {
+				spyOn(fs, "openSync").mockImplementationOnce(() => {
+					throw new Error("EMFILE: too many open files");
+				});
+				sink.write("lost", true, DAY);
+			},
+		],
+		[
+			"waiting records were dropped",
+			() => {
+				withClock(clock => {
+					sink.write("running", true, DAY);
+					clock.ms += 1_000;
+					for (let index = 0; index < 5; index++) {
+						sink.write("p".repeat(1024 * 1024), false, DAY);
+						clock.ms += 100;
+					}
+				});
+				while (stuck.length > 0) takeStuck().finish();
+			},
+		],
+	])("the next flush, and only that one, reports a loss from before it: %s", (_name, lose) => {
+		lose();
+		expect(sink.flush()).toBe(false);
+		sink.write("kept", true, DAY);
+		takeStuck().finish();
+		expect(sink.flush()).toBe(true);
+		expect(lines().at(-1)).toBe("kept");
+	});
+
 	test("one flush waits 2 s in total, not once for each write", () => {
 		sink.write("running", true, DAY);
 		sink.write("next day", false, "2026-01-02");

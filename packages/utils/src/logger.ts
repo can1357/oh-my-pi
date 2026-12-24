@@ -85,14 +85,11 @@ export function emitForeign(event: LogEvent): void {
 			forwarder.emit(event);
 		} catch {
 			// Forwarding is as best-effort as local writes.
+			recordLost = true;
 		}
 		return;
 	}
-	try {
-		emitLocally(event.level, event.message, event.context, event.timestamp);
-	} catch {
-		// Silently ignore logging failures
-	}
+	emitLocally(event.level, event.message, event.context, event.timestamp);
 	dispatchToSinks(event);
 }
 
@@ -107,6 +104,7 @@ function forwardRecord(
 		forwarder.emit({ level, message, context: forwardableContext(context), timestamp: new Date() });
 	} catch {
 		// Forwarding is as best-effort as local writes.
+		recordLost = true;
 	}
 }
 
@@ -498,17 +496,23 @@ function resolveLevelRank(): number {
 		: LOG_LEVEL_RANK.debug;
 }
 
+/** A record was lost where the current file sink does not know of it; the next {@link flush} reports it. */
+let recordLost = false;
+
 /**
  * Write buffered file records to disk now. The file transport batches records
  * (one write per second or per 64 KiB) and writes `warn`/`error` records
  * immediately (see {@link setBackgroundWrites}); process exit flushes on its own. Call this before handing the
- * log file to something that reads it in-process. Returns false when
- * some of them may not have reached the file. Never throws.
+ * log file to something that reads it in-process. Returns false when some record
+ * logged since the last flush may not have reached the file, also when its write
+ * already failed before this call. Never throws.
  */
 export function flush(): boolean {
+	const lost = recordLost;
+	recordLost = false;
 	try {
-		if (logForwarder) return logForwarder.flush();
-		return activeTransports?.file?.flush() ?? true;
+		const written = logForwarder ? logForwarder.flush() : (activeTransports?.file?.flush() ?? true);
+		return written && !lost;
 	} catch {
 		// Flushing diagnostics must never mask the caller's own work or failure.
 		return false;
@@ -553,7 +557,8 @@ function getLocalTransports(): LocalTransports {
  * Write one record to the local transports. A `foreignTimestamp` marks a record
  * another thread logged ({@link emitForeign}): it keeps that time and gets no
  * {@link withContext} fields of this call stack, while the file still rotates by
- * the current day so a late record cannot reopen an earlier day's file.
+ * the current day so a late record cannot reopen an earlier day's file. Never
+ * throws: a record that cannot be written is left for {@link flush} to report.
  */
 function emitLocally(
 	level: LogLevel,
@@ -561,15 +566,26 @@ function emitLocally(
 	context: Record<string, unknown> | undefined,
 	foreignTimestamp?: Date,
 ): void {
-	const transports = getLocalTransports();
-	const rank = LOG_LEVEL_RANK[level];
-	if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
-	const now = new Date();
-	const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
-	const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
-	transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK && !exiting, localDay(now));
-	if (exiting) flush();
-	if (transports.console) fs.writeSync(1, `${line}${os.EOL}`);
+	try {
+		const transports = getLocalTransports();
+		const rank = LOG_LEVEL_RANK[level];
+		if (rank > transports.levelRank || (!transports.file && !transports.console)) return;
+		const now = new Date();
+		const scoped = foreignTimestamp ? undefined : logContextStorage.getStore();
+		const line = formatLogRecord(level, message, context, formatLocalTimestamp(foreignTimestamp ?? now), scoped);
+		transports.file?.write(line, rank <= IMMEDIATE_FLUSH_RANK && !exiting, localDay(now));
+		// The caller's own flush must still hear what this one found.
+		if (exiting && !flush()) recordLost = true;
+		if (transports.console) {
+			try {
+				fs.writeSync(1, `${line}${os.EOL}`);
+			} catch {
+				// The file has the record, and only the file counts for flush().
+			}
+		}
+	} catch {
+		recordLost = true;
+	}
 }
 
 /**
@@ -584,7 +600,7 @@ export function setTransports(opts: { console?: boolean; file?: boolean | string
 	if (!activeTransports) return; // applied lazily when local logging is first initialized
 	const previousTransports = activeTransports;
 	activeTransports = { file: undefined, console: false, levelRank: previousTransports.levelRank };
-	previousTransports.file?.close();
+	if (previousTransports.file?.close() === false) recordLost = true;
 	activeTransports = buildTransports(opts);
 }
 
@@ -595,11 +611,7 @@ export function setTransports(opts: { console?: boolean; file?: boolean | string
  */
 export function error(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "error", message, context);
-	try {
-		emitLocally("error", message, context);
-	} catch {
-		// Silently ignore logging failures
-	}
+	emitLocally("error", message, context);
 	emitToSinks("error", message, context);
 }
 
@@ -610,11 +622,7 @@ export function error(message: string, context?: Record<string, unknown>): void 
  */
 export function warn(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "warn", message, context);
-	try {
-		emitLocally("warn", message, context);
-	} catch {
-		// Silently ignore logging failures
-	}
+	emitLocally("warn", message, context);
 	emitToSinks("warn", message, context);
 }
 
@@ -625,11 +633,7 @@ export function warn(message: string, context?: Record<string, unknown>): void {
  */
 export function info(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "info", message, context);
-	try {
-		emitLocally("info", message, context);
-	} catch {
-		// Silently ignore logging failures
-	}
+	emitLocally("info", message, context);
 	emitToSinks("info", message, context);
 }
 
@@ -640,11 +644,7 @@ export function info(message: string, context?: Record<string, unknown>): void {
  */
 export function debug(message: string, context?: Record<string, unknown>): void {
 	if (logForwarder) return forwardRecord(logForwarder, "debug", message, context);
-	try {
-		emitLocally("debug", message, context);
-	} catch {
-		// Silently ignore logging failures
-	}
+	emitLocally("debug", message, context);
 	emitToSinks("debug", message, context);
 }
 

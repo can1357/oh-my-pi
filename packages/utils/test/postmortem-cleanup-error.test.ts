@@ -195,6 +195,40 @@ describe("postmortem expected cleanup errors", () => {
 		20_000,
 	);
 
+	it.each([
+		[
+			"the UI stopped before a full disk",
+			"logger.setBackgroundWrites(true); logger.setBackgroundWrites(false);",
+			true,
+		],
+		["the disk is full and no UI ever ran", "", true],
+		["the error cannot be serialized", "", false],
+	])("prints the whole error instead of naming a log without it when %s", async (_name, setup, diskFull) => {
+		const logs = await mkdtemp(join(tmpdir(), "omp-postmortem-logs-"));
+		try {
+			const result = await runProbe(`import { logger } from "${postmortemModuleUrl}";
+				for (const stream of [process.stdin, process.stdout, process.stderr]) {
+					Object.defineProperty(stream, "isTTY", { value: true });
+				}
+				logger.setTransports({ console: false, file: ${JSON.stringify(logs)} });
+				logger.warn("opens the log");
+				${setup}
+				const { writeSync } = fs;
+				if (${diskFull}) spyOn(fs, "writeSync").mockImplementation(((fd: number, ...rest: [string]) => {
+					if (fd > 2) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+					return writeSync(fd, ...rest);
+				}) as typeof fs.writeSync);
+				function whereItBroke() { return Object.assign(new Error("boom-cause"), ${diskFull} ? {} : { id: 1n }); }
+				await postmortem.fatal(whereItBroke());`);
+			expect(result.exitCode).toBe(1);
+			expect(result.stderr).toContain("boom-cause");
+			expect(result.stderr).toContain("whereItBroke");
+			expect(result.stderr).not.toContain("Details:");
+		} finally {
+			await rm(logs, { recursive: true, force: true });
+		}
+	});
+
 	it.skipIf(onWindows).each([
 		["while the UI runs", `logger.info("buffered");`],
 		["after the UI stopped", `logger.info("buffered"); logger.setBackgroundWrites(false);`],
