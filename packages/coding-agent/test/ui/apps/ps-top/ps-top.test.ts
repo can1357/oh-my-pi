@@ -106,3 +106,114 @@ test("the process board paints ASCII selection and info shortcuts", () => {
 		model.dispose();
 	}
 });
+
+test("X asks before it kills, and only a picked Kill kills the unit asked about", () => {
+	const opts = { rows: 24 };
+	const acts: string[] = [];
+	let quits = 0;
+	const recording: PsTopHost = {
+		...host(opts),
+		act: async (current, verb) => {
+			acts.push(`${verb} ${current.key}`);
+			return current;
+		},
+	};
+	const model = new PsTopModel(recording, { all: false, rows: () => opts.rows, onQuit: () => void quits++ });
+	model.board.set(board(opts, false));
+	const type = (...keys: string[]) => keys.forEach(key => model.key(key));
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
+	const screen = () => paintAppRows(() => PsTop({ model }), env, 130).join("\n");
+	try {
+		type("down", "x");
+		expect(screen()).toContain("Kill web (pid 100)?");
+		expect(screen()).toContain("[Enter cancel]  Down kill");
+		type("enter");
+		expect(screen()).not.toContain("Kill web");
+		type("x", "x", "enter");
+		type("x", "down", "x", "enter");
+		type("x", "down", "up", "enter");
+		type("x", "down", "escape");
+		type("x", "s", "r", "q");
+		expect([acts, quits]).toEqual([[], 0]);
+
+		type("x", "down");
+		expect(screen()).toContain("Up cancel  [Enter kill]");
+		type("enter");
+		expect(acts).toEqual(["kill web"]);
+
+		type("s", "r");
+		model.action("stop");
+		model.action("restart");
+		expect(acts.slice(1)).toEqual(["stop web", "restart web", "stop web", "restart web"]);
+	} finally {
+		model.dispose();
+	}
+});
+
+/** A monitor over one unit, `api`, whose state the test moves on; `acts` records what reached the daemon. */
+function monitorApi(initial: Partial<UnitSnapshot>) {
+	const opts = { rows: 24 };
+	const acts: string[] = [];
+	let api = unit("api", PROJECT, "running", initial);
+	const model = new PsTopModel(
+		{
+			...host(opts),
+			collectBoard: async () => ({ ...board(opts, false), reports: [{ scope: PROJECT, units: [api] }] }),
+			act: async (current, verb) => {
+				acts.push(`${verb} ${current.key}`);
+				return current;
+			},
+		},
+		{ all: false, rows: () => opts.rows, onQuit: () => {} },
+	);
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
+	return {
+		model,
+		acts,
+		screen: () => paintAppRows(() => PsTop({ model }), env, 130).join("\n"),
+		update: (change: Partial<UnitSnapshot>) => {
+			api = { ...api, ...change };
+			return model.refresh();
+		},
+	};
+}
+
+test.each<[string, Partial<UnitSnapshot>, Partial<UnitSnapshot>]>([
+	["ends", {}, { state: "exited", pids: [] }],
+	["is relaunched", {}, { generation: "g2" }],
+	["crashes and waits for its automatic restart", {}, { state: "restarting", pids: [] }],
+	["crashes before its pid was seen", { state: "starting", pids: [] }, { state: "restarting" }],
+	["is replaced within the same generation", {}, { pids: [101] }],
+])("the kill question closes when its process %s", async (_name, initial, change) => {
+	const { model, acts, screen, update } = monitorApi(initial);
+	try {
+		await update({});
+		model.key("x");
+		model.key("down");
+		expect(screen()).toContain("Kill api");
+		await update(change);
+		expect(screen()).not.toContain("Kill api");
+		model.key("enter");
+		model.action("kill-confirm");
+		expect(acts).toEqual([]);
+	} finally {
+		model.dispose();
+	}
+});
+
+test("a kill question opened before the process has a pid stays for that process only", async () => {
+	const { model, acts, screen, update } = monitorApi({ pids: [] });
+	try {
+		await update({});
+		model.key("x");
+		model.key("down");
+		await update({ pids: [100] });
+		expect(screen()).toContain("Kill api (pid 100)?");
+		await update({ pids: [101] });
+		expect(screen()).not.toContain("Kill api");
+		model.action("kill-confirm");
+		expect(acts).toEqual([]);
+	} finally {
+		model.dispose();
+	}
+});

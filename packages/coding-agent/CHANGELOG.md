@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `x` in `omp ps` now asks before it kills a process, as the Kill button does, with Cancel preselected ([#24153](https://github.com/can1357/oh-my-pi/pull/24153) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -15,6 +15,7 @@ import {
 	flagsCell,
 	formatCommand,
 	idleCell,
+	killQuestion,
 	pidsCell,
 	scopeId,
 	scopeTitle,
@@ -304,21 +305,31 @@ function logs(model: PsTopModel): JSXNode {
 function actions(model: PsTopModel): JSXNode {
 	const view = model.view();
 	const row = model.current();
-	const confirm = model.killConfirm();
-	if (view === "table" && row && confirm !== undefined && confirm === row.unit.id) {
-		const pids = pidsCell(row.unit);
+	const target = model.killTarget();
+	if (target) {
+		const killing = model.killAnswer() === "kill";
 		return (
 			<row key="actions" role="omp.app.confirm" tone="error" gap="sm" align="center">
 				<text
 					spans={[
-						{ s: "strong", t: `Kill ${unitName(row.unit)}${pids === "-" ? "" : ` (pid ${pids})`}?` },
+						{ s: "strong", t: killQuestion(target) },
 						{ s: "muted", t: "  It stops at once, without cleanup." },
 					]}
 					truncate="end"
 					grow={1}
 				/>
-				<Button act="kill-cancel" label="Cancel" />
-				<Button act="kill-confirm" label="Kill" tone="error" />
+				<Button
+					act="kill-cancel"
+					label="Cancel"
+					tone={killing ? undefined : "accent"}
+					keys={killing ? undefined : "enter"}
+				/>
+				<Button
+					act="kill-confirm"
+					label="Kill"
+					tone={killing ? "accent" : "error"}
+					keys={killing ? "enter" : undefined}
+				/>
 			</row>
 		);
 	}
