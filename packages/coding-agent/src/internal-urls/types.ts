@@ -400,6 +400,8 @@ export interface WriteContext {
 	 * `proc://` stdin/stop/mode) require it and throw when it is absent.
 	 */
 	session?: ToolSession;
+	/** True when dispatched by an immutable `agent://`-only reply `write` tool, blocking agent model/effort controls. */
+	agentOnly?: boolean;
 	/** The tool call dispatching this write (`write`, or a bash command redirecting into the URL). */
 	toolCall?: {
 		id: string;

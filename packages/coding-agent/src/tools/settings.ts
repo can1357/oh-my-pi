@@ -8,7 +8,7 @@ import { cfgCompactionExperimentalContextManagement } from "../session/context-s
 import { cfgEvalJs, cfgEvalPy } from "../eval/settings";
 import { cfgLspEnabled } from "../lsp/settings";
 import toolInterceptorQuestionsFile from "../prompts/judge/tool-interceptor.json" with { type: "json" };
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const TOOL_INTERCEPTOR_QUESTIONS = judgeQuestions(toolInterceptorQuestionsFile);
@@ -1590,6 +1590,7 @@ export const cfgBuiltinToolGates = combine({
 	lsp: cfgLspEnabled,
 	security: cfgSecurityEnabled,
 	taskMaxRecursionDepth: cfgTaskMaxRecursionDepth,
+	taskPeerMessaging: cfgTaskPeerMessaging,
 	todo: cfgTodoEnabled,
 	webSearch: cfgWebSearchEnabled,
 });

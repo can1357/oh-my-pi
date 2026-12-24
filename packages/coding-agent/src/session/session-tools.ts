@@ -79,6 +79,7 @@ import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { supportsVideoRead } from "../tools/video-read";
+import { isAgentOnlyWriteTool } from "../tools/write";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
@@ -254,9 +255,15 @@ interface SessionToolsOptions {
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/**
 	 * Re-resolves settings-gated tools against live settings, mutating the shared
-	 * registry; `isBuiltIn` reports this session's built-in provenance.
+	 * registry; `isBuiltIn` reports this session's built-in provenance, and
+	 * `isRuntimeSelected` reports tools explicitly selected by a runtime caller.
 	 */
-	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
+	reconcileSettingsGatedTools?: (
+		isBuiltIn: (name: string) => boolean,
+		isRuntimeSelected?: (name: string) => boolean,
+	) => Promise<SettingsGatedToolDelta>;
+	/** Creates a fresh unrestricted native `write` tool when a runtime selection upgrades an agent-only reply tool. */
+	createFullWriteTool?: () => Promise<{ tool: AgentTool; commit: () => void } | undefined>;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
 	modelInstructions?: (model: Model) => readonly ModelInstruction[];
@@ -792,6 +799,7 @@ export class SessionTools {
 		localProtocolOptions: this.#host.localProtocolOptions(),
 	});
 	#setActiveToolNames: SessionToolsOptions["setActiveToolNames"];
+	#createFullWriteTool: SessionToolsOptions["createFullWriteTool"];
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
 	#skills: Skill[];
@@ -856,6 +864,7 @@ export class SessionTools {
 		}
 		if (this.#toolCommands) this.#toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 		this.#setActiveToolNames = options.setActiveToolNames;
+		this.#createFullWriteTool = options.createFullWriteTool;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
 		this.#skills = options.skills ?? [];
@@ -1288,6 +1297,11 @@ export class SessionTools {
 	/** Whether the edit tool is registered. */
 	get hasEditTool(): boolean {
 		return this.#toolRegistry.has("edit");
+	}
+
+	/** True when `write` is only the agent:// reply transport of a read-only agent. */
+	get isAgentOnlyWrite(): boolean {
+		return isAgentOnlyWriteTool(this.#toolRegistry.get("write"));
 	}
 
 	/**
@@ -1908,6 +1922,19 @@ export class SessionTools {
 				if (!special || !specialToolApplies(name, { tools, planModeEnabled })) continue;
 				tools.push(this.#wrapToolForAcpPermission(special));
 				validToolNames.push(name);
+			}
+		}
+		// Retain the native agent:// reply transport across ordinary tool toggles
+		// when the caller did not explicitly replace it with a full write grant.
+		if (
+			isAgentOnlyWriteTool(this.#toolRegistry.get("write")) &&
+			this.#builtInToolNames.has("write") &&
+			!validToolNames.includes("write")
+		) {
+			const writeTool = this.#toolRegistry.get("write");
+			if (writeTool) {
+				tools.push(this.#wrapToolForAcpPermission(writeTool));
+				validToolNames.push("write");
 			}
 		}
 
@@ -3029,10 +3056,25 @@ export class SessionTools {
 	/** Selects enabled tools, ignoring names absent from the registry. */
 	setActiveToolsByName(toolNames: string[]): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
-			await this.#applyToolPresentation(
-				normalizeToolNames(toolNames),
-				this.#toolCommands?.mountedNames ?? new Set(),
-			);
+			const normalized = normalizeToolNames(toolNames);
+			// An explicit runtime `write` selection replaces the immutable agent-only
+			// reply tool with a fresh unrestricted instance, leaving any retired
+			// in-flight snapshot restricted. Roll back the registry entry on failure.
+			const previousWriteTool = this.#toolRegistry.get("write");
+			const liftAgentOnlyWrite = isAgentOnlyWriteTool(previousWriteTool) && normalized.includes("write");
+			const fullWrite = liftAgentOnlyWrite ? await this.#createFullWriteTool?.() : undefined;
+			if (fullWrite) {
+				this.#toolRegistry.set("write", fullWrite.tool);
+			}
+			try {
+				await this.#applyToolPresentation(normalized, this.#toolCommands?.mountedNames ?? new Set());
+				fullWrite?.commit();
+			} catch (error) {
+				if (fullWrite && previousWriteTool) {
+					this.#toolRegistry.set("write", previousWriteTool);
+				}
+				throw error;
+			}
 		});
 	}
 
@@ -3217,7 +3259,10 @@ export class SessionTools {
 			// Sampled before the delta: it still carries names mounted under the
 			// tool command state the reconcile may release.
 			const enabled = new Set(this.getEnabledToolNames());
-			const delta = await reconcile(name => this.#builtInToolNames.has(name));
+			const delta = await reconcile(
+				name => this.#builtInToolNames.has(name),
+				name => this.#runtimeSelectedToolNames?.has(name) === true,
+			);
 			for (const name of delta.removed) {
 				enabled.delete(name);
 				this.#builtInToolNames.delete(name);

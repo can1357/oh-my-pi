@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Read-only agents such as `scout` can reply to the lead and peers via `write agent://<id>`; all other writes stay refused. ([#16524](https://github.com/can1357/oh-my-pi/pull/16524) by [@Komzpa](https://github.com/Komzpa))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

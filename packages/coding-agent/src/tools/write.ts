@@ -448,9 +448,19 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 
 	readonly #deferredDiagnostics: DeferredDiagnostics | undefined;
+	readonly #agentOnly: boolean;
 
-	constructor(private readonly session: ToolSession) {
+	constructor(
+		private readonly session: ToolSession,
+		options?: { agentOnly?: boolean },
+	) {
+		this.#agentOnly = options?.agentOnly === true;
 		this.#deferredDiagnostics = session.queueDeferredDiagnostics ? new DeferredDiagnostics(session) : undefined;
+	}
+
+	/** Immutable per-instance restriction: true when this tool may only write `agent://` messages. */
+	get agentOnly(): boolean {
+		return this.#agentOnly;
 	}
 
 	/** Resolves the LSP writethrough from the current `lsp.*` settings so changes apply to the next write. */
@@ -631,6 +641,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
+		if (this.#agentOnly && target?.url.protocol !== "agent:") {
+			throw new ToolError("Write is restricted to agent:// messages in this session.");
+		}
 		const policy = target?.spec.write;
 		// Coordination writes touch no files, so neither file gate applies to them.
 		const touchesNoFiles =
@@ -673,7 +686,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					const handlerResult = await router.write(
 						path,
 						cleanContent,
-						sessionWriteContext(this.session, { signal, toolCall: { id: toolCallId, onUpdate, context } }),
+						sessionWriteContext(this.session, {
+							signal,
+							agentOnly: this.#agentOnly || undefined,
+							toolCall: { id: toolCallId, onUpdate, context },
+						}),
 					);
 					// The flag tells the prewalk gate this write was not implementation work.
 					const fileFreeDetails: WriteToolDetails = touchesNoFiles ? { touchesNoFiles: true } : {};
@@ -871,4 +888,14 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			});
 		});
 	}
+}
+
+/** Construct a `write` tool whose restriction to `agent://` messages is immutable for its lifetime. */
+export function createAgentOnlyWriteTool(session: ToolSession): WriteTool {
+	return new WriteTool(session, { agentOnly: true });
+}
+
+/** True when `tool` (or a proxied wrapper around it) is an immutable `agent://`-only `WriteTool`. */
+export function isAgentOnlyWriteTool(tool: object | undefined): boolean {
+	return tool !== undefined && "agentOnly" in tool && tool.agentOnly === true;
 }
