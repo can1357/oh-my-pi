@@ -47,7 +47,7 @@ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker, resolveToolTier } from "../../tools/approval";
-import { nestedCallOrigin } from "../../tools/context";
+import { messageEarlierSettled, nestedCallOrigin } from "../../tools/context";
 import { earlierCalls, earlierCallsOfMessage, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -2396,6 +2396,7 @@ export class ExtensionRunner {
 				hasUI: delegation.context.hasUI,
 				toolCall: delegation.context.toolCall,
 				origin: delegation.context.origin,
+				earlierSettled: messageEarlierSettled(delegation.context),
 			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)

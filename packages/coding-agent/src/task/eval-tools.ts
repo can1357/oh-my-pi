@@ -10,6 +10,7 @@ import type { EvalToolDescriptor, EvalToolInvokeResult } from "../eval/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ToolSession } from "../tools";
 import { nestedCallOrigin } from "../tools/context";
+import { earlierCallsOfMessage, everyCall } from "../tools/earlier-calls";
 import { ToolError } from "../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 
@@ -175,6 +176,10 @@ function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescrip
 					`The session whose ${descriptor.language} kernel defined "${descriptor.name}" has ended.`,
 				);
 			}
+			// A gate on a call the tool makes would wait for these while the tool holds what they may need to finish: the
+			// event loop all Python tools share, or a lock of the kernel's code. So the tool starts after them.
+			const earlier = session.ruleGatesWait?.() ? earlierCallsOfMessage(ctx, signal, everyCall) : undefined;
+			if (earlier) await earlier;
 			const params = isRecord(rawParams) ? rawParams : {};
 			const args = stripHarnessIntent(params, descriptor.parameters);
 			const origin = nestedCallOrigin(ctx, toolCallId);

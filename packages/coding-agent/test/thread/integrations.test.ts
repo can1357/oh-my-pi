@@ -27,6 +27,7 @@ import {
 } from "../../src/thread/services/integrations";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { findRemoteSession } from "../../src/thread/session-directory";
+import { nestedCallOrigin } from "../../src/tools/context";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -229,6 +230,24 @@ describe("integrations thread service", () => {
 		const aborted = await probe.customCall(view, registry, { hang: true }, true);
 		expect(aborted.errorName).toBe("AbortError");
 		expect(aborted.abortsSeen).toBe(1);
+	}, 20_000);
+
+	it("lets a call a main-defined tool makes wait for the calls before the tool's own in the worker", async () => {
+		let waited: unknown;
+		const tool: CustomTool = {
+			name: "kernel_tool",
+			label: "kernel_tool",
+			description: "Kernel-defined tool living on main.",
+			parameters: { type: "object", properties: {} },
+			async execute(toolCallId, _params, _onUpdate, ctx) {
+				waited = await nestedCallOrigin(ctx, toolCallId)
+					.earlierSettled?.(() => true)
+					?.catch(String);
+				return { content: [{ type: "text", text: "done" }], details: undefined };
+			},
+		};
+		await probe.customCall(toWorkerCustomTool(tool), registry, {});
+		expect(waited ?? "did not wait").toContain("the worker's run ended");
 	}, 20_000);
 
 	it("makes bridged executor options and local-protocol getters synchronous in the worker", async () => {

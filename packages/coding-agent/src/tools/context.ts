@@ -31,23 +31,24 @@ export interface ToolCallOrigin {
 	earlierSettled?: ToolCallContext["earlierSettled"];
 }
 
+/** The parts of a tool context that place its call in the model's message. */
+export type MessagePlace = Pick<AgentToolContext, "origin" | "toolCall" | "cursorToolCall" | "earlierSettled">;
+
 /**
  * How a call running under `context` waits for the earlier calls of the model's message: by its own place in the
- * batch, its place among a Cursor run's calls, or that of the model's call it runs for.
+ * batch, its place among a Cursor run's calls, that of the model's call it runs for, or as a custom tool was told.
  */
-export function messageEarlierSettled(
-	context: Pick<AgentToolContext, "origin" | "toolCall" | "cursorToolCall"> | undefined,
-): ToolCallContext["earlierSettled"] {
+export function messageEarlierSettled(context: MessagePlace | undefined): ToolCallContext["earlierSettled"] {
 	return (
-		context?.toolCall?.earlierSettled ?? context?.cursorToolCall?.earlierSettled ?? context?.origin?.earlierSettled
+		context?.toolCall?.earlierSettled ??
+		context?.cursorToolCall?.earlierSettled ??
+		context?.origin?.earlierSettled ??
+		context?.earlierSettled
 	);
 }
 
 /** The origin of the calls that `toolCallId`, itself running under `context`, makes. */
-export function nestedCallOrigin(
-	context: Pick<AgentToolContext, "origin" | "toolCall" | "cursorToolCall"> | undefined,
-	toolCallId: string,
-): ToolCallOrigin {
+export function nestedCallOrigin(context: MessagePlace | undefined, toolCallId: string): ToolCallOrigin {
 	const origin = context?.origin;
 	return {
 		batchId: origin?.batchId ?? context?.toolCall?.batchId ?? toolCallId,

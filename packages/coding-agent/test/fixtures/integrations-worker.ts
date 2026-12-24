@@ -121,6 +121,7 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 		hasQueuedMessages: () => true,
 		abort: onAbort,
 		localProtocolOptions: { getArtifactsDir: () => "/tmp/worker-artifacts", getSessionId: () => "worker-session" },
+		earlierSettled: () => Promise.reject(new Error("the worker's run ended")),
 	};
 }
 

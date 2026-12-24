@@ -267,6 +267,8 @@ export interface ToolSession {
 	 * only from the top-level session's process-global snapshot.
 	 */
 	activeRules?: readonly Rule[];
+	/** Whether a rule gate may hold a call a tool makes until the earlier calls of the model's message finished. */
+	ruleGatesWait?: () => boolean;
 	/**
 	 * Pre-discovered extension source paths. Forwarded to subagents so they
 	 * skip the FS scan but still re-bind extensions to their own session-scoped

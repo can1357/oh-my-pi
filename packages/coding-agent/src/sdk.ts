@@ -1568,6 +1568,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
 		origin: ctx.toolContext?.origin,
+		earlierSettled: ctx.toolContext?.earlierSettled,
 	};
 }
 
@@ -3108,6 +3109,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			skillRediscoveryHost: () => session.skillRediscoveryHost(),
 			rules: allRules,
 			activeRules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+			ruleGatesWait: () => ttsrManager.gatesWait(),
 			eventBus,
 			subagentEventBus,
 			outputSchema: options.outputSchema,

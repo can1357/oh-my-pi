@@ -16,7 +16,7 @@ import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { disposeAllVmContexts, disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
@@ -24,7 +24,9 @@ import {
 	type ToolCallGuard,
 	type ToolGuardCall,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import type { RegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { ExtensionToolWrapper, wrapRegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -32,6 +34,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { DeleteArgsSchema, PiBashExecArgsSchema, ShellArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create as createMessage } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Process } from "@oh-my-pi/pi-natives";
+import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -535,6 +538,84 @@ describe("TTSR gate command probes", () => {
 				expect(ran).toBe(false);
 			},
 		);
+	});
+
+	describe("on a call a kernel-defined tool makes", () => {
+		const owner = "probe-kernel-tools";
+
+		afterEach(() => disposeVmContextsByOwner(owner));
+
+		/** The kernel tool `push`, which runs `git push` through `bash`, as a subagent of the kernel's session gets it. */
+		async function kernelTool(rules: Rule[]) {
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo", "eval.tools.enabled": true });
+			const { coordinator, manager } = probeSetup(rules, settings);
+			const runner = new ExtensionRunner(
+				[],
+				new ExtensionRuntime(),
+				dir,
+				SessionManager.inMemory(dir),
+				{} as ModelRegistry,
+			);
+			runner.setToolGuard({ check: async (call, signal) => (await coordinator.gateToolCall(call, signal)).refusal });
+			const push = vi.fn(async () => ({ content: [{ type: "text" as const, text: "pushed" }] }));
+			const pushing = { ...bash, parameters: { type: "object", properties: {} }, execute: push };
+			const wrapped = new ExtensionToolWrapper(pushing as unknown as AgentTool, runner) as AgentTool;
+			const context = { settings, autoApprove: true } as AgentToolContext;
+			const session = toolSession(dir, {
+				settings,
+				getEvalSessionId: () => owner,
+				getEvalKernelOwnerId: () => owner,
+				getToolForEvalBridge: () => wrapped,
+				getToolContext: () => context,
+				ruleGatesWait: () => manager.gatesWait(),
+			});
+			const code = 'tool(async function push() { return (await tool.bash({ command: "git push" })).text; });';
+			await new EvalTool(session).execute("define", { language: "js", code });
+			const [tool] = createEvalCustomTools(session, await describeEvalTools(session, ["push"]));
+			const registered = { definition: customToolToDefinition(tool!), extensionPath: "<sdk>" } as RegisteredTool;
+			const handlers = new CursorExecHandlers({
+				cwd: dir,
+				tools: new Map([["push", wrapRegisteredTool(registered, runner)]]),
+				getToolContext: () => context,
+			});
+			const call = {
+				name: "push",
+				providerIdentifier: "pi-agent",
+				toolName: "push",
+				toolCallId: "push-1",
+				args: {},
+				rawArgs: {},
+			};
+			return {
+				push,
+				run: (earlierSettled: () => Promise<void> | undefined) => handlers.mcp(call, { earlierSettled }),
+			};
+		}
+
+		it("[probe-21] probes it on what the calls before the tool's own in a Cursor run leave", async () => {
+			const { push, run } = await kernelTool([
+				probeRule("no-secrets", "[ ! -e config.env ]", { condition: ["git push"] }),
+			]);
+			const result = await run(async () => fs.writeFileSync(path.join(dir, "config.env"), "secret"));
+
+			expect(JSON.stringify(result)).toContain("no-secrets guidance");
+			expect(push).not.toHaveBeenCalled();
+		});
+
+		// Its calls would otherwise wait in the kernel, holding what an earlier call of the tool needs to finish.
+		it("[probe-22] starts the tool after the calls before it only when a gate on its calls could wait for them", async () => {
+			const waits = async (rules: Rule[]) => {
+				const { push, run } = await kernelTool(rules);
+				const earlierSettled = vi.fn(async () => {});
+				await run(earlierSettled);
+				expect(push).toHaveBeenCalledTimes(1);
+				return earlierSettled.mock.calls.length;
+			};
+			expect(await waits([probeRule("other", "exit 1", { condition: ["never"] })])).toBe(1);
+			const asked = (scope: string) => judgedRule("asked", { gate: "before", question: DELETES, scope: [scope] });
+			expect(await waits([asked("tool:write")])).toBe(1);
+			expect(await waits([asked("tool:read")])).toBe(0);
+		});
 	});
 
 	it("[probe-14] starts a probe's timeout only once the earlier calls have finished", async () => {

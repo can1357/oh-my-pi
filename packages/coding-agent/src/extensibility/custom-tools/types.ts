@@ -14,6 +14,7 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApproval,
 	ToolApprovalDecision,
+	ToolCallContext,
 	ToolLoadMode,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
@@ -114,6 +115,11 @@ export interface CustomToolContext {
 	toolCall?: AgentToolContext["toolCall"];
 	/** The calls the calling tool call runs under, when the model did not send it itself. */
 	origin?: AgentToolContext["origin"];
+	/**
+	 * Waits for the calls of the model's message before the one this call runs for, for a check of a call the tool
+	 * makes. Where the filter cannot be applied (a Cursor run, another thread), it waits for all of them.
+	 */
+	earlierSettled?: ToolCallContext["earlierSettled"];
 }
 
 /** Session event passed to onSession callback */

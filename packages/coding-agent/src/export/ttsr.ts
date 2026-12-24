@@ -1135,6 +1135,17 @@ export class TtsrManager {
 		return this.#hasGateFor(names, rule => rule.command !== undefined);
 	}
 
+	/**
+	 * Whether a gate may hold a call until the earlier calls of its message finished: a `command` rule does that to
+	 * any call it covers, every gate to a call that finds the files it writes on disk (`edit`, `write`).
+	 */
+	gatesWait(): boolean {
+		if (this.gatesTool(["edit", "apply_patch", "write"])) return true;
+		if (!this.hasGateRules()) return false;
+		for (const { command } of this.#rules.values()) if (command !== undefined) return true;
+		return false;
+	}
+
 	#hasGateFor(names: readonly string[], matches: (rule: Rule) => boolean): boolean {
 		if (!this.hasGateRules()) return false;
 		for (const { rule, gate, scope } of this.#rules.values()) {

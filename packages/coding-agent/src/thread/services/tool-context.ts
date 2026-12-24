@@ -16,6 +16,7 @@
  * - `abort()` aborts the sender's run (fire-and-forget).
  * - `settings`: a worker sends the nearest main-backed mirror of its settings (child-local overlay
  *   values are not visible to main-side tool code); main sends its instance, which the worker mirrors.
+ * - `earlierSettled` runs on the sender and waits for every earlier call: its filter cannot cross.
  * - `modelRegistry`, `model`, `localProtocolOptions`, `autoApprove` cross as values/proxies.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -28,6 +29,8 @@ import type { ArtifactManagerApi } from "../../session/artifacts";
 import type { BlobPutOptions, BlobPutResult } from "../../session/blob-store";
 import type { SessionEntry, SessionHeader, SessionTreeNode, UsageStatistics } from "../../session/session-entries";
 import type { ReadonlySessionManager } from "../../session/session-manager";
+import { messageEarlierSettled } from "../../tools/context";
+import { everyCall } from "../../tools/earlier-calls";
 import { isMainThread } from "../identity";
 import type { RpcCodec } from "../rpc";
 
@@ -63,6 +66,7 @@ export interface WireToolContext {
 	readonly settings: Settings | undefined;
 	readonly localProtocolOptions: LocalProtocolOptions | undefined;
 	readonly autoApprove: boolean | undefined;
+	readonly earlierSettled: (() => Promise<void> | undefined) | undefined;
 }
 
 /** Thrown by {@link ToolContextSessionView} operations that would need a synchronous cross-thread read. */
@@ -216,6 +220,7 @@ function sendableSettings(settings: Settings | undefined): Settings | undefined 
 
 function encodeToolContext(ctx: CustomToolContext): WireToolContext {
 	const abort = ctx.abort;
+	const earlierSettled = messageEarlierSettled(ctx);
 	return {
 		session: wireSessionView(ctx.sessionManager),
 		modelRegistry: ctx.modelRegistry,
@@ -226,6 +231,7 @@ function encodeToolContext(ctx: CustomToolContext): WireToolContext {
 		settings: sendableSettings(ctx.settings),
 		localProtocolOptions: ctx.localProtocolOptions,
 		autoApprove: ctx.autoApprove,
+		earlierSettled: earlierSettled && (() => earlierSettled(everyCall)),
 	};
 }
 
@@ -241,7 +247,7 @@ function isWireToolContext(value: unknown): value is WireToolContext {
 
 function decodeToolContext(data: unknown): CustomToolContext {
 	if (!isWireToolContext(data)) throw new Error("custom-tool-context: malformed wire value");
-	const { idle, queued, abort } = data;
+	const { idle, queued, abort, earlierSettled } = data;
 	const settings = data.settings instanceof Settings ? data.settings : undefined;
 	return {
 		sessionManager: new ToolContextSessionView(data.session),
@@ -258,6 +264,7 @@ function decodeToolContext(data: unknown): CustomToolContext {
 		settings,
 		localProtocolOptions: data.localProtocolOptions,
 		autoApprove: data.autoApprove,
+		earlierSettled: earlierSettled && (() => earlierSettled()),
 	};
 }
 
