@@ -5,6 +5,7 @@
 ### Added
 
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+
 ### Changed
 
 - Local quota refreshes skip endpoint lookups for providers with no candidate credentials ([#23965](https://github.com/can1357/oh-my-pi/pull/23965) by [@DragonFSKY](https://github.com/DragonFSKY)).

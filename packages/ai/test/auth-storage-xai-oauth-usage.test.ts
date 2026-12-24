@@ -71,6 +71,20 @@ describe("xAI OAuth usage", () => {
 			expected: [{ type: "oauth", accessToken: "env-bearer" }],
 		},
 		{ label: "shared API key is not a SuperGrok bearer", env: undefined, credentials: [], expected: [] },
+		{
+			label: "stored OAuth is used without an environment bearer",
+			env: undefined,
+			credentials: [stored],
+			expected: [
+				{ type: "oauth", accessToken: "stored-bearer", refreshToken: "stored-refresh", expiresAt: stored.expires },
+			],
+		},
+		{
+			label: "stored paid API key is ignored without an environment bearer",
+			env: undefined,
+			credentials: [{ type: "api_key", key: "stored-key" }],
+			expected: [],
+		},
 	] satisfies {
 		label: string;
 		env: string | undefined;
