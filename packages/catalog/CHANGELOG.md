@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.14] - 2026-12-24
+
 ### Changed
 
 - Changed the default OpenAI API model from GPT-5.5 to GPT-6.1 Sol. With both an OpenAI API key and a ChatGPT sign-in, omp now starts on the ChatGPT subscription instead of the paid API.
