@@ -5,8 +5,7 @@ import * as path from "node:path";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { RpcDictationBridge } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
-import type { RpcDictationFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { RpcDictationBridge, type RpcDictationOutput } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as asr from "@oh-my-pi/pi-coding-agent/stt/asr-client";
@@ -30,7 +29,7 @@ const GW_BODY = {
 
 interface DiscoveryHarness {
 	bridge: RpcDictationBridge;
-	frames: RpcDictationFrame[];
+	frames: RpcDictationOutput[];
 	releaseDiscovery: () => void;
 	discoveryStarted: Promise<void>;
 	fetchCalls: () => number;
@@ -47,6 +46,8 @@ interface DiscoveryHarness {
 async function discoveryHarness(
 	options: {
 		settleFirst?: boolean;
+		/** The first pass settles without the gateway model; the held pass is a later one. */
+		laterPass?: boolean;
 		/** SDK-hosted: the embedder supplied the registry and manages discovery itself, so no background pass ever starts. */
 		startRefresh?: boolean;
 		dictationRole?: string;
@@ -93,13 +94,18 @@ async function discoveryHarness(
 		cacheDbPath: path.join(dir, "models.db"),
 		fetch: fetchImpl,
 	});
+	if (options.laterPass) {
+		// An offline first pass settles without reaching the gateway.
+		registry.refreshInBackground("offline");
+		await registry.awaitBackgroundRefresh();
+	}
 	if (options.startRefresh !== false) registry.refreshInBackground("online");
 	if (options.startRefresh !== false) await started.promise;
 	if (options.settleFirst) {
 		gate.resolve();
 		await registry.awaitInitialBackgroundRefresh();
 	}
-	const frames: RpcDictationFrame[] = [];
+	const frames: RpcDictationOutput[] = [];
 	const session = { settings, modelRegistry: registry, sessionId: "session-1" } as unknown as AgentSession;
 	const controller = new STTController(async () => ({ stop: vi.fn() }), {
 		settings,
@@ -127,6 +133,9 @@ async function discoveryHarness(
 		},
 	};
 }
+
+/** A local stream that answers at once, so a wrong fallback fails an assertion instead of hanging. */
+const LOCAL_STREAM: asr.SttStreamHandle = { pushAudio: () => {}, cancel: () => {}, stop: async () => "local" };
 
 /** Boundaries that must stay unused when the gateway model wins. */
 function spyLocalFallback() {
@@ -165,6 +174,40 @@ describe("rpc dictation discovery wait", () => {
 		expect(isCached).not.toHaveBeenCalled();
 		expect(download).not.toHaveBeenCalled();
 		expect(h.frames.at(-1)).toEqual({ type: "dictation_end", captureId: "gw", text: "gateway transcript" });
+	});
+
+	test("waits for a later discovery pass that adds the configured model", async () => {
+		await using h = await discoveryHarness({ laterPass: true });
+		const { startStream } = spyLocalFallback();
+		startStream.mockReturnValue(LOCAL_STREAM);
+		const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			text: "gateway transcript",
+			usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
+		});
+		const started = h.bridge.start("later");
+		await Promise.resolve();
+		await Promise.resolve();
+		h.releaseDiscovery();
+		await started;
+		expect(await h.bridge.stop()).toEqual({ text: "gateway transcript" });
+		const model = transcribe.mock.calls[0]?.[0];
+		expect(`${model?.provider}/${model?.id}`).toBe("gw/whisper-gw");
+		expect(startStream).not.toHaveBeenCalled();
+		// No fallback advisory: the only frames are the capture's own progress and end.
+		expect(JSON.stringify(h.frames)).not.toContain("not found");
+	});
+
+	test("dictation stop during a later discovery pass cancels the pending start without releasing it", async () => {
+		await using h = await discoveryHarness({ laterPass: true });
+		spyLocalFallback().startStream.mockReturnValue(LOCAL_STREAM);
+		const rejected = h.bridge.start("cancelled-later").catch((error: unknown) => error);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(await h.bridge.stop()).toEqual({ text: "" });
+		expect(await rejected).toHaveProperty("message", expect.stringContaining("cancelled"));
+		expect(h.frames.at(-1)).toEqual({ type: "dictation_end", captureId: "cancelled-later", text: "" });
+		expect(h.isBackgroundRefreshPending()).toBe(true);
 	});
 
 	test("dictation stop during the discovery wait cancels the pending start promptly without releasing discovery", async () => {
@@ -240,8 +283,8 @@ describe("rpc dictation discovery wait", () => {
 	});
 
 	test("does not wait indefinitely when no background discovery ever starts for a supplied registry", async () => {
-		// SDK-hosted: no `refreshInBackground` pass runs, so `awaitInitialBackgroundRefresh`
-		// would stay pending forever; the stale qualified selector must fall back at once.
+		// SDK-hosted: no `refreshInBackground` pass runs, so there is nothing to wait for;
+		// the stale qualified selector must fall back at once.
 		await using h = await discoveryHarness({ startRefresh: false, dictationRole: "local/not-in-the-catalog" });
 		const { isCached, download, startStream } = spyLocalFallback();
 		let stream: asr.SttStreamOptions | undefined;
