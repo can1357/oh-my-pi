@@ -10,6 +10,7 @@ import {
 	contentTypeForPath,
 	ensureCreatableWithinRoot,
 	ensureWithinRoot,
+	relativePathName,
 	resolveCanonicalMissingPath,
 	validateRelativePath,
 } from "./filesystem-resource";
@@ -520,7 +521,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	}
 
 	openedNames(url: InternalUrl): string[] {
-		return [`local://${path.posix.normalize(extractRelativePath(url))}`];
+		return [`local://${relativePathName(extractRelativePath(url))}`];
 	}
 
 	async locate(url: InternalUrl, context?: ResolveContext, options?: LocateOptions): Promise<string | null> {

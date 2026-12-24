@@ -55,6 +55,9 @@ export class ConflictProtocolHandler implements ProtocolHandler {
 		},
 	};
 
+	/** The file is a local one: `write.rewrites` and `write.changes` name it. */
+	readonly openedNames = null;
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const region = await readConflictUri(callerSession(context), url.rawHref ?? url.href);
 		return {

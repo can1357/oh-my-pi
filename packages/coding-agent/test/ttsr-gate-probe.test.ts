@@ -28,6 +28,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { DeleteArgsSchema, PiBashExecArgsSchema, ShellArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create as createMessage } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Process } from "@oh-my-pi/pi-natives";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { toolSession } from "./helpers/ucodingagen7";
@@ -530,4 +531,27 @@ describe("TTSR gate command probes", () => {
 			covered: true,
 		});
 	});
+
+	it.skipIf(process.platform === "win32").each([
+		["src/a.ts", true],
+		["notes.md", false],
+	])(
+		"[probe-18] probes a read once the call making its link to %s ends after the timeout: %s",
+		async (file, refused) => {
+			fs.mkdirSync(path.join(dir, "src"));
+			fs.writeFileSync(path.join(dir, file), "text\n");
+			const settings = Settings.isolated({ "ttsr.gateTimeoutMs": 200 });
+			const rule = probeRule("no-src", "exit 1", { condition: ["link"], scope: ["tool:read"], globs: ["src/*.ts"] });
+			const { coordinator } = probeSetup([rule], settings);
+			let linked: Promise<void> | undefined;
+			const earlier = () =>
+				(linked ??= Bun.sleep(400).then(() => fs.symlinkSync(path.join(dir, file), path.join(dir, "link.txt"))));
+			const tool = new ReadTool(toolSession(dir, { settings })) as unknown as AgentTool;
+
+			const args = { path: "link.txt" };
+			const { refusal } = await coordinator.gateToolCall({ tool, args, toolCallId: "call-1", earlier });
+
+			expect(refusal !== undefined).toBe(refused);
+		},
+	);
 });

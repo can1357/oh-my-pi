@@ -3543,6 +3543,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			schedulePostPromptTask: (task, options) => this.#schedulePostPromptTask(task, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			promptGeneration: () => this.#promptGeneration,
+			urlContext: () => ({
+				cwd: this.sessionManager.getCwd(),
+				settings: this.settings,
+				skills: this.skills,
+				agentRegistry: this.#agentRegistry,
+			}),
 			ruleJudge: () => this.ruleJudge(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,

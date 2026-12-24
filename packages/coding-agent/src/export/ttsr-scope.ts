@@ -9,6 +9,22 @@ import type { Rule } from "../capability/rule";
 export interface TtsrToolScope {
 	toolName?: string;
 	pathGlob?: Bun.Glob;
+	/** The text of `pathGlob`. */
+	pathPattern?: string;
+}
+
+/** Names of a call's file that are not known yet: all start with `prefix`, and `load` answers undefined when it cannot find them. */
+export interface NameLookup {
+	prefix: string;
+	load(): Promise<string[] | undefined>;
+}
+
+/** Whether the glob `pattern` could match a name one of `lookups` may find. One without `/` also matches base names. */
+export function mayMatchNames(pattern: string, lookups: readonly NameLookup[]): boolean {
+	const literal = /^[^*?[\]{}!\\]*/.exec(pattern.trim())?.[0] ?? "";
+	return lookups.some(
+		({ prefix }) => !pattern.includes("/") || literal.startsWith(prefix) || prefix.startsWith(literal),
+	);
 }
 
 /** Normalizes Windows separators so rule globs match on every platform. */
@@ -59,5 +75,5 @@ export function parseToolScopeToken(token: string): TtsrToolScope | undefined {
 	const hasToolPrefix = groups?.prefix !== undefined;
 	const toolName = (groups?.tool ?? (hasToolPrefix ? undefined : groups?.bare))?.trim().toLowerCase();
 	const pathPattern = groups?.path?.trim();
-	return pathPattern ? { toolName, pathGlob: new Bun.Glob(pathPattern) } : { toolName };
+	return pathPattern ? { toolName, pathGlob: new Bun.Glob(pathPattern), pathPattern } : { toolName };
 }

@@ -18,23 +18,28 @@ import type {
 	UrlCompletion,
 } from "./types";
 
-/** Rule addressed by `url` among the caller's rules; undefined when none has that name. Throws on a nameless URL. */
-function lookupRule(url: InternalUrl, context?: ResolveContext): { rule: Rule | undefined; rules: readonly Rule[] } {
-	const rules = context?.rules ?? getActiveRules();
+/** The name of the rule `url` addresses; its path names nothing. Throws on a nameless URL. */
+function urlRuleName(url: InternalUrl): string {
 	const ruleName = url.rawHost || url.hostname;
 	if (!ruleName) {
 		throw new Error("rule:// URL requires a rule name: rule://<name>");
 	}
+	return ruleName;
+}
+
+/** Rule addressed by `url` among the caller's rules; undefined when none has that name. Throws on a nameless URL. */
+function lookupRule(url: InternalUrl, context?: ResolveContext): { rule: Rule | undefined; rules: readonly Rule[] } {
+	const rules = context?.rules ?? getActiveRules();
+	const ruleName = urlRuleName(url);
 	return { rule: rules.find(r => r.name === ruleName), rules };
 }
 
 function findRule(url: InternalUrl, context?: ResolveContext): Rule {
 	const { rule, rules } = lookupRule(url, context);
 	if (!rule) {
-		const ruleName = url.rawHost || url.hostname;
 		const available = rules.map(r => r.name);
 		const availableStr = available.length > 0 ? available.join(", ") : "none";
-		throw new Error(`Unknown rule: ${ruleName}\nAvailable: ${availableStr}`);
+		throw new Error(`Unknown rule: ${urlRuleName(url)}\nAvailable: ${availableStr}`);
 	}
 	return rule;
 }
@@ -64,6 +69,10 @@ export class RuleProtocolHandler implements ProtocolHandler {
 			sourcePath: rule.path,
 			notes: [],
 		};
+	}
+
+	openedNames(url: InternalUrl): string[] {
+		return [`rule://${urlRuleName(url)}`];
 	}
 
 	/** Rule source file (with frontmatter); null for unknown rules and rules with no file on disk. */

@@ -379,6 +379,18 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			.trim();
 	}
 
+	/** A URL with a JSON path also has the name of the whole output it is read from. */
+	openedNames(url: InternalUrl, context?: ResolveContext): string[] {
+		const pid = crossInstanceEnabled(context) ? pidTarget(url) : undefined;
+		const id = pid
+			? pid.local
+				? (pid.address.id ?? MAIN_AGENT_ID)
+				: formatPeerAddress(pid.address)
+			: url.rawHost || url.hostname;
+		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
+		return Array.from(new Set([`agent://${[id, ...segments].join("/")}`, `agent://${id}`]));
+	}
+
 	/**
 	 * The `<id>.md` output file. JSON-path URLs (`/<json-path>`) render a value
 	 * rather than the file, so they locate to null, as do missing ids. So does an

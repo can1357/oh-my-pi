@@ -68,6 +68,16 @@ export function findsTargets(tool: unknown): tool is TargetFindingTool {
 	return typeof (tool as Partial<TargetFindingTool> | undefined)?.findTargets === "function";
 }
 
+/** A tool that says which earlier calls it waits for, so that a guard judging its call waits for the same ones. */
+export interface WaitingTool {
+	/** The earlier calls a call with `args` waits for; undefined when it waits for none. */
+	waitsFor(args: unknown): ((call: EarlierToolCall) => boolean) | undefined;
+}
+
+export function waitsForCalls(tool: unknown): tool is WaitingTool {
+	return typeof (tool as Partial<WaitingTool> | undefined)?.waitsFor === "function";
+}
+
 /**
  * Refuses a write of `absolutePath` unless a guard judged the call on the file that path leads to now, as
  * `destination` finds it. Without `judged` no guard did, and the call may write any file.

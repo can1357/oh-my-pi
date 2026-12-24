@@ -11,6 +11,7 @@ import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
 import { InternalUrlRouter } from "../internal-urls";
+import type { ResolveContext } from "../internal-urls/types";
 import type { FoundTarget } from "../tools/earlier-calls";
 import { resolveToCwd } from "../tools/path-utils";
 
@@ -18,12 +19,15 @@ import { resolveToCwd } from "../tools/path-utils";
 export type TtsrTool = Pick<
 	AgentTool,
 	"name" | "customWireName" | "matcherPaths" | "matcherDigest" | "matcherEntries" | "matcherSections"
->;
+> & {
+	/** Every path the call could open, for gates only: it looks at the disk. */
+	openedPaths?(args: unknown): readonly string[] | undefined;
+};
 
 type MatcherEntries = readonly { path: string; digest: string }[];
 
 /** Hooks {@link TtsrToolInspector} calls on a tool; a throw from one is isolated, see {@link TtsrToolInspector}. */
-export type TtsrMatcherHook = "matcherPaths" | "matcherDigest" | "matcherEntries" | "matcherSections";
+export type TtsrMatcherHook = "openedPaths" | "matcherPaths" | "matcherDigest" | "matcherEntries" | "matcherSections";
 
 /** Told once per tool and hook that threw, with what it threw. */
 export type TtsrHookErrorHandler = (toolName: string, hook: TtsrMatcherHook, error: unknown) => void;
@@ -38,6 +42,7 @@ export interface GateOutput {
 
 /** What each matcher hook answers. */
 interface MatcherHookResults {
+	openedPaths: readonly string[] | undefined;
 	matcherPaths: readonly string[] | undefined;
 	matcherDigest: string | undefined;
 	matcherEntries: MatcherEntries | undefined;
@@ -109,7 +114,9 @@ export class TtsrToolInspector {
 	readonly #tools: () => readonly TtsrTool[];
 	readonly #cwd: () => string;
 	readonly #onHookError: TtsrHookErrorHandler | undefined;
-	readonly #reportedHookErrors = new Set<string>();
+	#reportedHookErrors = new Set<string>();
+	/** Set on an inspector for a gate, which also matches a call by the files it opens. */
+	#gate: { context: ResolveContext | undefined } | undefined;
 	/**
 	 * Streaming providers re-parse a call's arguments only as its JSON grows, so one
 	 * arguments object spans many deltas; hooks are pure in their arguments, so
@@ -123,6 +130,17 @@ export class TtsrToolInspector {
 		this.#tools = tools;
 		this.#cwd = cwd;
 		this.#onHookError = onHookError;
+	}
+
+	/**
+	 * An inspector for one gated call, with nothing cached. Its contexts name the files the call opens, as the tools
+	 * and URL handlers resolve them with `context`; other rules match a call by its paths as written.
+	 */
+	forGate(context: ResolveContext | undefined): TtsrToolInspector {
+		const inspector = new TtsrToolInspector(this.#tools, this.#cwd, this.#onHookError);
+		inspector.#reportedHookErrors = this.#reportedHookErrors;
+		inspector.#gate = { context };
+		return inspector;
 	}
 
 	/** Match context for a (possibly still streaming) tool call. */
@@ -178,7 +196,7 @@ export class TtsrToolInspector {
 			context = {
 				...base,
 				filePaths: filePaths.length > 0 ? filePaths : [filePath],
-				languagePaths: this.#openedNames(filePath),
+				languagePaths: this.#gate && this.#openedNames(filePath),
 				streamKey: base.streamKey ? `${base.streamKey}#${filePath}` : undefined,
 			};
 			cache.byPath.set(filePath, context);
@@ -393,10 +411,11 @@ export class TtsrToolInspector {
 			if (filePaths.size === 0) return undefined;
 			return {
 				filePaths: Array.from(filePaths),
-				languagePaths: named.flatMap(filePath => this.#openedNames(filePath)),
+				languagePaths: this.#gate && named.flatMap(filePath => this.#openedNames(filePath)),
 			};
 		};
-		return paths(this.#callHook(tool, "matcherPaths", args)) ?? paths(this.#pathsFromArgs(args)) ?? {};
+		const opened = this.#gate && paths(this.#callHook(tool, "openedPaths", args));
+		return opened ?? paths(this.#callHook(tool, "matcherPaths", args)) ?? paths(this.#pathsFromArgs(args)) ?? {};
 	}
 
 	#pathsFromArgs(args: unknown): string[] {
@@ -416,7 +435,7 @@ export class TtsrToolInspector {
 		return rawPaths;
 	}
 
-	/** The names globs match `rawPath` by: as the call spells it, and as the file its tool opens. */
+	/** The names globs match `rawPath` by: as the call spells it, and as the file it names, for a gate the one its tool opens. */
 	#normalizePathCandidates(rawPath: string): string[] {
 		const spelled = rawPath.trim().replaceAll("\\", "/");
 		if (spelled.length === 0) return [];
@@ -431,7 +450,7 @@ export class TtsrToolInspector {
 	 * which the spelling can hide. A gate also learns where the tool found a local file, see {@link withTargets}.
 	 */
 	#openedNames(rawPath: string): string[] {
-		const urls = InternalUrlRouter.instance().openedNames(rawPath);
+		const urls = this.#gate && InternalUrlRouter.instance().openedNames(rawPath, this.#gate.context);
 		if (urls) return urls;
 		const trimmed = rawPath.trim();
 		if (trimmed.length === 0) return [];
@@ -439,7 +458,9 @@ export class TtsrToolInspector {
 		let absolutePath: string;
 		try {
 			// `file://` and `~` expanded, so globs see the path that is written.
-			absolutePath = path.normalize(resolveToCwd(trimmed, cwd));
+			absolutePath = path.normalize(
+				this.#gate ? resolveToCwd(trimmed, cwd) : path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed),
+			);
 		} catch {
 			// A path that only holds an internal URL (`file:///a/local://b`) names no file.
 			return [];

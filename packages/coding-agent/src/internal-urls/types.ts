@@ -498,12 +498,19 @@ export interface ProtocolHandler {
 	 */
 	write?(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult | void>;
 	/**
-	 * The file a write or edit of `url` opens, as rules name it: parsed as {@link write} or {@link locate} parses it,
-	 * with every spelling that always names the same file (percent-encoding, `//`, `/./`) reduced to one. More than one
-	 * name when the host's letter case differs. Throws where the handler would refuse the URL. Absent on schemes that
-	 * open no file of their own.
+	 * The file `url` opens, as rules name it: parsed by the function {@link locate}, {@link resolve} or {@link write}
+	 * parses it with, every spelling of one file (percent-encoding, `//`, `/./`, a default file left out) reduced to
+	 * the same names. `context` holds what the names depend on (skills, agents, settings), when the caller has it.
+	 * Throws where the handler would refuse the URL. `null` states that the scheme opens no file of its own; a handler
+	 * with {@link locate}, {@link write} or {@link edit} must say one or the other: the router refuses a
+	 * built-in one that does not, and matches the URLs of any other as they are written.
 	 */
-	openedNames?(url: InternalUrl): string[];
+	openedNames?: ((url: InternalUrl, context?: ResolveContext) => string[]) | null;
+	/**
+	 * Further names of the file `url` opens that take a lookup, such as those of other roots holding it; undefined when
+	 * the lookup fails. Only a `gate: before` rule that names the scheme asks for them.
+	 */
+	otherNames?(url: InternalUrl, context?: ResolveContext): Promise<string[] | undefined>;
 	/** Mirror-edit hooks: present exactly when `spec.write.edits` is set (the router enforces this at registration). */
 	readonly edit?: RemoteEditHooks;
 	/**
