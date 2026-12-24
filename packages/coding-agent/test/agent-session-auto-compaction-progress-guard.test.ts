@@ -691,6 +691,80 @@ describe("AgentSession auto-compaction progress guard", () => {
 		});
 	});
 
+	it.each([
+		{ order: "shake alone", methods: ["shake"] as const, compacts: false, message: "newest" },
+		{ order: "shake and a summary", methods: ["shake", "soft"] as const, compacts: true, message: "newest" },
+		{ order: "shake and a summary", methods: ["shake", "soft"] as const, compacts: true, message: "only" },
+	])("recovers with $order when a paste in the $message message overflows the window", async testCase => {
+		const { methods, compacts, message } = testCase;
+		if (message === "only") {
+			await session.dispose();
+			sessionManager = SessionManager.inMemory();
+			session = createTestSession(sessionManager);
+		}
+		cfgCompactionMethodOrder.set(session.settings, [...methods]);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = compacts;
+		const { resume } = spyLoop();
+		const paste = `\`\`\`\n${"pasted log line\n".repeat(60_000)}\`\`\``;
+		if (message === "newest") {
+			sessionManager.appendMessage({ role: "user", content: "earlier request", timestamp: Date.now() });
+			sessionManager.appendMessage(
+				assistant({ content: [{ type: "text", text: "earlier answer" }], stopReason: "stop" }),
+			);
+		}
+		sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
+
+		await endTurn(overflow(), { compacts, persist: true });
+
+		expect(resume).toHaveBeenCalledTimes(1);
+		const kept = JSON.stringify(sessionManager.buildSessionContext().messages);
+		expect(kept).toContain("Find the error:");
+		expect(kept).not.toContain("pasted log line");
+	});
+
+	it.each([
+		{
+			ending: "a finished reply",
+			reply: () =>
+				assistant({ content: [{ type: "text", text: "Found it." }], stopReason: "stop", usage: usage(60_000) }),
+		},
+		{ ending: "a reply cut at its length", reply: () => lengthStop([], 60_000) },
+	])(
+		"keeps a fitting paste in the newest message when shake alone stays above a low threshold after $ending",
+		async ({ reply }) => {
+			cfgCompactionMethodOrder.set(session.settings, ["shake"]);
+			cfgCompactionThresholdTokens.set(session.settings, 20_000);
+			cfgContextPromotionEnabled.set(session.settings, false);
+			compactHookEnabled = false;
+			spyLoop();
+			const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
+			sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
+
+			await endTurn(reply(), { persist: true });
+
+			expect(JSON.stringify(sessionManager.buildSessionContext().messages)).toContain("pasted log line");
+		},
+	);
+
+	it("retries an overflow that shake alone brings back inside the window but not below a low threshold", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionThresholdTokens.set(session.settings, 5_000);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = false;
+		const { resume } = spyLoop();
+		const paste = `\`\`\`\n${"pasted log line\n".repeat(60_000)}\`\`\``;
+		const typed = "Please keep every one of these typed words. ".repeat(3_000);
+		sessionManager.appendMessage({ role: "user", content: `${typed}\n${paste}`, timestamp: Date.now() });
+
+		await endTurn(overflow(), { persist: true });
+
+		expect(resume).toHaveBeenCalledTimes(1);
+		const kept = JSON.stringify(sessionManager.buildSessionContext().messages);
+		expect(kept).toContain("Please keep every one of these typed words.");
+		expect(kept).not.toContain("pasted log line");
+	});
+
 	it("durably caps repeated empty length-stop recovery across restart (#10594)", async () => {
 		// An empty zero-token `length` turn with no handoff document re-entered
 		// shake-retry ~once/second and persisted hundreds of empty turns.

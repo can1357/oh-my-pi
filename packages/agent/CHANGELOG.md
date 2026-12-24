@@ -6,6 +6,10 @@
 
 - Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- Shake and Spotlight compaction keep everything the user typed, except large fenced or XML blocks in older messages. The newest message loses such a block only with the new `ShakeConfig.newestUserBlocks` option, which `RESCUE_SHAKE_CONFIG` turns on ([#24135](https://github.com/can1357/oh-my-pi/pull/24135) by [@brainage04](https://github.com/brainage04)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
