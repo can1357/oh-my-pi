@@ -14,8 +14,10 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sayHelp as commandHelp } from "../cli/command-help";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
+import { LocalModelMissingError } from "../downloads/missing-model";
 import { discoverAuthStorage } from "../sdk";
-import { TTS_LOCAL_VOICE_VALUES } from "../tts/models";
+import { missingTtsModel, ttsCheckpointReady } from "../tts/checkpoint";
+import { getTtsLocalModelSpec, TTS_LOCAL_VOICE_VALUES } from "../tts/models";
 import { SpeakableStream } from "../tts/speakable";
 import { StreamingAudioPlayer } from "../tts/streaming-player";
 import { shutdownTtsClient, ttsClient } from "../tts/tts-client";
@@ -71,6 +73,10 @@ export default class Say extends Command {
 				exitCode = 1;
 				return;
 			}
+
+			// Checked here: the client would report the model as well, next to this command's own error.
+			const spec = getTtsLocalModelSpec(model);
+			if (spec && !(await ttsCheckpointReady(spec))) throw new LocalModelMissingError(missingTtsModel(spec));
 
 			const stream = ttsClient.synthesizeStream(model, { voice, speed });
 			for (const segment of segments) stream.push(segment);

@@ -5,14 +5,20 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { logger, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { aiStage } from "../src/cli/git-tui/ai-stage";
 import { runPredictCompare } from "../src/cli/predict-cli";
+import Say from "../src/commands/say";
 import * as daemonClientModule from "../src/daemon/client";
+import { encodeFrame, FrameDecoder } from "../src/daemon/modules/speech-frames";
+import type { DaemonClient, DaemonTunnel, OpenResult } from "../src/daemon/protocol";
 import {
 	holdMissingLocalModels,
+	missingLocalModelMessage,
 	printMissingLocalModels,
 	reportMissingLocalModel,
 	resetMissingLocalModelsForTests,
 } from "../src/downloads/missing-model";
 import { tinyModelClient } from "../src/tiny/title-client";
+import { missingTtsModel } from "../src/tts/checkpoint";
+import { TTS_LOCAL_MODELS } from "../src/tts/models";
 import { Shell } from "../src/ui/shell/shell";
 import { isolatedCliEnv } from "./helpers/Ucodingagen29";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -62,6 +68,51 @@ it.each([{ flags: [] }, { flags: ["--json"] }])(
 	},
 	60_000,
 );
+
+it("prints the download command once when `omp say` lacks its voice model", async () => {
+	setAgentDir(path.join(dir, "agent"));
+	const model = TTS_LOCAL_MODELS[0];
+	// The speech worker's answer to a stream for a model that is not on disk.
+	let reply: (chunk: Uint8Array) => void = () => {};
+	const requests = new FrameDecoder();
+	const tunnel: Partial<DaemonTunnel> = {
+		start: onData => {
+			reply = onData;
+		},
+		send: data => {
+			requests.push(data as Uint8Array, ({ header }) => {
+				if (header.type !== "stream-start") return;
+				const error = missingLocalModelMessage(missingTtsModel(model));
+				reply(encodeFrame({ type: "error", id: header.id, error, missing: true }));
+			});
+			return true;
+		},
+		unref: () => {},
+		close: () => {},
+	};
+	const daemon: Partial<DaemonClient> = {
+		welcome: { caps: { speech: 2 } } as unknown as DaemonClient["welcome"],
+		open: async () => ({ unit: { id: "unit" }, lease: "lease" }) as OpenResult,
+		attach: async () => tunnel as DaemonTunnel,
+		release: async () => {},
+		onReconnect: () => () => {},
+	};
+	spyOn(daemonClientModule, "daemonClient").mockResolvedValue(daemon as DaemonClient);
+	const exit = spyOn(process, "exit").mockImplementation((() => {}) as typeof process.exit);
+	let stderr = "";
+	spyOn(process.stderr, "write").mockImplementation(chunk => {
+		stderr += String(chunk);
+		return true;
+	});
+	const stop = printMissingLocalModels();
+	try {
+		await new Say(["hello", "--model", model.key], { bin: "omp", version: "0", commands: new Map() }).run();
+	} finally {
+		stop();
+	}
+	expect(stderr.split("`omp setup speech`")).toHaveLength(2);
+	expect(exit).toHaveBeenCalledWith(1);
+});
 
 /** AI staging of one untracked file with `config` as the user's settings. */
 async function stageWith(config: string): Promise<unknown> {
