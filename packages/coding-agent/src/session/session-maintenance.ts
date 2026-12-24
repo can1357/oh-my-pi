@@ -7231,18 +7231,18 @@ export class SessionMaintenance {
 				if (this.#speculation === pendingSpec) {
 					armedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
 				}
-				// Awaiting a remote speculation that failed permanently populates
+				// Awaiting a speculation that failed permanently populates
 				// `#failedSpeculations`; advance to the next configured method
 				// instead of re-sending the same failing request.
 				const liveModelAfterWait = this.#model;
 				if (
 					!armedSpec &&
-					method === "remote" &&
 					liveModelAfterWait &&
-					this.#failedSpeculationMethods(liveModelAfterWait).has("remote") &&
+					this.#failedSpeculationMethods(liveModelAfterWait).has(method) &&
 					laterMethodUsable(methodIndex)
 				) {
-					logger.debug("In-flight remote speculation failed permanently; trying next preference", {
+					logger.debug("In-flight speculation failed permanently; trying next preference", {
+						method,
 						model: `${liveModelAfterWait.provider}/${liveModelAfterWait.id}`,
 						reason,
 					});
@@ -7253,7 +7253,7 @@ export class SessionMaintenance {
 							result: undefined,
 							aborted: false,
 							willRetry: false,
-							errorMessage: "Speculative remote compaction failed; trying the next preferred compaction method.",
+							errorMessage: `Speculative ${method} compaction failed; trying the next preferred compaction method.`,
 						},
 						options.detachPostCommit === true,
 					);

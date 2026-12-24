@@ -1080,6 +1080,34 @@ describe("async speculative compaction", () => {
 			expect(failing).toHaveBeenCalledTimes(2);
 		});
 
+		it.each([
+			["an unusable document", undefined, 1, "snapcompact"],
+			["a generation timeout", new HandoffTimeoutError(60), 1, "snapcompact"],
+			["a failure a retry can clear", new AIError.ProviderHttpError("Overloaded", 529), 2, "handoff"],
+		] as const)("settles an awaited handoff that ends in %s", async (_label, failure, requests, method) => {
+			const held = gate();
+			let call = 0;
+			generateHandoffDocument = vi.fn(async () => {
+				if (++call > 1) return `handoff plan ${call}`;
+				await held.hold();
+				if (failure) throw failure;
+				return "";
+			});
+			maintenance = createMaintenance({ methodOrder: ["handoff", "snapcompact"], generateHandoffDocument });
+			stubSnapcompact();
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(maintenance.isCompacting).toBe(true);
+
+			held.release();
+			await pendingThreshold;
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(requests);
+			expect(lastCompaction()?.method).toBe(method);
+		});
+
 		it("speculates the handoff again after a failure a retry can clear", async () => {
 			generateHandoffDocument.mockRejectedValueOnce(new AIError.ProviderHttpError("Overloaded", 529));
 			maintenance = createMaintenance({ methodOrder: ["handoff", "snapcompact"], generateHandoffDocument });
