@@ -55,6 +55,7 @@
 
 ### Added
 
+- Added `spotlight.experiment.find`: set it to `false` to keep the judge ranking files in `find` while Spotlight shapes tool output ([#24102](https://github.com/can1357/oh-my-pi/pull/24102) by [@alphastorm](https://github.com/alphastorm)).
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
 ### Fixed
