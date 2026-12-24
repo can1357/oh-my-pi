@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- In Tern, opening a subagent in a long session no longer shows only its current step when the main chat holds `/btw` notes: finished notes now settle so Tern can trim them, and a follow-up answers in a fresh note in the old one's place ([#24123](https://github.com/can1357/oh-my-pi/pull/24123) by [@lemonleks](https://github.com/lemonleks)).
 - `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
 - Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch, with both the old and new path of a moved file ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight keeps changes under the right file in shortened Git diffs instead of showing a later file's changes under an earlier file's name ([#23432](https://github.com/can1357/oh-my-pi/pull/23432) by [@will-bogusz](https://github.com/will-bogusz))

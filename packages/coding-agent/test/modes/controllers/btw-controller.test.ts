@@ -287,6 +287,77 @@ describe("BtwController under Tern", () => {
 		expect(ctx.shell.overlays.open()).toBe(false);
 		expect(ctx.shell.focused()).toBe(before);
 	});
+
+	/** Tern's description of the top-level transcript block holding `text`. */
+	const blockWith = (ui: Awaited<ReturnType<typeof nativeShell>>, text: string) =>
+		ui.surface().main.find(node => JSON.stringify(ui.tree(node.id)).includes(text));
+
+	for (const ending of ["complete", "error", "cancelled"] as const) {
+		it(`settles a note once its answer is ${ending}, so Tern can trim it from a long transcript`, async () => {
+			const { pending, turn } = held();
+			const ctx = makeCtx(fakeSession(turn));
+			await using ui = await nativeShell(ctx.shell);
+			const controller = track(new BtwController(ctx));
+			await controller.start("Why?");
+			await drain();
+			turn.mock.calls[0]?.[0].onTextDelta?.("Because");
+			const { id } = blockWith(ui, "Because")!;
+			const { settled } = ui.tern.doc(ui.sf!);
+			expect(settled.has(id)).toBe(false);
+
+			if (ending === "complete") pending.resolve(reply("Because."));
+			else if (ending === "error") pending.reject(new Error("boom"));
+			else controller.handleCancel();
+			await drain();
+			ui.surface();
+			expect(settled.has(id)).toBe(true);
+		});
+	}
+
+	it("answers a follow-up in a fresh note in its place, streamed as text, even after Tern let go of the finished one", async () => {
+		const answers: PromiseWithResolvers<TurnResult>[] = [];
+		const turn = vi.fn((_args: TurnArgs) => {
+			const answer = Promise.withResolvers<TurnResult>();
+			answers.push(answer);
+			return answer.promise;
+		}) as Turn;
+		const ctx = makeCtx(fakeSession(turn));
+		await using ui = await nativeShell(ctx.shell);
+		const controller = track(new BtwController(ctx));
+		await controller.start("Why?");
+		await drain();
+		answers[0]!.resolve(reply("Because."));
+		await drain();
+		ctx.present(() => jsx("text", { text: "Later message" }));
+		const finished = blockWith(ui, "Because.")!.id;
+		const doc = ui.tern.doc(ui.sf!);
+		expect(doc.settled.has(finished)).toBe(true);
+		// Retention lets go of the settled note at the top of a long transcript.
+		expect(doc.apply([["del", finished]])).toEqual([]);
+		ui.tern.event({ ev: "gone", sf: ui.sf!, ids: [finished] });
+		ui.surface();
+
+		noteIn(ctx.shell).press("btw-focus");
+		expect(await controller.submitFollowUp("And then?")).toBe(true);
+		await drain();
+		ui.surface();
+		const from = ui.tern.frames.length;
+		for (const chunk of ["Then ", "this."]) {
+			turn.mock.calls[1]?.[0].onTextDelta?.(chunk);
+			ui.surface();
+		}
+		const note = blockWith(ui, "Then this.")!;
+		// Back above what came after it, each chunk sent as text rather than the whole note described again.
+		expect(ui.surface().main.map(node => node.id)).toEqual([note.id, blockWith(ui, "Later message")!.id]);
+		expect(ui.tern.opsSince(from).filter(op => (op[0] === "add" || op[0] === "del") && op[1] === note.id)).toEqual(
+			[],
+		);
+
+		answers[1]!.resolve(reply("Then this."));
+		await drain();
+		ui.surface();
+		expect(doc.settled.has(note.id)).toBe(true);
+	});
 });
 
 describe("BtwController", () => {
@@ -528,9 +599,9 @@ describe("BtwController", () => {
 
 		expect(turn).toHaveBeenCalledTimes(2);
 		expect(turn.mock.calls[1]?.[0].promptText).toContain("More?");
-		// The same note carries the follow-up; no second note.
-		expect(notesIn(ctx.shell).map(each => each.block)).toEqual([note.block]);
-		expect(note.text()).toContain("More?");
+		// The same note carries the follow-up, in a fresh block in its place; no second note.
+		expect(notesIn(ctx.shell)).toHaveLength(1);
+		expect(noteIn(ctx.shell).text()).toContain("More?");
 	});
 
 	it("in Tern steers the main chat with a note's whole conversation, once per answer", async () => {
@@ -581,7 +652,7 @@ describe("BtwController", () => {
 		expect(ctx.handleBtwBranch).toHaveBeenCalledTimes(1);
 	});
 
-	it("in Tern puts notes back after a rebuild: folded, before the first newer message, only on the shown branch", async () => {
+	it("in Tern puts notes back after a rebuild: folded and settled, before the first newer message, only on the shown branch", async () => {
 		await withManager(async manager => {
 			const ctx = makeCtx(fakeSession(answering()));
 			setNative(ctx.shell, true);
@@ -623,6 +694,7 @@ describe("BtwController", () => {
 				expect.stringContaining("latest"),
 			]);
 			expect(notesIn(ctx.shell).every(note => note.folded)).toBe(true);
+			expect(notesIn(ctx.shell).every(note => isSettled(note.block.node))).toBe(true);
 		});
 	});
 

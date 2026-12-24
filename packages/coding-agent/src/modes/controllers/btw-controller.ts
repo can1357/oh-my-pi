@@ -1376,6 +1376,10 @@ export class BtwController {
 			if (note) {
 				note.record.set(request.record);
 				note.folded.set(false);
+				// A finished note is settled and cannot stream: the follow-up answers in a fresh block in its place.
+				const finished = note.block;
+				this.#mountNote(note, finished);
+				if (finished) this.ctx.shell.transcript.remove(finished);
 			} else if (native && !previous && !spanTurn) {
 				// The held aside was sent before this question: it takes its place above the note. A focused
 				// agent's transcript is not the one it belongs to.
@@ -1573,7 +1577,10 @@ export class BtwController {
 
 	#publish(request: BtwRequest): void {
 		this.#refreshHistory();
-		this.#notes.get(request.record.id)?.record.set(request.record);
+		const note = this.#notes.get(request.record.id);
+		if (!note) return;
+		note.record.set(request.record);
+		this.#settleNoteOnceFinal(note);
 	}
 
 	async #runRequest(request: BtwRequest): Promise<void> {
@@ -1686,7 +1693,7 @@ export class BtwController {
 		return note;
 	}
 
-	/** Mounts `note` live (it changes as its topic does) before `before`, else at the transcript's end. */
+	/** Mounts `note` before `before`, else at the transcript's end: live while its topic answers, then settled. */
 	#mountNote(note: BtwNoteView, before?: TranscriptBlock): void {
 		const id = note.record.peek().id;
 		// Fixed here: a note still answering keeps its names when the view changes.
@@ -1706,6 +1713,12 @@ export class BtwController {
 				}),
 			{ live: true, ...(before ? { before } : {}) },
 		);
+		this.#settleNoteOnceFinal(note);
+	}
+
+	/** Settles a note once its answer is final, so Tern may trim it from a long transcript like any finished block. */
+	#settleNoteOnceFinal(note: BtwNoteView): void {
+		if (note.block && !isRunning(note.record.peek())) this.ctx.shell.transcript.settle(note.block);
 	}
 
 	/** A note's right-click entries: what can be done with its topic now; a press re-checks. */
