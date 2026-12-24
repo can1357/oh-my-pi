@@ -3,7 +3,7 @@ import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcripti
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
 	type RoleChainCandidate,
@@ -75,7 +75,7 @@ function stopLateRecorder(recorder: CaptureHandle): void {
 
 interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
-	awaitInitialBackgroundRefresh?(signal?: AbortSignal): Promise<void>;
+	awaitBackgroundRefresh?(): Promise<void>;
 	isBackgroundRefreshPending?(): boolean;
 }
 
@@ -266,15 +266,13 @@ export class STTController {
 	#shouldAwaitDiscovery(first: RoleChainCandidate | undefined): boolean {
 		const registry = this.#registry;
 		const selector = this.#qualifiedMissSelector(first);
-		if (!registry?.awaitInitialBackgroundRefresh || !selector) return false;
-		// `awaitInitialBackgroundRefresh` stays pending when no background pass ever starts (an
-		// SDK embedder that supplied its own registry manages discovery itself), and an unsettled
-		// initial waiter would hang `dictation_start` forever. Wait only while a background pass
-		// is actually in flight. Provider-pending alone does not count: a cold-cache provider
-		// reports `idle` (hence pending) even when no pass will ever run, so treating it as
-		// expected would reintroduce the hang. The CLI arms its refresh around session
-		// construction (before any dictation start can run), so a pass that will run is in
-		// flight by the time the gate is consulted.
+		if (!registry?.awaitBackgroundRefresh || !selector) return false;
+		// Wait only while a background pass (the first or a later one) is actually in flight;
+		// without one (an SDK embedder that manages discovery itself) there is nothing to wait
+		// for. Provider-pending alone does not count: a cold-cache provider reports `idle`
+		// (hence pending) even when no pass will ever run. The CLI arms its refresh around
+		// session construction (before any dictation start can run), so a pass that will run is
+		// in flight by the time the gate is consulted.
 		return registry.isBackgroundRefreshPending?.() ?? false;
 	}
 
@@ -346,7 +344,11 @@ export class STTController {
 		// background discovery has not settled yet; wait for it (abortably) and
 		// re-resolve once before warning and falling back.
 		if (this.#shouldAwaitDiscovery(first)) {
-			await this.#registry?.awaitInitialBackgroundRefresh?.(signal);
+			try {
+				await untilAborted(signal, async () => this.#registry?.awaitBackgroundRefresh?.());
+			} catch (err) {
+				if (!signal.aborted) throw err;
+			}
 			if (signal.aborted) return;
 			first = this.#resolveCandidate();
 		}
