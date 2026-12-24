@@ -1,0 +1,9 @@
+{
+  "tag": "v19.8.14",
+  "hashes": {
+    "omp-darwin-arm64": "47c2af460568b8cab892eae098e7580044b381178ff5e7bf6176e1ae2679dc8d",
+    "omp-darwin-x64": "0c148e2de214f04cf3396e202ef3ba41c83b348796ce976ac96d07899d71c385",
+    "omp-linux-arm64": "443d295404a20375635343310c8d74aa1edb95f807e10b70ff26416da48a2432",
+    "omp-linux-x64": "91383cac9bee60ff5c4c8434a4121766828c4b1e2639c5ef4e0a85637c6a725a"
+  }
+}
