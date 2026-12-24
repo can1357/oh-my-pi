@@ -38,19 +38,26 @@
 //! preloaded, an import directory changed since it started (an install),
 //! arguments larger than its argument area.
 //!
-//! **Not served** (the ordinary spawn): a program not named like `python3`, or
-//! a script (a pyenv shim), interpreter options a spare cannot share (`-i`,
-//! `-v`, `-x`, `-X importtime`, long options) or their variables, child-side
-//! redirections, a controlling terminal, resource limits, any placement but
-//! a new session, Linux file-change tracking and measurement, more than
-//! [`MAX_FDS`] descriptors, and `PI_DISABLE_WARM_PYTHON`.
+//! **Not served** (the ordinary spawn): a program not named like `python3`, a
+//! script (a pyenv shim) or another launcher, interpreter options a spare
+//! cannot share (`-i`, `-v`, `-x`, `-X importtime`, long options) or their
+//! variables, child-side redirections, a controlling terminal, resource
+//! limits, any placement but a new session, Linux file-change tracking and
+//! measurement, more than [`MAX_FDS`] descriptors, and
+//! `PI_DISABLE_WARM_PYTHON`.
 //!
 //! **Lifetime.** At most [`MAX_SPARES`] spares per process, the oldest
 //! evicted; one idle for [`IDLE`] is killed. A spare that exits on its own
 //! before it is ready marks its interpreter as unsupported (Python before
-//! 3.10, other implementations, no `ctypes`); one killed then
-//! (`pkill python`) does not. No spare outlives omp: it exits when its
-//! control socket closes.
+//! 3.10, other implementations, no `ctypes`) or as a launcher (below); one
+//! killed then (`pkill python`) does not. No spare outlives omp: it exits when
+//! its control socket closes.
+//!
+//! **Launchers.** A version manager's shim (mise: a link, a copy or a hard
+//! link named `python3`) picks its interpreter from the directory it starts
+//! in, so a spare started through one may be another version than the job's
+//! directory asks for. The spare itself tells: its `sys.executable` is not the
+//! file it was started from, and it exits before it is ready.
 
 use std::{
 	ffi::OsStr,
@@ -60,7 +67,6 @@ use std::{
 		fd::{AsRawFd, OwnedFd, RawFd},
 		unix::{ffi::OsStrExt as _, fs::MetadataExt as _, net::UnixStream},
 	},
-	path::Path,
 	sync::Arc,
 	thread,
 	time::{Duration, Instant},
@@ -411,14 +417,15 @@ struct Recipe {
 }
 
 impl Recipe {
-	/// `python [options] -c BOOT '' …` in the job's environment without its
-	/// per-command variables, [`PAD`] last.
+	/// `python [options] -c BOOT PATH '' …` in the job's environment without
+	/// its per-command variables, [`PAD`] last.
 	fn new(job: &Job<'_>) -> Self {
-		let mut argv = Vec::with_capacity(job.key.flags.len() + 3 + SPARE_ARGS);
+		let mut argv = Vec::with_capacity(job.key.flags.len() + 4 + SPARE_ARGS);
 		argv.push(job.key.argv0.clone());
 		argv.extend(job.key.flags.iter().cloned());
 		argv.push("-c".into());
 		argv.push(BOOT.into());
+		argv.push(job.key.path.clone());
 		argv.resize(argv.len() + SPARE_ARGS, BString::default());
 		let mut env: Vec<(BString, BString)> = job
 			.env
@@ -700,9 +707,10 @@ fn digest(env: &EnvView) -> blake3::Hash {
 }
 
 /// The identity of the interpreter at `path`; `None` for a script (`#!`),
-/// whose interpreter may depend on the directory (pyenv and asdf shims).
+/// whose interpreter may depend on the directory (pyenv and asdf shims). Other
+/// launchers show only once started (`boot.py`).
 fn interpreter(path: &[u8]) -> Option<FileId> {
-	let mut file = fs::File::open(Path::new(OsStr::from_bytes(path))).ok()?;
+	let mut file = fs::File::open(OsStr::from_bytes(path)).ok()?;
 	let mut head = [0; 2];
 	file.read_exact(&mut head).ok()?;
 	if head == *b"#!" {
