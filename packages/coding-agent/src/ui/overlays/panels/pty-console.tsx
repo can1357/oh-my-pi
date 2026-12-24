@@ -2,20 +2,32 @@
 /**
  * The interactive console: a program on a pseudo-terminal the user drives
  * (`bash` with `pty`). The head names the command and its state, the body is
- * the PTY screen replayed on a headless terminal, and the footer says keys go
- * to the program; escape force-kills it while it runs. Tern floats it as a
- * terminal over the live transcript instead: one title line with the command,
- * minimize and force kill, then the screen. Minimized, the program runs on
- * behind a line among the turn's job lines (`src/ui/dock/jobs.tsx`) that shows
- * the console again or force-kills it.
+ * the PTY screen replayed on a headless terminal, and the footer names the one
+ * key the console keeps (`app.console.kill`); other keys, Escape included, go to
+ * the program. Tern floats it as a terminal over the live transcript
+ * instead: one title line with the command, Force kill and an x that minimizes,
+ * then the screen; there the console keeps no key. Minimized, the program
+ * runs on behind a line among the turn's job lines (`src/ui/dock/jobs.tsx`)
+ * that shows the console again or asks to force-kill it.
+ *
+ * Force kill asks first ({@link PtyConsoleModel.askKill}); the question takes
+ * the keys until it is answered, and none of them reach the program.
  *
  * {@link PtyConsoleModel} owns the screen: the runner feeds it the program's
  * output and reads `cursorAfterText()` for its input-wait heuristic; keys and
  * pastes leave through `onInput` as the bytes a terminal would send.
  */
-import { type JSXNode, type KeyEvent, nativeRendering, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, type KeyEvent, nativeFeature, nativeRendering, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import {
+	appConsoleKillKeys,
+	matchesAnyKey,
+	matchesSelectCancel,
+	selectKeyId,
+} from "../../../config/keybindings/matchers";
+import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
+import { actionKeyId, confirmKbd, formatTooltipKey, kbdOf } from "../../keys/hints";
 import { ActionButton } from "./common";
 import { consoleStateLabel, type PtyConsoleTerm } from "../../styles/panels/pty-console";
 import { PtyReplay, styleReplayedRow } from "../../transcript/pty-replay";
@@ -24,11 +36,14 @@ import { rowsRole, type SheetAttributes } from "../sheet";
 /** The run's state: running, then how it ended. */
 export type PtyConsoleState = "running" | "complete" | "timed_out" | "killed";
 
+/** An answer to the force-kill question; Enter picks the highlighted one. */
+export type KillAnswer = "keep" | "kill";
+
 /** Callbacks of {@link PtyConsoleModel}. */
 export interface PtyConsoleHandlers {
 	/** Bytes for the program (keys and pastes, encoded as a terminal sends them). */
 	onInput(data: string): void;
-	/** Escape while running (or the Force kill action). */
+	/** The user confirmed Force kill. */
 	onKill(): void;
 	/** The screen changed size: resize the PTY. */
 	onResize(cols: number, rows: number): void;
@@ -49,6 +64,8 @@ const SHEET_MIN_ROWS = 8;
 /** Rows the head, footer and frame take around the screen. */
 const FRAME_ROWS = 4;
 const KILL_ACTION = "kill";
+const KILL_CONFIRM_ACTION = "kill-confirm";
+const KILL_CANCEL_ACTION = "kill-cancel";
 const MINIMIZE_ACTION = "minimize";
 
 const CURSOR_KEYS: Readonly<Record<string, string>> = {
@@ -103,6 +120,12 @@ export class PtyConsoleModel {
 	readonly screen = signal<readonly string[]>([]);
 	/** The PTY grid's width in cells. */
 	readonly cols: Signal<number>;
+	/** The force-kill question's highlighted answer while it is asked. */
+	readonly killQuestion = signal<KillAnswer | undefined>(undefined);
+	/** Epoch ms until which the question ignores keys: they were typed for the program. */
+	#ignoreKeysUntil = 0;
+	/** The key that answered the question: its auto-repeat is not for the program. */
+	#answeredBy: string | undefined;
 	readonly #replay: PtyReplay;
 	readonly #handlers: PtyConsoleHandlers;
 	#cols = 0;
@@ -192,14 +215,25 @@ export class PtyConsoleModel {
 
 	/** The program ended; keys stop reaching it. */
 	complete(result: { exitCode: number | undefined; cancelled: boolean; timedOut: boolean }): void {
+		this.killQuestion.set(undefined);
 		this.exitCode.set(result.exitCode);
 		this.state.set(result.timedOut ? "timed_out" : result.cancelled ? "killed" : "complete");
 	}
 
 	key(key: KeyEvent): boolean {
 		if (this.state() !== "running") return false;
-		if (key.id === "escape" && key.kind !== "release") {
-			this.#handlers.onKill();
+		if (this.killQuestion() !== undefined) {
+			if (key.kind !== "release") {
+				this.#answerKey(key);
+				if (this.killQuestion() === undefined) this.#answeredBy = key.id;
+			}
+			return true;
+		}
+		if (key.kind === "repeat" && key.id === this.#answeredBy) return true;
+		this.#answeredBy = undefined;
+		// Tern has the button instead, and keeps F12 for itself.
+		if (!nativeRendering() && matchesAnyKey(key, appConsoleKillKeys())) {
+			this.askKill();
 			return true;
 		}
 		const bytes = ptyKeyBytes(key, this.#replay.applicationCursorKeys());
@@ -209,12 +243,52 @@ export class PtyConsoleModel {
 
 	paste(text: string): boolean {
 		if (this.state() !== "running") return false;
-		this.#handlers.onInput(text);
+		if (this.killQuestion() !== undefined) this.#holdKeys();
+		else this.#handlers.onInput(text);
 		return true;
 	}
 
-	kill(): void {
-		if (this.state() === "running") this.#handlers.onKill();
+	/** Ask before the program is force-killed; the question opens on Keep running. */
+	askKill(): void {
+		if (this.state() !== "running" || this.killQuestion() !== undefined) return;
+		this.#holdKeys();
+		this.killQuestion.set("keep");
+	}
+
+	/** Close the question; `kill` ends the program, `keep` returns to it. */
+	answerKill(answer: KillAnswer): void {
+		if (this.killQuestion() === undefined) return;
+		this.killQuestion.set(undefined);
+		if (answer === "kill") this.#handlers.onKill();
+	}
+
+	#holdKeys(): void {
+		this.#ignoreKeysUntil = Date.now() + APPROVE_ARM_MS;
+	}
+
+	#answerKey(key: KeyEvent): void {
+		if (matchesSelectCancel(key)) {
+			this.answerKill("keep");
+			return;
+		}
+		// Someone still typing for the program answers nothing until they pause.
+		if (Date.now() < this.#ignoreKeysUntil) {
+			this.#holdKeys();
+			return;
+		}
+		switch (selectKeyId(key)) {
+			case "left":
+			case "up":
+				this.killQuestion.set("keep");
+				return;
+			case "right":
+			case "down":
+				this.killQuestion.set("kill");
+				return;
+			case "enter":
+				if (key.kind === "press") this.answerKill(this.killQuestion() ?? "keep");
+				return;
+		}
 	}
 
 	dispose(): void {
@@ -238,10 +312,46 @@ export const CONSOLE_SHEET: SheetAttributes = {
 	aria: "Console",
 };
 
+/** The question before the program is force-killed, as `omp ps` asks before a kill. */
+function KillConfirm(props: { readonly answer: KillAnswer }): JSXNode {
+	const killing = props.answer === "kill";
+	const enter = confirmKbd();
+	// Tern draws every button in the console alike, so the text says what Enter does.
+	const picks = `${formatTooltipKey(actionKeyId("tui.select.confirm", "enter"))} ${killing ? "ends it" : "keeps it running"}`;
+	return (
+		<row key="question" role="omp.app.confirm" tone="error" gap="sm" align="center" wrap>
+			<text
+				spans={[
+					{ s: "strong error", t: "Force kill this program?" },
+					{ s: "muted", t: `  It stops at once, without cleanup. ${picks}.` },
+				]}
+				wrap="word"
+				grow={1}
+				shrink={1}
+			/>
+			<ActionButton
+				id={KILL_CANCEL_ACTION}
+				label="Keep running"
+				tone={killing ? undefined : "accent"}
+				keys={killing ? undefined : enter}
+			/>
+			<ActionButton
+				id={KILL_CONFIRM_ACTION}
+				label="Force kill"
+				tone={killing ? "accent" : "error"}
+				keys={killing ? enter : undefined}
+			/>
+		</row>
+	);
+}
+
 /** The console view (its host keeps the model {@link PtyConsoleModel.fit fitted} to the terminal). */
 export function PtyConsole(props: {
 	readonly model: PtyConsoleModel;
-	/** Hide the sheet while the program runs on (offered while it runs, when set). */
+	/**
+	 * The x in Tern's title line: hide the sheet while the program runs on. Offered while it runs and the
+	 * host draws the job lines, which are the only way back to it.
+	 */
 	readonly onMinimize?: () => void;
 }): JSXNode {
 	const { model, onMinimize } = props;
@@ -256,11 +366,14 @@ export function PtyConsole(props: {
 				state: model.state(),
 				exitCode: model.exitCode(),
 				screen: model.screen(),
+				killQuestion: model.killQuestion(),
 			})}
 			onKey={key => model.key(key)}
 			onPaste={paste => model.paste(paste.text)}
 			onAction={act => {
-				if (act === KILL_ACTION) model.kill();
+				if (act === KILL_ACTION) model.askKill();
+				else if (act === KILL_CONFIRM_ACTION) model.answerKill("kill");
+				else if (act === KILL_CANCEL_ACTION) model.answerKill("keep");
 				else if (act === MINIMIZE_ACTION) onMinimize?.();
 			}}
 		>
@@ -277,24 +390,23 @@ export function PtyConsole(props: {
 					/>
 					{() =>
 						model.state() === "running" ? (
-							<row key="actions" gap="xs" align="center">
-								{onMinimize ? (
+							<row key="actions" gap="sm" align="center">
+								{model.killQuestion() === undefined ? (
 									<ActionButton
-										nodeKey="minimize"
+										id={KILL_ACTION}
+										label="Force kill"
+										title="Force kill the program (asks first)"
+										tone="error"
+									/>
+								) : null}
+								{onMinimize && nativeFeature("jobs") ? (
+									<ActionButton
 										id={MINIMIZE_ACTION}
 										label=""
-										icon="minus"
+										icon="x"
 										title="Minimize; the program keeps running"
 									/>
 								) : null}
-								<ActionButton
-									nodeKey="kill"
-									id={KILL_ACTION}
-									label=""
-									icon="x"
-									title="Force kill  esc"
-									tone="error"
-								/>
 							</row>
 						) : (
 							<text key="state" wrap="none" spans={() => [stateSpan(model.state(), model.exitCode())]} />
@@ -316,6 +428,10 @@ export function PtyConsole(props: {
 					/>
 				</row>
 			)}
+			{() => {
+				const answer = native ? model.killQuestion() : undefined;
+				return answer === undefined ? null : <KillConfirm answer={answer} />;
+			}}
 			{native ? (
 				<ansi
 					key="screen"
@@ -331,24 +447,24 @@ export function PtyConsole(props: {
 			) : (
 				<ansi key="screen" text={() => model.screen().join("\n")} />
 			)}
-			{() =>
-				native ? null : model.state() === "running" ? (
+			{() => {
+				if (native) return null;
+				if (model.state() !== "running") return <text key="footer" spans={[{ s: "dim", t: "Session finished" }]} />;
+				const answer = model.killQuestion();
+				if (answer !== undefined) return <KillConfirm answer={answer} />;
+				return (
 					<row key="footer" role="omp.actions" align="center" gap="sm">
-						<text spans={[{ s: "dim", t: "Input forwarded to PTY" }]} />
+						<text spans={[{ s: "dim", t: "Esc goes to the program" }]} />
 						<spacer grow={1} />
 						<ActionButton
-							nodeKey="kill"
 							id={KILL_ACTION}
 							label="Force kill"
-							title="Force kill  esc"
 							tone="error"
-							keys={["escape"]}
+							keys={kbdOf(appConsoleKillKeys()[0]!)}
 						/>
 					</row>
-				) : (
-					<text key="footer" spans={[{ s: "dim", t: "Session finished" }]} />
-				)
-			}
+				);
+			}}
 		</col>
 	);
 }

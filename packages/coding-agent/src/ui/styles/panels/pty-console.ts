@@ -1,10 +1,12 @@
-/** `omp.overlay.console`: the interactive console, a box with the status head, the PTY screen and the Escape hint. */
+/** `omp.overlay.console`: the interactive console, a box with the status head, the PTY screen and the Force kill key or question. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { appConsoleKillKeys } from "../../../config/keybindings/matchers";
 import { keyLabel } from "../../keys/hints";
-import type { PtyConsoleState } from "../../overlays/panels/pty-console";
+import type { KillAnswer, PtyConsoleState } from "../../overlays/panels/pty-console";
 import { styleReplayedRow } from "../../transcript/pty-replay";
-import { termOf } from "./common";
+import { bindingGlyph, termOf } from "./common";
 
 /** What the console's box draws. */
 export type PtyConsoleTerm = {
@@ -13,6 +15,8 @@ export type PtyConsoleTerm = {
 	readonly exitCode: number | undefined;
 	/** The visible PTY rows (SGR kept). */
 	readonly screen: readonly string[];
+	/** The force-kill question's highlighted answer while it is asked. */
+	readonly killQuestion: KillAnswer | undefined;
 };
 
 /** How a run's state reads, and the color it reads in. */
@@ -26,6 +30,32 @@ export function consoleStateLabel(
 	if (exitCode === 0) return { tone: "success", text: "exit 0" };
 	if (exitCode === undefined) return { tone: "warning", text: "exited" };
 	return { tone: "error", text: `exit ${exitCode}` };
+}
+
+/** The first of `lines` that fits `width`, else the last. */
+function firstFitting(lines: readonly string[], width: number): string {
+	return lines.find(line => visibleWidth(line) <= width) ?? lines.at(-1)!;
+}
+
+/** The running console's foot: the one key that is not the program's. */
+function killHint(theme: Theme, width: number): string {
+	const key = `${theme.fg("warning", keyLabel(theme, appConsoleKillKeys()[0]!))} Force kill`;
+	return firstFitting([`${key}${theme.fg("dim", " · Esc goes to the program")}`, key], width);
+}
+
+/** The force-kill question in the foot's place; Enter picks the bracketed answer (alone on a narrow row). */
+function killQuestionLine(theme: Theme, answer: KillAnswer, width: number): string {
+	const enter = bindingGlyph("tui.select.confirm", "enter", theme);
+	const question = theme.fg("warning", "Force kill?");
+	const answers = (keep: string): string =>
+		theme.fg(
+			"dim",
+			answer === "keep"
+				? `  [${enter} ${keep}]  ${bindingGlyph("tui.select.down", "down", theme)} force kill`
+				: `  ${bindingGlyph("tui.select.up", "up", theme)} ${keep}  [${enter} force kill]`,
+		);
+	const picked = `[${enter} ${answer === "keep" ? "keep running" : "force kill"}]`;
+	return firstFitting([`${question}${answers("keep running")}`, `${question}${answers("keep")}`, picked], width);
 }
 
 defineRolePainter("col", "omp.overlay.console", (node, cx): Block => {
@@ -49,7 +79,9 @@ defineRolePainter("col", "omp.overlay.console", (node, cx): Block => {
 	);
 	const footer =
 		state === "running"
-			? `${theme.fg("warning", keyLabel(theme, "escape"))} ${theme.fg("dim", "force-kill")} ${theme.fg("dim", "· input forwarded to PTY")}`
+			? term.killQuestion === undefined
+				? killHint(theme, inner)
+				: killQuestionLine(theme, term.killQuestion, inner)
 			: theme.fg("dim", "session finished");
 	const output = theme.fg("toolOutput", "\u0000").split("\u0000")[0] ?? "";
 	const screen = (term.screen ?? []).map(row => truncate(styleReplayedRow(row, output), inner));

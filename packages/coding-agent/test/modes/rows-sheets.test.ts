@@ -45,7 +45,7 @@ describe("sheets in terminal rows", () => {
 		}),
 	);
 
-	it("draws the interactive console as one box: status head, the PTY screen, the force-kill foot", async () => {
+	it("draws the interactive console as one box: status head, the PTY screen, the Force kill foot", async () => {
 		const model = new PtyConsoleModel("printf ready", PtyConsoleModel.gridFor(60, 20), {
 			onInput: () => {},
 			onKill: () => {},
@@ -62,13 +62,33 @@ describe("sheets in terminal rows", () => {
 			expect(rows[0]).toMatch(/^╭─+╮$/);
 			expect(rows[1]).toMatch(/^│\S+ Console printf ready \Srunning\S +│$/);
 			expect(rows[2]).toMatch(/^│ready +│$/);
-			expect(rows[14]).toMatch(/^│\S+ force-kill · input forwarded to PTY +│$/);
+			expect(rows[14]).toMatch(/^│F12 Force kill · Esc goes to the program +│$/);
 			expect(rows[15]).toMatch(/^╰─+╯$/);
 
 			model.complete({ exitCode: 0, cancelled: false, timedOut: false });
 			const ended = renderRows(() => PtyConsole({ model }), 60);
 			expect(ended[1]).toMatch(/Console printf ready \Sexit 0\S +│$/);
 			expect(ended[14]).toMatch(/^│session finished +│$/);
+		} finally {
+			model.dispose();
+		}
+	});
+
+	it.each([80, 40])("asks before a force kill in the console's foot, %d columns wide", columns => {
+		const model = new PtyConsoleModel("vim notes.txt", PtyConsoleModel.gridFor(columns, 20), {
+			onInput: () => {},
+			onKill: () => {},
+			onResize: () => {},
+		});
+		const foot = () => renderRows(() => PtyConsole({ model }), columns).at(-2)!;
+		try {
+			expect(foot()).toContain("F12 Force kill");
+			model.askKill();
+			expect(foot()).toMatch(/Force kill\?.*keep/);
+			model.killQuestion.set("kill");
+			expect(foot()).toContain("force kill]");
+			model.complete({ exitCode: 0, cancelled: false, timedOut: false });
+			expect(foot()).toContain("session finished");
 		} finally {
 			model.dispose();
 		}

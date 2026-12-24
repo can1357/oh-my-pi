@@ -21,7 +21,7 @@
  * A minimized interactive console (Tern only, {@link minimizedConsoles}) is a line
  * too, before the jobs and never counted: a terminal icon in the dot's column, its
  * command, its state and its clock. A click shows the console again
- * (`console.show=<id>`); its context menu shows it or force-kills the program.
+ * (`console.show=<id>`); its context menu shows it or asks to force-kill the program.
  */
 import { type Accessor, actionRef, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";

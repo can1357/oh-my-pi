@@ -272,7 +272,9 @@ Behavior highlights:
 
 - xterm-headless virtual terminal renders viewport in overlay,
 - keyboard input is normalized (including Kitty sequences and application cursor mode handling),
-- `esc` while running kills the PTY session,
+- keys go to the program, `Esc` included; in the terminal the console keeps one, `app.console.kill` (`F12`), and in Tern none,
+- Force kill (`F12` in the terminal, a button in Tern) asks before it kills the PTY session; the question starts on Keep running, ignores keys until typing pauses, and closes without sending anything to the program,
+- the x in Tern minimizes the console to a job line that shows it again (a Tern without job lines shows no x); the terminal has no minimize, so there the console stays up until its program ends,
 - terminal resize propagates to PTY (`session.resize(cols, rows)`).
 
 Unlike the non-PTY engine, the interactive PTY path does **not** apply the non-interactive hardening. The Rust side starts from the process's native environment and applies the env it is handed as overrides; Bun's `process.env` writes never reach that base, so the PTY is handed the shell spawn environment (`getShellConfig().env`) minus its non-interactive guards (`GIT_EDITOR`, `GPG_TTY`, `CI`) and `NO_COLOR`, then a real `TERM=xterm-256color` so editors, pagers, and TUIs behave like a normal terminal, then the direnv values, which win over both. A key left out keeps the inherited value.

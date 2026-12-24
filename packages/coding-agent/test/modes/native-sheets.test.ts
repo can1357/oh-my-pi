@@ -481,9 +481,10 @@ describe("sheets Tern draws", () => {
 	});
 
 	it("floats the interactive console at the pane's top and forwards keys to the program", async () => {
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(mode.shell, { features: ["jobs"] });
 		const input: string[] = [];
 		const kill = vi.fn();
+		const minimize = vi.fn();
 		let finish: (() => void) | undefined;
 		let shown: Promise<void> | undefined;
 		const closed = await overDraft(ui, async () => {
@@ -495,7 +496,7 @@ describe("sheets Tern draws", () => {
 					onKill: kill,
 					onResize: () => {},
 				});
-				return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model }));
+				return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model, onMinimize: minimize }));
 			}));
 		});
 
@@ -504,16 +505,52 @@ describe("sheets Tern draws", () => {
 		// The card is as wide as the PTY grid, which leaves its margins free.
 		const cols = Math.min(100, mode.shell.size().columns - 8);
 		expect(ui.node("ansi").p).toMatchObject({ cols, min: { w: `${cols}ch` } });
-		expect(ui.node("button", "kill").p).toMatchObject({ title: "Force kill  esc", actions: { click: "kill" } });
+		expect(ui.node("button", "kill").p).toMatchObject({ text: "Force kill", actions: { click: "kill" } });
 
 		ui.type("y");
-		expect(input).toEqual(["y"]);
+		ui.type(ESCAPE);
+		expect(input).toEqual(["y", "\x1b"]);
+		expect(mode.shell.overlays.open()).toBe(true);
+		ui.click("button", "minimize");
+		expect(minimize).toHaveBeenCalledTimes(1);
+
 		ui.click("button", "kill");
+		expect(kill).not.toHaveBeenCalled();
+		const question = () => JSON.stringify(ui.children(ui.node("row", "question"))[0]!.p.spans);
+		expect(question()).toContain("keeps it running");
+		ui.type("\x1b[C");
+		expect(question()).toContain("keeps it running");
+		ui.click("button", "kill-cancel");
+		expect(() => ui.node("button", "kill-confirm")).toThrow();
+		expect(kill).not.toHaveBeenCalled();
+		ui.click("button", "kill");
+		ui.click("button", "kill-confirm");
 		expect(kill).toHaveBeenCalledTimes(1);
+		expect(input).toEqual(["y", "\x1b"]);
 
 		finish?.();
 		await shown;
 		closed();
+	});
+
+	it("offers no minimize where the host draws no job lines to come back from", async () => {
+		await using ui = await nativeShell(mode.shell);
+		const { shown } = await openCustom((_host, _theme, _keybindings, done) => {
+			const model = new PtyConsoleModel(
+				"vim",
+				{ cols: 80, rows: 20 },
+				{
+					onInput: () => {},
+					onKill: () => done(),
+					onResize: () => {},
+				},
+			);
+			return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model, onMinimize: () => {} }));
+		});
+		expect(() => ui.node("button", "minimize")).toThrow();
+		ui.click("button", "kill");
+		ui.click("button", "kill-confirm");
+		await shown;
 	});
 
 	it("titles the autoresearch sheet by the experiment and closes it on q", async () => {

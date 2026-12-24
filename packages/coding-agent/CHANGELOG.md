@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `app.console.kill` key (`F12`), which asks to force kill the program in the interactive console of the terminal UI
+
+### Fixed
+
+- Fixed the interactive console ending its program on `Esc` or its x: `Esc` now goes to the program, the x in Tern minimizes the console, and Force kill is a separate button that asks first
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

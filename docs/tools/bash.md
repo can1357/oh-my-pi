@@ -246,7 +246,7 @@ Choose the setting by the desired outcome:
 2. Foreground PTY
    - Requires `pty: true`, UI context, and `PI_NO_PTY !== "1"`.
    - Uses `runInteractiveBashPty()` and a `PtySession` overlay.
-   - Supports interactive input; `Esc` kills the session from the overlay.
+   - Supports interactive input; `Esc` goes to the program. Force kill (`F12` in the terminal, a button in Tern) asks first, then kills the session. The x in Tern minimizes the console while the program runs on; the terminal has no minimize.
    - While the program waits on keys, the run shows as blocked on the user (title `!`, OSC 7501 `blocked`), and each new wait sends a `Console waiting for input` terminal notification unless `pty.notify` is `off` or keys were sent to the console in the last 10s. `PtySession.awaitsInput()` decides: terminal echo off (password prompts, full-screen programs) on every Unix; on Linux, also a foreground process blocked in `read` on the terminal (`/proc/<pid>/syscall`). Where it cannot tell (macOS and Windows line prompts, an uninspectable setuid process on Linux), 2s of silent output with the cursor after text counts as a prompt.
 3. Shell children (`&`, including `nohup cmd &` and disowned jobs)
    - The launching call returns its own output and exit status, followed by a list of `proc://` IDs and deadlines. `details.backgroundJobs` contains the descriptors. Jobs already ended before the call returned are not published.

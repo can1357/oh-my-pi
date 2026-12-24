@@ -22,6 +22,7 @@ interface AppKeybindings {
 	"app.ask.hide": true;
 	"app.ask.note": true;
 	"app.approval.approve": true;
+	"app.console.kill": true;
 	"app.editor.external": true;
 	"app.local.open": true;
 	"app.message.followUp": true;
@@ -160,6 +161,13 @@ export const KEYBINDINGS = {
 		// Ctrl+Q backs up Ctrl+Enter, which Windows Terminal cannot deliver (#1903).
 		defaultKeys: ["ctrl+enter", "ctrl+q"],
 		description: "Approve a pending tool call",
+	},
+	"app.console.kill": {
+		// Other keys go to the console's program, so this one must reach omp from any terminal
+		// (no Ctrl+Shift or Super chord) and be one programs seldom read: Escape and the Ctrl letters are
+		// theirs, Ctrl+\ is their quit signal, and F1 to F10 are the menu keys of mc and htop.
+		defaultKeys: "f12",
+		description: "Force kill the interactive console's program (asks first)",
 	},
 	"app.editor.external": {
 		defaultKeys: "ctrl+g",

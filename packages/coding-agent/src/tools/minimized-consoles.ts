@@ -11,7 +11,7 @@ export interface ConsoleLine {
 	readonly start: number;
 	/** Show the console's sheet again. */
 	show(): void;
-	/** Force-kill the program. */
+	/** Show the console with the question whether to force-kill the program. */
 	kill(): void;
 }
 
