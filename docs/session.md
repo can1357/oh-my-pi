@@ -669,6 +669,7 @@ The agent loop sends a model request, starts a tool, reports the end of a run an
 
 Not covered:
 
+- A message the provider accepts into a response it is already streaming (live steering). It is sent at once and recorded when that response ends, so a crash before then loses it.
 - Cursor's native file edits and MCP resource requests, which record no start.
 - Advisor agents, the auto-learn capture, and side requests such as titles and compaction summaries.
 - Subagents of a batch `task` call that `task.speculativeLaunch` (on by default) starts while the call is still streaming, before the parent has recorded it. Their own requests and tools still wait on their own session.
