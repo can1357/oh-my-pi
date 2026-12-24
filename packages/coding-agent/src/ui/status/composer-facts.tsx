@@ -14,7 +14,7 @@
  * changes (git).
  */
 import { type Accessor, computed, For, type JSXNode, Show } from "@oh-my-pi/pi-tui";
-import { formatCount, formatNumber } from "@oh-my-pi/pi-utils";
+import { formatNumber } from "@oh-my-pi/pi-utils";
 import type {
 	TspHostChip,
 	TspMeterMark,
@@ -24,6 +24,7 @@ import type {
 	TspText,
 	TspTone,
 } from "@oh-my-pi/pi-wire";
+import { runningLabel } from "../../modes/view-model/overlays/running-subagent-badge";
 import { type ComposerBarItem, DEFAULT_COMPOSER_BAR, type StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
@@ -392,7 +393,7 @@ export function StatusBarPreview(props: {
 			key: string,
 			side: "left" | "right",
 			order: number,
-			view: Pick<SegView, "spans" | "icon" | "tone" | "title" | "motion">,
+			view: Pick<SegView, "spans" | "icon" | "tone" | "title" | "aria" | "motion">,
 		): void => {
 			const action = FACT_ACTIONS[key as StatusLineSegmentId];
 			segs.push(
@@ -408,6 +409,7 @@ export function StatusBarPreview(props: {
 					icon={view.icon}
 					tone={view.tone}
 					title={view.title}
+					aria={view.aria}
 				>
 					{view.motion && <SegMotionNode motion={view.motion} />}
 				</seg>,
@@ -422,16 +424,24 @@ export function StatusBarPreview(props: {
 		};
 		collect("left", settings.leftSegments);
 		// Live-work badges lead the right group: on its inner edge, they drop before any configured segment.
-		if (badge)
+		if (badge) {
+			const label = runningLabel(state.subagents, "agent");
 			push("subagent-badge", "right", 0, {
-				spans: [{ t: formatCount("agent", state.subagents), s: "statusLineSubagents" }],
+				spans: [{ t: String(state.subagents), s: "statusLineSubagents" }],
 				icon: "agents",
+				title: label,
+				aria: label,
 			});
-		if (state.jobs > 0)
+		}
+		if (state.jobs > 0) {
+			const label = runningLabel(state.jobs, "job");
 			push("jobs", "right", 0, {
-				spans: [{ t: formatCount("job", state.jobs), s: "statusLineSubagents" }],
+				spans: [{ t: String(state.jobs), s: "statusLineSubagents" }],
 				icon: "job",
+				title: label,
+				aria: label,
 			});
+		}
 		collect("right", settings.rightSegments);
 		const bar = (
 			<status key="bar" role="omp.status" transparent={settings.transparent === true}>

@@ -35,9 +35,9 @@ export interface WorkingHost {
 export class WorkingRows {
 	readonly #host: WorkingHost;
 	#kind: WorkingKind | undefined;
-	#message: string | (() => string) = DEFAULT_WORKING_MESSAGE;
+	#message: WorkingSpec["label"] = DEFAULT_WORKING_MESSAGE;
 	/** A message set before the turn row exists; applied when it shows. */
-	#pending: string | (() => string) | undefined;
+	#pending: WorkingSpec["label"] | undefined;
 
 	constructor(host: WorkingHost) {
 		this.#host = host;
@@ -89,7 +89,7 @@ export class WorkingRows {
 	}
 
 	/** The turn row's label (no argument: the default); kept until the row shows when none does. */
-	setMessage(message?: string | (() => string)): void {
+	setMessage(message?: WorkingSpec["label"]): void {
 		if (message === undefined) {
 			this.#pending = undefined;
 			this.#message = DEFAULT_WORKING_MESSAGE;

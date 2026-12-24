@@ -50,6 +50,31 @@ describe("status bar preview for Tern", () => {
 		}
 	});
 
+	test("counts running agents and jobs beside their icons and names them in the label and tooltip", () => {
+		const { root, dispose } = preview({ ...corpusStatusFacts(), subagents: 1, jobs: 6 });
+		try {
+			const seg = (key: string) =>
+				root
+					.children()
+					.find(node => node.key() === key)
+					?.props();
+			expect(seg("subagent-badge")).toMatchObject({
+				icon: "agents",
+				spans: [{ t: "1" }],
+				title: "1 agent running",
+				aria: "1 agent running",
+			});
+			expect(seg("jobs")).toMatchObject({
+				icon: "job",
+				spans: [{ t: "6" }],
+				title: "6 jobs running",
+				aria: "6 jobs running",
+			});
+		} finally {
+			dispose();
+		}
+	});
+
 	test("puts extension statuses under the bar in the panel column", () => {
 		const { root, dispose } = preview({ ...corpusStatusFacts(), hooks: ["lint ok"] });
 		try {

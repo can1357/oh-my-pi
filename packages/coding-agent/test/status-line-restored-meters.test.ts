@@ -4,6 +4,7 @@
  * per viewed session (a session file swapped in place starts over).
  */
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { StatusLineSettings } from "../src/modes/view-model/status-line/types";
 import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { disposeStatusLines, statusFacts, statusLine, statusSession, statusText } from "./helpers/session-status-line";
@@ -51,7 +52,7 @@ describe("jobs badge glance", () => {
 		const facts = line.facts();
 		expect(facts.jobGlance?.updatedAt).toBe(5);
 		const text = statusText(line.settings(), facts);
-		expect(text).toContain("1 job");
+		expect(text).toContain(`${currentTheme().symbols.symbol("icon.job")} 1`);
 		expect(text).not.toContain("9 tok/s");
 		expect(text).toMatch(/[▁▂▃▄▅▆▇█]{3}/);
 	});

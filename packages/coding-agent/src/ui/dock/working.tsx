@@ -14,7 +14,9 @@
  *   right-docked trailer (tok/s, a title) follows when there is room.
  *
  * A function label is live: it is re-read on every terminal frame and once a
- * second natively, and kept to its first line.
+ * second natively, and kept to its first line. A label that draws icons also
+ * brings its words, for the native tooltip, screen readers and anything that
+ * reads the row as plain text.
  */
 import {
 	type Accessor,
@@ -28,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { WorkText } from "../../modes/view-model/overlays/running-subagent-badge";
 import "../styles/dock";
 import type { WorkingTerm } from "../styles/dock/working";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
@@ -60,7 +63,7 @@ export type WorkingShimmer = "classic" | "kitt" | "disabled";
 /** What the working row shows. */
 export interface WorkingSpec {
 	/** The intent (`Working…`), or a live label re-read per frame; compaction's label (`Compacting context…`). Ignored for a retry, which names its attempt. */
-	readonly label: string | (() => string);
+	readonly label: string | (() => string | WorkText);
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
 	readonly variant?: WorkingVariant;
@@ -90,8 +93,9 @@ const ACCENT_PALETTE = { low: "dim", mid: "accent", high: "accent" } as const;
 const NATIVE_TICK_MS = 500;
 const LIVE_LABEL_MS = 1000;
 
-/** The first line of a label. */
-function oneRow(text: string): string {
+/** The first line of a label, icons drawn. */
+function oneRow(label: string | WorkText): string {
+	const text = typeof label === "string" ? label : label.shown;
 	const end = text.indexOf("\n");
 	return end < 0 ? text : text.slice(0, end);
 }
@@ -144,9 +148,18 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		timer.unref?.();
 		onCleanup(() => clearInterval(timer));
 	}
-	const label = computed(() => {
+	const own = computed(() => {
 		tick();
-		return workingLabel(spec, untrack(now));
+		return typeof spec.label === "function" ? spec.label() : spec.label;
+	});
+	const label = computed(() => {
+		const text = own();
+		tick();
+		return workingLabel({ ...spec, label: typeof text === "string" ? text : text.shown }, untrack(now));
+	});
+	const words = computed(() => {
+		const text = own();
+		return typeof text === "string" ? undefined : text.words;
 	});
 	const age = Math.max(0, untrack(now) - spec.startedAt);
 	const countdown: Accessor<number> = computed(() => {
@@ -174,6 +187,8 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		<row
 			key={props.nodeKey}
 			role="omp.working"
+			// On the row: a shimmer names itself after its spans, icon glyphs included.
+			aria={words}
 			align="center"
 			gap="sm"
 			term={term}
@@ -189,9 +204,17 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			<elapsed key="elapsed" age={age} format="short" />
 			<text key="sep" text="·" role="omp.working.sep" />
 			{shimmer === "disabled" ? (
-				<text key="label" spans={spans} role="omp.working.label" />
+				<text key="label" text={words} spans={spans} title={words} role="omp.working.label" />
 			) : (
-				<shimmer key="label" spans={spans} mode={shimmer} palette={palette} role="omp.working.label" />
+				<shimmer
+					key="label"
+					text={words}
+					spans={spans}
+					title={words}
+					mode={shimmer}
+					palette={palette}
+					role="omp.working.label"
+				/>
 			)}
 			<row key="fill" grow={1} />
 			{variant?.kind === "compaction" && <progress key="progress" value={null} />}

@@ -7,6 +7,7 @@ import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	JobsPanel,
@@ -122,6 +123,19 @@ test("moves selection across a painted heading and stops a tab, once confirmed, 
 		type("x", DOWN, "\r", "\r");
 		expect(cancelled).toEqual(["main"]);
 		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
+	});
+});
+
+test("counts running work by icon in the terminal heading, by the ASCII set where a terminal has no icons", () => {
+	withGroupedJobs(root => {
+		for (const symbolPreset of ["ascii", "nerd"] as const) {
+			const theme = loadThemeSync("dark", { symbolPreset });
+			const icon = theme.symbols.symbol("icon.job");
+			const heading = stripEscapes(paintNode(staticEnvironment(theme), root, 80).rows[0]!);
+			expect(heading).toMatch(/^ Background jobs · .* running/);
+			expect(heading).toContain(`${icon} `);
+			expect(heading).not.toMatch(/\d (agents?|jobs?)\b/);
+		}
 	});
 });
 

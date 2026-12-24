@@ -94,6 +94,7 @@ import {
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
 	type RunningWork,
+	type WorkText,
 } from "../view-model/overlays/running-subagent-badge";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
@@ -299,8 +300,8 @@ function describeWaitedIds(ids: readonly string[], noun: string): string | undef
  * jobs, child agents, queued results or peer messages); short enough for a
  * narrow terminal.
  */
-function formatAsyncWaitLabel(sources: WakeSources | undefined, awaited: string | undefined): string {
-	if (awaited) return `Waiting for ${awaited}`;
+function formatAsyncWaitLabel(sources: WakeSources | undefined, awaited: WorkText | undefined): string | WorkText {
+	if (awaited) return { shown: `Waiting for ${awaited.shown}`, words: `Waiting for ${awaited.words}` };
 	return sources?.queued ? "Delivering queued results" : "Waiting for background work";
 }
 
@@ -3319,9 +3320,9 @@ export class EventController {
 	}
 
 	/** The jobs and agents in `sources`, then how many others run without holding the run. */
-	#awaitedWork(sources: WakeSources): string | undefined {
+	#awaitedWork(sources: WakeSources): WorkText | undefined {
 		const jobs = this.ctx.session.getAsyncJobSnapshot({ recentLimit: Number.POSITIVE_INFINITY });
-		return describeAwaitedWork(sources, this.#runningAgentIds(), jobs);
+		return describeAwaitedWork(sources, this.#runningAgentIds(), jobs, currentTheme().symbols);
 	}
 
 	/** The main session's running agents and jobs. */

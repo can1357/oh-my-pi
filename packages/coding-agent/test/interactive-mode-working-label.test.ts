@@ -68,7 +68,7 @@ describe("InteractiveMode live working label", () => {
 
 	it("keeps naming the wait after its submission returns, an error, and a maintenance step", async () => {
 		await runOnJob(true);
-		const waiting = [expect.stringContaining("Waiting for 1 job")];
+		const waiting = [expect.stringMatching(/Waiting for \S+ 1$/)];
 		expect(statusRows()).toEqual(waiting);
 
 		h.mode.showError("Unknown /skills subcommand: bogus");

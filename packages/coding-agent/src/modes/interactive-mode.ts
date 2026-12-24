@@ -285,6 +285,7 @@ import {
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
 	type RunningWork,
+	type WorkText,
 } from "./view-model/overlays/running-subagent-badge";
 import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
@@ -7548,7 +7549,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Set the working row's label (a function is re-read every frame); no argument restores the default. */
-	setWorkingMessage(message?: string | (() => string)): void {
+	setWorkingMessage(message?: string | (() => string | WorkText)): void {
 		this.#working.setMessage(message);
 	}
 

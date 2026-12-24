@@ -94,7 +94,7 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	const term = termOf<JobsSheetTerm>(node);
 	const width = cx.width;
 	const theme = cx.theme;
-	const running = term.running && describeRunningWork(term.running);
+	const running = term.running && describeRunningWork(term.running, theme.symbols);
 	const rows = [
 		term.confirm === undefined
 			? truncate(

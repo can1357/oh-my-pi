@@ -67,6 +67,8 @@ export interface SegView {
 	readonly icon?: string;
 	readonly tone?: TspTone;
 	readonly title?: string;
+	/** What a screen reader says for a segment whose text is only a number. */
+	readonly aria?: string;
 	readonly motion?: SegMotion;
 	readonly look: SegLook;
 }

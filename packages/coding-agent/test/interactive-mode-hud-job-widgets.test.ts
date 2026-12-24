@@ -90,7 +90,7 @@ describe("InteractiveMode HUD pills", () => {
 
 		const segment = jobsSegment()!;
 		const texts = nodes(segment).filter(node => node.k === "text");
-		expect(texts.map(node => prop(node, "spans"))).toEqual([[{ t: "2 jobs", s: "num" }]]);
+		expect(texts.map(node => prop(node, "spans"))).toEqual([[{ t: "2", s: "num" }]]);
 		const spark = nodes(segment).find(node => node.k === "chart");
 		expect(spark?.p).toMatchObject({ kind: "spark", min: 0, max: 220 });
 		expect(prop(spark, "series")).toHaveLength(16);

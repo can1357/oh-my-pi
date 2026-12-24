@@ -26,9 +26,9 @@ import {
 import type { PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { formatCount } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeHookStatusText, sanitizeStatusText } from "../../modes/view-model/chrome/shared";
+import { runningLabel } from "../../modes/view-model/overlays/running-subagent-badge";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "../../config/status-line-schema";
 import type { JobWidgetSparkBlock, JobWidgetView } from "../../tools/details/job-widget";
@@ -51,6 +51,7 @@ export interface StatusSeg {
 	readonly icon?: string;
 	readonly tone?: TspTone;
 	readonly title?: string;
+	readonly aria?: string;
 	readonly motion?: SegMotion;
 	readonly look: SegLook;
 }
@@ -83,12 +84,15 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const right = collect(effective.rightSegments);
 	const badges: StatusSeg[] = [];
 	if (badge) {
-		const count = formatCount("agent", facts.subagents);
+		const count = String(facts.subagents);
+		const label = runningLabel(facts.subagents, "agent");
 		badges.push({
 			key: "subagent-badge",
 			side: "right",
 			priority: 0,
 			icon: "agents",
+			title: label,
+			aria: label,
 			spans: [{ t: count, s: "statusLineSubagents" }],
 			look: {
 				pieces: [
@@ -99,12 +103,15 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 		});
 	}
 	if (facts.jobs > 0) {
-		const count = formatCount("job", facts.jobs);
+		const count = String(facts.jobs);
+		const label = runningLabel(facts.jobs, "job");
 		badges.push({
 			key: "jobs",
 			side: "right",
 			priority: 0,
 			icon: "job",
+			title: label,
+			aria: label,
 			spans: [{ t: count, s: "statusLineSubagents" }],
 			look: {
 				pieces: [
@@ -309,6 +316,7 @@ export function createStatusLine(props: StatusLineProps): {
 								icon={() => seg()?.icon}
 								tone={() => seg()?.tone}
 								title={() => seg()?.title}
+								aria={() => seg()?.aria}
 								term={() => seg()?.look}
 							>
 								<Show when={() => seg()?.motion}>{motion => <SegMotionNode motion={motion} />}</Show>

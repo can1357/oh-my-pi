@@ -37,6 +37,7 @@ import {
 	TrayModel,
 	trayKey,
 	WorkingRow,
+	workingMessage,
 	type WorkingSpec,
 } from "../../../src/ui/dock";
 import fixtures from "./native-fixtures.json";
@@ -90,6 +91,17 @@ const working: WorkingSpec = {
 };
 
 describe("working row", () => {
+	test.each(["classic", "disabled"] as const)("a label with icons keeps its words (shimmer %s)", shimmer => {
+		const label = () => ({ shown: "Waiting for AG 1, bg 2", words: "Waiting for 1 agent and 2 jobs" });
+		const row = described(() => <WorkingRow spec={{ ...working, shimmer, label }} now={() => NOW} />);
+		expect(row.p?.aria).toBe("Waiting for 1 agent and 2 jobs");
+		expect(row.c?.find(node => node.key === "label")?.p).toMatchObject({
+			spans: [{ t: "Waiting for AG 1, bg 2", s: "muted" }],
+			text: "Waiting for 1 agent and 2 jobs",
+			title: "Waiting for 1 agent and 2 jobs",
+		});
+		expect(workingMessage({ ...working, label }, NOW, key => key)).toBe("Waiting for AG 1, bg 2");
+	});
 	const cases: [keyof typeof fixtures, () => JSXNode][] = [
 		["working", () => <WorkingRow spec={working} now={() => NOW} />],
 		[
@@ -669,8 +681,8 @@ describe("HUD pills", () => {
 						key: "running",
 						p: { align: "center", role: "omp.hud.pill" },
 						c: [
-							segment("agents", "2 agents running", "←←", "users", "accent", "2 agents"),
-							segment("jobs", "1 job running", "/jobs", "job", "warning", "1 job"),
+							segment("agents", "2 agents running", "←←", "users", "accent", "2"),
+							segment("jobs", "1 job running", "/jobs", "job", "warning", "1"),
 						],
 					},
 				],

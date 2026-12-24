@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { WorkText } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/running-subagent-badge";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -76,16 +78,21 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = [], detached
 		},
 	});
 	const setWorkingMessage = vi.spyOn(ctx, "setWorkingMessage");
-	/** What the working row shows now, as the loader reads it on a tick. */
-	const rowLabel = (): string | undefined => {
+	/** What the working row shows now, as the loader reads it on a tick, and the words it goes by. */
+	const rowText = (): string | WorkText | undefined => {
 		const message = setWorkingMessage.mock.calls.at(-1)?.[0];
 		return typeof message === "function" ? message() : message;
+	};
+	const rowLabel = (): string | undefined => {
+		const text = rowText();
+		return typeof text === "object" ? text.words : text;
 	};
 	const controller = new EventController(ctx);
 	return {
 		ctx,
 		abort,
 		setWorkingMessage,
+		rowText,
 		rowLabel,
 		controller,
 		/** Deliver `event` as the main session emits it to a subscribed UI, then let its handling settle. */
@@ -130,10 +137,13 @@ describe("EventController — run paused on outside work", () => {
 	});
 
 	it("waits only for what holds the run and counts apart what else runs", async () => {
-		const { ctx, controller, end, emit, rowLabel } = makeAwaitingContext(["bg_1"], [], ["server"]);
+		const { ctx, controller, end, emit, rowText } = makeAwaitingContext(["bg_1"], [], ["server"]);
 		controller.subscribeToAgent();
 		await emit(yieldedPause());
-		expect(rowLabel()).toBe("Waiting for 1 job · 1 more running");
+		expect(rowText()).toEqual({
+			shown: `Waiting for ${currentTheme().symbols.symbol("icon.job")} 1 · 1 more running`,
+			words: "Waiting for 1 job · 1 more running",
+		});
 
 		await controller.stopAwaitingAsyncWork();
 		end();

@@ -15,8 +15,9 @@
  * and jobs; the subagents HUD lists agents).
  */
 import { computed, createRoot, type JSXNode, resolveChildren, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import { formatCount, pluralize } from "@oh-my-pi/pi-utils";
+import { pluralize } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
+import { runningLabel } from "../../modes/view-model/overlays/running-subagent-badge";
 import {
 	type JobWidgetEntry,
 	type JobWidgetSparkBlock,
@@ -48,11 +49,6 @@ export class HudPillsModel {
 const MINI_SPARK_POINTS = 16;
 /** Tiles the hover card shows before it counts the rest. */
 const HOVERCARD_JOBS = 4;
-
-/** `1 job running`, `2 agents running`. */
-function running(count: number, noun: "agent" | "job"): string {
-	return `${formatCount(noun, count)} running`;
-}
 
 /** The first spark block, cut to its newest values. */
 function primarySpark(view: JobWidgetView): JobWidgetSparkBlock | undefined {
@@ -175,7 +171,7 @@ function AgentsSegment(props: { readonly running: number; readonly inSession: nu
 			</row>
 		);
 	}
-	const label = running(props.running, "agent");
+	const label = runningLabel(props.running, "agent");
 	return (
 		<row
 			key="agents"
@@ -187,13 +183,13 @@ function AgentsSegment(props: { readonly running: number; readonly inSession: nu
 			actions={{ click: "agents.open" }}
 		>
 			<icon key="icon" name="users" tone="accent" />
-			<text key="count" spans={[{ t: formatCount("agent", props.running), s: "num" }]} wrap="none" />
+			<text key="count" spans={[{ t: String(props.running), s: "num" }]} wrap="none" />
 		</row>
 	);
 }
 
 function JobsSegment(props: { readonly running: number; readonly entries: readonly JobWidgetEntry[] }): JSXNode {
-	const label = running(props.running, "job");
+	const label = runningLabel(props.running, "job");
 	const entries = props.entries;
 	const latest = latestJobWidget(entries)?.view;
 	const spark = latest && primarySpark(latest);
@@ -214,7 +210,7 @@ function JobsSegment(props: { readonly running: number; readonly entries: readon
 			hovercard={hovercard}
 		>
 			<icon key="icon" name="job" tone="warning" />
-			<text key="count" spans={[{ t: formatCount("job", props.running), s: "num" }]} wrap="none" />
+			<text key="count" spans={[{ t: String(props.running), s: "num" }]} wrap="none" />
 			{spark && <MiniSpark spark={spark} />}
 		</row>
 	);
