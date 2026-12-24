@@ -91,6 +91,12 @@ export function pidsCell(unit: UnitSnapshot): string {
 	return unit.pids.length > 0 && !TERMINAL_STATES[unit.state] ? unit.pids.join(",") : "-";
 }
 
+/** The question before a unit is killed. */
+export function killQuestion(unit: UnitSnapshot): string {
+	const pids = pidsCell(unit);
+	return `Kill ${unitName(unit)}${pids === "-" ? "" : ` (pid ${pids})`}?`;
+}
+
 /** Labels aligned with the board table's display cells. */
 export const TABLE_HEADER = [
 	"KIND",

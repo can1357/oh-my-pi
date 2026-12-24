@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `x` in `omp ps` now asks before it kills a process, as the Kill button does, with Cancel preselected
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

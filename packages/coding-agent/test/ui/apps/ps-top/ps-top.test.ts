@@ -106,3 +106,81 @@ test("the process board paints ASCII selection and info shortcuts", () => {
 		model.dispose();
 	}
 });
+
+test("X asks before it kills, and only a picked Kill kills the unit asked about", () => {
+	const opts = { rows: 24 };
+	const acts: string[] = [];
+	let quits = 0;
+	const recording: PsTopHost = {
+		...host(opts),
+		act: async (current, verb) => {
+			acts.push(`${verb} ${current.key}`);
+			return current;
+		},
+	};
+	const model = new PsTopModel(recording, { all: false, rows: () => opts.rows, onQuit: () => void quits++ });
+	model.board.set(board(opts, false));
+	const type = (...keys: string[]) => keys.forEach(key => model.key(key));
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
+	const screen = () => paintAppRows(() => PsTop({ model }), env, 130).join("\n");
+	try {
+		type("down", "x");
+		expect(screen()).toContain("Kill web (pid 100)?");
+		expect(screen()).toContain("[Enter cancel]  Down kill");
+		type("enter");
+		expect(screen()).not.toContain("Kill web");
+		type("x", "x", "enter");
+		type("x", "down", "x", "enter");
+		type("x", "down", "up", "enter");
+		type("x", "down", "escape");
+		type("x", "s", "r", "q");
+		expect([acts, quits]).toEqual([[], 0]);
+
+		type("x", "down");
+		expect(screen()).toContain("Up cancel  [Enter kill]");
+		type("enter");
+		expect(acts).toEqual(["kill web"]);
+
+		type("s", "r");
+		model.action("stop");
+		model.action("restart");
+		expect(acts.slice(1)).toEqual(["stop web", "restart web", "stop web", "restart web"]);
+	} finally {
+		model.dispose();
+	}
+});
+
+test.each([
+	["ends", { state: "exited", pids: [] }],
+	["restarts", { generation: "g2" }],
+] as const)("the kill question closes when its process %s", (_name, change) => {
+	const opts = { rows: 24 };
+	const acts: string[] = [];
+	const recording: PsTopHost = {
+		...host(opts),
+		act: async (current, verb) => {
+			acts.push(`${verb} ${current.key}`);
+			return current;
+		},
+	};
+	const model = new PsTopModel(recording, { all: false, rows: () => opts.rows, onQuit: () => {} });
+	const before = board(opts, false);
+	model.board.set(before);
+	try {
+		model.key("x");
+		model.key("down");
+		model.board.set({
+			...before,
+			reports: before.reports.map(report => ({
+				...report,
+				units: report.units.map(entry => (entry.key === "api" ? { ...entry, ...change } : entry)),
+			})),
+		} as PsBoard);
+		expect(model.killTarget()).toBeUndefined();
+		model.key("enter");
+		model.action("kill-confirm");
+		expect(acts).toEqual([]);
+	} finally {
+		model.dispose();
+	}
+});

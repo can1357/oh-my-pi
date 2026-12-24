@@ -25,6 +25,7 @@ import {
 	flagsCell,
 	formatCommand,
 	idleCell,
+	killQuestion,
 	pidsCell,
 	TABLE_HEADER,
 	TERMINAL_STATES,
@@ -172,6 +173,19 @@ defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 		};
 	}
 
+	const target = model.killTarget();
+	/** The kill question in the footer's rows: Enter picks the bracketed answer. */
+	const killRows = (unit: UnitSnapshot): string[] => {
+		const enter = keyLabel(theme, "enter");
+		const answers =
+			model.killAnswer() === "kill"
+				? `${keyLabel(theme, "up")} cancel  [${enter} kill]`
+				: `[${enter} cancel]  ${keyLabel(theme, "down")} kill`;
+		return [
+			truncate(` ${pen.color(YELLOW, killQuestion(unit))}  It stops at once, without cleanup.`, width),
+			truncate(` ${answers}`, width),
+		];
+	};
 	const rows = model.rows();
 	const reports = model.reports();
 	const all = model.all();
@@ -234,9 +248,11 @@ defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 		rows: [
 			header(title),
 			...window(lines, model.tableTop, bodyHeight, width),
-			...footer(
-				`${keyLabel(theme, "up")}/${keyLabel(theme, "down")} select · ${keyLabel(theme, "enter")} info · l logs · s stop · x kill · r restart · a all scopes · q quit`,
-			),
+			...(target
+				? killRows(target)
+				: footer(
+						`${keyLabel(theme, "up")}/${keyLabel(theme, "down")} select · ${keyLabel(theme, "enter")} info · l logs · s stop · x kill · r restart · a all scopes · q quit`,
+					)),
 		],
 	};
 });

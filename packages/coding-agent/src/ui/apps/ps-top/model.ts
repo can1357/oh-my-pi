@@ -1,12 +1,19 @@
 /**
  * State of the `omp ps` monitor: the board (units grouped by scope, refreshed
  * by a poll and by daemon unit events), the selected unit, the open view
- * (table, info, logs), the transient status line and the pointer kill
- * confirmation. Keys and native events run through here.
+ * (table, info, logs), the transient status line and the question before a
+ * kill. Keys and native events run through here.
  */
 import { type Accessor, batch, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { UnitScope, UnitSnapshot } from "../../../daemon/daemon-types";
-import { type PsBoard, type PsScopeReport, type PsTarget, unitLabel, unitName } from "../../../cli/ps-model";
+import {
+	type PsBoard,
+	type PsScopeReport,
+	type PsTarget,
+	TERMINAL_STATES,
+	unitLabel,
+	unitName,
+} from "../../../cli/ps-model";
 import type { PsTopHost, PsUnitInfo } from "../../../modes/view-model/apps/ps-top";
 
 /** Fallback poll; unit events from the daemon refresh sooner. */
@@ -55,8 +62,10 @@ export class PsTopModel {
 	readonly status = signal<PsStatus | undefined>(undefined);
 	/** Whether the status is still within its time to live. */
 	readonly statusVisible = signal(false);
-	/** Unit id a pointer `Kill` waits on for confirmation. */
-	readonly killConfirm = signal<string | undefined>(undefined);
+	/** The unit `Kill` (its button or X) asked about, as it was then. */
+	readonly killConfirm = signal<UnitSnapshot | undefined>(undefined);
+	/** The kill question's highlighted answer, which Enter picks (`Cancel` first). */
+	readonly killAnswer = signal<"cancel" | "kill">("cancel");
 	readonly target: PsTarget;
 	/** First table body row the terminal shows (resolved while painting). */
 	tableTop = 0;
@@ -139,6 +148,7 @@ export class PsTopModel {
 			this.selected.set(kept);
 			return;
 		}
+		this.killConfirm.set(undefined);
 		const index = Math.max(0, Math.min(this.selected.peek(), rows.length - 1));
 		this.selected.set(index);
 		this.#selectedKey = rows[index]?.unit.id;
@@ -159,6 +169,31 @@ export class PsTopModel {
 		const next = Math.max(0, Math.min(rows.length - 1, index));
 		this.selected.set(next);
 		this.#selectedKey = rows[next]!.unit.id;
+	}
+
+	/** The unit the open kill question asks about; the question closes once that process ended or restarted. */
+	readonly killTarget: Accessor<UnitSnapshot | undefined> = () => {
+		const asked = this.killConfirm();
+		const unit = this.current()?.unit;
+		if (!asked || !unit || this.view() !== "table") return undefined;
+		const same =
+			unit.id === asked.id &&
+			unit.generation === asked.generation &&
+			TERMINAL_STATES[unit.state] === TERMINAL_STATES[asked.state];
+		return same ? unit : undefined;
+	};
+
+	#askKill(): void {
+		batch(() => {
+			this.killAnswer.set("cancel");
+			this.killConfirm.set(this.current()?.unit);
+		});
+	}
+
+	#answerKill(kill: boolean): void {
+		const asked = this.killTarget() !== undefined;
+		this.killConfirm.set(undefined);
+		if (kill && asked) void this.act("kill");
 	}
 
 	async act(verb: "stop" | "kill" | "restart"): Promise<void> {
@@ -237,7 +272,7 @@ export class PsTopModel {
 		void this.refresh();
 	}
 
-	/** Keys — table: ↑/↓ j/k select, ⏎/i info, l logs, s stop, x kill, r restart, a all scopes, q/Esc quit; sub-views: Esc/q back; Ctrl+C quits anywhere. */
+	/** Keys — table: ↑/↓ j/k select, ⏎/i info, l logs, s stop, x kill (asks first), r restart, a all scopes, q/Esc quit; kill question: ←/↑ Cancel, →/↓ Kill, ⏎ picks, Esc/q cancel; sub-views: Esc/q back; Ctrl+C quits anywhere. */
 	key(id: string): boolean {
 		if (id === "ctrl+c") {
 			this.#options.onQuit();
@@ -247,6 +282,14 @@ export class PsTopModel {
 			if (id === "escape" || id === "q") this.closeView();
 			return true;
 		}
+		if (this.killTarget()) {
+			if (id === "escape" || id === "q") this.#answerKill(false);
+			else if (id === "enter") this.#answerKill(this.killAnswer.peek() === "kill");
+			else if (id === "up" || id === "k" || id === "left") this.killAnswer.set("cancel");
+			else if (id === "down" || id === "j" || id === "right") this.killAnswer.set("kill");
+			else if (id === "x") this.#askKill();
+			return true;
+		}
 		if (id === "escape" || id === "q") this.#options.onQuit();
 		else if (id === "up" || id === "k") this.#select(this.selected.peek() - 1);
 		else if (id === "down" || id === "j") this.#select(this.selected.peek() + 1);
@@ -254,7 +297,7 @@ export class PsTopModel {
 		else if (id === "enter" || id === "i") void this.openInfo();
 		else if (id === "l") this.openLogs();
 		else if (id === "s") void this.act("stop");
-		else if (id === "x") void this.act("kill");
+		else if (id === "x") this.#askKill();
 		else if (id === "r") void this.act("restart");
 		else return false;
 		return true;
@@ -276,7 +319,7 @@ export class PsTopModel {
 		if (activate) void this.openInfo();
 	}
 
-	/** The action bar: the keys' code, except that a pointer `Kill` asks first. */
+	/** The action bar: the keys' code. */
 	action(act: string): void {
 		switch (act) {
 			case "info":
@@ -290,14 +333,13 @@ export class PsTopModel {
 				void this.act(act);
 				return;
 			case "kill":
-				this.killConfirm.set(this.current()?.unit.id);
+				this.#askKill();
 				return;
 			case "kill-confirm":
-				this.killConfirm.set(undefined);
-				void this.act("kill");
+				this.#answerKill(true);
 				return;
 			case "kill-cancel":
-				this.killConfirm.set(undefined);
+				this.#answerKill(false);
 				return;
 			case "back":
 				this.closeView();
