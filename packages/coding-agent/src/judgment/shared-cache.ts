@@ -59,6 +59,8 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 	#dropping = false;
 	/** Wake the {@link flush} calls waiting for the queued writes. */
 	readonly #flushes = new Set<() => void>();
+	/** A {@link flush} gave up on the queued writes: until one more is done, nothing waits for them again. */
+	#writesTimedOut = false;
 	#closed: PromiseWithResolvers<void> | undefined;
 	readonly #dbPath: string;
 
@@ -82,6 +84,7 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 				case "recorded":
 					this.#queuedState -= this.#records.shift()?.size ?? 0;
 					this.#dropping = false;
+					this.#writesTimedOut = false;
 					this.#holdProcess();
 					if (this.#records.length === 0) {
 						this.#stopReader();
@@ -162,11 +165,12 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 
 	/** Wait for the queued writes, for at most {@link WRITES_TIMEOUT_MS}; the cache stays usable. */
 	async flush(): Promise<void> {
-		if (!this.#worker || this.#records.length === 0) return;
+		if (!this.#worker || this.#records.length === 0 || this.#writesTimedOut) return;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#flushes.add(resolve);
 		const timer = setTimeout(() => {
 			logger.warn("judgment cache writes still waiting; continuing without them", { queued: this.#records.length });
+			this.#writesTimedOut = true;
 			resolve();
 		}, WRITES_TIMEOUT_MS);
 		await promise;
@@ -174,9 +178,16 @@ export class JudgmentCacheClient implements JudgmentAnswerCache {
 		this.#flushes.delete(resolve);
 	}
 
-	/** Finish the queued writes, for at most {@link WRITES_TIMEOUT_MS}, and stop the worker. */
+	/**
+	 * Finish the queued writes, for at most {@link WRITES_TIMEOUT_MS}, and stop the worker. Writes that
+	 * already outlasted a {@link flush} are given up at once.
+	 */
 	async close(): Promise<void> {
 		if (!this.#worker) return;
+		if (this.#writesTimedOut) {
+			this.#stop();
+			return;
+		}
 		if (!this.#closed) {
 			this.#closed = Promise.withResolvers<void>();
 			this.#worker.ref();
@@ -290,8 +301,12 @@ export function sharedJudgmentCache(): JudgmentAnswerCache | undefined {
 				);
 			};
 			let cache: JudgmentCache | JudgmentCacheClient;
-			if (isMainThread()) cache = new JudgmentCacheClient(dbPath, maintain);
-			else {
+			if (isMainThread()) {
+				const client = new JudgmentCacheClient(dbPath, maintain);
+				// `postmortem.cleanup()` skips the exit-only close below, and its caller may exit right after it.
+				postmortem.register("judgment-cache-writes", () => client.flush());
+				cache = client;
+			} else {
 				// A subagent thread draws no UI: its own connection needs no second thread.
 				cache = JudgmentCache.open(dbPath);
 				maintain();

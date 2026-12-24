@@ -238,6 +238,13 @@ describe("shared judgment cache", () => {
 			await runRpcMode(session);`,
 		},
 		{
+			exit: "an SDK host runs the registered cleanup and exits",
+			skip: false,
+			script: `${RECORD}
+			await postmortem.cleanup();
+			process.exit(0);`,
+		},
+		{
 			// Windows restarts through a child process and an awaited exit cleanup instead.
 			exit: "/restart replaces the process",
 			skip: process.platform === "win32",

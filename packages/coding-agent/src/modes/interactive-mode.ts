@@ -6952,7 +6952,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (process.platform !== "win32") {
-			// The exec ends the cache's worker thread, and the keep-alive cleanup above skips exit-only callbacks.
+			// The exec ends the cache's worker thread: finish the writes queued since the cleanup above.
 			await flushSharedJudgmentCache();
 			try {
 				const env: Record<string, string> = {};

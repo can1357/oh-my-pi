@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { JudgmentRequest, NoulQuestion } from "@oh-my-pi/pi-ai";
 import { type BilledAnswers, JudgmentCacheClient } from "@oh-my-pi/pi-coding-agent/judgment";
@@ -108,6 +108,31 @@ describe("judgment cache client", () => {
 			expect(found).toEqual(billed().answers);
 			other.run("COMMIT");
 		} finally {
+			await client.close();
+			setInteractiveHost(previousHost);
+		}
+	});
+
+	it("does not wait a second time for writes that already used up the limit", async () => {
+		using temp = TempDir.createSync("omp-judgment-shared-");
+		const dbPath = temp.join("cache.db");
+		const previousHost = setInteractiveHost(true);
+		const client = await openClient(dbPath);
+		using other = new Database(dbPath);
+		try {
+			const cached = await client.lookup(MODEL, request("state"));
+			other.run("BEGIN IMMEDIATE");
+			client.record(MODEL, cached, { done: QUESTION }, billed());
+			vi.useFakeTimers();
+			const flushed = client.flush();
+			vi.advanceTimersByTime(3_000);
+			await flushed;
+			vi.useRealTimers();
+			expect(await Promise.race([client.flush().then(() => "flushed"), nextTask()])).toBe("flushed");
+			expect(await Promise.race([client.close().then(() => "closed"), nextTask()])).toBe("closed");
+			other.run("COMMIT");
+		} finally {
+			vi.useRealTimers();
 			await client.close();
 			setInteractiveHost(previousHost);
 		}
