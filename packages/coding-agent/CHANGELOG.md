@@ -2,15 +2,22 @@
 
 ## [Unreleased]
 
-## [19.8.14] - 2026-12-24
-### Breaking Changes
-
-- `/reload-plugins` is replaced by `/reload keep`, which reloads the same sources without breaking the prompt cache.
-
 ### Changed
 
-- `/refresh` is now `/reload`; `/refresh` still works as an alias.
 - Model selection skips unavailable providers without changing preferences; sessions wait for recovery, with shared probes and host-routable transition notices ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
+
+### Added
+
+- Check provider cooldowns and probe recovery immediately with `omp providers` and `/providers`; successful inference clears billing cooldowns ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
+
+### Fixed
+
+- Exhausted providers stay excluded in sessions, benchmarks, per-call workers and the auth gateway until their reset or cooldown expires ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
+- Workers skip unavailable providers across their configured quality chain and continue after quota failures, including with ordinary retries disabled ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
+- Providers with exhausted credits remain unavailable until a recovery probe succeeds, so workers use their fallback chain without spending another turn on the blocked account ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
+- Provider availability checks reuse unchanged cooldown files while observing shared recovery updates immediately ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
+
+## [19.8.14] - 2026-12-24
 
 ### Added
 
@@ -34,9 +41,6 @@
 - Click the first line of a mid-turn aside to fold it and see whether the request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron.
 - With `steeringTarget: aside`, press Enter twice quickly to send a message directly to the running agent instead of opening an aside.
 - When server compaction is unavailable, automatic compaction now prefers a background handoff that reuses the prompt cache and falls back to the next method if the handoff fails. To restore the old priority, put `snapcompact` before `handoff` in `compaction.methodOrder`.
-- `/reload tree` also reloads every live subagent below the current session, and `/reload` works in a subagent's view.
-- The `/reload` completion shows whether context changes are held for the warm prompt cache.
-- Check provider cooldowns and probe recovery immediately with `omp providers` and `/providers`; successful inference clears billing cooldowns ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
 
 ### Fixed
 
@@ -581,12 +585,6 @@
 - Composer predictions, `/btw`, recaps, handoff, and auto-learn now reuse the conversation's prompt cache in Persistent mode without inheriting its deadline, even when extensions rewrite context. Side requests honor the conversation's thinking budgets, Kimi API format, and sampling settings. Handoff keeps the active system prompt and reasoning effort, and auto-learn preserves mid-session reasoning effort changes on GPT-6 Codex. With External Thinking enabled, side requests and native compaction keep native reasoning disabled; native compaction also respects conversation reasoning effort and configured thinking budgets ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)).
 - In Persistent mode, `/fork`, cut forks, and `/tan` clones preserve the conversation's request settings so their first request can reuse its prompt cache.
 - Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
-- `/reload` applies edits to `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `APPEND_SYSTEM.md`, the files passed to `--system-prompt`, `--system-prompt-template` and `--append-system-prompt`, skills, task agents, custom commands, plugins, and (in the TUI) MCP servers; previously it kept the prompt files read at launch and left the rest to `/reload-plugins`. A malformed discovered `SYSTEM_TEMPLATE.md` now warns and uses the bundled prompt instead of failing startup. A `--system-prompt` or `--append-system-prompt` path omp cannot inspect (for example, permission denied) now fails startup instead of being sent as literal prompt text.
-- `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
-- Exhausted providers stay excluded in sessions, benchmarks, per-call workers and the auth gateway until their reset or cooldown expires ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
-- Workers skip unavailable providers across their configured quality chain and continue after quota failures, including with ordinary retries disabled ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
-- Providers with exhausted credits remain unavailable until a recovery probe succeeds, so workers use their fallback chain without spending another turn on the blocked account ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
-- Provider availability checks reuse unchanged cooldown files while observing shared recovery updates immediately ([#16532](https://github.com/can1357/oh-my-pi/pull/16532) by [@Komzpa](https://github.com/Komzpa)).
 
 ## [19.7.0] - 2026-12-15
 

@@ -3651,6 +3651,10 @@ interface FinalizeRunArgs {
 	 * it as salvage (see driveSessionToResult).
 	 */
 	discardSupersededYield?: boolean;
+	/**
+	 * The run's outcome. `refused`: the launch was refused the id because another agent or launch holds it, so it
+	 * never held the id and changes nothing keyed by it.
+	 */
 	done: {
 		exitCode: number;
 		error?: string;
@@ -5792,6 +5796,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		artifactsDir: options.artifactsDir,
 	};
 
+	/**
+	 * The launch reservation of `id` this run took, and the registry holding it (a caller's, `options.launchReservation`,
+	 * stays the caller's to release). The run holds it until nothing of the run can still write or delete anything
+	 * under the id: until its late cleanups settle, else to its end.
+	 */
 	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
 	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
 	let lateCleanupsSettled: Promise<void> | undefined;

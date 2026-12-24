@@ -172,8 +172,6 @@ export async function resolveSharpshooterModel(
 ): Promise<Model | undefined> {
 	const offline = cfgOffline.get(settings);
 	if (offline && !provider) return undefined;
-	const offline = cfgOffline.get(settings);
-	if (offline && !provider) return undefined;
 	const available = modelRegistry.getAvailable();
 	const models = offline ? available.filter(model => model.provider === provider) : available;
 	const selector = cfgSharpshooterModel.get(settings);

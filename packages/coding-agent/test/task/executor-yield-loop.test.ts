@@ -139,6 +139,10 @@ describe("runSubprocess incremental yield loops", () => {
 		});
 	}
 
+	/**
+	 * A mock session for a spawn of `id`, whose session creation registers `id` as running (a revive passes the parked
+	 * ref it reuses).
+	 */
 	function runningSession(id: string, onPrompt: OnPrompt) {
 		const handle = createMockSession(onPrompt);
 		mockCreateAgentSession(options => {

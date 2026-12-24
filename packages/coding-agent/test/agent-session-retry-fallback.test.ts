@@ -4744,4 +4744,120 @@ describe("AgentSession retry fallback", () => {
 		expect(calls).toBe(2);
 		expect(isProviderExhausted(primaryModel.provider)).toBe(false);
 	});
+
+	it("does not cool a provider for a model-scoped quota failure", async () => {
+		const target =
+			getBundledModel("google-antigravity", "claude-sonnet-4-5") ??
+			getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		let calls = 0;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: target, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: currentModel => {
+				calls++;
+				return errorStream(currentModel, {
+					errorStatus: 429,
+					errorCode: "quota_exceeded",
+					errorId: AIError.create(AIError.Flag.UsageLimit),
+					errorMessage: "quota exceeded for this model",
+					errorModelScoped: true,
+				});
+			},
+		});
+		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+		});
+		const session = h.session({ agent, settings });
+
+		await session.prompt("Hit a model-scoped quota limit");
+		await session.waitForIdle();
+
+		expect(calls).toBe(1);
+		expect(isProviderExhausted(target.provider)).toBe(false);
+	});
+
+	it("does not cool a provider when retry.maxDelayMs is 0 and a sibling credential is waiting", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		let calls = 0;
+		let cooledBeforeRetry: boolean | undefined;
+		const mock = createMockModel({ provider: primaryModel.provider, id: primaryModel.id });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				calls++;
+				if (calls === 1) {
+					return errorStream(model, {
+						errorStatus: 429,
+						errorCode: "quota_exceeded",
+						errorId: AIError.create(AIError.Flag.UsageLimit),
+						errorMessage: "quota exceeded",
+					});
+				}
+				cooledBeforeRetry = isProviderExhausted(primaryModel.provider);
+				mock.push({ content: ["ok"] });
+				return mock.stream(model, context, options);
+			},
+		});
+		mockSchedulerWaitWithClock();
+		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({
+			switched: false,
+			retryAtMs: Date.now() + 20_000,
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 1,
+			"retry.maxRetries": 2,
+			"retry.maxDelayMs": 0,
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		const session = h.session({ agent, settings });
+
+		await session.prompt("Wait for sibling with uncapped delay");
+		await session.waitForIdle();
+
+		expect(calls).toBe(2);
+		expect(cooledBeforeRetry).toBe(false);
+		expect(isProviderExhausted(primaryModel.provider)).toBe(false);
+	});
+
+	it("persists the authoritative usage-report reset deadline when absent from error fields", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const now = Date.now();
+		const reportResetAtMs = now + 5 * 60 * 60 * 1_000;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: model =>
+				errorStream(model, {
+					errorStatus: 429,
+					errorCode: "quota_exceeded",
+					errorId: AIError.create(AIError.Flag.UsageLimit),
+					errorMessage: "quota exceeded",
+				}),
+		});
+		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({
+			switched: false,
+			reportResetAtMs,
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": true,
+			"retry.maxRetries": 1,
+			"retry.maxDelayMs": 100,
+			"retry.waitForUsageReset": false,
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		const session = h.session({ agent, settings });
+
+		await session.prompt("Record authoritative usage-report reset");
+		await session.waitForIdle();
+
+		const record = providerExhaustionRecord(primaryModel.provider, now);
+		expect(record?.class).toBe("quota");
+		expect(record?.resetAt).toBe(reportResetAtMs);
+		expect(record?.until).toBe(reportResetAtMs);
+	});
 });

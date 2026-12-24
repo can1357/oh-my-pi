@@ -497,6 +497,8 @@ type UsageLimitOutcome = {
 	priorBlockedUntilMs: number | undefined;
 	priorBlockedUntilTimed: boolean | undefined;
 	reportResetAtMs: number | undefined;
+	/** Authoritative reset deadline (from parsed retry-after/block or usage report), never a heuristic guess. */
+	resetAtMs: number | undefined;
 };
 
 /** Request-time provider for the main Agent; not serialized into session history. */
@@ -1103,12 +1105,8 @@ export class TurnRecovery {
 		return at !== undefined && at > nowMs ? at : undefined;
 	}
 
-	#noteUsageLimitResetAt(provider: string, parsedRetryAfterMs: number | undefined, outcome: UsageLimitOutcome): void {
-		const at =
-			parsedRetryAfterMs !== undefined
-				? (outcome.blockedUntilMs ?? Date.now() + parsedRetryAfterMs)
-				: outcome.reportResetAtMs;
-		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
+	#noteUsageLimitResetAt(provider: string, outcome: UsageLimitOutcome): void {
+		if (outcome.resetAtMs !== undefined) this.#usageLimitResetAt.set(provider, outcome.resetAtMs);
 	}
 
 	/** Every model call, including extension re-prompts, must respect provider cooldowns. */
@@ -1373,8 +1371,12 @@ export class TurnRecovery {
 						priorBlockedUntilMs: outcome.priorBlockedUntilMs,
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
+						resetAtMs:
+							parsedRetryAfterMs !== undefined
+								? (outcome.blockedUntilMs ?? Date.now() + parsedRetryAfterMs)
+								: outcome.reportResetAtMs,
 					};
-					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					this.#noteUsageLimitResetAt(activeModel.provider, recordedOutcome);
 					return recordedOutcome;
 				} catch (error) {
 					if (!bookkeepingTimeout.aborted) throw error;
@@ -1386,8 +1388,9 @@ export class TurnRecovery {
 						priorBlockedUntilMs: undefined,
 						priorBlockedUntilTimed: undefined,
 						reportResetAtMs: undefined,
+						resetAtMs: parsedRetryAfterMs !== undefined ? Date.now() + parsedRetryAfterMs : undefined,
 					};
-					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					this.#noteUsageLimitResetAt(activeModel.provider, recordedOutcome);
 					return recordedOutcome;
 				}
 			})();
@@ -1403,14 +1406,21 @@ export class TurnRecovery {
 			return;
 		}
 		if (this.#availabilityOutcomes.has(message)) return;
-		if ((await this.#usageLimitOutcomes.get(message))?.switchedCredential) return;
+		if (AIError.isModelScopedLimit(message)) return;
+		const usageOutcome = await this.#usageLimitOutcomes.get(message);
+		if (usageOutcome?.switchedCredential) return;
+		const resetAt =
+			message.errorResetAt ??
+			(usageOutcome?.resetAtMs !== undefined && usageOutcome.resetAtMs > Date.now()
+				? usageOutcome.resetAtMs
+				: undefined);
 
 		if (
 			recordProviderFailure(message.provider, {
 				status: message.errorStatus,
 				type: message.errorType,
 				code: message.errorCode,
-				resetAt: message.errorResetAt,
+				resetAt,
 				body: message.errorMessage,
 				credentialVersion: this.#host.modelRegistry.providerCredentialVersion(message.provider),
 				catalogModel: this.#host.modelRegistry.find(message.provider, message.model) !== undefined,
@@ -3918,7 +3928,7 @@ export class TurnRecovery {
 			!retryBudgetExhausted &&
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
-			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
+			(retrySettings.maxDelayMs <= 0 || effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs);
 		// A provider-wide cooldown is only warranted once credential rotation has established that no
 		// sibling account can serve the request now or after a short wait. Cool the provider that
 		// failed, not the active model: /switch may have changed it.

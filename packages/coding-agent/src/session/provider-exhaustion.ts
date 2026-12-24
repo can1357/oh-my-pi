@@ -350,12 +350,18 @@ export function providerExhaustionRecord(provider: string, now = Date.now()): Pr
 	// that the account can serve work again. Only quota has a timed reset.
 	if (!record || record.class !== "quota") return record;
 	if ((record.resetAt ?? record.recordedAt + PROVIDER_EXHAUSTION_COOLDOWN_MS) > now) return record;
-	const cleared = mutate(records => {
-		const current = records.get(provider.toLowerCase());
-		if (current?.revision !== record.revision) return undefined;
-		records.delete(provider.toLowerCase());
-		return current;
-	});
+	let cleared: ProviderExhaustionRecord | undefined;
+	try {
+		cleared = mutate(records => {
+			const current = records.get(provider.toLowerCase());
+			if (current?.revision !== record.revision) return undefined;
+			records.delete(provider.toLowerCase());
+			return current;
+		});
+	} catch (error) {
+		logger.warn("Cannot persist expired provider cooldown cleanup", { provider, error: String(error) });
+		return undefined;
+	}
 	if (cleared) notify(cleared, true);
 	return cleared ? undefined : readPersisted().get(provider.toLowerCase());
 }
