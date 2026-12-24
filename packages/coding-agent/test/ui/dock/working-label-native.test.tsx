@@ -5,22 +5,18 @@ import { signal } from "@oh-my-pi/pi-tui";
 import type { WorkText } from "../../../src/modes/view-model/overlays/running-subagent-badge";
 import { describeAwaitedWork } from "../../../src/modes/view-model/overlays/running-subagent-badge";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { WorkingRow, type WorkingShimmer } from "../../../src/ui/dock";
 import { Shell } from "../../../src/ui/shell/shell";
 import { nativeShell, type NativeShellOptions } from "../../helpers/native-shell";
 
 /** The label of a run waiting for `agents` and `jobs`, with `more` other jobs running. */
-function waiting(agents: number, jobs: number, more = 0): WorkText {
+function waiting(agents: number, jobs: number, more = 0, symbols = currentTheme().symbols): WorkText {
 	const names = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => `${prefix}${i}`);
 	const agentIds = names(agents, "Agent");
 	const jobIds = names(jobs, "job");
 	const running = [...jobIds, ...names(more, "other")].map(id => ({ id }));
-	const text = describeAwaitedWork(
-		{ agents: agentIds, jobs: jobIds },
-		agentIds,
-		{ running, recent: [] },
-		currentTheme().symbols,
-	);
+	const text = describeAwaitedWork({ agents: agentIds, jobs: jobIds }, agentIds, { running, recent: [] }, symbols);
 	if (!text) throw new Error("waits for nothing");
 	return text;
 }
@@ -164,6 +160,18 @@ describe("the waiting line in Tern", () => {
 		text.set(waiting(0, 1));
 		expect(label()).toBe("<job>1");
 		expect(ui.node("el", "line").id).toBe(line);
+	});
+
+	test("a wait for another kind changes the icon and the words when the theme draws both kinds alike", async () => {
+		const symbols = new ThemeSymbols({ preset: "unicode", overrides: { "icon.agents": "●", "icon.job": "●" } });
+		const text = signal(waiting(1, 0, 0, symbols));
+		const { ui, row, drawn, label } = await mounted(text, "classic", STYLES);
+		await using _ = ui;
+		expect(label()).toBe("<users>1");
+		text.set(waiting(0, 1, 0, symbols));
+		expect(label()).toBe("<job>1");
+		expect(row().p?.aria).toBe("1 job");
+		expect(drawn()?.p?.title).toBe("1 job");
 	});
 
 	test.each([

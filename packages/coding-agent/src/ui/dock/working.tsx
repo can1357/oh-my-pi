@@ -166,12 +166,16 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		onCleanup(() => clearInterval(timer));
 	}
 	// The same text again changes no node: a live label is read every second, and its sweep runs on.
+	// The words count too: a theme may draw agents and jobs alike.
 	const own = computed(
 		() => {
 			tick();
 			return typeof spec.label === "function" ? spec.label() : spec.label;
 		},
-		{ equals: (a, b) => a === b || (typeof a === "object" && typeof b === "object" && a.shown === b.shown) },
+		{
+			equals: (a, b) =>
+				a === b || (typeof a === "object" && typeof b === "object" && a.shown === b.shown && a.words === b.words),
+		},
 	);
 	const label = computed(() => {
 		const text = own();
