@@ -101,6 +101,8 @@ export const localModelsScene: SetupScene = {
 		const down = keyLabel(actionKeyId("tui.select.down", "down"));
 		return `${up}/${down} move · ${keyLabel("space")}`;
 	},
+	// Deliberately not a new setup version: users who finished setup are not sent through it again.
+	// They are told how to download a model when they use one that is missing.
 	minVersion: 1,
 	mount(context) {
 		const model = new LocalModelsModel(context);

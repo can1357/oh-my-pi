@@ -45,7 +45,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
    - `openai-speech` calls the selected model's `<baseUrl>/audio/speech` with `{ model, input, response_format, voice? }`; voice is `voice_id`, else the model's configured `voice`, else omitted. This includes compatible providers such as DeepInfra, not just OpenAI.
    - `xiaomi-tts` posts Xiaomi MiMo's TTS request to `<baseUrl>/chat/completions`: the text as an `assistant` message, `instructions` as a leading `user` message when given, and `{ format, voice? }` under `audio`; the reply carries base64 audio at `choices[0].message.audio.data`.
    - A cloud model whose `speechFormats` lacks the requested codec is asked for the other one (MP3 ↔ WAV) and the result goes to the sibling path with that extension; a model that returns neither is recorded as a failure and skipped.
-5. Missing API keys and provider HTTP errors advance to the next candidate. A local `null` response returns its error immediately; other failures do not trigger fallback.
+5. A local model that is not downloaded, a missing API key, and a provider HTTP error advance to the next candidate. When every candidate fails, the result lists each failure, including the command that downloads the local model. A `null` response from a downloaded local model returns its error immediately; other failures do not trigger fallback.
 
 ## Modes / Variants
 
@@ -76,7 +76,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Empty candidate chain: `No available speech model matches the speech role.`
 - All retryable candidates failed: `Speech synthesis failed for every candidate: <provider/model>: <error>; ...`.
 - Cloud HTTP errors include status and at most the first 300 characters of provider detail.
-- A local model that is not downloaded returns the command that downloads it.
+- A local model that is not downloaded is skipped; its download command is in the error when no other candidate works.
 - A local worker `null` response reports the model id and possible worker issue.
 - Caller cancellation, the cloud timeout, filesystem write errors, unsupported speech APIs, and thrown local-worker failures propagate rather than becoming fallback results.
 

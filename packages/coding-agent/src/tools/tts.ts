@@ -147,7 +147,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			if (!audio) {
 				const spec = getTtsLocalModelSpec(model.id);
 				if (spec && !(await ttsCheckpointReady(spec))) {
-					return textResult(new LocalModelMissingError(missingTtsModel(spec)).message);
+					throw new LocalModelMissingError(missingTtsModel(spec));
 				}
 				return textResult(
 					`Local TTS synthesis failed (model=${model.id}). The on-device worker may be unavailable.`,
@@ -221,9 +221,11 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				}
 				return await synthesizeCloud(model, modelCodec, model.api);
 			} catch (error) {
-				if (signal?.aborted || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) {
-					throw error;
-				}
+				const tryNext =
+					error instanceof MissingApiKeyError ||
+					error instanceof ProviderHttpError ||
+					error instanceof LocalModelMissingError;
+				if (signal?.aborted || !tryNext) throw error;
 				failures.push(`${label}: ${error.message}`);
 			}
 		}

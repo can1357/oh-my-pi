@@ -451,7 +451,8 @@ async function loadSherpaModel(
  */
 async function assertModelOnDisk(spec: SttModel, modelKey: SttModelKey): Promise<void> {
 	if (modelDownloadsAllowed() || models.has(modelKey)) return;
-	if (!(await sttModelPresent(spec, sttModelDtypeOverride))) throw new LocalModelMissingError(missingSttModel(spec));
+	if (await sttModelPresent(spec, sttModelDtypeOverride)) return;
+	throw new LocalModelMissingError(await missingSttModel(spec, sttModelDtypeOverride));
 }
 
 async function loadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<LoadedModel> {

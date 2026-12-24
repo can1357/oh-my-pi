@@ -37,9 +37,10 @@ export const INFER_LINGER_MS = 10_000;
 /** Bound on one steady-state `embed`; a longer stall means a hung native runtime (issues #4792, #7352). */
 export const INFER_EMBED_TIMEOUT_MS = 120_000;
 /**
- * Bound on an embed unit's `init` (model load). First use can install the runtime and download the
- * model, so this is generous; past it the child is wedged (issue #12276) and is reaped like a stalled
- * embed, so the caller's retry gets a fresh child instead of the wedged one.
+ * Bound on an embed unit's `init` (model load) since its last `progress`. First use can install the
+ * runtime, so this is generous; past it the child is wedged (issue #12276) and is reaped like a stalled
+ * embed, so the caller's retry gets a fresh child instead of the wedged one. An explicit download reports
+ * progress while bytes arrive, so a slow one is never cut off.
  */
 export const INFER_EMBED_INIT_TIMEOUT_MS = 15 * 60_000;
 /** Prefix of the error a client sees when its tunnel to an infer unit closes. */
@@ -268,6 +269,7 @@ class InferUnit implements ModuleUnit {
 		if (!entry) {
 			// The child answered an orphaned embed: it is not wedged on it after all.
 			const reaper = this.#orphanedReapers.get(message.id);
+			if (message.type === "progress") reaper?.refresh();
 			if (reaper && TERMINAL_REPLIES[message.type] === true) {
 				clearTimeout(reaper);
 				this.#orphanedReapers.delete(message.id);
@@ -277,6 +279,8 @@ class InferUnit implements ModuleUnit {
 		if (TERMINAL_REPLIES[message.type] === true) {
 			this.#inFlight.delete(message.id);
 			clearTimeout(entry.timer);
+		} else if (message.type === "progress") {
+			entry.timer?.refresh();
 		}
 		this.#reply(entry.tunnel, { ...message, id: entry.id });
 	}

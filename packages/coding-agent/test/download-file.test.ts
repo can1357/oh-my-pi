@@ -22,6 +22,33 @@ describe("tool asset downloads", () => {
 		expect(await Bun.file(dest).text()).toBe("tool-bytes");
 	});
 
+	it("counts an idle limit from the last received bytes, not from the start", async () => {
+		using tempDir = TempDir.createSync("omp-tool-download-idle-");
+		const dest = tempDir.join("tool.bin");
+		vi.useFakeTimers();
+		try {
+			let body!: ReadableStreamDefaultController<Uint8Array>;
+			mockDownloadResponse(
+				new Response(new ReadableStream<Uint8Array>({ start: controller => void (body = controller) })),
+			);
+			let received = Promise.withResolvers<void>();
+			const download = downloadFile("https://example.test/tool.bin", dest, {
+				idleTimeoutMs: 1000,
+				onProgress: () => received.resolve(),
+			});
+			for (let i = 0; i < 4; i++) {
+				received = Promise.withResolvers<void>();
+				body.enqueue(new TextEncoder().encode("part"));
+				await received.promise;
+				vi.advanceTimersByTime(800);
+			}
+			vi.advanceTimersByTime(300);
+			await expect(download).rejects.toThrow("Download timed out");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("aborts a stalled response body and removes the partial file", async () => {
 		using tempDir = TempDir.createSync("omp-tool-download-stall-");
 		const dest = tempDir.join("tool.bin");

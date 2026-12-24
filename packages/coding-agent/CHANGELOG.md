@@ -9,6 +9,7 @@
 ### Added
 
 - `omp setup` offers local models with their download sizes; none is selected by default ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
+- Dictation and spoken replies move on to the next configured model when the selected local one is not downloaded ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 - `omp tiny-models` lists and downloads memory search models, and shows which models are already downloaded ([#24178](https://github.com/can1357/oh-my-pi/pull/24178) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed

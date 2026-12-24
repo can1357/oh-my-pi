@@ -41,8 +41,8 @@ export interface InstallPinnedHubFilesOptions {
 
 const HF_RESOLVE_BASE = "https://huggingface.co";
 const READY_MARKER = ".omp-ready";
-/** Whole-file transfer bound, sized for weight files of a few hundred MB. */
-const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
+/** A transfer that receives nothing for this long is stalled; a slow one may take as long as it needs. */
+const DOWNLOAD_IDLE_TIMEOUT_MS = 2 * 60_000;
 
 /** Ready-marker content: changes whenever a pinned file does. */
 function readyStamp(files: readonly PinnedHubFile[]): string {
@@ -82,7 +82,7 @@ async function fetchVerified(
 	logger.debug("pinned hub files: downloading", { url, bytes: file.size });
 	await fs.mkdir(path.dirname(target), { recursive: true });
 	try {
-		await downloadFile(url, part, { signal, timeoutMs: DOWNLOAD_TIMEOUT_MS, onProgress: onBytes });
+		await downloadFile(url, part, { signal, idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS, onProgress: onBytes });
 		const { size } = await fs.stat(part);
 		if (size !== file.size) throw new Error(`${file.target}: expected ${file.size} bytes, received ${size}`);
 		const digest = await sha256File(part);

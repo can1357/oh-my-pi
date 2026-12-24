@@ -34,6 +34,8 @@ export type MnemopiEmbedWorkerInbound =
 export type MnemopiEmbedWorkerOutbound =
 	| { type: "pong"; id: string }
 	| { type: "ready"; id: string }
+	// A download received bytes; the time limits on `init` start over.
+	| { type: "progress"; id: string }
 	| { type: "vectors"; id: string; vectors: number[][] }
 	| { type: "error"; id: string; error: string }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> };

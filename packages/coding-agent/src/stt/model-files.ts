@@ -18,6 +18,14 @@ export function needsEndpointer(spec: SttModelSpec): boolean {
 	return !(spec.engine === "sherpa" && spec.mode === "online");
 }
 
+/** Whether the files of the speech model itself are on disk. */
+function speechModelPresent(spec: SttModelSpec, dtype: TinyModelDtype | undefined): Promise<boolean> {
+	const dir = sttModelCacheDir(spec);
+	return spec.engine === "sherpa"
+		? modelFilesPresent(dir, [...Object.values(spec.files), ...spec.externalData])
+		: transformersModelPresent(dir, WHISPER_LAYOUT, dtype ?? spec.dtype);
+}
+
 /** Whether every file dictation with `spec` loads is on disk, the voice activity detector included. */
 export async function sttModelPresent(spec: SttModelSpec, dtype: TinyModelDtype | undefined): Promise<boolean> {
 	if (
@@ -26,13 +34,19 @@ export async function sttModelPresent(spec: SttModelSpec, dtype: TinyModelDtype 
 	) {
 		return false;
 	}
-	const dir = sttModelCacheDir(spec);
-	return spec.engine === "sherpa"
-		? modelFilesPresent(dir, [...Object.values(spec.files), ...spec.externalData])
-		: transformersModelPresent(dir, WHISPER_LAYOUT, dtype ?? spec.dtype);
+	return speechModelPresent(spec, dtype);
 }
 
-/** The hint for a speech-to-text model that is not on disk. */
-export function missingSttModel(spec: SttModelSpec): MissingLocalModel {
+/**
+ * The hint when {@link sttModelPresent} is false. A model downloaded before omp used the voice
+ * activity detector lacks only that file, so the hint names the detector instead of the model.
+ */
+export async function missingSttModel(
+	spec: SttModelSpec,
+	dtype: TinyModelDtype | undefined,
+): Promise<MissingLocalModel> {
+	if (await speechModelPresent(spec, dtype)) {
+		return { id: "stt:vad", label: "Voice activity detector for dictation", command: "omp setup speech" };
+	}
 	return { id: `stt:${spec.key}`, label: spec.label, command: "omp setup speech" };
 }

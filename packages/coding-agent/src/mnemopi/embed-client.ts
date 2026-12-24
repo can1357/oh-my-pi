@@ -8,7 +8,7 @@
  */
 import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
-import { $env, getFastembedCacheDir, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { $env, formatDuration, getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
 import {
 	INFER_CONNECTION_CLOSED,
 	INFER_EMBED_INIT_TIMEOUT_MS,
@@ -31,7 +31,7 @@ import {
 type EmbedConnection = InferConnection<MnemopiEmbedCall | { type: "ping"; id: string }, MnemopiEmbedWorkerOutbound>;
 
 type PendingRequest =
-	| { kind: "init"; key: string; resolve: (error: string | undefined) => void }
+	| { kind: "init"; key: string; resolve: (error: string | undefined) => void; timer: NodeJS.Timeout }
 	| { kind: "embed"; key: string; resolve: (vectors: number[][] | Error) => void };
 
 /**
@@ -118,33 +118,32 @@ export class MnemopiEmbedClient {
 	async load(
 		model: MnemopiEmbedModelId,
 		cacheDir: string | undefined,
-		// Past the daemon's own init bound the worker is wedged (issue #12276): the caller falls back to
+		// Counted from the last download progress. Past the daemon's own init bound the worker is wedged (issue #12276): the caller falls back to
 		// keyword-only memory instead of waiting forever on a turn or on shutdown.
 		timeoutMs: number = INFER_EMBED_INIT_TIMEOUT_MS,
 		download = false,
 	): Promise<string | undefined> {
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
-		let key: string;
-		let connection: EmbedConnection;
-		try {
-			({ key, connection } = this.#ensureConnection(model, cacheDir));
-			this.#pending.set(id, { kind: "init", key, resolve });
-			connection.send({ type: "init", id, model, cacheDir, ...(download ? { download } : {}) });
-		} catch (error) {
-			this.#pending.delete(id);
-			return error instanceof Error ? error.message : String(error);
-		}
-		try {
-			return await withTimeout(promise, timeoutMs, `mnemopi embed worker did not finish init within ${timeoutMs}ms`);
-		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
+		const { key, connection } = this.#ensureConnection(model, cacheDir);
+		const timer = setTimeout(() => {
+			const reason = download
+				? `the download made no progress for ${formatDuration(timeoutMs)}`
+				: `mnemopi embed worker did not finish init within ${timeoutMs}ms`;
 			// The worker is wedged on `init`: stop waiting on it (releasing the keep-alive and the
 			// lease) and drop the tunnel, so the next load opens a fresh one instead of queueing
 			// behind the wedge. Requests still riding this tunnel would never be answered either.
 			this.#dropConnection(key, connection, reason);
-			return reason;
+			resolve(reason);
+		}, timeoutMs);
+		try {
+			this.#pending.set(id, { kind: "init", key, resolve, timer });
+			connection.send({ type: "init", id, model, cacheDir, ...(download ? { download } : {}) });
+			return await promise;
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
 		} finally {
+			clearTimeout(timer);
 			this.#pending.delete(id);
 		}
 	}
@@ -216,6 +215,10 @@ export class MnemopiEmbedClient {
 		if (message.type === "log" || message.type === "pong") return;
 		const pending = this.#pending.get(message.id);
 		if (!pending) return;
+		if (message.type === "progress") {
+			if (pending.kind === "init") pending.timer.refresh();
+			return;
+		}
 		this.#pending.delete(message.id);
 		if (message.type === "ready") {
 			if (pending.kind === "init") pending.resolve(undefined);

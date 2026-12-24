@@ -445,9 +445,10 @@ export class Vocalizer {
 				)
 			: [];
 		const first = chain[0];
-		// A local head streams through the worker; a cloud head synthesizes per segment.
+		// A chain with a cloud model synthesizes per segment, so a model that cannot speak (a local one
+		// that is not downloaded, too) gives way to the next; a local-only chain streams through the worker.
 		const handle =
-			source && first && first.api !== "local-inference"
+			source && chain.some(model => model.api !== "local-inference")
 				? createCloudSpeechStream({
 						chain,
 						resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),

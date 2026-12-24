@@ -7,6 +7,8 @@ import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import { resetMissingLocalModelsForTests } from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import { missingSttModel } from "@oh-my-pi/pi-coding-agent/stt/model-files";
+import { resolveSttModelSpec } from "@oh-my-pi/pi-coding-agent/stt/models";
 import { STTController, type STTControllerDependencies } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -23,6 +25,15 @@ const registry: STTControllerDependencies["registry"] = {
 	getAll: () => DICTATION_MODELS,
 	resolver: () => () => "test-key",
 };
+
+const WHISPER_BASE_FILES = [
+	"config.json",
+	"preprocessor_config.json",
+	"tokenizer.json",
+	"tokenizer_config.json",
+	"onnx/encoder_model_quantized.onnx",
+	"onnx/decoder_model_merged_quantized.onnx",
+];
 
 const touch = (file: string) => Bun.write(file, "{}");
 
@@ -47,15 +58,7 @@ describe("isSttModelCached completeness", () => {
 		{
 			model: "whisper-base",
 			repo: WHISPER_BASE_REPO,
-			files: [
-				"config.json",
-				"preprocessor_config.json",
-				"tokenizer.json",
-				"tokenizer_config.json",
-				"onnx/encoder_model_quantized.onnx",
-				"onnx/decoder_model_merged_quantized.onnx",
-				"../../istupakov/silero-vad-onnx/silero_vad.onnx",
-			],
+			files: [...WHISPER_BASE_FILES, "../../istupakov/silero-vad-onnx/silero_vad.onnx"],
 		},
 		{
 			model: ONLINE,
@@ -72,6 +75,36 @@ describe("isSttModelCached completeness", () => {
 			expect(await downloader.isSttModelCached(model)).toBe(false);
 			await fs.rename(`${cached}.part`, cached);
 		}
+	});
+});
+
+describe("missingSttModel", () => {
+	let state: SettingsTestState | undefined;
+	let tmp = "";
+
+	beforeEach(async () => {
+		state = beginSettingsTest();
+		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stt-missing-"));
+		setAgentDir(tmp);
+	});
+
+	afterEach(async () => {
+		restoreSettingsTestState(state);
+		await removeWithRetries(tmp);
+	});
+
+	it("names the voice activity detector when it is the only missing file", async () => {
+		const repo = path.join(getTinyModelsCacheDir(), WHISPER_BASE_REPO);
+		const spec = resolveSttModelSpec("whisper-base");
+		const absent = await missingSttModel(spec, undefined);
+		expect(absent.label).toBe(spec.label);
+		for (const file of WHISPER_BASE_FILES) await touch(path.join(repo, file));
+		expect(await downloader.isSttModelCached("whisper-base")).toBe(false);
+		const missing = await missingSttModel(spec, undefined);
+		expect(missing.label).toContain("oice activity detector");
+		expect(missing.label).not.toContain(spec.label);
+		expect(missing.id).not.toBe(absent.id);
+		expect(missing.command).toBe("omp setup speech");
 	});
 });
 

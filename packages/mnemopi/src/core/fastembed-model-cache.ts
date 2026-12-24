@@ -47,3 +47,21 @@ export async function isFastembedModelCached(model: string, cacheDir: string): P
 	);
 	return present.every(Boolean);
 }
+
+/** Bytes of `model` on disk in `cacheDir`, counting the partial file of a running download. */
+export async function fastembedDownloadedBytes(model: string, cacheDir: string): Promise<number> {
+	const source = FASTEMBED_MODEL_SOURCES[model];
+	if (source === undefined) return 0;
+	const modelDir = path.join(cacheDir, source.repo.replace("/", "_"));
+	const sizes = await Promise.all(
+		[...source.files, ...FASTEMBED_TOKENIZER_FILES]
+			.flatMap(file => [file, `${file}.part`])
+			.map(file =>
+				fs.stat(path.join(modelDir, file)).then(
+					stats => stats.size,
+					() => 0,
+				),
+			),
+	);
+	return sizes.reduce((sum, size) => sum + size, 0);
+}

@@ -10,10 +10,11 @@
  */
 
 import { defaultLocalModelInitializer, type StandardEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
 import { claimWorkerStdout, type WorkerStdout } from "../daemon/modules/speech-frames";
 import { startParentWatchdog } from "../subprocess/parent-watchdog";
 import { lineReader } from "../utils/line-reader";
+import { watchFastembedDownload } from "./download-progress";
 import type { MnemopiEmbedModelId, MnemopiEmbedWorkerInbound, MnemopiEmbedWorkerOutbound } from "./embed-protocol";
 
 /** The reply channel, claimed when the worker starts. */
@@ -106,6 +107,11 @@ async function handleEmbed(message: Extract<MnemopiEmbedWorkerInbound, { type: "
 }
 
 async function handleInit(message: Extract<MnemopiEmbedWorkerInbound, { type: "init" }>): Promise<void> {
+	const stopWatching = message.download
+		? watchFastembedDownload(message.model, message.cacheDir ?? getFastembedCacheDir(), () =>
+				send({ type: "progress", id: message.id }),
+			)
+		: undefined;
 	try {
 		await ensureLoaded(message.model, message.cacheDir, message.download);
 		send({ type: "ready", id: message.id });
@@ -115,6 +121,8 @@ async function handleInit(message: Extract<MnemopiEmbedWorkerInbound, { type: "i
 			id: message.id,
 			error: error instanceof Error ? error.message : String(error),
 		});
+	} finally {
+		stopWatching?.();
 	}
 }
 

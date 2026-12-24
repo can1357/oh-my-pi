@@ -164,6 +164,23 @@ describe("cloud speech vocalizer", () => {
 		expect(recording.written[1]![1]).toBeCloseTo(1, 3);
 	});
 
+	test("speaks through the configured cloud fallback when the local model cannot speak", async () => {
+		const settings = Settings.isolated({
+			"speech.enabled": true,
+			"speech.cloud": true,
+			modelRoles: { speech: "local/phonon-31m" },
+			"retry.fallbackChains": { speech: ["gw/eleven"] },
+		});
+		stubLocalStream();
+		// What the client answers for a model that is not downloaded.
+		spyOn(ttsClient, "synthesize").mockResolvedValue(null);
+		const { vocalizer, recording } = cloudVocalizer(settings, async () => wavResult([0.25, 0.5], 24_000));
+
+		await speakEach(vocalizer, "Hello there.");
+
+		expect(recording.written.map(pcm => pcm.length)).toEqual([2]);
+	});
+
 	test.each([
 		{ name: "a 401", error: () => new ProviderHttpError("failed (401)", 401), requests: 1 },
 		{ name: "a 503", error: () => new ProviderHttpError("failed (503)", 503), requests: 2 },

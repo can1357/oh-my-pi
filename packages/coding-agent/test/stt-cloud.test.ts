@@ -5,11 +5,16 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	onMissingLocalModel,
+	resetMissingLocalModelsForTests,
+} from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
 
 import { dictationEditor, dictationOptions } from "./helpers/Ucodingagen26";
@@ -23,11 +28,11 @@ const ZERO_USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-function registryFor(model: Model) {
+function registryFor(...models: Model[]) {
 	return {
 		getError: () => undefined,
-		getAvailable: () => [model],
-		getAll: () => [model],
+		getAvailable: () => models,
+		getAll: () => models,
 		resolver: vi.fn(() => vi.fn().mockResolvedValue("cloud-key")),
 	};
 }
@@ -187,6 +192,42 @@ describe("STTController cloud transcription", () => {
 		expect(stt.state).toBe("idle");
 		expect(microphone).toHaveBeenCalledTimes(1);
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("first clip");
+	});
+
+	describe("when the local model is not downloaded", () => {
+		const local = getBundledModel("local", "whisper-base");
+
+		beforeEach(() => {
+			settings.setModelRole("dictation", "local/whisper-base");
+			vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(false);
+		});
+
+		it("records for the configured cloud fallback", async () => {
+			resetMissingLocalModelsForTests();
+			const hints: string[] = [];
+			const unsubscribe = onMissingLocalModel(message => hints.push(message));
+			cfgRetryFallbackChains.override(settings, { dictation: ["openai/whisper-1"] });
+			const transcribe = vi
+				.spyOn(transcription, "transcribeAudio")
+				.mockResolvedValue({ text: "cloud transcript", usage: ZERO_USAGE });
+			const { stt, editor, options, samples } = capture(cloud, { registry: registryFor(local, cloud) });
+			await stt.toggle(editor, options);
+			samples(new Float32Array([0.25]));
+			await stt.toggle(editor, options);
+			unsubscribe();
+			// An RPC client reports a dictation warning as a failed capture, so the hint is a notice.
+			expect(options.showWarning).not.toHaveBeenCalled();
+			expect(hints).toEqual([expect.stringContaining("omp setup speech")]);
+			expect(transcribe.mock.calls.map(([model]) => model)).toEqual([cloud]);
+			expect(editor.commitVolatileText).toHaveBeenCalledWith("cloud transcript");
+		});
+
+		it("never sends audio to a cloud model the user did not configure", async () => {
+			const { stt, microphone, editor, options } = capture(cloud, { registry: registryFor(local, cloud) });
+			await stt.toggle(editor, options);
+			expect(microphone).not.toHaveBeenCalled();
+			expect(options.showWarning).toHaveBeenCalled();
+		});
 	});
 
 	it("keeps local-inference models on the streaming worker path", async () => {

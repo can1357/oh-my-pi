@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { isFastembedModelCached } from "../src/core/fastembed-model-cache";
+import { fastembedDownloadedBytes, isFastembedModelCached } from "../src/core/fastembed-model-cache";
 
 it("recognizes only complete fastembed@3 models in the Qdrant layout", async () => {
 	await using root = await TempDir.create();
@@ -24,4 +24,14 @@ it("recognizes only complete fastembed@3 models in the Qdrant layout", async () 
 	expect(await cached("custom")).toBe(false);
 	await fs.rm(root.join(repo, "model.onnx_data"));
 	expect(await cached()).toBe(false);
+});
+
+it("counts the partial file of a running download", async () => {
+	await using root = await TempDir.create();
+	const dir = root.join("Qdrant_multilingual-e5-large-onnx");
+	const bytes = () => fastembedDownloadedBytes("fast-multilingual-e5-large", root.path());
+	expect(await bytes()).toBe(0);
+	await Bun.write(`${dir}/model.onnx`, "1234");
+	await Bun.write(`${dir}/model.onnx_data.part`, "123");
+	expect(await bytes()).toBe(7);
 });

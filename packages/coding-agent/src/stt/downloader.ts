@@ -2,7 +2,8 @@ import { normalizeTinyModelDtype } from "../tiny/dtype";
 import { tinyWorkerEnv } from "../tiny/title-client";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { sttModelPresent } from "./model-files";
+import type { MissingLocalModel } from "../downloads/missing-model";
+import { missingSttModel, sttModelPresent } from "./model-files";
 import { resolveSttModelSpec } from "./models";
 
 // ── ONNX Whisper model ─────────────────────────────────────────────
@@ -33,6 +34,11 @@ export interface SttDownloadProgress {
  */
 export async function isSttModelCached(key: string): Promise<boolean> {
 	return sttModelPresent(resolveSttModelSpec(key), normalizeTinyModelDtype(tinyWorkerEnv().PI_TINY_DTYPE));
+}
+
+/** What {@link isSttModelCached} found missing, for the hint. */
+export function missingSttFiles(key: string): Promise<MissingLocalModel> {
+	return missingSttModel(resolveSttModelSpec(key), normalizeTinyModelDtype(tinyWorkerEnv().PI_TINY_DTYPE));
 }
 
 /** Load a cached speech model into the worker. Never downloads; rejects when the load fails. */
