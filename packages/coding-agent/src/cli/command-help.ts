@@ -130,7 +130,7 @@ export const mvHelp = {
 } satisfies CommandMetadata;
 
 export const playHelp = {
-	description: "Replay a /record session recording in the terminal (space pauses, q quits)",
+	description: "Replay a /record session recording in the terminal (arrows seek, space pauses, q quits)",
 } satisfies CommandMetadata;
 
 export const predictHelp = {
