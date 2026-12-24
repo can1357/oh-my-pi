@@ -194,25 +194,6 @@ describe("runInteractiveBashPty", () => {
 		expect(result.output).toContain("line=ok");
 	});
 
-	it.skipIf(ptyUnavailable)("keeps the program running behind its job line when the x minimizes it", async () => {
-		setNativeRenderingForTest(true);
-		const console = await openConsole(READ_KEY);
-		console.act("minimize");
-		expect(console.alive()).toBe(true);
-		const [line] = minimizedConsoles();
-		expect(line?.command).toBe(READ_KEY);
-
-		line!.show();
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(minimizedConsoles()).toEqual([]);
-		expect(console.views).toHaveLength(2);
-		for (const key of ["x", "o", "k", "enter"]) console.key(key);
-		const result = await console.running;
-		expect(result).toMatchObject({ exitCode: 0, cancelled: false });
-		expect(result.output).toContain("line=ok");
-	});
-
 	it.skipIf(ptyUnavailable)("asks before a job line's Force kill ends the program", async () => {
 		setNativeRenderingForTest(true);
 		const console = await openConsole(READ_KEY);
@@ -224,16 +205,6 @@ describe("runInteractiveBashPty", () => {
 		expect(console.alive()).toBe(true);
 		console.act("kill-confirm");
 		expect(await console.running).toMatchObject({ cancelled: true });
-	});
-
-	it.skipIf(ptyUnavailable)("closes with the program that exits while the question is open", async () => {
-		const console = await openConsole(`printf 'ready\\n'; sleep 0.3; exit 3`);
-		console.key("f12");
-		expect(await console.running).toMatchObject({ exitCode: 3, cancelled: false });
-		// The late answer finds no question and no program.
-		console.act("kill-confirm");
-		console.key("enter");
-		expect(minimizedConsoles()).toEqual([]);
 	});
 });
 

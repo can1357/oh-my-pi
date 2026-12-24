@@ -511,6 +511,8 @@ describe("sheets Tern draws", () => {
 		ui.type(ESCAPE);
 		expect(input).toEqual(["y", "\x1b"]);
 		expect(mode.shell.overlays.open()).toBe(true);
+		// The x is the minimize button: it neither ends the program nor asks to.
+		expect(ui.node("button", "minimize").p.icon).toBe("x");
 		ui.click("button", "minimize");
 		expect(minimize).toHaveBeenCalledTimes(1);
 
