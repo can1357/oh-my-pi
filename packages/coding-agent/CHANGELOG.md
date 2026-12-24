@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With a message in the composer, Ctrl+Q and Ctrl+Enter now queue it while a tool approval waits, instead of approving the call. With an empty composer they still approve. ([#24170](https://github.com/can1357/oh-my-pi/pull/24170) by [@Xytronix](https://github.com/Xytronix))
+- Ctrl+Q and Ctrl+Enter no longer queue a blank message when the composer holds only spaces or line breaks. ([#24170](https://github.com/can1357/oh-my-pi/pull/24170) by [@Xytronix](https://github.com/Xytronix))
+- Holding or double-pressing Ctrl+Q or Ctrl+Enter to queue a message no longer approves a tool call that appears right after. ([#24170](https://github.com/can1357/oh-my-pi/pull/24170) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -138,6 +138,7 @@ import type { VimMode } from "./vim";
 import { type Addressee, type DraftAddress, addressPrefix, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
+import { QueueKeyRest } from "./queue-key-rest";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
 import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
@@ -508,6 +509,9 @@ export class Composer {
 	readonly #notice = signal<TspText | undefined>(undefined);
 	/** What Tern shows in an empty draft (the session's title, who the draft goes to); undefined: the default. */
 	readonly #nativePlaceholder = signal<TspText | undefined>(undefined);
+
+	/** The key that just queued a message from here, which does not approve a tool call yet. */
+	readonly queueKeyRest = new QueueKeyRest();
 
 	/** Image slots named by draft atoms. Unreferenced slots remain available to undo until submit. */
 	readonly pendingImages: DraftImage[] = [];
@@ -3513,8 +3517,14 @@ export class Composer {
 				sendable={() => this.#nativeSendable()}
 				hold={() => this.#spaceHold()?.holdKeys()}
 				term={fieldTerm}
-				onEdit={event => this.#onEdit(event)}
-				onUndo={() => this.undo()}
+				onEdit={event => {
+					this.queueKeyRest.end();
+					this.#onEdit(event);
+				}}
+				onUndo={() => {
+					this.queueKeyRest.end();
+					this.undo();
+				}}
 				onKey={key => this.#onKey(key)}
 				onPaste={paste => this.#onPaste(paste)}
 				onSend={text => this.#send(text)}
@@ -3535,6 +3545,7 @@ export class Composer {
 				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}
 				term={composerTerm}
 				onAction={(act, event) => {
+					this.queueKeyRest.end();
 					if (act === "submit") {
 						if (!this.#options.dictating?.()) this.submit();
 					} else if (act === "composer.to.clear") {

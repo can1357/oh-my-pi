@@ -107,4 +107,16 @@ describe("InputController.handleFollowUp image forwarding", () => {
 		expect(t.editor.pendingImages).toEqual([image]);
 		expect(t.editor.pendingImageLinks).toEqual(["local://draft.png"]);
 	});
+
+	it("queues nothing for only whitespace and keeps it, but queues a pasted block alone", async () => {
+		const blank = followUp(true, " \n ", []);
+		await blank.run();
+		expect(blank.session.prompt).not.toHaveBeenCalled();
+		expect(blank.editor.text()).toBe(" \n ");
+
+		const block = followUp(true, "", []);
+		block.editor.insertTextAttachment("line one\nline two");
+		await block.run();
+		expect(block.session.prompt.mock.calls.map(call => call[0])).toEqual(["line one\nline two"]);
+	});
 });

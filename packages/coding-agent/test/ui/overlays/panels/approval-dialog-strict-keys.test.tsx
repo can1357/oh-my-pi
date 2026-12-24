@@ -61,7 +61,14 @@ describe("strict approval keys", () => {
 		const dialog = mount({
 			strictKeys: true,
 			now: () => now,
-			draft: { hasDraft, handleInput: key => void forwarded.push(key), handlePaste: () => {} },
+			draft: {
+				hasDraft,
+				handleInput: key => void forwarded.push(key),
+				queue: () => {},
+				resting: () => undefined,
+				endRest: () => {},
+				handlePaste: () => {},
+			},
 		});
 		now += 10_000;
 		try {

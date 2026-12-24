@@ -14,7 +14,8 @@
  * Enter and the approve keys are ignored for {@link APPROVE_ARM_MS} after the
  * prompt opens, so a key already in flight cannot answer it. With a draft
  * host, typing edits the composer draft; submitting it steers and denies the
- * call. An explicit Deny leaves the draft in place.
+ * call. An explicit Deny leaves the draft in place. An approve key that is also
+ * a follow-up key queues the draft instead of approving while there is one.
  */
 import {
 	type Accessor,
@@ -38,6 +39,7 @@ import "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
 	appApproveKeys,
+	approveKeysFor,
 	appToolsExpandKeys,
 	matchesAnyKey,
 	matchesSelectCancel,
@@ -47,7 +49,7 @@ import { actionKeyId, cancelKbd, kbdOf } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { defaultShellVizPreferences } from "../../../tools/shell-viz";
 import { presentShellScript } from "../../tools/shell-viz";
-import { ActionButton } from "./common";
+import { ActionButton, type ActionButtonProps } from "./common";
 
 /** A scope a grant choice approves (this session, or always once remembered). */
 export interface ApprovalGrant {
@@ -72,6 +74,12 @@ export interface ApprovalDialogOptions {
 	/** The composer draft typing goes to (deny and steer). */
 	readonly draft?: {
 		readonly hasDraft: Accessor<boolean>;
+		/** Queue the draft as a follow-up, as the composer does for `key`; the call stays pending. */
+		queue(key: string): void;
+		/** The key that just queued a message, here or before the prompt opened: it does not approve yet. */
+		readonly resting: Accessor<string | undefined>;
+		/** The user did something else (a button or a choice picked): the resting key approves again. */
+		endRest(): void;
 		handleInput(key: KeyEvent): void;
 		handlePaste(paste: PasteEvent): void;
 	};
@@ -172,6 +180,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	// Navigating while drafting lifts that: the highlight follows the selection and
 	// Enter confirms it, so arrows reach the choices instead of a forced deny.
 	const navigated = signal(false);
+	const resting = () => options.draft?.resting();
 	// A fresh draft starts unnavigated: an arrow pressed before the draft existed
 	// must not turn this draft's Enter into an approval instead of a steer.
 	effect(() => {
@@ -201,6 +210,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const armed = () => now() - openedAt >= APPROVE_ARM_MS;
 	const choose = (id: string) => {
 		if (!ids.includes(id)) return;
+		options.draft?.endRest();
 		if (id === "remember") remember.set(!untrack(remember));
 		else if (id === "deny") props.onDeny();
 		else if (!armed()) return;
@@ -278,6 +288,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			term={() => ({
 				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
 				drafting: drafting(),
+				resting: resting(),
 				draftHost: options.draft !== undefined,
 				strict,
 				expandable: full !== undefined,
@@ -288,7 +299,9 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				if (key.kind === "release") return false;
 				resetCountdown();
 				if (matchesAnyKey(key, appApproveKeys())) {
-					if (armed()) props.onApprove({ kind: "once" });
+					const queues = !matchesAnyKey(key, approveKeysFor(true).approve);
+					if (queues && options.draft?.hasDraft()) options.draft.queue(key.id);
+					else if (key.id !== untrack(resting) && armed()) props.onApprove({ kind: "once" });
 					return true;
 				}
 				if (matchesAnyKey(key, appToolsExpandKeys())) {
@@ -374,6 +387,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				return true;
 			}}
 			onAction={act => {
+				options.draft?.endRest();
 				if (act === "approve") {
 					if (armed()) props.onApprove({ kind: "once" });
 				} else if (act === "deny") props.onDeny();
@@ -492,13 +506,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					tone={() => (current() === "deny" ? "error" : undefined)}
 					keys={cancelKbd()}
 				/>
-				<ActionButton
-					id="approve"
-					label={onceLabel}
-					title={`Approve this call  ${keyTitle(appApproveKeys()[0] ?? "ctrl+enter")}`}
-					tone={() => (current() === "once" ? "accent" : undefined)}
-					keys={kbdOf(appApproveKeys()[0] ?? "ctrl+enter")}
-				/>
+				{() => approveButton(() => (current() === "once" ? "accent" : undefined))}
 			</row>
 		);
 	}
@@ -563,14 +571,22 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					tone="error"
 					keys={cancelKbd()}
 				/>
-				<ActionButton
-					id="approve"
-					label={onceLabel}
-					title={`Approve this call  ${keyTitle(appApproveKeys()[0] ?? "ctrl+enter")}`}
-					tone="accent"
-					keys={kbdOf(appApproveKeys()[0] ?? "ctrl+enter")}
-				/>
+				{() => approveButton("accent")}
 			</row>
+		);
+	}
+
+	/** Approve, with the key that approves now: none while every approve key queues the draft or rests. */
+	function approveButton(tone: ActionButtonProps["tone"]): JSXNode {
+		const key = approveKeysFor(drafting(), resting()).approve[0];
+		return (
+			<ActionButton
+				id="approve"
+				label={onceLabel}
+				title={key === undefined ? "Approve this call" : `Approve this call  ${keyTitle(key)}`}
+				tone={tone}
+				keys={key === undefined ? undefined : kbdOf(key)}
+			/>
 		);
 	}
 }
