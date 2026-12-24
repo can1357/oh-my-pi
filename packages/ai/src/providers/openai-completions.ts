@@ -2722,6 +2722,7 @@ export function getReasoningOpaqueReplay(
 interface CompletionsToolCallIdCompat {
 	requiresMistralToolIds?: boolean;
 	usesOpenAIToolCallIdLimit?: boolean;
+	maxToolCallIdLength?: number;
 }
 
 /** Normalize before dedup for foreign turns, or at encode time for the target's own turns. */
@@ -2734,9 +2735,16 @@ function normalizeCompletionsToolCallId(
 	// A pipe is a literal part of a same-model Chat Completions correlation ID.
 	const pipe = isSameModelSource ? -1 : id.indexOf("|");
 	if (pipe !== -1) return normalizeToolCallId(id.slice(0, pipe), OPENAI_TOOL_CALL_ID_MAX_LENGTH);
-	return compat?.usesOpenAIToolCallIdLimit && id.length > OPENAI_TOOL_CALL_ID_MAX_LENGTH
-		? id.slice(0, OPENAI_TOOL_CALL_ID_MAX_LENGTH)
-		: id;
+	if (compat?.usesOpenAIToolCallIdLimit)
+		return id.length > OPENAI_TOOL_CALL_ID_MAX_LENGTH ? id.slice(0, OPENAI_TOOL_CALL_ID_MAX_LENGTH) : id;
+	// Cap foreign ids only for targets that declare a limit; other gateways carry opaque signature-bearing ids.
+	// Hashing keeps ids that share a long prefix distinct.
+	const maxLength = compat?.maxToolCallIdLength;
+	if (maxLength !== undefined && !isSameModelSource && id.length > maxLength) {
+		const hash = Bun.hash(id).toString(36);
+		return `${id.slice(0, maxLength - hash.length - 1)}_${hash}`;
+	}
+	return id;
 }
 
 function convertCompletionsAudio(
@@ -2772,7 +2780,7 @@ export function convertMessages(
 		? 9
 		: compat.usesOpenAIToolCallIdLimit
 			? OPENAI_TOOL_CALL_ID_MAX_LENGTH
-			: undefined;
+			: compat.maxToolCallIdLength;
 	const duplicateToolCallIdSuffixPrefix = compat.requiresMistralToolIds ? "dup" : undefined;
 	const declaredToolNames = collectDeclaredToolNames(declaredTools);
 	const transformedMessages = transformMessages(

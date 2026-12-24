@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `400 string_above_max_length` on GPT models (targets that limit tool-call ID length, also settable as `compat.maxToolCallIdLength` in models.yml) after switching models mid-session: longer tool-call IDs from the other model are now shortened on replay ([#15056](https://github.com/can1357/oh-my-pi/issues/15056), [#19940](https://github.com/can1357/oh-my-pi/pull/19940) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

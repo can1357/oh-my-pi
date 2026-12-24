@@ -680,6 +680,8 @@ export interface OpenAICompat {
 	emptyLengthFinishIsContextError?: boolean;
 	/** Normalize tool call ids to OpenAI's 40-character limit. Default: auto-detected. */
 	usesOpenAIToolCallIdLimit?: boolean;
+	/** Longest tool call id the target accepts on chat completions; longer foreign ids are hashed. Default: no limit. */
+	maxToolCallIdLength?: number;
 	/**
 	 * Compat deltas applied when a request actually engages thinking mode
 	 * (reasoning requested and not disabled, model reasoning-capable, and not
@@ -1229,6 +1231,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "reasoningDeltasMayBeCumulative"
 			| "emptyLengthFinishIsContextError"
 			| "usesOpenAIToolCallIdLimit"
+			| "maxToolCallIdLength"
 			| "dosePresets"
 			| "promptCacheSessionHeader"
 			| "sessionHeader"
@@ -1269,6 +1272,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 		thinkingKeep?: OpenAICompat["thinkingKeep"];
 		streamIdleTimeoutMs?: number;
 		stripThinkingHistory?: boolean;
+		maxToolCallIdLength?: number;
 		dosePresets?: OpenAICompat["dosePresets"];
 		/** The configured `baseUrl` is the official OpenAI API (provider `openai`); unset otherwise. */
 		officialEndpoint?: boolean;
