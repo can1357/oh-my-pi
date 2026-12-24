@@ -1272,9 +1272,11 @@ export class SecretObfuscator {
 		if (bare === undefined) return undefined;
 		const prefix = placeholder.slice(2, placeholder.indexOf("_"));
 		const bareMapping = this.#deobfuscateMap.get(bare);
-		if (this.#prefixIsSecretShaped(prefix) || this.#prefixSpellsKnownSecretPart(prefix, bareMapping?.secret))
-			return undefined;
-		return bareMapping;
+		if (this.#prefixIsSecretShaped(prefix)) return undefined;
+		// Restoring an owner whose value spells the prefix names nothing new, even
+		// when another secret's value spells it too.
+		if (bareMapping !== undefined && this.#normalizedSecret(bareMapping.secret).includes(prefix)) return bareMapping;
+		return this.#prefixSpellsKnownSecretPart(prefix, bareMapping?.secret) ? undefined : bareMapping;
 	}
 
 	#rememberMintedFriendlyPrefix(secret: string, label: string): void {
@@ -1290,7 +1292,9 @@ export class SecretObfuscator {
 	#normalizedSecret(value: string): string {
 		let normalized = this.#normalizedSecretCache.get(value);
 		if (normalized === undefined) {
-			normalized = sanitizeForCollisionCheck(value);
+			// A placeholder spelled inside a value is a token, not secret text. The
+			// NUL join keeps a match from spanning the removed token.
+			normalized = value.split(PLACEHOLDER_RE).map(sanitizeForCollisionCheck).join("\0");
 			if (this.#normalizedSecretCache.size < MAX_NORMALIZED_SECRET_MEMO)
 				this.#normalizedSecretCache.set(value, normalized);
 		}
@@ -1334,32 +1338,23 @@ export class SecretObfuscator {
 	// `github_pat_abc123…` secret) slipped through at every length above the
 	// exact-fit fixture. A prefix of at least `MIN_OBFUSCATE_SECRET_LEN`
 	// occurring inside any known secret's normalized form is secret-shaped
-	// for this fallback regardless of the secret's total length — unless it
-	// only spells a part of the bare alias's OWN secret (see below), or it is
-	// a known friendly label for that owner (`#isKnownFriendlyPrefix`).
-	// Normalized forms are memoized per raw value.
+	// for this fallback regardless of the secret's total length, unless it is
+	// a known friendly label for the bare alias's owner
+	// (`#isKnownFriendlyPrefix`). Normalized forms are memoized per raw value.
 	//
-	// Why owner-spelled prefixes are allowed: the suffix is a keyed digest of
-	// the owner secret alone, so an owner-spelled prefix restores only that
-	// owner — the value the prefix itself names. It leaks nothing new; the
-	// forger already had to know the owner's plaintext spelling to forge it,
-	// and a legitimate renamed label that happens to be a substring of its
-	// own secret (e.g. `POSTGRES` for `postgres-secret-value-…`) must still
-	// restore on a fresh instance that never minted that label. A prefix
-	// spelling a DIFFERENT secret is the smuggle: it wraps one secret's
-	// plaintext spelling around another secret's suffix to make the token
-	// look pre-redacted, so cross-secret matches still refuse. With no owner
-	// (obfuscate-direction callers), any match refuses.
+	// Outbound, the owner's own value counts too: a label spelling part of it
+	// would send those bytes to the provider. Restoring is different, and
+	// `#lookupLiveAlias` allows an owner-spelled prefix before asking here: the
+	// suffix is a keyed digest of the owner secret alone, so it restores only
+	// the value the prefix itself names, and a renamed label that is a substring
+	// of its own secret (e.g. `POSTGRES` for `postgres-secret-value-…`) must
+	// still restore on a fresh instance that never minted it.
 	//
-	// Exception — whole-secret spelling still refuses even for the owner: a
-	// prefix equal to (or containing) the owner's whole normalized secret is
-	// `#prefixIsSecretShaped`'s domain, exempted for no owner. `_lookupLiveAlias`
-	// checks that first, so this method's owner exemption only covers a
-	// proper part. The floor is `MIN_OBFUSCATE_SECRET_LEN`: a 4-7 char forged
-	// prefix is indistinguishable from a legitimately minted 4-7 char old
-	// friendly label spelling part of its secret (which must still restore on
-	// a fresh instance that never minted it), so sub-floor forgeries stay
-	// allowed here.
+	// A prefix spelling a whole secret is `#prefixIsSecretShaped`'s domain,
+	// exempted for no owner. The floor is `MIN_OBFUSCATE_SECRET_LEN`: a 4-7
+	// char forged prefix is indistinguishable from a legitimately minted 4-7
+	// char old friendly label spelling part of its secret, so sub-floor
+	// forgeries stay allowed here.
 	#prefixSpellsKnownSecretPart(prefix: string, ownerSecret: string | undefined): boolean {
 		if (prefix.length < MIN_OBFUSCATE_SECRET_LEN) return false;
 		if (ownerSecret !== undefined && this.#isKnownFriendlyPrefix(prefix, ownerSecret)) return false;
@@ -1370,9 +1365,6 @@ export class SecretObfuscator {
 			this.#sharedRegexSecretValues,
 		]) {
 			for (const value of values) {
-				// Owner-spelled proper parts are allowed (see above); any other
-				// secret's part — or any part when there is no owner — refuses.
-				if (value === ownerSecret) continue;
 				if (value.length >= prefix.length && this.#normalizedSecret(value).includes(prefix)) return true;
 			}
 		}
@@ -1945,11 +1937,9 @@ export class SecretObfuscator {
 		const bare = placeholderWithoutFriendlyName(placeholder);
 		if (bare === undefined) return placeholder;
 		const prefix = placeholder.slice(2, placeholder.indexOf("_"));
-		// Owner-aware: a placeholder whose bare alias maps live and whose prefix
-		// only spells that same owner's secret keeps its label (it is this
-		// instance's own mint, or a renamed mint of the same secret). A prefix
-		// spelling any OTHER known secret — or any match when the bare alias
-		// has no live owner — strips to bare, as `#prefixIsSecretShaped` always has.
+		// The owner only supplies the known-friendly-label exemption, which keeps
+		// this instance's own mints a fixed point. Any other label spelling part of
+		// a known secret, the owner's included, strips to bare.
 		const ownerSecret = this.#deobfuscateMap.get(bare)?.secret;
 		return this.#prefixIsSecretShaped(prefix) || this.#prefixSpellsKnownSecretPart(prefix, ownerSecret)
 			? bare
@@ -1966,7 +1956,7 @@ export class SecretObfuscator {
 			if (match === null) break;
 			const placeholder = match[0];
 			const replacement = this.#placeholderForCurrentInput(placeholder);
-			if (replacement === placeholder) {
+			if (replacement === placeholder || this.#liesInPlainSecret(text, match.index, placeholder.length)) {
 				resumePlaceholderScanAfterRejectedCandidate(match);
 				continue;
 			}
@@ -1979,6 +1969,20 @@ export class SecretObfuscator {
 		result += text.slice(cursor);
 		resultOrigin += origin.slice(cursor);
 		return { text: result, origin: resultOrigin };
+	}
+
+	/**
+	 * Whether `text[start, start + length)` lies inside an occurrence of a plain
+	 * secret. The literal pass redacts that occurrence whole, so altering the span
+	 * first would stop it matching.
+	 */
+	#liesInPlainSecret(text: string, start: number, length: number): boolean {
+		for (const secret of this.#plainMappings.keys()) {
+			// The earliest occurrence that reaches the span's end covers it if any does.
+			const at = text.indexOf(secret, Math.max(0, start + length - secret.length));
+			if (at !== -1 && at <= start) return true;
+		}
+		return false;
 	}
 
 	stripUnsafeFriendlyPlaceholderPrefixes(text: string, sharedRegexSecretValues: ReadonlySet<string>): string {
