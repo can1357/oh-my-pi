@@ -7,6 +7,8 @@
  */
 
 import { expect, test } from "bun:test";
+import * as path from "node:path";
+import * as url from "node:url";
 import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
@@ -44,6 +46,21 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(propsOf(first).target).toBe("a.ts, b.ts");
 		group.updateResult(result("ok"), false, "b");
 		expect(propsOf(block()).status).toBe("done");
+	});
+
+	test("a running read links to the file without its query until the read resolves", () => {
+		const fileUrl = (file: string) => url.pathToFileURL(file).href;
+		const file = path.resolve("data.json");
+		for (const target of ["data.json?q=last(range(3))", "data.json?q=.items:7-9", `${file}?q=.items`]) {
+			const group = new ReadGroup();
+			const block = mountBlock(group);
+			group.updateArgs({ path: target }, "a");
+			expect(propsOf(block()).target).toContain("data.json?q=");
+			expect(propsOf(block()).href).toBe(fileUrl(file));
+			const resolvedPath = path.resolve("other/data.json");
+			group.updateResult(result("3", { resolvedPath }), false, "a");
+			expect(propsOf(block()).href).toBe(fileUrl(resolvedPath));
+		}
 	});
 
 	test("streaming a compact read redraws its row in place", () => {

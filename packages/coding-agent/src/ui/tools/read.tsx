@@ -189,6 +189,18 @@ export function readLinkPath(details: ReadToolDetails | undefined): string | und
 	return source?.type === "path" && typeof source.value === "string" ? source.value : undefined;
 }
 
+/**
+ * The file a local `path?q=…` target names, without its query and selector. Native clients link a
+ * path target themselves but cannot tell omp's query from a literal file name. Splits at the first
+ * `?`, as the read tool does.
+ */
+export function queryLinkPath(rawPath: string): string | undefined {
+	const query = rawPath.indexOf("?");
+	if (query <= 0 || splitUrlScheme(rawPath) || !new URLSearchParams(rawPath.slice(query + 1)).has("q"))
+		return undefined;
+	return pendingLinkPath(splitTarget(rawPath.slice(0, query)).path);
+}
+
 function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToolDetails): ToolHead {
 	const split = splitTarget(rawPath);
 	const suffix = details?.suffixResolution;
@@ -200,7 +212,7 @@ function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToo
 	const summary = (details as { summary?: { elidedSpans: number } } | undefined)?.summary;
 	if (summary) meta.push(`summary: ${summary.elidedSpans} elided span${summary.elidedSpans === 1 ? "" : "s"}`);
 	const conflicts = (details as { conflictCount?: number } | undefined)?.conflictCount ?? 0;
-	const href = fileHref(readLinkPath(details));
+	const href = fileHref(readLinkPath(details) ?? queryLinkPath(rawPath));
 	return {
 		title: "Read",
 		target: sanitizeText(target) || "…",
