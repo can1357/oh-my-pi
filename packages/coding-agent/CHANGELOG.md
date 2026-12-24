@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Visible messages sent by extensions while the TUI is idle now appear once instead of duplicating until the next redraw.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

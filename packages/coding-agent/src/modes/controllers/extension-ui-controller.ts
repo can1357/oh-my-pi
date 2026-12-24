@@ -1959,7 +1959,9 @@ export class ExtensionUiController {
 		// Streaming cases update via message_end. Gate on initialChatRendered (#1955): a session_start
 		// sendMessage({display:true}) before renderInitialMessages would otherwise be duplicated.
 		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;
-		if (silentAppendBaseline !== undefined && !this.ctx.session.isStreaming) {
+		// Every other send is painted by its message_start event.
+		if (silentAppendBaseline === undefined) return;
+		if (!this.ctx.session.isStreaming) {
 			// Append only the new message instead of replaying the whole transcript (#12183), unless
 			// it did not land as a plain append (queued behind a turn that began meanwhile).
 			const messages = this.ctx.session.messages;
