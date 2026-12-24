@@ -109,6 +109,33 @@ describe("HookToolWrapper", () => {
 		expect(delivered).toEqual(["redaction note\n\ninspect the failure"]);
 	});
 
+	it("delivers call context when the tool returns an error result", async () => {
+		const { delivered, result } = execute([callHook({ additionalContext: "the path was rewritten into a fork" })], "error");
+
+		expect(await result).toMatchObject({ isError: true });
+		expect(delivered).toEqual(["the path was rewritten into a fork"]);
+	});
+
+	it.each(["error", new Error("anchor not found")] as const)(
+		"delivers call context after failure result context (outcome: %s)",
+		async outcome => {
+			const { delivered, result } = execute(
+				[
+					callHook({ additionalContext: "the path was rewritten into a fork" }),
+					hook("tool_result", event => {
+						if (event && typeof event === "object" && "isError" in event && event.isError === true) {
+							return { additionalContext: "inspect the failure" };
+						}
+					}),
+				],
+				outcome,
+			);
+			if (outcome instanceof Error) await expect(result).rejects.toBe(outcome);
+			else expect(await result).toMatchObject({ isError: true });
+			expect(delivered).toEqual(["inspect the failure", "the path was rewritten into a fork"]);
+		},
+	);
+
 	it.each([true, false])(
 		"retains redaction and details alongside context-only hooks (redacts first: %s)",
 		async first => {
