@@ -36,14 +36,14 @@ export const cfgGcStrip = register({ id: "gc.strip", type: "boolean", default: f
 
 export const cfgGcStripAfterDays = register({ id: "gc.stripAfterDays", type: "number", default: 30 });
 
-// Opt-in: replaces old tool output in finished subagents' transcripts with a marker, for good. Deletes no file.
-// Never touches transcripts with entries from before omp 19.8.14.
+// Opt-in: replaces old tool output in finished subagents' transcripts, except its end, with a marker, for good.
+// Deletes no file.
 export const cfgGcSubagentOutput = register({ id: "gc.subagentOutput", type: "boolean", default: false });
 
 export const cfgGcSubagentOutputAfterDays = register({
 	id: "gc.subagentOutputAfterDays",
 	type: "number",
-	default: 90,
+	default: 30,
 });
 
 // Opt-in: an interactive launch starts a detached `omp gc --compress --apply`

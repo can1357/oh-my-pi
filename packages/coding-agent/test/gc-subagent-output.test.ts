@@ -6,7 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { type GcCommandFlags, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { applySubagentOutput, planSubagentOutput } from "@oh-my-pi/pi-coding-agent/cli/gc-subagent-output";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -21,12 +21,9 @@ import { plainToolRows } from "./ui/tools/screens";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 const TS = "2026-01-01T00:00:00.000Z";
-const BIG = "subagent output line\n".repeat(50);
+const BIG = "subagent output line\n".repeat(200);
 
 type Entry = Record<string, unknown>;
-
-/** The oldest build whose transcripts the phase touches. */
-const CUTOFF = "19.8.14";
 
 let root = "";
 let settingsState: SettingsTestState | undefined;
@@ -88,7 +85,7 @@ const named = (id: string, name: string, args: Entry): Entry => ({
 
 const INIT = { type: "session_init", systemPrompt: ["sys"], task: "do it", tools: ["bash"] };
 
-/** A transcript: header, `before` entries, then `messages`, chained by parent id and stamped by {@link CUTOFF}. */
+/** A transcript: header, `before` entries, then `messages`, chained by parent id. */
 function transcript(messages: Entry[], before: Entry[] = [], header: Entry = {}): string {
 	const entries = [...before, ...messages.map(message => ({ type: "message", message }))];
 	const records = [
@@ -97,7 +94,7 @@ function transcript(messages: Entry[], before: Entry[] = [], header: Entry = {})
 			id: `e${i}`,
 			parentId: i ? `e${i - 1}` : null,
 			timestamp: TS,
-			runtime: { version: CUTOFF },
+			runtime: { version: "19.8.14" },
 			...entry,
 		})),
 	];
@@ -106,17 +103,6 @@ function transcript(messages: Entry[], before: Entry[] = [], header: Entry = {})
 
 const subagent = (...messages: Entry[]) => transcript(messages, [INIT], { forkTrigger: "task" });
 const finished = (...messages: Entry[]) => subagent(user("go"), ...messages, call("answer", "yield"), yielded("done"));
-
-/** `text` with entry `index` (all when omitted) stamped `runtime` instead. */
-const stamped = (text: string, runtime: unknown, index?: number): string =>
-	text
-		.trimEnd()
-		.split("\n")
-		.map((line, i) =>
-			i === 0 || (index !== undefined && i !== index + 1) ? line : JSON.stringify({ ...JSON.parse(line), runtime }),
-		)
-		.map(line => `${line}\n`)
-		.join("");
 
 const family = (id = "root") => path.join(getSessionsDir(root), "project", id);
 
@@ -149,9 +135,13 @@ function toolResultOf(messages: readonly AgentMessage[], id: string): ToolResult
 	for (const message of messages) if (message.role === "toolResult" && message.toolCallId === id) return message;
 	throw new Error(`No tool result ${id}`);
 }
-const EXPIRED = "[Output expired: omp gc removed this old subagent tool output";
-const expired = (...logs: number[]) => [
-	{ type: "text", text: `${EXPIRED}${logs.length ? `. Logs it referred to: ${logs.map(spillUrl).join(", ")}` : ""}]` },
+/** What is left of a result of `text`: the marker, naming `logs`, and the end. */
+const expired = (text: string, ...logs: number[]): TextContent[] => [
+	{
+		type: "text",
+		text: `[Output expired: omp gc removed this old subagent tool output and kept only its end${logs.length ? `. Logs it referred to: ${logs.map(spillUrl).join(", ")}` : ""}]`,
+	},
+	{ type: "text", text: text.slice(-2000) },
 ];
 /** Messages of a transcript as a resume rebuilds them. */
 async function reopen(name: string): Promise<AgentMessage[]> {
@@ -162,11 +152,12 @@ async function reopen(name: string): Promise<AgentMessage[]> {
 	await manager.close();
 	return messages;
 }
-/** The card a reopened transcript shows for the result of call `id`. */
+/** The expanded card a reopened transcript shows for the result of call `id`. */
 function cardOf(messages: readonly AgentMessage[], id: string, args: Entry): string {
 	const { toolName, content, details, isError } = toolResultOf(messages, id);
 	const card = new ToolCall({ id, name: toolName, presenter: toolPresenter(toolName), args });
 	card.updateResult({ content, details, isError }, false);
+	card.setExpanded(true);
 	return plainToolRows(card, staticEnvironment(loadThemeSync("dark"))).join("\n");
 }
 const readMessages = async (name: string) => messagesOf(await Bun.file(path.join(family(), name)).text());
@@ -193,12 +184,14 @@ describe("omp gc subagent output", () => {
 	});
 
 	test("gc.subagentOutput adds the phase, and gc.subagentOutputAfterDays sets its age", async () => {
-		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a")) }, 20);
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a")) }, 29);
 		const config = path.join(root, "config.yml");
 		await Bun.write(config, "gc:\n  subagentOutput: true\n");
 		expect((await runGcCommand({ flags: { agentDir: root } })).subagentOutput).toMatchObject({ wouldExpire: 0 });
-		await Bun.write(config, "gc:\n  subagentOutput: true\n  subagentOutputAfterDays: 10\n");
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a")) }, 31, family("older"));
 		expect((await runGcCommand({ flags: { agentDir: root } })).subagentOutput).toMatchObject({ wouldExpire: 1 });
+		await Bun.write(config, "gc:\n  subagentOutput: true\n  subagentOutputAfterDays: 10\n");
+		expect((await runGcCommand({ flags: { agentDir: root } })).subagentOutput).toMatchObject({ wouldExpire: 2 });
 	});
 
 	test("replaces only the output of finished subagents, and touches no other file", async () => {
@@ -244,10 +237,10 @@ describe("omp gc subagent output", () => {
 
 		const messages = await readMessages("Sub.jsonl");
 		const ok = messages.indexOf(toolResultOf(messages, "ok"));
-		expect(messages[ok]).toMatchObject({ toolCallId: "ok", isError: false, content: expired(1) });
+		expect(messages[ok]).toMatchObject({ toolCallId: "ok", isError: false, content: expired(BIG, 1) });
 		expect(messages.toSpliced(ok, 1)).toEqual(original.toSpliced(ok, 1));
 		const child = await readMessages("Sub/Sub.Child.jsonl");
-		expect(toolResultOf(child, "n").content).toMatchObject(expired(4));
+		expect(toolResultOf(child, "n").content).toEqual(expired(`${BIG}Read ${spillUrl(4)}`, 4));
 		const stat = await fs.stat(sub);
 		expect(stat.mode & 0o777).toBe(0o600);
 		expect(Math.abs(stat.mtimeMs - mtimeMs)).toBeLessThan(1);
@@ -270,23 +263,47 @@ describe("omp gc subagent output", () => {
 		expect(await snapshot()).toEqual(before);
 	});
 
-	test.each<[string, unknown, number | undefined]>([
-		["one entry by an older build", { version: "19.8.13" }, 0],
-		["one entry by an unknown build", undefined, 0],
-		["a build with an unreadable version", { version: "dev" }, undefined],
-		["a prerelease of the cutoff", { version: `${CUTOFF}-canary.1` }, undefined],
-	])("keeps a whole transcript with %s", async (_name, runtime, index) => {
-		const text = finished(call("a"), result("a", 1), call("b"), result("b"));
-		await writeFamily({
-			"Sub.jsonl": stamped(text, runtime, index),
-			"New.jsonl": stamped(text, { version: "20.0.0" }),
-		});
-		const before = await snapshot();
-		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 1, expired: 1, errors: [] });
+	const texts = (...parts: string[]): TextContent[] => parts.map(text => ({ type: "text", text }));
+	const image: ImageContent = { type: "image", data: "aGk=", mimeType: "image/png" };
+	const ERROR = "Error: the build failed\nexit status 3\n";
+	const PAIR = "\u{1f600}";
+	test.each<[string, ToolResultMessage["content"], ToolResultMessage["content"]]>([
+		["an error it ends with", texts(BIG + ERROR), expired(BIG + ERROR)],
+		[
+			"the joined end of several text blocks",
+			[...texts(BIG, "one"), image, ...texts("two")],
+			[...expired(`${BIG}\none\ntwo`), image],
+		],
+		["no half of a character", texts(`${BIG}${PAIR}${"x".repeat(1999)}`), expired("x".repeat(1999))],
+		[
+			"a whole character at the cut",
+			texts(`${BIG}${PAIR}${"x".repeat(1998)}`),
+			expired(`${PAIR}${"x".repeat(1998)}`),
+		],
+		["all of a result no longer than the end kept", texts("y".repeat(2000)), texts("y".repeat(2000))],
+	])("keeps %s, and a second run changes nothing", async (_name, content, kept) => {
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a", undefined, { content })) });
+		await expireGc();
+		expect(toolResultOf(await reopen("Sub.jsonl"), "a").content).toEqual(kept);
 		const after = await snapshot();
-		expect(Object.keys(before).filter(name => after[name] !== before[name])).toEqual([
-			"sessions/project/root/New.jsonl",
-		]);
+		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, errors: [] });
+		expect(await snapshot()).toEqual(after);
+	});
+
+	test("keeps a short result whole, however large its details", async () => {
+		const short = result("a", undefined, {
+			content: texts("short"),
+			details: { trace: { history: [{ text: BIG }] } },
+		});
+		await writeFamily({ "Sub.jsonl": finished(call("a"), short) });
+		const before = await snapshot();
+		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, errors: [] });
+		expect(await snapshot()).toEqual(before);
+	});
+
+	test("expires a transcript an earlier build wrote", async () => {
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a")).replaceAll("19.8.14", "19.8.13") });
+		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 1, errors: [] });
 	});
 
 	test("keeps the output of a killed subagent", async () => {
@@ -355,17 +372,31 @@ describe("omp gc subagent output", () => {
 			},
 		],
 	])(
-		"an expired %s result keeps no copy of its text, and its reopened card renders",
+		"an expired %s result keeps no other copy of its text, and its reopened card shows the marker and the end",
 		async (toolName, args, details) => {
 			await writeFamily({
-				"Sub.jsonl": finished(named("a", toolName, args), result("a", undefined, { toolName, details })),
+				"Sub.jsonl": finished(
+					named("a", toolName, args),
+					result("a", undefined, { toolName, details, content: texts(BIG + ERROR) }),
+				),
 			});
 			expect((await expireGc()).subagentOutput).toMatchObject({ records: 1, errors: [] });
 			expect(await Bun.file(path.join(family(), "Sub.jsonl")).text()).not.toContain(COPY);
 			const card = cardOf(await reopen("Sub.jsonl"), "a", args);
 			expect(card.split("[Output expired")).toHaveLength(2);
+			expect(card).toContain("exit status 3");
 		},
 	);
+
+	test("output that only quotes the marker keeps its tool's card", async () => {
+		const [marker, end] = expired(BIG).map(block => block.text);
+		const details = { matchCount: 1, fileCount: 1, displayContent: "1:x" };
+		for (const quote of [[`${marker}\n${end}`], [`x ${marker}`, end!], [marker!], [`${marker}\n[x]`, end!]]) {
+			const quoting = result("a", undefined, { toolName: "grep", content: texts(...quote), details });
+			await writeFamily({ "Sub.jsonl": finished(named("a", "grep", { pattern: "x" }), quoting) });
+			expect(cardOf(await reopen("Sub.jsonl"), "a", { pattern: "x" })).toContain("Grep: x");
+		}
+	});
 
 	test.each(["fails", "is skipped"])(
 		"a rewrite that %s leaves its transcript alone and not the others",
@@ -460,6 +491,6 @@ describe("omp gc subagent output", () => {
 
 		expect((await expireGc()).subagentOutput).toMatchObject({ scanned: 1, expired: 2, errors: [] });
 		const text = gunzipSync(await Bun.file(path.join(archived, "Zipped.jsonl.gz")).bytes()).toString();
-		expect(toolResultOf(messagesOf(text), "a").content).toMatchObject(expired(1));
+		expect(toolResultOf(messagesOf(text), "a").content).toEqual(expired(BIG, 1));
 	});
 });

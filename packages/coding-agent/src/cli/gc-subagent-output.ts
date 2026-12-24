@@ -2,20 +2,20 @@
  * Expiry of old subagent tool output (`omp gc --subagent-output`).
  *
  * In a session family (a root transcript plus its artifact tree) that has been
- * idle, the successful tool results of finished Task subagents lose their text
- * to a marker. Only those transcripts are rewritten. No file is deleted: the
+ * idle, the successful tool results of finished Task subagents lose their text,
+ * except its end, to a marker. Only those transcripts are rewritten. No file is deleted: the
  * marker names every spill log (`local://<N>.log`) the result referred to, so
  * a full output saved there can still be read.
  *
  * What a tool recorded about its result is trusted: a failure recorded as a
- * success expires. Older builds recorded less, so a transcript is left alone
- * unless builds from {@link OLDEST_WRITER} on wrote every entry of it.
+ * success expires, and only what it says at its end is kept.
  */
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import { errorMessage, isEnoent, isRecord, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
+import { insideSurrogatePair } from "@oh-my-pi/pi-utils/regex/alphabet";
 import { sessionArtifactsPath } from "../session/session-db-purge";
-import { CURRENT_SESSION_VERSION, SESSION_TITLE_SLOT_ENTRY_TYPE } from "../session/session-entries";
+import { CURRENT_SESSION_VERSION } from "../session/session-entries";
 import type { FileSessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import { endsRunOnYield, yieldItem } from "../task/yield-sections";
@@ -23,9 +23,8 @@ import { normalizeToolName } from "../tools/builtin-names";
 import { formatExpiredOutputNotice } from "../tools/output-meta-format";
 import { parseRecord, rewriteTranscript, transcriptLines } from "./gc-strip";
 
-/** The oldest build whose recorded results {@link mustStay} relies on. */
-const OLDEST_WRITER = "19.8.14";
-const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
+/** Characters kept from the end of a result, where errors usually are. */
+const KEPT_CHARS = 2000;
 
 /**
  * Built-in tools whose results are only output. Results that carry state,
@@ -63,10 +62,12 @@ const BLOB_REF_RE = /\bblob:sha256:[a-f0-9]{64}\b/gi;
 
 type JsonRecord = Record<string, unknown>;
 
-/** A successful tool result whose text is only output. */
+/** A successful tool result whose text is only output, and longer than what is kept of it. */
 interface ExpirableResult {
 	message: JsonRecord;
 	content: readonly unknown[];
+	/** Its text blocks, joined. */
+	text: string;
 	details?: JsonRecord;
 }
 
@@ -74,7 +75,7 @@ interface ExpirableResult {
 export interface SubagentOutputPlan {
 	file: string;
 	stat: BigIntStats;
-	/** Replacement text of each expiring result, by line index. */
+	/** Marker of each expiring result, by line index. */
 	markers: Map<number, string>;
 	/** JSONL bytes removed; uncompressed for an archived `.jsonl.gz`. */
 	bytes: number;
@@ -134,20 +135,24 @@ function expirableResult(message: JsonRecord): ExpirableResult | undefined {
 	if (message.role !== "toolResult" || message.isError !== false || typeof toolName !== "string") return undefined;
 	// Already pruned to a notice (by compaction or an earlier run), or needed verbatim by its provider.
 	if (message.prunedAt !== undefined || message.providerMetadata !== undefined) return undefined;
-	if (!Array.isArray(content) || !content.some(block => isRecord(block) && block.type === "text")) return undefined;
+	if (!Array.isArray(content)) return undefined;
+	const text = content.flatMap(block => (isRecord(block) && block.type === "text" ? [block.text] : [])).join("\n");
+	if (text.length <= KEPT_CHARS) return undefined;
 	if (details !== undefined && (!isRecord(details) || mustStay(details))) return undefined;
 	if (!isOutputTool(toolName, details)) return undefined;
-	return { message, content, details };
+	return { message, content, text, details };
 }
 
 /**
- * Replace a tool result's text with `marker`, in place. Images stay. `prunedAt`
+ * Replace a tool result's text with `marker` and its end, in place. Images stay. `prunedAt`
  * tells providers that bind signed thinking to the history before it that this
  * history was rewritten.
  */
-function expireResult({ message, content, details }: ExpirableResult, marker: string, expiredAt: number): void {
+function expireResult({ message, content, text, details }: ExpirableResult, marker: string, expiredAt: number): void {
+	const cut = text.length - KEPT_CHARS;
 	message.content = [
 		{ type: "text", text: marker },
+		{ type: "text", text: text.slice(insideSurrogatePair(text, cut) ? cut + 1 : cut) },
 		...content.filter(block => !isRecord(block) || block.type !== "text"),
 	];
 	message.prunedAt = expiredAt;
@@ -168,16 +173,6 @@ function endsRun(message: JsonRecord): boolean {
 	if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError !== false) return false;
 	const item = yieldItem(message.details);
 	return item !== undefined && endsRunOnYield(item, false);
-}
-
-/** Whether a build from {@link OLDEST_WRITER} on wrote `entry`; false when it does not say. */
-function isRecentEntry({ runtime }: JsonRecord): boolean {
-	return (
-		isRecord(runtime) &&
-		typeof runtime.version === "string" &&
-		VERSION_RE.test(runtime.version) &&
-		Bun.semver.order(runtime.version, OLDEST_WRITER) >= 0
-	);
 }
 
 /** Plan expiring `file`; undefined unless it is a finished Task subagent's with output to expire. */
@@ -203,8 +198,6 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 			sawHeader = true;
 			continue;
 		}
-		if (record.type === SESSION_TITLE_SLOT_ENTRY_TYPE) continue;
-		if (!isRecentEntry(record)) return undefined;
 		const message = record.type === "message" && isRecord(record.message) ? record.message : undefined;
 		const isTurn = record.type === "message" || record.type === "custom_message";
 		if (typeof record.id === "string") {

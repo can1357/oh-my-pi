@@ -87,7 +87,7 @@ test("--apply rewrites only the finished subagents the Task path recorded", asyn
 		flags: { agentDir: workspace.join("agent"), subagentOutput: true, apply: true },
 	});
 
-	expect(subagentOutput).toMatchObject({ wouldExpire: 3, expired: 3, records: 5, errors: [] });
+	expect(subagentOutput).toMatchObject({ wouldExpire: 3, expired: 3, records: 3, errors: [] });
 	const after = await read();
 	const changed = files.filter(file => after.get(file) !== before.get(file));
 	expect(changed.map(file => path.basename(file)).sort()).toEqual(["Reads.jsonl", "Text.jsonl", "Yields.jsonl"]);
@@ -95,7 +95,8 @@ test("--apply rewrites only the finished subagents the Task path recorded", asyn
 	expect(left).toHaveLength(files.length - 1);
 	// The shell trace a bash result carries repeats what the command printed.
 	const text = files.find(file => path.basename(file) === "Text.jsonl")!;
-	expect(before.get(text)).toContain("59990");
-	expect(after.get(text)).not.toContain("59990");
+	expect(before.get(text)).toContain("59500");
+	expect(after.get(text)).not.toContain("59500");
+	expect(after.get(text)).toContain("59990");
 	expect(after.get(text)).toContain(`Logs it referred to: ${spillUrl(0)}]`);
 }, 30_000);
