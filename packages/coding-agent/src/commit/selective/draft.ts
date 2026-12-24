@@ -174,6 +174,8 @@ type ReadFiles = (
 /** What a path argument named when it was resolved: the files read for it, and whether it was a glob. */
 interface Named {
 	files: FileChange[];
+	/** Named paths still unread; absent once `#read` has loaded them. */
+	unread?: readonly UnreadFile[];
 	glob: boolean;
 }
 
@@ -1109,7 +1111,9 @@ export class Draft {
 				touched++;
 			}
 		}
-		if (pattern && touched === 0) {
+		// A repeated grep is a zero-line result; it throws only when nothing covered could hold a text line.
+		const unread = named ? named.unread : this.#unread;
+		if (pattern && touched === 0 && files.every(file => file.whole) && !unread?.length) {
 			throw new Error(`No change line matches /${target.grep}/.`);
 		}
 		return `${take ? "Selected" : "Deselected"} ${touched} change line(s).`;
