@@ -29,6 +29,7 @@ const FRAME: usize = 4;
 const HEADER: usize = 44;
 pub const MAX_DURATION_MS: u32 = 300_000;
 pub const MAX_WAV_BYTES: u32 = 44 + MAX_DURATION_MS * 192;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const POLL: Duration = Duration::from_millis(5);
 /// Packet-time jitter tolerated before a gap counts as silence (1 ms).
 #[cfg(any(target_os = "windows", test))]
@@ -215,6 +216,7 @@ impl Capture<'_> {
 	}
 
 	/// Keep even Vec's geometric growth within the approved WAV budget.
+	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 	fn reserve_packet(&mut self, bytes: usize) -> usize {
 		let n = bytes.min(self.limit - self.wav.len());
 		let end = self.wav.len() + n;
@@ -225,6 +227,7 @@ impl Capture<'_> {
 		n
 	}
 
+	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 	fn push(&mut self, bytes: &[u8]) {
 		let n = self.reserve_packet(bytes.len());
 		self.wav.extend_from_slice(&bytes[..n]);
@@ -276,6 +279,7 @@ impl Capture<'_> {
 		}
 	}
 
+	#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 	fn pause(&self) {
 		std::thread::sleep(POLL.min(self.by.saturating_duration_since(Instant::now())));
 	}
