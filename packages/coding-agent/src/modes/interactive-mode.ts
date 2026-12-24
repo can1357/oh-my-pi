@@ -826,6 +826,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly statusLine: SessionStatusLine;
 	readonly #presenter: TranscriptPresenter;
 	readonly #messageEnv: MessageFaceEnv;
+	/** Topic names of the main chat's prompts, by prompt timestamp. */
+	readonly #topicNames = signal<ReadonlyMap<number, string>>(new Map());
+	/** The host draws topics (terminal feature `topics`). */
+	#topicsShown = false;
 	readonly #working: WorkingRows;
 	/** The view's display flags as signals the blocks read. */
 	readonly #display: DisplayFlags = {
@@ -1431,6 +1435,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// from the claim on, so the host's scheduled prompts the replica switch re-arms can never fire.
 		this.session.setCollabReplica(guest !== undefined);
 		if (!guest) this.#syncTranscriptPresenters();
+		// The room's host groups the chat; the replica mirrors the entries it saves.
+		if (this.#topicsShown) this.#syncTopics();
 	}
 	#streamPublisher: StreamPublisher | undefined;
 	#recorder: SessionRecorder | undefined;
@@ -1895,6 +1901,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			hour12: this.shell.hour12,
 			promptZones: promptZonesEnabled,
 			magicKeywords: () => enabledMagicKeywords(this.settings),
+			topic: at => this.#topicNames().get(at),
 			onUserAction: (act, prompt) => this.#onPromptAction(act, prompt),
 			get fleet() {
 				return host.#fleet;
@@ -2344,6 +2351,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#effect(() => {
 			const homed = this.shell.native() && this.shell.host?.checkoutShown() === true;
 			untrack(() => this.statusLine.setCheckoutHomed(homed));
+		});
+		// Topics cost model calls: none are requested for a terminal that does not draw them.
+		this.#effect(() => {
+			const shown = this.shell.native() && this.shell.host?.feature("topics") === true;
+			untrack(() => {
+				if (shown === this.#topicsShown) return;
+				this.#topicsShown = shown;
+				this.#eventBusUnsubscribers.push(this.session.topics.subscribe(this.#refreshTopicNames));
+				this.#syncTopics();
+			});
 		});
 		this.#probeProgramStatus();
 	}
@@ -7636,9 +7653,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A focus switch replays another session's transcript: claim that session's link schemes first.
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();
+		if (this.#topicsShown) this.#syncTopics();
 		await this.#uiHelpers.renderInitialMessages(options);
 		this.#reconcileWithTranscript();
 	}
+
+	/** Show the topics of the active branch, and group prompts that have none yet. */
+	#syncTopics(): void {
+		this.#refreshTopicNames();
+		this.session.topics.setWanted(this.#topicsShown && !this.collabGuest && !$env.PI_NO_TITLE);
+	}
+
+	readonly #refreshTopicNames = (): void => {
+		this.#topicNames.set(this.#topicsShown ? this.session.topics.names() : new Map());
+	};
 
 	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */
 	#reconcileWithTranscript(): void {
@@ -7654,6 +7682,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
 		if (!this.#uiHelpers.truncateTranscriptFromMessage(message)) return false;
+		if (this.#topicsShown) this.#syncTopics();
 		this.#reconcileWithTranscript();
 		return true;
 	}
@@ -7664,6 +7693,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
 		if (!this.#uiHelpers.keepTranscriptPrefix(shown)) return false;
+		if (this.#topicsShown) this.#syncTopics();
 		this.#reconcileWithTranscript();
 		return true;
 	}

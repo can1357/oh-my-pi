@@ -31,6 +31,7 @@ import {
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
+import { standsAtLeaf } from "../../session/session-topics";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { actionKey } from "../../ui/keys/hints";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
@@ -367,7 +368,7 @@ export class BtwController {
 		if (!request.leafId) return "the session has no branch point";
 		if (
 			request.sessionId !== this.ctx.sessionManager.getSessionId() ||
-			request.leafId !== this.ctx.sessionManager.getLeafId()
+			!standsAtLeaf(this.ctx.sessionManager.getBranchView(), request.leafId)
 		)
 			return "the session changed since /btw started";
 		if (this.ctx.session.isStreaming) return "a turn is still running";

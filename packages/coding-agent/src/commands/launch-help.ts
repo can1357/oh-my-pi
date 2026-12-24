@@ -158,7 +158,7 @@ export const launchHelp = {
 		"no-rules": Flags.boolean({ description: "Disable rules discovery and loading" }),
 		"no-context-files": Flags.boolean({ description: "Disable context files (AGENTS.md, CLAUDE.md, ...)" }),
 		export: Flags.string({ description: "Export session file to HTML and exit" }),
-		"no-title": Flags.boolean({ description: "Disable title auto-generation" }),
+		"no-title": Flags.boolean({ description: "Disable automatic titles and chat topics" }),
 		"spinner-interval": Flags.string({
 			description:
 				"Milliseconds between spinner frames (default 80, terminal title 250; 0 = static). Overrides tui.spinnerInterval and PI_SPINNER_INTERVAL for this run",

@@ -33,6 +33,7 @@ import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
+import { TOPICS_CUSTOM_TYPE } from "../session/session-topics";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
@@ -693,6 +694,8 @@ export class CollabGuestLink {
 					// exactly as the host does after appendCompaction/branchWithSummary
 					// (session-maintenance.ts, agent-session.ts).
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+				} else if (frame.entry.type === "custom" && frame.entry.customType === TOPICS_CUSTOM_TYPE) {
+					this.#ctx.session.topics.changed();
 				}
 				break;
 			}

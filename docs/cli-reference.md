@@ -92,7 +92,7 @@ Argument handling:
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `--from-agy`                            | Import an Antigravity CLI (`agy`) session into OMP.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `--no-title`                            | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `--no-title`                            | Disable automatic titles and chat topics (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
 persistence and cannot use `--no-session`. `--from-claude`, `--from-codex`, and
@@ -227,7 +227,7 @@ Related flags for headless runs:
 
 - `--print-thoughts` — include thinking blocks in the printed text output.
 - `--mode json` — emit structured events instead of rendered text.
-- `--no-title` — skip title auto-generation (also `PI_NO_TITLE`).
+- `--no-title`: skip automatic titles and chat topics (also `PI_NO_TITLE`).
 - `--max-time <duration>` — bound the run.
 - `--wait-async` — keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.

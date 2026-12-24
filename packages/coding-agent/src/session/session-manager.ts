@@ -70,6 +70,7 @@ import {
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
 import { projectShakeBranch, SHAKE_DELTA_TYPE, type ShakeDelta } from "./shake-delta";
+import { isBackgroundRecord } from "./session-topics";
 import { isToolArchive } from "./diagnostic-transcript";
 import {
 	type AssistantCacheStatistics,
@@ -923,8 +924,12 @@ export class SessionEntryIndex {
 
 	#computeTreePosition(): SessionTreePosition | undefined {
 		const path = this.branchView();
+		// Background records saved after a rewind do not move the conversation off the entry it went back to.
+		// One with a user turn below it is part of that turn's branch.
+		let end = path.length - 1;
+		while (end >= 0 && isBackgroundRecord(path[end]!) && !this.#withUserTurn.has(path[end]!.id)) end--;
 		let branch: SessionTreePosition["branch"];
-		for (let index = path.length - 1; index >= 0 && branch === undefined; index--) {
+		for (let index = end; index >= 0 && branch === undefined; index--) {
 			const entry = path[index]!;
 			const siblings = this.#children.get(entry.parentId);
 			if (!siblings || siblings.length < 2) continue;
@@ -936,7 +941,7 @@ export class SessionEntryIndex {
 
 		let ahead = 0;
 		const seen = new Set<string>();
-		let cursor = this.#leaf;
+		let cursor = path[end]?.id ?? null;
 		while (true) {
 			const next = this.#children
 				.get(cursor)

@@ -1,4 +1,5 @@
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { isBackgroundRecord } from "./session-topics";
 import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 
 /** Characters of a prompt or reply the conversation tree keeps: enough to tell sibling branches apart. */
@@ -130,42 +131,56 @@ interface EntryTreeWalk {
 	readonly parentOf: Map<string, string | null>;
 	readonly entryOf: Map<string, ConversationEntry>;
 	readonly leaves: string[];
+	/** Where the conversation stands: the current leaf, or the entry above its background records where branches part. */
+	readonly position: string | null;
+	/** The nearest of those records with a turn below it: it is part of that turn's branch, the current one then. */
+	readonly through?: string;
 }
 
 /** Walks an entry tree iteratively: a long linear session nests thousands of entries deep. */
 function walkEntryTree(roots: readonly SessionTreeLike[], currentLeafId: string | null): EntryTreeWalk {
 	const parentOf = new Map<string, string | null>();
 	const entryOf = new Map<string, ConversationEntry>();
+	const childrenOf = new Map<string | null, readonly SessionTreeLike[]>([[null, roots]]);
 	const order: SessionTreeLike[] = [];
 	const unvisited = roots.map(root => ({ node: root, parent: null as string | null }));
 	for (let next = unvisited.pop(); next; next = unvisited.pop()) {
 		const { node, parent } = next;
 		parentOf.set(node.entry.id, parent);
 		entryOf.set(node.entry.id, node.entry);
+		childrenOf.set(node.entry.id, node.children);
 		order.push(node);
 		for (let index = node.children.length - 1; index >= 0; index--)
 			unvisited.push({ node: node.children[index]!, parent: node.entry.id });
 	}
-	// Children before parents: an entry carries the conversation on when it is not bookkeeping, is the current
-	// leaf, or has such an entry under it. Bookkeeping journaled off the branch (usage records, extension state)
-	// ends no branch of its own.
-	const live = new Set<SessionTreeLike>();
+	// Children before parents: an entry carries the conversation on when it is not bookkeeping or has such an entry
+	// under it. Bookkeeping journaled off the branch (usage records, extension state) ends no branch of its own.
+	const live = new Set<string>();
+	const carriesOn = (node: SessionTreeLike): boolean => live.has(node.entry.id);
 	for (let index = order.length - 1; index >= 0; index--) {
 		const node = order[index]!;
-		if (
-			!BOOKKEEPING_ENTRIES[node.entry.type] ||
-			node.entry.id === currentLeafId ||
-			node.children.some(child => live.has(child))
-		)
-			live.add(node);
+		if (!BOOKKEEPING_ENTRIES[node.entry.type] || node.children.some(carriesOn)) live.add(node.entry.id);
 	}
+	// Background records saved after a rewind do not move the conversation off the entry it went back to: where
+	// another branch leaves an entry above them, the conversation stands there. On a line of their own they stay its end.
+	let position = currentLeafId;
+	let through: string | undefined;
+	for (let id = currentLeafId; id !== null;) {
+		const entry = entryOf.get(id);
+		if (!entry || !isBackgroundRecord(entry)) break;
+		if (live.has(id)) through ??= id;
+		const parent: string | null = parentOf.get(id) ?? null;
+		if (childrenOf.get(parent)!.some(child => child.entry.id !== id && carriesOn(child))) position = parent;
+		id = parent;
+	}
+	for (let id: string | null | undefined = position; id && !live.has(id); id = parentOf.get(id)) live.add(id);
 	const leaves: string[] = [];
 	for (const node of order) {
-		if (!live.has(node) || node.children.some(child => live.has(child))) continue;
+		if (!carriesOn(node) || node.children.some(carriesOn)) continue;
 		// Down the bookkeeping the branch left on itself (newest first), so switching back restores it. Entries
 		// journaled off the branch record the leaf they left in place (`activeLeafId`). The current leaf stays put.
 		let end = node;
-		if (node.entry.id !== currentLeafId)
+		if (node.entry.id !== position)
 			for (
 				let tail = end.children.findLast(child => child.entry.activeLeafId === undefined);
 				tail;
@@ -174,7 +189,7 @@ function walkEntryTree(roots: readonly SessionTreeLike[], currentLeafId: string 
 				end = tail;
 		leaves.push(end.entry.id);
 	}
-	return { parentOf, entryOf, leaves };
+	return { parentOf, entryOf, leaves, position, through };
 }
 
 /**
@@ -185,9 +200,8 @@ export function sessionLeafCounts(
 	roots: readonly SessionTreeLike[],
 	currentLeafId: string | null,
 ): Map<string, number> {
-	const { parentOf, leaves } = walkEntryTree(roots, currentLeafId);
-	if (currentLeafId !== null && parentOf.has(currentLeafId) && !leaves.includes(currentLeafId))
-		leaves.push(currentLeafId);
+	const { parentOf, leaves, position } = walkEntryTree(roots, currentLeafId);
+	if (position !== null && parentOf.has(position) && !leaves.includes(position)) leaves.push(position);
 	const counts = new Map<string, number>();
 	for (const leaf of leaves)
 		for (let id: string | null | undefined = leaf; id; id = parentOf.get(id))
@@ -195,27 +209,34 @@ export function sessionLeafCounts(
 	return counts;
 }
 
-/** The paths of {@link sessionConversationTree}: one per leaf of the entry tree, the current branch first. */
+/**
+ * The paths of {@link sessionConversationTree}: one per leaf of the entry tree, the current branch first. The current
+ * path keeps the current leaf as its key where background records follow the entry it ends on.
+ */
 export function sessionConversationPaths(
 	roots: readonly SessionTreeLike[],
 	currentLeafId: string | null,
 ): ConversationPath[] {
-	const { parentOf, entryOf, leaves } = walkEntryTree(roots, currentLeafId);
-	if (currentLeafId !== null && entryOf.has(currentLeafId) && !leaves.includes(currentLeafId))
-		leaves.push(currentLeafId);
+	const { parentOf, entryOf, leaves, position, through } = walkEntryTree(roots, currentLeafId);
+	if (position !== null && entryOf.has(position) && !leaves.includes(position)) leaves.push(position);
 	const current = new Set<string>();
-	for (let id: string | null | undefined = currentLeafId; id; id = parentOf.get(id)) current.add(id);
+	for (let id: string | null | undefined = position; id; id = parentOf.get(id)) current.add(id);
 	leaves.sort((a, b) => Number(current.has(b)) - Number(current.has(a)));
 	const steps = new Map<string, ConversationStep>();
-	return leaves.map(leaf => {
+	const paths = leaves.map((leaf): ConversationPath => {
 		const path: ConversationStep[] = [];
 		for (let id: string | null | undefined = leaf; id; id = parentOf.get(id)) {
 			let step = steps.get(id);
 			if (!step) steps.set(id, (step = conversationStep(entryOf.get(id)!)));
 			path.push(step);
 		}
-		return { key: leaf, steps: path.reverse() };
+		return { key: leaf === position ? (currentLeafId ?? leaf) : leaf, steps: path.reverse() };
 	});
+	if (through !== undefined) {
+		const at = paths.findIndex(path => path.steps.some(step => step.id === through));
+		if (at > 0) paths.unshift(...paths.splice(at, 1));
+	}
+	return paths;
 }
 
 interface TreeNode extends ConversationStep {
