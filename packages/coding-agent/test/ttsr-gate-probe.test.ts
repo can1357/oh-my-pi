@@ -19,7 +19,11 @@ import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner, type ToolCallGuard } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import {
+	ExtensionRunner,
+	type ToolCallGuard,
+	type ToolGuardCall,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
@@ -29,6 +33,7 @@ import { DeleteArgsSchema, PiBashExecArgsSchema, ShellArgsSchema } from "@oh-my-
 import { create as createMessage } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Process } from "@oh-my-pi/pi-natives";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { toolSession } from "./helpers/ucodingagen7";
@@ -522,36 +527,88 @@ describe("TTSR gate command probes", () => {
 			Settings.isolated(),
 		);
 		// Every timeout already running expires while the earlier call does.
-		const earlier = async () => {
+		const earlierInMessage = async () => {
 			for (const timeout of timeouts) timeout.abort();
 			fs.writeFileSync(path.join(dir, "built"), "");
 		};
 
-		expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1", earlier })).toEqual({
+		expect(await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1", earlierInMessage })).toEqual({
 			covered: true,
 		});
 	});
 
-	it.skipIf(process.platform === "win32").each([
-		["src/a.ts", true],
-		["notes.md", false],
-	])(
-		"[probe-18] probes a read once the call making its link to %s ends after the timeout: %s",
-		async (file, refused) => {
-			fs.mkdirSync(path.join(dir, "src"));
-			fs.writeFileSync(path.join(dir, file), "text\n");
-			const settings = Settings.isolated({ "ttsr.gateTimeoutMs": 200 });
-			const rule = probeRule("no-src", "exit 1", { condition: ["link"], scope: ["tool:read"], globs: ["src/*.ts"] });
-			const { coordinator } = probeSetup([rule], settings);
-			let linked: Promise<void> | undefined;
-			const earlier = () =>
-				(linked ??= Bun.sleep(400).then(() => fs.symlinkSync(path.join(dir, file), path.join(dir, "link.txt"))));
-			const tool = new ReadTool(toolSession(dir, { settings })) as unknown as AgentTool;
+	it.each([
+		["an eval cell", "origin"],
+		["a Cursor run", "cursorToolCall"],
+	])("[probe-18] judges a read from %s without waiting for calls the read does not wait for", async (_name, key) => {
+		fs.writeFileSync(path.join(dir, "a.ts"), "text\n");
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const rule = judgedRule("no-ts", { gate: "before", question: DELETES, scope: ["tool:read"], globs: ["*.ts"] });
+		const { judge, requests } = fakeJudge({ [DELETES]: 0 });
+		const { coordinator } = setup([rule], judge, settings, [], dir);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			dir,
+			SessionManager.inMemory(dir),
+			{} as ModelRegistry,
+		);
+		const read = new ReadTool(toolSession(dir, { settings })) as unknown as AgentTool;
+		const wrapped = new ExtensionToolWrapper(read, runner) as ExtensionToolWrapper<any>;
+		const earlierSettled = vi.fn(() => Promise.withResolvers<void>().promise);
+		const context = {
+			settings,
+			toolGuard: {
+				check: async (call: ToolGuardCall, signal?: AbortSignal) =>
+					(await coordinator.gateToolCall(call, signal)).refusal,
+			},
+			[key]: { batchId: "batch-1", callers: ["cell-1"], id: "call-1", name: "read", earlierSettled },
+		} as unknown as AgentToolContext;
 
-			const args = { path: "link.txt" };
-			const { refusal } = await coordinator.gateToolCall({ tool, args, toolCallId: "call-1", earlier });
+		const result = await wrapped.execute("call-1", { path: "a.ts" }, undefined, undefined, context);
 
-			expect(refusal !== undefined).toBe(refused);
-		},
-	);
+		expect(JSON.stringify(result.content)).toContain("text");
+		expect(requests).toHaveLength(1);
+		expect(earlierSettled).not.toHaveBeenCalled();
+	});
+
+	it("[probe-19] judges an edit an extension delegates on the file the calls before it leave", async () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const rule = judgedRule("no-ts", {
+			gate: "before",
+			question: DELETES,
+			scope: ["tool:write"],
+			globs: ["src/*.ts"],
+		});
+		const { judge } = fakeJudge({ [DELETES]: 1 });
+		const { coordinator } = setup([rule], judge, settings, [], dir);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			dir,
+			SessionManager.inMemory(dir),
+			{} as ModelRegistry,
+		);
+		const write = new WriteTool(toolSession(dir, { settings, enableLsp: false })) as unknown as AgentTool;
+		runner.setNativeToolResolver(() => ({ tool: write, makeContext: () => ({}) as AgentToolContext }));
+		fs.mkdirSync(path.join(dir, "src"));
+		fs.writeFileSync(path.join(dir, "src/a.ts"), "kept");
+		let linked: Promise<void> | undefined;
+		const earlierSettled = () =>
+			(linked ??= Promise.resolve().then(() => fs.symlinkSync("src/a.ts", path.join(dir, "link.txt"))));
+		const callerContext = {
+			settings,
+			toolGuard: {
+				check: async (call: ToolGuardCall, signal?: AbortSignal) =>
+					(await coordinator.gateToolCall(call, signal)).refusal,
+			},
+			toolCall: { batchId: "batch-1", index: 1, total: 2, toolCalls: [], earlierSettled },
+		} as unknown as AgentToolContext;
+
+		const params = { path: "link.txt", content: "new" };
+		const delegated = runner.invokeNativeTool("write", params, { callerId: "call-1", callerContext });
+
+		await expect(delegated).rejects.toThrow("no-ts guidance");
+		expect(fs.readFileSync(path.join(dir, "src/a.ts"), "utf8")).toBe("kept");
+	});
 });

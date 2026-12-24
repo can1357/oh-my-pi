@@ -3,21 +3,26 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentTool, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTtsrGateTimeoutMs } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { resetActiveSkillsForTests, setActiveSkills, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InternalUrlRouter, VaultProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import * as vaultProtocol from "@oh-my-pi/pi-coding-agent/internal-urls/vault-protocol";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { GatedCall } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { assistant, judgedRule, setup } from "./helpers/ttsr-judged-rules";
+import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 import { toolSession } from "./helpers/ucodingagen7";
 
 let cwd: string;
@@ -347,20 +352,111 @@ describe("a gate on a read or search in a batch", () => {
 		expect(waited).toEqual([]);
 	});
 
-	it("[gate-111] leaves a read to onJudgeError when the earlier call outlasts the gate", async () => {
-		const never = () => Promise.withResolvers<void>().promise;
-		const { earlier } = batch([bash], never);
-		const call = { args: { path: "link.md" }, earlier };
-		expect((await gate(guarded, call, 30)).refusal).toContain("guarded guidance");
-		expect(await gate({ ...guarded, onJudgeError: "allow" }, call, 30)).toEqual({ covered: true });
-	});
+	/** Expires every timeout already running while the earlier call runs, as one longer than the gate's would. */
+	const longCall = (run: () => Promise<void>) => {
+		const timeouts: AbortController[] = [];
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+			const timeout = new AbortController();
+			timeouts.push(timeout);
+			return timeout.signal;
+		});
+		return batch([bash], async () => {
+			for (const timeout of timeouts) timeout.abort(new DOMException("timed out", "TimeoutError"));
+			await run();
+		});
+	};
+	const judgedRead = async (target: string, yes: number, fields: Partial<Rule>, earlier: GatedCall["earlier"]) => {
+		const question = "Is this file guarded?";
+		const rule = judgedRule("guarded", { gate: "before", question, scope: ["tool:read"], ...guarded, ...fields });
+		const { judge, requests } = fakeJudge({ [question]: yes });
+		const { coordinator } = setup([rule], judge, Settings.isolated(), [], cwd);
+		const args = { path: target };
+		const verdict = await coordinator.gateToolCall({ tool: readTool(), args, toolCallId: "call-1", earlier });
+		return { refused: verdict.refusal !== undefined, covered: verdict.covered, asked: requests.length };
+	};
 
-	it("[gate-112] rejects when the call is aborted while it waits", async () => {
+	it.each(["allow", "block"] as const)(
+		"[gate-111] asks the judge about a read after an earlier call longer than the gate's timeout (onJudgeError %s)",
+		async onJudgeError => {
+			const { earlier } = longCall(async () => {});
+			expect(await judgedRead("src/a.ts", 1, { onJudgeError }, earlier)).toEqual({
+				refused: true,
+				covered: true,
+				asked: 1,
+			});
+			expect(await judgedRead("src/a.ts", 0, { onJudgeError }, earlier)).toEqual({
+				refused: false,
+				covered: true,
+				asked: 1,
+			});
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"[gate-114] judges a read through a link that a call longer than the gate's timeout makes",
+		async () => {
+			const { earlier } = longCall(() => fs.symlink("src/a.ts", path.join(cwd, "link.md")));
+			expect(await judgedRead("link.md", 1, {}, earlier)).toEqual({ refused: true, covered: true, asked: 1 });
+			expect(await judgedRead("README.md", 1, {}, longCall(async () => {}).earlier)).toEqual({
+				refused: false,
+				covered: false,
+				asked: 0,
+			});
+		},
+	);
+
+	it("[gate-112] neither refuses nor runs a read whose call is aborted while it waits", async () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const rule = judgedRule("guarded", {
+			gate: "before",
+			question: "q?",
+			scope: ["tool:read"],
+			onJudgeError: "block",
+			...guarded,
+		});
+		const { coordinator, events } = setup([rule], undefined, settings, [], cwd);
+		const read = readTool();
+		const execute = vi.spyOn(read, "execute");
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			cwd,
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		const wrapped = new ExtensionToolWrapper(read, runner) as ExtensionToolWrapper<any>;
+		const waiting = Promise.withResolvers<void>();
+		const context = {
+			settings,
+			toolGuard: {
+				check: async (call: GatedCall, signal?: AbortSignal) =>
+					(await coordinator.gateToolCall(call, signal)).refusal,
+			},
+			toolCall: {
+				batchId: "batch-1",
+				index: 1,
+				total: 2,
+				toolCalls: [
+					{ id: "call-0", name: "bash" },
+					{ id: "call-1", name: "read" },
+				],
+				earlierSettled: (matches: (call: EarlierToolCall) => boolean) => {
+					if (!matches(bash)) return undefined;
+					waiting.resolve();
+					return Promise.withResolvers<void>().promise;
+				},
+			},
+		} as unknown as AgentToolContext;
 		const abort = new AbortController();
-		const { earlier } = batch([bash], () => Promise.withResolvers<void>().promise);
-		const pending = gate(guarded, { args: { path: "link.md" }, earlier }, 10_000, abort.signal);
+		const outcome = wrapped.execute("call-1", { path: "src/a.ts" }, abort.signal, undefined, context).then(
+			() => "ran",
+			(error: Error) => error.message,
+		);
+		await waiting.promise;
 		abort.abort();
-		await expect(pending).rejects.toThrow();
+		expect(await outcome).not.toMatch(/^ran$|guarded guidance/);
+		expect(execute).not.toHaveBeenCalled();
+		expect(events).toEqual([]);
 	});
 });
 

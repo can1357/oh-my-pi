@@ -199,8 +199,10 @@ export interface ToolGuardCall {
 	 * call that is not the model's own (bridged from an eval cell), which may have used either.
 	 */
 	name?: string;
-	/** Waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
+	/** Waits for the batch's earlier calls `matches` accepts, as the tool itself does: a bridged call waits for none. */
 	earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined;
+	/** `earlier` that a bridged call, or one Cursor runs, also makes: for the calls before the model's own call. */
+	earlierInMessage?: ToolGuardCall["earlier"];
 	/** Told the files the gate judged the call on; the call must then run with them as its `judgedTargets`. */
 	onTargets?: (targets: EditTarget[]) => void;
 }
@@ -1030,7 +1032,7 @@ export class ExtensionRunner {
 					tier: "write",
 					// Approval and the harm guard decided on the caller's call; only rule gates judge again.
 					prompted: true,
-					earlier: matches => earlierCallsOfMessage(context, options?.signal, matches),
+					earlierInMessage: matches => earlierCallsOfMessage(context, options?.signal, matches),
 					onTargets: judgedTargets => {
 						context = { ...context, judgedTargets };
 					},

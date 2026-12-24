@@ -27,7 +27,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { earlierCallsOfMessage } from "../../tools/earlier-calls";
+import { earlierCalls, earlierCallsOfMessage } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -712,7 +712,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				name: calledName,
 				// The calls of one message start together: the guard judges this one only once the earlier calls
 				// that can change what it reads for it have run.
-				earlier: matches => earlierCallsOfMessage(context, signal, matches),
+				earlier: matches => earlierCalls(context, signal, matches),
+				earlierInMessage: matches => earlierCallsOfMessage(context, signal, matches),
 				onTargets: judgedTargets => {
 					runContext = { ...context, judgedTargets } as AgentToolContext;
 				},

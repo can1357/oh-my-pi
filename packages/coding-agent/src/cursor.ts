@@ -597,8 +597,8 @@ async function refuseByWritePolicy(
 			throw new Error(`The native "${toolName}" frame runs outside the tool registry.`);
 		},
 	};
-	const earlier = () => frame?.earlierSettled?.();
-	const call = { toolCallId, tool: frameTool, args: { path: pathArg }, tier: "write" as const, earlier };
+	const earlierInMessage = () => frame?.earlierSettled?.();
+	const call = { toolCallId, tool: frameTool, args: { path: pathArg }, tier: "write" as const, earlierInMessage };
 	const refusal = await options.runToolGuard?.(call, signal);
 	return { refusal, judged };
 }
