@@ -4,7 +4,7 @@
 
 ### Added
 
-- `startedSession(sid)` tells whether this process started that session for a command ([#24018](https://github.com/can1357/oh-my-pi/issues/24018)).
+- `startedSession(sid)` tells whether this process started that session for a command ([#24132](https://github.com/can1357/oh-my-pi/pull/24132) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Fixed
 
