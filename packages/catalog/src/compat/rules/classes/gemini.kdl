@@ -373,7 +373,8 @@ class "gemini" {
 		models "*image*" "*banana*" "*computer-use*" {
 			input-modalities "text" "image"
 		}
-		models "*tts*" {
+		// Speech output and Live API SKUs take no chat media.
+		models "*tts*" "*native-audio*" {
 			input-modalities "text"
 		}
 	}
