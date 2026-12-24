@@ -44,6 +44,8 @@ export interface TtsrMatchContext {
 	streamKey?: string;
 	/** The call also writes text to these files that the matched content does not hold. */
 	partial?: boolean;
+	/** Where one of the files is cannot be told, so it may be any file: every path glob matches. */
+	unresolved?: boolean;
 }
 
 /** Options for {@link TtsrManager.checkDelta} and {@link TtsrManager.checkSnapshot}. */
@@ -749,7 +751,7 @@ export class TtsrManager {
 
 	/** With `lookups`, also whether a name they may find could match. */
 	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext, lookups: readonly NameLookup[] = []): boolean {
-		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0) {
+		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0 || context.unresolved) {
 			return true;
 		}
 
@@ -787,7 +789,12 @@ export class TtsrManager {
 				continue;
 			}
 			const { pathGlob, pathPattern = "" } = toolScope;
-			if (pathGlob && !matchesRulePathGlob(pathGlob, context.filePaths) && !mayMatchNames(pathPattern, lookups)) {
+			if (
+				pathGlob &&
+				!context.unresolved &&
+				!matchesRulePathGlob(pathGlob, context.filePaths) &&
+				!mayMatchNames(pathPattern, lookups)
+			) {
 				continue;
 			}
 			return true;
@@ -1120,9 +1127,18 @@ export class TtsrManager {
 
 	/** Whether a gate rule is scoped to a tool of any of `names` (lowercase), path globs aside. */
 	gatesTool(names: readonly string[]): boolean {
+		return this.#hasGateFor(names, () => true);
+	}
+
+	/** {@link gatesTool} for the rules that run a `command`. */
+	probesTool(names: readonly string[]): boolean {
+		return this.#hasGateFor(names, rule => rule.command !== undefined);
+	}
+
+	#hasGateFor(names: readonly string[], matches: (rule: Rule) => boolean): boolean {
 		if (!this.hasGateRules()) return false;
-		for (const { gate, scope } of this.#rules.values()) {
-			if (!gate) continue;
+		for (const { rule, gate, scope } of this.#rules.values()) {
+			if (!gate || !matches(rule)) continue;
 			if (scope.allowAnyTool) return true;
 			if (scope.toolScopes.some(({ toolName }) => !toolName || names.includes(toolName))) return true;
 		}

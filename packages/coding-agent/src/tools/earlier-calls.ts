@@ -72,10 +72,21 @@ export function findsTargets(tool: unknown): tool is TargetFindingTool {
 export interface ChangedFile {
 	path: string;
 	text?: readonly string[];
+	/** The entry itself is moved, replaced or deleted: a link then stands for itself, not for the file it leads to. */
+	moved?: boolean;
+	/** The file or entry that changes, links followed as they lead when it does; unset when that cannot be told. */
+	destination?: string;
 }
 
-/** Has the rule gates judge the running call on `files`; rejects with the refusal when one refuses. */
-export type JudgeFiles = (files: readonly ChangedFile[]) => Promise<void>;
+/** Which files a call changes cannot be told before it runs: a gate that covers the call refuses it with this message. */
+export class UnknownFilesError extends ToolError {}
+
+/**
+ * Has the rule gates judge the running call on the files `find` returns; rejects with the refusal when one refuses, or
+ * when `find` rejects with an {@link UnknownFilesError}. Without a gate rule that can cover the tool, `find` is not
+ * called.
+ */
+export type JudgeFiles = (find: () => Promise<readonly ChangedFile[]>) => Promise<void>;
 
 /** A tool that says which earlier calls it waits for, so that a guard judging its call waits for the same ones. */
 export interface WaitingTool {

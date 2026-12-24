@@ -19,6 +19,7 @@ import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../capability/rule";
 import type { Settings } from "../config/settings";
 import { InternalUrlRouter } from "../internal-urls";
 import type { ResolveContext } from "../internal-urls/types";
+import { judgesFoundFiles } from "../extensibility/extensions/found-files";
 import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import {
 	type GateCandidate,
@@ -108,6 +109,7 @@ export type GatedCall = Pick<
 	| "earlier"
 	| "earlierInMessage"
 	| "sanitizeText"
+	| "findJudged"
 	| "onTargets"
 >;
 
@@ -840,13 +842,25 @@ export class TtsrCoordinator {
 	 */
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
-		const { tool } = call;
+		let { tool } = call;
 		// No name from the model: a bridged call matches scopes under its wire name too.
 		const wireName = call.name === undefined ? tool.customWireName?.toLowerCase() : undefined;
 		const toolAliases = wireName ? [wireName] : [];
 		const names = [(call.name ?? tool.name).toLowerCase(), ...toolAliases];
 		// A call no gate can cover runs as it would without gates.
 		if (!manager?.gatesTool(names)) return { covered: false };
+		if (call.findJudged) {
+			const found = await untilAborted(signal, call.findJudged);
+			if (!found) return { covered: false };
+			if ("refusal" in found) return { covered: true, refusal: found.refusal };
+			call = { ...call, ...found };
+			tool = call.tool;
+		} else if (judgesFoundFiles(tool) && manager.probesTool(names)) {
+			// A probe on the files the call finds may read anything the earlier calls change. Waiting for them only then
+			// could be waiting for a call on the same language server that itself waits for this one's edit.
+			const earlier = call.earlierInMessage?.(everyCall);
+			if (earlier) await untilAborted(signal, earlier);
+		}
 		let targets: FoundTarget[] = [];
 		if (isRecord(call.args) && findsTargets(tool)) {
 			const earlier = call.earlierInMessage?.(fileOrder("write", tool.touchedFiles(call.args)));

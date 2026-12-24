@@ -438,6 +438,74 @@ async function tryRealpath(target: string): Promise<string | null> {
 	}
 }
 
+/** The paths that lead to one file, see {@link spellingsOf}. */
+export interface PathSpellings {
+	/** With the links of its directory followed, and a link it names itself not. */
+	entries: readonly string[];
+	/** {@link entries}, and where the path leads with every link followed. */
+	paths: readonly string[];
+	/** Where the path leads cannot be told: a link loop, or a directory that may not be searched. */
+	unresolved: boolean;
+}
+
+/**
+ * The absolute `file` as given, and with the links followed in each part of it that starts at the root: only those of
+ * the first directories, or all of them. Names are also given in the letter case the disk has, where that can differ.
+ * What does not exist stays as it is. `cache` holds the answers for one lookup of many files, by path.
+ */
+export function spellingsOf(file: string, cache: Map<string, PathSpellings>): PathSpellings {
+	const known = cache.get(file);
+	if (known) return known;
+	const parent = path.dirname(file);
+	const above = parent === file ? undefined : spellingsOf(parent, cache);
+	let real: string | undefined;
+	let unresolved = above?.unresolved ?? false;
+	try {
+		real = realPath(file);
+	} catch (error) {
+		// A name too long or with a NUL byte names no file, like a missing one.
+		const missing =
+			isEnoent(error) ||
+			isEnotdir(error) ||
+			hasFsCode(error, "ENAMETOOLONG") ||
+			hasFsCode(error, "ERR_INVALID_ARG_VALUE");
+		unresolved ||= !missing;
+	}
+	const name = real === undefined ? path.basename(file) : nameOnDisk(file, real);
+	const entries = new Set([file, ...(above?.paths ?? []).map(directory => path.join(directory, name))]);
+	const paths = new Set(entries);
+	if (real !== undefined) paths.add(real);
+	const spellings = { entries: Array.from(entries), paths: Array.from(paths), unresolved };
+	cache.set(file, spellings);
+	return spellings;
+}
+
+/** `file` with every link followed; on Windows only the native call also settles the letter case. */
+function realPath(file: string): string {
+	if (process.platform === "win32") {
+		try {
+			return stripWindowsExtendedLengthPathPrefix(fs.realpathSync.native(file));
+		} catch {
+			// Some drivers cannot name an open file; the call below walks the path instead.
+		}
+	}
+	return fs.realpathSync(file);
+}
+
+/** The name of the existing entry `file`, which leads to `real`, in the letter case the disk has. */
+function nameOnDisk(file: string, real: string): string {
+	const name = path.basename(file);
+	if (process.platform !== "win32" && process.platform !== "darwin") return name;
+	try {
+		if (!fs.lstatSync(file).isSymbolicLink()) return path.basename(real);
+		const fold = (text: string) => text.normalize("NFC").toLowerCase();
+		const names = fs.readdirSync(path.dirname(file));
+		return names.includes(name) ? name : (names.find(other => fold(other) === fold(name)) ?? name);
+	} catch {
+		return name;
+	}
+}
+
 /** As many links as Linux follows in one lookup. */
 const MAX_LINKS = 40;
 

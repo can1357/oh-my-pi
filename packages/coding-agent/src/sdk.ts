@@ -7263,6 +7263,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					temperature: agent.temperature,
 					topP: agent.topP,
 					topK: agent.topK,
+					doses: agent.doses,
 					minP: agent.minP,
 					presencePenalty: agent.presencePenalty,
 					repetitionPenalty: agent.repetitionPenalty,

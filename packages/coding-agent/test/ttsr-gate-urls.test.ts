@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTtsrGateTimeoutMs } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
@@ -70,6 +71,8 @@ afterEach(async () => {
 	resetActiveSkillsForTests();
 	VaultProtocolHandler.resetForTests();
 	InternalUrlRouter.resetForTests();
+	// Windows deletes no folder that holds an open database.
+	closeSessionIndex();
 	await fs.rm(cwd, { recursive: true, force: true });
 });
 
