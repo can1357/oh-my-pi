@@ -292,12 +292,39 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 	);
 }
 
+/**
+ * The selected answer's scrolled pane. Its node outlives the sheet's rebuilds: Tern gets a scroll only when
+ * the request changes on a node it already has, and a rebuilt node starts from its current request.
+ */
+function Reader(props: { readonly model: BtwHistoryModel; readonly figures?: SideFigures }): JSXNode {
+	const { model, figures } = props;
+	return (
+		<col
+			key="details"
+			role="omp.btw.reader"
+			grow={1}
+			basis={0}
+			min={{ w: 0 }}
+			scroll={() => (model.rev(), model.nativeScroll)}
+		>
+			{() => {
+				model.rev();
+				figures?.track();
+				return untrack(() => {
+					const record = model.selected();
+					return record && <Thread model={model} record={record} figures={figures} />;
+				});
+			}}
+		</col>
+	);
+}
+
 export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSXNode {
 	const { model } = props;
 	const figures = model.options.figures && new SideFigures(model.options.figures);
+	const reader = <Reader model={model} figures={figures} />;
 	return () => {
 		model.rev();
-		figures?.track();
 		return untrack(() => {
 			const record = model.selected();
 			return (
@@ -319,16 +346,7 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 					{record ? (
 						<row key="body" role="omp.btw.body">
 							{model.records.length > 1 && <HistoryList model={model} />}
-							<col
-								key="details"
-								role="omp.btw.reader"
-								grow={1}
-								basis={0}
-								min={{ w: 0 }}
-								scroll={model.nativeScroll}
-							>
-								<Thread model={model} record={record} figures={figures} />
-							</col>
+							{reader}
 						</row>
 					) : (
 						<col key="empty" role="omp.btw.empty" align="center" gap="sm">
