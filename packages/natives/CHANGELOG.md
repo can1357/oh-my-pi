@@ -2,13 +2,16 @@
 
 ## [Unreleased]
 
-## [19.8.13] - 2026-12-24
-
 ### Fixed
 
 - Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
 - Fixed bash tool commands taking longer to start, and the UI stalling at each start, the more memory a session holds on Linux ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
 - Fixed Computer Use screenshots failing to negotiate a video format on Wayland compositors that require a linear DMA-BUF modifier, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
+
+## [19.8.13] - 2026-12-24
+
+### Fixed
+
 - Fixed slow Bash command launches and UI freezes in Linux sessions with high memory usage ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
 - Fixed the built-in `perl` corrupting existing non-ASCII text when inserting an environment variable’s value into a file ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed the built-in `awk` rejecting slashes inside regular expression bracket expressions, such as `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
