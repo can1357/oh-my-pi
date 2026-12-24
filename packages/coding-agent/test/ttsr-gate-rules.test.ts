@@ -2018,6 +2018,28 @@ describe("TTSR gate rules", () => {
 			}
 		});
 
+		it.skipIf(process.platform === "win32")(
+			"[gate-189] asks a rule on the middle link of a chain in a vault",
+			async () => {
+				await fs.symlink("a.md", path.join(vault, "notes/mid.md"));
+				await fs.symlink("mid.md", path.join(vault, "notes/top.md"));
+				const read = new ReadTool(toolSession(vault, { settings: Settings.isolated() })) as unknown as AgentTool;
+				const gate = (glob: string) => {
+					const rule = gateRule("no-vault", { scope: ["tool:read"], globs: [glob], onJudgeError: "block" });
+					const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [read], vault);
+					return coordinator.gateToolCall({
+						tool: read,
+						args: { path: "vault://Work/notes/top.md" },
+						toolCallId: "1",
+					});
+				};
+				for (const name of ["top", "mid", "a"]) {
+					expect((await gate(`vault://Work/notes/${name}.md`)).refusal).toContain("no-vault guidance");
+				}
+				expect(await gate("vault://Work/notes/b.md")).toEqual({ covered: false });
+			},
+		);
+
 		it("[gate-96] asks Obsidian for the vaults' names before it matches the first call on a vault URL", async () => {
 			VaultProtocolHandler.resetForTests();
 			vi.spyOn(vaultProtocol, "resolveObsidianBinary").mockReturnValue("/test/obsidian");

@@ -7,6 +7,7 @@ import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { pathIsWithinLexical, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { nestedCallOrigin } from "../../tools/context";
 import { type ChangedFile, type JudgeFiles, UnknownFilesError } from "../../tools/earlier-calls";
+import { type PathSpellings, spellingsOf } from "../../tools/path-utils";
 import { ToolError } from "../../tools/tool-errors";
 import type { ToolGuardCall } from "./runner";
 
@@ -23,6 +24,7 @@ function describeChange(
 	{ destination, ...shown }: ChangedFile,
 	cwd: string,
 	realCwd: string,
+	spellings: Map<string, PathSpellings>,
 ): { change: ShownChange; names: string[] } {
 	if (destination === undefined) return { change: shown, names: [shown.path] };
 	// The working directory's own path may go through a link, which leads to no other file.
@@ -31,7 +33,12 @@ function describeChange(
 		: destination;
 	const linked = shown.path !== destination && shown.path !== below;
 	// The file the path leads to comes first: its extension tells the language of the text.
-	return { change: linked ? { ...shown, realPath: destination } : shown, names: [destination, shown.path] };
+	// A change through a link that leads to another link also counts as a change of that one.
+	const between = linked && !shown.moved ? spellingsOf(shown.path, spellings).paths : [];
+	return {
+		change: linked ? { ...shown, realPath: destination } : shown,
+		names: [destination, shown.path, ...between],
+	};
 }
 
 /**
@@ -93,7 +100,8 @@ export function foundFilesJudge(
 				}
 				if (files.length === 0) return undefined;
 				const realCwd = resolveEquivalentPath(cwd);
-				const described = files.map(file => describeChange(file, cwd, realCwd));
+				const spellings = new Map<string, PathSpellings>();
+				const described = files.map(file => describeChange(file, cwd, realCwd, spellings));
 				const args = { ...(call.args as Record<string, unknown>), changes: described.map(({ change }) => change) };
 				const judgmentArgs = context?.toolSecrets?.sanitizeArguments(args, tool.name) ?? args;
 				const names = described.map(file => file.names);

@@ -438,20 +438,23 @@ async function tryRealpath(target: string): Promise<string | null> {
 	}
 }
 
+/** The most paths {@link spellingsOf} compares for one file. */
+const MAX_SPELLINGS = 256;
+
 /** The paths that lead to one file, see {@link spellingsOf}. */
 export interface PathSpellings {
 	/** With the links of its directory followed, and a link it names itself not. */
 	entries: readonly string[];
 	/** Where the path leads with every link followed, also to a file that does not exist yet, then {@link entries}. */
 	paths: readonly string[];
-	/** Where the path leads cannot be told: a link loop, or a directory that may not be searched. */
+	/** Not every path can be told: a link loop, a directory that may not be searched, or more than {@link MAX_SPELLINGS}. */
 	unresolved: boolean;
 }
 
 /**
- * The absolute `file` as given, and with the links followed in each part of it that starts at the root: only those of
- * the first directories, or all of them. Names are also given in the letter case the disk has, where that can differ.
- * What does not exist stays as it is. `cache` holds the answers for one lookup of many files, by path.
+ * The absolute `file` as given, and each path that following its links one at a time gives, in any order: a link that
+ * leads to another link also counts as that one. Names are also given in the letter case the disk has, where that can
+ * differ. What does not exist stays as it is. `cache` holds the answers for one lookup of many files, by path.
  */
 export function spellingsOf(file: string, cache: Map<string, PathSpellings>): PathSpellings {
 	const known = cache.get(file);
@@ -489,13 +492,51 @@ export function spellingsOf(file: string, cache: Map<string, PathSpellings>): Pa
 	}
 	const name = followed.length === 0 ? path.basename(file) : nameOnDisk(file, followed[0]);
 	const linked = (above?.paths ?? []).map(directory => path.join(directory, name));
+	const paths = new Set(followed);
+	// A path that is its own destination holds no link. Each path below has one link less, so this ends.
+	const link = unresolved || followed.length === 0 || followed[0] === file ? undefined : linkTextSync(file);
+	if (typeof link === "string") {
+		for (const next of new Set((above?.paths ?? []).map(directory => namedFrom(directory, link)))) {
+			const spellings = next === undefined ? undefined : spellingsOf(next, cache);
+			for (const spelling of spellings?.paths ?? []) paths.add(spelling);
+			unresolved ||= spellings?.unresolved ?? true;
+			if (unresolved) break;
+		}
+	}
+	for (const spelling of [...linked, file]) paths.add(spelling);
+	const complete = paths.size <= MAX_SPELLINGS;
 	const spellings = {
 		entries: Array.from(new Set([file, ...linked])),
-		paths: Array.from(new Set([...followed, ...linked, file])),
-		unresolved,
+		paths: complete ? Array.from(paths) : Array.from(paths).slice(0, MAX_SPELLINGS),
+		unresolved: unresolved || !complete,
 	};
 	cache.set(file, spellings);
 	return spellings;
+}
+
+/**
+ * The path that `name` is from the absolute `directory`, with no link followed except where a `..` leaves the directory
+ * a link leads to, as the kernel does. `undefined` when that cannot be told, also after `budget.links` links.
+ */
+function namedFrom(directory: string, name: string, budget = { links: MAX_LINKS }): string | undefined {
+	const target = stripWindowsExtendedLengthPathPrefix(name);
+	const { root } = path.parse(target);
+	let reached = root ? path.resolve(directory, root) : directory;
+	for (const part of target.slice(root.length).split(process.platform === "win32" ? /[\\/]/ : "/")) {
+		if (part === "" || part === ".") continue;
+		if (part !== "..") {
+			reached = path.join(reached, part);
+			continue;
+		}
+		for (let link = linkTextSync(reached); link !== undefined; link = linkTextSync(reached)) {
+			if (link === null || --budget.links < 0) return undefined;
+			const next = namedFrom(path.dirname(reached), link, budget);
+			if (next === undefined) return undefined;
+			reached = next;
+		}
+		reached = path.dirname(reached);
+	}
+	return reached;
 }
 
 /**
@@ -505,10 +546,9 @@ export function spellingsOf(file: string, cache: Map<string, PathSpellings>): Pa
  */
 function parentSpellings(file: string, plain: PathSpellings, cache: Map<string, PathSpellings>): PathSpellings {
 	if (process.platform === "win32" || !file.split("/").includes("..")) return plain;
-	const name = path.basename(file);
-	const directory = writeDestinationSync(name === ".." ? file : path.dirname(file));
-	if (directory === undefined) return { ...plain, unresolved: true };
-	const opened = spellingsOf(name === ".." ? directory : path.join(directory, name), cache);
+	const named = namedFrom(path.parse(file).root, file);
+	if (named === undefined) return { ...plain, unresolved: true };
+	const opened = spellingsOf(named, cache);
 	return {
 		entries: Array.from(new Set([...plain.entries, ...opened.entries])),
 		paths: Array.from(new Set([...opened.paths, ...plain.paths])),

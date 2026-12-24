@@ -13,6 +13,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -214,6 +215,74 @@ describe("a gate on the files a built-in tool names", () => {
 			}
 			expect([tool.name, await refuses(tool, args("free/*.ts"))]).toEqual([tool.name, false]);
 		}
+	});
+
+	it("[gate-183] covers a file by the path each link of a chain leads to", async () => {
+		await fs.mkdir(path.join(cwd, "releases"));
+		await fs.symlink("../src/open", path.join(cwd, "releases/v2"));
+		await fs.symlink("releases/v2", path.join(cwd, "current"));
+		await fs.symlink(OPEN, path.join(cwd, `mid${EXT}`));
+		await fs.symlink(`mid${EXT}`, path.join(cwd, `top${EXT}`));
+		// The last file does not exist yet.
+		await fs.symlink("src/open/new", path.join(cwd, "mid-new"));
+		await fs.symlink("mid-new", path.join(cwd, "top-new"));
+		// A `..` in a link leaves the directory that the link before it leads to, where the next link is.
+		await fs.mkdir(path.join(cwd, "far/sub"), { recursive: true });
+		await fs.symlink("far/sub", path.join(cwd, "near"));
+		await fs.symlink("../src/open", path.join(cwd, "far/hop"));
+		await fs.symlink("near/../hop", path.join(cwd, "up"));
+		await fs.symlink("far", path.join(cwd, "side"));
+		await fs.symlink("side/sub", path.join(cwd, "beside"));
+		await fs.symlink("beside/../hop", path.join(cwd, "over"));
+		const chains: [file: string, globs: string[]][] = [
+			[`current/a${EXT}`, ["current/**", "releases/**", "src/open/**"]],
+			[`top${EXT}`, [`top${EXT}`, `mid${EXT}`, "src/open/**"]],
+			["top-new", ["top-new", "mid-new", "src/open/**"]],
+		];
+		// Windows resolves the `..` before it follows links.
+		if (process.platform !== "win32") {
+			chains.push([`up/a${EXT}`, ["up/**", "far/hop/**", "src/open/**"]]);
+			chains.push([`over/a${EXT}`, ["over/**", "side/hop/**", "far/hop/**", "src/open/**"]]);
+			chains.push([`beside/../hop/a${EXT}`, ["side/hop/**", "far/hop/**", "src/open/**"]]);
+		}
+		const tools: [AgentTool, (target: string) => Record<string, unknown>][] = [
+			[new ReadTool(session()) as unknown as AgentTool, target => ({ path: target })],
+			[new GrepTool(session()) as unknown as AgentTool, target => ({ pattern: "x", path: target })],
+			[new WriteTool(session()) as unknown as AgentTool, target => ({ path: target, content: "x" })],
+			[
+				new EditTool(session(), "replace") as unknown as AgentTool,
+				target => ({ path: target, old_string: "target", new_string: "x" }),
+			],
+		];
+		for (const [tool, args] of tools) {
+			for (const [file, globs] of chains) {
+				if (tool.name === "edit" && file === "top-new") continue;
+				for (const glob of globs) {
+					expect([tool.name, file, glob, await refuses(tool, args(file), { globs: [glob] })]).toEqual([
+						tool.name,
+						file,
+						glob,
+						true,
+					]);
+				}
+				expect([tool.name, file, await refuses(tool, args(file))]).toEqual([tool.name, file, false]);
+			}
+		}
+	});
+
+	it("[gate-184] counts a path with more spellings than can be compared as a match", async () => {
+		// Each directory is reached through a chain of links in the one before it.
+		let directory = cwd;
+		for (let depth = 0; depth < 6; depth++) {
+			await fs.mkdir(path.join(directory, "d"));
+			for (let link = 0; link < 5; link++) {
+				await fs.symlink(link === 0 ? "d" : `l${link - 1}`, path.join(directory, `l${link}`));
+			}
+			directory = path.join(directory, "d");
+		}
+		const grep = new GrepTool(session()) as unknown as AgentTool;
+		expect(await refuses(grep, { pattern: "x", path: "l4/l4" }, { globs: ["none/**"] })).toBe(false);
+		expect(await refuses(grep, { pattern: "x", path: "l4/l4/l4/l4/l4/l4" }, { globs: ["none/**"] })).toBe(true);
 	});
 
 	it("[gate-176] does not follow a local link for a file of a remote repository", async () => {
@@ -1087,6 +1156,16 @@ describe("a gate on the files a language server changes", () => {
 			await shutdownAll();
 			configCache.delete(cwd);
 		}
+		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
+	it("[gate-188] matches a server edit by the path each link of a chain leads to", async () => {
+		await fs.symlink(OPEN, path.join(cwd, `mid${EXT}`));
+		await fs.symlink(`mid${EXT}`, path.join(cwd, `top${EXT}`));
+		const [args, responses] = cases.rename;
+		const documentChanges = [textEdit(`top${EXT}`)];
+		const call = run({ ...args, file: SECRET }, responses({ documentChanges }), { globs: [`mid${EXT}`] });
+		await expect(call).rejects.toThrow(refused);
 		expect(await textOf(OPEN)).toBe("target()\n");
 	});
 
