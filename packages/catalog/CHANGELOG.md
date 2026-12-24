@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Muse Glimmer ids (`glimmer*`, `muse-glimmer-*`) now classify as family `muse-glimmer` with the Llama 4 tokenizer; `muse-glimmer-1.5` parses as its own release ([#24203](https://github.com/can1357/oh-my-pi/issues/24203), [#24221](https://github.com/can1357/oh-my-pi/pull/24221) by [@koeria](https://github.com/koeria)).
 - Added Devin plan-status ACU usage fields to the bundled Devin protocol schema ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
 ## [19.8.14] - 2026-12-24

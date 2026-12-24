@@ -18,7 +18,12 @@
  */
 import { type Judge, judgeQuestions, type Model } from "@oh-my-pi/pi-ai";
 import { compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/compat/revision";
-import { billingVariantPlain, classifyModel, collapseVocabulary } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import {
+	billingVariantPlain,
+	classifyModel,
+	collapseVocabulary,
+	frontierMarkerPlain,
+} from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import type { ModelIdentity } from "@oh-my-pi/pi-catalog/compat/types";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
@@ -139,8 +144,9 @@ export function getFrustrationJobStatus(): FrustrationJobStatus {
  *   Undated ids stay in their own row unless a reviewed override already
  *   names a release (its `logicalId` carries one).
  * - Known classes without a revision (`kimi-k3`, `muse-glimmer`): rows key on
- *   `class/family` instead of the raw id, so provider namespaces
- *   (`cline-pass/kimi-k3`) and local-build spellings still merge.
+ *   the class plus the normalized bare id (namespace, billing and effort
+ *   suffixes stripped), so provider namespaces (`cline-pass/kimi-k3`) and
+ *   local-build spellings still merge while distinct models stay apart.
  */
 export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): FrustrationModelStats[] {
 	const effortSuffixes = collapseVocabulary().suffixes.filter(rule => rule.effort !== undefined);
@@ -188,15 +194,18 @@ interface RowIdentity {
 }
 
 /** Effort-tier token of a GPT id (`gpt-5.6-luna` → `luna`), when one is spelled out. */
-const GPT_TIER_PATTERN = /^gpt-\d+(?:\.\d+)*-([a-z][a-z-]*)$/;
-/** Trailing DeepSeek release date (`…-flash-1214` → `1214`). */
-const DEEPSEEK_RELEASE_PATTERN = /-(\d{4})$/;
+const GPT_TIER_PATTERN = /^gpt-\d+(?:[.-]\d+)*-([a-z][a-z-]*)$/;
+/** Trailing DeepSeek release date (`…-flash-1214`, `…-flash-1214-fast` → `1214`). */
+const DEEPSEEK_RELEASE_PATTERN = /-(\d{4})(?=$|[-:])/;
+/** Serving/routing variants the catalog vocabulary does not cover as suffixes. */
+const SERVING_SUFFIXES = [":batch", "-1m", "-fast", "-wm"];
 
 /**
- * Canonical wire id for display: the taxonomy's logical id when the id was an
- * alias or effort variant, with billing (`-free`) and effort suffixes stripped.
+ * Lowercased bare id for row keying: provider namespace, billing variants,
+ * frontier markers, effort suffixes and serving/routing variants stripped,
+ * applied repeatedly so stacked suffixes collapse.
  */
-function displayWireId(
+function normalizeBareId(
 	wireModel: string,
 	logicalId: string | undefined,
 	effortSuffixes: readonly { suffix: string }[],
@@ -204,10 +213,23 @@ function displayWireId(
 	let id = logicalId ?? wireModel;
 	const billing = billingVariantPlain(id);
 	if (billing) id = billing;
-	const lower = id.toLowerCase();
-	for (const rule of effortSuffixes) {
-		if (id.length > rule.suffix.length && lower.endsWith(rule.suffix))
-			return id.slice(0, id.length - rule.suffix.length);
+	id = id.toLowerCase();
+	const slash = id.lastIndexOf("/");
+	if (slash >= 0) id = id.slice(slash + 1);
+	let previous = "";
+	while (id !== previous) {
+		previous = id;
+		const frontier = frontierMarkerPlain(id);
+		if (frontier) id = frontier;
+		for (const rule of effortSuffixes) {
+			if (id.length > rule.suffix.length && id.endsWith(rule.suffix)) {
+				id = id.slice(0, id.length - rule.suffix.length);
+				break;
+			}
+		}
+		for (const suffix of SERVING_SUFFIXES) {
+			if (id.endsWith(suffix)) id = id.slice(0, id.length - suffix.length);
+		}
 	}
 	return id;
 }
@@ -218,18 +240,20 @@ function displayIdentity(
 	effortSuffixes: readonly { suffix: string }[],
 ): RowIdentity {
 	const family = identity.family ?? null;
+	const normalized = normalizeBareId(wireModel, identity.logicalId, effortSuffixes);
 	if (identity.revision === undefined) {
-		if (family !== null) return { key: `${identity.class}/${family}`, label: family, family, revision: null };
-		const bare = wireModel.includes("/") ? (wireModel.split("/").pop() ?? wireModel) : wireModel;
-		return { key: `${identity.class}/${bare}`, label: bare, family, revision: null };
+		// Revision-less rows key on the class plus the normalized bare id so
+		// provider namespaces and spellings merge (`cline-pass/kimi-k3` beside
+		// `kimi-k3`) without collapsing distinct models (`llama-3.1-8b` and
+		// `llama-4-maverick` stay apart).
+		return { key: `${identity.class}/${normalized}`, label: normalized, family, revision: null };
 	}
-	const stripped = displayWireId(wireModel, identity.logicalId, effortSuffixes);
 	// `4.5.0` → `4.5`, `5.0.0` → `5`.
 	const shortRevision = identity.revision.replace(/(?:\.0)+$/, "");
 	// GPT tiers split only in stats: compat policies match on family `gpt`.
-	const tier = identity.class === "openai" && family === "gpt" ? GPT_TIER_PATTERN.exec(stripped)?.[1] : undefined;
+	const tier = identity.class === "openai" && family === "gpt" ? GPT_TIER_PATTERN.exec(normalized)?.[1] : undefined;
 	// DeepSeek releases are distinct models under one version number.
-	const release = identity.class === "deepseek" ? DEEPSEEK_RELEASE_PATTERN.exec(stripped)?.[1] : undefined;
+	const release = identity.class === "deepseek" ? DEEPSEEK_RELEASE_PATTERN.exec(normalized)?.[1] : undefined;
 	const displayFamily = tier ?? family;
 	if (release) {
 		return {

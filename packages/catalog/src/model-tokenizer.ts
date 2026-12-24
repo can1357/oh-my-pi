@@ -56,11 +56,13 @@ function miniMaxTokenizer(identity: ModelIdentity): ModelTokenizer | undefined {
 		: undefined;
 }
 
-// Muse Spark Open publishes Llama 4's tokenizer, and hosted Spark, Wonder and Ember prompt counts match it. Llama
-// ids carry no revision to tell 4 from 3, so Llama 4 is routed by exact id in runtime/behavior.kdl.
+// Muse Spark Open publishes Llama 4's tokenizer, and hosted Spark, Wonder, Ember and Glimmer
+// prompt counts match it. Llama ids carry no revision to tell 4 from 3, so Llama 4 is routed
+// by exact id in runtime/behavior.kdl.
 function museTokenizer(identity: ModelIdentity): ModelTokenizer | undefined {
 	const { family } = identity;
-	return identity.class === "meta" && (family === "muse-spark" || family === "muse-wonder" || family === "muse-ember")
+	return identity.class === "meta" &&
+		(family === "muse-spark" || family === "muse-wonder" || family === "muse-ember" || family === "muse-glimmer")
 		? "llama4"
 		: undefined;
 }

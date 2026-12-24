@@ -10,11 +10,14 @@ import { Effort } from "../src/effort";
 
 describe("classifyModel", () => {
 	test.each([
-		// Muse Glimmer: quant (`3.0bpw`) and size (`30b`) suffixes are not
-		// versions, and local builds drop the `muse-` prefix, so every glimmer
-		// id stays revision-less family `muse-glimmer`.
+		// Muse Glimmer: size (`30b`) and quant (`3.0bpw-uncensored`) suffixes are
+		// not versions, and local builds drop the `muse-` prefix; the bare
+		// `glimmer` token and Ollama's `glimmer:30b` still name the lineage.
+		// `muse-glimmer-1.5` is the real 1.5 release and parses its version.
 		["ollama", "muse-glimmer-30b", { class: "meta", family: "muse-glimmer" }],
-		["ollama", "muse-glimmer-1.5", { class: "meta", family: "muse-glimmer" }],
+		["ollama", "glimmer", { class: "meta", family: "muse-glimmer" }],
+		["ollama", "glimmer:30b", { class: "meta", family: "muse-glimmer" }],
+		["ollama", "muse-glimmer-1.5", { class: "meta", family: "muse-glimmer", revision: "1.5.0" }],
 		["lmstudio", "glimmer-3.0bpw-uncensored", { class: "meta", family: "muse-glimmer" }],
 		// Anthropic dashed revisions extract as dotted triples, also under aggregator namespaces.
 		["anthropic", "claude-opus-4-6", { class: "anthropic", family: "opus", revision: "4.6.0" }],
