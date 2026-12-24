@@ -423,7 +423,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 				{ readSpec: { customFormat: { syntax: "lark", definition: "start: /x/" } } },
 				{},
 			],
-			["a listed built-in command is gone", {}, { toolCommands: ["retired"] }],
+			["a listed built-in command is gone", {}, { toolCommands: { retired: null } }],
 			["the head records no version", {}, { version: undefined }],
 			["the head records no built-in commands", {}, { toolCommands: undefined }],
 			["the head records no security settings", {}, { security: undefined }],
