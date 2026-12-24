@@ -59,6 +59,7 @@
 ### Fixed
 
 - `read` with a comma list such as `:1-5,151-` now says when a range stops at the line limit and how to continue ([#24088](https://github.com/can1357/oh-my-pi/pull/24088) by [@alphastorm](https://github.com/alphastorm)).
+- An `lsp` action whose `symbol` is not on the given line now names the nearest lines that have it ([#24089](https://github.com/can1357/oh-my-pi/pull/24089) by [@alphastorm](https://github.com/alphastorm)).
 
 ## [19.8.12] - 2026-12-23
 
