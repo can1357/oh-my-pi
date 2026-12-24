@@ -40,6 +40,9 @@ export const MODEL_KINDS = [
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
+/** What a chat model takes as input. */
+export const INPUT_MODALITIES = ["text", "image", "audio", "video"] as const;
+export type InputModality = (typeof INPUT_MODALITIES)[number];
 /** Kinds a provider maps to a runner transport through `kind-apis` in its KDL; discovery drops rows of these kinds when the provider declares no API. */
 export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
 export type KindApiKind = (typeof KIND_API_KINDS)[number];
@@ -56,6 +59,7 @@ export const RUNNER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"ollama-systemone",
 	"subq-systemone",
 	"stencil-systemone",
 	"openai-images",
@@ -79,6 +83,7 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"workers-ai-systemone": "judge",
 	"liquid-systemone": "judge",
 	"nace-systemone": "judge",
+	"ollama-systemone": "judge",
 	"subq-systemone": "judge",
 	"stencil-systemone": "judge",
 	"openai-images": "image",
@@ -241,8 +246,10 @@ export interface Usage {
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */
 	totalTokens: number;
-	/** Provider-reported occupied context tokens when the value is authoritative but not a billable input/output bucket. */
+	/** Occupied context tokens, independent of the billable input/output buckets. */
 	contextTokens?: number;
+	/** Whether `contextTokens` was reported by the server (the default when omitted) or estimated locally. */
+	contextTokensSource?: "server" | "estimate";
 	/** Provider-side orchestration tokens, billed but not part of the conversation prompt/cache buckets. */
 	orchestration?: {
 		/** Non-cached orchestration input tokens. */
@@ -527,6 +534,8 @@ export interface OpenAICompat {
 	wireModelIdMode?: "raw" | "cline-pass" | "firepass" | "fireworks" | "openrouter";
 	/** Extra fields to include in request body (e.g. gateway routing hints for OpenClaw-style proxies). */
 	extraBody?: Record<string, unknown>;
+	/** Named neuron doses `/dose` offers for the model, each in its text form (`L43N1087+0.2`). */
+	dosePresets?: Record<string, string>;
 	/**
 	 * Request header carrying the normalized prompt-cache key, so the host keeps a conversation on the
 	 * worker holding its cached prefix (xAI `x-grok-conv-id`). Not sent when prompt caching is off.
@@ -1223,6 +1232,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "reasoningDeltasMayBeCumulative"
 			| "emptyLengthFinishIsContextError"
 			| "usesOpenAIToolCallIdLimit"
+			| "dosePresets"
 			| "promptCacheSessionHeader"
 			| "sessionHeader"
 			| "supportsPromptCacheBreakpoints"
@@ -1262,6 +1272,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 		thinkingKeep?: OpenAICompat["thinkingKeep"];
 		streamIdleTimeoutMs?: number;
 		stripThinkingHistory?: boolean;
+		dosePresets?: OpenAICompat["dosePresets"];
 		/** The configured `baseUrl` is the official OpenAI API (provider `openai`); unset otherwise. */
 		officialEndpoint?: boolean;
 		toolStrictMode: ResolvedToolStrictMode;
@@ -1789,6 +1800,8 @@ export interface Model<TApi extends Api = Api> {
 	 * rebuild, so a configured runner keeps its role.
 	 */
 	kindConfig?: ModelKind;
+	/** Input modalities the user configured; they outrank catalog `input-modalities` rules in every rebuild. */
+	inputConfig?: InputModality[];
 	/** Grounding transport supported by this chat model. */
 	webSearch?: WebSearchGrounding;
 	/** Cheaper same-provider model to run hosted web search in this model's place (model id or provider/id). */
@@ -1864,7 +1877,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
@@ -1891,6 +1904,8 @@ export interface Model<TApi extends Api = Api> {
 	 * reports that native tool calling is unsupported.
 	 */
 	supportsTools?: boolean;
+	/** Whether a request may dose the model's MLP neurons, as its host's model list reports. */
+	supportsDoses?: boolean;
 	/** Whether this model accepts the GA OpenAI Responses `{ type: "computer" }` native tool. */
 	supportsComputerUse?: boolean;
 	/** Verbatim explicit computer-use support from the spec; undefined when `buildModel` inferred the runtime value. */
@@ -1977,6 +1992,13 @@ export interface Model<TApi extends Api = Api> {
 	 * from the upstream provider.
 	 */
 	omitMaxOutputTokens?: boolean;
+	/**
+	 * `side-turn-cache` of this model as its gateway, extension, or `models.yml`
+	 * states it, ahead of the rules. Read through `compat/side-turn-cache.ts`.
+	 */
+	sideTurnCache?: "always" | "turn-end" | "never";
+	/** `handoff-session` as the gateway serving this row reports it, ahead of the local rules. */
+	handoffSession?: "fork" | "live";
 	headers?: Record<string, string>;
 	/**
 	 * Materialize config-backed headers immediately before a request. Catalog

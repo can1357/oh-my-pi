@@ -1,7 +1,7 @@
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { extractUriScheme } from "../internal-urls/parse";
 import { type LineRange } from "./line-ranges";
-import { splitPathAndSel, isReadableUrlPath } from "./details/read";
+import { isReadableUrlPath } from "./details/read";
 import {
 	type DelimitedPathSplitMode,
 	nextPathSeparator,
@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
 import { glob } from "@oh-my-pi/pi-natives";
+import { msysTmpAlias } from "@oh-my-pi/pi-natives/path";
 import {
 	expandTilde,
 	hasFsCode,
@@ -20,6 +21,7 @@ import {
 	isRecord,
 	isWsl,
 	prompt,
+	splitPathAndSel,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
 } from "@oh-my-pi/pi-utils";
@@ -164,7 +166,8 @@ function windowsDriveAliasPath(filePath: string): string | undefined {
  * on the same bytes the user meant, in either translation direction:
  *
  * - On native Windows (`win32`), MSYS/WSL mount roots (`/c/...`, `/mnt/c/...`)
- *   map to native drive paths (`C:\...`).
+ *   map to native drive paths (`C:\...`), and `/tmp/...` maps under the system
+ *   temp directory by the shell's own rule (`msysTmpAlias`).
  * - Under WSL, pasted Windows drive paths (`C:\...`, `C:/...`) map to their
  *   `/mnt/<drive>/...` mount so the file resolves on the Linux side instead of
  *   being `path.resolve`d into a nonexistent path under cwd (issue #10426).
@@ -174,7 +177,7 @@ export function normalizeWindowsDriveAliasPath(
 	platform: NodeJS.Platform = process.platform,
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? filePath;
+	if (platform === "win32") return windowsDriveAliasPath(filePath) ?? msysTmpAlias(filePath) ?? filePath;
 	if (isWsl(platform, env)) return windowsPathToWslMount(filePath) ?? filePath;
 	return filePath;
 }

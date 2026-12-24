@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { applyEditsThenRename } from "@oh-my-pi/pi-coding-agent/lsp/edits";
+import type { FileChangeReport } from "@oh-my-pi/pi-coding-agent/tools";
 import type { TextEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 
@@ -45,7 +46,11 @@ describe("applyEditsThenRename", () => {
 		const occupant = path.join(dest, "keep.txt");
 		await Bun.write(occupant, "keep");
 
-		await expect(applyEditsThenRename([{ filePath: ref, edits: importEdit }], source, dest)).rejects.toThrow();
+		const changes: FileChangeReport[] = [];
+		await expect(
+			applyEditsThenRename([{ filePath: ref, edits: importEdit }], source, dest, change => changes.push(change)),
+		).rejects.toThrow();
+		expect(changes).toEqual([]);
 
 		expect(await Bun.file(ref).bytes()).toEqual(original);
 		expect(await Bun.file(source).exists()).toBe(true);
