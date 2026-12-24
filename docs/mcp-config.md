@@ -405,9 +405,9 @@ This matches GitHub's official local Docker image `ghcr.io/github/github-mcp-ser
 
 ### Claude-Mem persistent memory (local stdio or hosted OAuth)
 
-[Claude-Mem](https://github.com/thedotmack/claude-mem) adds persistent, project-scoped cross-session memory with 3-step progressive disclosure recall (`search` -> `timeline` -> `get_observations`).
+[Claude-Mem](https://github.com/thedotmack/claude-mem) adds persistent, project-scoped cross-session recall with 3-step progressive disclosure (`search` -> `timeline` -> `get_observations`). Neither `mcpServers` entry below installs the OMP lifecycle hook, so normal OMP prompts and tool results are not automatically recorded across sessions: these configs query existing memory or accept explicit saves (`save_memory`) where supported. For automatic session capture, also install [upstream's OMP hook setup](https://github.com/thedotmack/claude-mem/blob/v17.18.1/omp/README.md#install).
 
-Local stdio requires no API key or account (Node.js 20.19+ / 22.12+ and Bun):
+Local stdio requires no API key or account (`claude-mem@17.18.1` requires Node.js `^20.19.0 || >=22.12.0` — not Node 21 — and Bun `>=1.2.16`). Local recall also requires a reachable local worker: `ensureWorkerConnection()` attempts to start it on demand, so the MCP server can connect while `search` still fails if worker startup fails:
 
 ```json
 {
