@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * `bun setup` entrypoint. Chains the four setup steps (install → native
- * addon build → coding-agent link → omp link). The native host build uses
+ * `bun setup` entrypoint. Chains the five setup steps (install → native
+ * addon build → coding-agent link → omp link → git merge driver setup). The native host build uses
  * the local Cargo/N-API backend by default; set
  * `OMP_NATIVE_BUILD_BACKEND=bazel` to opt into bazel. Flags after `--` are
  * appended to the native build invocation.
  *
- * On Windows the final `link omp` step runs natively in this file instead of
+ * On Windows the `link omp` step runs natively in this file instead of
  * spawning `sh` (issue #12483): same target check, same global-bin lookup
  * order, symlink with copy fallback.
  */
@@ -85,6 +85,7 @@ const steps: Step[] = [
 	{ label: "build:native", cmd: ["bun", "run", "build:native", ...passthrough] },
 	{ label: "coding-agent link", cmd: ["bun", "--cwd=packages/coding-agent", "link"] },
 	{ label: "link omp", cmd: ["sh", "scripts/link-omp.sh"] },
+	{ label: "configure git merge drivers", cmd: ["bun", "scripts/merge-changelog.ts", "--install", "--if-git-repo"] },
 ];
 
 for (const step of steps) {
