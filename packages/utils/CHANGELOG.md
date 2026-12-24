@@ -5,11 +5,16 @@
 ### Added
 
 - Added `updateArchive` to replace or add one member of a zip, tar or asar archive while leaving every other member as it was ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
-- Exported read-selector and URL-scheme helpers (`splitPathAndSel`, `splitInternalUrlSel`, `isAlternateFormReadSelector`, `LINE_RANGE_CHUNK_SOURCE`, `splitUrlScheme`, and `InternalUrlSelectorSpec`) from `@oh-my-pi/pi-utils` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Exported read-selector and URL-scheme utilities from `@oh-my-pi/pi-utils`: `splitPathAndSel`, `splitInternalUrlSel`, `isAlternateFormReadSelector`, `LINE_RANGE_CHUNK_SOURCE`, `splitUrlScheme`, and the `InternalUrlSelectorSpec` type ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Fixed
 
-- `withTimeout` called with an already-aborted signal no longer leaves a later rejection of the wrapped promise unhandled ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
+- Fixed an unhandled promise rejection in `withTimeout` when the supplied signal was already aborted and the wrapped promise rejected later ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
 
 ## [19.8.12] - 2026-12-23
 

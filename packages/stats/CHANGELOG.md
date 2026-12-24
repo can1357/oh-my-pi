@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
 ### Fixed
 
-- Fixed `omp stats --summary` leaving cache reads and cache writes out of Total Tokens ([#23934](https://github.com/can1357/oh-my-pi/issues/23934)).
+- Fixed `omp stats --summary` so Total Tokens includes tokens from cache reads and writes ([#23934](https://github.com/can1357/oh-my-pi/issues/23934)).
 
 ## [19.8.4] - 2026-12-19
 
