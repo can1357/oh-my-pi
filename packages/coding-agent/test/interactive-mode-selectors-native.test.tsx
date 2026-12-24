@@ -5,6 +5,7 @@
  * the keys) or a `picker` Tern hoists into `layer`, and the composer opens again when it closes.
  */
 import { describe, expect, it, vi } from "bun:test";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { DEBUG_TOOLS, type DebugTool } from "../src/debug/menu";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
@@ -41,6 +42,19 @@ function find(node: TspNode, kind: string): TspNode | undefined {
 const DOWN = "\x1b[B";
 const ENTER = "\r";
 const ESCAPE = "\x1b[27u";
+
+describe("capped effort picker", () => {
+	const h = useModeHarness({ session: () => ({ thinkingLevelCeiling: Effort.Low }) });
+
+	it("explains hidden levels without making them selectable", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		h.mode.showThinkingSelector();
+		const { subtitle, items } = ui.node("picker").p;
+		expect(subtitle).toContain("Session cap blocks: medium, high, xhigh");
+		expect(items).toContainEqual(expect.objectContaining({ id: "low" }));
+		expect(items).not.toContainEqual(expect.objectContaining({ id: "high" }));
+	});
+});
 
 describe("inline selectors in a Tern terminal", () => {
 	const h = useModeHarness();
@@ -234,6 +248,7 @@ describe("inline selectors in a Tern terminal", () => {
 		h.mode.showThinkingSelector();
 		const picker = sheet(ui);
 		expect(picker).toMatchObject({ title: "Thinking level", size: "md", layout: "rows" });
+		expect(picker.subtitle).toBeUndefined();
 		const target = picker.items!.find(item => item.id !== picker.selected)!;
 
 		ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: target.id });

@@ -234,6 +234,7 @@ function emptyViewState(): SessionViewState {
 		autoResolvedThinkingLevel: undefined,
 		configuredThinkingLevel: undefined,
 		availableEffortSelectors: [],
+		cappedEfforts: [],
 		serviceTierByFamily: {},
 		fastModeActive: false,
 		anthropicSlowModeLabel: undefined,
@@ -657,7 +658,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.configuredThinkingLevel;
 	}
 
-	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
+	getAvailableEffortSelectors(capped?: Effort[]): ConfiguredThinkingLevel[] {
+		capped?.push(...this.#view.cappedEfforts);
 		return this.#view.availableEffortSelectors;
 	}
 

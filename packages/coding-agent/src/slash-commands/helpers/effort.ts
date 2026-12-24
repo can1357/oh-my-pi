@@ -1,3 +1,4 @@
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { parseCliThinkingLevel } from "../../thinking/levels";
@@ -18,11 +19,15 @@ export function resolveThinkingArgument(
 	args: string,
 ): { level: ConfiguredThinkingLevel } | { error: string } {
 	if (!session.model?.reasoning) return { error: noThinkingMessage(session) };
-	const choices = session.getAvailableEffortSelectors();
+	const capped: Effort[] = [];
+	const choices = session.getAvailableEffortSelectors(capped);
 	const selector = args.trim().toLowerCase();
 	const parsed = parseCliThinkingLevel(selector);
 	if (parsed === undefined || !choices.includes(parsed)) {
-		return { error: `Unknown thinking level: ${selector}. Available: ${choices.join(", ")}` };
+		const reason = capped.some(level => level === parsed)
+			? `Session effort cap blocks ${parsed}`
+			: `Unknown thinking level: ${selector}`;
+		return { error: `${reason}. Available: ${choices.join(", ")}` };
 	}
 	return { level: parsed };
 }

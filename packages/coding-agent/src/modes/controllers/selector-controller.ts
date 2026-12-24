@@ -1,5 +1,5 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { Effort, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -2955,10 +2955,13 @@ export class SelectorController {
 	showThinkingSelector(): void {
 		const viewed = this.ctx.viewSession;
 		const configured = viewed.configuredThinkingLevel();
+		const cappedEfforts: Effort[] = [];
+		const levels = viewed.getAvailableEffortSelectors(cappedEfforts);
 		this.#showInEditorArea(done =>
 			ThinkingSelector({
 				current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured,
-				levels: viewed.getAvailableEffortSelectors(),
+				levels,
+				cappedEfforts,
 				onSelect: level => {
 					done();
 					// thinking_level_changed refreshes the status line and editor border.

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/effort` now lists levels blocked by the session’s effort cap in the picker and explains the restriction instead of reporting those levels as unknown ([#24228](https://github.com/can1357/oh-my-pi/pull/24228) by [@Gitter09](https://github.com/Gitter09), [#23891](https://github.com/can1357/oh-my-pi/issues/23891)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

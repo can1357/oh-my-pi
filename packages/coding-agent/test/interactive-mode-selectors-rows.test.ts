@@ -3,9 +3,27 @@
  * and gives both back when it closes.
  */
 import { describe, expect, it } from "bun:test";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { DEBUG_TOOLS } from "../src/debug/menu";
 import { useModeHarness } from "./helpers/tcodingagen19";
+
+describe("capped effort picker on terminal rows", () => {
+	const h = useModeHarness({
+		terminal: { columns: 34, rows: 32 },
+		session: () => ({ thinkingLevelCeiling: Effort.Low }),
+	});
+
+	it("wraps the /effort hint without clipping blocked levels", async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		h.mode.showThinkingSelector();
+		await h.term.settle();
+		const rows = h.term.screen();
+		const hint = rows.findIndex(row => row.includes("Session cap blocks: medium,"));
+		expect(hint).toBeGreaterThanOrEqual(0);
+		expect(rows[hint + 1]).toContain("high, xhigh");
+	});
+});
 
 describe("inline selectors on terminal rows", () => {
 	const h = useModeHarness({ terminal: { columns: 100, rows: 32 }, setToolUIContext: () => {} });

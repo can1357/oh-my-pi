@@ -378,8 +378,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	autoResolvedThinkingLevel(): Effort | undefined;
 	/** Configured (possibly `auto`) thinking level. */
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	/** Thinking levels selectable for the current model. */
-	getAvailableEffortSelectors(): ConfiguredThinkingLevel[];
+	/** Selectable levels; appends model-supported levels hidden by the session cap to `capped` if supplied. */
+	getAvailableEffortSelectors(capped?: Effort[]): ConfiguredThinkingLevel[];
 	/** Set the thinking level, optionally persisting it. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */

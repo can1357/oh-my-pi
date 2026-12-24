@@ -14,10 +14,14 @@ import {
 	type SlashCommandRuntime,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
-import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import {
+	AUTO_THINKING,
+	capEffortCeilingAtParent,
+	type ThinkingLevelCeiling,
+} from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
-function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort } = {}) {
+function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: ThinkingLevelCeiling } = {}) {
 	const outputs: string[] = [];
 	const events: string[] = [];
 	let configured: ConfiguredThinkingLevel | undefined;
@@ -48,7 +52,7 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 			configured = level;
 		},
 		getAvailableThinkingLevels: () => controls.getAvailableThinkingLevels(),
-		getAvailableEffortSelectors: () => controls.getAvailableEffortSelectors(),
+		getAvailableEffortSelectors: (capped?: Effort[]) => controls.getAvailableEffortSelectors(capped),
 	} as unknown as AgentSession;
 	const ctx = {
 		session,
@@ -124,10 +128,27 @@ describe("/effort slash command", () => {
 		expect(h.effort?.getInlineHint?.("hi")).toBeNull();
 		await h.run("high");
 		expect(h.level()).toBeUndefined();
-		expect(h.outputs[0]).toContain("Unknown thinking level: high");
+		expect(h.outputs[0]).toContain("Session effort cap blocks high. Available: off, auto, low");
 		expect(h.configChanges()).toBe(0);
 		const cycled = Array.from({ length: 4 }, () => h.controls.cycleThinkingLevel());
 		expect(cycled).toEqual([ThinkingLevel.Off, AUTO_THINKING, ThinkingLevel.Low, ThinkingLevel.Off]);
+	});
+
+	it("distinguishes a parent cap from unsupported levels in both command handlers", async () => {
+		const h = harness({
+			efforts: [Effort.High, Effort.XHigh, Effort.Persistent],
+			ceiling: capEffortCeilingAtParent(undefined, Effort.High),
+		});
+		await h.tui("/effort xhigh");
+		await h.run("persistent");
+		await h.run("max");
+		expect(h.events).toEqual(["error:Session effort cap blocks xhigh. Available: off, auto, high"]);
+		expect(h.outputs).toEqual([
+			"Session effort cap blocks persistent. Available: off, auto, high",
+			"Unknown thinking level: max. Available: off, auto, high",
+		]);
+		expect(h.level()).toBeUndefined();
+		expect(h.configChanges()).toBe(0);
 	});
 
 	it("reports the configured level and selectable levels, and sets a supported level as current", async () => {

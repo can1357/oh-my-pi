@@ -9,6 +9,7 @@
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
@@ -42,7 +43,7 @@ export interface FocusSessionReport {
 /** Operations the test drives on the worker. */
 export interface FocusProbe {
 	/** Build, register, and return the key of a session homed here, over main's `registry`. */
-	open(id: string, registry: ModelRegistry, settings: Record<string, unknown>): Promise<string>;
+	open(id: string, registry: ModelRegistry, settings: Record<string, unknown>, ceiling?: Effort): Promise<string>;
 	/** Prompt the session on its home thread; resolves when the run settles. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Release the reply's remaining deltas. */
@@ -142,7 +143,7 @@ function textOf(content: unknown): string {
 }
 
 const probe: FocusProbe = {
-	open: async (id, registry, overrides) => {
+	open: async (id, registry, overrides, ceiling) => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("bundled model missing");
 		const agent = new Agent({
@@ -156,6 +157,7 @@ const probe: FocusProbe = {
 			agent,
 			sessionManager,
 			settings: Settings.isolated(overrides),
+			thinkingLevelCeiling: ceiling,
 			modelRegistry: registry,
 			extensionRunner: new ExtensionRunner([], new ExtensionRuntime(), process.cwd(), sessionManager, registry),
 			agentId: id,

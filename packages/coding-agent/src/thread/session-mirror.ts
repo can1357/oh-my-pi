@@ -375,6 +375,7 @@ export interface SessionViewState {
 	autoResolvedThinkingLevel: Effort | undefined;
 	configuredThinkingLevel: ConfiguredThinkingLevel | undefined;
 	availableEffortSelectors: ConfiguredThinkingLevel[];
+	cappedEfforts: readonly Effort[];
 	serviceTierByFamily: ServiceTierByFamily;
 	fastModeActive: boolean;
 	anthropicSlowModeLabel: string | undefined;
