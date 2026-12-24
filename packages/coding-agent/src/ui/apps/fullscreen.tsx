@@ -12,6 +12,8 @@
 import { type Accessor, type JSXNode, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { isSettingsInitialized, settings } from "../../config/settings";
+import { cfgShowHardwareCursor } from "../../modes/settings";
 import { sheetView, type SheetAttributes } from "../overlays/sheet";
 import { Shell } from "../shell/shell";
 import "../styles/apps/screen/look";
@@ -105,7 +107,12 @@ export async function withStandaloneShell<T>(
 	ensureTheme();
 	const shell = new Shell();
 	// Every program's surface is a session surface to Tern, as its styles expect.
-	await shell.start({ theme: currentTheme, role: "omp.session", ...(options.title ? { title: options.title } : {}) });
+	await shell.start({
+		theme: currentTheme,
+		role: "omp.session",
+		hardwareCursor: () => !isSettingsInitialized() || cfgShowHardwareCursor.get(settings),
+		...(options.title ? { title: options.title } : {}),
+	});
 	try {
 		return await run(shell);
 	} finally {

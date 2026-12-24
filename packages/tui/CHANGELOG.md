@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `CARET_MARK` for painters that draw a caret into their own rows, so the terminal's cursor and an IME follow it. ([#24223](https://github.com/can1357/oh-my-pi/pull/24223) by [@loishi](https://github.com/loishi))
+- Added `CARET_MARK` for painters that draw a caret into their own rows, so the terminal's cursor and an IME follow it. A host turns this off with the `hardwareCursor` option. ([#24223](https://github.com/can1357/oh-my-pi/pull/24223) by [@loishi](https://github.com/loishi))
 
 ## [19.8.13] - 2026-12-24
 

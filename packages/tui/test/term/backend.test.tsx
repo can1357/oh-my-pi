@@ -166,6 +166,23 @@ describe("TermBackend marked carets", () => {
 		}
 	});
 
+	it("skips one below the screen, and all of them without a hardware cursor", () => {
+		const hardwareCursor = signal(true);
+		const term = createTestTerminal(
+			() => ({ layer: <rows role="test.image" lines={[rows[0]!, "", "", rows[1]!]} /> }),
+			{ columns: 12, rows: 3, hardwareCursor },
+		);
+		try {
+			term.render();
+			expect(term.cursor()).toEqual({ row: 0, col: 0 });
+			hardwareCursor.set(false);
+			term.render();
+			expect(term.cursor()).toBeNull();
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it.each(["inline", "fullscreen"] as const)("puts the cursor on the last one of an %s dock", screen => {
 		const term = createTestTerminal(() => ({ dock: <rows role="test.image" lines={rows} /> }), {
 			columns: 12,

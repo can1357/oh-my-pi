@@ -194,13 +194,13 @@ function listRows(
 
 /** The description field as the old editor drew it: `> ` gutter, two-space continuation, a `▏` caret. */
 function editorRows(theme: Theme, text: string, cursor: number, width: number): string[] {
-	const withCaret = `${text.slice(0, cursor)}▏${text.slice(cursor)}`;
+	// Behind the caret the mark stays with it through a wrap, and tells it from a `▏` in the text.
+	const withCaret = `${text.slice(0, cursor)}▏${CARET_MARK}${text.slice(cursor)}`;
 	const out: string[] = [];
 	withCaret.split("\n").forEach((line, index) => {
 		const parts = line === "" ? [""] : wrap(replaceTabs(line), Math.max(1, width - 2));
 		parts.forEach((part, at) => {
-			// Marked once wrapped: a wrap may part the mark from the caret.
-			const marked = part.replace("▏", `${CARET_MARK}▏`);
+			const marked = part.replace(`▏${CARET_MARK}`, `${CARET_MARK}▏`);
 			const row = `${index === 0 && at === 0 ? "> " : "  "}${theme.fgResolved("text", marked)}`;
 			// The field fills its width.
 			out.push(row + " ".repeat(Math.max(0, width - visibleWidth(row))));
@@ -359,7 +359,11 @@ function paintAgentsHub(node: UiNode, cx: PaintContext): Block {
 	});
 	const footer = footerRow(theme, term.footer, width - 4);
 	for (const chip of footer.chips) hits.push({ ...chip, row: contentRows + 2, node });
-	const rows = hubFrameRows(theme, width, "Agents", sidebar, body.slice(0, contentRows), footer.row, geometry.sidebar);
+	// An open strip has the keys, so the terminal's cursor stays off the search above it.
+	const pane = body
+		.slice(0, contentRows)
+		.map(row => (term.footer.kind === "hints" ? row : row.replace(CARET_MARK, "")));
+	const rows = hubFrameRows(theme, width, "Agents", sidebar, pane, footer.row, geometry.sidebar);
 	return { rows, hits: [{ row: 0, col: 0, width, height: rows.length, node }, ...hits] };
 }
 

@@ -27,14 +27,14 @@ function btwFollowUp(): JSXNode {
 	return BtwHistoryPanel({ model });
 }
 
-const ENTRY = {
+const ENTRY: TreeSelectorNode = {
 	entry: {
 		type: "message",
 		id: "1",
 		parentId: null,
 		timestamp: "2026-01-01T00:00:00Z",
 		message: { role: "user", content: "hello", timestamp: 1 },
-	} as unknown as TreeSelectorNode["entry"],
+	},
 	children: [],
 };
 
@@ -46,6 +46,13 @@ test.each<[string, () => JSXNode, string, string, string]>([
 		"editor",
 		"もふ",
 		"> もふ",
+	],
+	[
+		"a hook editor whose text wraps",
+		() => <HookEditor title="Other" options={{ promptStyle: true }} onSubmit={noop} onCancel={noop} />,
+		"editor",
+		"もふ ".repeat(12).trimEnd(),
+		"  もふ",
 	],
 	[
 		"a selector's search",
@@ -69,6 +76,22 @@ test.each<[string, () => JSXNode, string, string, string]>([
 		const rows = layer.lines();
 		const cursor = layer.term.cursor();
 		expect(cursor && sliceCells(rows[cursor.row]!, 0, cursor.col).text).toEndWith(before);
+	} finally {
+		layer.dispose();
+	}
+});
+
+test("a tree label cut off by a short screen does not leave the cursor on the search", () => {
+	const layer = mountLayer(
+		() => <TreeSelector roots={[ENTRY]} currentLeafId="1" terminalHeight={8} onSelect={noop} onCancel={noop} />,
+		{ columns: 60, rows: 8 },
+	);
+	try {
+		layer.render();
+		expect(layer.term.cursor()).not.toBeNull();
+		layer.handleInput("L");
+		expect(layer.text()).toContain("Search:");
+		expect(layer.term.cursor()).toBeNull();
 	} finally {
 		layer.dispose();
 	}

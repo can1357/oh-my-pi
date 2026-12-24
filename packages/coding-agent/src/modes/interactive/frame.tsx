@@ -205,6 +205,8 @@ export class AppFrame {
 	readonly screen: Signal<ScreenMode> = signal<ScreenMode>("inline");
 	readonly copyOnSelect: Signal<boolean> = signal(true);
 	readonly wheelLines: Signal<number> = signal(0);
+	/** `showHardwareCursor`, for the carets painters mark. */
+	readonly hardwareCursor: Signal<boolean> = signal(true);
 	readonly scrollbar: Signal<boolean> = signal(true);
 	readonly exitTranscript: Signal<boolean> = signal(true);
 	readonly fullscreenMouse: Signal<boolean> = signal(true);
@@ -315,6 +317,7 @@ export class AppFrame {
 			screen: this.screen,
 			copyOnSelect: this.copyOnSelect,
 			wheelLines: this.wheelLines,
+			hardwareCursor: this.hardwareCursor,
 			scrollbar: this.scrollbar,
 			exitTranscript: this.exitTranscript,
 			fullscreenMouse: this.fullscreenMouse,

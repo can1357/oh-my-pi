@@ -62,6 +62,7 @@ export interface ShellStartOptions extends Pick<
 	| "screen"
 	| "copyOnSelect"
 	| "wheelLines"
+	| "hardwareCursor"
 	| "scrollbar"
 	| "exitTranscript"
 	| "spinnerInterval"
@@ -244,6 +245,7 @@ export class Shell {
 			isPrompt: node => this.transcript.blockOf(node)?.prompt === true,
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
+			...(options.hardwareCursor ? { hardwareCursor: options.hardwareCursor } : {}),
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.clear ? { clear: true } : {}),

@@ -181,6 +181,8 @@ export interface TermBackendOptions {
 	readonly copyOnSelect?: Accessor<boolean>;
 	/** Fullscreen wheel rows per report; 0 (default) follows the terminal's input velocity. */
 	readonly wheelLines?: Accessor<number>;
+	/** Whether the terminal's cursor goes on carets painters mark with {@link CARET_MARK} (default true). */
+	readonly hardwareCursor?: Accessor<boolean>;
 	/** Reserve a fullscreen transcript column and show a scrollbar on overflow (default true). */
 	readonly scrollbar?: Accessor<boolean>;
 	/** Append the transcript to normal-screen history on a graceful fullscreen exit (default true). */
@@ -331,17 +333,6 @@ function layerAnchor(node: UiNode): string {
 	const props = node.props() as { anchor?: unknown; term?: { anchor?: unknown } };
 	if (typeof props.term?.anchor === "string") return props.term.anchor;
 	return typeof props.anchor === "string" ? props.anchor : "center";
-}
-
-/** Where the terminal's cursor goes in a block: the reported cell, else the last marked caret (see {@link CARET_MARK}). */
-function blockCursor(block: Block): Cell | undefined {
-	if (block.cursor) return block.cursor;
-	for (let row = block.rows.length - 1; row >= 0; row--) {
-		const text = block.rows[row]!;
-		const at = text.lastIndexOf(CARET_MARK);
-		if (at !== -1) return { row, col: visibleWidth(text.slice(0, at)) };
-	}
-	return undefined;
 }
 
 /** Overlay `block` onto `rows` at (`top`, `left`), cutting the rows underneath. */
@@ -1157,7 +1148,7 @@ export class TermBackend {
 					: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
-			const caret = blockCursor(block);
+			const caret = this.#cursorOf(block, rows.length - top);
 			if (caret) cursor = { row: top + caret.row, col: left + caret.col };
 			for (const hit of block.hits ?? []) hits.push({ hit, top, left });
 		};
@@ -1169,7 +1160,7 @@ export class TermBackend {
 			const block = this.#paint(layer[fullscreenAt]!, width, height);
 			const rows = block.rows.slice(0, height);
 			while (rows.length < height) rows.push("");
-			cursor = blockCursor(block) ?? null;
+			cursor = this.#cursorOf(block, height) ?? null;
 			for (const hit of block.hits ?? []) hits.push({ hit, top: 0, left: 0 });
 			// Sheets opened over a fullscreen layer (a help sheet over an app) draw on top of it.
 			for (const node of layer.slice(fullscreenAt + 1)) place(rows, node);
@@ -1585,7 +1576,7 @@ export class TermBackend {
 		const dockTop = viewport.length;
 		for (const placed of dock) {
 			viewport.push(...placed.block.rows);
-			const caret = blockCursor(placed.block);
+			const caret = this.#cursorOf(placed.block);
 			if (caret) cursor = { row: dockTop + placed.top + caret.row, col: caret.col };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
 		}
@@ -1788,7 +1779,7 @@ export class TermBackend {
 		for (const placed of dock) {
 			for (let row = Math.max(0, -placed.top); row < placed.block.rows.length; row++)
 				rows.push(placed.block.rows[row]!);
-			const caret = blockCursor(placed.block);
+			const caret = this.#cursorOf(placed.block);
 			if (caret) cursor = { row: dockTop + placed.top + caret.row, col: caret.col };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
 		}
@@ -1801,6 +1792,20 @@ export class TermBackend {
 			for (const entry of hits) entry.top -= over;
 		}
 		return { rows, cursor };
+	}
+
+	/**
+	 * Where the terminal's cursor goes in a block showing its first `shown` rows: the reported cell, else the last
+	 * marked caret (see {@link CARET_MARK}).
+	 */
+	#cursorOf(block: Block, shown = block.rows.length): Cell | undefined {
+		if (block.cursor || this.#options.hardwareCursor?.() === false) return block.cursor;
+		for (let row = Math.min(shown, block.rows.length) - 1; row >= 0; row--) {
+			const text = block.rows[row]!;
+			const at = text.lastIndexOf(CARET_MARK);
+			if (at !== -1) return { row, col: visibleWidth(text.slice(0, at)) };
+		}
+		return undefined;
 	}
 
 	#regions(): UiNode[] {

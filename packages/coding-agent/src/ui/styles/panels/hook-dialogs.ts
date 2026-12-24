@@ -50,19 +50,22 @@ function editorRows(editor: UiNode | undefined, width: number, caret: boolean, v
 	const props = propsOf<TspEditorProps>(editor);
 	const text = props.text ?? "";
 	const cursor = Math.min(props.cursor ?? text.length, text.length);
-	const marked = `${text.slice(0, cursor)}\u0000${text.slice(cursor)}`;
+	// Behind the caret the mark stays with it through a wrap.
+	const marked = `${text.slice(0, cursor)}▏${CARET_MARK}${text.slice(cursor)}`;
 	const rows: string[] = [];
 	for (const line of marked.split("\n")) {
 		if (line === "") rows.push("");
-		else if (visibleWidth(line.replace("\u0000", "▏")) <= width) rows.push(line);
+		else if (visibleWidth(line) <= width) rows.push(line);
 		else rows.push(...wrap(line.trimStart(), width));
 	}
 	const at = Math.max(
 		0,
-		rows.findIndex(row => row.includes("\u0000")),
+		rows.findIndex(row => row.includes(CARET_MARK)),
 	);
 	const start = Math.max(0, Math.min(rows.length - visible, at));
-	return rows.slice(start, start + visible).map(row => row.replace("\u0000", `${CARET_MARK}${caret ? "▏" : ""}`));
+	return rows
+		.slice(start, start + visible)
+		.map(row => row.replace(`▏${CARET_MARK}`, `${CARET_MARK}${caret ? "▏" : ""}`));
 }
 
 defineRolePainter("col", "omp.overlay.hook-editor", (node, cx): Block => {

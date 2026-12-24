@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
+import { mountLayer } from "../../../helpers/layer-terminal";
 import { nativeShell } from "../../../helpers/native-shell";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -127,6 +128,35 @@ test("native /agents selection targets the clicked agent in its fullscreen menu"
 	expect(changed).toEqual(["scout:false"]);
 	ui.send({ ev: "activate", sf: ui.sf, id: picker.id, item: target.id });
 	expect(props().strip?.label).toBe("scout");
+});
+
+test("the terminal's cursor is only on the field that takes the keys", async () => {
+	let hub!: AgentsHubHandle;
+	const layer = mountLayer(
+		() => <AgentsHub deps={deps("normal")} rows={() => 30} onCancel={() => {}} ref={h => void (hub = h)} />,
+		{ columns: 100, rows: 30 },
+	);
+	try {
+		await hub.reload();
+		const beforeCursor = () => {
+			const rows = layer.lines();
+			const cursor = layer.term.cursor();
+			return cursor && rows[cursor.row]!.slice(0, cursor.col);
+		};
+		layer.handleInput("dev");
+		expect(beforeCursor()).toEndWith("search: dev");
+		layer.press("enter");
+		expect(layer.text()).toContain("dev →");
+		expect(beforeCursor()).toBeNull();
+
+		layer.press("escape", "escape", "down", "down", "down", "down", "enter");
+		layer.term.focus(layer.term.surface.layer()[0]!); // the create form is a new node
+		// The caret's own glyph in the text is not the caret.
+		layer.handleInput("a▏b");
+		expect(beforeCursor()).toEndWith("> a▏b");
+	} finally {
+		layer.dispose();
+	}
 });
 
 test("model preview reuses only the current selection and settings revision, including unresolved models", async () => {

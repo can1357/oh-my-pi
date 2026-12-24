@@ -81,4 +81,14 @@ describe("settings menu search", () => {
 		expect(cfgThemeDark.get(settings)).toBe("titanium");
 		expect(settingsScreen(term)).toContain("zzz");
 	});
+
+	it("takes the terminal's cursor off the search while an editor opened from it has the keys", () => {
+		const term = mountSettingsWindow();
+		term.type("in-flight");
+		term.render();
+		expect(term.cursor()).not.toBeNull();
+		term.press("enter");
+		expect(settingsScreen(term)).toContain("Select a provider");
+		expect(term.cursor()).toBeNull();
+	});
 });

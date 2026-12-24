@@ -9,7 +9,7 @@
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { CARET_MARK, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -477,8 +477,10 @@ function paintHub(node: UiNode, cx: PaintContext) {
 		{ activeId: hub.activeEntryId, focused: hub.focus === "scope", scroll: hub.sidebarScroll() },
 		(entry, index) => sidebarStyle(theme, hub, entry, index, now),
 	);
-	const pane = bodyRows(theme, hub, body, rows);
 	const strip = hub.strip;
+	// An open strip or a pending assignment has the keys, so the terminal's cursor stays off the search.
+	const inert = strip || hub.assignmentPending;
+	const pane = bodyRows(theme, hub, body, rows).map(row => (inert ? row.replace(CARET_MARK, "") : row));
 	const footer = strip
 		? stripRow(theme, hub, strip, width - 4).row
 		: truncate(theme.style("dim", footerHint(theme, hub)), width - 4, theme.symbols.ellipsis);

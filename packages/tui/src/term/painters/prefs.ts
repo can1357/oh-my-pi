@@ -834,7 +834,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 		const cursor = field && "cursor" in field && typeof field.cursor === "number" ? field.cursor : undefined;
 		const banner = searchBanner(theme, props, cursor, inner);
 		// An open editor has the keys, so the terminal's cursor stays off the search.
-		rows.push(frameRow(theme, editing ? banner.replace(CARET_MARK, "") : banner, width));
+		rows.push(frameRow(theme, editing || editorNode ? banner.replace(CARET_MARK, "") : banner, width));
 	}
 	for (let i = 0; i < contentRows; i++) rows.push(frameRow(theme, content[i] ?? "", width));
 	for (const line of previewRows) rows.push(frameRow(theme, line, width));
