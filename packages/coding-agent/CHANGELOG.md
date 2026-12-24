@@ -4,12 +4,17 @@
 
 ### Added
 
-- Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 - ACP clients can delete a session with `session/delete`, which closes it and removes its transcript; the agent advertises this as `sessionCapabilities.delete` ([#19864](https://github.com/can1357/oh-my-pi/issues/19864) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Fixed
 
 - ACP `session/delete` refuses a stored session another omp process is writing instead of removing its transcript ([#19864](https://github.com/can1357/oh-my-pi/issues/19864))
+
+## [19.8.14] - 2026-12-24
+
+### Added
+
+- Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
 ## [19.8.13] - 2026-12-24
 
