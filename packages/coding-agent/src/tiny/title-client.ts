@@ -366,11 +366,18 @@ export class TinyTitleClient {
 		return transformersModelPresent(path.join(getTinyModelsCacheDir(), spec.repo), TEXT_GENERATION_LAYOUT, dtype);
 	}
 
-	/** Whether `modelKey` can run without a download; tells the user when it cannot. */
+	/**
+	 * Whether `modelKey` cannot run until it is downloaded. False for a model the ONNX worker
+	 * refuses to run: it says why before looking at files, and refuses the download as well.
+	 */
+	async needsDownload(modelKey: TinyLocalModelKey): Promise<boolean> {
+		if (!tinyWorkerUsesMlx() && getTinyLocalModelSpec(modelKey)?.onnxUnsupportedReason) return false;
+		return !(await this.isDownloaded(modelKey));
+	}
+
+	/** Whether `modelKey` can be sent to its worker; tells the user when it needs a download first. */
 	async #checkDownloaded(modelKey: TinyLocalModelKey): Promise<boolean> {
-		// The ONNX worker refuses a model it cannot run before looking at files, and says why.
-		if (!tinyWorkerUsesMlx() && getTinyLocalModelSpec(modelKey)?.onnxUnsupportedReason) return true;
-		if (await this.isDownloaded(modelKey)) return true;
+		if (!(await this.needsDownload(modelKey))) return true;
 		this.#reportMissing(modelKey);
 		return false;
 	}

@@ -958,7 +958,7 @@ class LocalTextBackend implements TextBackend {
 		if (!text) {
 			const spec = getTinyLocalModelSpec(this.model);
 			const missing =
-				spec && isTinyLocalModelKey(this.model) && !(await tinyModelClient.isDownloaded(this.model))
+				spec && isTinyLocalModelKey(this.model) && (await tinyModelClient.needsDownload(this.model))
 					? new LocalModelMissingError(missingTinyModel(spec))
 					: undefined;
 			// The text stays the same: `omp find` prints it to stdout. The cause carries the hint.

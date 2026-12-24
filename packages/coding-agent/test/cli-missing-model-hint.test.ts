@@ -9,6 +9,7 @@ import {
 	reportMissingLocalModel,
 	resetMissingLocalModelsForTests,
 } from "../src/downloads/missing-model";
+import { tinyModelClient } from "../src/tiny/title-client";
 import { isolatedCliEnv } from "./helpers/Ucodingagen29";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -58,14 +59,30 @@ it.each([{ flags: [] }, { flags: ["--json"] }])(
 	60_000,
 );
 
-it("fails AI staging with the download command when its local judge is missing", async () => {
+/** AI staging of one untracked file with `config` as the user's settings. */
+async function stageWith(config: string): Promise<unknown> {
 	setAgentDir(path.join(dir, "agent"));
-	await Bun.write(path.join(dir, "agent/config.yml"), LOCAL_JUDGE);
+	await Bun.write(path.join(dir, "agent/config.yml"), config);
 	const cwd = path.join(dir, "repo");
 	await Bun.write(path.join(cwd, "login.ts"), "export const loginPage = 1;\n");
 	expect(Bun.spawnSync(["git", "init", "-q", cwd]).exitCode).toBe(0);
-	const staging = aiStage({ cwd, instruction: "the login page", files: [{ path: "login.ts", kind: "untracked" }] });
-	await expect(staging).rejects.toThrow(COMMAND);
+	return aiStage({ cwd, instruction: "the login page", files: [{ path: "login.ts", kind: "untracked" }] });
+}
+
+it("fails AI staging with the download command when its local judge is missing", async () => {
+	await expect(stageWith(LOCAL_JUDGE)).rejects.toThrow(COMMAND);
+}, 60_000);
+
+it("names no download command in AI staging for a local judge the ONNX backend cannot run", async () => {
+	process.env.PI_TINY_DEVICE = "cpu";
+	// What the client returns once the worker refused the model.
+	spyOn(tinyModelClient, "complete").mockResolvedValue(null);
+	const error = await stageWith(LOCAL_JUDGE.replace("lfm2-1.2b", "qwen3-1.7b")).then(
+		() => undefined,
+		(reason: unknown) => String(reason),
+	);
+	expect(error).toContain("qwen3-1.7b");
+	expect(error).not.toContain("omp tiny-models download");
 }, 60_000);
 
 it("keeps hints off the screen while a terminal app owns it", () => {
