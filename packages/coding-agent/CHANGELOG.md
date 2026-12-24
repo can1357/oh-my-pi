@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- With Agent Reactions (`tui.reactions`) off, a reply's opening emoji stays in the reply instead of moving onto your prompt as a badge ([#23708](https://github.com/can1357/oh-my-pi/issues/23708)).
 - `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
 - Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch, with both the old and new path of a moved file ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight keeps changes under the right file in shortened Git diffs instead of showing a later file's changes under an earlier file's name ([#23432](https://github.com/can1357/oh-my-pi/pull/23432) by [@will-bogusz](https://github.com/will-bogusz))

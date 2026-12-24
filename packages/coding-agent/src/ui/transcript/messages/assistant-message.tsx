@@ -168,8 +168,8 @@ export interface AssistantMessageModel {
 	readonly now?: () => number;
 	/** The emoji the reply opens with (undefined when it opens with none). */
 	readonly onReaction?: (emoji: string | undefined) => void;
-	/** The reply's opening emoji is a reaction (default true); false keeps it in the prose (a later reply, nothing to react on). */
-	readonly reacts?: boolean;
+	/** The reply's opening emoji is a reaction (default true); false keeps it in the prose (`tui.reactions` off, or nothing to react on). */
+	readonly reacts?: Reactive<boolean>;
 	/** `retry`, `copy-error`, `switch-model`, `copy-answer` and turn hold-menu actions. */
 	readonly onAction?: (act: string, copyText?: string) => void;
 	/** Extension text renderers: display-only transforms of each text block's Markdown, in order. */
@@ -385,7 +385,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const transient = flag(model.transient, false);
 		let reaction: string | undefined;
 		let reacted = false;
-		const reacts = model.reacts !== false;
+		const reacts = flag(model.reacts, true);
 		const content = answer.content.map(block => {
 			if (!reacts || reacted || block.type !== "text") return block;
 			reacted = true;
