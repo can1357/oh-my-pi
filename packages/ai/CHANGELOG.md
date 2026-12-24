@@ -14,6 +14,10 @@
 - `transport: pi-native` delta tunnel upgrades now forward configured provider `headers` (matching HTTP `POST /v1/pi/stream`), and multiple `pi-native` providers sharing one gateway URL within a session keep separate tunnel sockets so switching providers does not discard each other's delta anchors ([#23391](https://github.com/can1357/oh-my-pi/pull/23391) by [@joshrzemien](https://github.com/joshrzemien)).
 - Fixed Codex WebSocket connections reusing a prewarmed socket on the wrong prompt-cache route ([#23836](https://github.com/can1357/oh-my-pi/pull/23836) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 
+### Added
+
+- Added the `doses` stream option (`NeuronDose[]`), which pushes single MLP neurons of models with `supportsDoses`.
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes

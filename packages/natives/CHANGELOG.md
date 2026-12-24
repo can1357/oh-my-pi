@@ -5,6 +5,8 @@
 ### Fixed
 
 - Fixed bash tool commands taking longer to start, and the UI stalling at each start, the more memory a session holds on Linux ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).
+- The built-in `perl` no longer garbles other non-ASCII text in a file when it inserts an environment variable ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
+- The built-in `awk` accepts a slash inside a bracket expression, as in `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed Computer Use screenshots failing to negotiate a video format on Wayland compositors that require a linear DMA-BUF modifier, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
 
 ## [19.8.12] - 2026-12-23

@@ -81,7 +81,7 @@ type ToolValue =
 			text: string;
 			details?: unknown;
 			images?: Omit<ImageContent, "type">[];
-			hasError?: boolean;
+			isError?: boolean;
 	  };
 function toolResultHasError(result: AgentToolResult): boolean {
 	if (isRecord(result) && result.isError === true) return true;
@@ -214,7 +214,7 @@ export function bridgeValueFromToolResult(
 	if (imageBlocks.length > 0) {
 		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
 	}
-	if (hasError) value.hasError = true;
+	if (hasError) value.isError = true;
 	return value;
 }
 
