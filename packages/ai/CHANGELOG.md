@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed long OpenAI Responses HTTP reasoning streams configured with short idle budgets (< 300 s) disconnecting with an idle timeout while heartbeats are still arriving; the generic 900 s default (and budgets ≥ 300 s) is unchanged ([#16525](https://github.com/can1357/oh-my-pi/pull/16525) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

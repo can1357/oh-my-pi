@@ -276,6 +276,26 @@ loopback base URL alone does not lift the first-event deadline.
 A pre-response timer is cleared once the HTTP attempt settles; it is not an
 absolute deadline on an actively streaming body. Retries arm a fresh timer.
 
+Generic OpenAI Responses (HTTP only; WebSocket is excluded) treats exactly
+structured `type: "codex.keepalive"` events as idle activity only after an
+existing semantic-progress event (such as `response.created`). The optional
+iterator `isIdleActivityItem` predicate never satisfies first progress or extends
+its deadline. The semantic-progress allowlist is unchanged: arbitrary keepalives,
+SSE comments, and `response.in_progress` do not refresh either deadline. With an
+explicit 60 s idle budget, heartbeat traffic every 10 s can preserve a healthy
+reasoning gap beyond 173 s; a silent connection still expires after 60 s.
+Heartbeats do not establish that generation is making progress:
+`idleActivityMaxGapMs` caps semantic silence while idle activity extends the
+idle deadline, floored at `idleTimeoutMs` so it never shortens a plain silent
+idle timeout. For HTTP Responses, `idleActivityMaxGapMs` is set to
+`Math.max(idleTimeoutMs, 300_000)`, so keepalive frames only extend HTTP
+Responses streams with short idle budgets (< 300 s) and do not extend the
+generic 900 s default (or any configured idle budget ≥ 300 s). Genuine progress
+refreshes both clocks; heartbeat traffic refreshes only idle activity. Thus a
+hung producer that still sends heartbeats expires at 300 s with idle 60 s, not
+necessarily within 60–90 s. This consumer support does not imply any backend is
+installed or emitting heartbeats.
+
 ## Backpressure boundaries
 
 There is no hard backpressure mechanism between provider transports and downstream consumers:
