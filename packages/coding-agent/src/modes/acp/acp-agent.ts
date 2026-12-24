@@ -26,6 +26,8 @@ import {
 	type CloseSessionRequest,
 	type CloseSessionResponse,
 	type CreateElicitationResponse,
+	type DeleteSessionRequest,
+	type DeleteSessionResponse,
 	type ElicitationContentValue,
 	type ElicitationPropertySchema,
 	type ForkSessionRequest,
@@ -92,6 +94,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { FileSessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
@@ -196,11 +199,12 @@ const ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES = 3;
  * `<agentDir>/acp-session-handles.json` maps ACP handles whose durable session an
  * extension replaced (`ctx.newSession`) to the session id now behind them, so
  * `session/load` and `session/resume` by the handle reopen the conversation that
- * continued under it after the agent restarts.
+ * continued under it after the agent restarts. A handle mapped to `null` was
+ * deleted while its own transcript was kept: it is neither listed nor reopened.
  */
 const ACP_SESSION_HANDLES_FILE = "acp-session-handles.json";
 
-async function readAcpSessionHandles(): Promise<Record<string, string>> {
+async function readAcpSessionHandles(): Promise<Record<string, string | null>> {
 	try {
 		return await Bun.file(path.join(getAgentDir(), ACP_SESSION_HANDLES_FILE)).json();
 	} catch (error) {
@@ -1137,6 +1141,7 @@ export class AcpAgent implements Agent {
 					fork: {},
 					resume: {},
 					close: {},
+					delete: {},
 				},
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
@@ -1193,9 +1198,11 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
+		await this.#handleWrites;
+		const handles = await readAcpSessionHandles();
 		// An unprompted session/new stub is not history; load by id still finds it.
 		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
-			session => !isEmptySession(session),
+			session => !isEmptySession(session) && handles[session.id] !== null,
 		);
 		const offset = this.#parseCursor(params.cursor ?? undefined);
 		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
@@ -1241,6 +1248,12 @@ export class AcpAgent implements Agent {
 		record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
+	}
+
+	/** ACP `session/delete`: closes the session and removes its transcript from the session store. */
+	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		if (typeof params.sessionId !== "string") throw RequestError.invalidParams(undefined, "sessionId required");
+		return this.#deleteSession(params.sessionId);
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -2017,8 +2030,10 @@ export class AcpAgent implements Agent {
 		await this.#handleWrites;
 		const moved = (await readAcpSessionHandles())[handle];
 		const stored =
-			(moved ? await this.#findStoredSession(moved, cwd) : undefined) ??
-			(await this.#findStoredSession(handle, cwd));
+			moved === null
+				? undefined
+				: ((moved ? await this.#findStoredSession(moved, cwd) : undefined) ??
+					(await this.#findStoredSession(handle, cwd)));
 		if (!stored) throw new Error(`ACP session not found: ${handle}`);
 		return stored;
 	}
@@ -2027,15 +2042,32 @@ export class AcpAgent implements Agent {
 	#rememberHandleSession(record: ManagedSessionRecord): void {
 		const handle = record.protocolSessionId;
 		const sessionId = record.session.sessionId;
-		this.#handleWrites = this.#handleWrites
-			.then(async () => {
-				const handles = await readAcpSessionHandles();
-				if (sessionId === handle ? !(handle in handles) : handles[handle] === sessionId) return;
-				if (sessionId === handle) delete handles[handle];
-				else handles[handle] = sessionId;
-				await Bun.write(path.join(getAgentDir(), ACP_SESSION_HANDLES_FILE), JSON.stringify(handles));
-			})
-			.catch(error => logger.warn("Failed to record ACP session handle", { handle, sessionId, error }));
+		this.#updateHandleMap(handles => {
+			if (sessionId === handle ? !(handle in handles) : handles[handle] === sessionId) return false;
+			if (sessionId === handle) delete handles[handle];
+			else handles[handle] = sessionId;
+			return true;
+		}).catch(error => logger.warn("Failed to record ACP session handle", { handle, sessionId, error }));
+	}
+
+	/** Queue a change to the handle map; it is written only when `update` returns true. */
+	#updateHandleMap(update: (handles: Record<string, string | null>) => boolean): Promise<void> {
+		const write = this.#handleWrites.then(async () => {
+			const handles = await readAcpSessionHandles();
+			if (!update(handles)) return;
+			await Bun.write(path.join(getAgentDir(), ACP_SESSION_HANDLES_FILE), JSON.stringify(handles));
+		});
+		// The caller reports the failure; later writes must still run.
+		this.#handleWrites = write.catch(() => {});
+		return write;
+	}
+
+	/** Record that `handle` was deleted while its own transcript stays on disk. */
+	#markHandleDeleted(handle: string): Promise<void> {
+		return this.#updateHandleMap(handles => {
+			handles[handle] = null;
+			return true;
+		});
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
@@ -2292,7 +2324,9 @@ export class AcpAgent implements Agent {
 			return sessionPath;
 		}
 
-		const storedSession = await this.#findStoredSessionById(sessionId);
+		await this.#handleWrites;
+		const deleted = (await readAcpSessionHandles())[sessionId] === null;
+		const storedSession = deleted ? undefined : await this.#findStoredSessionById(sessionId);
 		if (!storedSession) {
 			throw new Error(`ACP session not found: ${sessionId}`);
 		}
@@ -3817,6 +3851,48 @@ export class AcpAgent implements Agent {
 			mapped[value.name] = value.value;
 		}
 		return mapped;
+	}
+
+	async #deleteSession(sessionId: string): Promise<Record<string, unknown>> {
+		await this.#handleWrites;
+		const moved = (await readAcpSessionHandles())[sessionId];
+		if (moved === null) throw RequestError.resourceNotFound(sessionId);
+		// A live session answers to its handle and to the durable id it was moved to.
+		const record =
+			this.#sessions.get(sessionId) ??
+			Array.from(this.#sessions.values()).find(
+				candidate => candidate.session.sessionId === sessionId || candidate.session.sessionId === moved,
+			);
+		if (record) {
+			const durableId = record.session.sessionId;
+			const manager = record.session.sessionManager;
+			const sessionPath = manager.getSessionFile();
+			// A moved handle and a separate load can both write this file; none may outlive it.
+			for (const [handle, writer] of Array.from(this.#sessions)) {
+				if (writer.session.sessionId === durableId) await this.#closeManagedSession(handle, writer);
+			}
+			if (sessionPath) await manager.dropSession(sessionPath);
+			// Deleting a moved handle removes another file, so the handle's own transcript remains.
+			if (durableId !== sessionId) await this.#markHandleDeleted(sessionId);
+			return {};
+		}
+		const stored =
+			(moved ? await this.#findStoredSessionById(moved) : undefined) ??
+			(await this.#findStoredSessionById(sessionId));
+		if (!stored) throw RequestError.resourceNotFound(sessionId);
+		const storage = new FileSessionStorage();
+		if (storage.isSessionOwnedElsewhere(stored.path)) {
+			throw RequestError.sessionBusy("Session is open in another omp process", {
+				reason: "session_owned_elsewhere",
+			});
+		}
+		try {
+			await storage.deleteSessionWithArtifacts(stored.path);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		if (stored.id !== sessionId) await this.#markHandleDeleted(sessionId);
+		return {};
 	}
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {

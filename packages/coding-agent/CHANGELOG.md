@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- ACP clients can delete a session with `session/delete`, which closes it and removes its transcript; the agent advertises this as `sessionCapabilities.delete` ([#19864](https://github.com/can1357/oh-my-pi/issues/19864) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
+### Fixed
+
+- ACP `session/delete` refuses a stored session another omp process is writing instead of removing its transcript ([#19864](https://github.com/can1357/oh-my-pi/issues/19864))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
