@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
 ### Fixed
 
 - Sign-in and checkout popups no longer leave a saved “omp” tab group behind when closed ([#24065](https://github.com/can1357/oh-my-pi/pull/24065) by [@jorgoose](https://github.com/jorgoose)).

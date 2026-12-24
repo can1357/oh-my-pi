@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
 ### Fixed
 
 - Fixed slow Bash command launches and UI freezes in Linux sessions with high memory usage ([#24014](https://github.com/can1357/oh-my-pi/pull/24014) by [@revofusion](https://github.com/revofusion)).

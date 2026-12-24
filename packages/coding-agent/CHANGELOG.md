@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
 ### Breaking Changes
 
 - Import `splitPathAndSel`, `splitInternalUrlSel`, `InternalUrlSelectorSpec`, `LINE_RANGE_CHUNK_SOURCE`, and `splitUrlScheme` from `@oh-my-pi/pi-utils` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
 ### Fixed
 
 - Terminal Markdown displays punctuation in `marks` labels literally and applies marks with a `from`/`to` range only to that range, even when the same text appears elsewhere. Use `shieldLiteral` to preserve punctuation in labels you style yourself ([#23975](https://github.com/can1357/oh-my-pi/pull/23975) by [@Xytronix](https://github.com/Xytronix)).

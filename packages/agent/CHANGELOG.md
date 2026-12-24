@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.13] - 2026-12-24
+
 ### Added
 
 - Use `Agent.contextTools()` to inspect the active model’s tool definitions, including in-band tools but excluding standby tools ([#23321](https://github.com/can1357/oh-my-pi/pull/23321) by [@wolfiesch](https://github.com/wolfiesch)).
