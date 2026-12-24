@@ -284,7 +284,8 @@ function pairedFastembedOrt(): OrtModule {
 }
 
 /**
- * Run `work` with the embedding thread budget on the ORT module paired with the
+ * Run `work` with the embedding session budget ({@link embedSessionOptions}:
+ * thread limits and no memory patterns) on the ORT module paired with the
  * loaded fastembed, for sessions built from model files under `cacheRoot`, and
  * take it off again afterwards. Budgeting is best-effort: an ORT that cannot be
  * found or loaded leaves the defaults in place rather than failing the
@@ -299,7 +300,7 @@ export async function withEmbedSessionBudget<T>(
 	try {
 		release = applyEmbedSessionBudget(loadOrt(), os.availableParallelism(), cacheRoot);
 	} catch (error) {
-		logger.debug("mnemopi: onnxruntime not budgetable; embedding sessions keep ORT thread defaults", {
+		logger.debug("mnemopi: onnxruntime not budgetable; embedding sessions keep ORT defaults", {
 			error: String(error),
 		});
 	}
