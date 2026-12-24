@@ -396,7 +396,6 @@ describe("cursor native editToolCall (StrReplace)", () => {
 			{ ...plain, steps: ["none"], savedTokens: 0 },
 			{ ...plain, steps: ["window", "plain-cap"], cappedChars: 9, savedTokens: 0 },
 			{ ...FOLDED, holdout: true },
-			{ ...FOLDED, savedTokens: 0, gated: true },
 		]) {
 			const result = await dispatchEditRead(async () => ({
 				...toolResult(EDIT_ID, "read", "short raw text"),

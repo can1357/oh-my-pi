@@ -3194,20 +3194,19 @@ function toolResultWasTruncated(toolResult: ToolResultMessage): boolean {
 }
 
 /**
- * Spotlight cut the text the result carries. A held-out or gated cut left the plain text; a kept or capped call is
- * traced at its plain size with nothing saved. A cut differs from plain in size or saving, and keeps an `original`
- * unless it had no line map (a raw-truncated head) or failed to save one.
+ * Spotlight cut the text the result carries. A held-out cut left the plain text; a kept or capped call is traced at
+ * its plain size with nothing saved. A cut differs from plain in size or saving, and keeps an `original` unless it
+ * had no line map (a raw-truncated head) or failed to save one.
  */
 function toolResultWasSpotlightCut(toolResult: ToolResultMessage): boolean {
 	const details = toolResult.details;
 	if (!isRecord(details) || !isRecord(details.spotlight)) return false;
 	const spotlight = details.spotlight;
-	if (spotlight.holdout === true || spotlight.gated === true) return false;
-	const plainChars = spotlight.plainChars ?? spotlight.inChars;
+	if (spotlight.holdout === true) return false;
 	return (
 		isRecord(spotlight.original) ||
 		(typeof spotlight.savedTokens === "number" && spotlight.savedTokens !== 0) ||
-		(typeof spotlight.outChars === "number" && spotlight.outChars !== plainChars)
+		(typeof spotlight.outChars === "number" && spotlight.outChars !== spotlight.plainChars)
 	);
 }
 
