@@ -21,6 +21,8 @@ import { ensureGrammar } from "../utils/grammars";
 import {
 	compileRulePathGlobs,
 	matchesRulePathGlob,
+	mayMatchNames,
+	type NameLookup,
 	normalizeRulePath,
 	parseToolScopeToken,
 	type TtsrToolScope,
@@ -79,8 +81,8 @@ export interface JudgedCandidate {
 /** A gate rule that covers one tool call, unless its `astCondition` turns out not to match. */
 export interface GateCandidate extends JudgedCandidate {
 	/**
-	 * Set while only the rule's `astCondition` can tell whether it covers the call. Never rejects, but
-	 * can take minutes to settle when the language's grammar is downloaded first. True as well when that
+	 * Set while only the rule's `astCondition`, or names of the file still looked up, can tell whether it covers
+	 * the call. Can take minutes to settle when the language's grammar is downloaded first. True as well when that
 	 * grammar cannot be installed or loaded: the rule may cover the call, so it is not dropped.
 	 */
 	astMatch?: Promise<boolean>;
@@ -742,7 +744,8 @@ export class TtsrManager {
 		return toolName ? `tool:${toolName}` : "tool";
 	}
 
-	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext): boolean {
+	/** With `lookups`, also whether a name they may find could match. */
+	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext, lookups: readonly NameLookup[] = []): boolean {
 		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0) {
 			return true;
 		}
@@ -753,11 +756,16 @@ export class TtsrManager {
 			}
 		}
 
-		return false;
+		return entry.rule.globs?.some(glob => glob.trim() && mayMatchNames(glob, lookups)) === true;
 	}
 
-	/** `toolAliases` (lowercase) are further names a tool scope matches besides `context.toolName`. */
-	#matchesScope(entry: TtsrEntry, context: TtsrMatchContext, toolAliases?: readonly string[]): boolean {
+	/** `toolAliases` (lowercase) are further names a tool scope matches besides `context.toolName`; `lookups` as above. */
+	#matchesScope(
+		entry: TtsrEntry,
+		context: TtsrMatchContext,
+		toolAliases?: readonly string[],
+		lookups: readonly NameLookup[] = [],
+	): boolean {
 		if (context.source === "text") {
 			return entry.scope.allowText;
 		}
@@ -775,7 +783,8 @@ export class TtsrManager {
 			if (toolScope.toolName && toolScope.toolName !== toolName && !toolAliases?.includes(toolScope.toolName)) {
 				continue;
 			}
-			if (toolScope.pathGlob && !matchesRulePathGlob(toolScope.pathGlob, context.filePaths)) {
+			const { pathGlob, pathPattern = "" } = toolScope;
+			if (pathGlob && !matchesRulePathGlob(pathGlob, context.filePaths) && !mayMatchNames(pathPattern, lookups)) {
 				continue;
 			}
 			return true;
@@ -1114,24 +1123,37 @@ export class TtsrManager {
 	 * Gate rules to ask about one tool call before it runs: in scope, inside the
 	 * rule's path globs, and past the `condition`/`astCondition` prefilter. No
 	 * repeat gate: a refused call retried unchanged is judged again. Tool scopes
-	 * match `context.toolName` or any of `toolAliases` (lowercase).
+	 * match `context.toolName` or any of `toolAliases` (lowercase). A rule that only
+	 * a name `lookups` finds could match stays undecided until they are loaded.
 	 */
-	gateCandidates(content: string, context: TtsrMatchContext, toolAliases?: readonly string[]): GateCandidate[] {
+	gateCandidates(
+		content: string,
+		context: TtsrMatchContext,
+		toolAliases?: readonly string[],
+		lookups: readonly NameLookup[] = [],
+	): GateCandidate[] {
 		if (!this.hasGateRules()) {
 			return [];
 		}
 		const candidates: GateCandidate[] = [];
 		for (const entry of this.#rules.values()) {
-			if (
-				!entry.gate ||
-				!entry.question ||
-				!this.#matchesScope(entry, context, toolAliases) ||
-				!this.#matchesGlobalPaths(entry, context)
-			) {
-				continue;
-			}
-			const passes = this.#passesPrefilter(entry, content, context);
+			if (!entry.gate || !entry.question) continue;
+			const matches = (paths: TtsrMatchContext, pending?: readonly NameLookup[]) =>
+				this.#matchesScope(entry, paths, toolAliases, pending) && this.#matchesGlobalPaths(entry, paths, pending);
+			const matched = matches(context);
+			if (!matched && !matches(context, lookups)) continue;
+			let passes = this.#passesPrefilter(entry, content, context);
 			if (passes === false) continue;
+			if (!matched) {
+				const named = Promise.all(lookups.map(lookup => lookup.load())).then(names => {
+					const known = names.filter(found => found !== undefined).flat();
+					return (
+						names.includes(undefined) ||
+						matches({ ...context, filePaths: [...(context.filePaths ?? []), ...known] })
+					);
+				});
+				passes = Promise.all([passes, named]).then(results => results.every(Boolean));
+			}
 			candidates.push({
 				rule: entry.rule,
 				question: entry.question,

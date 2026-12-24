@@ -427,6 +427,13 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		};
 	}
 
+	/** The setting as the settings tree spells it, whichever separators and case the URL uses; saving it changes it too. */
+	openedNames(url: InternalUrl): string[] {
+		const target = parseCfgUrl(url.rawHref ?? url.href);
+		const name = `${CFG_URL_PREFIX}${resolveSegments(target?.segments ?? []).path.replaceAll(".", "/")}`;
+		return target?.save ? [`${name}/${CFG_SAVE_SEGMENT}`, name] : [name];
+	}
+
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
 		const settings = writerSettings(context);
 		const target = parseCfgUrl(url.rawHref ?? url.href);

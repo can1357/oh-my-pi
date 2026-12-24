@@ -190,7 +190,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		return strictestApproval(decisions);
 	};
 	/** The paths the rewrite can change, as {@link openedPaths} names them. */
-	matcherPaths(args: unknown): readonly string[] | undefined {
+	openedPaths(args: unknown): readonly string[] | undefined {
 		const paths = isRecord(args) ? args.paths : undefined;
 		if (!Array.isArray(paths)) return undefined;
 		return openedPaths(
@@ -198,6 +198,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 			this.session,
 		);
 	}
+	readonly waitsFor = () => OBSERVED_BY.write;
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<AstEditSchemaInfer>;
 		const lines: string[] = [];
@@ -278,7 +279,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		_onUpdate?: AgentToolUpdateCallback<AstEditToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstEditToolDetails>> {
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.write);
+		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const ops = params.ops.map((entry, index) => {

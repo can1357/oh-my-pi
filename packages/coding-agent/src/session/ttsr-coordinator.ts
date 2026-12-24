@@ -17,6 +17,9 @@ import type { AssistantMessage, Judge, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, relativePathWithinRoot, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../capability/rule";
 import type { Settings } from "../config/settings";
+import type { NameLookup } from "../export/ttsr-scope";
+import { InternalUrlRouter } from "../internal-urls";
+import type { ResolveContext } from "../internal-urls/types";
 import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import {
 	type GateCandidate,
@@ -35,7 +38,7 @@ import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { t
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
-import { fileOrder, findsTargets, type FoundTarget } from "../tools/earlier-calls";
+import { fileOrder, findsTargets, type FoundTarget, waitsForCalls } from "../tools/earlier-calls";
 import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
@@ -110,6 +113,8 @@ export interface TtsrCoordinatorHost {
 	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
+	/** What the names of the files behind internal URLs depend on: the session's skills, agents and settings. */
+	urlContext?(): ResolveContext;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
 	/** Delivers a judged-rule warning without interrupting the run. */
@@ -754,7 +759,8 @@ export class TtsrCoordinator {
 	 * the gate at any point: an aborted call is neither refused nor run. A call that finds its files on
 	 * disk is judged after the earlier calls of its batch it runs after, on the files it would write as
 	 * well as the paths it names, and is handed those files to write no other; neither that wait nor
-	 * finding the files is timed.
+	 * finding the files is timed. A read or search is judged after the calls it waits for itself, within
+	 * the timeout: when they outlast it, any rule on the tool may cover the call.
 	 */
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
@@ -770,7 +776,7 @@ export class TtsrCoordinator {
 			const earlier = call.earlier?.(fileOrder("write", tool.touchedFiles(call.args)));
 			if (earlier) {
 				await earlier;
-				// Inspections are memoized per arguments object, and approval already made one: copies are inspected anew.
+				// The tool memoizes what it finds per arguments object, and approval already made it look: copies are read anew.
 				const args = { ...call.args };
 				const { judgmentArgs } = call;
 				call = {
@@ -789,16 +795,25 @@ export class TtsrCoordinator {
 			name: call.name ?? call.tool.name,
 			arguments: isRecord(call.args) ? call.args : {},
 		};
-		await untilAborted(signal, () => this.#inspector.loadNames(toolCall, tool, signal));
 		const settings = this.#host.settings;
 		// Read from the operator layers only; a project layer does not set the gate's wait.
 		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
 		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		const matches = waitsForCalls(tool) ? tool.waitsFor(call.args) : undefined;
+		const earlier = matches && call.earlier?.(matches);
+		let outlasted = false;
+		if (earlier) {
+			await untilAborted(deadline, earlier).catch(error => {
+				if (signal?.aborted || !timeout.aborted) throw error;
+				outlasted = true;
+			});
+		}
+		const inspector = this.#inspector.forGate(this.#host.urlContext?.());
 		const verdicts = await Promise.all(
-			this.#inspector
+			inspector
 				.gateOutputs(toolCall, call.tool, call.judgmentArgs)
-				.flatMap(output => this.#inspector.withTargets(output, targets, call.sanitizeText))
-				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases)),
+				.flatMap(output => inspector.withTargets(output, targets, call.sanitizeText))
+				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases, outlasted)),
 		);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
 		// between still rejects.
@@ -823,9 +838,10 @@ export class TtsrCoordinator {
 
 	/**
 	 * Undefined when no gate rule covers `output`; else the first gate rule that refuses it, or no rule
-	 * when every one allows it. Rules whose `astCondition` must be matched first are judged apart from
-	 * the others, so waiting for a grammar download never uses up the others' time; one still undecided
-	 * at `deadline` is left to its `onJudgeError`. Tool scopes also match `toolAliases`.
+	 * when every one allows it. Rules whose `astCondition` or file names must be found first are judged apart
+	 * from the others, so waiting for a grammar download never uses up the others' time; one still undecided
+	 * at `deadline` is left to its `onJudgeError`. Tool scopes also match `toolAliases`. `outlasted`: an earlier call still
+	 * running may change which files the call opens.
 	 */
 	async #gateOutput(
 		manager: TtsrManager,
@@ -833,14 +849,18 @@ export class TtsrCoordinator {
 		signal: AbortSignal | undefined,
 		deadline: AbortSignal,
 		toolAliases: readonly string[] | undefined,
+		outlasted: boolean,
 	): Promise<OutputVerdict | undefined> {
+		const lookups: NameLookup[] = outlasted
+			? [{ prefix: "", load: async () => undefined }]
+			: InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], deadline);
 		const ready: GateCandidate[] = [];
 		const waiting: GateCandidate[] = [];
-		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases)) {
+		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases, lookups)) {
 			(candidate.astMatch ? waiting : ready).push(candidate);
 		}
 		let refused = false;
-		// One output has one language, so these all wait for the same grammar.
+		// One output has one language and one set of files, so these all wait for the same grammar and names.
 		const judgeWaiting = async (): Promise<OutputVerdict | undefined> => {
 			const matches = await Promise.all(
 				waiting.map(({ astMatch }) => astMatch && untilAborted(deadline, astMatch).catch(() => true)),

@@ -503,10 +503,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		);
 	};
 	/** The paths the search can look at, as {@link openedPaths} names them. */
-	matcherPaths(args: unknown): readonly string[] | undefined {
+	openedPaths(args: unknown): readonly string[] | undefined {
 		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
 		return openedPaths(toPathList(a?.path ?? a?.paths), this.session);
 	}
+	readonly waitsFor = () => OBSERVED_BY.read;
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as { pattern?: unknown; path?: string | string[]; paths?: string | string[] } | null | undefined;
 		return searchApprovalDetails(this.session.cwd, toPathList(a?.path ?? a?.paths), {
@@ -564,7 +565,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
-		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
+		const earlier = earlierCalls(toolContext, signal, this.waitsFor());
 		if (earlier) await earlier;
 		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
 

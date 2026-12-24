@@ -1,4 +1,6 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { logger } from "@oh-my-pi/pi-utils";
+import { RuleProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/rule-protocol";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -67,6 +69,33 @@ describe("InternalUrlRouter.register invariants", () => {
 		expect(router.fileWritable("fixture://x")).toBe(true);
 		expect(router.isBuiltin("fixture")).toBe(false);
 		expect(router.isBuiltin("LOCAL")).toBe(true);
+	});
+
+	it("refuses a built-in scheme that does not say which file its URLs open", () => {
+		// The constructor registers the built-in schemes through the same check.
+		const naming = Object.getOwnPropertyDescriptor(RuleProtocolHandler.prototype, "openedNames");
+		if (!naming) throw new Error("rule:// names no file");
+		Object.defineProperty(RuleProtocolHandler.prototype, "openedNames", { ...naming, value: undefined });
+		try {
+			expect(() => new InternalUrlRouter()).toThrow("does not say which file a URL opens");
+		} finally {
+			Object.defineProperty(RuleProtocolHandler.prototype, "openedNames", naming);
+		}
+	});
+
+	it("accepts an outside handler written before openedNames existed, and reports it once", () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const router = InternalUrlRouter.instance();
+			router.register(fixture(fileSpec, { locate }));
+			router.register(fixture(fileSpec, { locate }));
+			expect(router.openedNames("fixture://a%2Ets")).toEqual(["fixture://a.ts"]);
+			expect(warn).toHaveBeenCalledTimes(1);
+			router.register({ ...fixture(fileSpec, { locate, openedNames: null }), scheme: "silent" });
+			expect(warn).toHaveBeenCalledTimes(1);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });
 

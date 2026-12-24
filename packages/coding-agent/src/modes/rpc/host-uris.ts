@@ -39,6 +39,8 @@ export function isRpcHostUriResult(value: unknown): value is RpcHostUriResult {
 class RpcHostUriProtocolHandler implements ProtocolHandler {
 	readonly scheme: string;
 	readonly spec: SchemeSpec;
+	/** The host owns its URIs' identity and opens no file here. */
+	readonly openedNames = null;
 	readonly write?: (url: InternalUrl, content: string, context?: WriteContext) => Promise<void>;
 	readonly edit?: RemoteEditHooks;
 	readonly #bridge: RpcHostUriBridge;

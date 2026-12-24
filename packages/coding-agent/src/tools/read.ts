@@ -8,6 +8,7 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	EarlierToolCall,
 	ReadTarget,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
@@ -1588,7 +1589,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		return [`Path: ${rawPath.length > 0 ? truncateForPrompt(rawPath) : "(missing)"}`];
 	};
 	/** The files the read can open, so rules match them whatever selector, query or list the path carries. */
-	matcherPaths(args: unknown): readonly string[] | undefined {
+	openedPaths(args: unknown): readonly string[] | undefined {
 		const readPath = args && typeof args === "object" && "path" in args ? args.path : undefined;
 		return typeof readPath === "string" ? openedPaths([readPath], this.session) : undefined;
 	}
@@ -1614,6 +1615,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return key === undefined ? undefined : [key];
 		}
 		return this.approvalCacheTargets(args);
+	}
+	waitsFor(args: unknown): ((call: EarlierToolCall) => boolean) | undefined {
+		const files = this.touchedFiles(args);
+		return files?.length === 0 ? undefined : fileOrder("read", files);
 	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
@@ -2361,9 +2366,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// Beside an earlier call that may change files (a `bash` before this read in the same message), wait for it
 		// so the read returns the file as it left it. The model sees the batch's results only after every call ends,
 		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.
-		const earlier = isSingleWebUrl(effectiveParams.path)
-			? undefined
-			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(effectiveParams)));
+		const waitsFor = this.waitsFor(effectiveParams);
+		const earlier = waitsFor && earlierCalls(toolContext, signal, waitsFor);
 		if (earlier) await earlier;
 		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;

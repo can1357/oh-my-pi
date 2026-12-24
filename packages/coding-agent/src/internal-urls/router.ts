@@ -11,9 +11,10 @@
  */
 import * as path from "node:path";
 import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
-import { splitInternalUrlSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
+import { logger, splitInternalUrlSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
 import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { ToolError } from "../tools/tool-errors";
+import type { NameLookup } from "../export/ttsr-scope";
 import type { ToolSession } from "../tools";
 import { TIER_RANK } from "../tools/approval";
 import { AgentProtocolHandler } from "./agent-protocol";
@@ -105,7 +106,9 @@ export class InternalUrlRouter {
 	/** Scheme whose handler resolves resources of unregistered custom schemes (MCP resource URIs). */
 	readonly #resourceFallbackScheme: string;
 	/** Schemes the constructor registers: OMP-owned, never replaced by hosts. */
-	readonly #builtinSchemes: ReadonlySet<string>;
+	readonly #builtinSchemes: ReadonlySet<string> | undefined;
+	/** Schemes already reported for not naming their files. */
+	readonly #unnamedSchemes = new Set<string>();
 
 	constructor() {
 		const resourceFallback = new McpProtocolHandler();
@@ -184,12 +187,19 @@ export class InternalUrlRouter {
 		if (spec.write?.scope === "sandbox" && (!spec.linkable || !handler.locateSync)) {
 			throw new Error(`${scheme}:// spec.write.scope "sandbox" requires spec.linkable and a locateSync() hook`);
 		}
+		if ((handler.locate || handler.write || handler.edit) && handler.openedNames === undefined) {
+			const problem = `${scheme}:// handler has locate(), write() or edit() but does not say which file a URL opens: define openedNames(), or set it to null if the scheme opens none`;
+			if (!this.#builtinSchemes) throw new Error(problem);
+			// A handler from outside OMP may predate the hook: rules match its URLs as they are written.
+			if (!this.#unnamedSchemes.has(scheme)) logger.warn(problem);
+			this.#unnamedSchemes.add(scheme);
+		}
 		this.#handlers.set(scheme.toLowerCase(), handler);
 	}
 
 	/** Whether the router constructor registered `scheme` (case-insensitive): an OMP-owned scheme hosts may not replace. */
 	isBuiltin(scheme: string): boolean {
-		return this.#builtinSchemes.has(scheme.toLowerCase());
+		return this.#builtinSchemes?.has(scheme.toLowerCase()) === true;
 	}
 
 	/** Remove a scheme's handler; true when one was registered. */
@@ -412,12 +422,12 @@ export class InternalUrlRouter {
 	 * marker and selector ({@link ProtocolHandler.openedNames}); the decoded URL when its handler names no file or
 	 * refuses it. Undefined when `input` is no registered URL.
 	 */
-	openedNames(input: string): string[] | undefined {
+	openedNames(input: string, context?: ResolveContext): string[] | undefined {
 		const registered = this.#registered(unwrapHashlineHeaderPath(input).trim().replace(/^@/, ""));
 		if (!registered) return undefined;
 		const url = this.split(registered.url).path;
 		try {
-			const names = registered.handler.openedNames?.(parseInternalUrl(url));
+			const names = registered.handler.openedNames?.(parseInternalUrl(url), context);
 			if (names) return names;
 		} catch {
 			// The tool refuses the URL with this error: no file is opened.
@@ -430,18 +440,22 @@ export class InternalUrlRouter {
 		}
 	}
 
-	/**
-	 * Loads what {@link openedNames} needs to name the files of the URLs among `inputs` in full
-	 * ({@link ProtocolHandler.loadNames}); whether any of their schemes loads something.
-	 */
-	async loadNames(inputs: readonly string[], context?: ResolveContext): Promise<boolean> {
-		const handlers = new Set<ProtocolHandler>();
+	/** The lookups of further names of the files the URLs among `inputs` open ({@link ProtocolHandler.otherNames}), none started yet. */
+	nameLookups(inputs: readonly string[], signal: AbortSignal): NameLookup[] {
+		const lookups: NameLookup[] = [];
 		for (const input of inputs) {
-			const handler = this.#registered(input)?.handler;
-			if (handler?.loadNames) handlers.add(handler);
+			const registered = this.#registered(input);
+			if (!registered?.handler.otherNames) continue;
+			const { handler, scheme, url: named } = registered;
+			try {
+				const url = parseInternalUrl(this.split(named).path);
+				handler.openedNames?.(url);
+				lookups.push({ prefix: `${scheme}://`, load: async () => handler.otherNames?.(url, { signal }) });
+			} catch {
+				// The tool refuses the URL with this error: no file is opened.
+			}
 		}
-		await Promise.all(Array.from(handlers, handler => handler.loadNames?.(context)));
-		return handlers.size > 0;
+		return lookups;
 	}
 
 	/** Parsed URL and scheme spec of a registered `input`, for the `write` tool's routing and gates; undefined for non-URLs. */
