@@ -17,6 +17,7 @@
 ### Added
 
 - Added the `doses` stream option (`NeuronDose[]`), which pushes single MLP neurons of models with `supportsDoses`.
+- Pi-native clients and raw HTTP callers can opt into `compactTextDeltas: true` to omit repeated `partial` snapshots on push-time-verified append-only text and thinking deltas while preserving provider metadata updates and full tool arguments; complete frames remain the default ([#23820](https://github.com/can1357/oh-my-pi/pull/23820) by [@joshrzemien](https://github.com/joshrzemien)).
 
 ## [19.8.12] - 2026-12-23
 

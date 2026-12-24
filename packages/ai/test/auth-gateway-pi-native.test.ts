@@ -6,11 +6,11 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
-	AssistantMessageEventStream,
 	Context,
 	FetchImpl,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream, isAppendOnlyDelta } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getAppName } from "@oh-my-pi/pi-utils";
@@ -22,6 +22,7 @@ import {
 	readSse,
 	startGateway,
 	startMockGateway,
+	streamOf,
 	usage,
 } from "./helpers/tai7";
 
@@ -301,13 +302,182 @@ describe("pi-native gateway route", () => {
 });
 
 describe("pi-native encodeStream", () => {
-	it("ships every AssistantMessageEvent verbatim, terminated by [DONE]", async () => {
-		// The client feeds parsed events straight into its own event stream, so
-		// the wire IS the canonical event type: no partial-stripping or re-shaping.
+	it("ships every AssistantMessageEvent verbatim by default, terminated by [DONE]", async () => {
 		const events = eventsFor(
 			assistant([{ type: "text", text: "hi" }], { usage: usage({ input: 4, output: 2, totalTokens: 6 }) }),
 		);
 		expect(await wire(replay(events, assistant()))).toEqual([...JSON.parse(JSON.stringify(events)), "[DONE]"]);
+	});
+
+	it("compacts only text and thinking deltas, keeping provider tool arguments and boundaries", async () => {
+		const events = eventsFor(
+			assistant([
+				{ type: "thinking", thinking: "plan", thinkingSignature: "sig-1" },
+				{ type: "text", text: "hello" },
+				{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } },
+			]),
+		);
+		const body = encodeStream(streamOf(events), undefined, undefined, undefined, { compactTextDeltas: true });
+		const frames = (await readSse(body)).map(frame => (frame.raw === "[DONE]" ? "[DONE]" : frame.data));
+		expect(frames).toEqual([
+			...events.map(event => {
+				if (event.type === "thinking_delta" || event.type === "text_delta") {
+					return { type: event.type, contentIndex: event.contentIndex, delta: event.delta };
+				}
+				return event;
+			}),
+			"[DONE]",
+		]);
+	});
+
+	it("sends full frames when non-text metadata changes mid-block and compacts subsequent unchanged deltas", async () => {
+		const withSig = (text: string, textSignature?: string) =>
+			assistant([{ type: "text", text, ...(textSignature ? { textSignature } : {}) }]);
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: assistant([]) },
+			{ type: "text_start", contentIndex: 0, partial: withSig("") },
+			{ type: "text_delta", contentIndex: 0, delta: "he", partial: withSig("he") },
+			{ type: "text_delta", contentIndex: 0, delta: "llo", partial: withSig("hello", "sig-1") },
+			{ type: "text_delta", contentIndex: 0, delta: "!", partial: withSig("hello!", "sig-1") },
+			{ type: "text_end", contentIndex: 0, content: "hello!", partial: withSig("hello!", "sig-1") },
+			{ type: "done", reason: "stop", message: withSig("hello!", "sig-1") },
+		];
+		const body = encodeStream(streamOf(events), undefined, undefined, undefined, { compactTextDeltas: true });
+		const deltas = (await readSse(body))
+			.filter(frame => frame.raw !== "[DONE]" && frame.data.type === "text_delta")
+			.map(frame => frame.data);
+		expect(deltas).toEqual([
+			{ type: "text_delta", contentIndex: 0, delta: "he" },
+			{ type: "text_delta", contentIndex: 0, delta: "llo", partial: withSig("hello", "sig-1") },
+			{ type: "text_delta", contentIndex: 0, delta: "!" },
+		]);
+	});
+
+	it("keeps matching-prefix seeded deltas full instead of truncating", async () => {
+		const text = (value: string) => assistant([{ type: "text", text: value }]);
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: assistant([]) },
+			{ type: "text_start", contentIndex: 0, partial: text("ha") },
+			{ type: "text_delta", contentIndex: 0, delta: "ha", partial: text("haha") },
+			{ type: "text_end", contentIndex: 0, content: "haha", partial: text("haha") },
+			{ type: "done", reason: "stop", message: text("haha") },
+		];
+		const body = encodeStream(streamOf(events), undefined, undefined, undefined, { compactTextDeltas: true });
+		const deltas = (await readSse(body))
+			.filter(frame => frame.raw !== "[DONE]" && frame.data.type === "text_delta")
+			.map(frame => frame.data);
+		expect(deltas).toEqual([{ type: "text_delta", contentIndex: 0, delta: "ha", partial: text("haha") }]);
+	});
+
+	it("sends full frames when message-level metadata or sibling blocks change mid-block", async () => {
+		const msg = (text: string, overrides?: Partial<AssistantMessage>) =>
+			assistant([{ type: "text", text }], overrides);
+		const withRedacted = assistant([
+			{ type: "text", text: "abc" },
+			{ type: "redactedThinking", data: "opaque" },
+		]);
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: assistant([]) },
+			{ type: "text_start", contentIndex: 0, partial: msg("") },
+			{ type: "text_delta", contentIndex: 0, delta: "a", partial: msg("a") },
+			{ type: "text_delta", contentIndex: 0, delta: "b", partial: msg("ab", { model: "fallback-model" }) },
+			{ type: "text_delta", contentIndex: 0, delta: "c", partial: withRedacted },
+			{
+				type: "text_delta",
+				contentIndex: 0,
+				delta: "d",
+				partial: assistant([
+					{ type: "text", text: "abcd" },
+					{ type: "redactedThinking", data: "opaque" },
+				]),
+			},
+			{
+				type: "done",
+				reason: "stop",
+				message: assistant([
+					{ type: "text", text: "abcd" },
+					{ type: "redactedThinking", data: "opaque" },
+				]),
+			},
+		];
+		const body = encodeStream(streamOf(events), undefined, undefined, undefined, { compactTextDeltas: true });
+		const deltas = (await readSse(body))
+			.filter(frame => frame.raw !== "[DONE]" && frame.data.type === "text_delta")
+			.map(frame => frame.data);
+		expect(deltas).toEqual([
+			{ type: "text_delta", contentIndex: 0, delta: "a" },
+			{ type: "text_delta", contentIndex: 0, delta: "b", partial: msg("ab", { model: "fallback-model" }) },
+			{ type: "text_delta", contentIndex: 0, delta: "c", partial: withRedacted },
+			{ type: "text_delta", contentIndex: 0, delta: "d" },
+		]);
+	});
+
+	it("compacts coalesced multi-delta bursts on live streams and unsubscribes on completion or cancel", async () => {
+		const live = new AssistantMessageEventStream();
+		const body = encodeStream(live, undefined, undefined, undefined, { compactTextDeltas: true });
+		const block = { type: "text" as const, text: "" };
+		const partial = assistant([block]);
+		live.push({ type: "start", partial });
+		live.push({ type: "text_start", contentIndex: 0, partial });
+		block.text += "ha";
+		live.push({ type: "text_delta", contentIndex: 0, delta: "ha", partial });
+		block.text += "ha";
+		live.push({ type: "text_delta", contentIndex: 0, delta: "ha", partial });
+		live.push({ type: "done", reason: "stop", message: partial });
+		const deltas = (await readSse(body))
+			.filter(frame => frame.raw !== "[DONE]" && frame.data.type === "text_delta")
+			.map(frame => frame.data);
+		expect(deltas).toEqual([
+			{ type: "text_delta", contentIndex: 0, delta: "ha" },
+			{ type: "text_delta", contentIndex: 0, delta: "ha" },
+		]);
+
+		// After the compact encoder finishes, non-compact streams skip tracking.
+		const idle = new AssistantMessageEventStream();
+		const idleBlock = { type: "text" as const, text: "" };
+		const idlePartial = assistant([idleBlock]);
+		idle.push({ type: "text_start", contentIndex: 0, partial: idlePartial });
+		idleBlock.text += "x";
+		const idleEvent: AssistantMessageEvent = {
+			type: "text_delta",
+			contentIndex: 0,
+			delta: "x",
+			partial: idlePartial,
+		};
+		idle.push(idleEvent);
+		expect(isAppendOnlyDelta(idleEvent)).toBe(false);
+
+		// Cancelling an unread compact stream also releases its subscription.
+		const cancelledStream = new AssistantMessageEventStream();
+		const cancelledBody = encodeStream(cancelledStream, undefined, undefined, undefined, { compactTextDeltas: true });
+		await cancelledBody.cancel("stop");
+		const afterCancel = new AssistantMessageEventStream();
+		const afterBlock = { type: "text" as const, text: "" };
+		const afterPartial = assistant([afterBlock]);
+		afterCancel.push({ type: "text_start", contentIndex: 0, partial: afterPartial });
+		afterBlock.text += "y";
+		const afterEvent: AssistantMessageEvent = {
+			type: "text_delta",
+			contentIndex: 0,
+			delta: "y",
+			partial: afterPartial,
+		};
+		afterCancel.push(afterEvent);
+		expect(isAppendOnlyDelta(afterEvent)).toBe(false);
+	});
+
+	it("enables compact streaming on the gateway route only for an explicit opt-in", async () => {
+		await using gw = await startMockGateway({ provider: "openrouter", id: "pi-native-compact" });
+		for (const flags of [{}, { compactDeltas: true }, { compactTextDeltas: "true" }, { compactTextDeltas: true }]) {
+			gw.mock.push({ content: ["ok"] });
+			const response = await gw.post("/v1/pi/stream", { modelId: "pi-native-compact", context, ...flags });
+			expect(response.status).toBe(200);
+			const frames = await readSse(response.body!);
+			const delta = frames.find(frame => frame.data.type === "text_delta")?.data;
+			expect(delta).toMatchObject({ type: "text_delta", delta: "ok" });
+			if (flags.compactTextDeltas === true) expect(delta).not.toHaveProperty("partial");
+			else expect(delta).toMatchObject({ partial: { content: [{ type: "text", text: "ok" }] } });
+		}
 	});
 
 	it.each([

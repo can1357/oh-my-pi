@@ -778,7 +778,10 @@ async function handlePiNative(
 			label: "pi-native",
 			errorResponse: noStoreErrorResponse,
 			encodeResponse: message => ({ message }),
-			encodeStream: (events, control) => piNative.encodeStream(events, parsed.modelId, parsed.options, control),
+			encodeStream: (events, control) =>
+				piNative.encodeStream(events, parsed.modelId, parsed.options, control, {
+					compactTextDeltas: parsed.compactTextDeltas,
+				}),
 		},
 	});
 }

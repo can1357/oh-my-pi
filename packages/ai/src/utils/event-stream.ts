@@ -215,11 +215,40 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	}
 }
 
+interface OpenAppendBlock {
+	kind: "text" | "thinking";
+	text: string;
+}
+
+let compactSubscribers = 0;
+const appendOnlyDeltas = new WeakSet<AssistantMessageEvent>();
+
+/**
+ * Enable push-time append-only delta tracking while a compact encoder is active.
+ * Returns an idempotent unsubscribe callback; when no compact encoder is active,
+ * `AssistantMessageEventStream.push()` skips tracking completely.
+ */
+export function subscribeCompactDeltas(): () => void {
+	compactSubscribers++;
+	let active = true;
+	return () => {
+		if (!active) return;
+		active = false;
+		compactSubscribers--;
+	};
+}
+
+/** Whether `event` was verified at push time to be a pure append onto an empty-started block. */
+export function isAppendOnlyDelta(event: AssistantMessageEvent): boolean {
+	return appendOnlyDeltas.has(event);
+}
+
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
 	/** When each open thinking block's `thinking_start` passed (`performance.now()`), by content index. */
 	readonly #thinkingSince = new Map<number, number>();
 	/** Each ended thinking block's duration (ms), by content index, for the final message. */
 	readonly #thinkingTook = new Map<number, number>();
+	readonly #openAppend = new Map<number, OpenAppendBlock>();
 
 	constructor() {
 		super(
@@ -235,9 +264,52 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		);
 	}
 
+	#trackAppend(event: AssistantMessageEvent): void {
+		switch (event.type) {
+			case "text_start":
+			case "thinking_start":
+				this.#openAppend.set(event.contentIndex, {
+					kind: event.type === "text_start" ? "text" : "thinking",
+					text: "",
+				});
+				return;
+			case "text_end":
+			case "thinking_end":
+				this.#openAppend.delete(event.contentIndex);
+				return;
+			case "text_delta":
+			case "thinking_delta": {
+				if (appendOnlyDeltas.has(event)) return;
+				const state = this.#openAppend.get(event.contentIndex);
+				if (!state) return;
+				const kind = event.type === "text_delta" ? "text" : "thinking";
+				const block = event.partial.content[event.contentIndex];
+				const value =
+					state.kind === kind && block?.type === kind
+						? block.type === "text"
+							? block.text
+							: block.thinking
+						: undefined;
+				if (
+					value !== undefined &&
+					value.length === state.text.length + event.delta.length &&
+					value.startsWith(state.text) &&
+					value.startsWith(event.delta, state.text.length)
+				) {
+					state.text = value;
+					appendOnlyDeltas.add(event);
+				} else {
+					this.#openAppend.delete(event.contentIndex);
+				}
+				return;
+			}
+		}
+	}
+
 	override push(event: AssistantMessageEvent): void {
 		if (this.done) return;
 		this.#timeThinking(event);
+		if (compactSubscribers > 0) this.#trackAppend(event);
 
 		if (event.type === "error" && event.error.stopReason === "error") {
 			AIError.classifyMessage(event.error);

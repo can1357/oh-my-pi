@@ -10,17 +10,14 @@
  * translations impose on first-class pi-ai fields (service tier, cache
  * markers, thinking budgets, tool-choice variants, …).
  *
- * The streaming wire is {@link AssistantMessageEvent} serialized verbatim and
- * SSE-framed. Same type pi-ai already produces internally; the client feeds
- * each parsed event straight into `AssistantMessageEventStream.push()` with
- * no translation. Including `partial: AssistantMessage` on every delta is
- * O(N²) in turn length on the wire — acceptable for the loopback / sidecar
- * topology this transport is designed for; provider latency dominates the
- * actual cost.
+ * SSE carries canonical {@link AssistantMessageEvent}s. Clients opting into
+ * `compactTextDeltas` rebuild append-only text and thinking from deltas rather
+ * than receiving the growing message on each chunk. Tool arguments and
+ * corrections are provider-owned and always travel in full.
  *
  * Endpoint contract:
  *   POST /v1/pi/stream
- *   body:    { modelId, context, options?, stream? }   // `stream` defaults to true
+ *   body:    { modelId, context, options?, stream?, compactTextDeltas? }   // `stream` defaults to true
  *   200 SSE: stream of `AssistantMessageEvent` (terminated by `data: [DONE]`),
  *            interleaved with `: keepalive` comment frames
  *   200 JSON (stream=false): { message: AssistantMessage }
@@ -30,13 +27,26 @@
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import type { AuthGatewayStreamControl } from "../auth-gateway/types";
 import * as AIError from "../error";
-import type { AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	AssistantMessageEventStream,
+	Context,
+	SimpleStreamOptions,
+} from "../types";
+import { isAppendOnlyDelta, subscribeCompactDeltas } from "../utils/event-stream";
 
 export interface PiNativeParsedRequest {
 	modelId: string;
 	context: Context;
 	options: SimpleStreamOptions;
 	stream: boolean;
+	compactTextDeltas?: boolean;
+}
+
+export interface PiNativeEncodeStreamOptions {
+	/** Omit `partial` on append-only text and thinking deltas. */
+	compactTextDeltas?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +118,7 @@ export function parseRequest(body: unknown, _headers?: Headers): PiNativeParsedR
 		context: context as Context,
 		options,
 		stream,
+		...(obj.compactTextDeltas === true ? { compactTextDeltas: true } : {}),
 	};
 }
 // ---------------------------------------------------------------------------
@@ -124,25 +135,172 @@ const SSE_DONE = SSE_ENCODER.encode("data: [DONE]\n\n");
 const SSE_KEEPALIVE = SSE_ENCODER.encode(": keepalive\n\n");
 const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
 
-/**
- * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
- *
- * No per-event re-shaping: the pi-native client is pi-ai itself, so the
- * canonical event type IS the wire type. Including the rolling
- * `partial: AssistantMessage` on every delta is quadratic in turn length
- * on the wire, but for the loopback / sidecar topology this transport
- * targets (containerized omp → host gateway, robomp slot → omp-auth-gateway
- * sidecar) the bandwidth cost is negligible compared to provider latency —
- * and the client gets to feed the events straight into its existing
- * `AssistantMessageEventStream.push()` plumbing with zero translation.
- */
+interface OpenBlock {
+	kind: "text" | "thinking";
+	snapshot: string;
+	applied: number;
+}
+
+interface PartialSnapshot {
+	fields: Map<string, unknown>;
+	usage: number[];
+	blocks: Map<string, unknown>[];
+}
+
+interface CompactState {
+	open: Map<number, OpenBlock>;
+	lastPartial?: PartialSnapshot;
+}
+
+function captureFields(obj: object, skipA?: string, skipB?: string): Map<string, unknown> {
+	const fields = new Map<string, unknown>();
+	for (const key in obj) {
+		if (!Object.hasOwn(obj, key) || key === skipA || key === skipB) continue;
+		fields.set(key, Reflect.get(obj, key));
+	}
+	return fields;
+}
+
+function sameFields(
+	prev: Map<string, unknown>,
+	obj: object,
+	skipA?: string,
+	skipB?: string,
+	ignoreValueKey?: string,
+): boolean {
+	let count = 0;
+	for (const key in obj) {
+		if (!Object.hasOwn(obj, key) || key === skipA || key === skipB) continue;
+		count++;
+		if (!prev.has(key)) return false;
+		if (key !== ignoreValueKey && !Object.is(prev.get(key), Reflect.get(obj, key))) return false;
+	}
+	return count === prev.size;
+}
+
+function usageValues(usage: AssistantMessage["usage"]): number[] {
+	return [
+		usage.input,
+		usage.output,
+		usage.cacheRead,
+		usage.cacheWrite,
+		usage.totalTokens,
+		usage.cost.input,
+		usage.cost.output,
+		usage.cost.cacheRead,
+		usage.cost.cacheWrite,
+		usage.cost.total,
+	];
+}
+
+function capturePartialSnapshot(partial: AssistantMessage): PartialSnapshot {
+	return {
+		fields: captureFields(partial, "content", "usage"),
+		usage: usageValues(partial.usage),
+		blocks: partial.content.map(block => captureFields(block)),
+	};
+}
+
+function partialSnapshotMatches(
+	prev: PartialSnapshot,
+	partial: AssistantMessage,
+	activeIndex: number,
+	activeKind: "text" | "thinking",
+): boolean {
+	if (partial.content.length !== prev.blocks.length) return false;
+	const usage = usageValues(partial.usage);
+	for (let i = 0; i < usage.length; i++) {
+		if (!Object.is(prev.usage[i], usage[i])) return false;
+	}
+	if (!sameFields(prev.fields, partial, "content", "usage")) return false;
+	for (let i = 0; i < partial.content.length; i++) {
+		if (
+			!sameFields(
+				prev.blocks[i],
+				partial.content[i],
+				undefined,
+				undefined,
+				i === activeIndex ? activeKind : undefined,
+			)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function serializeWireEvent(event: AssistantMessageEvent, compact: CompactState | undefined): string {
+	if (!compact) return JSON.stringify(event);
+	switch (event.type) {
+		case "text_start":
+		case "thinking_start":
+			compact.open.set(event.contentIndex, {
+				kind: event.type === "text_start" ? "text" : "thinking",
+				snapshot: "",
+				applied: 0,
+			});
+			compact.lastPartial = capturePartialSnapshot(event.partial);
+			return JSON.stringify(event);
+		case "text_end":
+		case "thinking_end":
+			compact.open.delete(event.contentIndex);
+			compact.lastPartial = capturePartialSnapshot(event.partial);
+			return JSON.stringify(event);
+		case "text_delta":
+		case "thinking_delta": {
+			const index = event.contentIndex;
+			const expectedKind = event.type === "text_delta" ? "text" : "thinking";
+			const block = event.partial.content[index];
+			const value = block?.type === expectedKind ? (block.type === "text" ? block.text : block.thinking) : undefined;
+			let appendOnly = false;
+			if (isAppendOnlyDelta(event)) {
+				compact.open.delete(index);
+				appendOnly = true;
+			} else {
+				const state = compact.open.get(index);
+				if (
+					state &&
+					state.kind === expectedKind &&
+					value !== undefined &&
+					value.length === state.applied + event.delta.length &&
+					value.startsWith(state.snapshot) &&
+					value.startsWith(event.delta, state.applied)
+				) {
+					state.snapshot = value;
+					state.applied += event.delta.length;
+					appendOnly = true;
+				} else {
+					compact.open.delete(index);
+				}
+			}
+			if (
+				appendOnly &&
+				compact.lastPartial !== undefined &&
+				partialSnapshotMatches(compact.lastPartial, event.partial, index, expectedKind)
+			) {
+				if (value !== undefined) compact.lastPartial.blocks[index].set(expectedKind, value);
+				return JSON.stringify({ type: event.type, contentIndex: index, delta: event.delta });
+			}
+			compact.lastPartial = capturePartialSnapshot(event.partial);
+			return JSON.stringify(event);
+		}
+		default:
+			if ("partial" in event) compact.lastPartial = capturePartialSnapshot(event.partial);
+			return JSON.stringify(event);
+	}
+}
+
 export function encodeStream(
 	events: AssistantMessageEventStream,
 	_requestedModelId?: string,
 	_options?: SimpleStreamOptions,
 	control?: AuthGatewayStreamControl,
+	wireOptions?: PiNativeEncodeStreamOptions,
 ): ReadableStream<Uint8Array> {
 	let cancelled = control?.signal?.aborted === true;
+	const compact: CompactState | undefined =
+		!cancelled && wireOptions?.compactTextDeltas === true ? { open: new Map<number, OpenBlock>() } : undefined;
+	const unsubscribeCompact = compact ? subscribeCompactDeltas() : undefined;
 	let keepaliveTimer: NodeJS.Timeout | undefined;
 	const stopKeepalive = () => {
 		if (keepaliveTimer !== undefined) {
@@ -153,6 +311,7 @@ export function encodeStream(
 	const markCancelled = () => {
 		cancelled = true;
 		stopKeepalive();
+		unsubscribeCompact?.();
 	};
 	control?.signal?.addEventListener("abort", markCancelled, { once: true });
 	return new ReadableStream<Uint8Array>({
@@ -177,7 +336,7 @@ export function encodeStream(
 				}, STREAM_KEEPALIVE_INTERVAL_MS);
 				for await (const event of events) {
 					if (cancelled) return;
-					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
+					controller.enqueue(SSE_ENCODER.encode(`data: ${serializeWireEvent(event, compact)}\n\n`));
 					if (event.type === "done" || event.type === "error") break;
 				}
 				if (!cancelled) {
@@ -202,6 +361,7 @@ export function encodeStream(
 				}
 			} finally {
 				stopKeepalive();
+				unsubscribeCompact?.();
 				control?.signal?.removeEventListener("abort", markCancelled);
 			}
 		},
