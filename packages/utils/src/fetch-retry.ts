@@ -52,6 +52,12 @@ function stickyMatch(pattern: RegExp, text: string, at: number): RegExpExecArray
 	return pattern.exec(text);
 }
 
+/** Run `fn` for every match of `pattern` in `text` without mutating `pattern.lastIndex`. */
+function forEachMatch(text: string, pattern: RegExp, fn: (match: RegExpExecArray) => void): void {
+	const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+	for (const match of text.matchAll(new RegExp(pattern.source, flags))) fn(match);
+}
+
 // A timezone-naive `reset at` stamp (no `Z`/offset) is the provider's
 // wall clock in an unknown zone: it cannot be converted to a delay without
 // guessing the zone, so it resolves only as a fallback when the body
@@ -169,6 +175,13 @@ export function extractRetryHint(
 		if (ms > 0) consider(ms);
 		else retryNow = true;
 	};
+	const considerRelativeHint = (match: RegExpExecArray): void => {
+		if (!match[1]) return;
+		const value = Number.parseFloat(match[1]);
+		if (!Number.isFinite(value) || value <= 0) return;
+		const unitMs = unitToMs(match[2]!);
+		if (unitMs !== undefined) consider(value * unitMs);
+	};
 
 	// Prefer structured quota timing to a display-oriented reset message.
 	// Independent RetryInfo, timestamp, and header signals still participate.
@@ -219,13 +232,8 @@ export function extractRetryHint(
 		const totalMs = (hours * 60 + minutes) * 60_000;
 		if (Number.isFinite(totalMs) && hours >= 0 && minutes >= 0 && totalMs > 0) consider(totalMs);
 	}
-	const accountResetMatch = hasStructuredQuotaDelay ? null : WILL_RESET_IN_PATTERN.exec(body);
-	if (accountResetMatch?.[1]) {
-		const value = Number.parseFloat(accountResetMatch[1]);
-		if (Number.isFinite(value) && value > 0) {
-			const unitMs = unitToMs(accountResetMatch[2]!);
-			if (unitMs !== undefined) consider(value * unitMs);
-		}
+	if (!hasStructuredQuotaDelay) {
+		forEachMatch(body, WILL_RESET_IN_PATTERN, considerRelativeHint);
 	}
 
 	const retryAfterMsMatch = RETRY_AFTER_MS_BODY_PATTERN.exec(body);
@@ -234,16 +242,11 @@ export function extractRetryHint(
 		if (Number.isFinite(ms)) considerClamped(ms);
 	}
 
-	for (const pattern of [PLEASE_RETRY_PATTERN, RETRY_DELAY_FIELD_PATTERN, TRY_AGAIN_PATTERN]) {
+	for (const pattern of [PLEASE_RETRY_PATTERN, RETRY_DELAY_FIELD_PATTERN]) {
 		const match = pattern.exec(body);
-		if (match?.[1]) {
-			const value = Number.parseFloat(match[1]);
-			if (Number.isFinite(value) && value > 0) {
-				const unitMs = unitToMs(match[2]!);
-				if (unitMs !== undefined) consider(value * unitMs);
-			}
-		}
+		if (match) considerRelativeHint(match);
 	}
+	forEachMatch(body, TRY_AGAIN_PATTERN, considerRelativeHint);
 
 	// Legacy text forms (also honored by older local parsers): a plain
 	// `retry-after` delta in seconds or as an HTTP/ISO date, and

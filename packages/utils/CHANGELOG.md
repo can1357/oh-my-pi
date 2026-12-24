@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- `extractRetryHint` now parses spelled-out second units (`20 seconds`, `1 second`) and considers every reset/try-again hint in a body, keeping the longest delay ([#24147](https://github.com/can1357/oh-my-pi/pull/24147) by [@Joal0816](https://github.com/Joal0816)).
 - `withTimeout` called with an already-aborted signal no longer leaves a later rejection of the wrapped promise unhandled ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
 
 ## [19.8.12] - 2026-12-23
