@@ -111,6 +111,10 @@ function paintGrep(node: UiNode, cx: PaintContext): Block {
 		return { rows: [...rows, ...treeRows(theme, shown, cx.width)], heading };
 	}
 	const groups = parseGrepOutput(term.output);
+	if (!groups.some(group => group.lines.length > 0)) {
+		// No rows to list: the text is a notice.
+		return { rows: [...rows, ...wrap(theme.fg("muted", term.output), cx.width), ...noteRows], heading };
+	}
 	const marked = groups.some(group => group.lines.some(line => line.match));
 	const budget = Math.max(0, (expanded ? EXPANDED_ROWS : COLLAPSED_ROWS) - notes.length);
 	const total = term.matchCount ?? 0;

@@ -165,7 +165,7 @@ Spills have no scheme of their own: `local://<id>.log` is handled by the ordinar
 Failure behavior:
 
 - with no session available: throws `No session - local:// unavailable`,
-- a missing spill reads like any missing `local://` file: `Local file not found: local://<id>.log`. That includes spills deleted by `omp gc --subagent-output` (see [Manual storage maintenance](./session.md#manual-storage-maintenance)).
+- a missing spill reads like any missing `local://` file: `Local file not found: local://<id>.log`.
 
 Old sessions' `artifact://N` links are not migrated and no longer resolve. `omp stats` still recognizes `artifact://N` reads recorded in old sessions.
 

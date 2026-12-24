@@ -1,11 +1,11 @@
-import { expect, test, vi } from "bun:test";
+import { expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createMockModel, type MockContent } from "@oh-my-pi/pi-ai/providers/mock";
-import { planSubagentOutput, publishExpiredTranscript } from "@oh-my-pi/pi-coding-agent/cli/gc-subagent-output";
+import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getSessionsDir, spillUrl } from "@oh-my-pi/pi-utils";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "./helpers/Ucodingagen10";
@@ -17,7 +17,7 @@ const bash = (command: string): MockContent[] => [{ type: "toolCall", name: "bas
 /** Runs real Task subagents below a real root session and returns the root's transcript with all of its files. */
 async function runFamily(runs: Record<string, MockContent[][]>): Promise<{ root: string; files: string[] }> {
 	const cwd = workspace.join("home", "work");
-	const owner = SessionManager.create(cwd, workspace.join("sessions"));
+	const owner = SessionManager.create(cwd, path.join(getSessionsDir(workspace.join("agent")), "project"));
 	owner.appendMessage({ role: "user", content: "go", timestamp: Date.now() });
 	await owner.ensureOnDisk();
 	const root = owner.getSessionFile()!;
@@ -64,7 +64,7 @@ async function runFamily(runs: Record<string, MockContent[][]>): Promise<{ root:
 	return { root, files: [root, ...names.map(name => path.join(artifactsDir, name))] };
 }
 
-test("expires the output of finished subagents as the Task path records them", async () => {
+test("--apply rewrites only the finished subagents the Task path recorded", async () => {
 	const { root, files } = await runFamily({
 		Text: [bash("seq 1 60000"), bash("seq 1 200"), ["all done"]],
 		Reads: [
@@ -74,23 +74,28 @@ test("expires the output of finished subagents as the Task path records them", a
 		],
 		Fails: [bash("seq 1 40000; false"), ["all done"]],
 		Yields: [bash("seq 1 30000"), [{ type: "toolCall", name: "yield", arguments: { data: { ok: "yes" } } }]],
-		Last: [bash("seq 1 20000"), ["all done"]],
 	});
-	const plans = await planSubagentOutput(root, files);
-	const planned = plans.map(plan => [
-		path.basename(plan.file, ".jsonl"),
-		plan.expire.size,
-		plan.logs.map(log => path.basename(log.file)),
-	]);
-	// `Reads` keeps the log its own call names (its `read` result expires), `Fails` its failed run, `Last` the newest log.
-	expect(planned.sort()).toEqual([
-		["Reads", 1, []],
-		["Text", 2, ["0.log"]],
-		["Yields", 1, ["3.log"]],
-	]);
+	const old = new Date(Date.now() - 120 * 86_400_000);
+	for (const file of files) await fs.utimes(file, old, old);
+	const read = async () =>
+		new Map(await Promise.all(files.map(async file => [file, await Bun.file(file).text()] as const)));
+	const before = await read();
+	expect(files.filter(file => file.endsWith(".log"))).toHaveLength(4);
+
+	spyOn(process.stdout, "write").mockImplementation(() => true);
+	const { subagentOutput } = await runGcCommand({
+		flags: { agentDir: workspace.join("agent"), subagentOutput: true, apply: true },
+	});
+
+	expect(subagentOutput).toMatchObject({ wouldExpire: 3, expired: 3, records: 5, errors: [] });
+	const after = await read();
+	const changed = files.filter(file => after.get(file) !== before.get(file));
+	expect(changed.map(file => path.basename(file)).sort()).toEqual(["Reads.jsonl", "Text.jsonl", "Yields.jsonl"]);
+	const left = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: root.slice(0, -".jsonl".length), dot: true }));
+	expect(left).toHaveLength(files.length - 1);
 	// The shell trace a bash result carries repeats what the command printed.
-	const text = plans.find(plan => path.basename(plan.file) === "Text.jsonl")!;
-	expect(await Bun.file(text.file).text()).toContain("59990");
-	expect(await publishExpiredTranscript(text, new FileSessionStorage(workspace.join("sessions")))).toBe(true);
-	expect(await Bun.file(text.file).text()).not.toContain("59990");
+	const text = files.find(file => path.basename(file) === "Text.jsonl")!;
+	expect(before.get(text)).toContain("59990");
+	expect(after.get(text)).not.toContain("59990");
+	expect(after.get(text)).toContain(`Logs it referred to: ${spillUrl(0)}]`);
 }, 30_000);

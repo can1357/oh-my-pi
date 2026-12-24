@@ -26,7 +26,8 @@ export default class Gc extends Command {
 				"Strip provider replay data (signatures, encrypted reasoning, cached responses) from idle sessions",
 		}),
 		"subagent-output": Flags.boolean({
-			description: "Permanently delete tool output of finished subagents in long-idle sessions",
+			description:
+				"Replace tool output in finished subagents' transcripts of long-idle sessions with a marker (saved logs stay)",
 		}),
 		"cold-archive-after-days": Flags.integer({ description: "Minimum session age before archiving" }),
 		"retain-newest-global": Flags.integer({ description: "Always keep this many newest sessions active" }),
@@ -38,7 +39,7 @@ export default class Gc extends Command {
 		"compress-after-days": Flags.integer({ description: "Minimum idle days before compressing a session" }),
 		"strip-after-days": Flags.integer({ description: "Minimum idle days before stripping a session" }),
 		"subagent-output-after-days": Flags.integer({
-			description: "Minimum idle days of a session and all its subagents before deleting subagent output",
+			description: "Minimum idle days of a session and all its subagents before replacing subagent output",
 		}),
 	};
 

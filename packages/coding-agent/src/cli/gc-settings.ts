@@ -36,7 +36,7 @@ export const cfgGcStrip = register({ id: "gc.strip", type: "boolean", default: f
 
 export const cfgGcStripAfterDays = register({ id: "gc.stripAfterDays", type: "number", default: 30 });
 
-// Opt-in: permanently deletes the tool output of old finished subagents.
+// Opt-in: replaces old tool output in finished subagents' transcripts with a marker, for good. Deletes no file.
 export const cfgGcSubagentOutput = register({ id: "gc.subagentOutput", type: "boolean", default: false });
 
 export const cfgGcSubagentOutputAfterDays = register({

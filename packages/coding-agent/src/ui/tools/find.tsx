@@ -195,6 +195,14 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 			if (state.isPartial && !state.cancelled && progress) {
 				return callView(args, [[{ s: "muted", t: progress, fx: "shimmer" }]]);
 			}
+			// A stored result whose hits are gone (`omp gc --subagent-output`) still says why.
+			if (!state.isPartial && progress) {
+				return {
+					head: findHead(args?.query, []),
+					body: <text role="omp.tool.notice" spans={[{ s: "muted", t: progress }]} wrap="word" />,
+					term: { look: "find", result: true, query: args?.query, empty: progress } satisfies FindTerm,
+				};
+			}
 			return callView(args);
 		}
 		if (state.isPartial) return callView(args, []);

@@ -294,7 +294,7 @@ async function* rewrittenChunks(file: string, rewriteLine: RewriteLine): AsyncGe
 }
 
 /** The planned file is still the one scanned: same inode, size, and mtime, and still its only link. */
-export function unchangedSincePlan(plan: PlannedTranscript): boolean {
+function unchangedSincePlan(plan: PlannedTranscript): boolean {
 	const current = fsSync.lstatSync(plan.file, { bigint: true });
 	return (
 		current.ino === plan.stat.ino &&

@@ -68,12 +68,7 @@ import {
 	cfgGcWal,
 } from "./gc-settings";
 import { applyStrip, planStrip, type StripPlan } from "./gc-strip";
-import {
-	deleteExpiredLogs,
-	planSubagentOutput,
-	publishExpiredTranscript,
-	type SubagentOutputPlan,
-} from "./gc-subagent-output";
+import { applySubagentOutput, planSubagentOutput } from "./gc-subagent-output";
 import { createProgressTracker, type ProgressOutput, type ProgressTracker } from "./progress-reporter";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
@@ -248,11 +243,7 @@ export interface SubagentOutputGcResult {
 	/** Tool results whose output expires. */
 	records: number;
 	/** JSONL bytes that output occupies; uncompressed for archived transcripts. */
-	recordBytes: number;
-	/** Spill logs (`local://<N>.log`) owned by those results. */
-	wouldDeleteLogs: number;
-	deletedLogs: number;
-	logBytes: number;
+	bytes: number;
 	errors: string[];
 }
 
@@ -2276,43 +2267,6 @@ async function isIdleFamily(files: readonly string[], idleBeforeMs: number): Pro
 }
 
 /**
- * Publish all of one family's rewrites, then delete its expired logs. If a
- * rewrite fails or is skipped, no log is deleted: the old text can name them.
- */
-async function applySubagentOutputPlans(
-	plans: readonly SubagentOutputPlan[],
-	options: ResolvedGcOptions,
-	storage: FileSessionStorage,
-	result: SubagentOutputGcResult,
-): Promise<void> {
-	for (const plan of plans) {
-		result.wouldExpire += 1;
-		result.records += plan.expire.size;
-		result.recordBytes += plan.bytes;
-		result.wouldDeleteLogs += plan.logs.length;
-		for (const log of plan.logs) result.logBytes += Number(log.stat.size);
-	}
-	if (!options.apply) return;
-	let published = 0;
-	for (const plan of plans) {
-		try {
-			if (await publishExpiredTranscript(plan, storage)) published += 1;
-		} catch (error) {
-			result.errors.push(`${plan.file}: ${errorMessage(error)}`);
-		}
-	}
-	result.expired += published;
-	if (published < plans.length) return;
-	for (const plan of plans) {
-		try {
-			result.deletedLogs += deleteExpiredLogs(plan);
-		} catch (error) {
-			result.errors.push(`${plan.file}: ${errorMessage(error)}`);
-		}
-	}
-}
-
-/**
  * Expire the tool output of finished subagents ({@link planSubagentOutput}) in
  * every session family, active or archived, in which no file was written for
  * `subagentOutputAfterDays`. As in {@link runStripGc}, leases are taken only for
@@ -2332,32 +2286,44 @@ async function runSubagentOutputGc(options: ResolvedGcOptions, archiveRoot: stri
 		wouldExpire: 0,
 		expired: 0,
 		records: 0,
-		recordBytes: 0,
-		wouldDeleteLogs: 0,
-		deletedLogs: 0,
-		logBytes: 0,
+		bytes: 0,
 		errors: [],
 	};
 	const storage = new FileSessionStorage(sessionsRoot);
 	const pool = {
 		concurrency: STRIP_CONCURRENCY,
-		detail: () => `${result.records} results, ${formatBytes(result.recordBytes + result.logBytes)}`,
+		detail: () => `${result.records} results, ${formatBytes(result.bytes)}`,
 	};
 	await options.track.pool("Expiring subagent output", transcripts, pool, async transcript => {
 		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
 		try {
-			// The root's own age rules most families out before their trees are listed.
-			if (!(await isIdleFamily([transcript], idleBeforeMs))) return;
+			// Before listing its tree. A root without a readable header has no lease to probe, except a gzipped
+			// archive, which nothing resumes.
+			const isArchive = transcript.endsWith(COMPRESSED_SESSION_SUFFIX);
+			if (
+				!(await (isArchive ? isIdleFamily([transcript], idleBeforeMs) : isIdleTranscript(transcript, idleBeforeMs)))
+			)
+				return;
 			const files = await collectSessionFiles(transcript);
 			if (!(await isIdleFamily(files, idleBeforeMs))) return;
-			const plans = await planSubagentOutput(transcript, files);
+			const plans = await planSubagentOutput(transcript, result.errors);
 			if (plans.length === 0) return;
 			tree = await tryAcquireSessionTreeLeases(transcript, files, sessionsRoot);
 			if (tree === null || !(await isIdleFamily(await collectSessionFiles(transcript), idleBeforeMs))) {
 				result.skippedLive += 1;
 				return;
 			}
-			await applySubagentOutputPlans(plans, options, storage, result);
+			for (const plan of plans) {
+				result.wouldExpire += 1;
+				result.records += plan.markers.size;
+				result.bytes += plan.bytes;
+				if (!options.apply) continue;
+				try {
+					if (await applySubagentOutput(plan, storage)) result.expired += 1;
+				} catch (error) {
+					result.errors.push(`${plan.file}: ${errorMessage(error)}`);
+				}
+			}
 		} catch (error) {
 			result.errors.push(`${transcript}: ${errorMessage(error)}`);
 		} finally {
@@ -2612,7 +2578,7 @@ function renderText(result: GcResult): string {
 	if (result.subagentOutput) {
 		const output = result.subagentOutput;
 		lines.push(
-			`subagent output: ${output.expired}/${output.wouldExpire} transcripts, ${formatBytes(output.recordBytes)} in ${output.records} tool results; ${output.deletedLogs}/${output.wouldDeleteLogs} logs, ${formatBytes(output.logBytes)}`,
+			`subagent output: ${output.expired}/${output.wouldExpire} transcripts, ${formatBytes(output.bytes)} in ${output.records} tool results`,
 		);
 		if (output.skippedLive > 0) lines.push(`subagent output skipped live: ${output.skippedLive}`);
 		if (output.errors.length > 0) lines.push(`subagent output errors: ${output.errors.length}`);

@@ -258,7 +258,13 @@ export const globPresenter: ToolPresenter<GlobArgs, GlobDetails> = {
 				} satisfies GlobTerm,
 			};
 		}
-		const files = details.files ?? [];
+		// A stored result whose list is gone (`omp gc --subagent-output`) says so in its text.
+		const files =
+			details.files ??
+			resultText(result)
+				.split("\n")
+				.filter(line => line.trim() !== "");
+		const cwd = details.files && details.cwd;
 		const missing = details.missingPaths ?? [];
 		const notes = [
 			truncationNote(details),
@@ -289,14 +295,14 @@ export const globPresenter: ToolPresenter<GlobArgs, GlobDetails> = {
 		return {
 			head: head(meta, extra),
 			preview: { lines: PREVIEW_LINES },
-			body: [fileList(files, details.cwd), <StatsFoot notes={notes} />],
+			body: [fileList(files, cwd), <StatsFoot notes={notes} />],
 			term: {
 				look: "glob",
 				result: true,
 				target: scoped,
 				files,
 				notes: rowNotes,
-				...(details.cwd ? { cwd: details.cwd } : {}),
+				...(cwd ? { cwd } : {}),
 			} satisfies GlobTerm,
 		};
 	},
