@@ -251,6 +251,8 @@ Four fields let an extension replace parts of an existing provider without redef
 
 Entries in `models` can set `sideTurnCache` and `omitMaxOutputTokens` to override the matching rules for one model.
 
+Requests with `options.oneOff` set (compaction and branch summaries, titles, commit messages) are standalone, even when `sessionId` names the live conversation. A provider backed by a stateful agent must answer them on a throwaway session, or they land in the user's conversation.
+
 A provider backed by a stateful agent can set `"handoff-session": "live"` so threshold handoffs between turns run on the conversation's own `sessionId` with `toolChoice: "none"`, reading its warm cache. The backend must enforce `toolChoice: "none"`. Set it only if the backend treats each request's `context` as the truth. omp never includes the handoff turn in later requests, and may cancel it mid-reply, so the backend must compare `context` with the conversation it holds and rebuild when they differ.
 
 ```ts

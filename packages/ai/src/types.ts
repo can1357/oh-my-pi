@@ -528,10 +528,22 @@ export function coerceServiceTierByFamily(value: unknown): ServiceTierByFamily |
 	}
 }
 
+export interface ServerManagedContextQuery {
+	readonly model: Pick<Model, "api" | "provider" | "id">;
+	/** Active provider routing session ID. */
+	readonly sessionId: string;
+}
+
 export interface ProviderSessionState {
 	close(): void;
 	/** Release one routing session after its final request, preserving shared provider fallbacks. */
 	releaseSession?(sessionId: string): void;
+	/**
+	 * Synchronous, side-effect-free probe for ownership of the active transcript.
+	 * Return true only for a live or cleanly resumable conversation on this
+	 * model whose server usage is authoritative across remote compaction.
+	 */
+	managesServerContext?(query: ServerManagedContextQuery): boolean;
 }
 
 /**
@@ -657,21 +669,43 @@ export type OpenAIResponseInclude =
 /** Why a replay-safe retry discarded an attempt; see {@link StreamOptions.onDiscardedAttempt}. */
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
+/** One MLP neuron pushed by `dose` times its layer's typical residual norm; a negative dose pushes the other way. */
+export interface NeuronDose {
+	readonly layer: number;
+	readonly neuron: number;
+	readonly dose: number;
+}
+
+/** Neurons to dose and the model they belong to: their indices mean nothing to another one. */
+export interface ModelDoses {
+	readonly modelId: string;
+	readonly neurons: readonly NeuronDose[];
+}
+
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
-	 * catalog gives a text-call grammar. On unless `false`. Not sound: a call
-	 * the model meant cannot always be told from call syntax it repeats out of
-	 * a file, a page or an image. Off, such a call is reported as a failed
-	 * tool call and nothing runs.
+	 * catalog gives a text-call grammar. Off unless `true`, and dangerous on: a
+	 * call the model meant cannot be told from call syntax it repeats out of a
+	 * file, a page or an image, or was talked into spelling out. Off, such a
+	 * call is reported as a failed tool call and nothing runs.
 	 */
 	textToolCalls?: boolean;
+	/**
+	 * Whether a call the model wrote as text lacks the intent argument its tool
+	 * was sent with. Such a call is likely copied from content that never saw
+	 * the schema, so it is refused even with {@link textToolCalls} on. The
+	 * reverse proves nothing: a call with an intent is trusted no further.
+	 */
+	textCallLacksIntent?: (name: string, args: Readonly<Record<string, unknown>>) => boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
 	minP?: number;
 	presencePenalty?: number;
 	repetitionPenalty?: number;
+	/** MLP neurons to dose at every token. Sent only to models with `supportsDoses`. */
+	doses?: readonly NeuronDose[];
 	/**
 	 * Stop sequences. Anthropic encodes as `stop_sequences` (array, max 4);
 	 * OpenAI chat-completions encodes as `stop` (string or array of up to 4);
@@ -786,6 +820,8 @@ export interface StreamOptions {
 	 * `x-grok-conv-id`; when omitted, they fall back to `sessionId`.
 	 */
 	promptCacheKey?: string;
+	/** Cache route of an independent fork. Unlike parentSessionId this never inherits request controls. */
+	cacheAffinitySessionId?: string;
 	/**
 	 * OpenAI GPT-5.6+ prompt-cache policy. Ignored by providers that do not
 	 * support explicit OpenAI cache breakpoints; explicit mode fails locally on
@@ -1014,7 +1050,9 @@ export interface StreamOptions {
 	 * This request will not be continued. Antigravity CLI runs it on a
 	 * disposable host so the finished process is stopped and its conversation
 	 * files are deleted when the request ends, even when `sessionId` is set.
-	 * Other providers ignore this flag.
+	 * Other built-in providers ignore this flag. Providers registered by
+	 * extensions receive it too: a stateful one should answer on a throwaway
+	 * session, since `sessionId` can name the live conversation.
 	 */
 	oneOff?: boolean;
 
@@ -1941,6 +1979,12 @@ export interface AssistantMessage {
 	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
 	 */
 	errorInternal?: boolean;
+	/**
+	 * True when the provider rejected the request because it requires a shorter
+	 * history, even if the request fits the local context window. Routes directly
+	 * to history compaction without retry, fallback-model switch, or context promotion.
+	 */
+	errorRequiresCompaction?: boolean;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection

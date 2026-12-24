@@ -181,9 +181,9 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		returned = true;
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
-	const promoted = result.backgroundJobs?.length
-		? shellJobNotice(result.backgroundJobs, session.backgroundLifecycle === "interactive")
-		: undefined;
+	const jobs = result.backgroundJobs;
+	const promoted = jobs?.length ? shellJobNotice(jobs, session.backgroundLifecycle === "interactive") : undefined;
+	const jobStatus = jobs?.length && options.emitStatus ? { backgroundJobIds: jobs.map(job => job.id) } : undefined;
 	if (promoted) chunks.push("\n\n", promoted);
 	const output = chunks.join("");
 	if (result.timedOut) {
@@ -193,6 +193,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			output: output.slice(0, 500),
 			hasError: true,
 			error: "timed out",
+			...jobStatus,
 		});
 		return { output, timedOut: true };
 	}
@@ -207,6 +208,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		code: result.exitCode,
 		output: output.slice(0, 500),
 		...(promoted && { shellJobNotice: promoted }),
+		...jobStatus,
 	});
 	return { output, exitCode: result.exitCode };
 }
