@@ -569,7 +569,8 @@ async fn endless_nul_input_is_not_kept() {
 	const TAKEN: u64 = 256 << 10;
 	// Fails by name a read that never takes `TAKEN`, or a run the cancel
 	// does not end: nextest's default profile bounds no test. A loaded host
-	// only takes longer to take `TAKEN`.
+	// takes longer; only a run that cannot take `TAKEN` and end by the
+	// cancel within `WATCHDOG` fails.
 	const WATCHDOG: Duration = Duration::from_secs(60);
 	if std::env::var_os(MARKER).is_none() {
 		// The child reads at full speed: no timed test of this process runs
