@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, it } from "bun:test";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -9,6 +11,7 @@ import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-age
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { normalizeModelContextMessages } from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 
 const IMAGE_DATA = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 
@@ -65,6 +68,40 @@ describe("eval prelude runtime", () => {
 	afterAll(async () => {
 		await Promise.all([disposeAllVmContexts(), disposeAllKernelSessions()]);
 	});
+
+	for (const language of ["js", "py"] as const) {
+		it(`reports isError only on failed nested edits in ${language}`, async () => {
+			await using dir = await TempDir.create("eval-nested-edit-");
+			const file = dir.join("note.txt");
+			await Bun.write(file, "before\n");
+			const toolSession = { ...session(() => []), cwd: dir.path() };
+			const edit = new EditTool(toolSession, "apply_patch") as AgentTool;
+			toolSession.getToolByName = name => (name === edit.name ? edit : undefined);
+			// Re-applying the same patch fails because the first call changed its old line.
+			const input = JSON.stringify(
+				"*** Begin Patch\n*** Update File: note.txt\n@@\n-before\n+after\n*** End Patch\n",
+			);
+			const code =
+				language === "js"
+					? `const args = { input: ${input} };
+const success = await tool.edit(args);
+const failure = await tool.edit(args);
+print(JSON.stringify([Object.hasOwn(success, "isError"), failure.isError]));`
+					: `import json
+args = {"input": ${input}}
+success = await tool.edit(args)
+failure = await tool.edit(args)
+print(json.dumps([success.isError, failure["isError"], failure.isError]))`;
+			const options = { sessionId: `nested-edit-result-${language}`, cwd: toolSession.cwd };
+			const result =
+				language === "js"
+					? await executeJs(code, { ...options, session: toolSession })
+					: await executePython(code, { ...options, toolSession });
+			expect(result.output.trim()).toBe(language === "js" ? "[false,true]" : "[false, true, true]");
+			expect(result.exitCode).toBe(0);
+			expect(await Bun.file(file).text()).toBe("after\n");
+		});
+	}
 
 	for (const language of ["js", "py"] satisfies ("js" | "py")[]) {
 		it(`preserves native frame pixels through ${language} bridge, print, Eval and provider normalization`, async () => {

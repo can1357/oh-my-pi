@@ -16,6 +16,8 @@
  * Assistant thinking is a candidate whenever the caller measures what dropping
  * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
  * whole, never compacted, since signed reasoning cannot be rewritten in place.
+ * A signature can also cover the turn's other blocks, so rewriting any of them
+ * drops the turn's thinking too, even when that saves nothing.
  *
  * Tool-call arguments are never rewritten in place: the model copies its own
  * past calls, placeholders included, into new ones. An oversized call input is
@@ -32,7 +34,7 @@
  * Layering mirrors `pruning.ts`: no I/O here.
  */
 
-import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import {
 	compactShakeText,
 	shakeBlockRanges,
@@ -88,10 +90,11 @@ export interface ShakeConfig {
 	compactStage?: boolean;
 	/**
 	 * Context tokens the next request stops sending when an assistant turn drops
-	 * its thinking blocks; 0 when the provider replays them regardless. Thinking
-	 * is a shake candidate only when set: this layer cannot see the wire.
+	 * its thinking blocks; `undefined` when the provider replays the turn
+	 * natively, which keeps them. Thinking is a shake candidate only when set:
+	 * this layer cannot see the wire.
 	 */
-	thinkingSavings?: (message: AssistantMessage) => number;
+	thinkingSavings?: (message: AssistantMessage) => number | undefined;
 }
 
 /** Auto-shake config: protects the live tail, conservative thresholds. */
@@ -240,6 +243,8 @@ export interface ProseShakeRegion extends ShakeRegionBase {
  * Every thinking and redacted-thinking block of one assistant turn. Elision
  * drops them without a placeholder: signed reasoning cannot be rewritten in
  * place, and the turn's visible reply and tool calls carry its outcome.
+ * `tokens` is 0 when dropping them saves nothing (e.g. signed empty thinking);
+ * such a region is elided only along with another rewrite of the same turn.
  */
 export interface ThinkingShakeRegion extends ShakeRegionBase {
 	kind: "thinking";
@@ -499,7 +504,7 @@ function pushThinkingRegion(
 	entryIndex: number,
 	turnIndex: number,
 	inProtectTail: boolean,
-	thinkingSavings: (message: AssistantMessage) => number,
+	thinkingSavings: (message: AssistantMessage) => number | undefined,
 	out: ShakeRegion[],
 ): void {
 	const texts: string[] = [];
@@ -515,7 +520,7 @@ function pushThinkingRegion(
 	}
 	if (blocks === 0) return;
 	const tokens = thinkingSavings(message);
-	if (tokens <= 0) return;
+	if (tokens === undefined) return;
 	out.push({
 		kind: "thinking",
 		entry,
@@ -859,7 +864,7 @@ export function collectShakeRegions(entries: SessionEntry[], tokenizer: Tokenize
 
 /**
  * Collect every rankable candidate region after `keepBoundaryId`, including
- * assistant thinking (when the config measures it), Stage 4 prose candidates,
+ * assistant thinking (when dropping it saves tokens), Stage 4 prose candidates,
  * paired `toolExchange` candidates (all when budgeted, otherwise those with an
  * oversized call input), and regions inside `protectTokens` (flagged with
  * `inProtectTail: true`). Used by external contextual rankers (Spotlight) and
@@ -876,7 +881,7 @@ export function collectAllShakeRegions(
 		includeProse: budgeted,
 		toolExchanges: budgeted ? "all" : "oversizedInput",
 		includeThinking: true,
-	}).regions;
+	}).regions.filter(region => region.kind !== "thinking" || region.tokens > 0);
 }
 
 /**
@@ -973,6 +978,9 @@ function slotKey(entryIndex: number, blockIndex: number): string {
  *   lowest-ranked 70% of the other eligible regions (collapsing exchanges whose
  *   call input is oversized) while structurally compacting the top-ranked 30%
  *   (and leaving their oversized-input exchanges verbatim).
+ *
+ * Either way, an assistant turn with a rewritten text block or collapsed call
+ * also drops its thinking, whose signature may cover the original content.
  */
 export function planProgressiveShake(
 	entries: SessionEntry[],
@@ -1195,7 +1203,9 @@ export function planProgressiveShake(
 			(!region.inProtectTail || (region.kind === "toolResult" && region.useless && !region.isError)),
 	);
 	const deadWeight = contentRegionsOutsideTail.filter(isDeadWeight).sort(byShedOrder);
-	const thinking = contentRegionsOutsideTail.filter(region => region.kind === "thinking").sort(byShedOrder);
+	const thinking = contentRegionsOutsideTail
+		.filter(region => region.kind === "thinking" && region.tokens > 0)
+		.sort(byShedOrder);
 	const regular = contentRegionsOutsideTail
 		.filter(region => region.kind !== "thinking" && !isDeadWeight(region))
 		.sort(byShedOrder);
@@ -1354,6 +1364,16 @@ export function planProgressiveShake(
 
 	if (decisions.size === 0) return empty;
 
+	const rewrittenEntries = new Set<number>();
+	for (const region of decisions.keys()) {
+		if (region.kind === "toolExchange") rewrittenEntries.add(region.assistantEntryIndex);
+		else if (region.kind === "block" || region.kind === "prose") rewrittenEntries.add(region.entryIndex);
+	}
+	for (const region of candidates) {
+		if (region.kind !== "thinking" || decisions.has(region) || !rewrittenEntries.has(region.entryIndex)) continue;
+		decisions.set(region, { level: "elide", replacement: "", replacementTokens: 0, saved: region.tokens });
+	}
+
 	// Emit artifact regions & planned items in document order with accurate 1-based region numbers.
 	const selectedRegions = candidates.filter(region => decisions.has(region));
 	let toolResultsCompacted = 0;
@@ -1492,6 +1512,11 @@ export type ShakeApplicationRegion =
 	| Pick<BlockShakeRegion | ProseShakeRegion, "kind" | "entry" | "blockIndex" | "start" | "end" | "tokens">
 	| Pick<ThinkingShakeRegion, "kind" | "entry">;
 
+/** Record a shake rewrite without moving the prefix boundary back in time. */
+export function stampShakeRewrite(target: Pick<Message, "shakeRewriteAt">, now: number): void {
+	target.shakeRewriteAt = Math.max(target.shakeRewriteAt ?? now, now);
+}
+
 /**
  * Pure mutation: replace a single region's content in place.
  *
@@ -1535,21 +1560,32 @@ export function applyShakeRegion(
 		return;
 	}
 	if (region.kind === "toolExchange") {
-		applyCollapsedExchanges([{ region, replacement }]);
+		applyCollapsedExchanges([{ region, replacement }], now);
 		return;
 	}
 	if (region.kind === "thinking") {
-		const message = region.entry.message as AssistantMessage;
+		const message = region.entry.message;
+		if (
+			message.role !== "assistant" ||
+			!message.content.some(b => b.type === "thinking" || b.type === "redactedThinking")
+		)
+			return;
 		message.content = stripThinking(message.content);
+		stampShakeRewrite(message, now);
 		invalidateMessageCache(message);
 		return;
 	}
 	const slot = getBlockTextSlot(region.entry, region.blockIndex);
 	if (!slot) return;
 	const text = slot.read();
+	if (replacement.length === region.end - region.start && text.startsWith(replacement, region.start)) return;
 	slot.write(text.slice(0, region.start) + replacement + text.slice(region.end));
-	if (region.entry.type !== "message") return;
+	if (region.entry.type === "custom_message") {
+		stampShakeRewrite(region.entry, now);
+		return;
+	}
 	const message = region.entry.message;
+	stampShakeRewrite(message, now);
 	if (message.role === "assistant") {
 		message.elidedOutputTokens = (message.elidedOutputTokens ?? 0) + Math.max(0, region.tokens - replacementTokens);
 	}
@@ -1561,6 +1597,7 @@ function applyCollapsedExchanges(
 		region: Extract<ShakeApplicationRegion, { kind: "toolExchange" }>;
 		replacement: string;
 	}>,
+	now: number,
 ): void {
 	// Rewrite each collapsed exchange as a stub pair: keep the `toolCall` block
 	// (with elided arguments) on the assistant message and rewrite the paired
@@ -1575,7 +1612,8 @@ function applyCollapsedExchanges(
 		// The stub still reaches the provider, so mark it as collapsed input rather
 		// than hiding it with `collapsedAt` (which would orphan the kept toolCall).
 		tr.collapsedStub = true;
-		invalidateMessageCache(tr as AgentMessage);
+		stampShakeRewrite(item.region.entry.message, now);
+		invalidateMessageCache(item.region.entry.message);
 	}
 
 	// Collapsed call tokens by call id, per assistant entry.
@@ -1600,6 +1638,7 @@ function applyCollapsedExchanges(
 			return { ...stub, arguments: {} };
 		});
 		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + elidedTokens;
+		stampShakeRewrite(assistantEntry.message, now);
 		invalidateMessageCache(assistant);
 	}
 }
@@ -1654,6 +1693,6 @@ export function applyShakeRegions(
 		applyShakeRegion(region, replacement, replacementTokens, level, now);
 		finish?.();
 	}
-	if (exchanges.length > 0) applyCollapsedExchanges(exchanges);
+	if (exchanges.length > 0) applyCollapsedExchanges(exchanges, now);
 	for (const region of thinking) applyShakeRegion(region, "", 0, "elide", now);
 }

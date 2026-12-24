@@ -18,7 +18,11 @@ import {
 	getBtwTurns,
 } from "../../../session/btw-history-model";
 import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
+import type { SideFigureOptions } from "./btw-figures";
 import type { DictationTarget } from "../../../stt";
+import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
+import { providerDisplayText } from "../../transcript/provider-text";
+import type { SideAnswerSecrets } from "./btw-answer";
 import { editLine } from "../settings/line-edit";
 import type { LineValue } from "./common";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
@@ -38,6 +42,8 @@ export interface BtwHistoryInject {
 export interface BtwHistoryOptions {
 	readonly records: readonly BtwHistoryRecord[];
 	readonly showImages?: Accessor<boolean>;
+	/** How the answers' figures draw; absent: they stay Markdown. */
+	readonly figures?: SideFigureOptions;
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;
 	readonly onCancel: (record: BtwHistoryRecord) => void;
@@ -69,6 +75,7 @@ export interface BtwHistoryOptions {
 	readonly injectKey?: string;
 	/** Wall clock (ms). */
 	readonly now?: () => number;
+	readonly obfuscator?: SideAnswerSecrets;
 }
 
 export type BtwPane = "list" | "answer";
@@ -99,9 +106,9 @@ export const BTW_STATUS: Readonly<Record<BtwHistoryTurn["status"], { label: stri
 	interrupted: { label: "Interrupted", color: "warning" },
 };
 
-/** The topic's heading: its title (`/sitrep`), else the opening question. */
-export function topicLabel(record: BtwHistoryRecord): string {
-	return record.title ?? btwQuestionText(record);
+/** The topic's heading on one line, as shown: its title (`/sitrep`), else the opening question. */
+export function topicLabel(record: BtwHistoryRecord, obfuscator?: SideAnswerSecrets): string {
+	return providerDisplayText(sanitizeDisplayLine(record.title ?? btwQuestionText(record)), obfuscator?.());
 }
 
 /** The turns as shown: a titled topic's opening question reads as its title. */
