@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Unconfigured remote provider catalogs, including ZenMux, no longer make live discovery requests by default; opt in per provider with `modelDiscovery.unauthenticatedProviders` ([#24180](https://github.com/can1357/oh-my-pi/issues/24180)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

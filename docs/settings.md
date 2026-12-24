@@ -442,6 +442,28 @@ The default is an empty array (nothing disabled). For the two subsystems' provid
 
 Native project `modelRoles` are also read directly from `.omp/config.yml`; disabling the `native` discovery provider does not suppress that model-role layer.
 
+### Public remote catalog discovery
+
+OMP refreshes live provider-specific model catalogs when the provider is configured, authenticated,
+or explicitly selected for a manual per-provider refresh. Unconfigured remote providers with public
+listing endpoints (such as ZenMux) use their bundled and cached catalogs instead of contacting
+those endpoints automatically. Local engine discovery and explicitly configured keyless endpoints
+continue to work as before.
+
+To opt in to background refresh of selected public catalogs, add their provider IDs to the global
+profile's config (or a trusted `--config` overlay):
+
+```yaml
+modelDiscovery:
+   unauthenticatedProviders:
+      - zenmux
+```
+
+The default list is empty. Project settings cannot opt a provider into this list. A disabled
+provider still cannot be refreshed. An explicit provider refresh from the model hub (F5) may
+contact that provider without adding it to the list. This setting is not an offline mode: the shared
+model-metadata catalog and configured providers can still be refreshed over the network.
+
 ### Paused providers
 
 Some providers are paused in their auth rules because using them puts accounts at risk. A paused provider offers no login, refuses token refresh and requests, and ignores stored and env credentials. `auth.unpausedProviders` turns listed ones back on, accepting the risk the pause reason names; stored logins come back as they were. Only your global config, `--config` files and runtime overrides count: a project's `.omp/config.yml` cannot unpause a provider. Pick them under **Unpaused Providers** in `/settings`, or in `~/.omp/agent/config.yml`:
