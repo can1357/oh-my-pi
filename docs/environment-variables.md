@@ -587,6 +587,7 @@ Shell subprocess filtering is separate (`packages/utils/src/env.ts`): it strips 
 | `PI_BROWSER_WEBKIT` | `0`/`1` switch for omp's own headless WebKit browser (the default browser when its engine is installed); overrides the `browser.webkit` setting, and `0` also refuses `app: "webkit"`. A missing engine in the default location is downloaded for `app: "webkit"`, and before Chrome for Testing when no browser is installed; without one the browser is managed Chromium |
 | `PI_BROWSER_WEBKIT_PATH` | omp's WebKit engine: its host executable (a file path is used as given), or an ABKit engine directory, which holds it as `ABHost` (`ABHost.exe` on Windows); wins over the `browser.webkitPath` setting and the installed engine (`~/.o2/lib/abkit/ABHost`, `ABHost.exe` on Windows). omp downloads a missing engine only into that default location, never into one this names |
 | `PI_SPOTLIGHT_EXPERIMENT`    | Boolean override of `spotlight.experiment.enabled` ([Spotlight experiment](./settings.md#spotlight-experiment))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `PI_SPOTLIGHT_FIND`          | Boolean override of `spotlight.experiment.find` ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_HOLDOUT`       | Overrides `spotlight.experiment.holdout`: the share (`0`–`1`) of would-be cuts the Spotlight experiment holds out at random, showing the model the plain output instead; values outside `0`–`1` are ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_SCORE_FREE`    | Overrides `spotlight.experiment.scoreFree`: the share (`0`–`1`) of results not held out that the Spotlight experiment shapes by its no-score rules without calling Spotlight; values outside `0`–`1` are ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
 | `PI_SPOTLIGHT_TOOLS`         | Overrides `spotlight.experiment.tools`: comma-separated names of the tools whose results the Spotlight experiment shapes and journals (`*` for every tool); a value naming none is ignored ([Spotlight experiment](./settings.md#spotlight-experiment)) |
@@ -626,7 +627,7 @@ are ignored.
 | `HINDSIGHT_RETAIN_TIMEOUT_MS`      | `hindsight.retainTimeoutMs`     | Integer milliseconds; default `60000`                                             |
 | `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS` | `hindsight.mentalModelMaxTokens` | Integer `256`–`8192`; unset by default (each built-in seed keeps its `max_tokens`, `4096`). Applies only when a seed is created |
 
-`PI_NO_PTY` is also set internally when CLI `--no-pty` is used.
+`PI_NO_PTY` is also set internally when CLI `--no-pty` is used, and in `rpc-ui` and ACP modes, which have no local terminal overlay.
 
 ---
 

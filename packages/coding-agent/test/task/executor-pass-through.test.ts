@@ -37,6 +37,8 @@ import {
 	cfgTierGoogle,
 	cfgTierOpenai,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { spotlightAllowed } from "@oh-my-pi/pi-coding-agent/spotlight/access";
+import { cfgSpotlightExperimentEnabled } from "@oh-my-pi/pi-coding-agent/spotlight/settings";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
@@ -374,6 +376,50 @@ describe("runSubprocess per-agent cache retention overrides", () => {
 		const grandchildSettings = spy.mock.calls[1]?.[0]?.settings;
 		if (!grandchildSettings) throw new Error("Expected grandchild settings");
 		expect(cfgProvidersCacheRetention.get(grandchildSettings)).toBe("long");
+	});
+});
+
+describe("runSubprocess per-agent Spotlight overrides", () => {
+	/** Settings of the session agent `name` gets when spawned from a session with `parent`'s settings. */
+	async function spawnUnder(parent: Settings, name: string): Promise<Settings> {
+		const spy = mockCreateAgentSession(yieldingSession().session);
+		await runSubprocess(executorOptions({ settings: parent, agent: { ...taskAgent, name } }));
+		const settings = spy.mock.calls.at(-1)?.[0]?.settings;
+		if (!settings) throw new Error("Expected child settings");
+		return settings;
+	}
+
+	it("applies an entry to the named agent only, not to agents that child spawns", async () => {
+		const root = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"task.agentSpotlightOverrides": { reviewer: false },
+		});
+		const reviewer = await spawnUnder(root, "reviewer");
+		expect(spotlightAllowed(reviewer)).toBe(false);
+		expect(spotlightAllowed(await spawnUnder(root, "worker"))).toBe(true);
+		expect(spotlightAllowed(await spawnUnder(reviewer, "worker"))).toBe(true);
+	});
+
+	it("turns the experiment on for one agent, except where models.noSpotlight forbids it", async () => {
+		const root = Settings.isolated({ "task.agentSpotlightOverrides": { scout: true } });
+		expect(spotlightAllowed(await spawnUnder(root, "scout"))).toBe(true);
+		expect(spotlightAllowed(await spawnUnder(root, "worker"))).toBe(false);
+		const forbidden = Settings.isolated({
+			"models.noSpotlight": true,
+			"task.agentSpotlightOverrides": { scout: true },
+		});
+		expect(spotlightAllowed(await spawnUnder(forbidden, "scout"))).toBe(false);
+	});
+
+	it("still stops nested agents without an entry when the root turns the experiment off mid-session", async () => {
+		const root = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"task.agentSpotlightOverrides": { reviewer: false },
+		});
+		const nested = await spawnUnder(await spawnUnder(root, "worker"), "helper");
+		expect(spotlightAllowed(nested)).toBe(true);
+		cfgSpotlightExperimentEnabled.override(root, false);
+		expect(spotlightAllowed(nested)).toBe(false);
 	});
 });
 
