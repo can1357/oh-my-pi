@@ -1361,11 +1361,12 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			lines.push(path);
 			corners.push(edge_corners);
 			box_starts.push(box_start);
-			if processed_bundles.insert(bundle_id) {
+			let first = processed_bundles.insert(bundle_id);
+			if first {
 				let (shared_path, shared_corners) = draw_bundle_shared_path(graph, bundle);
 				lines.push(shared_path);
 				corners.push(shared_corners);
-				if bundle.kind == BundleKind::FanIn {
+				if bundle.kind == BundleKind::FanIn && edge.has_arrow_end {
 					arrow_ends.push(draw_bundle_arrowhead(
 						graph,
 						&bundle.shared_path,
@@ -1376,6 +1377,13 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			}
 			if bundle.kind == BundleKind::FanOut && edge.has_arrow_end {
 				arrow_ends.push(draw_bundle_arrowhead(graph, &edge.path_to_junction, edge.to));
+			}
+			// Edges that fan out meet at their start, which needs one arrowhead.
+			if edge.has_arrow_start
+				&& (first || bundle.kind == BundleKind::FanIn)
+				&& let Some(port) = node_attachment_point(graph, edge.from, edge.start_dir)
+			{
+				arrow_starts.push(draw_arrow_head(graph, &[port], reverse_direction(edge.start_dir)));
 			}
 		} else {
 			let drawing_path = edge_drawing_path(graph, edge);

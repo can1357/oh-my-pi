@@ -658,6 +658,26 @@ mod tests {
 		);
 	}
 
+	/// Edges that share a node keep their own arrowheads: both of a two-way
+	/// edge, none on a plain line. `├` marks a merge or a side exit.
+	#[test]
+	fn edges_sharing_a_node_keep_their_arrowheads() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		for (chart, heads) in [
+			("TD\nA --> C\nB --> C", "├▼"),
+			("TD\nA <--> C\nB --> C", "▲├▼"),
+			("TD\nA <--> B\nA --> C", "├▲▼▼"),
+			("TD\nA <--> C\nB <--> C", "▲▲├▼"),
+			("TD\nA --- C\nB --- C", "├"),
+			("TD\nA --- C\nB --> C", "◄"),
+			("BT\nA <--> B\nA <--> C", "▲▲├▼"),
+		] {
+			let art = render(&format!("flowchart {chart}"), &options).unwrap();
+			let drawn: String = art.chars().filter(|c| "►◄▲▼├".contains(*c)).collect();
+			assert_eq!(drawn, heads, "{art}");
+		}
+	}
+
 	/// #16773: a rerouted parallel edge keeps clear of the other edges at both
 	/// of its nodes, whatever the declaration order and layout direction.
 	#[test]
