@@ -29,7 +29,14 @@ import {
 	resolveBtwInject,
 } from "../../session/btw-history-model";
 import { splitBtwInject } from "../../session/btw-inject";
-import { BtwAnswerBody, type SideAnswerSecrets, sideMarkdown, topicSpans } from "../overlays/panels/btw-answer";
+import {
+	BtwAnswerBody,
+	type SideAnswerSecrets,
+	sideMarkdown,
+	SideText,
+	topicSpans,
+} from "../overlays/panels/btw-answer";
+import { type SideFigureOptions, SideFigures } from "../overlays/panels/btw-figures";
 import { BtwImages, btwQuestionText } from "../overlays/panels/btw-question";
 import { providerDisplayText } from "./provider-text";
 import css from "./btw-aside.css" with { type: "text" };
@@ -61,6 +68,8 @@ export interface BtwCardProps {
 	/** Per-turn auto-steer metadata keyed by turn index (`0` = opening turn, `1+` = follow-ups). */
 	readonly turnMeta?: Accessor<ReadonlyMap<number, SideTurnMeta>>;
 	readonly showImages?: Accessor<boolean>;
+	/** How the answers' figures draw; absent: they stay Markdown. */
+	readonly figures?: SideFigureOptions;
 	readonly folded: Accessor<boolean>;
 	/** Key hint for folding/expanding this card (shown on the newest card in plain terminals). */
 	readonly foldKey: Accessor<string>;
@@ -374,6 +383,8 @@ function AutoSteerTurnBody(props: {
 	readonly retryAction?: string;
 	readonly retryKey?: string;
 	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope: string;
 }): JSXNode {
 	const { turn, meta } = props;
 	const running = turn.status === "running";
@@ -381,11 +392,15 @@ function AutoSteerTurnBody(props: {
 	const out: JSXNode[] = [];
 	if (prose) {
 		out.push(
-			<md
-				key="answer"
+			<SideText
+				nodeKey="answer"
 				role="omp.btw.aside.answer"
-				{...sideMarkdown(prose, props.obfuscator, running && last === "prose")}
-				stream={running ? true : undefined}
+				text={prose}
+				growing={running && last === "prose"}
+				stream={running}
+				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
 			/>,
 		);
 	}
@@ -432,6 +447,8 @@ function AskFirstTurnBody(props: {
 	readonly sendAction?: string;
 	readonly sendKey?: string;
 	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope: string;
 }): JSXNode {
 	const { turn } = props;
 	const running = turn.status === "running";
@@ -448,6 +465,8 @@ function AskFirstTurnBody(props: {
 				sendAction={props.sendAction}
 				sendKey={props.sendKey}
 				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
 			/>,
 		);
 	}
@@ -460,6 +479,7 @@ function AskFirstTurnBody(props: {
 }
 
 export function BtwCard(props: BtwCardProps): JSXNode {
+	const figures = props.figures && new SideFigures(props.figures);
 	const run = (action: string): void => {
 		if (Object.hasOwn(NOTE_ACTIONS, action)) props.host.run(props.record(), action as BtwNoteAction);
 	};
@@ -491,6 +511,7 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 				const native = props.native?.() ?? true;
 				const active = props.active?.() ?? false;
 				props.revision?.();
+				figures?.track();
 				return untrack(() => {
 					const menu = props.host.menu(record, folded);
 					const turns = getBtwTurns(record);
@@ -592,6 +613,8 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 														retryAction={isLatest && canInject ? "btw-inject" : undefined}
 														retryKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
 														obfuscator={props.obfuscator}
+														figures={figures}
+														scope={`${index}`}
 													/>
 												) : (
 													<AskFirstTurnBody
@@ -600,6 +623,8 @@ export function BtwCard(props: BtwCardProps): JSXNode {
 														sendAction={isLatest && canInject ? "btw-inject" : undefined}
 														sendKey={isLatest && canInject ? props.host.injectKey?.() : undefined}
 														obfuscator={props.obfuscator}
+														figures={figures}
+														scope={`${index}`}
 													/>
 												)}
 											</col>

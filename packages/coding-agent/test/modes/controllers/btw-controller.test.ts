@@ -31,6 +31,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
+import { DEFAULT_FIGURE_CELL, figureWorkSettled } from "../../../src/ui/transcript/figures";
 import { KITTY } from "../../ui/transcript/messages/harness";
 import {
 	btwShellMembers,
@@ -172,8 +173,12 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		keybindings: KeybindingsManager.inMemory(),
 		session,
 		settings: Settings.isolated(settings),
-		get assistantImagesVisible() {
-			return showImages();
+		figureDisplay: {
+			showImages,
+			renderSvg: () => true,
+			renderEmbeds: () => true,
+			figureCell: () => DEFAULT_FIGURE_CELL,
+			figureRows: () => undefined,
 		},
 		setShowImages: showImages.set,
 		sessionManager: {
@@ -181,6 +186,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 			getBranch: () => [],
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
+			getCwd: () => os.tmpdir(),
 			ensureOnDisk: async () => {},
 		},
 		showStatus: vi.fn(),
@@ -415,6 +421,26 @@ describe("BtwController", () => {
 		checkTurns("omp.btw.turn");
 	});
 
+	it("shows the answer's image in the Tern note and history reader", async () => {
+		const turn = answering(`Look:\n\n<img src="data:image/png;base64,${picture.data}" alt="shot">`);
+		const ctx = makeCtx(fakeSession(turn, { sessionManager: { getCwd: () => os.tmpdir() } }));
+		await using ui = await nativeShell(ctx.shell);
+		const controller = track(new BtwController(ctx));
+		await controller.start("Show me?");
+		await drain();
+		// Reading a node renders the note, which starts the load.
+		ui.node("col", "turn-0");
+		await figureWorkSettled();
+		expect(ui.node("image").p).toMatchObject({ alt: "shot", w: 1, h: 1 });
+		const note = noteIn(ctx.shell);
+		note.press("btw-fold");
+		expect(() => ui.node("image")).toThrow("No image");
+		note.press("btw-history");
+		ui.node("col", "turn-0");
+		await figureWorkSettled();
+		expect(ui.node("image").p).toMatchObject({ alt: "shot", w: 1, h: 1 });
+	});
+
 	it("fits multiple terminal previews in the rows left below the answer", async () => {
 		const data = await new Bun.Image(Buffer.from(picture.data, "base64")).resize(320, 320).png().toBase64();
 		const large = { ...picture, data };
@@ -444,6 +470,32 @@ describe("BtwController", () => {
 		const grid = paintNode(env, panel, 100, height).rows;
 		expect(grid.length).toBeLessThanOrEqual(height);
 		expect(grid.slice(plain.length).join("")).toContain(KITTY_PLACEHOLDER);
+	});
+
+	it("draws the answer's images and SVG fences on whole rows below the terminal box", async () => {
+		const { ctx } = await ask({
+			turn: answering(
+				`Before\n\n<img src="data:image/png;base64,${picture.data}" alt="shot">\n\n` +
+					'```svg\n<svg viewBox="0 0 80 32"><rect width="80" height="32"/></svg>\n```\n\nAfter',
+			),
+		});
+		const panel = ctx.shell.dock.slot("btw").view();
+		if (!isUiNode(panel)) throw new Error("Expected a mounted /btw panel");
+		const capabilities = () => KITTY;
+		const images = driverImages(new TerminalImages({ capabilities }), capabilities);
+		const env = staticEnvironment(currentTheme(), { images });
+		paintNode(env, panel, 100);
+		await figureWorkSettled();
+		const rows = paintNode(env, panel, 100).rows;
+		const text = rows.join("\n");
+		expect(text).not.toContain("<img");
+		expect(text).not.toContain("<svg");
+		expect(text).toContain("▣ shot");
+		expect(text).toContain("After");
+		const box = rows.findIndex(row => row.includes("╰"));
+		const pictures = rows.flatMap((row, at) => (row.includes("\x1b_Ga=p") && rows[at - 1] === "" ? [at] : []));
+		expect(pictures).toHaveLength(2);
+		expect(pictures[0]).toBeGreaterThan(box);
 	});
 
 	it("keeps labels compact without graphics, with previews hidden and in terminal history", async () => {
@@ -1629,6 +1681,37 @@ describe("BtwController while working", () => {
 		// Settled, it still folds.
 		expect(controller.handleFoldKey()).toBe(true);
 		expect(cardText(ctx, "how is it going")).not.toContain("Still on the tests.");
+	});
+
+	it("keeps an answered terminal card out of scrollback until its picture loads", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const session = fakeSession(turn as unknown as Turn, {
+			prompt: mainPrompt(),
+			isStreaming: true,
+			sessionManager: { getCwd: () => os.tmpdir() },
+		});
+		const ctx = makeCtx(session, { "aside.holdLatest": false });
+		const controller = track(new BtwController(ctx));
+
+		const served = Promise.withResolvers<void>();
+		await using server = Bun.serve({
+			port: 0,
+			async fetch() {
+				await served.promise;
+				return new Response(Buffer.from(picture.data, "base64"), { headers: { "content-type": "image/png" } });
+			},
+		});
+
+		expect(await controller.askWhileWorking(said("show me"))).toBe(true);
+		const card = ctx.shell.transcript.blocks().at(-1)!;
+		pending.resolve(reply(`Look:\n\n<img src="${server.url}shot.png" alt="shot">`));
+		await controller.flush();
+		await drain();
+		expect(isSettled(card.node)).toBe(false);
+		served.resolve();
+		await figureWorkSettled();
+		expect(isSettled(card.node)).toBe(true);
 	});
 
 	it("puts the run's placed cards back where they were sent when a rebuild redraws the transcript mid-run, still streaming", async () => {
