@@ -597,6 +597,31 @@ describe("era probe of a remote server", () => {
 		const closing = seen.at(-1);
 		expect(closing?.method).toBe("DELETE");
 		expect(closing?.headers.get("Mcp-Session-Id")).toBe("session-1");
+		expect(seen.some(entry => entry.method === "GET")).toBe(false);
+	});
+
+	it("skips the optional GET SSE listener during the throwaway legacy probe", async () => {
+		const { url, seen } = serve((entry, request) => {
+			if (entry.method === "GET") {
+				return new Promise<Response>(() => {
+					// Simulate a stateless server whose GET stream never flushes headers.
+					request.signal.addEventListener("abort", () => {});
+				});
+			}
+			if (entry.method === "DELETE") return new Response(null, { status: 204 });
+			if (entry.body.method === "server/discover") return new Response("Bad Request", { status: 400 });
+			if (entry.body.method === "initialize") return json(entry.body.id, OLD_HTTP, { "Mcp-Session-Id": "probe-1" });
+			if (entry.body.method === "notifications/initialized") return new Response(null, { status: 202 });
+			return new Response("unexpected", { status: 500 });
+		});
+
+		const started = performance.now();
+		const result = await mcpUpstreams.probe(httpSpec(url), realDeps());
+		const elapsedMs = performance.now() - started;
+
+		expect(result.era).toBe("legacy");
+		expect(seen.some(entry => entry.method === "GET")).toBe(false);
+		expect(elapsedMs).toBeLessThan(500);
 	});
 
 	it("falls back to initialize on a plain 415 and reports a legacy server", async () => {

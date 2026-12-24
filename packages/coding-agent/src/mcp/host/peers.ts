@@ -1023,7 +1023,10 @@ async function probeHandshake(spec: McpServerSpec, deps: McpPeerDeps, signal: Ab
 	legacy.onRequest = legacyRequestHandler(deps);
 	try {
 		await connectUpstream(legacy, deps, signal);
-		return { era: "legacy", discover: legacyDiscover(await openLegacySession(legacy, signal)) };
+		return {
+			era: "legacy",
+			discover: legacyDiscover(await openLegacySession(legacy, signal, { openSse: false })),
+		};
 	} finally {
 		await legacy.close();
 	}
