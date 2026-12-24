@@ -19,6 +19,8 @@ export const FRAME_PCM = 1;
 
 /** Unit kind of the daemon speech module. */
 export const SPEECH_MODULE_KIND = "speech";
+/** Protocol version in the daemon's caps. 2 forwards `load`; 1 drops it without an answer. */
+export const SPEECH_MODULE_VERSION = 2;
 
 /** Header field naming the message property carried as the PCM payload. */
 const PCM_FIELD = "$pcm";

@@ -7,6 +7,7 @@ import {
 	FrameDecoder,
 	FrameWriter,
 	SPEECH_MODULE_KIND,
+	SPEECH_MODULE_VERSION,
 	type SpeechFlavor,
 	speechUnitKey,
 	speechUnitParams,
@@ -142,7 +143,13 @@ export class ModelWorkerHost<
 			send: message => {
 				this.#holdWhileBusy();
 				void connection.then(
-					open => open.writer.write(encodeMessage(message)),
+					open => {
+						// A daemon an older omp started can put off its upgrade while busy, and drops a `load`
+						// unanswered. `load` only warms the model; the request that uses it loads it anyway.
+						const version = open.daemon.welcome.caps[SPEECH_MODULE_KIND] ?? 0;
+						if (message.type === "load" && version < SPEECH_MODULE_VERSION) this.#settle(message.id);
+						else open.writer.write(encodeMessage(message));
+					},
 					() => {
 						// Connection failure already settled every request.
 					},
@@ -339,17 +346,22 @@ export class ModelWorkerHost<
 		void connection?.then(open => this.#dispose(open)).catch(() => {});
 	}
 
+	/** Resolve the pending model load or ping `id`. */
+	#settle(id: string): void {
+		const request = this.pending.get(id);
+		if (!request) return;
+		this.deletePending(id);
+		if (request.kind === "download") (request as ModelDownloadRequest<Key>).resolve({ ok: true });
+		else if (request.kind === "ping") (request as PingRequest).resolve();
+	}
+
 	#handleMessage(message: Outbound): void {
 		if (message.type === "progress") {
 			if (message.event) this.emitProgress(message.event);
 			return;
 		}
 		if ((message.type === "downloaded" || message.type === "pong") && message.id !== undefined) {
-			const request = this.pending.get(message.id);
-			if (!request) return;
-			this.deletePending(message.id);
-			if (request.kind === "download") (request as ModelDownloadRequest<Key>).resolve({ ok: true });
-			else if (request.kind === "ping") (request as PingRequest).resolve();
+			this.#settle(message.id);
 			return;
 		}
 		if (message.type === "log") return;

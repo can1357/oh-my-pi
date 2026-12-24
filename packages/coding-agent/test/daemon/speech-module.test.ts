@@ -2,17 +2,21 @@
  * The daemon `speech` module against a real isolated daemon and a fake frame
  * worker (`test/fixtures/fake-frame-worker.ts`).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as daemonClientModule from "../../src/daemon/client";
 import { daemonClient } from "../../src/daemon/client";
 import { encodeFrame, FrameDecoder, type SpeechFrame } from "../../src/daemon/modules/speech-frames";
-import { type DaemonTunnel, GLOBAL_SCOPE } from "../../src/daemon/protocol";
+import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../../src/daemon/protocol";
+import { SttClient } from "../../src/stt/asr-client";
+import * as workerClient from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 const WORKER = path.join(FIXTURES, "fake-frame-worker.ts");
+const MODEL = "nemotron-streaming-en-0.6b";
 
 /** Client end of one speech tunnel: frames out, every decoded frame recorded in arrival order. */
 class SpeechTunnel {
@@ -151,6 +155,74 @@ describe("daemon speech module", () => {
 		},
 		60_000,
 	);
+
+	it("answers every request type a client can send", async () => {
+		const tunnel = await (await openSpeech("stt:auto:auto"))();
+		const replies = { ping: "pong", load: "downloaded", download: "downloaded", synthesize: "audio" };
+		for (const [type, reply] of Object.entries(replies)) {
+			tunnel.send({ type, id: type });
+			expect((await tunnel.frame(reply, type)).header.type).toBe(reply);
+		}
+	}, 60_000);
+
+	it("answers an unknown request with an error, but not input for a session that ended", async () => {
+		const tunnel = await (await openSpeech("stt:auto:auto"))();
+		for (const type of ["stream_audio", "stream_stop", "stream-push", "stream-end", "stream_cancel"]) {
+			tunnel.send({ type, id: "ended" });
+		}
+		tunnel.send({ type: "from-a-newer-omp", id: "new" });
+		expect((await tunnel.frame("error", "new")).header.error).toContain("from-a-newer-omp");
+		expect(tunnel.frames).toHaveLength(1);
+	}, 60_000);
+
+	describe("the speech client's model load", () => {
+		const client = new SttClient();
+
+		beforeEach(async () => {
+			// The daemon itself starts through the same resolver, so it must run before the fake worker is installed.
+			daemon.track((await daemonClient()).welcome.daemon.pid);
+			spyOn(workerClient, "resolveWorkerSpawnCmd").mockReturnValue({
+				cmd: [process.execPath, WORKER],
+				cwd: FIXTURES,
+			});
+		});
+
+		afterEach(async () => {
+			await client.terminate();
+			mock.restore();
+		});
+
+		it("settles through a real daemon with the worker's answer", async () => {
+			expect(await client.loadModel(MODEL)).toEqual({ ok: true });
+			const broken: string = "broken";
+			expect(await client.loadModel(broken as typeof MODEL)).toEqual({ ok: false, error: "broken model" });
+		}, 60_000);
+
+		it("does not wait for an older daemon that drops the request", async () => {
+			// A busy daemon can decline the upgrade and keep serving newer clients; its speech module is version 1.
+			const real = await daemonClient();
+			const sent: unknown[] = [];
+			const tunnel: Partial<DaemonTunnel> = {
+				start: () => {},
+				send: data => {
+					if (data instanceof Uint8Array) new FrameDecoder().push(data, frame => sent.push(frame.header.type));
+					return true;
+				},
+				unref: () => {},
+				close: () => {},
+			};
+			const older: Partial<DaemonClient> = {
+				welcome: { ...real.welcome, caps: { ...real.welcome.caps, speech: 1 } },
+				open: request => real.open(request),
+				release: lease => real.release(lease),
+				attach: async () => tunnel as DaemonTunnel,
+				onReconnect: () => () => {},
+			};
+			spyOn(daemonClientModule, "daemonClient").mockResolvedValue(older as DaemonClient);
+			expect(await client.loadModel(MODEL)).toEqual({ ok: true });
+			expect(sent).toEqual([]);
+		}, 10_000);
+	});
 
 	it("passes a binary PCM payload through both hops byte-identical", async () => {
 		const tunnel = await (await openSpeech("stt:auto:auto"))();

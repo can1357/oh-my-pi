@@ -6,6 +6,8 @@
  * - `stream_start { tag }` -> `stream_started`; the stream stays open
  * - `stream_push { chunks }` (open stream) -> `chunks` x `stream_chunk { tag, index }`
  *   with PCM payload `[index & 0xff, tag char code]`, then `stream_done`
+ * - `load` / `download` -> `downloaded`, or `error` for the model key `broken`
+ * - `synthesize` -> `audio`
  * - `transcribe` with a PCM payload -> `transcription` echoing the payload byte for byte
  *
  * Every received header is appended as one JSON line to `FAKE_FRAME_LOG`.
@@ -44,6 +46,14 @@ function handle({ header, payload }: SpeechFrame): void {
 		}
 		case "transcribe":
 			send({ type: "transcription", id, $pcm: header.$pcm }, payload ?? new Uint8Array());
+			return;
+		case "load":
+		case "download":
+			if (header.modelKey === "broken") send({ type: "error", id, error: "broken model" });
+			else send({ type: "downloaded", id });
+			return;
+		case "synthesize":
+			send({ type: "audio", id, sampleRate: 24_000, $pcm: "pcm" }, new Uint8Array());
 			return;
 		default:
 			return;

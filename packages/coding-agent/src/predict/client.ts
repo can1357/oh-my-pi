@@ -120,7 +120,11 @@ class TextPredictionClient {
 	 */
 	async complete(engine: TextPredictMethod, before: string, prefix: string): Promise<TextPrediction> {
 		// The daemon answers from ngram while the weights are missing; the user is told here.
-		if (engine === "smollm") void reportSmolLmMissing();
+		if (engine === "smollm") {
+			reportSmolLmMissing().catch(error =>
+				logger.debug("text-predict: could not check the SmolLM weights", { error: String(error) }),
+			);
+		}
 		const suggestion = await this.#call("complete", { method: engine, before, prefix }, COMPLETE_TIMEOUT_MS);
 		return { engine, suggestion };
 	}

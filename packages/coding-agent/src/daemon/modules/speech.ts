@@ -14,6 +14,7 @@ import {
 	FrameDecoder,
 	FrameWriter,
 	SPEECH_MODULE_KIND,
+	SPEECH_MODULE_VERSION,
 	type SpeechFrame,
 	type SpeechUnitParams,
 } from "./speech-frames";
@@ -27,9 +28,22 @@ const SPEECH_POLICY: UnitPolicy = {
 };
 
 /** Client messages that open a correlated request. */
-const REQUEST_TYPES: Record<string, true> = { ping: true, transcribe: true, download: true, synthesize: true };
+const REQUEST_TYPES: Record<string, true> = {
+	ping: true,
+	transcribe: true,
+	download: true,
+	load: true,
+	synthesize: true,
+};
 /** Client messages that open a streaming session. */
 const STREAM_START_TYPES: Record<string, true> = { stream_start: true, "stream-start": true };
+/** Client messages that feed an open session; dropped once it ended. */
+const STREAM_INPUT_TYPES: Record<string, true> = {
+	stream_audio: true,
+	stream_stop: true,
+	"stream-push": true,
+	"stream-end": true,
+};
 /** Client messages that tear a session down; the worker answers nothing afterwards. */
 const STREAM_CANCEL_TYPES: Record<string, true> = { stream_cancel: true, "stream-cancel": true };
 /** Worker messages that settle a request or session. */
@@ -192,7 +206,9 @@ class SpeechUnit implements ModuleUnit {
 			this.#routes.set(workerId, { tunnel: state, clientId: id, stream: STREAM_START_TYPES[type] === true });
 			state.ids.add(workerId);
 		} else if (!this.#routes.has(workerId)) {
-			// Audio/push/stop for a session that already ended.
+			if (STREAM_INPUT_TYPES[type] === true) return;
+			// A request of a newer omp: an answer keeps its client from waiting forever.
+			state.writer.write(encodeFrame({ type: "error", id, error: `speech: unsupported request "${type}"` }));
 			return;
 		}
 		this.#childWriter.write(encodeFrame({ ...frame.header, id: workerId }, frame.payload));
@@ -258,7 +274,7 @@ class SpeechUnit implements ModuleUnit {
 /** Warm STT/TTS workers shared across sessions. */
 export const speechModule: DaemonModule = {
 	kind: SPEECH_MODULE_KIND,
-	version: 1,
+	version: SPEECH_MODULE_VERSION,
 	policy: () => ({ ...SPEECH_POLICY }),
 	open(context, request) {
 		const params = parseParams(request.params);

@@ -16,6 +16,7 @@ import {
 	resetMissingLocalModelsForTests,
 } from "../../src/downloads/missing-model";
 import { MnemopiEmbedClient } from "../../src/mnemopi/embed-client";
+import { closeTextPrediction, requestTextPrediction } from "../../src/predict/client";
 import { ensureSmolLmWeights, getSmolLmModelDir, reportSmolLmMissing } from "../../src/predict/smollm-weights";
 import { type ConfigurableTransformers, configureTransformers } from "../../src/subprocess/worker-runtime";
 import { getTinyLocalModelSpec } from "../../src/tiny/models";
@@ -103,6 +104,23 @@ describe("a local model that is not on disk", () => {
 		await expect(ensureSmolLmWeights()).rejects.toThrow();
 		expect(requests.length).toBeGreaterThan(0);
 	});
+});
+
+it("keeps word completion alive when the model cache cannot be read", async () => {
+	// A directory where the ready marker belongs: reading it fails with something other than ENOENT.
+	await fs.mkdir(path.join(getSmolLmModelDir(), ".omp-ready"), { recursive: true });
+	const unhandled = vi.fn();
+	process.on("unhandledRejection", unhandled);
+	try {
+		await requestTextPrediction("smollm", "", "hel").catch(() => undefined);
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+		expect(unhandled).not.toHaveBeenCalled();
+	} finally {
+		process.off("unhandledRejection", unhandled);
+		closeTextPrediction();
+	}
 });
 
 it("counts a tiny model as downloaded only with all of its files", async () => {
