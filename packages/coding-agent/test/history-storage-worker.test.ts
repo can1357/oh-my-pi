@@ -65,7 +65,10 @@ async function lockElsewhere(): Promise<() => void> {
 /** A worker that begins a batch and never finishes it. */
 const STUCK_WORKER = "data:text/javascript,onmessage = ({ data }) => Atomics.store(new Int32Array(data.cell), 0, 1);";
 
-/** Puts another file with the same prompts at the store's path, as another process does that repairs a damaged one. */
+/**
+ * Puts another file with the same prompts at the store's path, as another process does that repairs a damaged one.
+ * Not on Windows, which refuses to rename a database that is open.
+ */
 function replaceStore(): void {
 	const replacement = temp.join("replacement.db");
 	{
@@ -293,45 +296,51 @@ it("stores a prompt on this thread while a search is paused behind an earlier sa
 	expect(step.value).toMatchObject([{ prompt: "filler 700" }]);
 });
 
-it("recalls a prompt whose store another process replaced before the worker opened it", async () => {
-	await storage.add("earlier");
-	let replaced = false;
-	globalThis.Worker = class extends NativeWorker {
-		override postMessage(request: InsertRequest): void {
-			if (!replaced) replaceStore();
-			replaced = true;
-			super.postMessage(request);
-		}
-	} as unknown as typeof Worker;
-	await storage.add("late");
-	expect(replaced).toBe(true);
-	expect(recent().sort()).toEqual([
-		["earlier", 1],
-		["late", 1],
-	]);
-	expect(stored()).toEqual([
-		["earlier", 1],
-		["late", 1],
-	]);
-});
+it.skipIf(process.platform === "win32")(
+	"recalls a prompt whose store another process replaced before the worker opened it",
+	async () => {
+		await storage.add("earlier");
+		let replaced = false;
+		globalThis.Worker = class extends NativeWorker {
+			override postMessage(request: InsertRequest): void {
+				if (!replaced) replaceStore();
+				replaced = true;
+				super.postMessage(request);
+			}
+		} as unknown as typeof Worker;
+		await storage.add("late");
+		expect(replaced).toBe(true);
+		expect(recent().sort()).toEqual([
+			["earlier", 1],
+			["late", 1],
+		]);
+		expect(stored()).toEqual([
+			["earlier", 1],
+			["late", 1],
+		]);
+	},
+);
 
-it("stores a prompt in the new file when another process replaces the store during the write", async () => {
-	await storage.add("earlier");
-	const begun = firstBatchBegun();
-	const release = lock();
-	const save = storage.add("late");
-	await begun;
-	// Real time: the worker has to open the old file and start waiting for its lock.
-	await Bun.sleep(300);
-	replaceStore();
-	release();
-	await save;
-	expect(recent().sort()).toEqual([
-		["earlier", 1],
-		["late", 1],
-	]);
-	expect(stored()).toEqual([
-		["earlier", 1],
-		["late", 1],
-	]);
-});
+it.skipIf(process.platform === "win32")(
+	"stores a prompt in the new file when another process replaces the store during the write",
+	async () => {
+		await storage.add("earlier");
+		const begun = firstBatchBegun();
+		const release = lock();
+		const save = storage.add("late");
+		await begun;
+		// Real time: the worker has to open the old file and start waiting for its lock.
+		await Bun.sleep(300);
+		replaceStore();
+		release();
+		await save;
+		expect(recent().sort()).toEqual([
+			["earlier", 1],
+			["late", 1],
+		]);
+		expect(stored()).toEqual([
+			["earlier", 1],
+			["late", 1],
+		]);
+	},
+);
