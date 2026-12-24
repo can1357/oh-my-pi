@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Typing no longer stops on a slow disk while a sent prompt is saved to the prompt history.
+- Typing no longer stops on a slow disk while a sent prompt is saved to the prompt history. ([#24195](https://github.com/can1357/oh-my-pi/pull/24195) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
