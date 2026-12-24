@@ -9,7 +9,7 @@ import {
 	wireModelKey,
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
-import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { type Model, type Tool, toolWireSchema } from "@oh-my-pi/pi-ai";
 import {
 	isRecord,
 	logger,
@@ -24,7 +24,9 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import { combine } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { cfgSecretsEnabled } from "../secrets/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
@@ -274,6 +276,8 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
+	/** Tool commands `baseSystemPrompt` lists ({@link BuildSystemPromptResult.toolCommandCatalogNames}). */
+	toolCommandCatalogNames?: readonly string[];
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
@@ -414,6 +418,15 @@ interface ToolRosterNoticeDetails {
 
 const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
 
+/**
+ * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
+ * holds (see the session's listener).
+ */
+export const cfgSecuritySettings = combine({
+	security: cfgSecurityEnabled,
+	secrets: cfgSecretsEnabled,
+});
+
 const parameterHashes = new WeakMap<object, string>();
 
 /** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
@@ -533,6 +546,10 @@ interface CommittedHead {
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
+	/** See {@link PersistedHeadData.security}. */
+	readonly security: string | undefined;
+	/** See {@link PersistedHeadData.toolCommands}. */
+	readonly toolCommands: readonly string[] | undefined;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -549,6 +566,11 @@ export function headHashes(
 	return { promptHash: systemPromptHash(systemPrompt), toolsHash: wire ? wireToolsHash(wire) : "" };
 }
 
+/** How the model writes a call to `tool`, beyond the parameters {@link parameterHash} covers. */
+function callForm({ customFormat, customWireName, native }: Tool): string {
+	return JSON.stringify([customFormat, customWireName, native]);
+}
+
 /** A base prompt rendered for a candidate surface, not yet committed. */
 interface RenderedHead {
 	readonly built: BuildSystemPromptResult;
@@ -559,7 +581,10 @@ interface RenderedHead {
 
 /** A committed head as persisted on the branch, so a resumed transcript keeps sending its bytes. */
 export interface PersistedHeadData {
-	/** The omp version that rendered the head; a resume under another version folds it (absent in older entries). */
+	/**
+	 * The omp version that rendered the head (absent in older entries); a resume under another version
+	 * keeps it only while the notices can carry what changed (see `SessionTools`).
+	 */
 	readonly version?: string;
 	readonly modelKey: string;
 	readonly systemPrompt: string[];
@@ -569,6 +594,10 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** The security settings the head was rendered under, serialized. Absent in older entries. */
+	readonly security?: string;
+	/** Built-in tool commands the system prompt's catalog lists. Absent in older entries. */
+	readonly toolCommands?: readonly string[];
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -591,6 +620,10 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const security = typeof data.security === "string" ? data.security : undefined;
+	const toolCommands = Array.isArray(data.toolCommands)
+		? data.toolCommands.filter((name): name is string => typeof name === "string")
+		: undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -599,6 +632,8 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			security,
+			toolCommands,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -620,6 +655,8 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		security,
+		toolCommands,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -640,6 +677,10 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.security}. */
+	readonly security?: string;
+	/** See {@link PersistedHeadData.toolCommands}. */
+	readonly toolCommands?: readonly string[];
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -858,6 +899,7 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
+		this.#basePromptToolCommandNames = new Set(options.toolCommandCatalogNames);
 		this.#skills = options.skills ?? [];
 		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
@@ -950,6 +992,11 @@ export class SessionTools {
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
 	get systemPromptSources(): SystemPromptSources | undefined {
 		return this.#systemPromptSources;
+	}
+
+	/** Tool commands the current base system prompt lists. */
+	get promptToolCommandNames(): readonly string[] {
+		return [...this.#basePromptToolCommandNames];
 	}
 
 	/**
@@ -2160,8 +2207,9 @@ export class SessionTools {
 		);
 	}
 
-	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+	/** `head` as persisted. */
+	#foldOf(head: CommittedHead): PersistedHead {
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, security, toolCommands } = head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2169,18 +2217,25 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			security,
+			toolCommands,
 		};
+	}
+
+	#securityKey(): string {
+		return JSON.stringify(cfgSecuritySettings.get(this.#host.settings));
 	}
 
 	/**
 	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
-	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
+	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and what it was
+	 * rendered from.
 	 */
 	#recordCommittedHead(
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		restored?: Pick<PersistedHead, "parameterHashes" | "security" | "toolCommands"> & { foldedAtSeq: number },
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2199,6 +2254,10 @@ export class SessionTools {
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
 				: this.#liveParameterHashes(),
+			security: restored ? restored.security : this.#securityKey(),
+			toolCommands: restored
+				? restored.toolCommands
+				: [...this.#basePromptToolCommandNames].filter(name => this.#toolCommands?.builtInNames.has(name)),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2215,6 +2274,11 @@ export class SessionTools {
 	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
+		// The names follow the prompt: those of another render count only when it has the same bytes.
+		this.#basePromptToolCommandNames = new Set([
+			...(samePromptBlocks(this.#baseSystemPrompt, restored.systemPrompt) ? this.#basePromptToolCommandNames : []),
+			...(restored.toolCommands ?? []),
+		]);
 		this.#baseSystemPrompt = restored.systemPrompt;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
 		this.#host.agent.setWireTools(restored.wire);
@@ -2222,19 +2286,56 @@ export class SessionTools {
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
+			{
+				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
+				parameterHashes: restored.parameterHashes,
+				security: restored.security,
+				toolCommands: restored.toolCommands,
+			},
 		);
 		this.#headDrift = true;
 	}
 
 	/**
 	 * The fold sequence a persisted head counts as folded at: the restart, so a fold needs a forced event
-	 * or a cold cache. A head another omp version rendered (or one without a version) counts as folded
-	 * before the restart's forced events: an upgrade is a forced event, so it folds at its next use when
-	 * this version renders different bytes, and an identical render keeps its cache.
+	 * or a cold cache. A head another omp version rendered counts the same while the notices can carry
+	 * the upgrade ({@link #carriesUpgrade}); otherwise it counts as folded before the restart, so it folds
+	 * at its next use when this version renders different bytes. So does a head of any version rendered
+	 * under other security settings: they changed while the session was closed.
 	 */
 	#persistedFoldedAtSeq(persisted: PersistedHead): number {
-		return persisted.version === VERSION ? this.#restartSeq : this.#restartSeq - 1;
+		const held =
+			(persisted.security === undefined || persisted.security === this.#securityKey()) &&
+			(persisted.version === VERSION || this.#carriesUpgrade(persisted));
+		return held ? this.#restartSeq : this.#restartSeq - 1;
+	}
+
+	/**
+	 * Whether a head another omp version rendered can stay in use under this one. Added, removed and
+	 * reshaped tools ride the roster notice, which needs the declared schemas on record. Not carried: an
+	 * entry without the security settings or commands it was rendered from, a built-in command the catalog
+	 * lists that is gone, another tool-call dialect, and a declared tool that is now a bash command or is
+	 * called in another form (grammar, wire name, provider-native), which the notice cannot describe.
+	 */
+	#carriesUpgrade(persisted: PersistedHead): boolean {
+		const { version, wire, parameterHashes, security, toolCommands } = persisted;
+		if (version === undefined || !wire || !parameterHashes || security === undefined || !toolCommands) return false;
+		const mounted = this.#toolCommands?.mountedNames;
+		if (toolCommands.some(name => !mounted?.has(name))) return false;
+		if (wire.tools.some(tool => mounted?.has(tool.name))) return false;
+		let live: WireTools | undefined;
+		try {
+			live = this.#host.agent.liveWireTools();
+		} catch {
+			// An unserializable schema cannot be compared; a fold reports it.
+			return false;
+		}
+		if (!live || live.dialect !== wire.dialect) return false;
+		const declared = new Map(wire.tools.map(tool => [tool.name, tool]));
+		return live.tools.every(tool => {
+			const sent = declared.get(tool.name);
+			return !sent || callForm(sent) === callForm(tool);
+		});
 	}
 
 	/** Makes `head` (folded earlier for the now-current model) the committed head again, bytes unchanged. */
@@ -2313,16 +2414,7 @@ export class SessionTools {
 	/** The current model's committed head, as persisted. */
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
-		return {
-			modelKey,
-			systemPrompt,
-			wire,
-			promptHash,
-			toolsHash,
-			parameterHashes: Object.fromEntries(parameterHashes),
-		};
+		return head && this.#foldOf(head);
 	}
 
 	/**

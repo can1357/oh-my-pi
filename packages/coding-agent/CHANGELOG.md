@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming a session after an omp update no longer rewrites the whole prompt while the provider's cache is still warm.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

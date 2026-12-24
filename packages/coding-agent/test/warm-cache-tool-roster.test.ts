@@ -3,7 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -13,6 +13,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { persistedHeadOf } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 
 const ADDED_NOTICE = "Enabled, callable once the next context refresh declares them: bash.";
 const REMOVED_NOTICE = "No longer available; calls are refused: bash.";
@@ -52,6 +53,8 @@ interface TestSession {
 	systemPrompts: string[][];
 	/** Wire tool names per request. */
 	wireTools: string[][];
+	/** Serialized wire tool specs per request. */
+	wireSpecs: string[];
 	/** Wire tool parameter schemas by name, per request. */
 	wireSchemas: Record<string, unknown>[];
 	promptCacheKeys: (string | undefined)[];
@@ -75,21 +78,31 @@ interface SessionOptions {
 	model?: Model;
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
+	/** The live `read` tool's description and call grammar. */
+	readSpec?: Pick<Partial<AgentTool>, "description" | "customFormat">;
+	/** Overrides of each reply in turn. */
+	replies?: MockResponse[];
+	/** Built-in tools registered beside `read` and `bash`. */
+	extraTools?: AgentTool[];
+	settings?: Record<string, unknown>;
 }
 
 const FIRST_MODEL = createModel();
 const SECOND_MODEL = createModel("mock-b");
 /** A model whose prompt cache does not expire (ChatGPT sign-in). */
 const PERSISTENT_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
-const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL];
+/** A model whose prompt cache is declared to last an hour. */
+const HOUR_MODEL: Model = { ...createModel("mock-hour"), promptCache: { short: 3600 } };
+const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL, HOUR_MODEL];
 
 function newSession(options: SessionOptions = {}): TestSession {
 	const model = options.model ?? FIRST_MODEL;
-	const read = createTool("read", options.readParameters);
+	const read = { ...createTool("read", options.readParameters), ...options.readSpec };
 	const bash = createTool("bash");
 	const toolRegistry = new Map<string, AgentTool>([
 		[read.name, read],
 		[bash.name, bash],
+		...(options.extraTools ?? []).map((tool): [string, AgentTool] => [tool.name, tool]),
 	]);
 	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 100 };
 	// Replies name the model they were sent to, so they count as its cache observations.
@@ -99,13 +112,18 @@ function newSession(options: SessionOptions = {}): TestSession {
 			createMockModel({
 				id: candidate.id,
 				provider: candidate.provider,
-				responses: Array.from({ length: 4 }, () => ({ content: ["ok"], usage })),
+				responses: Array.from({ length: 4 }, (_, index) => ({
+					content: ["ok"],
+					usage,
+					...options.replies?.[index],
+				})),
 			}),
 		]),
 	);
 	const contexts: Message[][] = [];
 	const systemPrompts: string[][] = [];
 	const wireTools: string[][] = [];
+	const wireSpecs: string[] = [];
 	const wireSchemas: Record<string, unknown>[] = [];
 	const promptCacheKeys: (string | undefined)[] = [];
 	let promptInputs = "";
@@ -130,6 +148,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 			contexts.push([...context.messages]);
 			systemPrompts.push([...(context.systemPrompt ?? [])]);
 			wireTools.push((context.tools ?? []).map(tool => tool.name));
+			wireSpecs.push(JSON.stringify(context.tools));
 			wireSchemas.push(Object.fromEntries((context.tools ?? []).map(tool => [tool.name, tool.parameters])));
 			promptCacheKeys.push(streamOptions?.promptCacheKey);
 			await options.beforeRequest?.();
@@ -139,7 +158,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const session = new AgentSession({
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
 		agentKind: options.agentKind,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
@@ -148,7 +167,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 			isUsingOAuth: () => false,
 		} as never,
 		toolRegistry,
-		builtInToolNames: ["read", "bash"],
+		builtInToolNames: [...toolRegistry.keys()],
 		providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
 		extensionRunner: options.beforeAgentStartSystemPrompt
 			? ({
@@ -165,6 +184,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 		contexts,
 		systemPrompts,
 		wireTools,
+		wireSpecs,
 		wireSchemas,
 		promptCacheKeys,
 		rebuild,
@@ -277,20 +297,29 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 	describe("after a resume", () => {
 		/** Transcript of a process that sent its first turn with `toolNames` active. */
-		async function liveTranscript(toolNames = ["read", "bash"]): Promise<{
+		async function liveTranscript(
+			toolNames = ["read", "bash"],
+			options: SessionOptions = {},
+		): Promise<{
 			sessionManager: SessionManager;
 			replyEntryId: string;
 			systemPrompt: string[];
+			wireSpecs: string;
 		}> {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ ...options, sessionManager });
 			await roster(live, toolNames);
 			await live.session.prompt("first");
 			const reply = sessionManager
 				.getEntries()
 				.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
 			if (!reply) throw new Error("live turn persisted no reply");
-			return { sessionManager, replyEntryId: reply.id, systemPrompt: live.systemPrompts[0]! };
+			return {
+				sessionManager,
+				replyEntryId: reply.id,
+				systemPrompt: live.systemPrompts[0]!,
+				wireSpecs: live.wireSpecs[0]!,
+			};
 		}
 
 		async function resume(sessionManager: SessionManager, options: SessionOptions = {}) {
@@ -313,25 +342,156 @@ describe("tool roster changes against a warm prompt cache", () => {
 			},
 		);
 
-		/** A transcript whose committed heads another omp version wrote. */
-		async function upgradedTranscript() {
-			const transcript = await liveTranscript(READ);
+		/** A transcript whose committed heads another omp version wrote; `head` overrides more of their data. */
+		async function upgradedTranscript(
+			toolNames = READ,
+			head: Record<string, unknown> = {},
+			options: SessionOptions = {},
+		) {
+			const transcript = await liveTranscript(toolNames, options);
 			for (const entry of transcript.sessionManager.getEntries()) {
 				const data = entry.type === "custom" && entry.customType === "committed-head" ? entry.data : undefined;
-				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1" });
+				if (data && typeof data === "object") Object.assign(data, { version: "0.0.1", ...head });
 			}
 			return transcript;
 		}
 
-		it("folds a head a different omp version persisted when this version renders other bytes", async () => {
-			const transcript = await upgradedTranscript();
-			const resumed = await resume(transcript.sessionManager);
-			await roster(resumed);
-			await resumed.session.prompt("second");
+		const REWORDED = { readSpec: { description: "reworded by the new version" } };
 
-			expect(resumed.systemPrompts[0]).toEqual(["tools:read,bash"]);
-			expect(resumed.wireTools[0]).toEqual(BOTH);
-			expect(requestText(resumed, 0)).not.toContain(NOTICE_HEADER);
+		/** Resumes `transcript` under a version that also renders another system prompt, and sends one turn. */
+		async function upgrade(sessionManager: SessionManager, options: SessionOptions = {}, toolNames = READ) {
+			const resumed = fixture({ ...options, sessionManager });
+			resumed.changePromptInputs();
+			await roster(resumed, toolNames);
+			await resumed.session.prompt("second");
+			return resumed;
+		}
+
+		it("sends the saved head unchanged after an upgrade while its cache is warm", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await upgrade(transcript.sessionManager, REWORDED);
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
+			expect(notices(resumed)).toHaveLength(0);
+		});
+
+		it("folds the saved head after an upgrade once its cache is cold", async () => {
+			const transcript = await upgradedTranscript();
+			setSystemTime(new Date(Date.now() + 60 * 60_000));
+			const resumed = await upgrade(transcript.sessionManager, REWORDED);
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+			expect(resumed.wireSpecs[0]).toContain("reworded by the new version");
+		});
+
+		it("tells the model about a tool the new version reshaped", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await upgrade(transcript.sessionManager, { readParameters: type({ path: "string" }) });
+
+			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
+			expect(notices(resumed)).toMatchObject([{ details: { added: [], removed: [], changed: ["read"] } }]);
+		});
+
+		it("tells the model about a tool the new version removed", async () => {
+			const transcript = await upgradedTranscript(BOTH);
+			const resumed = await upgrade(transcript.sessionManager);
+
+			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
+			expect(resumed.session.agent.state.tools.map(tool => tool.name)).toEqual(READ);
+			expect(requestText(resumed, 0)).toContain(REMOVED_NOTICE);
+		});
+
+		it("tells the model about a tool the new version added", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await upgrade(transcript.sessionManager, {}, BOTH);
+
+			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
+			expect(requestText(resumed, 0)).toContain(ADDED_NOTICE);
+		});
+
+		it.each<[string, SessionOptions, Record<string, unknown>]>([
+			["security.enabled changed", { settings: { "security.enabled": true } }, {}],
+			["Hide Secrets changed", { settings: { "secrets.enabled": "off" } }, {}],
+			[
+				"a tool takes another call grammar",
+				{ readSpec: { customFormat: { syntax: "lark", definition: "start: /x/" } } },
+				{},
+			],
+			["a listed built-in command is gone", {}, { toolCommands: ["retired"] }],
+			["the head records no version", {}, { version: undefined }],
+			["the head records no built-in commands", {}, { toolCommands: undefined }],
+			["the head records no security settings", {}, { security: undefined }],
+			["the head records no declared schemas", {}, { parameterHashes: undefined }],
+		])("folds the saved head after an upgrade despite a warm cache when %s", async (_, options, head) => {
+			const transcript = await upgradedTranscript(READ, head);
+			const resumed = await upgrade(transcript.sessionManager, options);
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+		});
+
+		it("folds the saved head after an upgrade despite a warm cache when the tool-call dialect changed", async () => {
+			const transcript = await upgradedTranscript();
+			const entry = transcript.sessionManager
+				.getEntries()
+				.find(candidate => candidate.type === "custom" && candidate.customType === "committed-head");
+			const head = entry?.type === "custom" ? persistedHeadOf(entry.data) : undefined;
+			if (!head?.wire) throw new Error("no saved head");
+			Object.assign(head.wire, { dialect: "hermes" });
+			const resumed = await upgrade(transcript.sessionManager);
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+		});
+
+		it("records a security change that renders the same head, so a later resume keeps it", async () => {
+			const settings = { "secrets.enabled": "on" };
+			const transcript = await liveTranscript(READ);
+			const changed = await resume(transcript.sessionManager, { settings });
+			await changed.session.prompt("second");
+			const resumed = await upgrade(transcript.sessionManager, { ...REWORDED, settings });
+
+			expect(changed.wireSpecs[0]).toBe(transcript.wireSpecs);
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
+		});
+
+		it("folds the saved head of the same version when a security setting changed while it was closed", async () => {
+			const transcript = await liveTranscript(READ);
+			const resumed = await upgrade(transcript.sessionManager, { settings: { "secrets.enabled": "off" } });
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+		});
+
+		it("folds the head a checkpoint rewind saved again when a security setting changed while it was closed", async () => {
+			const sessionManager = SessionManager.inMemory();
+			const extraTools = [createTool("checkpoint"), createTool("rewind")];
+			const toolNames = ["read", "checkpoint", "rewind"];
+			const call = (name: string): MockResponse => ({
+				content: [{ type: "toolCall", name, arguments: { value: "explore" } }],
+			});
+			const live = fixture({ sessionManager, extraTools, replies: [call("checkpoint"), call("rewind")] });
+			await roster(live, toolNames);
+			await live.session.prompt("first");
+			expect(live.session.getLastCompletedRewind()).toBeDefined();
+
+			const settings = { "secrets.enabled": "off" };
+			const resumed = await upgrade(sessionManager, { extraTools, settings }, toolNames);
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read,checkpoint,rewind;changed"]);
+		});
+
+		it.each([
+			["keeps", "18.5 idle minutes when the model declares an hour", HOUR_MODEL, 18.5, true],
+			["folds", "61 idle minutes when the model declares an hour", HOUR_MODEL, 61, false],
+			["keeps", "4 idle minutes when the model declares no lifetime", FIRST_MODEL, 4, true],
+			["folds", "18.5 idle minutes when the model declares no lifetime", FIRST_MODEL, 18.5, false],
+		])("%s the saved head after an upgrade and %s", async (_, __, model, idle, kept) => {
+			const transcript = await upgradedTranscript(READ, {}, { model });
+			setSystemTime(new Date(Date.now() + idle * 60_000));
+			const resumed = await upgrade(transcript.sessionManager, { ...REWORDED, model });
+
+			expect(resumed.systemPrompts[0]).toEqual(kept ? transcript.systemPrompt : ["tools:read;changed"]);
+			expect(resumed.wireSpecs[0] === transcript.wireSpecs).toBe(kept);
 		});
 
 		it("keeps the cache of a head a different omp version persisted when the render is identical", async () => {

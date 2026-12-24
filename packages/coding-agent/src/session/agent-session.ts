@@ -3515,6 +3515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
+			toolCommandCatalogNames: config.toolCommandCatalogNames,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
 			publishesSkills: config.publishesSkills,
@@ -8075,19 +8076,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
-		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire.
+		// A fold that reproduced the branch's persisted head changes nothing on the wire, and on disk only
+		// the security settings a resume compares.
 		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
-		if (
+		const sameBytes =
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash
-		) {
-			return;
-		}
+			persisted.toolsHash === fold.toolsHash;
+		if (sameBytes && persisted.security === fold.security) return;
 		this.#unpersistedHead = fold;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
-		if (fold.cause !== "tool-change") {
+		if (fold.cause !== "tool-change" && !sameBytes) {
 			const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
 			this.#moveModelPrefix(provider, modelId);
 		}
@@ -8210,6 +8210,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			security: fold.security,
+			toolCommands: fold.toolCommands,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -9680,6 +9682,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Sources committed with the base prompt; the context viewer verifies them against {@link systemPrompt}. */
 	get systemPromptSources(): SystemPromptSources | undefined {
 		return this.#tools.systemPromptSources;
+	}
+
+	/** Tool commands the base system prompt lists. */
+	get promptToolCommandNames(): readonly string[] {
+		return this.#tools.promptToolCommandNames;
 	}
 
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */

@@ -313,6 +313,7 @@ import {
 	startSpotlightExperiment,
 } from "./spotlight/session";
 import {
+	cfgSecuritySettings,
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
@@ -564,15 +565,6 @@ import {
 } from "./task/settings";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
-
-/**
- * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
- * holds (see the session's listener).
- */
-const cfgSecuritySettings = combine({
-	security: cfgSecurityEnabled,
-	secrets: cfgSecretsEnabled,
-});
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
@@ -875,6 +867,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
+	/** Tool commands a fixed `systemPrompt` copied from another session lists ({@link AgentSession.promptToolCommandNames}). */
+	systemPromptToolCommandNames?: readonly string[];
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
@@ -5039,6 +5033,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
+					toolCommandCatalogNames: options.systemPromptToolCommandNames,
 				};
 			}
 
@@ -5177,15 +5172,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? { mode: "compact", toolNames: [...toolNames, ...mountedPromptToolNames] }
 					: { mode: "full" },
 			);
+			const toolCommandDocs = toolCommandPromptDocs
+				? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
+				: "";
 			const defaultPrompt = await buildSystemPromptInternal({
 				cwd: promptCwd,
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
 				noContextFiles: options.noContextFiles,
 				excludeAgentsMd,
 				mountedCommands: toolCommands ? toolCommandEntries(toolCommands) : [],
-				toolCommandDocs: toolCommandPromptDocs
-					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
-					: "",
+				toolCommandDocs,
 				resolvedCustomPrompt: filePrompt ?? options.customSystemPrompt,
 				systemPromptTemplate: fileTemplate ?? options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
@@ -5250,6 +5246,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
 			return {
 				systemPrompt: promptBlocks,
+				toolCommandCatalogNames: promptBlocks.some(block => block.includes(toolCommandDocs))
+					? defaultPrompt.toolCommandCatalogNames
+					: undefined,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
@@ -5430,7 +5429,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, sources: systemPromptSources } = await logger.time(
+		const {
+			systemPrompt,
+			sources: systemPromptSources,
+			toolCommandCatalogNames,
+		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -6391,6 +6394,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			rebuildSystemPrompt,
 			modelInstructions: selectModelInstructions,
 			systemPromptSources,
+			toolCommandCatalogNames,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,

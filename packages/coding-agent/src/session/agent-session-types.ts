@@ -425,6 +425,8 @@ export interface AgentSessionConfig {
 	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
+	/** Tool commands the initial base prompt lists, as returned by `buildSystemPrompt`. */
+	toolCommandCatalogNames?: readonly string[];
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */
