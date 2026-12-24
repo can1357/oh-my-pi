@@ -14,6 +14,7 @@ import {
 	type SessionNotification,
 	type Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
+import { ProviderHttpError } from "../../error/classes";
 import type {
 	AntigravityCliCheckpoint,
 	Context,
@@ -1317,7 +1318,9 @@ export function describeToolArguments(
 
 function mapAgyError(error: unknown): Error {
 	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new Error("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.");
+		return new ProviderHttpError("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.", 401, {
+			cause: error,
+		});
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }
