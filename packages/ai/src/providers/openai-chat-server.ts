@@ -27,6 +27,7 @@ import type {
 	ToolResultMessage,
 	TSchema,
 } from "../types";
+import { audioMimeFromFormat } from "../utils/audio-mime";
 import { encryptedReasoningTraces, isEncryptedReasoningTrace } from "../utils/reasoning-source";
 import {
 	type OpenAIChatContentPart,
@@ -242,8 +243,8 @@ function parseUserLikeContent(
 			continue;
 		}
 		if (part.type === "input_audio") {
-			const mimeType = part.input_audio.format === "mp3" ? "audio/mpeg" : "audio/wav";
-			parts.push({ type: "audio", data: part.input_audio.data, mimeType });
+			const { data, format } = part.input_audio;
+			parts.push({ type: "audio", data, mimeType: audioMimeFromFormat(format) });
 			continue;
 		}
 		if (part.type !== "image_url") continue;

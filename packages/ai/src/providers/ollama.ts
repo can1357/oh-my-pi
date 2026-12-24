@@ -33,7 +33,7 @@ import { StreamingReasoning } from "../utils/streaming-reasoning";
 import { generateHealedToolCallId, MarkupHealingScanner, replyCallGrammar } from "../utils/stream-markup-healing";
 import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { transformMessages } from "./transform-messages";
-import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { joinTextWithMediaPlaceholders, partitionVisionContent } from "./vision-guard";
 import { failStream } from "./assistant-stream";
 
 export interface OllamaChatOptions extends StreamOptions {
@@ -189,7 +189,7 @@ function toPlainContent(
 	const { textBlocks, imageBlocks, omittedImages } = partitionVisionContent(content, supportsImages);
 	const text = textBlocks.map(block => block.text).join("\n");
 	return {
-		content: joinTextWithImagePlaceholder(text, omittedImages),
+		content: joinTextWithMediaPlaceholders(text, { omittedImages }),
 		...(imageBlocks.length > 0 ? { images: imageBlocks.map(block => block.data) } : {}),
 	};
 }

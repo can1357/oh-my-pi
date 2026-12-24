@@ -6,6 +6,11 @@
 
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
+### Added
+
+- Audio and video reach Gemini (Generative AI, Vertex and Interactions), OpenRouter and OpenAI-compatible Chat Completions hosts such as Qwen Omni on vLLM, instead of being replaced by placeholders ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+- Extension providers receive the audio and video their models declare, instead of placeholders or previews ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

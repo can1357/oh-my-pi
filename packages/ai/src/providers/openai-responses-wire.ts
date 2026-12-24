@@ -926,6 +926,8 @@ export type ResponseInput = Array<ResponseInputItem>;
 export interface ResponseInputAudio {
 	input_audio: ResponseInputAudio.InputAudio;
 	type: "input_audio";
+	/** Explicit OpenAI prompt-cache breakpoint. */
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" } | null;
 }
 
 export declare namespace ResponseInputAudio {
@@ -1051,12 +1053,22 @@ export interface VideoReadTool {
 	execution: "client" | "server";
 }
 
+/** Video input part (OpenRouter Responses extension). */
+export interface ResponseInputVideo {
+	type: "input_video";
+	/** URL or base64 data URL. */
+	video_url: string;
+	prompt_cache_breakpoint?: { mode: "explicit" };
+}
+
 export type ResponseInputContent =
 	| ResponseInputText
 	| ResponseInputImage
 	| ResponseInputFile
+	| ResponseInputAudio
 	| ResponseInputAudioURL
 	| ResponseInputAudioFile
+	| ResponseInputVideo
 	| ResponseInputVideoReference;
 
 export interface ResponseInputFile {

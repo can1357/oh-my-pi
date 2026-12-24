@@ -180,14 +180,14 @@ describe("agent loop live steering", () => {
 		expect(contexts[1]).toEqual(["<user>start</user>", "first", "heads up"]);
 	});
 
-	it("holds steering that carries a recording for the next request, where the audio budget sees it", async () => {
+	it.each([
+		{ type: "audio" as const, data: "UklGRg==", mimeType: "audio/wav" },
+		{ type: "video_data" as const, data: "TVA0", mimeType: "video/mp4" },
+	])("holds steering that carries $type for the next request, where the media budgets see it", async media => {
 		let claimed = true;
 		const recording: AgentMessage = {
 			role: "user",
-			content: [
-				{ type: "text", text: "hear this" },
-				{ type: "audio", data: "UklGRg==", mimeType: "audio/wav" },
-			],
+			content: [{ type: "text", text: "hear this" }, media],
 			timestamp: Date.now(),
 		};
 		const { contexts } = await runSteered(

@@ -598,6 +598,10 @@ function hasAudioUrl(value: unknown): value is { audio_url: string } {
 	return typeof value === "object" && value !== null && "audio_url" in value && typeof value.audio_url === "string";
 }
 
+function hasVideoUrl(value: unknown): value is { video_url: string } {
+	return typeof value === "object" && value !== null && "video_url" in value && typeof value.video_url === "string";
+}
+
 /** A persisted blob reference and the field that holds it. */
 interface BlobRefSite {
 	ref: string;
@@ -646,6 +650,7 @@ function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobR
 function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string): void {
 	if (key !== "frames" && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
 		sites.push(fieldSite(value, "data", value.data, false));
+		if ("preview" in value) collectBlobRefSites(value.preview, sites, "preview");
 		return;
 	}
 
@@ -665,6 +670,9 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 	}
 	if (hasAudioUrl(value) && isBlobRef(value.audio_url)) {
 		sites.push(fieldSite(holder, "audio_url", value.audio_url, true));
+	}
+	if (hasVideoUrl(value) && isBlobRef(value.video_url)) {
+		sites.push(fieldSite(holder, "video_url", value.video_url, true));
 	}
 
 	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
