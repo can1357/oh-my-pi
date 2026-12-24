@@ -142,6 +142,8 @@ const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
+/** Shortest wait before trying a blocked account at its first window reset; doubles per refusal. */
+const EARLY_RESET_MIN_WAIT_MS = 60_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
@@ -480,6 +482,19 @@ type UsageLimitOutcome = {
 	priorBlockedUntilMs: number | undefined;
 	priorBlockedUntilTimed: boolean | undefined;
 	reportResetAtMs: number | undefined;
+	reportResetElapsed: boolean | undefined;
+	earliestResetAtMs: number | undefined;
+};
+
+/** A wait cut short to the first of several window resets, until the request it probes with is answered. */
+type EarlyResetWait = {
+	provider: string;
+	/** The stored credential the probe is meant to test. */
+	credentialId: number | undefined;
+	triedResetAtMs: number;
+	/** When the wait would have ended had it not been cut short. */
+	fullResetAtMs: number;
+	refusals: number;
 };
 
 /** Request-time provider for the main Agent; not serialized into session history. */
@@ -492,6 +507,7 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	#earlyResetWait: EarlyResetWait | undefined;
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
@@ -1111,6 +1127,8 @@ export class TurnRecovery {
 	async recordUsageLimitOutcome(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
+		// Any other failure answers an early probe too, including ones recovered without the retry policy.
+		if (!AIError.is(id, AIError.Flag.UsageLimit)) this.#earlyResetWait = undefined;
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		if (AIError.isSignedContentRejection(activeModel.api, message)) return false;
@@ -1152,6 +1170,8 @@ export class TurnRecovery {
 						priorBlockedUntilMs: outcome.priorBlockedUntilMs,
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
+						reportResetElapsed: outcome.reportResetElapsed,
+						earliestResetAtMs: outcome.earliestResetAtMs,
 					};
 					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
 					return recordedOutcome;
@@ -1165,6 +1185,8 @@ export class TurnRecovery {
 						priorBlockedUntilMs: undefined,
 						priorBlockedUntilTimed: undefined,
 						reportResetAtMs: undefined,
+						reportResetElapsed: undefined,
+						earliestResetAtMs: undefined,
 					};
 					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
 					return recordedOutcome;
@@ -1202,6 +1224,7 @@ export class TurnRecovery {
 
 	/** Resolve the pending retry promise; the saga is over, and so is its fallback walk. */
 	resolveRetry(): void {
+		this.#earlyResetWait = undefined;
 		this.#refusalWalkTried.clear();
 		this.#fallbackWalkTried.clear();
 		this.#reasoningRefusalRetriedModel = undefined;
@@ -1417,6 +1440,8 @@ export class TurnRecovery {
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
+		// An empty answer consumes an early probe: a later refusal is not the one it was waiting for.
+		this.#earlyResetWait = undefined;
 
 		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
 			this.#acceptTerminalEmptyStopForPrompt = false;
@@ -3291,6 +3316,14 @@ export class TurnRecovery {
 		return true;
 	}
 
+	/** The stored credential that served `message`'s request. */
+	#servingCredentialId(message: AssistantMessage): number | undefined {
+		return (
+			message.credentialId ??
+			this.#host.modelRegistry.authStorage.sessions.sticky?.(message.provider, this.#host.sessionId())?.credentialId
+		);
+	}
+
 	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {
 		// Single call into the provider-aware parser: it merges every supported
 		// form (account resets, retry-after-ms, legacy retry-after /
@@ -3376,6 +3409,18 @@ export class TurnRecovery {
 		// configured chain.
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		// An early attempt probes an account already known to be blocked: its refusal is not a spent retry.
+		// Whatever answers the probe consumes it; only that account's own quota refusal is refunded.
+		const probe = this.#earlyResetWait;
+		this.#earlyResetWait = undefined;
+		const refusedEarly =
+			probe &&
+			AIError.is(id, AIError.Flag.UsageLimit) &&
+			probe.provider === message.provider &&
+			probe.credentialId === this.#servingCredentialId(message)
+				? probe
+				: undefined;
+		if (refusedEarly) this.#retryAttempt--;
 		// Stencil has already tried the upstream chain. Allow one fresh generation, not ten
 		// repeats of a multi-minute wait. Rate limits keep their own reset and rotation policy.
 		const stencilFailure =
@@ -3423,6 +3468,10 @@ export class TurnRecovery {
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
+		// The report can lag behind the reset just tried; the full deadline still stands.
+		if (refusedEarly && recordedUsageLimitOutcome?.reportResetElapsed && refusedEarly.fullResetAtMs > Date.now()) {
+			recordedUsageLimitOutcome = { ...recordedUsageLimitOutcome, reportResetAtMs: refusedEarly.fullResetAtMs };
+		}
 		const limitedModel = this.#host.model();
 		// Created before the reset lookup below so a login that lands during it still ends the wait.
 		const usageResetWait =
@@ -3982,6 +4031,37 @@ export class TurnRecovery {
 				{ terminalTurn: message },
 			);
 			return false;
+		}
+
+		// With several windows exhausted the account can serve again at the first reset. Only this
+		// session's wait shortens; the credential block stays. Not when a sibling unblocks before that
+		// block ends, since selection would hand the early attempt to the sibling.
+		const earliestResetAtMs = recordedUsageLimitOutcome?.earliestResetAtMs;
+		if (
+			retrySettings.waitForUsageReset &&
+			currentModel &&
+			earliestResetAtMs !== undefined &&
+			!switchedCredential &&
+			!switchedModel &&
+			(recordedUsageLimitOutcome?.retryAtMs ?? Infinity) >= (recordedUsageLimitOutcome?.blockedUntilMs ?? 0) &&
+			earliestResetAtMs > (refusedEarly?.triedResetAtMs ?? 0)
+		) {
+			const refusals = refusedEarly ? refusedEarly.refusals + 1 : 0;
+			const earlyWaitMs = Math.max(
+				earliestResetAtMs - Date.now() + SIBLING_UNBLOCK_BUFFER_MS,
+				EARLY_RESET_MIN_WAIT_MS * 2 ** refusals,
+				parsedRetryAfterMs ?? 0,
+			);
+			if (earlyWaitMs < delayMs) {
+				this.#earlyResetWait = {
+					provider: currentModel.provider,
+					credentialId: this.#servingCredentialId(message),
+					triedResetAtMs: earliestResetAtMs,
+					fullResetAtMs: Date.now() + delayMs,
+					refusals,
+				};
+				delayMs = earlyWaitMs;
+			}
 		}
 
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });

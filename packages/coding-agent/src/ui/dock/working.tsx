@@ -43,7 +43,7 @@ export type WorkingVariant =
 			readonly delayMs: number;
 			/** Why the last attempt failed (one line), if known. */
 			readonly reason?: string;
-			/** Epoch ms the account's usage limit resets: the reason ends with a live `resets in …`. */
+			/** Epoch ms the scheduled retry's deadline is: the reason ends with a live `resets in …` counted to it. */
 			readonly resetAt?: number;
 	  }
 	| { readonly kind: "compaction" };
@@ -96,7 +96,7 @@ function oneRow(text: string): string {
 	return end < 0 ? text : text.slice(0, end);
 }
 
-/** A retry's reason at wall time `now`, its usage-limit reset counted down. */
+/** A retry's reason at wall time `now`, the scheduled retry counted down. */
 function retryReason(variant: Extract<WorkingVariant, { kind: "retry" }>, now: number): string | undefined {
 	if (variant.resetAt === undefined) return variant.reason;
 	const reset = `resets in ${formatDuration(Math.max(0, variant.resetAt - now))}`;

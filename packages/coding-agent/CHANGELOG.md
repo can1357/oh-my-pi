@@ -8,6 +8,10 @@
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
+### Fixed
+
+- With `retry.waitForUsageReset` on and several quota windows exhausted, the session now retries at the earliest reported reset instead of waiting for the latest one ([#23762](https://github.com/can1357/oh-my-pi/issues/23762), [#24116](https://github.com/can1357/oh-my-pi/pull/24116) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes

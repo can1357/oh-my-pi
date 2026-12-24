@@ -130,6 +130,27 @@ describe("EventController error banner", () => {
 		expect(workingLabel(spec, now)).toBe(`Retrying · attempt 1 of 3 · ${label}`);
 	});
 
+	it("counts the retry row down to the scheduled retry when the error names an earlier reset", async () => {
+		setSystemTime(new Date("2026-01-05T00:00:00Z"));
+		// The reset is 30s out; the retry is scheduled for 60s.
+		const errorMessage = "Usage limit reached. Your limit will reset at 2026-01-05 08:00:30";
+		const message = errorReply(errorMessage, { provider: "zai", errorId: AIError.create(AIError.Flag.UsageLimit) });
+		const { controller, ctx } = await endedOn(message);
+		await emit(controller, "auto_retry_start", {
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 60_000,
+			errorMessage,
+			errorId: message.errorId,
+		});
+		const showWorking = ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } };
+		const spec = showWorking.mock.calls.at(-1)![1];
+		const later = Date.now() + 45_000;
+		const reason = "Zai account usage limit reached; resets in 15.0s";
+		expect(workingMessage(spec, later, key => key)).toContain(`Retrying (1/3) in 15.0s · ${reason}`);
+		expect(workingLabel(spec, later)).toBe(`Retrying · attempt 1 of 3 · ${reason}`);
+	});
+
 	it("suppresses a recoverable empty-output error while session continuation starts", async () => {
 		const { controller, showPinnedError, setErrorPinned } = await endedOn(emptyOutputError());
 
