@@ -37,18 +37,14 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	if (lost) throw new Error("Session lease daemon connection was lost");
 	if (!daemon) {
 		if (performance.now() < nextProbeAt) return null;
-		try {
-			daemon = await probeDaemon({
-				strict: true,
-				capability: SESSION_LEASES_CAPABILITY,
-				onHandoff: waitMs => Atomics.store(state, 2, waitMs),
-				// Waiting out a restart outlasts the host's synchronous wait, and the successor would
-				// not know this connection's listener anyway.
-				awaitRestart: false,
-			});
-		} finally {
-			Atomics.store(state, 2, 0);
-		}
+		daemon = await probeDaemon({
+			strict: true,
+			capability: SESSION_LEASES_CAPABILITY,
+			onHandoff: waitMs => Atomics.store(state, 2, waitMs),
+			// Waiting out a restart outlasts the host's synchronous wait, and the successor would
+			// not know this connection's listener anyway.
+			awaitRestart: false,
+		});
 		if (!daemon) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
 			nextProbeAt = performance.now() + PROBE_RETRY_MS;
@@ -106,10 +102,15 @@ async function answer(message: LeaseRequest): Promise<LeaseReply> {
 	}
 }
 
-// One request at a time: they share the connection and listener the first of them sets up.
+// One request at a time: they share the connection and listener the first of them sets up, and
+// the host matches replies to requests by order.
 let queue: Promise<void> = Promise.resolve();
-function enqueue(message: LeaseRequest, deliver: (reply: LeaseReply) => void): void {
-	queue = queue.then(async () => deliver(await answer(message)));
+async function serve(message: LeaseRequest, posted: boolean): Promise<void> {
+	Atomics.store(state, 2, 0);
+	replies.postMessage(await answer(message));
+	Atomics.add(state, 0, 1);
+	Atomics.notify(state, 0);
+	if (posted) host.postMessage({ type: "replied" } satisfies LeaseWorkerEvent);
 }
 
 function receive(data: unknown): void {
@@ -123,16 +124,7 @@ function receive(data: unknown): void {
 			else delete process.env[DAEMON_TCP_ENV];
 			return;
 		case "request":
-			enqueue(message, reply => {
-				replies.postMessage(reply);
-				Atomics.add(state, 0, 1);
-				Atomics.notify(state, 0);
-			});
-			return;
-		case "post":
-			enqueue(message.request, reply => {
-				host.postMessage({ type: "posted", id: message.id, reply } satisfies LeaseWorkerEvent);
-			});
+			queue = queue.then(() => serve(message, message.posted));
 			return;
 		case "ack":
 			if (!lost) {

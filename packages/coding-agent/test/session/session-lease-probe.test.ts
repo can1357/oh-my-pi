@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -50,10 +50,11 @@ release?.();`,
 /**
  * A stand-in for a daemon on its way out on this runtime dir's endpoint, until killed: it welcomes
  * clients and refuses every request as restarting, refuses every hello as shutting down, drops
- * the connection on the first request after the hello, or prints "asked" and never answers. It runs
- * in its own process because a synchronous lease claim blocks this thread while it waits.
+ * the connection on the first request after the hello, or holds that request: it prints "asked",
+ * answers once its stdin gets a line, and prints "continued" when the same connection asks again.
+ * It runs in its own process because a synchronous lease claim blocks this thread while it waits.
  */
-async function exitingDaemon(refuse: "request" | "hello" | "drop" | "silent") {
+async function exitingDaemon(refuse: "request" | "hello" | "drop" | "hold") {
 	const welcome: DaemonWelcome = {
 		v: DAEMON_PROTOCOL_VERSION,
 		daemon: { pid: process.pid, build: daemonBuildId(), startedAt: Date.now() },
@@ -66,16 +67,20 @@ async function exitingDaemon(refuse: "request" | "hello" | "drop" | "silent") {
 			`
 import { IpcServer } from ${JSON.stringify(NATIVES)};
 const [endpoint, refuse, welcome] = process.argv.slice(-3);
+let answer;
 await IpcServer.listen(endpoint, { framing: "lines" }, conn => {
 	let welcomed = false;
+	let held = false;
 	conn.start(line => {
 		if (refuse === "hello") {
 			conn.send(JSON.stringify({ error: "Daemon is shutting down" }));
 			conn.end();
 		} else if (welcomed && refuse === "drop") {
 			conn.end();
-		} else if (welcomed && refuse === "silent") {
-			process.stdout.write("asked");
+		} else if (welcomed && refuse === "hold") {
+			process.stdout.write(held ? "continued" : "asked");
+			held = true;
+			answer = () => conn.send(JSON.stringify({ id: JSON.parse(line).id, ok: true, result: "held" }));
 		} else if (welcomed) {
 			conn.send(JSON.stringify({ id: JSON.parse(line).id, ok: false, error: "Daemon is restarting" }));
 		} else {
@@ -85,7 +90,7 @@ await IpcServer.listen(endpoint, { framing: "lines" }, conn => {
 	}, () => {});
 });
 process.stdout.write("ready");
-for await (const _ of console) {}`,
+for await (const _ of console) answer();`,
 			daemonEndpoint(),
 			refuse,
 			JSON.stringify(welcome),
@@ -100,6 +105,18 @@ for await (const _ of console) {}`,
 		throw new Error(`Stand-in daemon did not start: ${await new Response(child.stderr).text()}`);
 	}
 	return child;
+}
+
+/** Runs the offline enrollment timer only by hand, so a test can act while its claims are unanswered. */
+function manualEnrollment() {
+	const setInterval = globalThis.setInterval;
+	let run: (() => void) | undefined;
+	const spy = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, ms?: number) => {
+		if (ms !== 500) return setInterval(callback, ms);
+		run = callback;
+		return setInterval(() => {}, 60_000);
+	}) as typeof setInterval);
+	return { enroll: () => run!(), [Symbol.dispose]: () => spy.mockRestore() };
 }
 
 describe("session lease bridge", () => {
@@ -133,34 +150,85 @@ describe("session lease bridge", () => {
 		30_000,
 	);
 
-	it("keeps the event loop running while a daemon leaves an idle session's enrollment unanswered", async () => {
+	it("keeps the event loop running while a daemon is slow to answer an idle session's enrollment", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		const id = Bun.randomUUIDv7();
 		const lease = tryAcquireSessionLease(id);
 		expect(lease).not.toBeNull();
 		try {
-			const silent = await exitingDaemon("silent");
+			const slow = await exitingDaemon("hold");
+			const output = slow.stdout.getReader();
+			const next = async () => new TextDecoder().decode((await output.read()).value);
 			try {
-				const started = performance.now();
-				const { value } = await silent.stdout.getReader().read();
-				expect(new TextDecoder().decode(value)).toStartWith("asked");
-				// A blocked thread sees this only after the host's synchronous lease timeout (10s).
-				expect(performance.now() - started).toBeLessThan(5_000);
+				expect(await next()).toBe("asked");
+				// A thread blocked on the answer gets here only after giving this connection up.
+				slow.stdin.write("\n");
+				slow.stdin.flush();
+				expect(await next()).toBe("continued");
 			} finally {
-				silent.kill("SIGKILL");
-				await silent.exited;
+				slow.kill("SIGKILL");
+				await slow.exited;
 			}
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			const params = { profile: getSessionsDir(), ids: [id] };
 			await waitFor(
 				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
-				"enrollment with the daemon that answers",
+				"enrollment with the next daemon",
 			);
 			lease!.assertHeld();
 		} finally {
 			lease!.release();
 		}
+	}, 30_000);
+
+	it("gives back an enrollment released on its way before the caller takes the session again", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using timer = manualEnrollment();
+		using dir = TempDir.createSync("omp-lease-retake-");
+		const id = Bun.randomUUIDv7();
+		const release = new FileSessionStorage().claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
+		expect(release).not.toBeNull();
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		const profile = getSessionsDir();
+		timer.enroll();
+		release!();
+		const reservation = tryAcquireSessionLease(id);
+		expect(reservation).not.toBeNull();
+		const { token, owners } = await peer.call<{ token: string; owners: SessionOwnerInfo[] }>(
+			SESSION_LEASES_KIND,
+			"beginMove",
+			{ profile },
+		);
+		await peer.call(SESSION_LEASES_KIND, "endMove", { token });
+		expect(owners).toEqual([]); // The reservation does not carry the released draft's identity.
+		reservation!.release();
+		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] })).toEqual([false]);
+	}, 30_000);
+
+	it("stops a caller's claim when an enrollment on its way is refused", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using timer = manualEnrollment();
+		const id = Bun.randomUUIDv7();
+		const lease = tryAcquireSessionLease(id);
+		expect(lease).not.toBeNull();
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		try {
+			// Another connection claimed the session before this process reached the daemon.
+			expect(
+				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
+			).toBe(true);
+			timer.enroll();
+			expect(() => tryAcquireSessionLease(Bun.randomUUIDv7())).toThrow("Another writer holds");
+			expect(() => lease!.assertHeld()).toThrow("Another writer holds");
+		} finally {
+			lease!.release();
+		}
+		const next = tryAcquireSessionLease(Bun.randomUUIDv7());
+		expect(next).not.toBeNull();
+		next!.release();
 	}, 30_000);
 
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
