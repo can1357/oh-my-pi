@@ -255,6 +255,11 @@ provider "github-copilot" {
 	models "mai-code-2-flash" {
 		supports-sampling-params #false
 	}
+	// Copilot answers `temperature` on this model with `400 Unsupported parameter`
+	// (#24166). Reported live against `mai-code-2`; only this sibling verified.
+	models "mai-code-2" {
+		supports-sampling-params #false
+	}
 	// Copilot bills these models in two tiers: the default tier ends at the
 	// prompt-token threshold below and the long tier is served as the opt-in
 	// `-1m` sibling (synthesized from `billing.token_prices.long_context` or

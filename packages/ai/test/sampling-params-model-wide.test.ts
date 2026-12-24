@@ -75,6 +75,17 @@ describe("sampling params are gated by model, on every provider", () => {
 		expect(payload).not.toHaveProperty("top_p");
 	});
 
+	test("Copilot mai-code-2 side requests omit sampling but keep reasoning effort", async () => {
+		const payload = await captureSimple(bundled("github-copilot", "mai-code-2"), context, {
+			...sampling,
+			disableReasoning: true,
+			maxTokens: 1024,
+		}).then(wire);
+		expect(payload).toMatchObject({ reasoning: { effort: "low" }, max_output_tokens: 1024 });
+		expect(payload).not.toHaveProperty("temperature");
+		expect(payload).not.toHaveProperty("top_p");
+	});
+
 	test("OpenRouter Claude Opus 5.5 omits all sampling overrides", async () => {
 		const payload = await simplePayload(bundled("openrouter", "anthropic/claude-opus-5.5"));
 		expect(payload).not.toHaveProperty("temperature");
