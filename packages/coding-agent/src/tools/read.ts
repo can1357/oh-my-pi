@@ -1898,16 +1898,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				`Audio range ':${selector.raw}' starts past end of '${resolvedDisplayPath}' (${meta.durationSec.toFixed(1)}s).`,
 			);
 		}
-		const kept = await this.session.keepMediaFile?.(absolutePath, "audio");
 		let prepared: PreparedAudioResult;
 		try {
 			prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? absolutePath,
 				meta,
 				mimeType,
 				target,
 				...(selector ? { range: selector } : {}),
+				waveform: false,
 			});
 		} catch (error) {
 			if (error instanceof AudioSizeLimitError) {
@@ -1920,7 +1919,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (error instanceof AudioError) throw new ToolError(error.message);
 			throw error;
 		}
-		const { audio } = prepared;
+		// Only now: a refused recording must not leave a copy behind.
+		const kept = await this.session.keepMediaFile?.(absolutePath, "audio");
+		const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 		const note = prepared.transcoded ? `\n(transcoded to ${audio.mimeType} for ${target.label})` : "";
 		const text = selector
 			? `Audio clip: ${resolvedDisplayPath} (${selector.raw})\n${detailsLine}\nClip payload: ${formatByteSize(Buffer.byteLength(audio.data, "base64"))} (${audio.mimeType})${note}`
