@@ -6,10 +6,15 @@
 pub(super) enum Event {
 	/// Another app or a phone call took the audio: every device stopped.
 	InterruptionBegan,
+	/// iOS stopped every device when it suspended the app. It can only say so
+	/// once the app runs again, before or after the app becomes active.
+	AppWasSuspended,
 	/// The interruption is over. iOS does not promise to send this.
 	InterruptionEnded,
 	/// The app came to the front.
 	AppBecameActive,
+	/// The app is leaving the front, as it does before it is suspended.
+	AppResignedActive,
 	/// The media services restarted: the open devices never work again.
 	MediaServicesReset,
 }
@@ -23,9 +28,29 @@ pub(super) enum Restart {
 	Failed,
 }
 
+/// `AVAudioSessionErrorCodeCannotInterruptOthers`.
+const CANNOT_INTERRUPT_OTHERS: isize = u32::from_be_bytes(*b"!int") as isize;
+/// `AVAudioSessionErrorCodeInsufficientPriority`: a phone call has the audio.
+const INSUFFICIENT_PRIORITY: isize = u32::from_be_bytes(*b"!pri") as isize;
+/// `AVAudioSessionErrorCodeSiriIsRecording`.
+const SIRI_IS_RECORDING: isize = u32::from_be_bytes(*b"siri") as isize;
+
+impl Restart {
+	/// What it means that the session refused to activate with error `code`.
+	pub(super) const fn refused(code: isize) -> Self {
+		match code {
+			CANNOT_INTERRUPT_OTHERS | INSUFFICIENT_PRIORITY | SIRI_IS_RECORDING => Self::Busy,
+			_ => Self::Failed,
+		}
+	}
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Recovery {
 	interrupted: bool,
+	/// The app is at the front. Unknown, thus false, until the first event:
+	/// an app that gets suspended has left the front before.
+	active:      bool,
 }
 
 impl Recovery {
@@ -36,20 +61,36 @@ impl Recovery {
 		match event {
 			Event::InterruptionBegan => {
 				self.interrupted = true;
+				return true;
+			},
+			Event::AppWasSuspended => {
+				self.interrupted = true;
+				// Not at the front yet, the app will still become active. If it
+				// already did, no other event has to follow.
+				if !self.active {
+					return true;
+				}
+			},
+			Event::AppResignedActive => {
+				self.active = false;
+				return true;
+			},
+			Event::MediaServicesReset => return false,
+			Event::AppBecameActive => self.active = true,
+			Event::InterruptionEnded => {},
+		}
+		if !self.interrupted {
+			return true;
+		}
+		match restart() {
+			Restart::Running => {
+				self.interrupted = false;
 				true
 			},
-			Event::MediaServicesReset => false,
-			Event::InterruptionEnded | Event::AppBecameActive if !self.interrupted => true,
-			Event::InterruptionEnded | Event::AppBecameActive => match restart() {
-				Restart::Running => {
-					self.interrupted = false;
-					true
-				},
-				// Opening the app during a phone call must not end a live call:
-				// stay interrupted and try again on the next event.
-				Restart::Busy => event == Event::AppBecameActive,
-				Restart::Failed => false,
-			},
+			// Opening the app during a phone call must not end a live call:
+			// stay interrupted and try again on the next event.
+			Restart::Busy => event != Event::InterruptionEnded,
+			Restart::Failed => false,
 		}
 	}
 }
@@ -85,6 +126,28 @@ mod tests {
 		}
 		let twice = [InterruptionBegan, AppBecameActive, InterruptionBegan, InterruptionEnded];
 		assert_eq!(follow(&twice, Restart::Running), (2, true));
+	}
+
+	#[test]
+	fn a_suspended_app_restarts_the_devices_once_at_the_front() {
+		for returns in [[AppBecameActive, AppWasSuspended], [AppWasSuspended, AppBecameActive]] {
+			// The app was at the front before too, so that is no sign of a return.
+			let events = [AppBecameActive, AppResignedActive, returns[0], returns[1]];
+			assert_eq!(follow(&events, Restart::Running), (1, true), "{events:?}");
+			assert_eq!(follow(&events, Restart::Failed), (1, false), "{events:?}");
+		}
+		let still_behind = [AppBecameActive, AppResignedActive, AppWasSuspended];
+		assert_eq!(follow(&still_behind, Restart::Failed), (0, true));
+	}
+
+	#[test]
+	fn only_audio_of_higher_priority_is_worth_waiting_for() {
+		// The values in Apple's AudioSessionTypes.h: '!int', '!pri' and 'siri'.
+		for code in [560_557_684, 561_017_449, 1_936_290_409] {
+			assert_eq!(Restart::refused(code), Restart::Busy, "{code}");
+		}
+		// '!pla': the app may not play at all.
+		assert_eq!(Restart::refused(561_015_905), Restart::Failed);
 	}
 
 	#[test]
