@@ -1844,6 +1844,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				meta,
 				mimeType,
 				range,
+				model: activeModel,
 			});
 			const clip = range ? `\nClip: ${range.start}s to ${range.end}s` : "";
 			const note = `${clip}${prepared.transcoded ? "\n(converted to MP3)" : ""}`;

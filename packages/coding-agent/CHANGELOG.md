@@ -16,6 +16,12 @@
 - A custom model's `input` list in `models.yml` now wins over the catalog's modalities for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 - Attaching audio or video without ffprobe installed now shows how to install it ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 
+### Fixed
+
+- Gemini can read recordings longer than 20 minutes, also when pasted or `@`-mentioned; that limit now applies only to OpenAI models
+- Gemini on a Google AI Ultra login gets M4A, Ogg and WebM audio as it is, also without ffmpeg installed, where it was converted to MP3 or left out
+- Raw `.aac` files and MP3s without a length header no longer get a wrong length, which could hide the end of a recording from `path:start-end` and send GPT-6.3 Astra more audio than it takes
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
