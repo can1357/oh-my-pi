@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp gc --stale` now finds partial model downloads left behind when omp was killed mid-download, and removes them with `--apply` once they are a week old and the process that wrote them is gone.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

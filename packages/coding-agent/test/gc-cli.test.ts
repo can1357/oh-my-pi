@@ -24,6 +24,7 @@ import {
 	getHistoryDbPath,
 	getSessionsDir,
 	getTerminalSessionsDir,
+	getTinyModelsCacheDir,
 	hashPath,
 	setAgentDir,
 	setProjectDir,
@@ -1406,6 +1407,84 @@ describe("runGcCommand stale state", () => {
 
 		await writeConfig(root, { ...DISABLED_CONFIG, stale: true });
 		expect((await gc()).stale?.wouldDelete).toBe(0);
+	});
+
+	describe("abandoned model downloads", () => {
+		/** Above the Linux and macOS pid limits, so never a running process. */
+		const DEAD_PID = 99_999_999;
+		const modelDir = () => path.join(getTinyModelsCacheDir(root), "onnx-community", "model", "onnx");
+		const partial = (pid: number, ageDays: number, random = "1p2glhq") =>
+			writeAged(modelDir(), `model_q4.onnx.tmp.${pid}.${random}`, "partial", ageDays);
+
+		test("reports old downloads of dead processes and deletes them only with --apply", async () => {
+			const abandoned = [await partial(DEAD_PID, 8), await partial(DEAD_PID, 90, "z")];
+
+			const dryRun = await gc({ stale: true });
+			expect(dryRun.stale).toMatchObject({ abandonedDownloads: 2, wouldDelete: 2, deleted: 0, bytes: 14 });
+			for (const file of abandoned) expect(await exists(file)).toBe(true);
+
+			const applied = await gc({ stale: true, apply: true });
+			expect(applied.stale).toMatchObject({ abandonedDownloads: 2, deleted: 2, bytes: 14, errors: [] });
+			for (const file of abandoned) expect(await exists(file)).toBe(false);
+		});
+
+		test("keeps downloads that are recent or whose writer may be running, whatever the retention flags", async () => {
+			const unprobeablePid = DEAD_PID - 1;
+			const kill = process.kill.bind(process);
+			spyOn(process, "kill").mockImplementation((pid, signal) => {
+				if (pid === unprobeablePid) throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+				return kill(pid, signal);
+			});
+			// The recent one may belong to a live writer on another host sharing the cache.
+			const kept = [await partial(DEAD_PID, 6), await partial(process.pid, 90), await partial(unprobeablePid, 90)];
+
+			const result = await gc({ stale: true, staleRetainNewest: 0, staleRetainDays: 0, apply: true });
+
+			expect(result.stale).toMatchObject({ abandonedDownloads: 0, deleted: 0, errors: [] });
+			for (const file of kept) expect(await exists(file)).toBe(true);
+		});
+
+		test("keeps completed models, other temp schemes, and files reached through symlinks", async () => {
+			const names = [
+				"model_q4.onnx",
+				"model_q4.onnx.part",
+				"model_q4.onnx.tmp",
+				`model_q4.onnx.tmp.${DEAD_PID}`,
+				`model_q4.onnx.${DEAD_PID}.1p2glhq.tmp`,
+				"model_q4.onnx.tmp.abc.1p2glhq",
+				`model_q4.onnx.tmp.${DEAD_PID}.1P2GLHQ`,
+				`model_q4.onnx.tmp.${DEAD_PID}.1p2glhq0`,
+				`model_q4.onnx.tmp.${DEAD_PID}.1p2glhq.bak`,
+			];
+			const kept = await Promise.all(names.map(name => writeAged(modelDir(), name, "keep", 90)));
+			const outside = path.join(root, "outside");
+			kept.push(await writeAged(outside, `model_q4.onnx.tmp.${DEAD_PID}.1p2glhq`, "keep", 90));
+			await fs.symlink(outside, path.join(modelDir(), "linked"), "junction");
+
+			const result = await gc({ stale: true, apply: true });
+
+			expect(result.stale).toMatchObject({ abandonedDownloads: 0, deleted: 0, errors: [] });
+			for (const file of kept) expect(await exists(file)).toBe(true);
+		});
+
+		// Root reads any directory, and Windows ignores POSIX modes.
+		test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+			"an unreadable model cache is reported and the other stale state is still pruned",
+			async () => {
+				const marker = await writeAged(getCustomSessionFilesDir(root), "gone", path.join(root, "gone.jsonl"), 2);
+				const abandoned = await partial(DEAD_PID, 90);
+				await fs.chmod(modelDir(), 0o000);
+				try {
+					const result = await gc({ stale: true, apply: true });
+					expect(result.stale).toMatchObject({ danglingMarkers: 1, abandonedDownloads: 0, deleted: 1 });
+					expect(result.stale?.errors).toHaveLength(1);
+				} finally {
+					await fs.chmod(modelDir(), 0o755);
+				}
+				expect(await exists(marker)).toBe(false);
+				expect(await exists(abandoned)).toBe(true);
+			},
+		);
 	});
 });
 
