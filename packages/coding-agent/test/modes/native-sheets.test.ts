@@ -5,7 +5,16 @@ import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibi
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SpotlightDetails, SpotlightOriginal } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
-import { createRoot, effect, type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import {
+	createRoot,
+	effect,
+	type JSXNode,
+	type KeyEvent,
+	nativeRendering,
+	signal,
+	type TextEdit,
+} from "@oh-my-pi/pi-tui";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createDashboardController } from "../../src/autoresearch/dashboard";
@@ -88,8 +97,8 @@ describe("sheets Tern draws", () => {
 		};
 	}
 
-	async function openCustom(factory: ExtensionCustomFactory<void>, fullscreen = false) {
-		const shown = harness.mode.showHookCustom<void>(factory, { overlay: true, fullscreen });
+	async function openCustom(factory: ExtensionCustomFactory<void>, fullscreen = false, overlay = true) {
+		const shown = harness.mode.showHookCustom<void>(factory, { overlay, fullscreen });
 		await Promise.resolve();
 		await Promise.resolve();
 		return { shown };
@@ -411,6 +420,47 @@ describe("sheets Tern draws", () => {
 		finish?.();
 		await shown;
 		closed();
+	});
+
+	it.each([
+		["a sheet", true],
+		["a view in the composer's place", false],
+	])("lets clicking a nested extension search field take focus from the shortcuts of %s", async (_where, overlay) => {
+		await using ui = await nativeShell(mode.shell);
+		const query = signal("");
+		const shortcut = vi.fn();
+		await openCustom(
+			() =>
+				jsx("col", {
+					onKey: (key: KeyEvent) => {
+						if (key.text !== "A" || mode.shell.focused()?.kind === "input") return false;
+						shortcut();
+						return true;
+					},
+					children: jsx("row", {
+						children: jsx("input", {
+							key: "search",
+							text: query,
+							onEdit: ({ from, to, text }: TextEdit) =>
+								query.update(value => value.slice(0, from) + text + value.slice(to)),
+						}),
+					}),
+				}),
+			false,
+			overlay,
+		);
+
+		const field = ui.node("input", "search");
+		const initialFocus = ui.surface().focus;
+		ui.type("A");
+		// Tern only emits a focus event on a pointer click if its focused node changes.
+		if (initialFocus !== field.id) ui.send({ ev: "focus", sf: ui.sf, id: field.id });
+		ui.type("ADR-0001");
+
+		expect(ui.node("input", "search").p.text).toBe("ADR-0001");
+		expect(shortcut).toHaveBeenCalledTimes(1);
+		expect(initialFocus).toBeNull();
+		expect(ui.surface().focus).toBe(field.id);
 	});
 
 	it("opens a fullscreen extension overlay as a page of its own", async () => {
