@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The Stencil provider policy carries the Codex-only live-voice ids its public GPT-Live API rejects, so the transport validates against catalog data instead of a hardcoded roster ([#24063](https://github.com/can1357/oh-my-pi/pull/24063) by [@koeria](https://github.com/koeria)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Added

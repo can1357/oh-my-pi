@@ -36,12 +36,28 @@ function receiveAll(adapter: PublicLiveAdapter, events: object[]): LiveServerEve
 }
 
 describe("Stencil GPT-Live voice validation", () => {
-	test("allows documented voices and rejects unsupported Codex-only voices clearly", () => {
-		expect(validateStencilLiveVoice("marin")).toBe("marin");
+	test("rejects known Codex-only ids, lets documented API voices through with the canonical spelling", () => {
+		expect(() => validateStencilLiveVoice("breeze")).toThrow("is a Codex picker id, not a public GPT-Live API voice");
 		expect(validateStencilLiveVoice(undefined)).toBeUndefined();
-		expect(() => validateStencilLiveVoice("breeze")).toThrow(
-			'Live voice "breeze" is not supported by Stencil GPT-Live. Supported voices:',
-		);
+		expect(validateStencilLiveVoice("MARIN")).toBe("marin");
+		// A documented API voice the catalog does not enumerate is not rejected.
+		expect(validateStencilLiveVoice("vesper")).toBe("vesper");
+	});
+
+	test("connect() with a Codex-only id rejects up front and records no upgrade", async () => {
+		const cloud = stencilCloud(() => {});
+		const transport = new LiveTransport({
+			authStorage: {} as AuthStorage,
+			provider: "stencil",
+			sessionId: "s1",
+			instructions: "Be brief.",
+			voice: "breeze",
+			sdpOffer: "v=0 offer",
+			callbacks: { onEvent: () => {}, onLevels: () => {} },
+		});
+		await expect(transport.connect()).rejects.toThrow("is a Codex picker id, not a public GPT-Live API voice");
+		expect(cloud.upgrades).toHaveLength(0);
+		cloud.server.stop(true);
 	});
 });
 

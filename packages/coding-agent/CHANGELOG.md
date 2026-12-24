@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Setting `live.voice` to a Codex picker id on Stencil Cloud (such as `breeze`) is now rejected before the call opens instead of failing with `upstream_unavailable`, while documented GPT-Live API voices — including `vesper` — pass through with their canonical spelling ([#24023](https://github.com/can1357/oh-my-pi/issues/24023), [#24063](https://github.com/can1357/oh-my-pi/pull/24063) by [@koeria](https://github.com/koeria)).
+
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
