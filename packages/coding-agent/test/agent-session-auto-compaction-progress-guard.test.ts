@@ -697,6 +697,11 @@ describe("AgentSession auto-compaction progress guard", () => {
 		{ order: "shake and a summary", methods: ["shake", "soft"] as const, compacts: true, message: "only" },
 	])("recovers with $order when a paste in the $message message overflows the window", async testCase => {
 		const { methods, compacts, message } = testCase;
+		if (message === "only") {
+			await session.dispose();
+			sessionManager = SessionManager.inMemory();
+			session = createTestSession(sessionManager);
+		}
 		cfgCompactionMethodOrder.set(session.settings, [...methods]);
 		cfgContextPromotionEnabled.set(session.settings, false);
 		compactHookEnabled = compacts;
