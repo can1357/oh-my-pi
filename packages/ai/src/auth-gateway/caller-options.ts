@@ -18,6 +18,7 @@ const OPTION_TIERS = {
 	topP: "client",
 	topK: "client",
 	minP: "client",
+	doses: "client",
 	presencePenalty: "client",
 	frequencyPenalty: "client",
 	repetitionPenalty: "client",
