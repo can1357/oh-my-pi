@@ -15,7 +15,10 @@ use objc2::{
 use objc2_foundation::{NSError, NSNotification, NSNotificationCenter, NSNumber, NSString};
 use parking_lot::Mutex;
 
-use super::{AudioOutputUnitStart, Callback, DeviceConfig, Stream, VoiceResult};
+use super::{
+	super::recovery::{Event, Recovery, Restart},
+	AudioOutputUnitStart, Callback, DeviceConfig, Stream, VoiceResult,
+};
 
 #[link(name = "AVFAudio", kind = "framework")]
 unsafe extern "C" {
@@ -23,12 +26,23 @@ unsafe extern "C" {
 	static AVAudioSessionModeVoiceChat: &'static NSString;
 	static AVAudioSessionInterruptionNotification: &'static NSString;
 	static AVAudioSessionInterruptionTypeKey: &'static NSString;
+	static AVAudioSessionMediaServicesWereResetNotification: &'static NSString;
+}
+
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+	static UIApplicationDidBecomeActiveNotification: &'static NSString;
 }
 
 const ALLOW_BLUETOOTH_HFP: usize = 0x4;
 const DEFAULT_TO_SPEAKER: usize = 0x8;
 const NOTIFY_OTHERS_ON_DEACTIVATION: usize = 1;
 const INTERRUPTION_ENDED: usize = 0;
+const INTERRUPTION_BEGAN: usize = 1;
+/// `AVAudioSessionErrorCodeCannotInterruptOthers`.
+const CANNOT_INTERRUPT_OTHERS: isize = u32::from_be_bytes(*b"!int") as isize;
+/// `AVAudioSessionErrorCodeInsufficientPriority`: a phone call has the audio.
+const INSUFFICIENT_PRIORITY: isize = u32::from_be_bytes(*b"!pri") as isize;
 const PERMISSION_GRANTED: usize = u32::from_be_bytes(*b"grnt") as usize;
 const PERMISSION_UNDETERMINED: usize = u32::from_be_bytes(*b"undt") as usize;
 
@@ -106,19 +120,27 @@ impl Previous {
 	}
 }
 
+type Observer = Retained<ProtocolObject<dyn NSObjectProtocol>>;
+
+/// The app's shared `AVAudioSession` while any device is open. This crate sets
+/// it up for a call, then deactivates it and restores the category, mode,
+/// options and buffer duration it found. Whether the session was active before
+/// is not restored: see the notes for host apps in [`crate::device`].
 struct Active {
-	previous: Previous,
-	observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
-	streams:  Vec<Stream>,
+	previous:  Previous,
+	observers: [Observer; 3],
+	recovery:  Recovery,
+	streams:   Vec<Stream>,
 }
 
 #[allow(
 	clippy::non_send_fields_in_send_ty,
-	reason = "AVAudioSession strings are immutable and the observer token is opaque to the backend"
+	reason = "AVAudioSession strings are immutable and the observer tokens are opaque to the \
+	          backend"
 )]
 // SAFETY: The streams are Send, and the session lock serializes their control
-// through disposal. The saved immutable strings and notification registration
-// can be released on any thread; the token is only used to remove the observer.
+// through disposal. The saved immutable strings and notification registrations
+// can be released on any thread; the tokens are only used to remove observers.
 unsafe impl Send for Active {}
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -147,69 +169,88 @@ impl Active {
 			previous.restore(session);
 			return Err(format!("iOS audio activation: {}", error.localizedDescription()));
 		}
-		let block = RcBlock::new(|note: NonNull<NSNotification>| {
-			// SAFETY: The center provides a live notification for the block.
-			interrupted(unsafe { note.as_ref() });
-		});
-		// SAFETY: Observe this session only. The block captures nothing and
-		// can run on the posting thread; the center copies it.
-		let observer = unsafe {
-			NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-				Some(AVAudioSessionInterruptionNotification),
-				Some(session),
-				None,
-				&block,
-			)
+		// SAFETY: The three names are immutable framework constants.
+		let observers = unsafe {
+			[
+				observe(AVAudioSessionInterruptionNotification, Some(session), interruption),
+				observe(AVAudioSessionMediaServicesWereResetNotification, None, |_| {
+					Some(Event::MediaServicesReset)
+				}),
+				observe(UIApplicationDidBecomeActiveNotification, None, |_| {
+					Some(Event::AppBecameActive)
+				}),
+			]
 		};
-		Ok(Self { previous, observer, streams: Vec::new() })
+		Ok(Self { previous, observers, recovery: Recovery::default(), streams: Vec::new() })
 	}
 }
 
 impl Drop for Active {
 	fn drop(&mut self) {
 		let session = shared();
-		// SAFETY: The token came from this center. Deactivate after all our
-		// units have stopped, notifying apps that can resume playback.
+		let center = NSNotificationCenter::defaultCenter();
+		for observer in &self.observers {
+			// SAFETY: The token came from this center.
+			unsafe { center.removeObserver((**observer).as_ref()) };
+		}
+		// SAFETY: Deactivate after all our units have stopped, notifying apps
+		// that can resume playback.
 		let _: SessionResult = unsafe {
-			NSNotificationCenter::defaultCenter().removeObserver((*self.observer).as_ref());
 			msg_send![&*session, setActive: false, withOptions: NOTIFY_OTHERS_ON_DEACTIVATION, error: _]
 		};
 		self.previous.restore(&session);
 	}
 }
 
-fn interrupted(note: &NSNotification) {
-	let Some(info) = note.userInfo() else { return };
-	// SAFETY: The key is an immutable NSString constant.
-	let kind = info.objectForKey(unsafe { AVAudioSessionInterruptionTypeKey });
-	let ended = kind.is_some_and(|kind| {
-		kind
-			.downcast_ref::<NSNumber>()
-			.is_some_and(|kind| kind.unsignedIntegerValue() == INTERRUPTION_ENDED)
+/// Pass the event that `read` finds in each notification called `name` on.
+fn observe(
+	name: &NSString,
+	object: Option<&AnyObject>,
+	read: fn(&NSNotification) -> Option<Event>,
+) -> Observer {
+	let block = RcBlock::new(move |note: NonNull<NSNotification>| {
+		// SAFETY: The center provides a live notification for the block.
+		if let Some(event) = read(unsafe { note.as_ref() }) {
+			handle(event);
+		}
 	});
-	// A two-way call resumes even without the ShouldResume option, which is a
-	// hint for media players.
-	if ended {
-		resume();
+	// SAFETY: The block captures only a function pointer and can run on the
+	// posting thread; the center copies it.
+	unsafe {
+		NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+			Some(name),
+			object,
+			None,
+			&block,
+		)
 	}
 }
 
-/// Restart every unit, or dispose them all if any cannot restart. Dropping
-/// their callbacks tells the engine that its devices are gone; a call must
-/// not stay open with only one direction or none.
-fn resume() {
+/// The `ShouldResume` option is a hint for media players: a two-way call
+/// resumes without it.
+fn interruption(note: &NSNotification) -> Option<Event> {
+	// SAFETY: The key is an immutable NSString constant.
+	let kind = note
+		.userInfo()?
+		.objectForKey(unsafe { AVAudioSessionInterruptionTypeKey })?;
+	match kind.downcast_ref::<NSNumber>()?.unsignedIntegerValue() {
+		INTERRUPTION_BEGAN => Some(Event::InterruptionBegan),
+		INTERRUPTION_ENDED => Some(Event::InterruptionEnded),
+		_ => None,
+	}
+}
+
+/// Restart every unit, or dispose them all if they are lost. Dropping their
+/// callbacks tells the engine that its devices are gone; a call must not stay
+/// open with only one direction or none.
+fn handle(event: Event) {
 	let mut state = ACTIVE.lock();
 	let Some(active) = &mut *state else { return };
-	let resumed = activate(&shared()).is_ok()
-		&& active.streams.iter().all(|stream| {
-			// SAFETY: Only initialized units are registered. Stop and disposal
-			// take the same lock, so they cannot race the restart.
-			unsafe { AudioOutputUnitStart(stream.unit) == 0 }
-		});
-	if resumed {
+	let streams = &active.streams;
+	if active.recovery.handle(event, || restart(streams)) {
 		return;
 	}
-	let contexts: Vec<_> = active
+	let callbacks: Vec<_> = active
 		.streams
 		.drain(..)
 		.map(|stream| stream.stop().1)
@@ -217,7 +258,26 @@ fn resume() {
 	*state = None;
 	// As in `stop`, drop the callbacks outside the control lock.
 	drop(state);
-	drop(contexts);
+	drop(callbacks);
+}
+
+fn restart(streams: &[Stream]) -> Restart {
+	if let Err(error) = activate(&shared()) {
+		return match error.code() {
+			CANNOT_INTERRUPT_OTHERS | INSUFFICIENT_PRIORITY => Restart::Busy,
+			_ => Restart::Failed,
+		};
+	}
+	let running = streams.iter().all(|stream| {
+		// SAFETY: Only initialized units are registered. Stop and disposal
+		// take the same lock, so they cannot race the restart.
+		unsafe { AudioOutputUnitStart(stream.unit) == 0 }
+	});
+	if running {
+		Restart::Running
+	} else {
+		Restart::Failed
+	}
 }
 
 /// Open a unit the session owns and return the flag that stops it.
@@ -295,15 +355,15 @@ mod tests {
 		active.streams.iter().map(|stream| stream.unit).collect()
 	}
 
-	/// Post the end of an interruption without the `ShouldResume` option.
-	fn end_interruption() {
+	/// Post an interruption notification without the `ShouldResume` option.
+	fn post_interruption(kind: usize) {
 		// SAFETY: The key is an NSString constant and the value an NSNumber, as
 		// in the notification AVAudioSession posts.
 		unsafe {
-			let ended = NSNumber::new_usize(INTERRUPTION_ENDED);
+			let kind = NSNumber::new_usize(kind);
 			let info: Retained<NSDictionary> = msg_send![
 				class!(NSDictionary),
-				dictionaryWithObject: &*ended,
+				dictionaryWithObject: &*kind,
 				forKey: AVAudioSessionInterruptionTypeKey,
 			];
 			NSNotificationCenter::defaultCenter().postNotificationName_object_userInfo(
@@ -314,8 +374,16 @@ mod tests {
 		}
 	}
 
+	fn post(name: &NSString) {
+		// SAFETY: Neither notification carries user info that we read.
+		unsafe {
+			NSNotificationCenter::defaultCenter()
+				.postNotificationName_object_userInfo(name, None, None);
+		}
+	}
+
 	#[test]
-	fn audio_resumes_after_an_interruption_without_the_resume_hint() {
+	fn audio_resumes_when_an_interruption_ends_or_the_app_becomes_active() {
 		let _exclusive = EXCLUSIVE.lock();
 		let (tx, rx) = mpsc::channel();
 		let mut speaker = Device::start_playback(
@@ -327,15 +395,34 @@ mod tests {
 			}),
 		)
 		.expect("the speaker opens");
-		for unit in units() {
-			// SAFETY: The speaker keeps its unit alive. Interruptions stop it.
-			assert_eq!(unsafe { AudioOutputUnitStop(unit) }, 0);
+		for end_reported in [true, false] {
+			for unit in units() {
+				// SAFETY: The speaker keeps its unit alive. Interruptions stop it.
+				assert_eq!(unsafe { AudioOutputUnitStop(unit) }, 0);
+			}
+			while rx.try_recv().is_ok() {}
+			post_interruption(INTERRUPTION_BEGAN);
+			if end_reported {
+				post_interruption(INTERRUPTION_ENDED);
+			} else {
+				// SAFETY: The name is an immutable NSString constant.
+				post(unsafe { UIApplicationDidBecomeActiveNotification });
+			}
+			rx.recv_timeout(Duration::from_secs(5))
+				.expect("the speaker plays again");
 		}
-		while rx.try_recv().is_ok() {}
-		end_interruption();
-		rx.recv_timeout(Duration::from_secs(5))
-			.expect("the speaker plays again");
 		speaker.stop().expect("the speaker stops");
+	}
+
+	#[test]
+	fn a_media_services_reset_reports_that_the_speaker_stopped() {
+		let _exclusive = EXCLUSIVE.lock();
+		let mut speaker = PlaybackStream::start(48_000, 0).expect("the speaker opens");
+		let writer = speaker.writer().expect("the speaker is open");
+		// SAFETY: The name is an immutable NSString constant.
+		post(unsafe { AVAudioSessionMediaServicesWereResetNotification });
+		assert_eq!(writer.write(&[0.0]), Err("Native audio playback is closed".to_owned()));
+		assert_eq!(speaker.stop(), Ok(()), "stopping a lost speaker is not an error");
 	}
 
 	#[test]
@@ -351,7 +438,8 @@ mod tests {
 				assert_eq!(AudioUnitUninitialize(unit), 0);
 			}
 		}
-		end_interruption();
+		post_interruption(INTERRUPTION_BEGAN);
+		post_interruption(INTERRUPTION_ENDED);
 		assert_eq!(writer.write(&[0.0]), Err("Native audio playback is closed".to_owned()));
 		assert_eq!(speaker.stop(), Ok(()), "stopping a lost speaker is not an error");
 	}

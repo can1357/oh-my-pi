@@ -41,6 +41,22 @@
 //!   post-return guarantee applies only to external callers. The engine never
 //!   stops from callbacks; the carve-out exists for contract soundness, not for
 //!   use. Dropping a device stops it.
+//!
+//! # Host apps on iOS
+//! `AVAudioSession` is shared by the whole app, and this crate sets it while a
+//! device is open:
+//! - Opening the first device sets the category to `playAndRecord`, the mode to
+//!   `voiceChat`, the speaker as the default route with Bluetooth headsets
+//!   allowed, and the preferred buffer duration. It then activates the session.
+//! - Closing the last device, or failing to open the first, deactivates the
+//!   session and restores those four settings as they were before.
+//! - Whether the session was already active is not remembered. A host app with
+//!   audio of its own has to activate the session again after a call.
+//! - A host app should not change or deactivate the session while a device is
+//!   open. Changes it makes to those settings are overwritten afterwards.
+//! - After an interruption the devices restart when iOS reports its end or the
+//!   app becomes active. If they cannot, or if the media services were reset,
+//!   they are closed and the call reports the failure.
 
 #[cfg(target_os = "macos")]
 mod coreaudio;
@@ -51,6 +67,8 @@ use coreaudio as imp;
 mod ios;
 #[cfg(target_os = "ios")]
 use ios as imp;
+#[cfg(any(target_os = "ios", test))]
+mod recovery;
 
 #[cfg(target_os = "windows")]
 mod wasapi;
