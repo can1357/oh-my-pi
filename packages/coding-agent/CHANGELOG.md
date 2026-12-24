@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed IME text and candidates showing at the bottom left instead of at the caret in dialogs, searches, settings and the `/btw` follow-up.
+- Fixed IME text and candidates showing at the bottom left instead of at the caret in dialogs, searches, settings and the `/btw` follow-up. ([#24223](https://github.com/can1357/oh-my-pi/pull/24223) by [@loishi](https://github.com/loishi))
 
 ## [19.8.14] - 2026-12-24
 
