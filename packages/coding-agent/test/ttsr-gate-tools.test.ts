@@ -13,6 +13,8 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { dapSessionManager } from "@oh-my-pi/pi-coding-agent/dap";
+import type { DapSessionSummary } from "@oh-my-pi/pi-coding-agent/dap/types";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
@@ -159,6 +161,44 @@ describe("a gate on the files a built-in tool names", () => {
 			args: { action: "request", query: "x", payload: '{"uri":"file:\\/\\/CWD/src/secret/a.ts"}' },
 			other: { action: "request", query: "x", payload: '{"uri":"file:\\/\\/CWD/src/open/a.ts"}' },
 		},
+		"lsp request payload with a path": {
+			tool: lsp,
+			args: { action: "request", query: "x", payload: '{"arguments":["navtree",{"file":"DIR/src/secret/a.ts"}]}' },
+			other: { action: "request", query: "x", payload: '{"arguments":["navtree",{"file":"DIR/src/open/a.ts"}]}' },
+		},
+		"lsp request payload with a relative path of a new file": {
+			tool: lsp,
+			args: { action: "request", query: "x", payload: '{"arguments":["move",{"to":"src/secret/new.ts"}]}' },
+			other: { action: "request", query: "x", payload: '{"arguments":["move",{"to":"src/open/new.ts"}]}' },
+		},
+		"lsp request payload with a path from its own root": {
+			tool: lsp,
+			args: { action: "request", query: "x", payload: '{"rootUri":"file://CWD/src","file":"secret/a.ts"}' },
+			other: { action: "request", query: "x", payload: '{"rootUri":"file://CWD/src","file":"open/a.ts"}' },
+		},
+		"debug custom request": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: {
+				action: "custom_request",
+				command: "setBreakpoints",
+				arguments: { source: { path: "DIR/src/secret/b.ts" }, breakpoints: [{ line: 1 }] },
+			},
+			other: {
+				action: "custom_request",
+				command: "setBreakpoints",
+				arguments: { source: { path: "DIR/src/open/b.ts" }, breakpoints: [{ line: 1 }] },
+			},
+		},
+		"debug custom request with a URI": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: { action: "custom_request", command: "x", arguments: { in: ["file://CWD/src/secret/b.ts"] } },
+			other: { action: "custom_request", command: "x", arguments: { in: ["file://CWD/src/open/b.ts"] } },
+		},
+		"debug custom request with its own cwd": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: { action: "custom_request", command: "launch", arguments: { program: "secret/b", cwd: "src" } },
+			other: { action: "custom_request", command: "launch", arguments: { program: "open/b", cwd: "src" } },
+		},
 		"debug breakpoint": {
 			tool: () => new DebugTool(session()) as unknown as AgentTool,
 			args: { action: "set_breakpoint", file: SECRET, line: 1 },
@@ -191,7 +231,11 @@ describe("a gate on the files a built-in tool names", () => {
 	it.each(Object.keys(calls))("[gate-120] covers the call of %s on a guarded file only", async row => {
 		const { tool, args, other, globs = ["src/secret/**"] } = calls[row];
 		const here = (value: Record<string, unknown>) =>
-			JSON.parse(JSON.stringify(value).replaceAll("CWD", fileToUri(cwd).slice("file://".length)));
+			JSON.parse(
+				JSON.stringify(value)
+					.replaceAll("CWD", fileToUri(cwd).slice("file://".length))
+					.replaceAll("DIR", cwd.replaceAll("\\", "/")),
+			);
 		expect(await refuses(tool(), here(args), { globs })).toBe(true);
 		expect(await refuses(tool(), here(other), { globs })).toBe(false);
 	});
@@ -283,6 +327,29 @@ describe("a gate on the files a built-in tool names", () => {
 		const grep = new GrepTool(session()) as unknown as AgentTool;
 		expect(await refuses(grep, { pattern: "x", path: "l4/l4" }, { globs: ["none/**"] })).toBe(false);
 		expect(await refuses(grep, { pattern: "x", path: "l4/l4/l4/l4/l4/l4" }, { globs: ["none/**"] })).toBe(true);
+		await fs.symlink("loop", path.join(cwd, "loop"));
+		for (const [file, covered] of [
+			["l4/l4", false],
+			["l4/l4/l4/l4/l4/l4", true],
+			["loop/../a", process.platform !== "win32"],
+		] as const) {
+			const args = { action: "request", query: "x", payload: JSON.stringify({ file }) };
+			expect([file, await refuses(lsp(), args, { globs: ["none/**"] })]).toEqual([file, covered]);
+		}
+	});
+
+	it("[gate-185] covers a path in a custom debug request from the directory the debugger runs in", async () => {
+		const debug = new DebugTool(session());
+		const running = { id: "s", adapter: "x", cwd: path.join(cwd, "src"), status: "running" } as DapSessionSummary;
+		vi.spyOn(dapSessionManager, "listSessions").mockReturnValue([running]);
+		await debug.execute("call-1", { action: "sessions" } as never);
+		const args = (file: string) => ({
+			action: "custom_request",
+			command: "x",
+			arguments: { source: { path: file } },
+		});
+		expect(await refuses(debug as unknown as AgentTool, args("secret/b.ts"))).toBe(true);
+		expect(await refuses(debug as unknown as AgentTool, args("open/b.ts"))).toBe(false);
 	});
 
 	it("[gate-176] does not follow a local link for a file of a remote repository", async () => {

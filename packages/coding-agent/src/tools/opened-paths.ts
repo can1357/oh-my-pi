@@ -2,15 +2,18 @@
  * The files a path argument can open, for rules that match a call by its files. The tools themselves decide with the
  * async splitters of `path-utils`, on the files that exist when they run.
  */
+import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
+import { uriToFile } from "../lsp/uri";
 import { splitTopLevelDelimitedPath } from "../utils/render-utils";
 import type { ToolSession } from ".";
 import { recoverConflictUriPrefix } from "./conflict-detect";
 import { findsTargets, waitsForCalls } from "./earlier-calls";
 import {
 	expandPath,
+	expandTilde,
 	normalizePathLikeInput,
 	type PathSpellings,
 	probeLiteralPathExistsSync,
@@ -20,10 +23,13 @@ import {
 
 const URL_RE = /^@?[a-z][a-z0-9+.-]*:\/\//i;
 const FILE_URL_RE = /^@?file:\/\//i;
+const FILE_SCHEME_RE = /^file:/i;
 /** The separators besides `;` that split a flattened path list. */
 const LOCAL_LIST_SEPARATORS = ["comma", "whitespace", "mixed"] as const;
 /** The most `:` of one path tried as the end of its file name; a selector past them is still peeled. */
 const MAX_COLONS = 64;
+/** The longest text tried as a path, as long as Linux allows one. */
+const MAX_PATH_CHARS = 4096;
 
 /** Split `text` on `;` outside quotes and `()`/`[]`/`{}` nesting, where a jq filter keeps its own `;`. */
 export function splitTopLevelSemicolons(text: string): string[] {
@@ -179,6 +185,67 @@ export function openedPaths(
 		for (const file of linkedFiles(name, cwd, links, moved)) names.add(file);
 	}
 	return names.size > 0 ? Array.from(names) : undefined;
+}
+
+/**
+ * The absolute `files` a tool opens exactly as they are, by every path that leads to each. One whose paths cannot all
+ * be told stays as it is, for the gate to count as any file.
+ */
+export function literalPaths(files: Iterable<string>): string[] {
+	const spellings = new Map<string, PathSpellings>();
+	const names = new Set<string>();
+	for (const file of files) {
+		const { paths, unresolved } = spellingsOf(file, spellings);
+		for (const name of unresolved ? [file] : paths) names.add(name);
+	}
+	return Array.from(names);
+}
+
+/** The path in `text`, a `file:` URI (also one without slashes) or a path itself. */
+function payloadPath(text: string): string {
+	return FILE_SCHEME_RE.test(text) ? uriToFile(text.replace(/^file:(?:\/\/)?/i, "file://")) : text;
+}
+
+/**
+ * The files that the JSON value `payload`, which another program reads in its own way, can name: each key and string,
+ * as a `file:` URI or as a path from `directories` or from a directory the payload itself names (`cwd`). Text that names
+ * no file is taken for one too.
+ */
+export function payloadPaths(payload: unknown, directories: readonly string[]): string[] {
+	const texts = new Set<string>();
+	const bases = new Set(directories);
+	const pending = [payload];
+	for (const value of pending) {
+		if (typeof value === "string") texts.add(value);
+		if (value === null || typeof value !== "object") continue;
+		for (const [key, child] of Object.entries(value)) {
+			if (!Array.isArray(value)) texts.add(key);
+			if (typeof child === "string" && /cwd|dir|root/i.test(key)) {
+				for (const directory of directories) bases.add(path.resolve(directory, payloadPath(child)));
+			}
+			pending.push(child);
+		}
+	}
+	const uris: string[] = [];
+	const absolute = new Set<string>();
+	const relative = new Set<string>();
+	for (const text of texts) {
+		if (FILE_SCHEME_RE.test(text)) uris.push(text);
+		const name = payloadPath(text);
+		if (name.length === 0 || name.length > MAX_PATH_CHARS) continue;
+		if (path.isAbsolute(name)) {
+			absolute.add(name);
+			continue;
+		}
+		// Some programs expand `~` themselves.
+		if (name.startsWith("~")) absolute.add(expandTilde(name));
+		// A `..` after a link is kept: it leaves the directory the link leads to.
+		for (const base of bases) {
+			relative.add(process.platform === "win32" ? path.resolve(base, name) : `${base}/${name}`);
+		}
+	}
+	// What is surely a path comes first: the first extension tells the language, and `a.b` can be a command's name.
+	return [...uris, ...literalPaths([...absolute, ...relative])];
 }
 
 /**
