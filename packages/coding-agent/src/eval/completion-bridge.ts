@@ -727,6 +727,7 @@ export function retainCompletionHandle(
 		)
 		.finally(() => {
 			entry.settled = true;
+			if (completionHandles.get(id) !== entry) return;
 			const timer = setTimeout(() => {
 				if (completionHandles.get(id) === entry) completionHandles.delete(id);
 			}, COMPLETION_HANDLE_RETENTION_MS);
