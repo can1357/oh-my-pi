@@ -1,9 +1,10 @@
 import {
+	IMMINENT_RESET_EXPIRY_MS,
 	isSpendableResetCredit,
 	type OAuthAccountSummary,
 	type ResetCreditAccountStatus,
 	type ResetCreditTarget,
-	resolveUsedFraction,
+	type ResetWindow,
 	type UsageLimit,
 	type UsageReport,
 	type UsageResetCredit,
@@ -11,16 +12,22 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
 import {
+	claudeCoveredLimits,
+	claudeResetWindow,
+	fullestClaudeLimit,
+	isClaudeFableGrant,
+	isClaudeLimitExhausted,
+} from "@oh-my-pi/pi-ai/usage/claude-reset";
+import {
 	ATTEMPT_COOLDOWN_MS,
 	DEBOUNCE_BUCKET_MS,
-	IMMINENT_RESET_EXPIRY_MS,
 	REPORT_FRESHNESS_MS,
 	resetWindowMode,
 	resetWindowsEnabled,
 	SALVAGE_MIN_USED_FRACTION,
 	type CodexResetTrigger,
 } from "./codex-auto-reset";
-import type { ResetWindow, ResetWindowModes } from "./settings";
+import type { ResetWindowModes } from "./settings";
 
 const CLAUDE_PROVIDER = "anthropic";
 const JUNIPER_PROGRAM = "juniper_tide";
@@ -230,53 +237,10 @@ function creditExpiryMs(credit: UsageResetCredit): number | undefined {
 	return Number.isNaN(parsed) ? Number.NaN : parsed;
 }
 
-function isExhausted(limit: UsageLimit): boolean {
-	if (limit.status === "exhausted") return true;
-	const used = resolveUsedFraction(limit);
-	return used !== undefined && used >= 0.999;
-}
-
 function maxPlausibleRemainingMs(limitId: string, limit: UsageLimit | undefined): number {
 	const duration = limit?.window?.durationMs;
 	if (duration !== undefined && Number.isFinite(duration) && duration > 0) return duration + 3_600_000;
 	return limitId === FIVE_HOUR_LIMIT_ID ? MAX_PLAUSIBLE_FIVE_HOUR_MS : MAX_PLAUSIBLE_WEEKLY_MS;
-}
-
-/**
- * Limits a grant restores: the ones it clears, only the 5h window for a Juniper
- * grant, and only the Fable weekly cap for a Fable launch grant (its 5h clear is
- * incidental, so ordinary 5h usage never makes it worth spending).
- */
-export function claudeCoveredLimits(limits: readonly UsageLimit[], credit: UsageResetCreditDetail): UsageLimit[] {
-	const clears = new Set(credit.clears ?? []);
-	const only = isFableGrant(credit)
-		? FABLE_LIMIT_ID
-		: credit.program === JUNIPER_PROGRAM
-			? FIVE_HOUR_LIMIT_ID
-			: undefined;
-	return limits.filter(limit => clears.has(limit.id) && (only === undefined || limit.id === only));
-}
-
-/**
- * The fullest covered limit by the report's or the grant's own used fraction: what a
- * salvage spend restores. A tie with the 5h window goes to the other limit, so a
- * spend that restores a weekly limit is governed by the weekly key.
- */
-export function fullestClaudeLimit(
-	covered: readonly UsageLimit[],
-	credit: UsageResetCreditDetail,
-): { limit: UsageLimit; used: number } | undefined {
-	let fullest: { limit: UsageLimit; used: number } | undefined;
-	for (const limit of covered) {
-		const resolved = resolveUsedFraction(limit);
-		const observed = resolved === undefined || !Number.isFinite(resolved) ? 0 : Math.max(0, resolved);
-		const server = credit.usedFractions?.[limit.id];
-		const used = Math.max(observed, typeof server === "number" && Number.isFinite(server) ? server : 0);
-		if (!fullest || used > fullest.used || (used === fullest.used && fullest.limit.id === FIVE_HOUR_LIMIT_ID)) {
-			fullest = { limit, used };
-		}
-	}
-	return fullest;
 }
 
 /**
@@ -478,7 +442,7 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
 			}
 			const clears = new Set(snapshot.credit.clears ?? []);
 			const reportedBlockers = snapshot.limits
-				.filter(limit => isExhausted(limit) || (snapshot.credit.usedFractions?.[limit.id] ?? 0) >= 0.999)
+				.filter(limit => isClaudeLimitExhausted(limit) || (snapshot.credit.usedFractions?.[limit.id] ?? 0) >= 0.999)
 				.map(limit => limit.id);
 			const serverBlockers = snapshot.credit.blocking ?? [];
 			const blockers = [...new Set([...reportedBlockers, ...serverBlockers])];
@@ -663,7 +627,7 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
 			continue;
 		}
 		const exhausted = [
-			...new Set([...snapshot.limits.filter(isExhausted).map(limit => limit.id), ...serverBlockers]),
+			...new Set([...snapshot.limits.filter(isClaudeLimitExhausted).map(limit => limit.id), ...serverBlockers]),
 		];
 		if (
 			exhausted.some(id => !clears.has(id)) ||
@@ -682,7 +646,7 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
 		if (
 			!fullest ||
 			(!imminent && fullest.used < SALVAGE_MIN_USED_FRACTION) ||
-			(isFableGrant(snapshot.credit) && fullest.used <= 0)
+			(isClaudeFableGrant(snapshot.credit) && fullest.used <= 0)
 		) {
 			skip("window-mostly-free");
 			continue;
@@ -692,7 +656,11 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
 			skip("window-disabled");
 			continue;
 		}
-		if (snapshot.credit.requiresLimit === true && serverBlockers.length === 0 && !covered.some(isExhausted)) {
+		if (
+			snapshot.credit.requiresLimit === true &&
+			serverBlockers.length === 0 &&
+			!covered.some(isClaudeLimitExhausted)
+		) {
 			skip("no-blocked-window");
 			continue;
 		}
@@ -731,23 +699,4 @@ export function planClaudeResetRedemptions(input: ClaudeResetPlanInput): ClaudeR
 		skipped,
 		held,
 	};
-}
-
-/**
- * The window whose consent governs spending `credit` on `limitIds`: a Fable
- * launch grant is governed by the Fable key alone; otherwise any weekly or
- * model-scoped limit makes it weekly, and only a 5h-only spend is 5h.
- */
-export function claudeResetWindow(credit: UsageResetCreditDetail, limitIds: readonly string[]): ResetWindow {
-	if (isFableGrant(credit)) return "fable";
-	return limitIds.some(id => id !== FIVE_HOUR_LIMIT_ID) ? "weekly" : "5h";
-}
-
-/**
- * A Fable launch grant: clears the Fable weekly cap but not the shared weekly
- * window. A full reset clears both and is governed like any weekly reset.
- */
-function isFableGrant(credit: UsageResetCreditDetail): boolean {
-	const clears = credit.clears ?? [];
-	return clears.includes(FABLE_LIMIT_ID) && !clears.includes(WEEKLY_LIMIT_ID);
 }

@@ -18,8 +18,17 @@ import {
 } from "@oh-my-pi/pi-ai/auth-storage";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
-import type { UsageFetchParams, UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
+import type {
+	ResetWindow,
+	UsageFetchParams,
+	UsageLimit,
+	UsageProvider,
+	UsageReport,
+	UsageResetCreditDetail,
+	UsageResetCredits,
+} from "@oh-my-pi/pi-ai/usage";
 import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
+import { orderUsageRankedCandidates, type RankedOAuthCandidate } from "../src/auth/rank";
 import { OAuthRefresher } from "../src/auth/refresh";
 import { removeWithRetries } from "../../utils/src/temp";
 
@@ -2118,5 +2127,354 @@ describe("AuthStorage claude oauth ranking", () => {
 		// so the pin must win the tie rather than churn to the sibling.
 		clock.advance(HOUR_MS + 1);
 		expect(await authStorage.keys.get("anthropic", "claude-idle-tie")).toBe(first);
+	});
+});
+
+describe("AuthStorage ranking with saved resets", () => {
+	const ANTHROPIC = { provider: "anthropic", samples: 20 };
+	const FULL = ["anthropic:5h", "anthropic:7d"];
+	const FABLE = ["anthropic:5h", "anthropic:7d:fable"];
+	const UNREPORTED = "anthropic:reset:seven_day_cowork";
+
+	function grant(expiresInMs: number | undefined, credit: Partial<UsageResetCreditDetail> = {}): UsageResetCredits {
+		return {
+			availableCount: 1,
+			redeemableCount: 1,
+			eligible: true,
+			nextCreditId: "grant",
+			credits: [
+				{
+					id: "grant",
+					program: "cedar_ember",
+					remainingCount: 1,
+					usable: true,
+					requiresLimit: false,
+					clears: FULL,
+					status: "available",
+					...(expiresInMs === undefined ? {} : { expiresAt: new Date(Date.now() + expiresInMs).toISOString() }),
+					...credit,
+				},
+			],
+		};
+	}
+
+	function bank(accountId: string, resetCredits: UsageResetCredits): void {
+		usageByAccount.set(accountId, { ...usageByAccount.get(accountId)!, resetCredits });
+	}
+
+	/** Without saved resets `acct-plain` drains fastest: its weekly window ends in 3 days, not 6. */
+	async function claudePair(resetCredits: UsageResetCredits, savedPrimary = 0.2, savedFable?: Window): Promise<void> {
+		await claudePool({
+			"acct-plain": [
+				[0.2, 4 * HOUR_MS],
+				[0.5, 3 * DAY_MS],
+			],
+			"acct-saved": [[savedPrimary, 4 * HOUR_MS], [0.2, 6 * DAY_MS], savedFable],
+		});
+		bank("acct-saved", resetCredits);
+	}
+
+	test("uses a Claude account first when its saved reset expires before its weekly window ends", async () => {
+		await claudePair(grant(DAY_MS));
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers("acct-saved", ["acct-plain"], ANTHROPIC);
+	});
+
+	test("ignores a saved reset until its window may be spent without asking", async () => {
+		await claudePair(grant(DAY_MS));
+		await expectPrefers("acct-plain", ["acct-saved"], ANTHROPIC);
+		authStorage.setAutoSpentResetWindows({ anthropic: ["5h", "fable"], [CODEX]: ["5h", "weekly"] });
+		await expectPrefers("acct-plain", ["acct-saved"], ANTHROPIC);
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers("acct-saved", ["acct-plain"], ANTHROPIC);
+		authStorage.setAutoSpentResetWindows({ anthropic: [] });
+		await expectPrefers("acct-plain", ["acct-saved"], ANTHROPIC);
+	});
+
+	test.each<[string, () => UsageResetCredits]>([
+		["expires after the window ends", () => grant(6 * DAY_MS + HOUR_MS)],
+		["has no expiry", () => grant(undefined)],
+		["has expired", () => grant(-MIN)],
+		["is used up", () => grant(DAY_MS, { remainingCount: 0, status: "redeemed" })],
+		["is not offered now", () => grant(DAY_MS, { usable: false, status: "unavailable" })],
+		["is not the one offered next", () => ({ ...grant(DAY_MS), nextCreditId: "other" })],
+		["belongs to an ineligible account", () => ({ ...grant(DAY_MS), eligible: false })],
+		["clears only the Fable window", () => grant(DAY_MS, { clears: FABLE })],
+		["clears only the 5h window", () => grant(DAY_MS, { program: "juniper_tide", clears: ["anthropic:5h"] })],
+		[
+			"is blocked by a limit the usage report lacks",
+			() => grant(DAY_MS, { clears: [...FULL, UNREPORTED], blocking: [UNREPORTED] }),
+		],
+		["requires an exhausted limit and none is", () => grant(DAY_MS, { requiresLimit: true })],
+	])("keeps the ranking when the saved reset %s", async (_case, credits) => {
+		await claudePair(credits());
+		authStorage.setAutoSpentResetWindows({ anthropic: ["5h", "weekly", "fable"] });
+		await expectPrefers("acct-plain", ["acct-saved"], ANTHROPIC);
+	});
+
+	// The reset expires in 2 days; only a Fable cap still exhausted then can stop or allow spending it.
+	const LEAVES_FABLE = { blocking: ["anthropic:7d:fable"] };
+	const REQUIRES_LIMIT = { requiresLimit: true, clears: [...FULL, "anthropic:7d:fable"] };
+	test.each<[string, Partial<UsageResetCreditDetail>, number, string, string]>([
+		["counts a reset once the cap it leaves has reset", LEAVES_FABLE, DAY_MS, "acct-saved", "acct-plain"],
+		["ignores a reset while the cap it leaves outlasts it", LEAVES_FABLE, 5 * DAY_MS, "acct-plain", "acct-saved"],
+		[
+			"ignores a reset while the cap it leaves runs into its last minutes",
+			LEAVES_FABLE,
+			2 * DAY_MS - 2 * MIN,
+			"acct-plain",
+			"acct-saved",
+		],
+		["ignores a limit-gated reset whose cap resets first", REQUIRES_LIMIT, DAY_MS, "acct-plain", "acct-saved"],
+		["counts a limit-gated reset whose cap outlasts it", REQUIRES_LIMIT, 5 * DAY_MS, "acct-saved", "acct-plain"],
+	])("%s", async (_case, credit, fableResetsIn, preferred, other) => {
+		await claudePair(grant(2 * DAY_MS, credit), 0.2, [1, fableResetsIn]);
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers(preferred, [other], ANTHROPIC);
+	});
+
+	test("keeps a window's own reset as the deadline when the saved reset expires later", async () => {
+		await claudePool({
+			"acct-plain": [
+				[0.2, 4 * HOUR_MS],
+				[0.5, 3 * DAY_MS],
+			],
+			"acct-saved": [
+				[0.2, 4 * HOUR_MS],
+				[0.5, 2 * DAY_MS],
+			],
+		});
+		bank("acct-saved", grant(5 * DAY_MS));
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers("acct-saved", ["acct-plain"], ANTHROPIC);
+	});
+
+	test("counts a Fable reset for Fable requests under the Fable consent only", async () => {
+		await claudePool({
+			"acct-plain": [
+				[0.2, 4 * HOUR_MS],
+				[0.1, 6 * DAY_MS],
+				[0.5, 3 * DAY_MS],
+			],
+			"acct-saved": [
+				[0.2, 4 * HOUR_MS],
+				[0.1, 6 * DAY_MS],
+				[0.5, 6 * DAY_MS],
+			],
+		});
+		bank("acct-saved", grant(DAY_MS, { clears: FABLE }));
+		const fable = { ...ANTHROPIC, modelId: "claude-fable-5" };
+		authStorage.setAutoSpentResetWindows({ anthropic: ["5h", "weekly"] });
+		await expectPrefers("acct-plain", ["acct-saved"], fable);
+		authStorage.setAutoSpentResetWindows({ anthropic: ["fable"] });
+		await expectPrefers("acct-saved", ["acct-plain"], fable);
+	});
+
+	test("keeps the hot short window and the configured priority ahead of a saved reset", async () => {
+		await claudePair(grant(DAY_MS), 0.9);
+		authStorage.setAutoSpentResetWindows({ anthropic: ["5h", "weekly"] });
+		await expectPrefers("acct-plain", ["acct-saved"], ANTHROPIC);
+
+		makeStorage({
+			accountPolicies: [{ provider: "anthropic", account: { accountId: "acct-plain" }, priority: 1 }],
+		});
+		await claudePair(grant(DAY_MS));
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers("acct-plain", ["acct-saved"], ANTHROPIC);
+	});
+
+	// Offsets from a full clock minute: neither the half minute nor the next minute may split a pair.
+	test.each([
+		["at the same moment", 0, 0],
+		["on either side of a half minute", 20_000, 40_000],
+		["on either side of a full minute", -500, 500],
+	])("uses up one of several accounts whose resets expire %s before the next", async (_case, more, less) => {
+		await claudePool({
+			"acct-plain": [
+				[0.2, 4 * HOUR_MS],
+				// Drains faster than the more used account alone, slower than the less used one.
+				[0.5, DAY_MS],
+			],
+			"acct-less-used": [
+				[0.2, 4 * HOUR_MS],
+				[0.3, 6 * DAY_MS],
+			],
+			"acct-more-used": [
+				[0.2, 4 * HOUR_MS],
+				[0.6, 6 * DAY_MS],
+			],
+		});
+		const minute = Math.ceil((Date.now() + DAY_MS) / MIN) * MIN;
+		const expiringAt = (offsetMs: number) => grant(DAY_MS, { expiresAt: new Date(minute + offsetMs).toISOString() });
+		bank("acct-less-used", expiringAt(less));
+		bank("acct-more-used", expiringAt(more));
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers("acct-more-used", ["acct-less-used", "acct-plain"], ANTHROPIC);
+	});
+
+	test("ranks resets that expire more than a minute apart on their own", async () => {
+		await claudePool({
+			"acct-less-used": [
+				[0.2, 4 * HOUR_MS],
+				[0.3, 6 * DAY_MS],
+			],
+			"acct-more-used": [
+				[0.2, 4 * HOUR_MS],
+				[0.6, 6 * DAY_MS],
+			],
+		});
+		bank("acct-more-used", grant(DAY_MS));
+		bank("acct-less-used", grant(DAY_MS + 2 * MIN));
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers("acct-less-used", ["acct-more-used"], ANTHROPIC);
+	});
+
+	test("counts the minute from the earliest expiry instead of chaining accounts", async () => {
+		const weekly = { "acct-first": 0.3, "acct-second": 0.4, "acct-third": 0.6 };
+		await claudePool(
+			Object.fromEntries(
+				Object.entries(weekly).map(([id, used]): [string, ClaudeUsage] => [
+					id,
+					[
+						[0.2, 4 * HOUR_MS],
+						[used, 6 * DAY_MS],
+					],
+				]),
+			),
+		);
+		bank("acct-first", grant(DAY_MS));
+		bank("acct-second", grant(DAY_MS + 40_000));
+		bank("acct-third", grant(DAY_MS + 80_000));
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers("acct-second", ["acct-first", "acct-third"], ANTHROPIC);
+	});
+
+	test("does not let a higher priority account lift a lower one whose reset expires with it", () => {
+		const candidate = (
+			index: number,
+			accountPriority: number,
+			secondaryUsed: number,
+			secondaryRequiredDrain: number,
+			secondaryResetDeadline?: number,
+		): RankedOAuthCandidate => ({
+			selection: { credential: { type: "oauth", ...credential(`acct-${index}`) }, index },
+			usage: null,
+			usageChecked: true,
+			blocked: false,
+			inReserve: false,
+			accountPriority,
+			hasPriorityBoost: false,
+			allowanceSpent: false,
+			usageMeasured: true,
+			planPriority: 0,
+			secondaryUsed,
+			secondaryRequiredDrain,
+			secondaryResetDeadline,
+			primaryUsed: 0.2,
+			primaryRequiredDrain: 0.2,
+			orderPos: index,
+		});
+		const expiry = Date.now() + DAY_MS;
+		const ordered = orderUsageRankedCandidates(
+			[candidate(0, 0, 0.6, 1, expiry), candidate(1, 0, 0.5, 2), candidate(2, 1, 0.3, 3, expiry)],
+			false,
+		);
+		expect(ordered.map(({ selection }) => selection.index)).toEqual([2, 1, 0]);
+	});
+
+	// The 5h window is the fuller one. If it ends during the last five minutes, either key can govern the spend.
+	test.each<[ResetWindow[], number, string, string]>([
+		[["weekly"], MIN, "acct-plain", "acct-saved"],
+		[["5h"], MIN, "acct-plain", "acct-saved"],
+		[["5h", "weekly"], MIN, "acct-saved", "acct-plain"],
+		[["weekly"], 10 * MIN, "acct-saved", "acct-plain"],
+	])(
+		"with consent for %p and a reset %d ms after the 5h window, uses %s",
+		async (consent, afterMs, preferred, other) => {
+			await claudePair(grant(4 * HOUR_MS + afterMs), 0.6);
+			authStorage.setAutoSpentResetWindows({ anthropic: consent });
+			await expectPrefers(preferred, [other], ANTHROPIC);
+		},
+	);
+
+	// The reset expires within the current 5h window; a restored cap decides whether that can overtake.
+	test.each([
+		["needs only the weekly key once a restored weekly cap is used up", 1, "acct-saved", "acct-plain"],
+		["needs the 5h key too while the restored cap has room", 0.99, "acct-plain", "acct-saved"],
+	])("%s", async (_case, capUsed, preferred, other) => {
+		const credits = grant(3 * HOUR_MS, { clears: [...FULL, "anthropic:7d:fable"] });
+		await claudePair(credits, 0.2, [capUsed, 5 * DAY_MS]);
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+		await expectPrefers(preferred, [other], ANTHROPIC);
+	});
+
+	test("moves a running session to the expiring reset only once its pin is cold", async () => {
+		await claudePair(grant(DAY_MS));
+		const clock = mockClock();
+		expect(await authStorage.keys.get("anthropic", "saved-reset-pin")).toBe("api-acct-plain");
+		authStorage.setAutoSpentResetWindows({ anthropic: ["weekly"] });
+
+		clock.advance(30 * MIN);
+		expect(await authStorage.keys.get("anthropic", "saved-reset-pin")).toBe("api-acct-plain");
+		expect(await authStorage.keys.get("anthropic", "saved-reset-new")).toBe("api-acct-saved");
+
+		clock.advance(2 * HOUR_MS);
+		expect(await authStorage.keys.get("anthropic", "saved-reset-pin")).toBe("api-acct-saved");
+	});
+
+	describe("codex", () => {
+		const codexGrant = (expiresInMs: number, status = "available"): UsageResetCredits => ({
+			availableCount: status === "available" ? 1 : 0,
+			credits: [{ status, expiresAt: new Date(Date.now() + expiresInMs).toISOString() }],
+		});
+
+		async function codexPair(resetCredits: UsageResetCredits): Promise<void> {
+			await codexPool({
+				"acct-plain": [
+					[0.2, 40 * MIN],
+					[0.5, 3 * DAY_MS],
+				],
+				"acct-saved": [
+					[0.2, 40 * MIN],
+					[0.2, 6 * DAY_MS],
+				],
+			});
+			bank("acct-saved", resetCredits);
+		}
+
+		test("keeps a window's own reset as the deadline when the saved reset expires later", async () => {
+			await codexPool({
+				"acct-plain": [
+					[0.2, 40 * MIN],
+					[0.5, 3 * DAY_MS],
+				],
+				"acct-saved": [
+					[0.2, 40 * MIN],
+					[0.5, 2 * DAY_MS],
+				],
+			});
+			bank("acct-saved", codexGrant(5 * DAY_MS));
+			authStorage.setAutoSpentResetWindows({ [CODEX]: ["weekly"] });
+			await expectPrefers("acct-saved", ["acct-plain"], { samples: 20 });
+		});
+
+		test("uses the account whose saved reset expires first, only with weekly consent", async () => {
+			await codexPair(codexGrant(DAY_MS));
+			await expectPrefers("acct-plain", ["acct-saved"], { samples: 20 });
+			authStorage.setAutoSpentResetWindows({ [CODEX]: ["5h"] });
+			await expectPrefers("acct-plain", ["acct-saved"], { samples: 20 });
+			authStorage.setAutoSpentResetWindows({ [CODEX]: ["weekly"] });
+			await expectPrefers("acct-saved", ["acct-plain"], { samples: 20 });
+		});
+
+		test.each<[string, () => UsageResetCredits]>([
+			["expires after the window ends", () => codexGrant(6 * DAY_MS + HOUR_MS)],
+			["has expired", () => codexGrant(-MIN)],
+			["is used up", () => codexGrant(DAY_MS, "redeemed")],
+		])("keeps the ranking when the saved reset %s", async (_case, credits) => {
+			await codexPair(credits());
+			authStorage.setAutoSpentResetWindows({ [CODEX]: ["5h", "weekly"] });
+			await expectPrefers("acct-plain", ["acct-saved"], { samples: 20 });
+		});
 	});
 });

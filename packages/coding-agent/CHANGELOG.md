@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- New interactive sessions now take the expiry of a saved Claude or Codex reset into account when choosing an account, when the `claudeResets.*` or `codexResets.*` setting that governs the reset is `yes`.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

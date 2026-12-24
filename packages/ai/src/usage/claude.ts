@@ -19,7 +19,11 @@ import {
 import { isRecord } from "../utils";
 import { waitForRetry } from "../utils/retry-wait";
 import { buildClaudeOAuthHeaders, claudeApiUrl, claudeOAuthBaseUrls } from "./claude-api";
-import { listClaudeResetCredits, parseClaudeResetCreditsFromUsagePayload } from "./claude-reset";
+import {
+	claudeSavedResetExpiresAt,
+	listClaudeResetCredits,
+	parseClaudeResetCreditsFromUsagePayload,
+} from "./claude-reset";
 import { HOUR_MS, parseIsoTimestamp, percentUsageAmount, usageStatus, WEEK_MS } from "./shared";
 
 const MAX_ATTEMPTS = 3;
@@ -1088,6 +1092,7 @@ export const claudeRankingStrategy: CredentialRankingStrategy = {
 		const secondary = findClaudeSecondaryLimit(report, context);
 		return { primary, secondary };
 	},
+	savedResetExpiresAt: claudeSavedResetExpiresAt,
 	scopeLimits: scopeClaudeLimitsForModelHardBlock,
 	// Reserve health is a non-destructive fallback, not a credential hard
 	// block, so it trusts the mapped tier row before confirmed exhaustion: a

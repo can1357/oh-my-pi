@@ -31,6 +31,7 @@ import type {
 	AuthSourceOptions,
 	AuthStorage,
 	AuthStorageData,
+	AutoSpentResetWindows,
 	CheckCredentialsOptions,
 	Context,
 	ClientUsageReport,
@@ -304,6 +305,7 @@ export type AuthStorageProtocol = {
 	"blocks.deleteAll": RpcMethod<[credentialId: number], void>;
 
 	setAccountPolicies: RpcMethod<[config: AuthAccountPolicyConfig], void>;
+	setAutoSpentResetWindows: RpcMethod<[windows: AutoSpentResetWindows], void>;
 };
 
 /**

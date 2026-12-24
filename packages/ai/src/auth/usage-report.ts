@@ -1,9 +1,10 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Provider } from "../types";
-import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
+import { IMMINENT_RESET_EXPIRY_MS, RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
+	ResetWindow,
 	UsageLimit,
 	UsageLogger,
 	UsageReport,
@@ -316,6 +317,11 @@ export function windowResetAt(window: UsageLimit["window"]): number | undefined 
 	return undefined;
 }
 
+/** When a limit's window ends by itself; one without a reset clock is taken to have just started. */
+export function windowEndsAt(limit: UsageLimit, nowMs: number, fallbackDurationMs: number): number {
+	return windowResetAt(limit.window) ?? nowMs + (limit.window?.durationMs ?? fallbackDurationMs);
+}
+
 /** Normalize a window’s used fraction for ranking. */
 export function normalizeUsageFraction(limit: UsageLimit | undefined): number {
 	const usedFraction = limit?.amount.usedFraction;
@@ -363,6 +369,60 @@ export function remainingUsageFraction(
 	return usedFractions.length === 0 ? undefined : Math.max(0, 1 - Math.max(...usedFractions));
 }
 
+/** A window a saved reset restores, with the consent key that governs spending on it. */
+export interface RestoredWindow {
+	limit: UsageLimit;
+	window: ResetWindow;
+}
+
+/**
+ * Whether a saved reset will be spent without asking when it is salvaged near its expiry.
+ * The salvage planners take the key of the window that is fullest then (`fullest`), so only
+ * windows still running then can decide. One may end during the last chance, so consent has
+ * to hold from its start to the expiry. A 5h window fills faster than a weekly one: once it
+ * is the fullest it stays so, and until then it can still overtake, so both keys must agree.
+ * A weekly window that is used up cannot be overtaken, and wins a tie. Unknown usage needs
+ * both chat keys, as it does for the planners.
+ */
+export function isResetSpentWithoutAsking<T extends RestoredWindow>(
+	restored: readonly T[],
+	fullest: (running: readonly T[]) => { window: ResetWindow; used: number } | undefined,
+	autoSpent: readonly ResetWindow[],
+	expiresAtMs: number,
+	nowMs: number,
+): boolean {
+	return [expiresAtMs - IMMINENT_RESET_EXPIRY_MS, expiresAtMs].every(spentAtMs => {
+		const running = restored.filter(
+			({ limit, window }) => windowEndsAt(limit, nowMs, (window === "5h" ? 5 : 7 * 24) * 3_600_000) >= spentAtMs,
+		);
+		if (running.length === 0) return false;
+		const governing = fullest(running);
+		if (governing === undefined) return autoSpent.includes("5h") && autoSpent.includes("weekly");
+		if (governing.window === "5h" || governing.used >= 1) return autoSpent.includes(governing.window);
+		return running.every(({ window }) => autoSpent.includes(window));
+	});
+}
+
+/**
+ * When a saved reset that will be spent automatically expires, if that is before the
+ * window ends by itself. The expiry is the latest moment the reset can restore the window,
+ * so the quota left has to be used by then; early salvage may spend the reset sooner.
+ * `undefined` leaves the window's own reset as the deadline.
+ */
+export function savedResetDeadline(
+	strategy: CredentialRankingStrategy,
+	report: UsageReport | null,
+	limit: UsageLimit | undefined,
+	autoSpent: readonly ResetWindow[] | undefined,
+	nowMs: number,
+	fallbackDurationMs: number,
+): number | undefined {
+	if (!report || !limit || !autoSpent?.length) return undefined;
+	const expiresAtMs = strategy.savedResetExpiresAt?.(report, limit, autoSpent, nowMs);
+	if (expiresAtMs === undefined || expiresAtMs >= windowEndsAt(limit, nowMs, fallbackDurationMs)) return undefined;
+	return expiresAtMs;
+}
+
 /**
  * Computes the required drain rate: `headroomFraction / remainingHours` —
  * how fast the window's remaining quota must be consumed to fully use it
@@ -370,11 +430,17 @@ export function remainingUsageFraction(
  * unused = ranked first, so selection chases quota that is about to be
  * wasted ("use it or lose it"). Without a reset clock, the full window
  * duration is assumed to remain so clocked and clockless scores stay comparable.
+ * `deadlineMs` replaces the window's own reset (see {@link savedResetDeadline}).
  */
-export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number, fallbackDurationMs: number): number {
+export function windowRequiredDrain(
+	limit: UsageLimit | undefined,
+	nowMs: number,
+	fallbackDurationMs: number,
+	deadlineMs?: number,
+): number {
 	const headroom = 1 - normalizeUsageFraction(limit);
 	if (headroom <= 0) return 0;
-	const resetAt = windowResetAt(limit?.window);
+	const resetAt = deadlineMs ?? windowResetAt(limit?.window);
 	const durationMs = limit?.window?.durationMs ?? fallbackDurationMs;
 	let remainingMs = resetAt === undefined ? durationMs : resetAt - nowMs;
 	if (Number.isFinite(durationMs) && durationMs > 0) {

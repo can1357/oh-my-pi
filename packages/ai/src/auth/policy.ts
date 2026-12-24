@@ -1,5 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import type { AutoSpentResetWindows } from "../usage";
 import type {
 	AuthAccountPolicies,
 	AuthAccountPolicy,
@@ -26,6 +27,8 @@ export class AccountPolicies {
 	#defaultReservePct: number;
 	/** Indexes of policies already warned as unmatched; validation runs on every selection. */
 	#warnedUnmatched = new Set<number>();
+	/** Saved resets this process spends without asking; empty until its host says so. */
+	autoSpentResetWindows: AutoSpentResetWindows = {};
 
 	constructor(policies: AuthAccountPolicies, defaultReservePct: number | undefined) {
 		const effectiveDefaultReservePct =

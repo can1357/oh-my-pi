@@ -8,13 +8,12 @@
  *   deferrals, but keeps consent, live credit eligibility, terminal dedupe, and account cooldown.
  */
 import { describe, expect, it } from "bun:test";
-import type { ResetCreditAccountStatus, UsageReport } from "@oh-my-pi/pi-ai";
+import { IMMINENT_RESET_EXPIRY_MS, type ResetCreditAccountStatus, type UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ATTEMPT_COOLDOWN_MS,
 	blockedAttemptKey,
 	type CodexResetPlanInput,
-	IMMINENT_RESET_EXPIRY_MS,
 	isTerminalRedeemOutcome,
 	overlayLiveResetCredits,
 	planCodexResetRedemptions,

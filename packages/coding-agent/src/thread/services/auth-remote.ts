@@ -537,7 +537,7 @@ class RemoteBlocks
  * main thread: {@link replaceStore} is refused and {@link close} is a no-op.
  */
 export class RemoteAuthStorageBackend
-	extends remoteClass<AuthStorageProtocol>()({ setAccountPolicies: "callSync" })
+	extends remoteClass<AuthStorageProtocol>()({ setAccountPolicies: "callSync", setAutoSpentResetWindows: "callSync" })
 	implements AuthStorageBackend
 {
 	readonly credentials: CredentialsApi;

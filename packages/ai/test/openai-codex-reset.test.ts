@@ -7,7 +7,9 @@
  */
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import {
+	codexSavedResetExpiresAt,
 	consumeCodexResetCredit,
 	listCodexResetCredits,
 	pickSoonestExpiringCredit,
@@ -120,5 +122,43 @@ describe("pickSoonestExpiringCredit", () => {
 	it("falls back to the first credit when none are available (backend surfaces the outcome)", () => {
 		expect(pickSoonestExpiringCredit([credit("first", "redeemed"), credit("second", "redeemed")])?.id).toBe("first");
 		expect(pickSoonestExpiringCredit([])).toBeUndefined();
+	});
+});
+
+describe("codexSavedResetExpiresAt", () => {
+	const NOW = 1_700_000_040_000;
+	const HOUR = 3_600_000;
+	const EXPIRES = NOW + 3 * HOUR;
+
+	/** A credit expiring within the current 5h window, which is 20% used. */
+	function report(weeklyUsed: number): UsageReport {
+		const limit = (id: string, windowId: string, hours: number, usedFraction: number): UsageLimit => ({
+			id: `openai-codex:${id}`,
+			label: windowId,
+			scope: { provider: "openai-codex", windowId },
+			window: { id: windowId, label: windowId, durationMs: hours * HOUR, resetsAt: NOW + (hours - 1) * HOUR },
+			amount: { usedFraction, unit: "percent" },
+		});
+		return {
+			provider: "openai-codex",
+			fetchedAt: NOW,
+			limits: [limit("primary", "5h", 5, 0.2), limit("secondary", "7d", 168, weeklyUsed)],
+			resetCredits: {
+				availableCount: 1,
+				credits: [{ status: "available", expiresAt: new Date(EXPIRES).toISOString() }],
+			},
+		};
+	}
+
+	it("needs only the weekly key once the weekly window is used up, as a tie goes to it", () => {
+		const usedUp = report(1);
+		expect(codexSavedResetExpiresAt(usedUp, usedUp.limits[0]!, ["weekly"], NOW)).toBe(EXPIRES);
+		expect(codexSavedResetExpiresAt(usedUp, usedUp.limits[0]!, ["5h"], NOW)).toBeUndefined();
+	});
+
+	it("needs both keys while the 5h window can still become the fullest", () => {
+		const open = report(0.99);
+		expect(codexSavedResetExpiresAt(open, open.limits[0]!, ["weekly"], NOW)).toBeUndefined();
+		expect(codexSavedResetExpiresAt(open, open.limits[0]!, ["5h", "weekly"], NOW)).toBe(EXPIRES);
 	});
 });
