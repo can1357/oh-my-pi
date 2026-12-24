@@ -213,16 +213,11 @@ export function createKernelSessionRegistry<
 		// session under the same key belongs to that session, never to this one).
 		if (effectiveTtl === undefined) return;
 		if (effectiveTtl <= 0) {
-			// TTL disabled: disarm any timer armed under the previous TTL, or it would still expire
-			// this session. A watch with calls in flight is kept (disarmed, ttl 0) so releasing those
-			// holds still decrements a real count; the release that reaches zero deletes it.
+			// TTL disabled: disarm, but keep the watch so a later holdSession (e.g. the caller that
+			// started the kernel) keeps ttl 0 instead of recreating it with its own TTL.
 			if (existing?.session === session) {
-				if (existing.inFlight > 0) {
-					existing.ttlMs = 0;
-					clearWatchTimer(existing);
-				} else {
-					deleteIdleWatch(session.sessionKey, session);
-				}
+				existing.ttlMs = 0;
+				clearWatchTimer(existing);
 			}
 			return;
 		}
