@@ -1,6 +1,7 @@
 import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost } from "./settings-defs";
 import { isSettingsInitialized, Settings, settings } from "./settings";
 import { orderedSettings } from "./all-settings";
+import { acknowledgeDefaultIfTracked } from "../modes/default-changes";
 import { type AnySetting, lookup } from "./registry";
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
@@ -103,7 +104,11 @@ export function createSettingsHost(): SettingsHost {
 	return {
 		entries,
 		get: path => lookup(path)?.layered(settings),
-		set: (path, value) => resolve(path).set(settings, value),
+		set: (path, value) => {
+			const setting = resolve(path);
+			setting.set(settings, value);
+			void acknowledgeDefaultIfTracked(settings, setting);
+		},
 		unset: path => resolve(path).unset(settings),
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,
 		validateProviderLimits: validateProviderMaxInFlightRequests,
