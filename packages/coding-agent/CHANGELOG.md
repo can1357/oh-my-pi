@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed sloppy-mode edit retries suggesting a single-line replacement for a failed multi-line `@@:find`, which could duplicate or drop anchor lines when resent verbatim ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed sloppy-mode edit retries suggesting a single-line replacement for a failed multi-line `@@:find`, which could duplicate or drop anchor lines when resent verbatim ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.14] - 2026-12-24
 
