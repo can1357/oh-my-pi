@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
@@ -12,7 +12,6 @@ const modelRegistry = new ModelRegistry(authStorage);
 const publicModel = modelRegistry.find("web", "public")!;
 
 afterAll(() => authStorage.close());
-afterEach(() => vi.restoreAllMocks());
 
 function makeParams(query: string, fetch: FetchImpl): SearchParams {
 	return {
@@ -161,46 +160,14 @@ describe("Public Web aggregate provider", () => {
 		expect(String(error)).toContain("google:");
 	});
 
-	it("leaves no live deadline timer behind once the fan-out settles", async () => {
-		// A one-shot search (omp q) exits with its last top-level work, so a
-		// deadline timer still armed after the result keeps the process alive.
-		const pendingSleeps = new Set<Promise<unknown>>();
-		const realSleep = Bun.sleep;
-		vi.spyOn(Bun, "sleep").mockImplementation(((duration: number | Date) => {
-			const sleep = realSleep(duration);
-			pendingSleeps.add(sleep);
-			void sleep.then(
-				() => pendingSleeps.delete(sleep),
-				() => pendingSleeps.delete(sleep),
-			);
-			return sleep;
-		}) as typeof Bun.sleep);
-		const armedTimers = new Set<unknown>();
-		const realSetTimeout = globalThis.setTimeout;
-		const realClearTimeout = globalThis.clearTimeout;
-		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
-			handler: (...args: unknown[]) => void,
-			timeout?: number,
-			...args: unknown[]
-		) => {
-			const timer = realSetTimeout(
-				(...callArgs: unknown[]) => {
-					armedTimers.delete(timer);
-					handler(...callArgs);
-				},
-				timeout,
-				...args,
-			);
-			armedTimers.add(timer);
-			return timer;
-		}) as typeof setTimeout);
-		vi.spyOn(globalThis, "clearTimeout").mockImplementation(((timer: Timer) => {
-			armedTimers.delete(timer);
-			realClearTimeout(timer);
-		}) as typeof clearTimeout);
-		const response = await searchPublicWeb(makeParams("leaves no timers", engines({ duckduckgo: alphaPage }, empty)));
-		expect(response.sources).toEqual([ALPHA]);
-		expect(pendingSleeps.size).toBe(0);
-		expect(armedTimers.size).toBe(0);
-	});
+	it("lets a one-shot process exit once every engine has answered", async () => {
+		const script = `
+			import { searchPublicWeb } from "@oh-my-pi/pi-coding-agent/web/search/providers/public";
+			await searchPublicWeb({ query: "q", fetch: async () => new Response("") }, { softMs: 60_000, hardMs: 60_000 });
+			console.log("answered");
+		`;
+		const child = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, timeout: 10_000 });
+		expect(await child.stdout.text()).toBe("answered\n");
+		expect(await child.exited).toBe(0);
+	}, 15_000);
 });
