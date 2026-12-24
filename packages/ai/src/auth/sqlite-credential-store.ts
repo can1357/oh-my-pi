@@ -753,7 +753,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * prompting ({@link credentialVaultAvailable}; never on headless hosts).
 	 * Without sealing the vault is touched only to read sealed rows; `false`
 	 * rewrites those it opens in plaintext, so later opens never read the vault.
-	 * A host without a vault keeps writing plaintext.
+	 * A host without a vault keeps writing plaintext; a locked Linux keyring
+	 * blocks credential writes until the store is unlocked again.
 	 */
 	async unlock(options: { encrypt?: CredentialEncryption } = {}): Promise<void> {
 		const sealedRows = this.#db.query("SELECT 1 FROM auth_credentials WHERE salt IS NOT NULL LIMIT 1").get() !== null;
@@ -767,14 +768,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 						(await credentialVaultAvailable()));
 			}
 			if (!this.#cipher && (encrypt || sealedRows)) {
-				this.#cipher = await loadCredentialCipher({
-					create: encrypt && !(sealedRows && process.platform === "linux"),
-				});
-				if (process.platform === "linux" && sealedRows && !this.#cipher) {
-					throw new CredentialVaultBlockedError(
-						"The Linux credential keyring does not hold the key for this encrypted store.",
-					);
-				}
+				this.#cipher = await loadCredentialCipher({ create: encrypt });
 			}
 		} catch (error) {
 			if (!(error instanceof CredentialVaultBlockedError)) throw error;

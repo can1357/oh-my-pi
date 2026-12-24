@@ -51,19 +51,14 @@ async function resolveCipher(db: Database, explicit?: CredentialCipher): Promise
 	const hasSealed = db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get() !== null;
 	const encrypt = hasSealed || (await credentialVaultAvailable());
 	if (!encrypt) return undefined;
-	const cipher = await loadCredentialCipher({ create: !(hasSealed && process.platform === "linux") });
-	if (process.platform === "linux" && hasSealed && !cipher) {
-		throw new CredentialVaultBlockedError(
-			"The Linux credential keyring does not hold the key for these encrypted secrets.",
-		);
-	}
-	return cipher;
+	return loadCredentialCipher({ create: true });
 }
 
 /**
  * Storage for user-named secrets in `agent.db`, sharing the OS keychain cipher
  * with auth credentials. Rows seal with AES-256-GCM when the OS vault is
- * available. A locked Linux keyring blocks saving rather than writing plaintext.
+ * available, and fall back to owner-only `agent.db` (`0o600`) when not. A locked
+ * Linux keyring blocks saving instead of falling back.
  */
 export class UserSecretStore {
 	readonly #db: Database;

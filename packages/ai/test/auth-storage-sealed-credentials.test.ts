@@ -160,6 +160,21 @@ describe("sealed credential rows", () => {
 		}
 	});
 
+	it("accepts a new login when the vault no longer holds the key of a sealed store", async () => {
+		await sealLoginWithoutIdentityKey();
+		vi.spyOn(vault, "loadCredentialCipher").mockImplementation(async options =>
+			options?.create ? foreignCipher : undefined,
+		);
+
+		const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: "auto" });
+		try {
+			await store.upsertAuthCredential(PROVIDER, rotated);
+			expect(store.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([rotated]);
+		} finally {
+			store.close();
+		}
+	});
+
 	it("refuses a first login when the default keyring is locked", async () => {
 		vi.spyOn(vault, "credentialVaultAvailable").mockRejectedValue(
 			new vault.CredentialVaultBlockedError("The keyring is locked."),

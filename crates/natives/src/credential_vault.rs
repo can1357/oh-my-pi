@@ -52,6 +52,18 @@ mod linux {
 		Error::from_reason("The Linux credential keyring is locked. Unlock it and reopen omp.")
 	}
 
+	/// Whether the bus has no Secret Service to offer: none is installed, or it
+	/// cannot be started.
+	fn no_service(error: &ServiceError) -> bool {
+		let ServiceError::Zbus(zbus::Error::MethodError(name, ..)) = error else {
+			return false;
+		};
+		matches!(
+			name.as_str(),
+			"org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner"
+		) || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
+	}
+
 	fn failed(error: ServiceError) -> Error {
 		match &error {
 			ServiceError::Locked | ServiceError::Prompt => locked(),
@@ -73,18 +85,14 @@ mod linux {
 		replace: bool,
 	) -> Result<LinuxCredentialKey> {
 		let unavailable = LinuxCredentialKey { available: false, key: None };
-		let vault = match SecretService::connect(EncryptionType::Dh).await {
+		// No session bus (containers, SSH, a stale address in tmux) means no
+		// vault.
+		let Ok(bus) = zbus::Connection::session().await else {
+			return Ok(unavailable);
+		};
+		let vault = match SecretService::connect_with_existing(EncryptionType::Dh, bus).await {
 			Ok(vault) => vault,
-			Err(ServiceError::Unavailable) => return Ok(unavailable),
-			Err(ServiceError::Zbus(zbus::Error::MethodError(name, ..)))
-				if matches!(
-					name.as_str(),
-					"org.freedesktop.DBus.Error.ServiceUnknown"
-						| "org.freedesktop.DBus.Error.NameHasNoOwner"
-				) =>
-			{
-				return Ok(unavailable);
-			},
+			Err(error) if no_service(&error) => return Ok(unavailable),
 			Err(error) => return Err(failed(error)),
 		};
 
