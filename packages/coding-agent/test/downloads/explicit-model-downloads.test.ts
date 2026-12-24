@@ -9,16 +9,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as daemonClientModule from "../../src/daemon/client";
+import type { InferParams } from "../../src/daemon/modules/infer";
+import type { DaemonClient, DaemonTunnel, OpenResult } from "../../src/daemon/protocol";
 import { allowModelDownloads } from "../../src/downloads/consent";
 import {
 	LocalModelMissingError,
 	onMissingLocalModel,
 	resetMissingLocalModelsForTests,
 } from "../../src/downloads/missing-model";
+import * as venv from "../../src/eval/py/venv";
 import { MnemopiEmbedClient } from "../../src/mnemopi/embed-client";
 import { closeTextPrediction, requestTextPrediction } from "../../src/predict/client";
 import { ensureSmolLmWeights, getSmolLmModelDir, reportSmolLmMissing } from "../../src/predict/smollm-weights";
 import { type ConfigurableTransformers, configureTransformers } from "../../src/subprocess/worker-runtime";
+import * as device from "../../src/tiny/device";
+import { ensureTinyMlxRuntime } from "../../src/tiny/mlx-runtime";
 import { getTinyLocalModelSpec } from "../../src/tiny/models";
 import { TinyTitleClient } from "../../src/tiny/title-client";
 import { ensureTtsCheckpoint } from "../../src/tts/checkpoint";
@@ -139,6 +144,63 @@ it("counts a tiny model as downloaded only with all of its files", async () => {
 	expect(await client.isDownloaded(TINY)).toBe(false);
 	await fs.rename(path.join(repo, `${weights}.part`), path.join(repo, weights));
 	expect(await client.isDownloaded(TINY)).toBe(true);
+});
+
+it("runs the ONNX files a download fell back to when the MLX runtime could not be installed", async () => {
+	process.env.PI_TINY_DEVICE = "mlx";
+	spyOn(device, "tinyMlxSupported").mockReturnValue(true);
+	const bootstrap = spyOn(venv, "ensureManagedVenv").mockRejectedValue(new Error("mlx-lm needs `uv` or Python"));
+	const repo = path.join(getTinyModelsCacheDir(), getTinyLocalModelSpec(TINY)!.repo);
+	for (const file of ["config.json", "tokenizer.json", "tokenizer_config.json", "onnx/model_q4.onnx"]) {
+		await Bun.write(path.join(repo, file), "{}");
+	}
+	const client = new TinyTitleClient();
+	// ONNX files from an earlier CPU setup do not stand in for the MLX ones.
+	expect(await client.isDownloaded(TINY)).toBe(false);
+
+	// What the download command's own process leaves behind besides the files.
+	await expect(ensureTinyMlxRuntime()).rejects.toThrow("mlx-lm needs");
+	bootstrap.mockClear();
+	expect(await client.isDownloaded(TINY)).toBe(true);
+
+	const workers: string[] = [];
+	let reply: (chunk: Uint8Array) => void = () => {};
+	const tunnel: Partial<DaemonTunnel> = {
+		start: onData => {
+			reply = onData;
+		},
+		send: data => {
+			const { id, type } = JSON.parse(String(data)) as { id: string; type: string };
+			const answer =
+				type === "load" ? { type: "loaded" } : { type: "text", text: "<title>Fix the login page</title>" };
+			reply(new TextEncoder().encode(`${JSON.stringify({ ...answer, id })}\n`));
+			return true;
+		},
+		unref: () => {},
+		close: () => {},
+	};
+	const daemon: Partial<DaemonClient> = {
+		open: async request => {
+			workers.push((request.params as InferParams).label);
+			return { unit: { id: "unit" }, lease: "lease" } as OpenResult;
+		},
+		attach: async () => tunnel as DaemonTunnel,
+		release: async () => {},
+		onReconnect: () => () => {},
+	};
+	spyOn(daemonClientModule, "daemonClient").mockResolvedValue(daemon as DaemonClient);
+	expect(await client.generate(TINY, "Fix the login page")).toBe("Fix the login page");
+	expect(workers).toEqual([`tiny onnx ${TINY}`]);
+	expect(bootstrap).not.toHaveBeenCalled();
+	expect(hints).toEqual([]);
+	await client.terminate();
+
+	// Another download tries MLX again; once its runtime installs, the model needs its MLX files.
+	bootstrap.mockResolvedValue("python");
+	expect(await client.downloadModel(TINY)).toEqual({ ok: true });
+	expect(workers.at(-1)).toBe(`tiny mlx ${TINY}`);
+	expect(await client.isDownloaded(TINY)).toBe(false);
+	await client.terminate();
 });
 
 it("lets transformers.js read only the cache unless a download was requested", async () => {

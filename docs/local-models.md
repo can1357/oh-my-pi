@@ -81,10 +81,11 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
   memory completions, and local typed judgments use the same backend. Inference runs in the
   Python worker. `PI_TINY_DTYPE` is ignored by MLX. If the venv bootstrap fails (no Python,
   install error, non-Apple host) omp logs a warning and uses the ONNX CPU worker for the rest of
-  the process. Measured on an M4 Max: cold venv install + LFM2.5-230M download + load 15.7s; a
-  second omp instance attaches to a running worker in well under a second; titles 15–60ms after
-  warmup; Qwen3-1.7B (blocked on onnxruntime-node) downloads 984MB and answers a memory
-  extraction in ~200ms.
+  the process. A download then fetches the ONNX files, and later omp runs use them until another
+  `omp tiny-models download` can install the venv. Measured on an M4 Max: cold venv install +
+  LFM2.5-230M download + load 15.7s; a second omp instance attaches to a running worker in well
+  under a second; titles 15–60ms after warmup; Qwen3-1.7B (blocked on onnxruntime-node) downloads
+  984MB and answers a memory extraction in ~200ms.
 - **Quantization: q4 is the sweet spot** — smaller on disk, faster to load, and fast at inference.
   q8/int8 loads slower _and_ infers slower on CPU. Every shipped model defaults to `q4`; override the
   precision persistently with the `providers.tinyModelDtype` setting (`default` keeps `q4`, e.g. `fp16`

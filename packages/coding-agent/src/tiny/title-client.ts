@@ -30,9 +30,15 @@ import { inferenceWorkerEnv, resolveWorkerSpawnCmd, SMOKE_TEST_TIMEOUT_MS } from
 import { MLX_DEVICE, resolveTinyModelDevicePreference, tinyMlxSupported, tinyModelDeviceSettingToEnv } from "./device";
 import { normalizeTinyModelDtype, tinyModelDtypeSettingToEnv } from "./dtype";
 import { formatTitleUserMessage } from "./message-preproc";
-import { ensureTinyMlxRuntime, getTinyMlxModelDir, MLX_LM_VERSION } from "./mlx-runtime";
+import { ensureTinyMlxRuntime, getTinyMlxModelDir, MLX_LM_VERSION, tinyMlxRuntimeFailed } from "./mlx-runtime";
 import MLX_SERVER_SCRIPT from "./mlx-server.py" with { type: "text" };
-import { getTinyLocalModelSpec, isTinyLocalModelKey, missingTinyModel, type TinyLocalModelKey } from "./models";
+import {
+	getTinyLocalModelSpec,
+	isTinyLocalModelKey,
+	missingTinyModel,
+	type TinyLocalModelKey,
+	type TinyTitleLocalModelSpec,
+} from "./models";
 import { normalizeGeneratedTitle } from "./text";
 import {
 	TINY_WORKER_ARG,
@@ -160,6 +166,17 @@ export function tinyWorkerUsesMlx(): boolean {
 	);
 }
 
+/**
+ * Whether inference with `spec` runs on MLX. When the MLX runtime could not be installed, a
+ * download fetched the ONNX files instead, so without MLX files the model belongs to ONNX in
+ * every process. A model ONNX cannot run stays with MLX: only a new download can help it.
+ */
+async function mlxServes(spec: TinyTitleLocalModelSpec): Promise<boolean> {
+	if (!tinyWorkerUsesMlx()) return false;
+	if (spec.onnxUnsupportedReason || !(await tinyMlxRuntimeFailed())) return true;
+	return mlxModelPresent(getTinyMlxModelDir(spec.mlxRepo));
+}
+
 // ── Worker launch ────────────────────────────────────────────────────
 
 /** Idle grace override from {@link TINY_WORKER_IDLE_MS_ENV}. */
@@ -201,11 +218,10 @@ function onnxOpenSpec(modelKey: TinyLocalModelKey, modelEnv: Record<string, stri
 /** Daemon open spec for the MLX worker; installs the mlx-lm runtime first (with progress). */
 async function mlxOpenSpec(
 	modelKey: TinyLocalModelKey,
+	spec: TinyTitleLocalModelSpec,
 	modelEnv: Record<string, string>,
 	emitProgress: (event: TinyTitleProgressEvent) => void,
 ): Promise<InferOpenSpec> {
-	const spec = getTinyLocalModelSpec(modelKey);
-	if (!spec) throw new Error(`Unknown tiny local model: ${modelKey}`);
 	const python = await ensureTinyMlxRuntime(phase =>
 		emitProgress({ modelKey, status: phase, name: `mlx-lm@${MLX_LM_VERSION}` }),
 	);
@@ -289,12 +305,17 @@ export class TinyTitleClient {
 	#downloads = new ModelDownloadActivity(modelKey => getTinyLocalModelSpec(modelKey)?.label ?? modelKey);
 	#nextRequestId = 0;
 
-	/** `active` turns false once the worker opening this spec was replaced or terminated. */
-	async #openSpec(modelKey: TinyLocalModelKey, active: () => boolean): Promise<InferOpenSpec> {
+	/**
+	 * `active` turns false once the worker opening this spec was replaced or terminated.
+	 * A `download` tries MLX again even after its runtime failed to install.
+	 */
+	async #openSpec(modelKey: TinyLocalModelKey, download: boolean, active: () => boolean): Promise<InferOpenSpec> {
+		const spec = getTinyLocalModelSpec(modelKey);
+		if (!spec) throw new Error(`Unknown tiny local model: ${modelKey}`);
 		const modelEnv = tinyModelEnv();
-		if (tinyWorkerUsesMlx()) {
+		if (download ? tinyWorkerUsesMlx() : await mlxServes(spec)) {
 			try {
-				return await mlxOpenSpec(modelKey, modelEnv, event => {
+				return await mlxOpenSpec(modelKey, spec, modelEnv, event => {
 					if (active()) this.#emitProgress(event);
 				});
 			} catch (error) {
@@ -340,7 +361,7 @@ export class TinyTitleClient {
 	async isDownloaded(modelKey: TinyLocalModelKey): Promise<boolean> {
 		const spec = getTinyLocalModelSpec(modelKey);
 		if (!spec) return false;
-		if (tinyWorkerUsesMlx()) return mlxModelPresent(getTinyMlxModelDir(spec.mlxRepo));
+		if (await mlxServes(spec)) return mlxModelPresent(getTinyMlxModelDir(spec.mlxRepo));
 		const dtype = normalizeTinyModelDtype(tinyModelEnv().PI_TINY_DTYPE) ?? spec.dtype;
 		return transformersModelPresent(path.join(getTinyModelsCacheDir(), spec.repo), TEXT_GENERATION_LAYOUT, dtype);
 	}
@@ -447,7 +468,7 @@ export class TinyTitleClient {
 			onAbort();
 		};
 		try {
-			worker = this.#ensureWorker(pending.modelKey);
+			worker = this.#ensureWorker(pending.modelKey, pending.kind === "load");
 			this.#pending.set(request.id, pending);
 			signal?.addEventListener("abort", abort, { once: true });
 			worker.connection.send(request);
@@ -476,7 +497,7 @@ export class TinyTitleClient {
 		await Promise.all(workers.map(worker => worker.connection.close()));
 	}
 
-	#ensureWorker(modelKey: TinyLocalModelKey): ModelWorker {
+	#ensureWorker(modelKey: TinyLocalModelKey, download = false): ModelWorker {
 		const envKey = tinyModelEnvKey();
 		const existing = this.#workers.get(modelKey);
 		if (existing) {
@@ -489,7 +510,7 @@ export class TinyTitleClient {
 		const worker: ModelWorker = {
 			envKey,
 			connection: new InferConnection<TinyWorkerRequest, TinyWorkerResponse>(
-				() => this.#openSpec(modelKey, () => this.#workers.get(modelKey) === worker),
+				() => this.#openSpec(modelKey, download, () => this.#workers.get(modelKey) === worker),
 				message => this.#handleMessage(modelKey, message),
 				error => {
 					// Only the current connection's loss matters; a replaced one was already dropped.
