@@ -530,6 +530,18 @@ test("a Tern chat link typed by hand stays text until it ends; the same link pas
 	type(")");
 	expect(composer.richText()).toMatchObject([{ type: "mention", link: `${link}&pane=3` }]);
 
+	// Text on the next line does not end it either; a space does.
+	const above = make({});
+	above.composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
+	above.composer.setText("\nbelow");
+	above.composer.setCursor(0);
+	for (const key of `[Old](${link}&pane=3)`) above.type(key);
+	expect(above.composer.richText()).toMatchObject([{ type: "mention", link: `${link}&pane=3` }, "\nbelow"]);
+	above.composer.setText("\nbelow");
+	above.composer.setCursor(0);
+	for (const key of `${link}&pane=4 `) above.type(key);
+	expect(above.composer.richText()).toMatchObject([{ type: "mention", link: `${link}&pane=4` }, " \nbelow"]);
+
 	const pasted = make({});
 	pasted.composer.setRichTextParser({ mentionHost: { sessionTitle: () => "Auth debug" } });
 	pasted.composer.setWordCompletion({ revision: () => 0, getWordCompletion: () => "s", wordCompletionFeedback() {} });

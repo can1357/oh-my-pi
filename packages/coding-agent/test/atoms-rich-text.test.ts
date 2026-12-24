@@ -182,7 +182,7 @@ describe("parser and secret projections", () => {
 				expect(parseTypedRichText(text, { mentionHost: known })).toEqual([text]);
 		});
 
-		it("open the link on click, copy as session://, and survive a rich copy", () => {
+		it("carry the Tern link as their target, reach the model as session://, and survive a rich copy", () => {
 			const rich = parseTypedRichText(link, { mentionHost: known });
 			expect(richTextToSpans(rich)[0]?.href).toBe(link);
 			const { text, termChips } = richTextToMarkdownView(rich);

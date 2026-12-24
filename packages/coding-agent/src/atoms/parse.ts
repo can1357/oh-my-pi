@@ -135,6 +135,19 @@ export function ternChatSessionUrl(link: string): string | undefined {
 	return id && /^[\w-]+$/.test(id) ? `session://${id}` : undefined;
 }
 
+/**
+ * A Tern chat mention as this machine sees it: `session://` for a session it has a title for, else the whole link,
+ * since the chat may live on another machine. Clipboard mentions carry the choice of the machine they were copied on.
+ */
+export function rebindTernChatMention(atom: MentionAtom, host: MentionChipHost): MentionAtom {
+	const link = atom.link ?? (atom.url.startsWith("tern:") ? atom.url : undefined);
+	const url = link && ternChatSessionUrl(link);
+	if (!url) return atom;
+	if (host.sessionTitle?.(url.slice(10))) return { ...mentionAtom(url, host)!, link };
+	const { link: _, ...rest } = atom;
+	return { ...rest, url: link };
+}
+
 export function mentionAtomRanges(
 	text: string,
 	host: MentionChipHost = {},

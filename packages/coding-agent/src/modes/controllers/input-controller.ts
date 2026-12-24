@@ -16,6 +16,7 @@ import {
 	legacyTextToRichText,
 	numberedChipLabel,
 	obfuscateRichText,
+	rebindTernChatMention,
 	richTextToLlmText,
 	richTextToPlainCopy,
 	shiftAudioAtoms,
@@ -4199,6 +4200,8 @@ export class InputController {
 				if (part.ref && session.obfuscator?.describePlaceholder(`$$${part.ref}$$`)) parts.push(part);
 			} else if (part.type === "paste") {
 				parts.push({ ...part, content: await this.#protectClipboardParts(part.content) });
+			} else if (part.type === "mention") {
+				parts.push(rebindTernChatMention(part, session.mentionHost));
 			} else {
 				parts.push(part);
 			}

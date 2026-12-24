@@ -1353,7 +1353,9 @@ export class Composer {
 		for (const { from, to, matchEnd, closed, atom } of typedRichTextRanges(syntax, options)) {
 			if (from < start || to > end) continue;
 			const settled = complete || closed === "always" || (pasted && closed === "pasted");
-			if (!settled && matchEnd === before.text.length) continue;
+			// A link still being typed stays open wherever in the draft it is.
+			const editing = closed === "pasted" && cursor > from && cursor <= matchEnd;
+			if (!settled && (editing || matchEnd === before.text.length)) continue;
 			while (before.atoms[existing] && before.atoms[existing]!.to <= from) existing++;
 			const position = before.atoms[existing];
 			if (position && position.from < to) continue;

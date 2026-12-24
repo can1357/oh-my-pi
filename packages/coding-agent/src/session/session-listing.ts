@@ -1343,8 +1343,6 @@ async function holdsEntry(file: string, id: string, storage: SessionStorage): Pr
 	return found;
 }
 
-export { parseSessionFileName };
-
 /** Options for {@link findSessionContinuation}. */
 export interface FindSessionContinuationOptions {
 	/**
