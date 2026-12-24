@@ -18,6 +18,7 @@ import type {
 	CursorMcpCall,
 	CursorMcpResource,
 	CursorMcpResourceContent,
+	CursorPiCall,
 	Judge,
 	CursorShellStreamCallbacks,
 	CursorTodoSnapshot,
@@ -37,6 +38,19 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
+import type {
+	DiagnosticsArgs,
+	GrepArgs,
+	LsArgs,
+	PiBashExecArgs,
+	PiEditExecArgs,
+	PiFindExecArgs,
+	PiGrepExecArgs,
+	PiLsExecArgs,
+	PiReadExecArgs,
+	PiWriteExecArgs,
+	ShellArgs,
+} from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { type } from "@oh-my-pi/omptype";
 import { editDiffString, type EditTarget } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
@@ -833,7 +847,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return await executeTool(options, "read", toolCallId, { path: composed }, frame);
 	}
 
-	async ls(args: Parameters<NonNullable<ICursorExecHandlers["ls"]>>[0], frame?: CursorExecFrameContext) {
+	async ls(args: LsArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		// Redirect ls to read tool, which handles directories
 		const toolResultMessage = await executeTool(this.options, "read", toolCallId, { path: args.path }, frame);
@@ -846,7 +860,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * "use skip=N for the next page" advice counts in — so an unforwarded
 	 * offset re-runs the identical search and returns page one forever.
 	 */
-	async grep(args: Parameters<NonNullable<ICursorExecHandlers["grep"]>>[0], frame?: CursorExecFrameContext) {
+	async grep(args: GrepArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const searchPath = args.glob ? `${args.path || "."}/${args.glob}` : args.path || ".";
 		const scoped = this.options.createGrepTool?.({
@@ -903,7 +917,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return toolResultMessage;
 	}
 
-	async shell(args: Parameters<NonNullable<ICursorExecHandlers["shell"]>>[0], frame?: CursorExecFrameContext) {
+	async shell(args: ShellArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const timeoutSeconds = shellDeadlineSeconds(args);
 		const toolResultMessage = await executeTool(
@@ -1013,10 +1027,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
 	}
 
-	async diagnostics(
-		args: Parameters<NonNullable<ICursorExecHandlers["diagnostics"]>>[0],
-		frame?: CursorExecFrameContext,
-	) {
+	async diagnostics(args: DiagnosticsArgs, frame?: CursorExecFrameContext) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const toolResultMessage = await executeTool(
 			this.options,
@@ -1046,7 +1057,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * the range has to be composed onto the path or ranged reads silently
 	 * return the whole file.
 	 */
-	async piRead(call: Parameters<NonNullable<ICursorExecHandlers["piRead"]>>[0], frame?: CursorExecFrameContext) {
+	async piRead(call: CursorPiCall<PiReadExecArgs>, frame?: CursorExecFrameContext) {
 		const { path: readPath, offset, limit } = call.args;
 		const composed = piReadPath(readPath, await resolveCursorReadOffset(this.options, readPath, offset), limit);
 		// A present `limit: 0` asks for zero lines. The reference slices an empty
@@ -1058,7 +1069,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return await executeTool(this.options, "read", call.toolCallId, { path: cursorRawReadPath(composed) }, frame);
 	}
 
-	async piBash(call: Parameters<NonNullable<ICursorExecHandlers["piBash"]>>[0], frame?: CursorExecFrameContext) {
+	async piBash(call: CursorPiCall<PiBashExecArgs>, frame?: CursorExecFrameContext) {
 		return await executeTool(
 			this.options,
 			"bash",
@@ -1083,13 +1094,13 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * from {@link CursorExecBridgeOptions.tools}: the registry's `edit` is in
 	 * the session's configured mode, whose schema rejects these arguments.
 	 */
-	async piEdit(call: Parameters<NonNullable<ICursorExecHandlers["piEdit"]>>[0], frame?: CursorExecFrameContext) {
+	async piEdit(call: CursorPiCall<PiEditExecArgs>, frame?: CursorExecFrameContext) {
 		const edits = call.args.edits.map(edit => ({ old_string: edit.oldText, new_string: edit.newText }));
 		const args = edits.length === 1 ? { path: call.args.path, ...edits[0] } : { path: call.args.path, edits };
 		return await executeTool(this.options, "edit", call.toolCallId, args, frame, this.options.getEditReplaceTool?.());
 	}
 
-	async piWrite(call: Parameters<NonNullable<ICursorExecHandlers["piWrite"]>>[0], frame?: CursorExecFrameContext) {
+	async piWrite(call: CursorPiCall<PiWriteExecArgs>, frame?: CursorExecFrameContext) {
 		return await executeTool(
 			this.options,
 			"write",
@@ -1114,7 +1125,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * so a present `0` context means "no context lines", not "use the default".
 	 * Without the factory the shared instance runs with session defaults.
 	 */
-	async piGrep(call: Parameters<NonNullable<ICursorExecHandlers["piGrep"]>>[0], frame?: CursorExecFrameContext) {
+	async piGrep(call: CursorPiCall<PiGrepExecArgs>, frame?: CursorExecFrameContext) {
 		const { pattern, path, glob, ignoreCase, literal, context, limit } = call.args;
 		const scoped =
 			context !== undefined || limit !== undefined
@@ -1146,7 +1157,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * reference clamps it with `Math.max(1, limit ?? 1000)`, and an unset limit
 	 * leaves the local tool's own default in place.
 	 */
-	async piFind(call: Parameters<NonNullable<ICursorExecHandlers["piFind"]>>[0], frame?: CursorExecFrameContext) {
+	async piFind(call: CursorPiCall<PiFindExecArgs>, frame?: CursorExecFrameContext) {
 		const { pattern, path, limit } = call.args;
 		return await executeTool(
 			this.options,
@@ -1164,7 +1175,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * Redirected to `read`, which lists directories — same as the legacy `ls`.
 	 * The frame's entry `limit` is not mapped; see {@link piLsPath}.
 	 */
-	async piLs(call: Parameters<NonNullable<ICursorExecHandlers["piLs"]>>[0], frame?: CursorExecFrameContext) {
+	async piLs(call: CursorPiCall<PiLsExecArgs>, frame?: CursorExecFrameContext) {
 		return await executeTool(this.options, "read", call.toolCallId, { path: piLsPath(call.args.path) }, frame);
 	}
 
