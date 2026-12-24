@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { runEvalCancel, runEvalStatus, runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { fileToolSession } from "../../helpers/Ucodingagen26";
 import { runPrelude } from "./run-prelude";
 
 interface BridgeRequest {
@@ -399,7 +399,7 @@ describe("python prelude", () => {
 	it("returns settled turn-1 results from wait() when a keep-alive agent reactivates mid-wait", async () => {
 		const manager = new AsyncJobManager({});
 		try {
-			const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+			const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 			const releaseFirst = Promise.withResolvers<string>();
 			const releaseSecond = Promise.withResolvers<string>();
 			const releaseTurn2 = Promise.withResolvers<string>();
@@ -452,10 +452,7 @@ describe("python prelude", () => {
 		for (const order of ["fast-first", "slow-first"] as const) {
 			const manager = new AsyncJobManager({});
 			try {
-				const session = {
-					asyncJobManager: manager,
-					getAgentId: () => "Main",
-				} as Partial<ToolSession> as ToolSession;
+				const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 				const releaseSlow = Promise.withResolvers<string>();
 				const releaseTurn3 = Promise.withResolvers<string>();
 				manager.register("task", "fast", async () => "turn-1", {
@@ -546,7 +543,7 @@ describe("python prelude", () => {
 	it("controls the registered jobId while keeping the agent name for handle links and messages", async () => {
 		const manager = new AsyncJobManager({});
 		try {
-			const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+			const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 			const releaseFollowUp = Promise.withResolvers<string>();
 			const releaseSecond = Promise.withResolvers<string>();
 			manager.register("task", "Review", () => releaseFollowUp.promise, {

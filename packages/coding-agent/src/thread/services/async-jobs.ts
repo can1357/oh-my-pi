@@ -218,6 +218,62 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 	return result;
 }
 
+const MAX_SETTLED_WIRES = 256;
+const SETTLED_WIRE_TTL_MS = 60_000;
+
+interface SettledWireEntry {
+	wire: AsyncJobWire;
+	timer: NodeJS.Timeout;
+}
+
+const trackedJobs = new WeakSet<AsyncJob>();
+const pendingJobs = new WeakMap<AsyncJobManager, Map<number, AsyncJob>>();
+const settledWires = new WeakMap<AsyncJobManager, Map<number, SettledWireEntry>>();
+
+function recordSettledWire(manager: AsyncJobManager, wire: AsyncJobWire): void {
+	let entries = settledWires.get(manager);
+	if (!entries) {
+		entries = new Map();
+		settledWires.set(manager, entries);
+	}
+	const existing = entries.get(wire.generation);
+	if (existing) clearTimeout(existing.timer);
+	entries.delete(wire.generation);
+	while (entries.size >= MAX_SETTLED_WIRES) {
+		const oldest = entries.keys().next().value;
+		if (oldest === undefined) break;
+		const oldEntry = entries.get(oldest);
+		if (oldEntry) clearTimeout(oldEntry.timer);
+		entries.delete(oldest);
+	}
+	const timer = setTimeout(() => {
+		const current = settledWires.get(manager);
+		if (current?.get(wire.generation)?.timer === timer) current.delete(wire.generation);
+	}, SETTLED_WIRE_TTL_MS);
+	timer.unref?.();
+	entries.set(wire.generation, { wire, timer });
+}
+
+function trackRunningJob(manager: AsyncJobManager, job: AsyncJob): void {
+	if (job.status !== "running" || trackedJobs.has(job)) return;
+	trackedJobs.add(job);
+	let pending = pendingJobs.get(manager);
+	if (!pending) {
+		pending = new Map();
+		pendingJobs.set(manager, pending);
+	}
+	pending.set(job.generation, job);
+	void job.promise.finally(() => {
+		pendingJobs.get(manager)?.delete(job.generation);
+		recordSettledWire(manager, toJobWire(job));
+	});
+}
+
+function toTrackedJobWire(manager: AsyncJobManager, job: AsyncJob): AsyncJobWire {
+	trackRunningJob(manager, job);
+	return toJobWire(job);
+}
+
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 let cleanups: PeerCleanups | undefined;
 
@@ -299,7 +355,9 @@ function serveManager(
 					},
 					opts,
 				);
-				return { id, generation: manager.getJob(id)!.generation };
+				const job = manager.getJob(id)!;
+				trackRunningJob(manager, job);
+				return { id, generation: job.generation };
 			} catch (error) {
 				stop?.();
 				throw error;
@@ -309,14 +367,14 @@ function serveManager(
 			manager.publishCompleted(type, label, result, options),
 		publishFailed: (manager, type, label, errorText, options) =>
 			manager.publishFailed(type, label, errorText, options),
-		cancel: (manager, id, filter) => manager.cancel(id, filter),
+		cancel: (manager, id, filter, generation) => manager.cancel(id, filter, generation),
 		getJob: (manager, id) => {
 			const job = manager.getJob(id);
-			return job ? toJobWire(job) : undefined;
+			return job ? toTrackedJobWire(manager, job) : undefined;
 		},
-		getRunningJobs: (manager, filter) => toJobWires(manager.getRunningJobs(filter)),
+		getRunningJobs: (manager, filter) => manager.getRunningJobs(filter).map(job => toTrackedJobWire(manager, job)),
 		getRecentJobs: (manager, limit, filter) => toJobWires(manager.getRecentJobs(limit, filter)),
-		getAllJobs: (manager, filter) => toJobWires(manager.getAllJobs(filter)),
+		getAllJobs: (manager, filter) => manager.getAllJobs(filter).map(job => toTrackedJobWire(manager, job)),
 		backgroundJob: (manager, jobId, options) => manager.backgroundJob(jobId, options),
 		releaseForegroundJob: (manager, jobId) => manager.releaseForegroundJob(jobId),
 		setForegroundWindowSpent: (manager, jobId, generation, spent) => {
@@ -349,12 +407,22 @@ function serveManager(
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
 		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt) => manager.cancelAndReapOwnerJobs(ownerId, deadlineAt),
 		drainDeliveries: (manager, options) => manager.drainDeliveries(options),
-		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
+		isDeliverySuppressed: (manager, jobId, generation) => manager.isDeliverySuppressed(jobId, generation),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
 		whenSettled: async (manager, jobId, generation) => {
 			const job = manager.getJob(jobId);
-			if (job?.generation === generation) await job.promise;
+			if (job?.generation === generation) {
+				await job.promise;
+				return toJobWire(job);
+			}
+			const pending = pendingJobs.get(manager)?.get(generation);
+			if (pending?.id === jobId) {
+				await pending.promise;
+				return toJobWire(pending);
+			}
+			const settled = settledWires.get(manager)?.get(generation)?.wire;
+			return settled?.id === jobId ? settled : undefined;
 		},
 		signal: (manager, jobId, generation) => {
 			const job = manager.getJob(jobId);

@@ -3652,7 +3652,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const dispatch = {
 				isStale: (entry: AsyncResultEntry) =>
 					entry.epoch !== this.#asyncDeliveryEpoch ||
-					manager.isDeliverySuppressed(entry.jobId) ||
+					manager.isDeliverySuppressed(entry.jobId, entry.job?.generation) ||
 					manager.isJobResultConsumed(entry.jobId) ||
 					this.#staleJobDelivery(manager, entry.job),
 				build: (entries: AsyncResultEntry[]) => buildAsyncResultBatchMessage(entries, manager),
@@ -4986,7 +4986,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<void> {
 		if (this.#isDisposed) return;
 		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+		if (manager.isDeliverySuppressed(jobId, job?.generation)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
 		if (job && tanRequest !== undefined) {
 			await this.#deliverTanResult(jobId, job, tanRequest);
@@ -5012,7 +5012,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await delivery;
 		} catch (error) {
 			if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+			if (manager.isDeliverySuppressed(jobId, job?.generation))
+				throw new Error(yieldQueueStaleMessage("async-result"));
 			throw error;
 		}
 	}
@@ -5033,7 +5034,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#isDisposed) return;
 		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
 			throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
+		if (checkSuppressed && manager.isDeliverySuppressed(jobId, job?.generation))
 			throw new Error(yieldQueueStaleMessage("async-result"));
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
 		return { jobId, result: formatted, job, durationMs, epoch };
@@ -5055,7 +5056,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.#isDisposed) return;
 		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
-		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
+		if (manager.isDeliverySuppressed(job.id, job.generation)) throw new Error(yieldQueueStaleMessage("async-result"));
 		// Job rows list in registration order; this member reads as the row its delivery carries.
 		const members = manager
 			.getAllJobs({ ownerId: job.ownerId })
@@ -5066,7 +5067,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#waveClaims.get(member.id)?.generation !== member.generation &&
 						this.#waveQueued.get(member.id) !== member.generation &&
 						manager.isDeliveryPending(member.id) &&
-						!manager.isDeliverySuppressed(member.id)),
+						!manager.isDeliverySuppressed(member.id, member.generation)),
 			)
 			.map(member => (member.id === job.id ? job : member));
 		if (!members.includes(job)) members.unshift(job);
@@ -5091,7 +5092,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
 			// or comes back when the watch ends, and the next batch collects them together.
 			const deferred = members.some(
-				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
+				member =>
+					manager.isDeliverySuppressed(member.id, member.generation) && !manager.isJobResultConsumed(member.id),
 			);
 			for (; next < entries.length; next++) {
 				const settled = entries[next]!;
@@ -5111,7 +5113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					continue;
 				}
 				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
-				if (manager.isDeliverySuppressed(entry.jobId)) {
+				if (manager.isDeliverySuppressed(entry.jobId, entry.job?.generation)) {
 					reject(new Error(yieldQueueStaleMessage("async-result")));
 					continue;
 				}
@@ -5128,7 +5130,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const member of members) {
 				const claim = this.#waveClaims.get(member.id);
 				if (claim?.generation !== member.generation) continue;
-				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id))
+				if (!manager.isDeliveryPending(member.id) || manager.isDeliverySuppressed(member.id, member.generation))
 					this.#waveClaims.delete(member.id);
 			}
 		} catch (error) {

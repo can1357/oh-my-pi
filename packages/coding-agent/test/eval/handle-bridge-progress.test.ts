@@ -1,6 +1,5 @@
 import { afterEach, expect, test, vi } from "bun:test";
 import { AsyncJobManager } from "../../src/async";
-import { Settings } from "../../src/config/settings";
 import { getAgentHandleSnapshot, runEvalAgent } from "../../src/eval/agent-bridge";
 import { runEvalCancel, runEvalWait } from "../../src/eval/handle-bridge";
 import * as taskDiscovery from "../../src/task/discovery";
@@ -263,7 +262,7 @@ test("runEvalWait preserves settled generation when a keep-alive agent reactivat
 	const manager = new AsyncJobManager({});
 	managers.push(manager);
 	const deliveries: Array<{ jobId: string; text: string }> = [];
-	const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+	const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 
 	const releaseFirst = Promise.withResolvers<string>();
 	const releaseSecond = Promise.withResolvers<string>();
@@ -318,7 +317,7 @@ test("runEvalWait preserves settled generation when a keep-alive agent reactivat
 test("aborting runEvalWait does not cancel a reactivated turn of an already-settled handle", async () => {
 	const manager = new AsyncJobManager({});
 	managers.push(manager);
-	const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+	const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 
 	const releaseFirst = Promise.withResolvers<string>();
 	const releaseSecond = Promise.withResolvers<string>();
@@ -399,15 +398,11 @@ test("runEvalAgent retains turn-1 snapshot when immediate eviction and reactivat
 
 	const manager = new AsyncJobManager({ retentionMs: 0 });
 	managers.push(manager);
-	const session = {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(),
+	const session = fileToolSession("/tmp", {
 		asyncJobManager: manager,
 		getAgentId: () => "Main",
-		getSessionSpawns: () => "*",
 		getSessionFile: () => null,
-	} as unknown as ToolSession;
+	});
 
 	const handle = await runEvalAgent({ prompt: "turn 1" }, { session });
 	const turn1Job = manager.getJob(handle.id)!;
@@ -437,7 +432,7 @@ test("timed-out runEvalWait does not consume a newer generation reusing a settle
 	vi.useFakeTimers();
 	const manager = new AsyncJobManager({ consumedResultEvictionMs: 30_000 });
 	managers.push(manager);
-	const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+	const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 
 	const releaseSlow = Promise.withResolvers<string>();
 	manager.register("task", "slow", () => releaseSlow.promise, { id: "slow", ownerId: "Main", agentId: "slow" });
@@ -473,7 +468,7 @@ test("runEvalWait dismisses an evicted job's still-parked delivery once a long w
 	vi.useFakeTimers();
 	const manager = new AsyncJobManager({ retentionMs: 5 * 60 * 1000 });
 	managers.push(manager);
-	const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+	const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 
 	const releaseDeliveryGate = Promise.withResolvers<void>();
 	const committedDeliveries: string[] = [];
@@ -526,7 +521,7 @@ test("runEvalWait does not dismiss a newer expired run's queued delivery when re
 	vi.useFakeTimers();
 	const manager = new AsyncJobManager({ retentionMs: 5 * 60 * 1000 });
 	managers.push(manager);
-	const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+	const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 
 	const deliveries: Array<{ jobId: string; text: string }> = [];
 	const releaseSink = Promise.withResolvers<void>();
@@ -587,7 +582,7 @@ test("runEvalWait drops only the matched generation's queued delivery when two e
 	vi.useFakeTimers();
 	const manager = new AsyncJobManager({ retentionMs: 100 });
 	managers.push(manager);
-	const session = { asyncJobManager: manager, getAgentId: () => "Main" } as Partial<ToolSession> as ToolSession;
+	const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
 
 	const deliveries: Array<{ jobId: string; text: string }> = [];
 	let allowDelivery = false;
@@ -650,6 +645,82 @@ test("runEvalWait drops only the matched generation's queued delivery when two e
 	expect(deliveries).toEqual([{ jobId: "first", text: "turn-2" }]);
 });
 
+test("runEvalWait suppresses only the matched generation when two expired runs have parked receipts", async () => {
+	vi.useFakeTimers();
+	const manager = new AsyncJobManager({ retentionMs: 100 });
+	managers.push(manager);
+	const session = fileToolSession(process.cwd(), { asyncJobManager: manager, getAgentId: () => "Main" });
+
+	const deliveries: Array<{ jobId: string; text: string }> = [];
+	const receipts = new Map<number, PromiseWithResolvers<void>>();
+	const parked = new Map<number, PromiseWithResolvers<void>>();
+	const waitParked = (generation: number) => {
+		let deferred = parked.get(generation);
+		if (!deferred) {
+			deferred = Promise.withResolvers<void>();
+			parked.set(generation, deferred);
+		}
+		return deferred;
+	};
+	manager.registerDeliverySink("Main", async (jobId, text, job) => {
+		const generation = job?.generation;
+		if (generation !== undefined) {
+			const receipt = Promise.withResolvers<void>();
+			receipts.set(generation, receipt);
+			waitParked(generation).resolve();
+			await receipt.promise;
+		}
+		if (manager.isDeliverySuppressed(jobId, generation)) return;
+		deliveries.push({ jobId, text });
+	});
+
+	const releaseSlow = Promise.withResolvers<string>();
+	manager.register("task", "first", async () => "turn-1", { id: "first", ownerId: "Main", agentId: "first" });
+	const turn1Gen = manager.getJob("first")!.generation;
+	manager.register("task", "slow", () => releaseSlow.promise, { id: "slow", ownerId: "Main", agentId: "slow" });
+
+	const waitPromise = runEvalWait(
+		{
+			items: [
+				{ kind: "agent", id: "first", generation: turn1Gen },
+				{ kind: "agent", id: "slow" },
+			],
+		},
+		{ session },
+	);
+
+	await manager.getJob("first")?.promise;
+	await waitParked(turn1Gen).promise;
+	vi.advanceTimersByTime(101);
+	expect(manager.getJob("first")).toBeUndefined();
+
+	manager.register("task", "first", async () => "turn-2", { id: "first", ownerId: "Main", agentId: "first" });
+	const turn2Gen = manager.getJob("first")!.generation;
+	await manager.getJob("first")?.promise;
+	await waitParked(turn2Gen).promise;
+	vi.advanceTimersByTime(101);
+	expect(manager.getJob("first")).toBeUndefined();
+
+	releaseSlow.resolve("slow-done");
+	const waited = await waitPromise;
+	expect(waited).toEqual({
+		items: [
+			{ kind: "agent", id: "first", status: "completed", text: "turn-1" },
+			{ kind: "agent", id: "slow", status: "completed", text: "slow-done" },
+		],
+	});
+	expect(manager.isDeliverySuppressed("first", turn1Gen)).toBe(true);
+	expect(manager.isDeliverySuppressed("first", turn2Gen)).toBe(false);
+	expect(manager.isDeliverySuppressed("first")).toBe(false);
+	expect(manager.isDeliverySuperseded("first")).toBe(false);
+
+	receipts.get(turn1Gen)!.resolve();
+	receipts.get(turn2Gen)!.resolve();
+	await manager.drainDeliveries({ filter: { ownerId: "Main" } });
+	expect(deliveries).toEqual([{ jobId: "first", text: "turn-2" }]);
+	expect(manager.isDeliverySuppressed("first", turn1Gen)).toBe(false);
+});
+
 test("runEvalAgent uses the registered job id when a follow-up already holds the reserved agent name", async () => {
 	vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({
 		agents: [{ name: "task", description: "Task agent", systemPrompt: "Handle task", source: "bundled" }],
@@ -704,15 +775,11 @@ test("runEvalAgent uses the registered job id when a follow-up already holds the
 
 	const manager = new AsyncJobManager({});
 	managers.push(manager);
-	const session = {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(),
+	const session = fileToolSession("/tmp", {
 		asyncJobManager: manager,
 		getAgentId: () => "Main",
-		getSessionSpawns: () => "*",
 		getSessionFile: () => null,
-	} as unknown as ToolSession;
+	});
 
 	try {
 		// First helper reserves agent name "Review" and keeps its job row listed; its follow-up gets job id "Review-2".

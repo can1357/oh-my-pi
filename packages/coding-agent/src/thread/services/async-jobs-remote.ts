@@ -108,29 +108,29 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly holdsRun?: boolean;
 	readonly deadlineAt?: number;
 	readonly quietEligible?: boolean;
-	readonly quiet?: boolean;
+	#quiet?: boolean;
 	readonly outputs?: JobOutputSet;
 	#resultTail?: JobResultTail;
 	readonly id: string;
 	readonly type: AsyncJobType;
-	readonly status: AsyncJob["status"];
+	#status: AsyncJob["status"];
 	readonly startTime: number;
 	#endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
 	readonly toolCallId?: string;
-	readonly resultText?: string;
-	readonly errorText?: string;
-	readonly structured?: AsyncJob["structured"];
+	#resultText?: string;
+	#errorText?: string;
+	#structured?: AsyncJob["structured"];
 	readonly progressText?: string;
-	readonly latestDetails?: AsyncJobDetails;
+	#latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
-	readonly agentOutputPublished?: boolean;
+	#agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
-	readonly waveHeldUntil?: number;
+	#waveHeldUntil?: number;
 	readonly process?: AsyncJobProcess;
 	readonly widgetInputs?: JobWidgetInputs;
 	readonly #manager: RemoteAsyncJobManager;
@@ -141,32 +141,32 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.#manager = manager;
 		this.id = wire.id;
 		this.type = wire.type;
-		this.status = wire.status;
+		this.#status = wire.status;
 		this.startTime = wire.startTime;
 		this.generation = wire.generation;
 		this.origin = wire.origin;
 		this.holdsRun = wire.holdsRun;
 		this.deadlineAt = wire.deadlineAt;
 		this.quietEligible = wire.quietEligible;
-		this.quiet = wire.quiet;
+		this.#quiet = wire.quiet;
 		this.#resultTail = wire.resultTail;
 		this.#endTime = wire.endTime;
 		if (wire.hasOutputs) this.outputs = local?.outputs ?? manager.outputsFor(wire.id, wire.generation);
 		this.label = wire.label;
 		this.intent = wire.intent;
 		this.toolCallId = wire.toolCallId;
-		this.resultText = wire.resultText;
-		this.errorText = wire.errorText;
-		this.structured = wire.structured;
+		this.#resultText = wire.resultText;
+		this.#errorText = wire.errorText;
+		this.#structured = wire.structured;
 		this.progressText = wire.progressText;
-		this.latestDetails = wire.latestDetails;
+		this.#latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
 		this.agentId = wire.agentId;
-		this.agentOutputPublished = wire.agentOutputPublished;
+		this.#agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
 		this.deliveryGroup = wire.deliveryGroup;
-		this.waveHeldUntil = wire.waveHeldUntil;
+		this.#waveHeldUntil = wire.waveHeldUntil;
 		this.#foregroundWindowSpent = wire.foregroundWindowSpent;
 		const pids = wire.process?.pids ?? [];
 		this.process =
@@ -180,6 +180,38 @@ export class RemoteAsyncJob implements AsyncJob {
 					}
 				: undefined);
 		this.widgetInputs = local?.widgetInputs;
+	}
+
+	get status(): AsyncJob["status"] {
+		return this.#status;
+	}
+
+	get quiet(): boolean | undefined {
+		return this.#quiet;
+	}
+
+	get resultText(): string | undefined {
+		return this.#resultText;
+	}
+
+	get errorText(): string | undefined {
+		return this.#errorText;
+	}
+
+	get structured(): AsyncJob["structured"] {
+		return this.#structured;
+	}
+
+	get latestDetails(): AsyncJobDetails | undefined {
+		return this.#latestDetails;
+	}
+
+	get agentOutputPublished(): boolean | undefined {
+		return this.#agentOutputPublished;
+	}
+
+	get waveHeldUntil(): number | undefined {
+		return this.#waveHeldUntil;
 	}
 
 	get resultTail(): JobResultTail | undefined {
@@ -200,9 +232,27 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.#endTime = value;
 	}
 
-	/** Settles when main's run promise settles; never rejects. */
+	/** Settles when main's run promise settles, hydrating the terminal row snapshot; never rejects. */
 	get promise(): Promise<void> {
-		return this.#manager.whenSettled(this.id, this.generation);
+		if (this.#status !== "running") return Promise.resolve();
+		return this.#manager.whenSettledWire(this.id, this.generation).then(wire => {
+			if (wire && wire.id === this.id && wire.generation === this.generation) this.#applySettled(wire);
+		});
+	}
+
+	#applySettled(wire: AsyncJobWire): void {
+		if (wire.status === "running") return;
+		this.#status = wire.status;
+		this.#endTime = wire.endTime;
+		this.#resultText = wire.resultText;
+		this.#errorText = wire.errorText;
+		this.#structured = wire.structured;
+		this.#latestDetails = wire.latestDetails;
+		this.#agentOutputPublished = wire.agentOutputPublished;
+		this.#quiet = wire.quiet;
+		this.#resultTail = wire.resultTail;
+		this.#waveHeldUntil = wire.waveHeldUntil;
+		this.#foregroundWindowSpent = wire.foregroundWindowSpent;
 	}
 
 	/** Local controller aborted when main aborts the job. */
@@ -308,7 +358,7 @@ export class RemoteAsyncJobManager
 	readonly tailCursors = new TailCursorStore(this);
 	readonly #remote: RemoteObject<AsyncJobManagerProtocol>;
 	readonly #local = new Map<number, LocalInputs>();
-	readonly #settled = new Map<number, Promise<void>>();
+	readonly #settled = new Map<number, Promise<AsyncJobWire | undefined>>();
 	readonly #controllers = new Map<number, AbortController>();
 	#widgets: RemoteJobWidgets | null | undefined;
 
@@ -448,16 +498,23 @@ export class RemoteAsyncJobManager
 		);
 	}
 
-	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */
+	/** One main `whenSettled` call per job generation while it is pending; resolves (never rejects) on settle or link loss. */
 	whenSettled(jobId: string, generation: number): Promise<void> {
+		return this.whenSettledWire(jobId, generation).then(() => undefined);
+	}
+
+	/** Fetch and share the terminal row projection for one job generation while settlement is pending. */
+	whenSettledWire(jobId: string, generation: number): Promise<AsyncJobWire | undefined> {
 		let settled = this.#settled.get(generation);
 		if (!settled) {
 			settled = this.#remote.call("whenSettled", jobId, generation).then(
-				() => {
+				wire => {
 					this.#settled.delete(generation);
+					return wire;
 				},
 				() => {
 					this.#settled.delete(generation);
+					return undefined;
 				},
 			);
 			this.#settled.set(generation, settled);

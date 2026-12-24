@@ -1177,6 +1177,8 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		const existing = known?.ref.deref();
 		if (known && existing instanceof AbortSignal) {
 			known.receipts++;
+			// A sync reply can observe abort before the queued async abort frame arrives.
+			if (aborted && !existing.aborted) known.controller?.abort(this.#decode(reason));
 			return existing;
 		}
 		const controller = new AbortController();

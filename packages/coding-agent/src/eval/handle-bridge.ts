@@ -164,11 +164,7 @@ function handlePromise(resolved: ResolvedHandle): Promise<void> {
 function cancelResolved(resolved: ResolvedHandle, reason?: unknown): boolean {
 	if ("job" in resolved) {
 		if (resolved.evictedSnapshot !== undefined || resolved.job.status !== "running") return false;
-		const current = resolved.manager.getJob(resolved.job.id);
-		if (!current || current.generation !== resolved.job.generation || current.ownerId !== resolved.job.ownerId) {
-			return false;
-		}
-		return resolved.manager.cancel(resolved.job.id, { ownerId: resolved.job.ownerId });
+		return resolved.manager.cancel(resolved.job.id, { ownerId: resolved.job.ownerId }, resolved.job.generation);
 	}
 	if ("retainedAgent" in resolved) return false;
 	if (resolved.completion.settled) return false;
@@ -358,7 +354,9 @@ export async function runEvalWait(
 			);
 			const manager = options.session.asyncJobManager;
 			if (manager) {
-				for (const handle of liveHandles) {
+				for (let index = 0; index < resolved.length; index++) {
+					const handle = resolved[index];
+					if (!handle || snapshots[index]!.status === "running") continue;
 					if ("job" in handle) {
 						manager.consumeJobResult(handle.ref.id, {
 							ownerId: handle.job.ownerId,
