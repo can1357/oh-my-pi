@@ -1000,12 +1000,18 @@ export function buildOpenAiNativeHistory(
 
 		if (message.role === "toolResult") {
 			const normalized = normalizeResponsesToolCallId(message.toolCallId);
-			const resultMedia: typeof pendingToolResultMedia = [];
+			// Audio and video follow only a function or custom call's output; every other result is left out or text alone.
+			const carriesMedia =
+				knownCallIds.has(normalized.callId) &&
+				!demotedComputerCallIds.has(normalized.callId) &&
+				!computerCallIds.has(normalized.callId) &&
+				!videoMetadataCallIds.has(normalized.callId) &&
+				!videoReadCallIds.has(normalized.callId);
 			const { output, outputText } = encodeResponsesToolResultOutput(
 				message,
 				model,
 				supportsImageDetailOriginal,
-				resultMedia,
+				carriesMedia ? pendingToolResultMedia : undefined,
 			);
 			if (demotedComputerCallIds.has(normalized.callId)) {
 				const resultItem =
@@ -1087,8 +1093,6 @@ export function buildOpenAiNativeHistory(
 				call_id: normalized.callId,
 				output,
 			});
-			// Only a result that is sent brings its media along.
-			pendingToolResultMedia.push(...resultMedia);
 		}
 
 		msgIndex++;

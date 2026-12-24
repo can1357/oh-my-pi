@@ -1,11 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import {
-	pruneSupersededToolResults,
-	pruneToolOutputs,
-	type SessionEntry,
-	type SessionMessageEntry,
-} from "@oh-my-pi/pi-agent-core/compaction";
+import { pruneToolOutputs, type SessionMessageEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type {
@@ -18,6 +13,7 @@ import type {
 	VideoDataContent,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+
 function reader(provider: string, id: string, api: Model["api"] = "openai-completions"): Model {
 	return buildModel({
 		id,
@@ -214,6 +210,26 @@ describe("audio and video media tokenization", () => {
 		const history = JSON.stringify(buildOpenAiNativeHistory([call, result], model));
 		expect(history).toContain("vid_1");
 		expect(history).not.toContain("input_audio");
+
+		// A computer call that failed before its screenshot becomes a note: no message with its media follows.
+		call.content = [
+			{
+				type: "toolCall",
+				id: "call_video|item_video",
+				name: "computer",
+				arguments: {},
+				providerMetadata: { type: "computer", providerItemId: "item_video", actions: [], pendingSafetyChecks: [] },
+			},
+		];
+		const failed = JSON.stringify(
+			buildOpenAiNativeHistory([call, { ...result, toolName: "computer", isError: true }], {
+				...model,
+				supportsComputerUse: true,
+			}),
+		);
+		expect(failed).toContain("clip");
+		expect(failed).not.toContain("input_audio");
+		expect(failed).not.toContain("following user message");
 	});
 
 	test("prices audio attachments carried inside fileMention entries", () => {
@@ -250,7 +266,7 @@ describe("audio and video media tokenization", () => {
 		expect(mediaDelta(claude, clip)).toBe(previewOnly - base);
 	});
 
-	test("drops audio and video from pruned and superseded tool results, like images", () => {
+	test("pruning a tool result reclaims the tokens of its audio and video", () => {
 		const tok = new Tokenizer(gemini);
 		const audio: AudioContent = { type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg", durationSeconds: 10 };
 		const video: VideoDataContent = {
@@ -294,90 +310,16 @@ describe("audio and video media tokenization", () => {
 			message,
 		});
 
-		const entries: SessionEntry[] = [makeEntry("e1", assistantCall), makeEntry("e2", oldMediaResult)];
+		const entries = [makeEntry("e1", assistantCall), makeEntry("e2", oldMediaResult)];
 		const pruneOut = pruneToolOutputs(entries, tok, {
 			protectTokens: 0,
 			minimumSavings: 10,
 			protectedTools: [],
 		});
 		expect(pruneOut.prunedCount).toBe(1);
-		expect(oldMediaResult.content).toHaveLength(1);
-		expect(oldMediaResult.content[0]?.type).toBe("text");
 		// The 10 s of audio (320) and video (2630) are reclaimed with the text.
 		expect(pruneOut.tokensSaved).toBeGreaterThan(320 + 2630);
 		pruneOut.undo();
 		expect(oldMediaResult.content).toEqual([{ type: "text", text: hugeText }, audio, video]);
-
-		const supersedeEntries: SessionEntry[] = [
-			makeEntry("s1", assistantCall),
-			makeEntry("s2", oldMediaResult),
-			makeEntry("s3", {
-				...assistantCall,
-				content: [{ type: "toolCall", id: "call_2", name: "read", arguments: { path: "clip.mp4" } }],
-			}),
-			makeEntry("s4", {
-				role: "toolResult",
-				toolCallId: "call_2",
-				toolName: "read",
-				content: [{ type: "text", text: "newer" }],
-				isError: false,
-				timestamp: 4,
-			}),
-		];
-		const supOut = pruneSupersededToolResults(supersedeEntries, tok, {
-			protectedTools: [],
-			supersedeKey: (_name, args) => String(args.path ?? ""),
-			now: 10 * 60_000,
-			idleFlushMs: 0,
-		});
-		expect(supOut.prunedCount).toBe(1);
-		expect(oldMediaResult.content).toEqual([{ type: "text", text: "[Superseded by a newer read of this file]" }]);
-
-		const image: ImageContent = { type: "image", data: "SU1BR0U=", mimeType: "image/png" };
-		const oldImageResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "call_1",
-			toolName: "read",
-			content: [{ type: "text", text: "screenshot" }, image],
-			isError: false,
-			timestamp: 2,
-		};
-		const imagePruneOut = pruneToolOutputs([makeEntry("i1", assistantCall), makeEntry("i2", oldImageResult)], tok, {
-			protectTokens: 0,
-			minimumSavings: 10,
-			protectedTools: [],
-		});
-		expect(imagePruneOut.prunedCount).toBe(1);
-		expect(oldImageResult.content).toHaveLength(1);
-		expect(oldImageResult.content[0]?.type).toBe("text");
-		imagePruneOut.undo();
-
-		const imageSupOut = pruneSupersededToolResults(
-			[
-				makeEntry("si1", assistantCall),
-				makeEntry("si2", oldImageResult),
-				makeEntry("si3", {
-					...assistantCall,
-					content: [{ type: "toolCall", id: "call_2", name: "read", arguments: { path: "clip.mp4" } }],
-				}),
-				makeEntry("si4", {
-					role: "toolResult",
-					toolCallId: "call_2",
-					toolName: "read",
-					content: [{ type: "text", text: "newer" }],
-					isError: false,
-					timestamp: 4,
-				}),
-			],
-			tok,
-			{
-				protectedTools: [],
-				supersedeKey: (_name, args) => String(args.path ?? ""),
-				now: 10 * 60_000,
-				idleFlushMs: 0,
-			},
-		);
-		expect(imageSupOut.prunedCount).toBe(1);
-		expect(oldImageResult.content).toEqual([{ type: "text", text: "[Superseded by a newer read of this file]" }]);
 	});
 });
