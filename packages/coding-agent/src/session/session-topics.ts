@@ -12,7 +12,7 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "@oh-my-pi/pi-wire";
 import topicsUserPrompt from "../prompts/system/topics-user.md" with { type: "text" };
 import { readColdTransiently } from "./cold-store";
 import type { ChatTopic, CustomMessageEntry, SessionEntry, SessionMessageEntry, TopicsEntry } from "./session-entries";
@@ -92,6 +92,21 @@ function isPrompt(entry: SessionEntry): entry is PromptEntry {
 	if (entry.type === "custom_message") return entry.customType === COLLAB_PROMPT_MESSAGE_TYPE;
 	return (
 		entry.type === "message" && entry.message.role === "user" && !entry.message.synthetic && !entry.message.parentIrc
+	);
+}
+
+/**
+ * Whether `message` is the prompt `entry` holds. A collab guest's prompt is drawn from a message of its own,
+ * live and restored, so its sender and content tell.
+ */
+function isPromptOf(entry: PromptEntry, message: AgentMessage): boolean {
+	if (entry.type === "message") return entry.message === message;
+	return (
+		message.role === "custom" &&
+		message.customType === entry.customType &&
+		message.content === entry.content &&
+		(message.details as CollabPromptDetails | undefined)?.from ===
+			(entry.details as CollabPromptDetails | undefined)?.from
 	);
 }
 
@@ -307,21 +322,28 @@ export class SessionTopics {
 	/** Topic names of the prompts on the active branch. */
 	names(): TopicNames {
 		const { prompts, grouping } = this.#read();
-		const byMessage = new Map<AgentMessage, string>();
-		const byTime = new Map<number, string | undefined>();
+		const byTime = new Map<number, { entry: PromptEntry; name: string | undefined }[]>();
 		let topic = -1;
 		for (let i = 0; i < prompts.length; i++) {
 			if (grouping.topics[topic + 1]?.start === i) topic++;
 			const name = i < grouping.covered ? grouping.topics[topic].name : undefined;
 			const entry = prompts[i];
-			if (entry.type === "message" && name !== undefined) byMessage.set(entry.message, name);
 			const time = entry.type === "message" ? entry.message.timestamp : Date.parse(entry.timestamp);
-			// Prompts sent at the same time in different topics: the time alone names neither.
-			byTime.set(time, byTime.has(time) && byTime.get(time) !== name ? undefined : name);
+			const sent = byTime.get(time);
+			if (sent) sent.push({ entry, name });
+			else byTime.set(time, [{ entry, name }]);
 		}
-		// A collab guest draws its host's events, and guest prompts are restored from their entries: those
-		// messages are not the entries' own.
-		return { of: message => byMessage.get(message) ?? byTime.get(message.timestamp) };
+		return {
+			of: message => {
+				const sent = byTime.get(message.timestamp);
+				if (!sent) return undefined;
+				// A collab guest draws its host's events, whose messages are not the entries' own: there the time
+				// alone names a user's prompt, unless prompts of different topics share it.
+				const own = sent.filter(({ entry }) => isPromptOf(entry, message));
+				const [first, ...others] = own.length > 0 ? own : sent;
+				return others.every(({ name }) => name === first.name) ? first.name : undefined;
+			},
+		};
 	}
 
 	/**

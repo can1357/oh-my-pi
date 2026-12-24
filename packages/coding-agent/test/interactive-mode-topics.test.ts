@@ -139,6 +139,23 @@ describe("chat topics in the transcript", () => {
 		expect(request).toHaveBeenCalledTimes(1);
 	});
 
+	it("sends each collab guest prompt's own topic when it shares its time with prompts of another", async () => {
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("1-3 Alpha\n4-5 Beta\n6-8 Gamma"));
+		const manager = chat([10, 30]);
+		const guest = (from: string, content: string, timestamp: number) =>
+			manager.appendCustomMessageEntry(COLLAB_PROMPT_MESSAGE_TYPE, content, true, { from }, "user", timestamp);
+		// The user and two guests at once: the guests' prompts differ only in their sender.
+		guest("ann", "yes", 30);
+		guest("bob", "yes", 30);
+		// One guest twice at once.
+		guest("ann", "first", 60);
+		guest("ann", "second", 60);
+		guest("bob", "third", 70);
+		guest("bob", "fourth", 80);
+		await open(manager);
+		expect(await received()).toEqual([...run(3, "Alpha"), ...run(2, "Beta"), ...run(3, "Gamma")]);
+	});
+
 	it("groups and names a collab guest's prompt like the user's", async () => {
 		const request = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("1-3 Alpha\n4-8 Beta"));
 		await open(chat(TIMES.slice(0, 7)));
@@ -156,6 +173,38 @@ describe("chat topics in the transcript", () => {
 		await grouped.promise;
 		expect(JSON.stringify(request.mock.calls[0]?.[1].messages)).toContain("[8] from the guest");
 		expect(await received()).toEqual([...run(3, "Alpha"), ...run(5, "Beta")]);
+	});
+
+	it("sends a queued guest prompt's own topic when the user's prompt of another has the same time", async () => {
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("1-7 Alpha\n8 Beta"));
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		await open(chat(TIMES.slice(0, 6)), ["topics"], async () => {
+			started.resolve();
+			await finish.promise;
+			return { content: ["done"] };
+		});
+		const grouped = Promise.withResolvers<void>();
+		session.topics.subscribe(grouped.resolve);
+
+		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+		const turn = session.prompt("prompt 7");
+		await started.promise;
+		await session.promptCustomMessage(
+			{
+				customType: COLLAB_PROMPT_MESSAGE_TYPE,
+				content: "from the guest",
+				display: true,
+				details: { from: "guest" },
+				attribution: "user",
+			},
+			{ streamingBehavior: "steer", queueChipText: "from the guest" },
+		);
+		clock.mockRestore();
+		finish.resolve();
+		await turn;
+		await grouped.promise;
+		expect(await received()).toEqual([...run(7, "Alpha"), "Beta"]);
 	});
 
 	it("asks nothing when the transcript is replayed while a turn runs", async () => {
