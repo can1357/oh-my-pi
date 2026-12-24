@@ -49,6 +49,7 @@
 - An aside card ("Passed to the agent") settles once its answer and request are final, so the next long reply no longer keeps its earlier rows out of the terminal's scrollback ([#23338](https://github.com/can1357/oh-my-pi/issues/23338), [#23371](https://github.com/can1357/oh-my-pi/pull/23371) by [@azharpratama](https://github.com/azharpratama)).
 - TTSR rules now match the full text of files the edit tool creates, including `*** Add File:` in `apply_patch` mode ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - TTSR rules now match the text a `write` puts in the file, without the `[path#TAG]` headers and `N:` prefixes hashline mode strips from it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- TTSR rule globs and `astCondition` now match an `ssh://`, `vault://`, `local://` or `file://` URL by the file it opens, however the URL spells it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 

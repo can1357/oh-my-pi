@@ -12,6 +12,7 @@
 import * as path from "node:path";
 import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { splitInternalUrlSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
+import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { ToolError } from "../tools/tool-errors";
 import type { ToolSession } from "../tools";
 import { TIER_RANK } from "../tools/approval";
@@ -404,6 +405,29 @@ export class InternalUrlRouter {
 		const registered = this.#registered(input);
 		if (!registered?.handler.enumerate) return null;
 		return registered.handler.enumerate(parseInternalUrl(registered.url), context);
+	}
+
+	/**
+	 * The names rules know the file by that a tool opens for the URL `input`, without its `[path#TAG]` header, `@`
+	 * marker and selector ({@link ProtocolHandler.openedNames}); the decoded URL when its handler names no file or
+	 * refuses it. Undefined when `input` is no registered URL.
+	 */
+	openedNames(input: string): string[] | undefined {
+		const registered = this.#registered(unwrapHashlineHeaderPath(input).trim().replace(/^@/, ""));
+		if (!registered) return undefined;
+		const url = this.split(registered.url).path;
+		try {
+			const names = registered.handler.openedNames?.(parseInternalUrl(url));
+			if (names) return names;
+		} catch {
+			// The tool refuses the URL with this error: no file is opened.
+		}
+		const rest = url.slice(registered.scheme.length);
+		try {
+			return [registered.scheme + decodeURIComponent(rest)];
+		} catch {
+			return [registered.scheme + rest];
+		}
 	}
 
 	/** Parsed URL and scheme spec of a registered `input`, for the `write` tool's routing and gates; undefined for non-URLs. */

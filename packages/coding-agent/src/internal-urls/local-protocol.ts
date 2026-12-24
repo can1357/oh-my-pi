@@ -519,6 +519,10 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		return buildFileResource(url, resolved);
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		return [`local://${path.posix.normalize(extractRelativePath(url))}`];
+	}
+
 	async locate(url: InternalUrl, context?: ResolveContext, options?: LocateOptions): Promise<string | null> {
 		const opts = LocalProtocolHandler.resolveOptions(context);
 		if (!opts) {

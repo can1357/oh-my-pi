@@ -10,6 +10,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { TtsrMatchContext, TtsrOutput } from "../export/ttsr";
+import { InternalUrlRouter } from "../internal-urls";
 import type { FoundTarget } from "../tools/earlier-calls";
 import { resolveToCwd } from "../tools/path-utils";
 
@@ -138,7 +139,7 @@ export class TtsrToolInspector {
 			source: "tool",
 			toolName: name,
 			streamKey: id ? `toolcall:${id}` : `tool:${name}:${contentIndex}`,
-			filePaths: this.#filePaths(toolCall, inspection.tool),
+			...this.#callPaths(toolCall, inspection.tool),
 		};
 		inspection.context = { id, name, contentIndex, cwd, value: context };
 		return context;
@@ -177,6 +178,7 @@ export class TtsrToolInspector {
 			context = {
 				...base,
 				filePaths: filePaths.length > 0 ? filePaths : [filePath],
+				languagePaths: this.#openedNames(filePath),
 				streamKey: base.streamKey ? `${base.streamKey}#${filePath}` : undefined,
 			};
 			cache.byPath.set(filePath, context);
@@ -261,6 +263,12 @@ export class TtsrToolInspector {
 			if (file !== named) names.add(file);
 			const inner = `${file}:${member}`;
 			if (member !== undefined && inner !== named) names.add(inner);
+			const opened = path.normalize(location).replaceAll("\\", "/");
+			if (![named, file].some(name => this.#normalizePathCandidates(name).includes(opened))) {
+				// The tool reads the name as another path than `#openedNames` (`%2F` in a `file://` URL).
+				const below = path.relative(this.#cwd(), location);
+				names.add(below.startsWith("..") ? location : below);
+			}
 			if (canonical === location && !path.isAbsolute(file)) continue;
 			// The working directory's own path may go through a link, which leads to no other file; an absolute path
 			// may name a file below it by where that link leads.
@@ -377,18 +385,22 @@ export class TtsrToolInspector {
 		}
 	}
 
-	#filePaths(toolCall: ToolCall, tool: TtsrTool | undefined): string[] | undefined {
+	/** The files a call names, and the paths telling its text's language when they are not those. */
+	#callPaths(toolCall: ToolCall, tool: TtsrTool | undefined): Pick<TtsrMatchContext, "filePaths" | "languagePaths"> {
 		const args = toolCall.arguments ?? {};
-		const toolPaths = this.#callHook(tool, "matcherPaths", args);
-		if (toolPaths && toolPaths.length > 0) {
-			const normalized = toolPaths.flatMap(filePath => this.#normalizePathCandidates(filePath));
-			if (normalized.length > 0) return Array.from(new Set(normalized));
-		}
-		return this.#filePathsFromArgs(args);
+		const paths = (named: readonly string[] = []) => {
+			const filePaths = new Set(named.flatMap(filePath => this.#normalizePathCandidates(filePath)));
+			if (filePaths.size === 0) return undefined;
+			return {
+				filePaths: Array.from(filePaths),
+				languagePaths: named.flatMap(filePath => this.#openedNames(filePath)),
+			};
+		};
+		return paths(this.#callHook(tool, "matcherPaths", args)) ?? paths(this.#pathsFromArgs(args)) ?? {};
 	}
 
-	#filePathsFromArgs(args: unknown): string[] | undefined {
-		if (!isRecord(args)) return undefined;
+	#pathsFromArgs(args: unknown): string[] {
+		if (!isRecord(args)) return [];
 		const rawPaths: string[] = [];
 		for (const key in args) {
 			const value = args[key];
@@ -401,28 +413,40 @@ export class TtsrToolInspector {
 				for (const candidate of value) if (typeof candidate === "string") rawPaths.push(candidate);
 			}
 		}
-		const normalizedPaths = rawPaths.flatMap(filePath => this.#normalizePathCandidates(filePath));
-		return normalizedPaths.length === 0 ? undefined : Array.from(new Set(normalizedPaths));
+		return rawPaths;
 	}
 
+	/** The names globs match `rawPath` by: as the call spells it, and as the file its tool opens. */
 	#normalizePathCandidates(rawPath: string): string[] {
+		const spelled = rawPath.trim().replaceAll("\\", "/");
+		if (spelled.length === 0) return [];
+		const candidates = new Set<string>([spelled]);
+		if (spelled.startsWith("./")) candidates.add(spelled.slice(2));
+		for (const name of this.#openedNames(rawPath)) candidates.add(name);
+		return Array.from(candidates);
+	}
+
+	/**
+	 * The file a tool opens for `rawPath`, by the tools' own path and URL resolution: its extension tells the language,
+	 * which the spelling can hide. A gate also learns where the tool found a local file, see {@link withTargets}.
+	 */
+	#openedNames(rawPath: string): string[] {
+		const urls = InternalUrlRouter.instance().openedNames(rawPath);
+		if (urls) return urls;
 		const trimmed = rawPath.trim();
 		if (trimmed.length === 0) return [];
-		const normalizedInput = trimmed.replaceAll("\\", "/");
-		const candidates = new Set<string>([normalizedInput]);
-		if (normalizedInput.startsWith("./")) candidates.add(normalizedInput.slice(2));
 		const cwd = this.#cwd();
 		let absolutePath: string;
 		try {
-			// The file tools' own resolution (`file://`, `~`), so globs see the path that is written.
+			// `file://` and `~` expanded, so globs see the path that is written.
 			absolutePath = path.normalize(resolveToCwd(trimmed, cwd));
 		} catch {
-			// An internal URL names no file on disk.
-			absolutePath = path.resolve(cwd, trimmed);
+			// A path that only holds an internal URL (`file:///a/local://b`) names no file.
+			return [];
 		}
-		candidates.add(absolutePath.replaceAll("\\", "/"));
+		const names = [absolutePath.replaceAll("\\", "/")];
 		const relative = path.relative(cwd, absolutePath).replaceAll("\\", "/");
-		if (relative && relative !== "." && !relative.startsWith("../") && relative !== "..") candidates.add(relative);
-		return Array.from(candidates);
+		if (relative && relative !== "." && !relative.startsWith("../") && relative !== "..") names.push(relative);
+		return names;
 	}
 }
