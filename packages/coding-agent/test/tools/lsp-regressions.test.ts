@@ -8,6 +8,7 @@ import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { drive, elapse, flush } from "../helpers/fake-clock";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
@@ -1251,11 +1252,55 @@ describe("lsp regressions", () => {
 		expect(await resolveSymbolColumn(filePath, 1, "foo")).toBe(0);
 		expect(await resolveSymbolColumn(filePath, 1, "foo#2")).toBe(8);
 		await expect(resolveSymbolColumn(filePath, 1, "nonexistent_symbol")).rejects.toThrow(
-			'Symbol "nonexistent_symbol" not found on line 1',
+			'Symbol "nonexistent_symbol" not found on line 1; occurs nowhere in the file',
 		);
 		await expect(resolveSymbolColumn(filePath, 1, "foo#3")).rejects.toThrow(
 			'Symbol "foo" occurrence 3 is out of bounds on line 1 (found 2)',
 		);
+	});
+
+	it.each<[string, string, number, string, string]>([
+		["an off-by-one line", "run();\nstop();\n", 2, "run", 'Symbol "run" not found on line 2; nearest: line 1'],
+		[
+			"more than three matching lines, with a tie and repeated matches on one line",
+			["run();", "", "run();", "", "run(); run();", "", "run();", "run();"].join("\n"),
+			6,
+			"run",
+			'Symbol "run" not found on line 6; nearest: lines 5, 7, 8',
+		],
+		[
+			"nearer compound identifiers",
+			"run();\nrunner();\n\nrerun();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; nearest: line 1',
+		],
+		[
+			"a case-insensitive-only match",
+			"RUNNER();\n\nRUN();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 3',
+		],
+		[
+			"a farther exact match taking precedence over a nearer differently cased match",
+			"RUN();\n\n\nrun();\n",
+			2,
+			"run",
+			'Symbol "run" not found on line 2; nearest: line 4',
+		],
+		["a line past EOF", "run();\n\nrun();\n", 10, "run", 'Symbol "run" not found on line 10; nearest: lines 3, 1'],
+		[
+			"an occurrence selector on a miss",
+			"\n\nrun();\n",
+			1,
+			"run#2",
+			'Symbol "run" not found on line 1; nearest: line 3',
+		],
+	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
+		const filePath = path.join(cwd, "nearest.ts");
+		await Bun.write(filePath, contents);
+		expect(await rejectionOf(resolveSymbolColumn(filePath, line, spec))).toHaveProperty("message", message);
 	});
 
 	it("feeds document symbol identifier lines into references after Javadoc and annotations", async () => {
@@ -2875,7 +2920,7 @@ describe("lsp regressions", () => {
 			const { server, client } = await serverClient((message, srv) => {
 				if (message.method !== "textDocument/hover") return false;
 				// Like rust-analyzer when another document is synced while it answers.
-				if (++hovers === 1) srv.send({ id: message.id, error: CONTENT_MODIFIED });
+				if (++hovers <= 3) srv.send({ id: message.id, error: CONTENT_MODIFIED });
 				else srv.reply(message, { contents: "ok" });
 				return true;
 			});
@@ -2884,7 +2929,7 @@ describe("lsp regressions", () => {
 
 			const answer = await lspClient.sendRequest(client, "textDocument/hover", {}, AbortSignal.timeout(5_000));
 			expect(answer).toEqual({ contents: "ok" });
-			expect(hovers).toBe(2);
+			expect(hovers).toBe(4);
 		});
 
 		it("adds worktrees and checkouts nested in or around the session's, never one holding home", async () => {
@@ -3042,6 +3087,44 @@ describe("lsp regressions", () => {
 			const command = lspClient.sendRequest(client, "workspace/executeCommand", { command: "x" }, undefined, 1_000);
 			expect(String(await rejectionOf(command))).toContain("-32801");
 			expect(commands).toBe(1);
+		});
+
+		it.each([
+			{ stop: "the last retry", timeout: undefined, pauses: [1, 50, 100, 200, 400, 800], hovers: 7 },
+			{ stop: "the request's deadline", timeout: 300, pauses: [1, 50, 100, 149], hovers: 4 },
+			{ stop: "the caller's abort", timeout: undefined, pauses: [1, 50, 25], hovers: 3 },
+		])("stops retrying ContentModified at $stop", async ({ stop, timeout, pauses, hovers }) => {
+			const { server, client } = await serverClient((message, srv) => {
+				if (message.method !== "textDocument/hover") return false;
+				srv.send({ id: message.id, error: CONTENT_MODIFIED });
+				return true;
+			});
+			const caller = new AbortController();
+			vi.useFakeTimers();
+			try {
+				progressRun(server, "startup");
+				await barrier(client);
+				await drive(lspClient.waitForProjectLoaded(client));
+				let settled = false;
+				const hover = lspClient.sendRequest(client, "textDocument/hover", {}, caller.signal, timeout);
+				const failure = rejectionOf(hover).finally(() => {
+					settled = true;
+				});
+				await barrier(client);
+				for (const pause of pauses) {
+					expect(settled).toBe(false);
+					await elapse(pause);
+				}
+				const aborts = stop === "the caller's abort";
+				if (aborts) caller.abort(new Error("caller gave up"));
+				await flush();
+				expect(settled).toBe(true);
+				expect(String(await failure)).toContain(aborts ? "caller gave up" : "-32801");
+				await elapse(1_000);
+				expect(server.messages("textDocument/hover")).toHaveLength(hovers);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 
 		it("adds nothing for a caller aborted before delivery; a later abort does not cancel a concurrent add", async () => {

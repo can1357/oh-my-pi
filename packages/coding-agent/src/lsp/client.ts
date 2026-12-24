@@ -77,6 +77,9 @@ export class LspResponseError extends Error {
 	}
 }
 
+/** JSON-RPC `ContentModified`: the server's state changed while it computed its answer. */
+export const LSP_CONTENT_MODIFIED = -32801;
+
 /** A request the server did not answer within its timeout; it may still be computing the answer. */
 export class LspRequestTimeoutError extends Error {
 	constructor(
@@ -2864,6 +2867,11 @@ export async function shutdownClient(key: string): Promise<boolean> {
 
 /** Default timeout for LSP requests when no abort signal is provided (30 seconds) */
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+/**
+ * Pauses before each retry of a request the server cancelled with ContentModified. The first
+ * retry starts right after the change and usually beats the next one; the rest outlast a burst.
+ */
+const CONTENT_MODIFIED_RETRY_DELAYS_MS = [0, 50, 100, 200, 400, 800];
 
 /**
  * Send an LSP request and wait for response.
@@ -2885,36 +2893,40 @@ export async function sendRequest(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
-	const started = Date.now();
-	try {
-		return await sendRequestOnce(client, method, params, signal, timeoutMs);
-	} catch (err) {
-		// A server cancels a request with ContentModified (-32801) when its state changed
-		// under it: another document was synced, a watched file changed, or a checkout
-		// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
-		// them. A command is never re-run: the server may have acted on it before cancelling.
-		const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
-		if (!contentModified || method === "workspace/executeCommand") throw err;
-		// The retry waits out a project load in progress and spends what is left of the
-		// first attempt's budget, the default included.
-		const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
-		const deadline = budget === undefined ? undefined : started + budget;
-		const deadlineReached = Promise.withResolvers<void>();
-		const deadlineTimer =
-			deadline === undefined ? undefined : setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+	const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
+	const deadline = budget === undefined ? undefined : Date.now() + budget;
+	let remaining = timeoutMs;
+	for (let retry = 0; ; retry++) {
 		try {
-			await untilAborted(signal, Promise.race([client.projectLoaded, deadlineReached.promise]));
-		} finally {
-			clearTimeout(deadlineTimer);
+			return await sendRequestOnce(client, method, params, signal, remaining);
+		} catch (err) {
+			// A server cancels a request with ContentModified when its state changed
+			// under it: another document was synced, a watched file changed, or a checkout
+			// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
+			// them, and while files keep changing a retry can be cancelled too. A command is
+			// never re-run: the server may have acted on it before cancelling.
+			const contentModified = err instanceof LspResponseError && err.code === LSP_CONTENT_MODIFIED;
+			const delay = CONTENT_MODIFIED_RETRY_DELAYS_MS[retry];
+			if (!contentModified || method === "workspace/executeCommand" || delay === undefined) throw err;
+			// Each retry also waits out a project load in progress and spends what is left of
+			// the first attempt's budget, the default included.
+			const paused = Promise.withResolvers<void>();
+			const deadlineReached = Promise.withResolvers<void>();
+			const pauseTimer = setTimeout(paused.resolve, delay);
+			const deadlineTimer =
+				deadline === undefined
+					? undefined
+					: setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+			try {
+				const ready = paused.promise.then(() => client.projectLoaded);
+				await untilAborted(signal, Promise.race([ready, deadlineReached.promise]));
+			} finally {
+				clearTimeout(pauseTimer);
+				clearTimeout(deadlineTimer);
+			}
+			if (deadline !== undefined && Date.now() >= deadline) throw err;
+			remaining = deadline === undefined ? undefined : deadline - Date.now();
 		}
-		if (deadline !== undefined && Date.now() >= deadline) throw err;
-		return await sendRequestOnce(
-			client,
-			method,
-			params,
-			signal,
-			deadline === undefined ? undefined : deadline - Date.now(),
-		);
 	}
 }
 
