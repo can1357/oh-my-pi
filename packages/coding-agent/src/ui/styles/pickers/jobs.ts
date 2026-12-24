@@ -11,6 +11,7 @@ import { jobTreeGuide, type JobTreePlace } from "../../../modes/view-model/overl
 import { describeRunningWork, type RunningWork } from "../../../modes/view-model/overlays/running-subagent-badge";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
 import { jobWidgetRows } from "../tools/jobs/widget";
+import { keyLabel } from "../../keys/hints";
 import { bindingGlyph, termOf } from "../panels/common";
 
 /** A job or subagent heading in the job tree. */
@@ -41,6 +42,8 @@ export type JobsSheetTerm = {
 	readonly rows: readonly JobsTermRow[];
 	/** Index of the selected job, not counting headings (-1: none). */
 	readonly selected: number;
+	/** X asks to stop the selected job: the heading names the key. */
+	readonly stoppable: boolean;
 	/** The question before a job is stopped, while it is asked. */
 	readonly confirm?: StopQuestion;
 	readonly detail?: JobsTermDetail;
@@ -87,7 +90,10 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	const running = term.running && describeRunningWork(term.running);
 	const rows = [
 		term.confirm === undefined
-			? truncate(` Background jobs · ${running ?? "none"} running`, width)
+			? truncate(
+					` Background jobs · ${running ?? "none"} running${term.stoppable ? theme.fg("dim", ` · ${keyLabel(theme, "x")} stop`) : ""}`,
+					width,
+				)
 			: `${theme.fg("warning", term.confirm.text)}${theme.fg("dim", term.confirm.keys)}`,
 	];
 	const entries = term.rows ?? [];

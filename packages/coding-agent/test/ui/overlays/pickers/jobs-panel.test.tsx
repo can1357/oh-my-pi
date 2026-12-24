@@ -6,6 +6,7 @@ import { createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-t
 import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import {
 	JobsPanel,
@@ -114,6 +115,17 @@ test("moves selection across a painted heading and stops a tab, once confirmed, 
 		expect(cancelled).toEqual(["main"]);
 		bubbleKey([root], keyFromRaw("\r"));
 		expect(cancelled).toEqual(["main", "main"]);
+	});
+});
+
+test("names the stop key in the terminal while the selected job can be stopped", () => {
+	withGroupedJobs((root, _tabs, cancelled) => {
+		const heading = () => paintNode(staticEnvironment(currentTheme()), root, 80).rows[0];
+		expect(heading()).not.toContain("stop");
+		const strip = pathTo([root], nodeAtKeypath(root, TABS_PATH)!);
+		bubbleEvent(strip, { type: "select", key: TABS_PATH, item: "main" });
+		expect(stripEscapes(heading()!)).toMatch(/running · x stop$/i);
+		expect(cancelled).toEqual([]);
 	});
 });
 

@@ -364,6 +364,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
+			stoppable: selected !== undefined && stoppable(selected.id) && question(selected.id) !== undefined,
 			confirm: stopping === undefined ? undefined : question(stopping),
 			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
 		};
