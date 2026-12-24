@@ -1274,30 +1274,22 @@ export const cfgSteeringTarget = register({
 		group: "Input",
 		label: "Steering Target",
 		description:
-			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
+			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on (press Enter twice quickly to send straight to the agent)",
 	},
 });
 
-export const cfgAsideArmDelayMs = register({
-	id: "aside.armDelayMs",
-	type: "number",
-	default: 20_000,
+export const cfgAsideHoldLatest = register({
+	id: "aside.holdLatest",
+	type: "boolean",
+	default: true,
 	ui: {
 		tab: "interaction",
 		group: "Input",
-		label: "Aside Arming Delay (ms)",
+		label: "Hold Latest Aside",
 		description:
-			"With Steering Target: aside, how long after a run starts Enter still steers the agent, so a quick follow-up reaches it directly. Set to 0 to answer every message as an aside",
-		options: [
-			{ value: "0", label: "Off" },
-			{ value: "10000", label: "10 seconds" },
-			{ value: "20000", label: "20 seconds" },
-			{ value: "30000", label: "30 seconds" },
-			{ value: "60000", label: "1 minute" },
-		],
+			"Keep the latest aside (Steering Target: aside) at the bottom of the transcript until you fold it, a newer one comes or the agent replies; off keeps every aside where you sent its message",
 	},
 });
-
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
 	prepaint: true,
