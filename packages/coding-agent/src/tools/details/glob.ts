@@ -54,7 +54,10 @@ export function globSearchPath(args: unknown): string | undefined {
 		for (const pattern of patterns) {
 			const standalone =
 				path.isAbsolute(pattern) || pattern.startsWith("~") || /^[a-z][a-z0-9+.-]*:\/\//i.test(pattern);
-			scoped.add(standalone ? pattern : `${dir.replace(/[\\/]+$/, "")}/${pattern}`);
+			const root = dir.replace(/[\\/]+$/, "");
+			// `./*.json` searches at any depth (parseFindPattern drops the `./`); `.//*.json` stays in the root.
+			const separator = /^\.(?:[\\/]+\.)*$/.test(root) && !pattern.startsWith("./") ? "//" : "/";
+			scoped.add(standalone ? pattern : `${root}${separator}${pattern}`);
 		}
 	}
 	return [...scoped].join(";");
