@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Resuming long compacted sessions keeps only the active context in memory while leaving older history on disk for navigation, exports, retained prompts, and edits; startup preset, init, and approved-plan lookups and per-turn pruning read only matching entry types or kept history instead of materializing the whole branch or journal ([#16517](https://github.com/can1357/oh-my-pi/pull/16517) by [@Komzpa](https://github.com/Komzpa) and [@AdamDureyAtWillship](https://github.com/AdamDureyAtWillship)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

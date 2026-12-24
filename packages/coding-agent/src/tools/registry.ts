@@ -355,6 +355,8 @@ export interface ToolSession {
 				SessionManager,
 				| "getSessionId"
 				| "getLeafId"
+				| "getBranchMatching"
+				| "iterateEntries"
 				| "appendModelUsage"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"

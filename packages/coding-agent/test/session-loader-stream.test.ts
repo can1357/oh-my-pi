@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -219,6 +219,57 @@ describe("visitEntriesFromFileStream", () => {
 		expect(reads).toBe(1);
 		expect(bytesRead).toBeLessThan(Buffer.byteLength(content));
 	});
+
+	it("parses multi-line records in work proportional to the file", async () => {
+		// No record is valid JSON on its own line, so each one is found by parsing:
+		// a run of short records, then one that spans two thousand lines.
+		const records = Array.from({ length: 400 }, (_, index) =>
+			JSON.stringify(JSON.parse(msg(`m${index}`, index === 0 ? "s1" : `m${index - 1}`, `text ${index}`)), null, 2),
+		);
+		const long = {
+			type: "message",
+			id: "long",
+			parentId: "m399",
+			timestamp: ISO,
+			message: {
+				role: "user",
+				content: Array.from({ length: 500 }, (_, index) => ({ type: "text", text: `part ${index}` })),
+				timestamp: 0,
+			},
+		};
+		records.push(JSON.stringify(long, null, 2));
+		const content = `${JSON.stringify(HEADER)}\n${records.join("\n")}\n`;
+		const file = writeTemp(content);
+		const parseChunk = spyOn(Bun.JSONL, "parseChunk");
+		try {
+			const loaded = await sessionLoader.loadEntriesFromFileStream(file);
+			let parsedBytes = 0;
+			for (const [chunk, start, end] of parseChunk.mock.calls) {
+				const chunkLen = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+				parsedBytes += end !== undefined ? end - (start ?? 0) : chunkLen;
+			}
+			expect(loaded.entries.filter(entry => entry.type === "message")).toHaveLength(401);
+			expect(loaded.malformedRecords).toBe(0);
+			expect(parsedBytes).toBeLessThan(32 * Buffer.byteLength(content));
+
+			parseChunk.mockClear();
+			const resumedIds: string[] = [];
+			const resume = await sessionLoader.visitSessionFileForResume(file, entry => {
+				if (entry.type === "message") resumedIds.push(entry.id);
+			});
+			if (resume.sourceFd !== undefined) fs.closeSync(resume.sourceFd);
+			let resumedBytes = 0;
+			for (const [chunk, start, end] of parseChunk.mock.calls) {
+				const chunkLen = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+				resumedBytes += end !== undefined ? end - (start ?? 0) : chunkLen;
+			}
+			expect(resumedIds).toHaveLength(401);
+			expect(resume.malformedRecords).toBe(0);
+			expect(resumedBytes).toBeLessThan(32 * Buffer.byteLength(content));
+		} finally {
+			parseChunk.mockRestore();
+		}
+	});
 });
 
 describe("visitEntriesFromFile", () => {
@@ -239,6 +290,68 @@ describe("visitEntriesFromFile", () => {
 		// A collecting load reads the tail before the first callback and would still visit every entry.
 		expect(visited).toBeLessThan(10);
 		expect(header).toMatchObject({ title: "Visitor", titleSource: "user" });
+	});
+	it("keeps only the first JSON value of a physical line that holds two values, then resumes on the next line", async () => {
+		const first = msg("p1", "s1", "first");
+		const second = msg("p2", "p1", "second");
+		const content = `${JSON.stringify(HEADER)}\n${first} ${second}\n${msg("tail", "s1", "after")}\n`;
+		const file = await writeTemp(content);
+		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
+
+		expect(ids(loaded.entries)).toEqual(["s1", "p1", "tail"]);
+		expect(loaded.malformedRecords).toBe(1);
+	});
+
+	it("recovers a valid prefix before trailing junk, honoring maxRecords without a malformed callback", async () => {
+		const content = `${msg("pre", "s1", "prefix")} junk\n${msg("tail", "s1", "after")}\n`;
+		const file = await writeTemp(content);
+		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
+		expect(ids(loaded.entries)).toEqual(["pre", "tail"]);
+		expect(loaded.malformedRecords).toBe(1);
+
+		const capped: string[] = [];
+		let capMalformed = 0;
+		await sessionLoader.visitEntriesFromFileStream(file, entry => void capped.push(entry.id), {
+			maxRecords: 1,
+			onMalformedRecord: () => {
+				capMalformed++;
+			},
+		});
+		expect(capped).toEqual(["pre"]);
+		expect(capMalformed).toBe(0);
+	});
+
+	it("demands only the valid JSON prefix of a positioned entry and reads its exact Unicode value", async () => {
+		const text = "café 漢字 🙂";
+		const headerLine = `${JSON.stringify(HEADER)}\n`;
+		const preLine = msg("pre", "s1", text);
+		const file = await writeTemp(`${headerLine}${preLine} junk\n${msg("tail", "s1", "after")}\n`);
+		const positions = new Map<string, Parameters<typeof sessionLoader.readPositionedSessionEntry>[1]>();
+		const resume = await sessionLoader.visitSessionFileForResume(file, (entry, position) => {
+			positions.set(entry.id, position);
+		});
+		try {
+			const position = positions.get("pre");
+			if (!position || resume.sourceFd === undefined) throw new Error("missing positioned entry or source fd");
+			expect(position.offset).toBe(Buffer.byteLength(headerLine));
+			expect(position.length).toBe(Buffer.byteLength(preLine));
+			expect(sessionLoader.readPositionedSessionEntry(resume.sourceFd, position)).toMatchObject({
+				type: "message",
+				id: "pre",
+				parentId: "s1",
+				message: { content: [{ type: "text", text }] },
+			});
+		} finally {
+			if (resume.sourceFd !== undefined) fs.closeSync(resume.sourceFd);
+		}
+	});
+
+	it("returns empty for a missing file (ENOENT)", async () => {
+		const missing = path.join(os.tmpdir(), `does-not-exist-${Date.now()}.jsonl`);
+		const stream = await sessionLoader.loadEntriesFromFileStream(missing);
+		expect(stream.entries).toEqual([]);
+		expect(stream.titleSlot).toBeUndefined();
+		expect(stream.malformedRecords).toBe(0);
 	});
 });
 
