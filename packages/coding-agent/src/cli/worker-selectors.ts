@@ -17,6 +17,8 @@ export const SUBAGENT_WORKER_ARG = "__omp_worker_subagent";
 export const STATS_ACTIVITY_WORKER_ARG = "__omp_worker_stats_activity";
 /** Background judgment cache migration and compaction. */
 export const JUDGMENT_CACHE_WORKER_ARG = "__omp_worker_judgment_cache";
+/** Model speed writes of one process; see `session/model-perf-client.ts`. */
+export const MODEL_PERF_WORKER_ARG = "__omp_worker_model_perf";
 /** Mnemopi store worker selector shared by the CLI dispatcher and `mnemopi/bank.ts`. */
 export const MNEMOPI_STORE_WORKER_ARG = "__omp_worker_mnemopi_store";
 /** Transcript-index worker selector shared by the CLI dispatcher and `transcript-index-client.ts`. */

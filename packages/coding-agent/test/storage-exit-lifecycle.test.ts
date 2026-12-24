@@ -166,9 +166,9 @@ describe("storage process-exit cleanup", () => {
 			'void agent.recordModelPerf("openai/repro", { outputTokens: 10, durationMs: 1000 });',
 			...after,
 		);
-		using agent = await checkpoint(agentPath());
+		using perf = await checkpoint(path.join(path.dirname(agentPath()), "model-perf.db"));
 		expect(
-			agent.query("SELECT samples, output_tokens, gen_ms FROM model_perf WHERE model_key = 'openai/repro'").get(),
+			perf.query("SELECT samples, output_tokens, gen_ms FROM model_perf WHERE model_key = 'openai/repro'").get(),
 		).toEqual({ samples: 1, output_tokens: 10, gen_ms: 1000 });
 		if (queuedHistory.length) {
 			using history = await checkpoint(historyPath());

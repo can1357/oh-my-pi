@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving measured model speeds no longer stops typing on a slow disk. They now live in `model-perf.db` instead of `agent.db`.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

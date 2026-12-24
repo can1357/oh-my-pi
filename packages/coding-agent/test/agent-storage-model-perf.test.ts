@@ -4,17 +4,35 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { AgentStorageApi, ModelPerfSample } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import {
+	type ModelPerfBatch,
+	type ModelPerfSample,
+	ModelPerfStore,
+	normalizeModelPerfSample,
+} from "@oh-my-pi/pi-coding-agent/session/model-perf-store";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 const MODEL_PERF_FLUSH_DELAY_MS = 60_000;
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const STORAGE_MODULE = JSON.stringify(path.resolve(import.meta.dir, "../src/session/agent-storage.ts"));
+const PERF_STORE_MODULE = JSON.stringify(path.resolve(import.meta.dir, "../src/session/model-perf-store.ts"));
 const MARKER_V2 = "SELECT value FROM meta WHERE key = 'model_perf_backfill_v2'";
-/** Reopen the default agent DB and read perf, which runs the once-per-process stats backfill check. */
-const REOPEN = "(await AgentStorage.open()).getModelPerf();\nawait Promise.resolve();\nAgentStorage.close();";
+/** Reopen the default agent DB, read perf, which starts the stats import, and wait for its marker. */
+const REOPEN = `
+import { Database } from "bun:sqlite";
+import * as path from "node:path";
+(await AgentStorage.open()).getModelPerf();
+const file = path.join(process.env.PI_CODING_AGENT_DIR, "model-perf.db");
+for (const end = Date.now() + 20_000; Date.now() < end; await Bun.sleep(10)) {
+	try {
+		using db = new Database(file, { readonly: true });
+		if (db.query(${JSON.stringify(MARKER_V2)}).get()) break;
+	} catch {}
+}
+AgentStorage.close();`;
 
 /** One `omp stats` messages row; an eighth value fills the `service_tier` column. */
 type StatsRow = Array<string | number | null>;
@@ -33,6 +51,7 @@ function isolatedProfile() {
 	const agentDir = harnessDir().join("agent");
 	return {
 		agentDb: path.join(agentDir, "agent.db"),
+		perfDb: path.join(agentDir, "model-perf.db"),
 		statsDb: path.join(home, ".omp", "stats.db"),
 		env: {
 			...Bun.env,
@@ -67,7 +86,29 @@ function readRow(dbPath: string, sql: string): unknown {
 
 describe("AgentStorage model perf aggregates", () => {
 	const dbPath = () => harnessDir().join("agent.db");
+	const perfPath = () => harnessDir().join("model-perf.db");
 	const openStorage = () => AgentStorage.open(dbPath());
+	const batch = (seq: number, modelKey: string): ModelPerfBatch => ({
+		seq,
+		rows: [normalizeModelPerfSample(modelKey, { outputTokens: 100, durationMs: 1000 })!],
+	});
+	const samplesOf = (modelKey: string) =>
+		readRow(perfPath(), `SELECT samples FROM model_perf WHERE model_key = '${modelKey}'`);
+
+	/** An agent.db as an older version left it, holding 40 samples of `openai/old`. */
+	async function legacyAgentDb(): Promise<void> {
+		await openStorage();
+		AgentStorage.close();
+		using db = new Database(dbPath());
+		db.run(
+			"INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms) VALUES ('openai/old', 40, 4000, 40000)",
+		);
+	}
+
+	const perfStore = () => {
+		const store = new ModelPerfStore(perfPath(), dbPath());
+		return Object.assign(store, { [Symbol.dispose]: () => store.close() });
+	};
 
 	/** Records every sample, then advances past the deferred batch window and awaits the shared flush. */
 	async function record(storage: AgentStorageApi, ...samples: Array<[string, ModelPerfSample]>) {
@@ -192,7 +233,9 @@ describe("AgentStorage model perf aggregates", () => {
 			["openai-codex", "gpt-6-astra", 3000, 10000, null, "stop", now - 2000, "ultrafast"],
 		]);
 
-		expect(await storage.backfillModelPerfFromStats(statsDb)).toBe(5);
+		using store = perfStore();
+		expect(await store.backfill(statsDb)).toBe(5);
+		expect(await store.backfill(statsDb)).toBe(0);
 		const perf = storage.getModelPerf();
 		expect(perf.get("openai/gpt-5")?.samples).toBe(2);
 		expect(perf.get("openai/gpt-5")?.tps).toBeCloseTo(1500000 / 8500, 5);
@@ -208,13 +251,14 @@ describe("AgentStorage model perf aggregates", () => {
 		// The newest 256 run at 100 t/s; the one excluded oldest row is a 10000 t/s outlier.
 		const rows: StatsRow[] = [["openai", "gpt-5", 10_000, 1000, null, "stop", now - 257_000]];
 		for (let i = 1; i < 257; i++) rows.push(["openai", "gpt-5", 100, 1000, null, "stop", now - (257 - i) * 1000]);
-		expect(await storage.backfillModelPerfFromStats(writeStatsDb(rows))).toBe(256);
+		using store = perfStore();
+		expect(await store.backfill(writeStatsDb(rows))).toBe(256);
 		expect(storage.getModelPerf().get("openai/gpt-5")).toMatchObject({ samples: 256, tps: expect.closeTo(100, 5) });
 	});
 
 	it("keeps live aggregates and skips the re-import when the v1 import already ran", async () => {
 		vi.useRealTimers();
-		const { env, agentDb, statsDb } = isolatedProfile();
+		const { env, agentDb, perfDb, statsDb } = isolatedProfile();
 		// A stale stats.db that never saw the live Astra turns.
 		writeStatsDb([["openai", "synced-model", 20, 2000, null, "stop", Date.now(), null]], statsDb);
 		// A v1 install: the marker is set and the aggregates hold live samples.
@@ -230,12 +274,12 @@ describe("AgentStorage model perf aggregates", () => {
 
 		// The live row survives untouched and nothing is re-imported on top of it.
 		const perfSql = "SELECT COUNT(*) AS rows, model_key, samples FROM model_perf";
-		expect(readRow(agentDb, perfSql)).toEqual({ rows: 1, model_key: "openai-codex/gpt-6-astra", samples: 40 });
-		expect(readRow(agentDb, MARKER_V2)).toEqual({ value: "complete" });
+		expect(readRow(perfDb, perfSql)).toEqual({ rows: 1, model_key: "openai-codex/gpt-6-astra", samples: 40 });
+		expect(readRow(perfDb, MARKER_V2)).toEqual({ value: "complete" });
 	});
 
 	it("does not start the stats backfill while flushing a live batch on exit", async () => {
-		const { env, agentDb, statsDb } = isolatedProfile();
+		const { env, perfDb, statsDb } = isolatedProfile();
 		writeStatsDb([["openai", "repro", 20, 2000, null, "stop", Date.now()]], statsDb);
 		const live =
 			'void (await AgentStorage.open()).recordModelPerf("openai/repro", { outputTokens: 10, durationMs: 1000 });';
@@ -244,8 +288,8 @@ describe("AgentStorage model perf aggregates", () => {
 
 		// The live sample and the one backfilled stats row both land once.
 		const perfSql = "SELECT samples, output_tokens, gen_ms FROM model_perf WHERE model_key = 'openai/repro'";
-		expect(readRow(agentDb, perfSql)).toEqual({ samples: 2, output_tokens: 30, gen_ms: 3000 });
-		expect(readRow(agentDb, MARKER_V2)).toEqual({ value: "complete" });
+		expect(readRow(perfDb, perfSql)).toEqual({ samples: 2, output_tokens: 30, gen_ms: 3000 });
+		expect(readRow(perfDb, MARKER_V2)).toEqual({ value: "complete" });
 	});
 
 	it("lets a process exit naturally mid-window and still persists the pending batch", async () => {
@@ -259,6 +303,188 @@ describe("AgentStorage model perf aggregates", () => {
 		// A referenced batch timer would hold the process open for the whole window.
 		expect(Date.now() - startedAt).toBeLessThan(MODEL_PERF_FLUSH_DELAY_MS / 2);
 		const perfSql = "SELECT samples FROM model_perf WHERE model_key = 'openai/natural-exit'";
-		expect(readRow(dbPath(), perfSql)).toEqual({ samples: 1 });
+		expect(readRow(perfPath(), perfSql)).toEqual({ samples: 1 });
 	}, 30_000);
+
+	it("counts a sample once in reads before and after the worker stores it", async () => {
+		perfStore()[Symbol.dispose]();
+		const storage = await openStorage();
+		using other = new Database(perfPath());
+		other.run("BEGIN IMMEDIATE");
+		const stored = storage.recordModelPerf("openai/gpt-5", { outputTokens: 600, durationMs: 3000 });
+		vi.advanceTimersByTime(MODEL_PERF_FLUSH_DELAY_MS);
+		expect(storage.getModelPerf().get("openai/gpt-5")?.samples).toBe(1);
+		other.run("COMMIT");
+		await stored;
+		expect(samplesOf("openai/gpt-5")).toEqual({ samples: 1 });
+		expect(storage.getModelPerf().get("openai/gpt-5")?.samples).toBe(1);
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"keeps this process's locks on agent.db and stats.db while copying from them",
+		async () => {
+			await legacyAgentDb();
+			const statsDb = writeStatsDb([["openai", "gpt-5", 100, 1000, null, "stop", Date.now()]]);
+			// A process of its own: connections opened before the lock shim is installed hold POSIX locks,
+			// as all connections do where it is unavailable. A lost lock lets a peer delete the live WAL.
+			await runProbe(
+				`
+import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
+import { ModelPerfStore } from ${PERF_STORE_MODULE};
+const files = ${JSON.stringify([dbPath(), statsDb])};
+const live = files.map(file => {
+	const db = new Database(file);
+	db.run("PRAGMA journal_mode=WAL");
+	db.run("CREATE TABLE live (x)");
+	return db;
+});
+const locked = () => {
+	const inodes = fs.readFileSync("/proc/locks", "utf8").split("\\n").map(line => line.trim().split(/\\s+/).at(-3));
+	return files.filter(file => inodes.some(inode => inode?.endsWith(":" + fs.statSync(file).ino))).length;
+};
+if (locked() !== 2) throw new Error("expected both live connections to hold a lock");
+const store = new ModelPerfStore(${JSON.stringify(perfPath())}, files[0]);
+if ((await store.backfill(files[1])) !== 1) throw new Error("expected one imported row");
+if (locked() !== 2) throw new Error("copying released a live connection's lock");
+store.close();
+for (const db of live) db.close();`,
+				{ ...Bun.env },
+			);
+			expect(samplesOf("openai/old")).toEqual({ samples: 40 });
+		},
+	);
+
+	// Windows refuses to replace a file that a connection holds open.
+	it.skipIf(process.platform === "win32")(
+		"reads and writes the new model-perf.db after a damaged one was replaced",
+		async () => {
+			const storage = await openStorage();
+			const sample: [string, ModelPerfSample] = ["openai/gpt-5", { outputTokens: 100, durationMs: 1000 }];
+			await record(storage, sample);
+			{
+				using db = new Database(perfPath());
+				db.query("PRAGMA wal_checkpoint(TRUNCATE)").get();
+			}
+			const file = fs.openSync(perfPath(), "r+");
+			fs.writeSync(file, Buffer.alloc(4096, 1), 0, 4096, 0);
+			fs.closeSync(file);
+
+			// The worker fails on the damaged file; the next one replaces it and stores both samples.
+			await record(storage, sample);
+			expect((await record(storage, sample)).get("openai/gpt-5")?.samples).toBe(2);
+			void storage.recordModelPerf(...sample);
+			AgentStorage.close();
+			expect(samplesOf("openai/gpt-5")).toEqual({ samples: 3 });
+		},
+	);
+
+	it.skipIf(process.platform === "win32")("stores a batch in the file another process put in place", () => {
+		using store = perfStore();
+		store.apply("w", [batch(1, "openai/gpt-5")]);
+		for (const suffix of ["-wal", "-shm", ""]) fs.rmSync(perfPath() + suffix);
+		perfStore()[Symbol.dispose]();
+		store.apply("w", [batch(2, "openai/gpt-5")]);
+		expect(samplesOf("openai/gpt-5")).toEqual({ samples: 1 });
+	});
+
+	it("keeps samples and speeds while the OS refuses a worker, and stores them once it allows one", async () => {
+		await legacyAgentDb();
+		const NativeWorker = globalThis.Worker;
+		const storage = await openStorage();
+		const sample: [string, ModelPerfSample] = ["openai/gpt-5", { outputTokens: 100, durationMs: 1000 }];
+		globalThis.Worker = class {
+			constructor() {
+				throw new TypeError("Failed to spawn worker thread");
+			}
+		} as unknown as typeof Worker;
+		try {
+			const perf = await record(storage, sample);
+			expect(perf.get("openai/gpt-5")?.samples).toBe(1);
+			expect(perf.get("openai/old")?.samples).toBe(40);
+		} finally {
+			globalThis.Worker = NativeWorker;
+		}
+		await record(storage, sample);
+		expect(samplesOf("openai/gpt-5")).toEqual({ samples: 2 });
+	});
+
+	it("ends the worker once everything is stored and starts another for the next batch", async () => {
+		const NativeWorker = globalThis.Worker;
+		const ended: Promise<void>[] = [];
+		globalThis.Worker = class extends NativeWorker {
+			constructor(url: string | URL, options?: WorkerOptions) {
+				super(url, options);
+				const { promise, resolve } = Promise.withResolvers<void>();
+				this.addEventListener("close", () => resolve());
+				ended.push(promise);
+			}
+		} as typeof Worker;
+		try {
+			const storage = await openStorage();
+			const sample: [string, ModelPerfSample] = ["openai/gpt-5", { outputTokens: 100, durationMs: 1000 }];
+			await record(storage, sample);
+			await ended[0];
+			await record(storage, sample);
+			await ended[1];
+			expect(ended).toHaveLength(2);
+			expect(samplesOf("openai/gpt-5")).toEqual({ samples: 2 });
+		} finally {
+			globalThis.Worker = NativeWorker;
+		}
+	});
+
+	it("does not report a batch stored when the database could not be opened", async () => {
+		const worker = new Worker(new URL("../src/session/model-perf-worker.ts", import.meta.url).href, {
+			type: "module",
+		});
+		const replies: string[] = [];
+		const closed = Promise.withResolvers<void>();
+		worker.addEventListener("message", (event: MessageEvent<{ type: string }>) => {
+			replies.push(event.data.type);
+			if (event.data.type === "closed") closed.resolve();
+		});
+		worker.postMessage({ type: "open", dbPath: harnessDir().path(), agentDbPath: dbPath() });
+		worker.postMessage({ type: "apply", writer: "w", batches: [batch(1, "openai/gpt-5")] });
+		worker.postMessage({ type: "close" });
+		await closed.promise;
+		worker.terminate();
+		expect(replies).toEqual(["failed", "closed"]);
+	});
+
+	it("reads the aggregates agent.db holds before and after they move, and leaves them there", async () => {
+		await legacyAgentDb();
+		const storage = await openStorage();
+		expect(storage.getModelPerf().get("openai/old")?.samples).toBe(40);
+		await record(storage, ["openai/old", { outputTokens: 100, durationMs: 1000 }]);
+		expect(storage.getModelPerf().get("openai/old")?.samples).toBe(41);
+
+		// An older version running beside this one goes on writing agent.db; nothing is moved twice.
+		using old = new Database(dbPath());
+		old.run("UPDATE model_perf SET samples = samples + 1 WHERE model_key = 'openai/old'");
+		AgentStorage.close();
+		await record(await openStorage(), ["openai/old", { outputTokens: 100, durationMs: 1000 }]);
+		expect(samplesOf("openai/old")).toEqual({ samples: 42 });
+		expect(readRow(dbPath(), "SELECT samples FROM model_perf")).toEqual({ samples: 41 });
+	});
+
+	it("starts an interrupted move over, losing and doubling nothing", async () => {
+		await legacyAgentDb();
+		using store = perfStore();
+		using db = new Database(perfPath());
+		db.run("CREATE TRIGGER fail BEFORE INSERT ON writers BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+		expect(() => store.apply("w", [batch(1, "openai/old")])).toThrow("interrupted");
+		expect(samplesOf("openai/old")).toBeNull();
+		db.run("DROP TRIGGER fail");
+		store.apply("w", [batch(1, "openai/old")]);
+		expect(samplesOf("openai/old")).toEqual({ samples: 41 });
+	});
+
+	it("counts a batch sent twice once", () => {
+		using store = perfStore();
+		store.apply("w", [batch(1, "openai/gpt-5")]);
+		store.apply("w", [batch(1, "openai/gpt-5"), batch(2, "openai/gpt-5")]);
+		store.apply("other", [batch(1, "openai/gpt-5")]);
+		expect(samplesOf("openai/gpt-5")).toEqual({ samples: 3 });
+	});
 });

@@ -1,17 +1,10 @@
 import { Database, type Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SqliteAuthCredentialStore, type ServiceTier, type StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import {
-	parseServiceTier,
-	SqliteAuthCredentialStore,
-	type ServiceTier,
-	type StoredAuthCredential,
-} from "@oh-my-pi/pi-ai";
-import {
-	AsyncDrain,
 	checkpointWal,
 	getAgentDbPath,
-	getDbBusyTimeoutMs,
 	getStatsDbPath,
 	initializeSqliteConnection,
 	initializeSqliteSchema,
@@ -25,6 +18,8 @@ import {
 	sqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
 import type { RawSettings as Settings } from "../config/settings";
+import { ModelPerfClient } from "./model-perf-client";
+import type { ModelPerfSample, ModelPerfStats } from "./model-perf-store";
 
 /** Row shape for settings table queries */
 type SettingsRow = {
@@ -36,125 +31,6 @@ type SettingsRow = {
 type ModelUsageRow = {
 	model_key: string;
 };
-
-/** Row shape for model_perf table queries */
-type ModelPerfRow = {
-	model_key: string;
-	samples: number;
-	output_tokens: number;
-	gen_ms: number;
-	ttft_samples: number;
-	ttft_ms: number;
-};
-
-/** Row shape read from an `omp stats` messages table during backfill. */
-type StatsMessageRow = {
-	rowid: number;
-	timestamp: number;
-	provider: string;
-	model: string;
-	output_tokens: number;
-	duration: number;
-	ttft: number | null;
-	/** Served service tier; absent on stats databases written before the column existed. */
-	service_tier?: string | null;
-};
-
-/** Per-model running sums accumulated during a backfill walk. */
-type PerfAccum = {
-	samples: number;
-	outputTokens: number;
-	genMs: number;
-	ttftSamples: number;
-	ttftMs: number;
-};
-
-/** One completed request's timing, folded into the per-model aggregates. */
-export interface ModelPerfSample {
-	/** Output tokens the provider reported for the turn. */
-	outputTokens: number;
-	/** Total request duration in milliseconds. */
-	durationMs: number;
-	/** Time to first token in milliseconds; omit when the provider did not report one. */
-	ttftMs?: number;
-}
-
-/** Validated, insert-ready model_perf sample (see {@link normalizeModelPerfSample}). */
-type ModelPerfInsert = {
-	modelKey: string;
-	outputTokens: number;
-	durationMs: number;
-	ttftSamples: 0 | 1;
-	ttftMs: number;
-};
-
-/** Recency-weighted per-model performance averages. */
-export interface ModelPerfStats {
-	/** Decayed sample count backing the averages. */
-	samples: number;
-	/** Average output tokens/sec over the total request duration. */
-	tps: number;
-	/** Average time-to-first-token in milliseconds; null when no sample reported one. */
-	ttftMs: number | null;
-}
-
-/**
- * Decay threshold for model_perf running sums: once a model accumulates this
- * many samples, each new sample first halves every aggregate, turning the
- * plain average into a recency-weighted one (provider speeds drift over time).
- */
-const MODEL_PERF_DECAY_AT = 256;
-/** meta-table marker set once historical stats.db rows have been imported into model_perf. */
-const MODEL_PERF_BACKFILL_KEY = "model_perf_backfill_v2";
-/**
- * Marker the v1 import wrote. Its presence means the aggregates already hold
- * the stats history (tierless, so blended into the bare rows), so the v2 pass
- * keeps the live aggregates and only records itself complete instead of adding
- * the same history again.
- */
-const MODEL_PERF_BACKFILL_V1_KEY = "model_perf_backfill";
-/**
- * Batch window for deferred model_perf writes. Perf aggregates are advisory, so
- * one transaction per minute replaces one per turn; the timer is unref'd and the
- * pending batch is flushed by {@link AgentStorage.close}, which the exit-only
- * postmortem hook runs on every real exit (normal, signal, fatal), and by
- * {@link AgentStorage.getModelPerf}, so in-process reads never lag the window.
- */
-const MODEL_PERF_FLUSH_DELAY_MS = 60_000;
-/** Backfill ignores stats.db history older than this; decay makes stale provider speeds worthless anyway. */
-const MODEL_PERF_BACKFILL_MAX_AGE_MS = 90 * 86_400_000;
-/** Rows fetched per synchronous backfill chunk — keeps per-chunk event-loop blocking under ~20ms even on cold I/O. */
-const MODEL_PERF_BACKFILL_CHUNK = 2048;
-/** Hard ceiling on rows scanned per backfill run, whatever the age cutoff admits — bounds total CPU on very high-volume databases (models only seen earlier than the newest N measurable rows get no backfill). */
-const MODEL_PERF_BACKFILL_MAX_ROWS = 250_000;
-
-/**
- * `model_perf` row key: the model, plus the service tier when the turn ran on a
- * non-default one (`provider/model@ultrafast`). Tier rows keep a fast serving
- * path's throughput from blending into the standard average — a 300 t/s
- * ultrafast turn and a 25 t/s standard turn are different measurements, not one
- * 160 t/s model. Readers that do not know the tier read the bare
- * `provider/model` row, which stays the standard/default-tier aggregate.
- */
-export function modelPerfKey(modelKey: string, serviceTier?: ServiceTier | null): string {
-	return serviceTier && serviceTier !== "auto" && serviceTier !== "default" ? `${modelKey}@${serviceTier}` : modelKey;
-}
-
-/**
- * Validates one request timing and shapes it for the model_perf upsert.
- * Returns null for unmeasurable samples (no tokens, no duration). Out-of-range
- * TTFT (>= duration) is bogus latency data; the sample still measures throughput.
- */
-function normalizeModelPerfSample(modelKey: string, sample: ModelPerfSample): ModelPerfInsert | null {
-	const { outputTokens, durationMs } = sample;
-	if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
-	if (!Number.isFinite(durationMs) || durationMs <= 0) return null;
-	const ttftMs =
-		sample.ttftMs !== undefined && Number.isFinite(sample.ttftMs) && sample.ttftMs > 0 && sample.ttftMs < durationMs
-			? sample.ttftMs
-			: undefined;
-	return { modelKey, outputTokens, durationMs, ttftSamples: ttftMs !== undefined ? 1 : 0, ttftMs: ttftMs ?? 0 };
-}
 
 /**
  * Named usage counters kept in agent.db, one `<kind>_usage` table each:
@@ -210,8 +86,6 @@ type AgentConnection = {
 	setCache: Statement;
 	upsertModelUsage: Statement;
 	listModelUsage: Statement;
-	upsertModelPerf: Statement;
-	listModelPerf: Statement;
 	usage: Record<UsageKind, UsageStatements>;
 	authStore?: SqliteAuthCredentialStore;
 };
@@ -263,17 +137,17 @@ export class AgentStorage implements AgentStorageApi {
 	#authReady?: AgentConnection;
 	#preservedPath?: string;
 	#modelUsageCache: string[] | null = null;
-	/** Only the real user db auto-imports stats.db history; custom paths (tests, embedding) opt in explicitly. */
-	#autoPerfBackfill: boolean;
-	/** One backfill *check* per process; the persistent gate is the meta marker. */
-	#perfBackfillChecked = false;
-	/** Coalesces per-turn perf samples into one deferred transaction off the turn's hot path. */
-	#perfDrain = new AsyncDrain<ModelPerfInsert>(MODEL_PERF_FLUSH_DELAY_MS, { unref: true });
+	readonly #modelPerf: ModelPerfClient;
 	#closing = false;
 
 	private constructor(dbPath: string) {
 		this.#dbPath = dbPath;
-		this.#autoPerfBackfill = dbPath === getAgentDbPath();
+		this.#modelPerf = new ModelPerfClient(
+			path.join(path.dirname(dbPath), "model-perf.db"),
+			dbPath,
+			// Only the real user db imports stats.db history.
+			dbPath === getAgentDbPath() ? getStatsDbPath() : undefined,
+		);
 	}
 
 	get #db(): Database {
@@ -331,22 +205,6 @@ export class AgentStorage implements AgentStorageApi {
 					`INSERT INTO model_usage (model_key, last_used_at) VALUES (?, ${SQLITE_NOW_EPOCH}) ON CONFLICT(model_key) DO UPDATE SET last_used_at = ${SQLITE_NOW_EPOCH}`,
 				),
 				listModelUsage: prepare("SELECT model_key FROM model_usage ORDER BY last_used_at DESC"),
-				// Halve the aggregates after MODEL_PERF_DECAY_AT samples so old measurements fade.
-				upsertModelPerf: prepare(
-					`INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)
-VALUES (?1, 1, ?2, ?3, ?4, ?5, ${SQLITE_NOW_EPOCH})
-ON CONFLICT(model_key) DO UPDATE SET
-	samples = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.samples / 2 ELSE model_perf.samples END) + 1,
-	output_tokens = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.output_tokens * 0.5 ELSE model_perf.output_tokens END) + excluded.output_tokens,
-	gen_ms = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.gen_ms * 0.5 ELSE model_perf.gen_ms END) + excluded.gen_ms,
-	ttft_samples = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.ttft_samples * 0.5 ELSE model_perf.ttft_samples END) + excluded.ttft_samples,
-	ttft_ms = (CASE WHEN model_perf.samples >= ${MODEL_PERF_DECAY_AT} THEN model_perf.ttft_ms * 0.5 ELSE model_perf.ttft_ms END) + excluded.ttft_ms,
-	updated_at = ${SQLITE_NOW_EPOCH}`,
-				),
-				// SQLite rowid tables allow NULL in TEXT PRIMARY KEY columns.
-				listModelPerf: prepare(
-					"SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL",
-				),
 				usage: {
 					command: this.#prepareUsageStatements(db, prepare, "command"),
 					hint: this.#prepareUsageStatements(db, prepare, "hint"),
@@ -530,7 +388,7 @@ CREATE TABLE settings (
 			// history is re-imported through the corrected fold.
 			db.run("DELETE FROM model_perf");
 			using clearBackfillStmt = db.prepare("DELETE FROM meta WHERE key = ?");
-			clearBackfillStmt.run(MODEL_PERF_BACKFILL_KEY);
+			clearBackfillStmt.run("model_perf_backfill_v2");
 		}
 		if (fromVersion < 7) {
 			this.#migrateUsageFrecency(db);
@@ -681,9 +539,8 @@ FROM model_usage_legacy
 
 	#close(): void {
 		this.#closing = true;
+		this.#modelPerf.close();
 		if (!this.#active) return;
-		// Model-performance batches commit synchronously before statements finalize.
-		if (sqliteFileIdentity(this.#dbPath) === this.#active.identity) void this.#perfDrain.flush();
 		this.#detach(true);
 	}
 
@@ -824,206 +681,29 @@ FROM model_usage_legacy
 	}
 
 	/**
-	 * Folds one completed request's timing into the model's perf aggregates.
-	 * TPS is measured over the total request duration — not the post-TTFT
-	 * decode window, which undercounts generation time (and so inflates the
-	 * rate) when reasoning tokens are generated before the first visible
-	 * token. Invalid samples (no tokens, no duration) are dropped.
-	 *
-	 * Deferred like prompt history: samples are batched and written in one
-	 * transaction after {@link MODEL_PERF_FLUSH_DELAY_MS}, keeping SQLite off
-	 * the turn-completion hot path. Fire-and-forget safe — flush failures are
-	 * logged, never thrown; await the returned promise only to observe the flush.
+	 * Folds one completed request's timing into the per-model aggregates backing
+	 * the /models TPS/TTFT display. Unmeasurable samples are dropped silently. A worker thread writes
+	 * them to `model-perf.db` in batches.
 	 * @param modelKey - Model key in "provider/modelId" format
 	 * @param serviceTier - Tier the turn ran on; non-default tiers aggregate in
-	 * their own row (see {@link modelPerfKey})
+	 * their own row
 	 */
 	recordModelPerf(modelKey: string, sample: ModelPerfSample, serviceTier?: ServiceTier | null): Promise<void> {
-		const row = normalizeModelPerfSample(modelPerfKey(modelKey, serviceTier), sample);
-		if (!row) return Promise.resolve();
-		return this.#perfDrain.push(row, rows => this.#flushModelPerf(rows));
-	}
-
-	#flushModelPerf(rows: ModelPerfInsert[]): void {
-		// A close-triggered flush must persist only the queued live batch. Starting
-		// the async stats import here could commit aggregates without its marker.
-		if (!this.#closing) this.#kickModelPerfBackfill();
-		try {
-			this.#db.transaction((batch: ModelPerfInsert[]) => {
-				for (const row of batch) this.#foldModelPerf(row);
-			})(rows);
-		} catch (error) {
-			logger.warn("AgentStorage failed to record model perf", { error: String(error) });
-		}
-	}
-
-	#foldModelPerf(row: ModelPerfInsert): void {
-		this.#connection.upsertModelPerf.run(row.modelKey, row.outputTokens, row.durationMs, row.ttftSamples, row.ttftMs);
+		return this.#modelPerf.record(modelKey, sample, serviceTier);
 	}
 
 	/**
 	 * Returns recency-weighted TPS/TTFT averages for every model with recorded
-	 * requests, keyed by "provider/modelId". Read by the /models browser.
-	 * Also kicks the one-time background stats.db import; until it completes,
-	 * models without live samples are simply absent. Drains the pending perf
-	 * batch first so reads reflect every sample this process has recorded.
+	 * requests, keyed by "provider/modelId", including every sample this process recorded.
+	 * Read by the /models browser. Also starts the one-time background stats.db import; until it
+	 * completes, models without live samples are simply absent.
 	 */
 	getModelPerf(): Map<string, ModelPerfStats> {
-		// The drain handler runs synchronously, so the batch is committed before the read.
-		void this.#perfDrain.flush();
-		this.#kickModelPerfBackfill();
-		const stats = new Map<string, ModelPerfStats>();
 		try {
-			for (const row of this.#connection.listModelPerf.all() as ModelPerfRow[]) {
-				if (row.gen_ms <= 0 || row.output_tokens <= 0) continue;
-				stats.set(row.model_key, {
-					samples: row.samples,
-					tps: (row.output_tokens * 1000) / row.gen_ms,
-					ttftMs: row.ttft_samples > 0 ? row.ttft_ms / row.ttft_samples : null,
-				});
-			}
+			return this.#modelPerf.read(this.#db);
 		} catch (error) {
 			logger.warn("AgentStorage failed to read model perf", { error: String(error) });
-		}
-		return stats;
-	}
-
-	/**
-	 * One-time, non-blocking import of historical request timings from the
-	 * `omp stats` database (`~/.omp/stats.db`) into model_perf. Fire-and-forget:
-	 * the walk runs in bounded chunks with event-loop yields between them
-	 * (bun:sqlite is synchronous — an unbounded scan here froze the TUI for
-	 * ~30s on multi-million-row stats databases), and the persistent meta
-	 * marker is only set on success so a crash or error retries next process.
-	 * A missing stats.db leaves the marker unset so a later `omp stats` run
-	 * still gets imported. No-op for non-default db paths.
-	 */
-	#kickModelPerfBackfill(): void {
-		if (!this.#autoPerfBackfill || this.#perfBackfillChecked) return;
-		this.#perfBackfillChecked = true;
-		try {
-			using markerStmt = this.#db.prepare("SELECT value FROM meta WHERE key = ?");
-			const marker = markerStmt.get(MODEL_PERF_BACKFILL_KEY);
-			if (marker) return;
-			// The v1 import already folded the stats history into the bare rows, and no
-			// stats row written before the served-tier field carries a tier, so
-			// re-importing would only double-count it. Keep the live aggregates (blended
-			// history decays out of them) and just record v2.
-			if (markerStmt.get(MODEL_PERF_BACKFILL_V1_KEY)) {
-				using markCompleteStmt = this.#db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
-				markCompleteStmt.run(MODEL_PERF_BACKFILL_KEY, "complete");
-				return;
-			}
-			const statsDbPath = getStatsDbPath();
-			if (!fs.existsSync(statsDbPath)) return;
-			void this.backfillModelPerfFromStats(statsDbPath)
-				.then(imported => {
-					using markCompleteStmt = this.#db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
-					markCompleteStmt.run(MODEL_PERF_BACKFILL_KEY, "complete");
-					logger.info("AgentStorage imported model perf history from stats.db", { imported });
-				})
-				.catch(error => {
-					logger.warn("AgentStorage model perf backfill failed", { error: String(error) });
-				});
-		} catch (error) {
-			logger.warn("AgentStorage model perf backfill failed", { error: String(error) });
-		}
-	}
-
-	/**
-	 * Imports recent measurable request rows from an `omp stats` database
-	 * (`messages` table) into the model_perf aggregates. Walks newest-first
-	 * over the timestamp index in {@link MODEL_PERF_BACKFILL_CHUNK}-row chunks,
-	 * yielding to the event loop between chunks, and keeps at most
-	 * {@link MODEL_PERF_DECAY_AT} rows per model within the
-	 * {@link MODEL_PERF_BACKFILL_MAX_AGE_MS} window — beyond either bound the
-	 * live decay would erase the contribution anyway. Errored turns are
-	 * excluded; aborted turns with reported usage count, matching live capture.
-	 * Sums land in one additive transaction at the end, so concurrent live
-	 * samples merge correctly regardless of order.
-	 * @param statsDbPath - Path to a stats.db file; opened read-only
-	 * @returns Number of rows folded in
-	 * @throws When the stats db cannot be opened or queried
-	 */
-	async backfillModelPerfFromStats(statsDbPath: string): Promise<number> {
-		const statsDb = new Database(statsDbPath, { readonly: true });
-		try {
-			statsDb.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-			// Stats databases written before the served-tier column existed cannot
-			// separate a fast serving path's samples from standard ones; those rows
-			// import as standard-tier history.
-			const hasTier = (statsDb.prepare("PRAGMA table_info(messages)").all() as { name: string }[]).some(
-				column => column.name === "service_tier",
-			);
-			using select = statsDb.prepare(
-				`SELECT rowid, timestamp, provider, model, output_tokens, duration, ttft${hasTier ? ", service_tier" : ""}
-FROM messages
-WHERE (timestamp < ?1 OR (timestamp = ?1 AND rowid < ?2))
-	AND timestamp >= ?3
-	AND duration > 0 AND output_tokens > 0 AND stop_reason != 'error'
-ORDER BY timestamp DESC, rowid DESC
-LIMIT ?4`,
-			);
-			const cutoff = Date.now() - MODEL_PERF_BACKFILL_MAX_AGE_MS;
-			const sums = new Map<string, PerfAccum>();
-			let cursorTimestamp = Number.MAX_SAFE_INTEGER;
-			let cursorRowid = Number.MAX_SAFE_INTEGER;
-			let scanned = 0;
-			let imported = 0;
-			while (scanned < MODEL_PERF_BACKFILL_MAX_ROWS) {
-				const chunk = Math.min(MODEL_PERF_BACKFILL_CHUNK, MODEL_PERF_BACKFILL_MAX_ROWS - scanned);
-				const rows = select.all(cursorTimestamp, cursorRowid, cutoff, chunk) as StatsMessageRow[];
-				if (rows.length === 0) break;
-				scanned += rows.length;
-				const last = rows[rows.length - 1];
-				cursorTimestamp = last.timestamp;
-				cursorRowid = last.rowid;
-				for (const row of rows) {
-					const key = modelPerfKey(`${row.provider}/${row.model}`, parseServiceTier(row.service_tier));
-					let accum = sums.get(key);
-					if (accum && accum.samples >= MODEL_PERF_DECAY_AT) continue;
-					const normalized = normalizeModelPerfSample(key, {
-						outputTokens: row.output_tokens,
-						durationMs: row.duration,
-						ttftMs: row.ttft ?? undefined,
-					});
-					if (!normalized) continue;
-					if (!accum) {
-						accum = { samples: 0, outputTokens: 0, genMs: 0, ttftSamples: 0, ttftMs: 0 };
-						sums.set(key, accum);
-					}
-					accum.samples += 1;
-					accum.outputTokens += normalized.outputTokens;
-					accum.genMs += normalized.durationMs;
-					accum.ttftSamples += normalized.ttftSamples;
-					accum.ttftMs += normalized.ttftMs;
-					imported++;
-				}
-				if (rows.length < chunk) break;
-				// Yield so a chunked walk never freezes the TUI (bun:sqlite is sync).
-				await Bun.sleep(0);
-			}
-			if (sums.size > 0) {
-				using upsert = this.#db.prepare(
-					`INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms, updated_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ${SQLITE_NOW_EPOCH})
-ON CONFLICT(model_key) DO UPDATE SET
-	samples = model_perf.samples + excluded.samples,
-	output_tokens = model_perf.output_tokens + excluded.output_tokens,
-	gen_ms = model_perf.gen_ms + excluded.gen_ms,
-	ttft_samples = model_perf.ttft_samples + excluded.ttft_samples,
-	ttft_ms = model_perf.ttft_ms + excluded.ttft_ms,
-	updated_at = ${SQLITE_NOW_EPOCH}`,
-				);
-				this.#db.transaction(() => {
-					for (const [key, accum] of sums) {
-						upsert.run(key, accum.samples, accum.outputTokens, accum.genMs, accum.ttftSamples, accum.ttftMs);
-					}
-				})();
-			}
-			return imported;
-		} finally {
-			statsDb.close();
+			return new Map();
 		}
 	}
 
