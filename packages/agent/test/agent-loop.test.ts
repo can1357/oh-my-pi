@@ -626,6 +626,39 @@ describe("agentLoop with AgentMessage", () => {
 		expect(start.args).toEqual({ __parseError: parseError.__parseError });
 	});
 
+	it("preserves the truncation hint for long truncated JSON through snapshot and intent extraction", async () => {
+		const { parseToolCallArguments } = await import("@oh-my-pi/pi-ai/utils/tool-call-arguments");
+		const raw = `{"value":"${"z".repeat(2000)}`;
+		const parsed = parseToolCallArguments(raw);
+		let turn = 0;
+		const { messages } = await runLoop({
+			tools: [echoTool()],
+			intentTracing: true,
+			streamFn: () => {
+				const stream = new AssistantMessageEventStream();
+				const assistant =
+					turn++ === 0
+						? createAssistantMessage([call("echo", parsed as Record<string, unknown>, "tool-1")], "toolUse")
+						: createAssistantMessage([{ type: "text", text: "done" }], "stop");
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: assistant.stopReason === "toolUse" ? "toolUse" : "stop",
+						message: assistant,
+					});
+				});
+				return stream;
+			},
+		});
+
+		const resultText = toolResultText(toolResults(messages)[0]);
+		expect(resultText).toContain("Tool call arguments are not valid JSON.");
+		expect(resultText).toContain(
+			"Hint: The JSON appears truncated (cut off mid-payload, likely by an output token limit). Retry with a smaller payload or split the operation into smaller calls.",
+		);
+		expect(resultText).toContain("[truncated");
+	});
+
 	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {
 		const executed: string[] = [];
 		const { messages } = await runLoop({

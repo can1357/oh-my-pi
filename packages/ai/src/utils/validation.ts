@@ -27,7 +27,7 @@ import {
 } from "./schema/json-schema-validator";
 import { stamp } from "./schema/stamps";
 import { arkToWireSchema, isArkSchema } from "./schema/wire";
-import { boundRawToolArguments } from "./tool-call-arguments";
+import { boundRawToolArguments, isTruncatedToolCallArguments } from "./tool-call-arguments";
 
 // ============================================================================
 // Type Coercion Utilities
@@ -2020,8 +2020,11 @@ export function validateToolArguments(
 	if (originalArgs && typeof originalArgs === "object" && "__parseError" in originalArgs) {
 		const parseError = originalArgs.__parseError;
 		const truncatedRawJson = boundRawToolArguments(String(originalArgs.__rawJson ?? ""));
+		const truncationHint = isTruncatedToolCallArguments(originalArgs)
+			? "\nHint: The JSON appears truncated (cut off mid-payload, likely by an output token limit). Retry with a smaller payload or split the operation into smaller calls."
+			: "";
 		throw new AIError.ValidationError(
-			`Validation failed for tool "${toolCall.name}": Tool call arguments are not valid JSON.\nParse Error: ${parseError}\nRaw JSON:\n${truncatedRawJson}`,
+			`Validation failed for tool "${toolCall.name}": Tool call arguments are not valid JSON.${truncationHint}\nParse Error: ${parseError}\nRaw JSON:\n${truncatedRawJson}`,
 		);
 	}
 	const ctx = getValidationContext(tool);
