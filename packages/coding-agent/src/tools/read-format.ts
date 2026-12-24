@@ -229,16 +229,18 @@ export function lineNumbersFromSpans(spans: readonly { startLine: number; endLin
 	return lines;
 }
 
-/** Build Spotlight's source window for a raw result, excluding only a terminal newline's empty split entry. */
+/** Build Spotlight's source window for a raw result from its `spans`' known row count. */
 export function rawSpotlightWindow(
 	text: string,
 	displayPath: string,
 	spans: readonly { startLine: number; endLine: number }[],
 ): ShapeInput["read"] {
 	if (!text || spans.length === 0) return undefined;
-	const lines = text.split("\n");
-	if (text.endsWith("\n")) lines.pop();
 	const lineNumbers = lineNumbersFromSpans(spans);
+	const lines = text.split("\n");
+	// A sliced range keeps its last row's terminator, adding an empty split entry beyond the known rows.
+	// truncateHead joins its rows without a final terminator, so an ending LF after that many rows is a blank row.
+	if (lines.length === lineNumbers.length + 1 && lines.at(-1) === "") lines.pop();
 	if (lines.length === 0 || lines.length !== lineNumbers.length) return undefined;
 	return {
 		path: displayPath,

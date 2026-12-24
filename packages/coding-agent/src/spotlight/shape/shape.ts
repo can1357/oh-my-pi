@@ -216,7 +216,7 @@ function truncateRaw(input: ShapeInput): string | undefined {
 	if (input.text.length <= EXEMPT_MAX || countNewlines(input.text) === 0 || /^https?:\/\//i.test(target)) {
 		return undefined;
 	}
-	const block = subjectOf(input);
+	const block = input.read ? subjectOf(input) : undefined;
 	const lines = block?.view.lines ?? input.text.split("\n");
 	// A terminal newline closes the last source line; it does not add another line to the selection.
 	if (!block && input.text.endsWith("\n") && lines.at(-1) === "") lines.pop();
