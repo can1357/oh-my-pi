@@ -299,6 +299,81 @@ describe("antigravity-cli planTurn", () => {
 		messages[0] = user(replacement);
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
 	});
+
+	it("restores the newest checkpoint across local elisions from that conversation's recorded ledger", () => {
+		const messages: Message[] = [
+			user([{ type: "text", text: "Analyze\n```ts\nconst oldSource = true;\n```" }, img("A")]),
+			assistantMessage(
+				[
+					{ type: "thinking", thinking: "old reasoning" },
+					{ type: "text", text: "Original answer\n```ts\nconst oldSource = true;\n```\nKeep this" },
+				],
+				{ stopReason: "stop" },
+			),
+			toolResultMessage("agy_1", "x".repeat(200)),
+		];
+		recordCheckpoint(messages, "conv-a");
+		messages.push(user("second question"));
+		const second = recordCheckpoint(messages, "conv-a");
+		const recorded = { entries: ledgerEntries(messages) };
+
+		messages[0] = user([
+			{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+		]);
+		messages[1] = assistantMessage([{ type: "text", text: "Original answer\n[shaken ~10 tokens]\nKeep this" }], {
+			stopReason: "stop",
+		});
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		const next = user("after elisions");
+		messages.push(next);
+
+		expect(planTurn(messages, undefined)).toEqual({ kind: "fresh", replay: messages });
+		expect(planTurn(messages, undefined, id => (id === "conv-a" ? recorded : undefined))).toEqual({
+			kind: "restore",
+			conversationId: "conv-a",
+			digest: second.digest,
+			checkpoint: second.checkpoint,
+			replay: [next],
+		});
+	});
+
+	it("rejects ledger checkpoint matches when the ledger stops short, names another turn, or an edit broke the prefix", () => {
+		const messages = turn();
+		const first = recordCheckpoint(messages, "conv-a");
+		messages.push(user("next turn"));
+		recordCheckpoint(messages, "conv-a");
+		const recorded = { entries: ledgerEntries(messages) };
+		messages[2] = toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1 });
+		const next = user("after");
+		messages.push(next);
+
+		// A ledger that reaches only the first checkpoint still vouches for that older checkpoint.
+		const throughFirst = { entries: recorded.entries.slice(0, 5) };
+		expect(planTurn(messages, undefined, () => throughFirst)).toEqual({
+			kind: "restore",
+			conversationId: "conv-a",
+			digest: first.digest,
+			checkpoint: first.checkpoint,
+			replay: messages.slice(5),
+		});
+
+		// A ledger stopping before every checkpoint, or recording another turn at the checkpoint index, proves nothing.
+		const beforeAny = { entries: recorded.entries.slice(0, 4) };
+		expect(planTurn(messages, undefined, () => beforeAny)).toEqual({ kind: "fresh", replay: messages });
+		const otherTurn = {
+			entries: recorded.entries.map((entry, i) =>
+				i === 4 || i === 6 ? { ...entry, turnDigest: "0".repeat(64) } : entry,
+			),
+		};
+		expect(planTurn(messages, undefined, () => otherTurn)).toEqual({ kind: "fresh", replay: messages });
+		expect(planTurn(messages, undefined, () => undefined)).toEqual({ kind: "fresh", replay: messages });
+
+		// Genuine edits are not local elisions: agy's checkpoint does not hold them and must not be trusted for this prefix.
+		const edited = [...messages];
+		edited[0] = user("a completely rewritten first prompt");
+		expect(planTurn(edited, undefined, () => recorded)).toEqual({ kind: "fresh", replay: edited });
+	});
 });
 
 describe("antigravity-cli toolResultDelivery", () => {

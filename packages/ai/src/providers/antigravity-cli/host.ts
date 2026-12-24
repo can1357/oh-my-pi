@@ -326,12 +326,25 @@ export class AgyHost implements ProviderSessionState {
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
-			let plan = planTurn(context.messages, this.#ledger);
+			const ledgers = new Map<string, Ledger | undefined>();
+			const ledgerForConversation = (conversationId: string): Ledger | undefined => {
+				if (ledgers.has(conversationId)) return ledgers.get(conversationId);
+				let resolved: Ledger | undefined;
+				try {
+					const from = locateConversation(this.#geminiDir, conversationId);
+					resolved = from ? readLedger(from, conversationId) : undefined;
+				} catch (error) {
+					logger.debug("Antigravity CLI checkpoint ledger was unreadable", { error: String(error) });
+				}
+				ledgers.set(conversationId, resolved);
+				return resolved;
+			};
+			let plan = planTurn(context.messages, this.#ledger, ledgerForConversation);
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				// When this session owns the store in the current account directory and no rows follow the checkpoint,
 				// resuming in place preserves the conversation id (and prompt cache) without a fork.
-				const exact = planTurn(context.messages, undefined);
+				const exact = planTurn(context.messages, undefined, ledgerForConversation);
 				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
 					if (
 						reattached.ownerMatches &&
@@ -359,7 +372,7 @@ export class AgyHost implements ProviderSessionState {
 				plan.kind === "resume" &&
 				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
-				plan = planTurn(context.messages, undefined);
+				plan = planTurn(context.messages, undefined, ledgerForConversation);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
