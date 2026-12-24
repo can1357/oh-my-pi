@@ -77,6 +77,10 @@ pub trait ReadAhead: Send + Sync {
 	/// ([`FdRef::poll_held`]).
 	fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
 
+	/// The shell's own seek of the object ([`FdRef::seek_held`]), from where
+	/// its next read would start. The externals read on from the new offset.
+	fn seek(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64>;
+
 	/// Stop, giving back what no external has read
 	/// ([`FdRef::end_read_ahead`]).
 	fn end(&self);
@@ -156,14 +160,17 @@ impl FdState {
 		}
 	}
 
-	fn is_regular(&self) -> bool {
-		self.file_ref().map(File::kind) == Some(FileKind::Regular)
-	}
-
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		match self.file() {
 			Some(f) => f.poll_read(cx, buf),
 			None => Poll::Ready(Ok(0)),
+		}
+	}
+
+	fn seek(&mut self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
+		match self.file() {
+			Some(f) => f.seek(pos),
+			None => Err(bad_fd()),
 		}
 	}
 }
@@ -252,35 +259,33 @@ impl FdRef {
 		self.0.origin
 	}
 
-	/// Reposition (`read` gives back what it over-read on seekable files). A
-	/// host reading such a file ahead stops first, so the position to move from
-	/// is where this reader left off.
+	/// Reposition (`read` gives back what it over-read on seekable files).
 	pub fn seek(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
-		loop {
-			let host = match &mut *self.0.state.lock() {
-				FdState::Ahead(a) if a.object.is_regular() => Arc::clone(&a.host),
-				object => {
-					return match object.file() {
-						Some(f) => f.seek(pos),
-						None => Err(bad_fd()),
-					};
-				},
-			};
-			host.end();
-		}
+		let host = match &mut *self.0.state.lock() {
+			FdState::Ahead(a) => Arc::clone(&a.host),
+			object => return object.seek(pos),
+		};
+		// Unlocked: the host locks its own state before this object.
+		host.seek(pos)
 	}
 
-	/// Whether a reader may take more than it wants and [`Self::seek`] back.
-	/// Not while a host reads the object ahead: that would end it.
-	pub fn is_seekable(&self) -> bool {
-		let state = self.0.state.lock();
-		!matches!(&*state, FdState::Ahead(_)) && state.is_regular()
+	/// [`Self::seek`] of the object itself, whose offset is past what a host
+	/// read ahead ([`Self::read_ahead`]).
+	pub fn seek_held(&self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
+		self.0.state.lock().seek(pos)
+	}
+
+	/// Whether a host reads this object ahead of the shell
+	/// ([`Self::read_ahead`]).
+	pub fn is_read_ahead(&self) -> bool {
+		matches!(&*self.0.state.lock(), FdState::Ahead(_))
 	}
 
 	/// Let `host` read this object ahead of the shell, for externals that
-	/// share it: until [`Self::end_read_ahead`], [`Self::poll_read`] asks
-	/// `host`, which takes the object's bytes with [`Self::poll_held`]. A
-	/// read-ahead already in place ends first.
+	/// share it: until [`Self::end_read_ahead`], [`Self::poll_read`] and
+	/// [`Self::seek`] ask `host`, which uses the object itself through
+	/// [`Self::poll_held`] and [`Self::seek_held`]. A read-ahead already in
+	/// place ends first.
 	pub fn read_ahead(&self, host: Arc<dyn ReadAhead>) {
 		loop {
 			let old = {
@@ -323,10 +328,9 @@ impl FdRef {
 		}
 		let back =
 			i64::try_from(unread.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-		match state.file() {
-			Some(f) => f.seek(crate::bash::fs::SeekFrom::Current(-back)).map(drop),
-			None => Err(bad_fd()),
-		}
+		state
+			.seek(crate::bash::fs::SeekFrom::Current(-back))
+			.map(drop)
 	}
 
 	/// A new handle to a duplicate of the underlying object (a pipe end

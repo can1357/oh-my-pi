@@ -31,7 +31,7 @@ use std::{
 pub use self::imp::PIPE_PREFIX;
 #[cfg(unix)]
 pub use self::imp::socket_pair;
-pub use self::imp::{OsPipe, Timer, reader, reclaim, waiting};
+pub use self::imp::{OsPipe, Timer, reader, reclaim, waiting, writer};
 
 /// A pipe between a pump and a child: our end, and the child's end (`true`
 /// = the child reads).
@@ -245,21 +245,33 @@ mod imp {
 
 	/// A second reader of the pipe whose read end is `read`, which never
 	/// waits. Children hold duplicates of `read` and wait in it, so it cannot
-	/// be made non-blocking itself; opening it anew through `/proc` gives an
-	/// open file description of our own.
-	#[cfg(any(target_os = "linux", target_os = "android"))]
+	/// be made non-blocking itself.
 	pub fn reader(read: &fs::File) -> io::Result<fs::File> {
+		reopen(read, fs::OpenOptions::new().read(true))
+	}
+
+	/// A new write end of the pipe whose read end is `read`, once its own is
+	/// closed.
+	pub fn writer(read: &fs::File) -> io::Result<OsPipe> {
+		reopen(read, fs::OpenOptions::new().write(true))
+			.and_then(|file| UnixEnd::new(OwnedFd::from(file)))
+			.map(OsPipe)
+	}
+
+	/// The pipe `read` is an end of, opened anew: an open file description of
+	/// our own.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn reopen(read: &fs::File, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
 		use std::os::unix::fs::OpenOptionsExt;
 
-		fs::OpenOptions::new()
-			.read(true)
+		options
 			.custom_flags(libc::O_NONBLOCK)
 			.open(format!("/proc/self/fd/{}", read.as_raw_fd()))
 	}
 
 	/// Not here: elsewhere opening `/dev/fd/N` duplicates the descriptor.
 	#[cfg(not(any(target_os = "linux", target_os = "android")))]
-	pub fn reader(_read: &fs::File) -> io::Result<fs::File> {
+	fn reopen(_read: &fs::File, _options: &mut fs::OpenOptions) -> io::Result<fs::File> {
 		Err(io::ErrorKind::Unsupported.into())
 	}
 
@@ -852,6 +864,11 @@ mod imp {
 
 	/// Not here: a pipe instance has one client, whose reads are synchronous.
 	pub fn reader(_read: &fs::File) -> io::Result<fs::File> {
+		Err(io::ErrorKind::Unsupported.into())
+	}
+
+	/// Not here: once closed, an instance is gone.
+	pub fn writer(_read: &fs::File) -> io::Result<OsPipe> {
 		Err(io::ErrorKind::Unsupported.into())
 	}
 

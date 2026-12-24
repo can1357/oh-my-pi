@@ -116,8 +116,8 @@ async fn builtins_read_process_substitution_fds() {
 /// reads them. The bytes read ahead for it were missing from what the shell
 /// read meanwhile: `diff - <(…)` compared a stream with a hole in it, and a
 /// loop that starts background commands ended early, both without an error
-/// (#23555).
-#[cfg(unix)]
+/// (#23555). (Outside Linux they still do.)
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_external_that_ignores_its_input_takes_none_of_it() {
 	// The foreground external gives the background one's feed time to fill.
@@ -132,7 +132,10 @@ async fn an_external_that_ignores_its_input_takes_none_of_it() {
 		"{ /bin/sleep 30 <&0 & idle count here-string; } <<< \"$(seq 20)\"\n",
 		// What was read ahead for the external is still input to the shell.
 		"ready() { read -t 0 && read -r x && echo \"ready $x\"; }\n",
-		"{ echo a; /bin/sleep 1; } | { /bin/sleep 30 <&0 & idle ready; }",
+		"{ echo a; /bin/sleep 1; } | { /bin/sleep 30 <&0 & idle ready; }\n",
+		// `read -t` has no effect on a file, which a long here-string is.
+		"long() { read -t 0.001 -r x; echo \"$? ${#x}\"; }\n",
+		"{ /bin/sleep 30 <&0 & idle long; } <<< \"$(printf '%0200000d' 0)\"",
 	);
 	let (result, output) = run_command_capture_within(
 		Duration::from_secs(20),
@@ -146,31 +149,39 @@ async fn an_external_that_ignores_its_input_takes_none_of_it() {
 
 	assert_eq!(
 		(result.exit_code, output.as_str()),
-		(Some(0), "same\npipe 20\nhere-string 20\nready a\n")
+		(Some(0), "same\npipe 20\nhere-string 20\nready a\n0 200000\n")
 	);
 }
 
-/// An external and the shell share one stream, as they share one kernel pipe
-/// in bash: the shell reads the first line though the pipe was filled for the
-/// external before, and the external, which reads once the shell did, finds the
-/// rest. (Elsewhere the shell cannot read an OS pipe a child may wait in.)
+/// An external and the shell share one input, as in bash: the shell takes the
+/// first line though the pipe was filled for the external before, and the
+/// external, which reads once the shell did, finds the rest. So it does when a
+/// builtin reads more than that line and gives the rest back, with a document
+/// the pump had read to its end and with one it had not.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn an_external_reads_what_the_shell_left_of_a_shared_pipe() {
+async fn an_external_reads_what_the_shell_left_of_a_shared_input() {
 	let root = tempfile::tempdir().expect("scratch directory");
-	let share = "{ /bin/sh -c 'until [ -e go ]; do sleep 0.02; done; cat' <&0 & /bin/sleep 0.1 \
-	             </dev/null; read -r x; echo \"x=$x\"; : > go; wait; rm go; }";
+	let command = concat!(
+		"share() { /bin/sh -c 'until [ -e go ]; do sleep 0.02; done; cat' <&0 & ",
+		"/bin/sleep 0.1 </dev/null; \"$@\"; : > go; wait; rm go; }\n",
+		"line() { read -r x; echo \"$x\"; }\n",
+		"printf 'a\\nb\\nc\\n' | { share line; }\n",
+		"{ share line; } <<< $'d\\ne\\nf'\n",
+		"{ share head -n 1; } <<< $'g\\nh\\ni'\n",
+		"{ share head -n 1; } <<< \"$(seq 60000)\" | cmp - <(seq 60000) && echo same",
+	);
 	let (result, output) = run_command_capture_within(
-		Duration::from_secs(10),
-		&format!("printf 'a\\nb\\nc\\n' | {share}; {share} <<< $'d\\ne\\nf'"),
+		Duration::from_secs(20),
+		command,
 		Some(root.path()),
 		None,
 		CancelToken::default(),
 	)
 	.await
-	.expect("the external reads to the end of the pipe");
+	.expect("the external reads to the end of its input");
 
-	assert_eq!((result.exit_code, output.as_str()), (Some(0), "x=a\nb\nc\nx=d\ne\nf\n"));
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "a\nb\nc\nd\ne\nf\ng\nh\ni\nsame\n"));
 }
 
 /// Every run reads through a cancellable filesystem, and its redirects must

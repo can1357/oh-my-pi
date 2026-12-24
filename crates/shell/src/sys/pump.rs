@@ -150,6 +150,13 @@ impl Chunk {
 		&self.buf[self.start..self.end]
 	}
 
+	/// Nothing read, as at first.
+	const fn clear(&mut self) {
+		self.start = 0;
+		self.end = 0;
+		self.eof = false;
+	}
+
 	/// Move the first pending bytes into `buf`; how many.
 	fn take(&mut self, buf: &mut [u8]) -> usize {
 		let n = buf.len().min(self.end - self.start);
@@ -437,9 +444,11 @@ impl Drop for Pumps {
 /// object. So the shell's reads come here ([`ReadAhead`]) and start at the
 /// head of the stream: the OS pipe, then what the pump took but has not
 /// written, then the engine object. Every byte goes to whoever reads first, in
-/// order, as with bash's one kernel pipe. Where the shell cannot read the pipe
-/// beside a child that may wait in it ([`os::reader`]), it takes back what lies
-/// unread there instead, and the externals read end of file from then on.
+/// order, as with bash's one kernel pipe, and a seek of the shell's moves all
+/// of them. That takes a reader of the pipe that never waits, beside children
+/// that may wait in theirs ([`os::reader`]). Where there is none, outside
+/// Linux, the shell reads the engine object past what the pump took, which it
+/// misses, and the children keep it.
 ///
 /// When the last holder is dropped, the drop gives back what no child consumed
 /// at once, on the dropping thread, without waiting for any task: it closes our
@@ -461,8 +470,9 @@ struct Bridge {
 	/// The pump. Holders poll it, and the shell reads, under the lock, which
 	/// is never held across a `Pending`. Taken before the engine object's own.
 	state:  Mutex<FeedState>,
-	/// The holders' wakers, woken through `waker` (the one the engine object
-	/// and the OS side keep).
+	/// The wakers of the holders and of the shell's readers, woken through
+	/// `waker`, the one the engine object and the OS side get. An object may
+	/// keep only its latest waker, so nobody gives it another.
 	wakers: Arc<Wakers>,
 	waker:  Waker,
 }
@@ -474,8 +484,8 @@ struct FeedState {
 	pipe:   Option<OsPipe>,
 	/// Bytes taken from the engine object, not written into the pipe yet.
 	chunk:  Chunk,
-	/// The shell's own reader of the pipe ([`os::reader`]), opened at its
-	/// first read.
+	/// The shell's own reader of the pipe ([`os::reader`]), opened when it
+	/// first needs one.
 	reader: Option<io::Result<fs::File>>,
 	/// What no child read is back in the engine object.
 	over:   bool,
@@ -498,7 +508,7 @@ impl PollIo for Held<'_> {
 	}
 }
 
-/// Wakers of the holders of a feed: waking it wakes them all once.
+/// Wakers of the tasks a feed serves: waking it wakes them all once.
 #[derive(Default)]
 struct Wakers(Mutex<Vec<Waker>>);
 
@@ -585,8 +595,99 @@ impl Drop for Feed {
 	}
 }
 
+impl FeedState {
+	/// The shell's own reader of the pipe whose children's end is `read`, with
+	/// what the pump took but has not written. None while nothing was taken
+	/// yet, and where the shell cannot have a reader.
+	fn unread(&mut self, read: &fs::File) -> Option<(&fs::File, &mut Chunk)> {
+		if self.chunk.end == 0 {
+			return None;
+		}
+		let reader = self.reader.get_or_insert_with(|| os::reader(read));
+		Some((reader.as_ref().ok()?, &mut self.chunk))
+	}
+}
+
 impl Bridge {
-	fn end_locked(&self, st: &mut FeedState) {
+	fn seek_locked(&self, st: &mut FeedState, pos: io::SeekFrom) -> io::Result<u64> {
+		let Some((reader, chunk)) = st.unread(&self.read) else {
+			return self.fd.seek_held(pos);
+		};
+		// An object that cannot seek says so here, before anything moved.
+		let held = self.fd.seek_held(io::SeekFrom::Current(0))?;
+		let mut ahead = chunk.pending().len();
+		if pos == io::SeekFrom::Current(0) {
+			// Asks where the next read starts; the children read on.
+			ahead += os::waiting(&self.read)?;
+			return Ok(held.saturating_sub(ahead as u64));
+		}
+		// Empty the pipe, move the object back to the shared offset, and fill
+		// the pipe again from the new one.
+		loop {
+			match read_now(reader, &mut chunk.buf) {
+				0 => break,
+				n => ahead += n,
+			}
+		}
+		chunk.clear();
+		if st.pipe.is_none() {
+			// The pump had reached the end of the object.
+			st.pipe = os::writer(&self.read).ok();
+		}
+		self
+			.fd
+			.seek_held(io::SeekFrom::Start(held.saturating_sub(ahead as u64)))?;
+		self.fd.seek_held(pos)
+	}
+}
+
+impl ReadAhead for Bridge {
+	fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		let mut st = self.state.lock();
+		if st.over {
+			// Another feed may read the object ahead by now.
+			drop(st);
+			return self.fd.poll_read(cx, buf);
+		}
+		if let Some((reader, chunk)) = st.unread(&self.read) {
+			if buf.is_empty() {
+				// Asks whether there is input, which stays where it is.
+				if !chunk.pending().is_empty() || os::waiting(&self.read).is_ok_and(|n| n > 0) {
+					return Poll::Ready(Ok(0));
+				}
+			} else {
+				let taken = match read_now(reader, buf) {
+					0 => chunk.take(buf),
+					n => n,
+				};
+				if taken > 0 {
+					return Poll::Ready(Ok(taken));
+				}
+			}
+		}
+		// Still locked: the pump must not take these first.
+		self.wakers.add(cx.waker());
+		self
+			.fd
+			.poll_held(&mut Context::from_waker(&self.waker), buf)
+	}
+
+	fn seek(&self, pos: io::SeekFrom) -> io::Result<u64> {
+		let mut st = self.state.lock();
+		if st.over {
+			drop(st);
+			return self.fd.seek(pos);
+		}
+		let at = self.seek_locked(&mut st, pos);
+		drop(st);
+		// The pump may have a pipe to fill again, and a virtual file drops the
+		// read others wait for.
+		self.waker.wake_by_ref();
+		at
+	}
+
+	fn end(&self) {
+		let mut st = self.state.lock();
 		if std::mem::replace(&mut st.over, true) {
 			return;
 		}
@@ -598,43 +699,9 @@ impl Bridge {
 		back.extend_from_slice(st.chunk.pending());
 		// An object that cannot take them back loses them.
 		let _ = self.fd.end_read_ahead(&back);
-	}
-}
-
-impl ReadAhead for Bridge {
-	fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-		let mut st = self.state.lock();
-		// Nothing lies here before the pump took any.
-		if !st.over && st.chunk.end > 0 {
-			let FeedState { chunk, reader, .. } = &mut *st;
-			if buf.is_empty() {
-				// Asks whether there is input, which stays where it is.
-				if !chunk.pending().is_empty() || os::waiting(&self.read).is_ok_and(|n| n > 0) {
-					return Poll::Ready(Ok(0));
-				}
-			} else if let Ok(reader) = reader.get_or_insert_with(|| os::reader(&self.read)) {
-				let taken = match read_now(reader, buf) {
-					0 => chunk.take(buf),
-					n => n,
-				};
-				if taken > 0 {
-					return Poll::Ready(Ok(taken));
-				}
-			} else if !chunk.pending().is_empty() || os::waiting(&self.read).map_or(true, |n| n > 0) {
-				self.end_locked(&mut st);
-			}
-		}
-		if st.over {
-			// Another feed may read the object ahead by now.
-			drop(st);
-			return self.fd.poll_read(cx, buf);
-		}
-		// Still locked: the pump must not take these first.
-		self.fd.poll_held(cx, buf)
-	}
-
-	fn end(&self) {
-		self.end_locked(&mut self.state.lock());
+		drop(st);
+		// As after a seek.
+		self.waker.wake_by_ref();
 	}
 }
 
@@ -651,7 +718,8 @@ fn read_now(mut file: &fs::File, buf: &mut [u8]) -> usize {
 
 #[cfg(all(test, unix))]
 mod tests {
-	use std::thread;
+	#[cfg(target_os = "linux")]
+	use std::{os::fd::AsRawFd, thread};
 
 	use super::*;
 
@@ -686,11 +754,13 @@ mod tests {
 		}
 
 		fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
-			let io::SeekFrom::Current(by) = to else {
-				return Err(io::ErrorKind::Unsupported.into());
-			};
 			let mut pos = self.pos.lock();
-			*pos = pos.checked_add_signed(by as isize).unwrap();
+			let (from, by) = match to {
+				io::SeekFrom::Start(at) => (0, at as isize),
+				io::SeekFrom::Current(by) => (*pos, by as isize),
+				io::SeekFrom::End(by) => (self.data.len(), by as isize),
+			};
+			*pos = from.checked_add_signed(by).unwrap();
 			Ok(*pos as u64)
 		}
 
@@ -712,24 +782,6 @@ mod tests {
 		(0..len).map(|i| (i % 251) as u8).collect()
 	}
 
-	/// A feed of `fd` whose shell reads the OS pipe itself, or takes back
-	/// what lies there, as it must outside Linux.
-	fn feed(fd: &FdRef, own_reader: bool) -> Feed {
-		let feed = Feed::new(fd.clone()).unwrap();
-		if !own_reader {
-			feed.0.state.lock().reader = Some(Err(io::ErrorKind::Unsupported.into()));
-		}
-		feed
-	}
-
-	/// With and without the shell's own reader of the OS pipe; only without,
-	/// where the platform has none.
-	const OWN_READER: &[bool] = if cfg!(target_os = "linux") {
-		&[true, false]
-	} else {
-		&[false]
-	};
-
 	/// What one read of `fd` by the shell gets.
 	fn shell_read(fd: &FdRef, len: usize) -> Vec<u8> {
 		let mut buf = vec![0; len];
@@ -739,88 +791,192 @@ mod tests {
 		}
 	}
 
-	/// A shell reader and a child that share an object read one stream:
-	/// whoever reads next gets the next bytes, wherever the pump has got to
-	/// with them, and what nobody read is there again once the external is
-	/// done, or the shell seeks. A shell without its own reader of the OS pipe
-	/// takes it over: the child reads end of file from then on.
+	/// What a child reads through its end of `feed`: `len` bytes, or fewer at
+	/// end of file. The pump runs before each read, as it does while a child
+	/// waits, so the pipe may be of any size.
+	fn child_read(feed: &Feed, mut child: &fs::File, len: usize) -> Vec<u8> {
+		let mut got = vec![0; len];
+		let mut n = 0;
+		while n < len {
+			feed.poll(&Context::from_waker(Waker::noop()));
+			match child.read(&mut got[n..]).unwrap() {
+				0 => break,
+				read => n += read,
+			}
+		}
+		got.truncate(n);
+		got
+	}
+
+	/// A shell and a child that share an object read one stream: whoever reads
+	/// next gets the next bytes, wherever the pump has got to with them. When
+	/// the shell asks for its offset, or moves it, the child reads on from
+	/// there, also once the pump had closed the pipe at the end of the object.
+	/// What nobody read is there again once the external is done.
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn the_shell_and_a_child_read_one_stream() {
 		// More than the OS pipe and the pump hold together.
 		let data = stream(300_000);
-		for &own_reader in OWN_READER {
+		for pipe_size in [None, Some(4096)] {
 			let fd = Doc::open(&data);
-			let feed = feed(&fd, own_reader);
-			let cx = Context::from_waker(Waker::noop());
-			let mut child = feed.child_end().unwrap();
-			let mut got = Vec::new();
-			let mut buf = [0; 1000];
-			feed.poll(&cx);
-			for _ in 0..3 {
-				child.read_exact(&mut buf).unwrap();
-				got.extend_from_slice(&buf);
+			let feed = Feed::new(fd.clone()).unwrap();
+			let child = feed.child_end().unwrap();
+			if let Some(size) = pipe_size {
+				// SAFETY: resizes the pipe of an open descriptor.
+				assert!(unsafe { libc::fcntl(child.as_raw_fd(), libc::F_SETPIPE_SZ, size) } > 0);
 			}
+			let offset = || fd.seek(io::SeekFrom::Current(0)).unwrap() as usize;
+
+			let mut got = child_read(&feed, &child, 3000);
 			got.extend(shell_read(&fd, 5000));
-			assert!(!fd.is_seekable() || !own_reader, "a reader could not give back too much");
-			let n = child.read(&mut buf).unwrap();
-			assert_eq!(n, if own_reader { 1000 } else { 0 });
-			got.extend_from_slice(&buf[..n]);
+			assert_eq!(offset(), got.len());
+			got.extend(child_read(&feed, &child, 1000));
 			// Through the OS pipe and the pump, then past them.
 			while got.len() < 200_000 {
 				got.extend(shell_read(&fd, 7919));
 			}
-			feed.poll(&cx);
 			// A reader that took too much gives it back.
-			got.extend(&shell_read(&fd, 1000)[..10]);
-			fd.seek(io::SeekFrom::Current(-990)).unwrap();
-			got.extend(shell_read(&fd, 10));
+			feed.poll(&Context::from_waker(Waker::noop()));
+			let read = shell_read(&fd, 1000);
+			got.extend(&read[..10]);
+			fd.seek(io::SeekFrom::Current(10 - read.len() as i64))
+				.unwrap();
+			got.extend(child_read(&feed, &child, 1000));
+			assert_eq!(offset(), got.len());
+			assert!(got[..] == data[..got.len()], "{} bytes", got.len());
+
+			// The pump reaches the end, and the shell goes back from there.
+			fd.seek(io::SeekFrom::End(-3000)).unwrap();
+			feed.poll(&Context::from_waker(Waker::noop()));
+			let read = shell_read(&fd, 3000);
+			assert!(read[..] == data[297_000..]);
+			fd.seek(io::SeekFrom::Start(298_000)).unwrap();
+			assert!(child_read(&feed, &child, 500)[..] == data[298_000..298_500]);
 			drop(feed);
-			assert!(fd.is_seekable());
-			loop {
-				let rest = shell_read(&fd, 7919);
-				if rest.is_empty() {
-					break;
-				}
-				got.extend(rest);
+			assert!(shell_read(&fd, 3000)[..] == data[298_500..]);
+		}
+	}
+
+	/// Where the shell has no reader of its own (outside Linux), it cannot
+	/// have what the pump took for a child, but the child is not cut off from
+	/// it when the shell reads or seeks.
+	#[test]
+	fn a_child_keeps_its_input_where_the_shell_cannot_read_it() {
+		let data = stream(300_000);
+		let fd = Doc::open(&data);
+		let feed = Feed::new(fd.clone()).unwrap();
+		feed.0.state.lock().reader = Some(Err(io::ErrorKind::Unsupported.into()));
+		let child = feed.child_end().unwrap();
+		let mut got = child_read(&feed, &child, 1000);
+		fd.seek(io::SeekFrom::Current(0)).unwrap();
+		let past = shell_read(&fd, data.len());
+		assert!(!past.is_empty());
+		got.extend(child_read(&feed, &child, data.len()));
+		got.extend(past);
+		assert!(got[..] == data[..], "{} bytes", got.len());
+	}
+
+	/// The pump and the shell may wait for one read of a virtual file, which
+	/// keeps its latest waker only and drops the read when it is moved. Both
+	/// are woken either way, or a builtin or an external would wait forever.
+	#[test]
+	fn the_pump_and_the_shell_wait_for_one_read() {
+		let read = Arc::new(Mutex::new(None));
+		let fd = FdRef::from_file(Box::new(Slow(Arc::clone(&read))));
+		let feed = Feed::new(fd.clone()).unwrap();
+		let wait = || {
+			let woken = [(); 2].map(|()| Arc::new(Woken::default()));
+			let [pump, shell] = woken.each_ref().map(|w| Waker::from(Arc::clone(w)));
+			feed.poll(&Context::from_waker(&pump));
+			let polled = fd.poll_read(&mut Context::from_waker(&shell), &mut [0; 1]);
+			assert!(polled.is_pending());
+			move || {
+				woken
+					.each_ref()
+					.map(|w| w.0.load(std::sync::atomic::Ordering::SeqCst))
 			}
-			assert!(got[..] == data[..], "own reader: {own_reader}, {} bytes", got.len());
+		};
+
+		let woken = wait();
+		let waker: Option<Waker> = read.lock().take();
+		waker.unwrap().wake();
+		assert_eq!(woken(), [true, true]);
+
+		let woken = wait();
+		fd.seek(io::SeekFrom::Current(0)).unwrap();
+		assert_eq!(woken(), [true, true]);
+	}
+
+	/// A file whose reads never finish: the waker of the one in flight, which
+	/// a seek drops.
+	struct Slow(Arc<Mutex<Option<Waker>>>);
+
+	impl File for Slow {
+		fn poll_read(&mut self, cx: &mut Context<'_>, _buf: &mut [u8]) -> Poll<io::Result<usize>> {
+			*self.0.lock() = Some(cx.waker().clone());
+			Poll::Pending
+		}
+
+		fn poll_write(&mut self, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<io::Result<usize>> {
+			Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+		}
+
+		fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn seek(&mut self, _pos: io::SeekFrom) -> io::Result<u64> {
+			*self.0.lock() = None;
+			Ok(0)
+		}
+
+		fn kind(&self) -> crate::bash::FileKind {
+			crate::bash::FileKind::Regular
+		}
+
+		fn os_handle(&self) -> Option<crate::bash::OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> io::Result<Box<dyn File>> {
+			Ok(Box::new(Self(Arc::clone(&self.0))))
 		}
 	}
 
 	/// A builtin reads on its own thread, giving back what it took too much,
 	/// while externals come and go: the bytes a feed holds when it ends are
 	/// back before that thread can read what follows them.
+	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_shell_reader_on_another_thread_sees_feeds_come_and_go() {
 		let data = stream(4 << 20);
-		for &own_reader in OWN_READER {
-			let fd = Doc::open(&data);
-			let reader = thread::spawn({
-				let fd = fd.clone();
-				move || {
-					let mut got = Vec::new();
-					loop {
-						let mut read = shell_read(&fd, 777);
-						if read.is_empty() {
-							return got;
-						}
-						if got.len() % 5 == 0 {
-							let excess = read.len() / 2;
-							fd.seek(io::SeekFrom::Current(-(excess as i64))).unwrap();
-							read.truncate(read.len() - excess);
-						}
-						got.extend(read);
+		let fd = Doc::open(&data);
+		let reader = thread::spawn({
+			let fd = fd.clone();
+			move || {
+				let mut got = Vec::new();
+				loop {
+					let mut read = shell_read(&fd, 777);
+					if read.is_empty() {
+						return got;
 					}
+					if got.len() % 5 == 0 {
+						let excess = read.len() / 2;
+						fd.seek(io::SeekFrom::Current(-(excess as i64))).unwrap();
+						read.truncate(read.len() - excess);
+					}
+					got.extend(read);
 				}
-			});
-			while !reader.is_finished() {
-				let feed = feed(&fd, own_reader);
-				feed.poll(&Context::from_waker(Waker::noop()));
-				thread::yield_now();
 			}
-			let got = reader.join().unwrap();
-			assert!(got[..] == data[..], "own reader: {own_reader}, {} bytes", got.len());
+		});
+		while !reader.is_finished() {
+			let feed = Feed::new(fd.clone()).unwrap();
+			feed.poll(&Context::from_waker(Waker::noop()));
+			thread::yield_now();
 		}
+		let got = reader.join().unwrap();
+		assert!(got[..] == data[..], "{} bytes", got.len());
 	}
 
 	/// An engine source that never has bytes and counts its live copies.
