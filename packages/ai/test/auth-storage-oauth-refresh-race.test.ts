@@ -259,6 +259,20 @@ describe("AuthStorage OAuth refresh race", () => {
 		expect(store.listCredentialBlocks([id!])).toEqual([]);
 	});
 
+	// These providers take the expiry from the token itself, so a stale stored one is corrected without an exchange.
+	test.each(["perplexity", "muse-code"])(
+		"serves a valid %s token whose expiry fix a locked store stops",
+		async provider => {
+			const claims = Buffer.from(JSON.stringify({ exp: Math.floor((Date.now() + 2 * HOUR) / 1000) }));
+			const access = `header.${claims.toString("base64url")}.signature`;
+			const [id] = await seedAs(provider, expired(access, "refresh-0"));
+
+			const served = await whileLocked(() => authStorage.keys.getWithCredential(provider, "locked"));
+			expect(served).toMatchObject({ apiKey: access, credentialId: id });
+			expect(store.listCredentialBlocks([id!])).toEqual([]);
+		},
+	);
+
 	test("a provider failure during refresh still blocks the account", async () => {
 		registerProvider(async () => {
 			throw new Error("HTTP 503 service unavailable");

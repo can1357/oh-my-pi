@@ -1086,13 +1086,7 @@ export class CredentialSelector {
 						return;
 					}
 					candidate.selection.credential = updated;
-					if (credentialId !== undefined) {
-						const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
-						if (idx !== -1) candidate.selection.index = idx;
-					} else {
-						const rowId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
-						if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
-					}
+					this.#saveRefreshedSelection(provider, candidate.selection, credentialId, updated);
 				} catch (error) {
 					// A failed preflight already exercised the provider refresh path.
 					// Do not replay the same refresh token in the final candidate pass.
@@ -1249,6 +1243,26 @@ export class CredentialSelector {
 		credentialId: number,
 	): boolean {
 		return this.#rebindOAuthSelection(this.#reloadProviderRows(provider), selection, credentialId);
+	}
+
+	/** Save a refreshed credential to the selection's row and follow the row if its index moved. */
+	#saveRefreshedSelection(
+		provider: string,
+		selection: { index: number },
+		credentialId: number | undefined,
+		updated: OAuthCredential,
+	): void {
+		const id = credentialId ?? this.#deps.pool.entries(provider)[selection.index]?.id;
+		if (id === undefined) return;
+		try {
+			const index = this.#deps.pool.replaceById(provider, id, updated);
+			if (index !== -1) selection.index = index;
+		} catch (error) {
+			// The refresher already stored any token it exchanged, so a locked store
+			// must not hold back the one in hand. The next request saves again.
+			if (!isSqliteBusyError(error)) throw error;
+			logger.debug("OAuth credential not saved: store is busy", { provider, credentialId: id });
+		}
 	}
 
 	/** Re-list one provider's active rows and adopt them in the pool. */
@@ -1425,20 +1439,7 @@ export class CredentialSelector {
 				: await getOAuthApiKey(provider, { [provider]: refreshed });
 			if (!result) return undefined;
 			const updated = mergeRefreshedCredential(selection.credential, result.newCredentials);
-			try {
-				if (credentialId !== undefined) {
-					const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
-					if (idx !== -1) selection.index = idx;
-				} else {
-					const rowId = this.#deps.pool.entries(provider)[selection.index]?.id;
-					if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
-				}
-			} catch (error) {
-				// The refresher already stored any token it exchanged, so a locked store
-				// must not hold back the one in hand. The next request saves again.
-				if (!isSqliteBusyError(error)) throw error;
-				logger.debug("OAuth credential not saved: store is busy", { provider, credentialId });
-			}
+			this.#saveRefreshedSelection(provider, selection, credentialId, updated);
 			if ((checkUsage && !allowBlocked) || hasPlanRequirement) {
 				const sameAccount = selection.credential.accountId === updated.accountId;
 				if (!usageChecked || !sameAccount) {
