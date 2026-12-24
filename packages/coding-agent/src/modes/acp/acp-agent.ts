@@ -82,7 +82,12 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
-import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	cutsTurnOff,
+	PromptDroppedError,
+} from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -1399,6 +1404,19 @@ export class AcpAgent implements Agent {
 						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
 						return;
 					}
+					// No run carries a dropped prompt, so no `agent_end` settles it.
+					if (error instanceof PromptDroppedError) {
+						if (error.refusal) {
+							this.#finishPrompt(
+								record,
+								undefined,
+								RequestError.internalError({ reason: "cost_cap" }, error.refusal.message),
+							);
+						} else {
+							this.#finishPrompt(record, { stopReason: "cancelled" });
+						}
+						return;
+					}
 					this.#finishPrompt(
 						record,
 						undefined,
@@ -1582,7 +1600,10 @@ export class AcpAgent implements Agent {
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
+					images,
+					throwOnDrop: true,
+				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1604,7 +1625,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, { images, throwOnDrop: true });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1635,7 +1656,10 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
+		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), {
+			streamingBehavior: "steer",
+			throwOnDrop: true,
+		});
 		return true;
 	}
 

@@ -2241,7 +2241,7 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		expect(session.customMessageOptions[0]).toMatchObject({ streamingBehavior: "steer" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {

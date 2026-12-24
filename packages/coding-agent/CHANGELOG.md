@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed ACP prompts hanging instead of reporting the cost cap once a session has reached `session.maxCost` ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
