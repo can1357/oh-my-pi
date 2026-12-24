@@ -625,7 +625,7 @@ are ignored.
 | `HINDSIGHT_RETAIN_TIMEOUT_MS`      | `hindsight.retainTimeoutMs`     | Integer milliseconds; default `60000`                                             |
 | `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS` | `hindsight.mentalModelMaxTokens` | Integer `256`–`8192`; unset by default (each built-in seed keeps its `max_tokens`, `4096`). Applies only when a seed is created |
 
-`PI_NO_PTY` is also set internally when CLI `--no-pty` is used.
+`PI_NO_PTY` is also set internally when CLI `--no-pty` is used, and in `rpc-ui` and ACP modes, which have no local terminal overlay.
 
 ---
 

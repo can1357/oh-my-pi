@@ -104,6 +104,8 @@ import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
+import { hasPendingDefaultChanges } from "./modes/default-changes";
+import { defaultChangePromptsAllowed, setupWizardAllowed } from "./modes/view-model/setup/wizard";
 import type * as SetupWizardModule from "./modes/setup";
 import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from "./modes/skill-command";
 import {
@@ -224,7 +226,7 @@ type SessionPicker = (
 ) => Promise<SessionInfo | null>;
 
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
-async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionPicker> {
+async function loadSessionPicker(init?: { foreign?: boolean; sessionDir?: string }): Promise<SessionPicker> {
 	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
 		await Promise.all([
 			import("./cli/session-picker"),
@@ -254,7 +256,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
 						loadFamilyTree: paths => readFamilyTree(paths, storage),
-						loadAllSessions: () => SessionManager.listAllForPicker(storage),
+						loadAllSessions: () => SessionManager.listAllForPicker(storage, init?.sessionDir),
 					}),
 		});
 	};
@@ -760,30 +762,31 @@ async function runInteractiveMode(
 	}
 
 	try {
-		// Cold-launch gate: the setup wizard barrel is heavy, so load it only when setup is stale,
-		// forced, or the startup splash needs its renderer.
+		// Cold-launch gate: the setup wizard barrel is heavy, so load it only when onboarding is stale
+		// or forced, an unacknowledged default change applies, or the startup splash needs its renderer.
 		const storedSetupVersion = cfgSetupVersion.get(settings);
-		const setupWizard: typeof SetupWizardModule | undefined =
-			forceSetupWizard || storedSetupVersion < CURRENT_SETUP_VERSION || showStartupSplash
-				? await import("./modes/setup")
-				: undefined;
 		const setupOptions = {
 			resuming,
-			isTTY: process.stdin.isTTY && process.stdout.isTTY,
+			isTTY: (process.stdin.isTTY && process.stdout.isTTY) || mode.shell.native(),
 			setupWizardEnabled: cfgStartupSetupWizard.get(settings),
 			force: forceSetupWizard,
 		};
-		const setupScenes = setupWizard
-			? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
-			: [];
-		// Every newer scene declined to run here: record the version as seen, or every launch
+		const setupAllowed = setupWizardAllowed(setupOptions);
+		const defaultChangesAllowed = defaultChangePromptsAllowed(setupOptions);
+		const needsOnboarding = forceSetupWizard || (storedSetupVersion < CURRENT_SETUP_VERSION && setupAllowed);
+		const needsDefaultChanges = defaultChangesAllowed && (await hasPendingDefaultChanges(settings));
+		const setupWizard: typeof SetupWizardModule | undefined =
+			needsOnboarding || needsDefaultChanges || showStartupSplash ? await import("./modes/setup") : undefined;
+		const onboardingScenes =
+			setupWizard && needsOnboarding
+				? await setupWizard.selectSetupScenes(storedSetupVersion, setupWizard.ALL_SCENES, mode, setupOptions)
+				: [];
+		const defaultChangeScenes =
+			setupWizard && needsDefaultChanges ? await setupWizard.selectDefaultChangeScenes(settings, setupOptions) : [];
+		const setupScenes = [...onboardingScenes, ...defaultChangeScenes];
+		// Every newer onboarding scene declined to run here: record the version as seen, or every launch
 		// would load the wizard only to skip it again.
-		if (
-			setupWizard &&
-			setupScenes.length === 0 &&
-			storedSetupVersion < CURRENT_SETUP_VERSION &&
-			setupWizard.setupWizardAllowed(setupOptions)
-		) {
+		if (setupWizard && onboardingScenes.length === 0 && storedSetupVersion < CURRENT_SETUP_VERSION && setupAllowed) {
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
@@ -827,7 +830,11 @@ async function runInteractiveMode(
 		);
 
 		if (setupWizard && playStartupSplash) await setupWizard.runStartupSplash(mode);
-		if (setupWizard && setupScenes.length > 0) await setupWizard.runSetupWizard(mode, setupScenes);
+		if (setupWizard && setupScenes.length > 0) {
+			await (onboardingScenes.length > 0
+				? setupWizard.runSetupWizard(mode, setupScenes)
+				: setupWizard.runDefaultChangePrompts(mode, defaultChangeScenes));
+		}
 
 		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
 		try {
@@ -1938,7 +1945,8 @@ export async function runRootCommand(
 			() => new ModelRegistry(authStorage, undefined, { settings: settingsInstance }),
 		);
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
-		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
+		// The tool UIs of rpc-ui and ACP cannot show the PTY overlay: their `custom()` resolves to undefined.
+		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui" || parsedArgs.mode === "acp") Bun.env.PI_NO_PTY = "1";
 		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
@@ -2139,12 +2147,15 @@ export async function runRootCommand(
 				preloadedAllSessions = await logger.time(
 					"SessionManager.listAllForPicker",
 					SessionManager.listAllForPicker,
+					undefined,
+					parsedArgs.sessionDir,
 				);
 				if (preloadedAllSessions.sessions.length === 0) exitWithNotice(parsedArgs, "No sessions found");
 			}
 			if (outputSchema !== undefined) throw schemaLaunchPickerError("--resume");
 			pauseStartupWatchdog();
-			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
+			const selectSessionImpl =
+				deps.selectSession ?? (await loadSessionPicker({ sessionDir: parsedArgs.sessionDir }));
 			const picked = await logger.time("selectSession", selectSessionImpl, folder.sessions, {
 				completeSessions: folder.complete,
 				allSessions: preloadedAllSessions,
@@ -2160,7 +2171,9 @@ export async function runRootCommand(
 				forkIfMovedAway(
 					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
+						: await SessionManager.open(chosen.path, undefined, undefined, {
+								launchSessionDir: parsedArgs.sessionDir,
+							}),
 					parsedArgs.sessionDir,
 				),
 			);

@@ -60,7 +60,14 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 				/>
 			);
 		case "parentIrc":
-			return <ParentIrcMessage parentIrc={block.parentIrc} timestamp={block.timestamp} expanded={model.expanded} />;
+			return (
+				<ParentIrcMessage
+					parentIrc={block.parentIrc}
+					timestamp={block.timestamp}
+					expanded={model.expanded}
+					obfuscator={model.deps.obfuscator}
+				/>
+			);
 		case "assistant":
 			return (
 				<AssistantMessageBlock
@@ -79,13 +86,24 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 		case "tool":
 			return <ToolBlock call={block.call} />;
 		case "compaction":
-			return <CompactionSummaryBlock message={block} frameCount={block.frameCount} expanded={model.expanded} />;
+			return (
+				<CompactionSummaryBlock
+					message={block}
+					frameCount={block.frameCount}
+					expanded={model.expanded}
+					obfuscator={model.deps.obfuscator}
+				/>
+			);
 		case "handoff":
-			return <HandoffSummaryBlock content={block.content} expanded={model.expanded} />;
+			return (
+				<HandoffSummaryBlock content={block.content} expanded={model.expanded} obfuscator={model.deps.obfuscator} />
+			);
 		case "compactionMarker":
 			return <IdleCompactionMarker info={block.info} />;
 		case "branch":
-			return <BranchSummaryBlock summary={block.summary} expanded={model.expanded} />;
+			return (
+				<BranchSummaryBlock summary={block.summary} expanded={model.expanded} obfuscator={model.deps.obfuscator} />
+			);
 	}
 }
 
