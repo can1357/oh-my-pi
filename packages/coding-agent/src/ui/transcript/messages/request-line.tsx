@@ -201,6 +201,13 @@ export function requestReportRows(trace: RequestTrace, now: number): RequestRow[
 		[{ t: `sent at ${new Date(trace.startedAt).toISOString()}`, s: "muted" }],
 		...detailRows(trace, trace.endedAt ?? now),
 	];
+	if (trace.upstreamModel) rows.push([{ t: `served ${trace.upstreamModel}`, s: "muted" }]);
+	if (trace.upstreamProvider) rows.push([{ t: `via ${trace.upstreamProvider}`, s: "muted" }]);
+	if (trace.ttft !== undefined) rows.push([{ t: `first token ${formatDuration(trace.ttft)}`, s: "muted" }]);
+	const silence = trace.longestSilence(now);
+	if (trace.endedAt !== undefined && silence >= SILENCE_RECORD_MS) {
+		rows.push([{ t: `stream silent ${formatDuration(silence)}`, s: "muted" }]);
+	}
 	const headers = trace.response?.headers;
 	if (headers) {
 		rows.push([{ t: "response headers", s: "dim" }]);

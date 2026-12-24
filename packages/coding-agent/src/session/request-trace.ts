@@ -60,6 +60,9 @@ export interface RequestTraceIdentity {
  * request runs on to a mirror of it (see {@link RequestMonitor.mirror}).
  */
 export interface RequestTraceState extends RequestTraceIdentity {
+	readonly upstreamModel?: string;
+	readonly upstreamProvider?: string;
+	readonly ttft?: number;
 	readonly startedAt: number;
 	readonly retries: readonly ProviderRetry[];
 	readonly response: RequestResponse | undefined;
@@ -98,6 +101,9 @@ export class RequestTrace {
 	readonly startedAt: number;
 	/** Retries the provider made on its own, oldest first. */
 	readonly retries: ProviderRetry[] = [];
+	#upstreamModel: string | undefined;
+	#upstreamProvider: string | undefined;
+	#ttft: number | undefined;
 	#response: RequestResponse | undefined;
 	#firstFrameAt: number | undefined;
 	#lastFrameAt: number | undefined;
@@ -141,6 +147,21 @@ export class RequestTrace {
 		trace.#restartHome = restartHome;
 		trace.sync(state);
 		return trace;
+	}
+
+	/** Model reported by the upstream after the reply finishes, when known. */
+	get upstreamModel(): string | undefined {
+		return this.#upstreamModel;
+	}
+
+	/** Provider that served the finished reply, when reported by the router. */
+	get upstreamProvider(): string | undefined {
+		return this.#upstreamProvider;
+	}
+
+	/** Time to first token in ms, when reported on the finished reply. */
+	get ttft(): number | undefined {
+		return this.#ttft;
 	}
 
 	/** The current attempt's response headers, once they arrived. */
@@ -272,6 +293,14 @@ export class RequestTrace {
 		return () => this.#listeners.delete(listener);
 	}
 
+	/** Record the reply's facts before `end()` publishes the final state to mirrors. */
+	finish(message: AssistantMessage): void {
+		this.#upstreamModel = message.upstreamModel;
+		this.#upstreamProvider = message.upstreamProvider;
+		this.#ttft = message.ttft;
+		this.end();
+	}
+
 	/** Stop observing: the reply ended (or the session let the request go). */
 	end(now = Date.now()): void {
 		if (this.#endedAt !== undefined) return;
@@ -286,6 +315,9 @@ export class RequestTrace {
 			id: this.id,
 			provider: this.provider,
 			model: this.model,
+			upstreamModel: this.upstreamModel,
+			upstreamProvider: this.upstreamProvider,
+			ttft: this.ttft,
 			host: this.host,
 			startedAt: this.startedAt,
 			retries: [...this.retries],
@@ -308,6 +340,9 @@ export class RequestTrace {
 	/** Replace every fact with a state captured on the request's own thread (mirrors only). */
 	sync(state: RequestTraceState): void {
 		this.#response = state.response;
+		this.#upstreamModel = state.upstreamModel;
+		this.#upstreamProvider = state.upstreamProvider;
+		this.#ttft = state.ttft;
 		this.#firstFrameAt = state.firstFrameAt;
 		this.#lastFrameAt = state.lastFrameAt;
 		this.#lastPingAt = state.lastPingAt;
@@ -446,7 +481,7 @@ export class RequestMonitor {
 		const trace = this.#live;
 		if (!trace) return;
 		this.#live = undefined;
-		trace.end();
+		trace.finish(message);
 		if (trace.retries.length > 0) message.providerRetries = [...trace.retries];
 		const silence = trace.longestSilence();
 		if (silence >= SILENCE_RECORD_MS) message.longestSilenceMs = silence;

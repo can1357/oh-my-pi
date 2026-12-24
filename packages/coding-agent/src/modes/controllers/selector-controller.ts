@@ -188,7 +188,7 @@ import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
-import { cfgTreeFilterMode } from "../settings";
+import { cfgDisplayShowRequestWarnings, cfgTreeFilterMode } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
 import { previewTheme } from "../../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -1701,6 +1701,7 @@ export class SelectorController {
 						RewindSelector({
 							entries,
 							jobResults: jobResults(sessionManager.getEntries()),
+							showRequestWarnings: cfgDisplayShowRequestWarnings.get(this.ctx.settings),
 							siblingPaths: entryId => siblingBranchPaths(branchIndex(), entryId),
 							branchesAt: entryId => forkSiblings(branchIndex(), entryId).length + 1,
 							branchCount: entryId =>
@@ -2057,6 +2058,7 @@ export class SelectorController {
 						CopySelector({
 							entries,
 							jobResults: jobResults(session.sessionManager.getEntries()),
+							showRequestWarnings: cfgDisplayShowRequestWarnings.get(this.ctx.settings),
 							onPick: (content, label) => {
 								done();
 								if (!content.trim()) {

@@ -1,5 +1,7 @@
 import { transcriptEntryMessage } from "../../../../session/transcript/transcript-entry";
 import { jsx } from "@oh-my-pi/pi-tui";
+import { findScopedSettings } from "../../../../config/settings";
+import { cfgDisplayShowRequestWarnings } from "../../../../modes/settings";
 import { CopySelector } from "../../../../ui/overlays/pickers/copy-selector";
 import { openPath } from "../../../../utils/open";
 import { type CopyPickSource } from "../../../../modes/view-model/overlays/copy-selector";
@@ -114,10 +116,12 @@ export async function selectSessionTextReviewSource(
 		ctx.ui.notify("No messages to annotate yet.", "warning");
 		return undefined;
 	}
+	const settings = findScopedSettings();
 	const selection = await ctx.ui.custom<SessionPick | undefined>(
 		(ui, _theme, _keybindings, done) =>
 			jsx(CopySelector, {
 				entries,
+				showRequestWarnings: settings ? cfgDisplayShowRequestWarnings.get(settings) : undefined,
 				terminalRows: () => ui.size().rows,
 				title: "Select message to annotate",
 				actionLabel: "select",

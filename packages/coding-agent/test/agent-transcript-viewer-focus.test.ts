@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { cfgDisplayShowRequestWarnings } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { type AgentKind, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -23,6 +24,7 @@ import { JOB_RESULT_CUSTOM_TYPE } from "../src/session/transcript/tool-execution
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../src/session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../src/session/compaction/types";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { mountLayer } from "./helpers/layer-terminal";
 
 const AGENT_ID = "Main/agent";
@@ -96,6 +98,35 @@ it("types into the draft of an agent that takes messages; Esc clears the draft b
 	term.press("escape");
 	expect(model.draft.text).toBe("");
 	expect(onClose).not.toHaveBeenCalled();
+});
+
+it.each([true, false])("renders archived request warnings only when enabled (%s)", async showRequestWarnings => {
+	cfgDisplayShowRequestWarnings.set(settings, showRequestWarnings);
+	const sessionFile = tempDir.join("request-warning.jsonl");
+	const timestamp = new Date().toISOString();
+	const entries = [
+		{ type: "session", version: 3, id: AGENT_ID, timestamp },
+		{
+			type: "message",
+			id: "reply",
+			parentId: null,
+			timestamp,
+			message: {
+				...createAssistantMessage("Reply after a slow request."),
+				ttft: 70_000,
+				providerRetries: [{ at: 1, attempt: 1, maxAttempts: 2, status: 503, delayMs: 1_000 }],
+			},
+		},
+	];
+	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const { model } = viewerModel("sub", 40, sessionFile);
+	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), { columns: 120, rows: 40 });
+	teardown.push(() => viewer.dispose());
+
+	const screen = Bun.stripANSI(viewer.render(120).join("\n"));
+	expect(screen).toContain("Reply after a slow request.");
+	expect(screen.includes("1 provider retry (503)")).toBe(showRequestWarnings);
+	expect(screen.includes("first token after")).toBe(showRequestWarnings);
 });
 
 it("names each reply's edit target in the mode its model selects", async () => {

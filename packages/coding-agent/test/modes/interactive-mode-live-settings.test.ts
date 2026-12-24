@@ -11,9 +11,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import * as themeService from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 
 import {
+	cfgDisplayShowRequestWarnings,
 	cfgGitChildRepoDiscovery,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
@@ -94,6 +96,32 @@ describe("InteractiveMode live settings", () => {
 		expect(effective.leftSegments).toEqual(["time", "model"]);
 		expect(effective.contextLine).toBe("off");
 		expect(mode.hideThinkingBlock).toBe(true);
+	});
+
+	it("toggles request warnings in scrollback and the viewport without hiding replies", async () => {
+		const message = {
+			...createAssistantMessage("Completed work"),
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			upstreamModel: "claude-haiku-4-5",
+			ttft: 70_000,
+		};
+		const later = { ...createAssistantMessage(`${"progress\n".repeat(80)}Finished`), ttft: 80_000 };
+		mode.renderSessionContext({ ...session.sessionManager.buildSessionContext(), messages: [message, later] });
+		const visible = (rows: string[]) => rows.some(row => row.includes("first token after 1m20s"));
+		await term.waitFor(visible);
+		expect(term.scrollback().join("\n")).toContain("served claude-haiku-4-5");
+		expect(term.scrollback().join("\n")).toContain("first token after 1m10s");
+
+		cfgDisplayShowRequestWarnings.set(session.settings, false);
+		await term.waitFor(rows => !visible(rows) && rows.some(row => row.includes("Finished")));
+		expect(term.scrollback().join("\n")).toContain("Completed work");
+		expect(term.text()).not.toMatch(/served claude-haiku-4-5|first token after/);
+
+		cfgDisplayShowRequestWarnings.set(session.settings, true);
+		await term.waitFor(visible);
+		expect(term.scrollback().join("\n")).toContain("served claude-haiku-4-5");
+		expect(term.scrollback().join("\n")).toContain("first token after 1m10s");
 	});
 
 	it("invalidates the idle checkout on both child discovery transitions", async () => {

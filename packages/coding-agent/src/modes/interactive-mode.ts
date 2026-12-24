@@ -334,6 +334,7 @@ import {
 	cfgDisplayPinnedAgents,
 	cfgDisplayRequestStatusDelaySeconds,
 	cfgDisplayShellVisualization,
+	cfgDisplayShowRequestWarnings,
 	cfgDisplayStepSummaries,
 	cfgDisplayUsageEnabled,
 	cfgDisplayUsageItems,
@@ -589,6 +590,7 @@ const cfgLiveUiSettings = combine({
 	"display.usage.enabled": cfgDisplayUsageEnabled,
 	"display.usage.items": cfgDisplayUsageItems,
 	"display.requestStatusDelaySeconds": cfgDisplayRequestStatusDelaySeconds,
+	"display.showRequestWarnings": cfgDisplayShowRequestWarnings,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
@@ -845,6 +847,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		readPreview: signal(true),
 		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
 		requestDelayMs: signal(cfgDisplayRequestStatusDelaySeconds.default * 1000),
+		showRequestWarnings: signal(cfgDisplayShowRequestWarnings.default),
 	};
 
 	isInitialized = false;
@@ -3856,6 +3859,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
 		display.usageItems.set(usageItems(this.settings));
 		display.requestDelayMs.set(cfgDisplayRequestStatusDelaySeconds.get(this.settings) * 1000);
+		display.showRequestWarnings.set(cfgDisplayShowRequestWarnings.get(this.settings));
 		setMarkdownLook({
 			colorful: cfgTuiColorfulMarkdown.get(this.settings),
 			mermaid: cfgTuiRenderMermaid.get(this.settings),
@@ -3932,6 +3936,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.usage.enabled",
 				"display.usage.items",
 				"display.requestStatusDelaySeconds",
+				"display.showRequestWarnings",
 			)
 		) {
 			this.#syncTranscriptDisplaySettings();
@@ -3940,7 +3945,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#applyAutoGraphSetting();
 			rebuildChat = true;
 		}
-		if (any("terminal.showImages")) resetDisplay = true;
+		if (any("terminal.showImages", "display.showRequestWarnings")) resetDisplay = true;
 		// Images in scrollback were committed under the old budget; the replay redraws them under the new one.
 		if (any("tui.maxInlineImages")) {
 			this.shell.host?.driver.images.setBudget(next["tui.maxInlineImages"]);

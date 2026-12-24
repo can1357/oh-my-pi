@@ -2,11 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { cfgDisplayShowRequestWarnings } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import * as copySelectorModule from "../../../src/ui/overlays/pickers/copy-selector";
+import { renderRows } from "../../helpers/mode-terminal";
 import { assistantMessage } from "../../helpers/ucodingagen14";
 
 function sessionWithReply(reply: string) {
@@ -23,7 +25,7 @@ function sessionWithReply(reply: string) {
 			id: "a1",
 			parentId: "u1",
 			timestamp: "",
-			message: assistantMessage([{ type: "text", text: reply }]),
+			message: assistantMessage([{ type: "text", text: reply }], { ttft: 70_000 }),
 		},
 	] as SessionMessageEntry[];
 	return {
@@ -43,7 +45,9 @@ describe("SelectorController.showCopySelector", () => {
 		resetSettingsForTest();
 	});
 
-	it("copies a turn picked from the focused subagent's transcript", async () => {
+	it.each([true, false])("copies the focused subagent's reply with request warnings %s", async enabled => {
+		cfgDisplayShowRequestWarnings.set(Settings.instance, enabled);
+		const { CopySelector } = copySelectorModule;
 		const copySpy = spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
 		let picker: copySelectorModule.CopySelectorProps | undefined;
 		spyOn(copySelectorModule, "CopySelector").mockImplementation(props => {
@@ -56,6 +60,7 @@ describe("SelectorController.showCopySelector", () => {
 			shell: {
 				focus: vi.fn(),
 				native: () => false,
+				size: () => ({ columns: 120, rows: 40 }),
 				overlays: {
 					show: vi.fn((factory: () => unknown) => {
 						createRoot(factory);
@@ -63,6 +68,7 @@ describe("SelectorController.showCopySelector", () => {
 					}),
 				},
 			},
+			settings: Settings.instance,
 			session: main,
 			sessionManager: main.sessionManager,
 			viewSession: sessionWithReply("worker reply"),
@@ -71,7 +77,9 @@ describe("SelectorController.showCopySelector", () => {
 
 		await new SelectorController(ctx).showCopySelector();
 		if (!picker) throw new Error("Expected the copy picker");
-		const listed = JSON.stringify(picker.entries);
+		const props = picker;
+		const listed = renderRows(() => CopySelector(props)).join("\n");
+		expect(listed.includes("first token after")).toBe(enabled);
 		expect(listed).toContain("worker reply");
 		expect(listed).not.toContain("main reply");
 		picker.onPick("worker reply", "reply", "turn" as never);

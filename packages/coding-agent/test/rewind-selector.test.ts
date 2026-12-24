@@ -13,6 +13,7 @@ import type { BranchVariantPath } from "@oh-my-pi/pi-coding-agent/modes/view-mod
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const UP = "\x1b[A";
@@ -136,6 +137,7 @@ describe("RewindSelector", () => {
 	function mount(
 		options: {
 			entries?: SessionMessageEntry[];
+			showRequestWarnings?: boolean;
 			siblingPaths?: (entryId: string) => BranchVariantPath[];
 			onCancel?: () => void;
 		} = {},
@@ -145,6 +147,7 @@ describe("RewindSelector", () => {
 			() =>
 				RewindSelector({
 					entries: options.entries ?? makeEntries(),
+					showRequestWarnings: options.showRequestWarnings,
 					siblingPaths: options.siblingPaths,
 					onSelect: id => selected.push(id),
 					onCancel: options.onCancel ?? (() => {}),
@@ -162,6 +165,14 @@ describe("RewindSelector", () => {
 		};
 		return { selector, selected, screen, press };
 	}
+
+	it.each([true, false])("renders settled request warnings only when enabled (%s)", showRequestWarnings => {
+		const reply = { ...createAssistantMessage("Slow reply"), ttft: 70_000 };
+		const entries = [entry("u1", null, userMessage("prompt")), entry("a1", "u1", reply)];
+		const { screen } = mount({ entries, showRequestWarnings });
+		expect(screen()).toContain("Slow reply");
+		expect(screen().includes("first token after")).toBe(showRequestWarnings);
+	});
 
 	it.each([
 		// u2 first; the assistant turn is one step and the display:false notice is never a stop.

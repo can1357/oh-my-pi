@@ -36,6 +36,7 @@ function TurnBlocks(props: {
 	readonly messages: readonly AgentMessage[];
 	/** The last frames of jobs that settled after their calls returned, by call id: they supersede those results. */
 	readonly jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	readonly showRequestWarnings?: boolean;
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
@@ -48,7 +49,14 @@ function TurnBlocks(props: {
 	if (message?.role !== "assistant") return null;
 	const expanded = untrack(props.expanded);
 	const blocks: JSXNode[] = [
-		<AssistantMessageBlock model={{ message, finalized: true, expandThinking: props.expanded }} />,
+		<AssistantMessageBlock
+			model={{
+				message,
+				finalized: true,
+				expandThinking: props.expanded,
+				showRequestWarnings: props.showRequestWarnings,
+			}}
+		/>,
 	];
 	let reads: ReadGroup | undefined;
 	for (const part of message.content) {
@@ -104,10 +112,12 @@ export class TurnViews {
 	readonly #expanded = signal(false);
 	readonly #expandables: Expandable[] = [];
 	readonly #jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	readonly #showRequestWarnings: boolean | undefined;
 
 	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's entries). */
-	constructor(jobResults?: ReadonlyMap<string, JobResultData>) {
+	constructor(jobResults?: ReadonlyMap<string, JobResultData>, showRequestWarnings?: boolean) {
 		this.#jobResults = jobResults;
+		this.#showRequestWarnings = showRequestWarnings;
 	}
 
 	/** The blocks of the turn keyed `key` drawing `messages`. */
@@ -116,6 +126,7 @@ export class TurnViews {
 			<TurnBlocks
 				messages={messages}
 				jobResults={this.#jobResults}
+				showRequestWarnings={this.#showRequestWarnings}
 				expanded={this.#expanded}
 				onExpandable={item => this.#expandables.push(item)}
 			/>
