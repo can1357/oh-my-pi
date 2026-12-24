@@ -16,8 +16,11 @@ export interface HiddenExecution {
 	/** Kept in place of the code that ran. */
 	recorded: string;
 	mask(text: string): string;
-	/** How much of still-arriving `pending` can be masked now; a value split across chunks is held until whole. */
-	holdback(pending: string): number;
+	/**
+	 * Where still-arriving `text` can be cut and masked now; a value split across chunks is held until whole.
+	 * Text before `from` is already released.
+	 */
+	holdback(text: string, from: number): number;
 }
 
 export type LocalDraft =
@@ -166,7 +169,7 @@ export async function resolveLocalDraft(rich: RichText, session: LocalDraftSessi
 		hide: code => ({
 			recorded: mask(code),
 			mask,
-			holdback: pending => obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(pending)),
+			holdback: (text, from) => obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(text, from)),
 		}),
 	};
 }

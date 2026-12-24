@@ -33,6 +33,9 @@ export const ARTIFACT_DEFAULT_HEAD_BYTES = 3 * 1024 * 1024;
 /** Upper bound on how far the rolling artifact tail may outgrow its budget between trims. */
 const ARTIFACT_TAIL_MAX_SLACK_BYTES = 4 * 1024 * 1024;
 
+/** Released raw input kept as masking context (UTF-16 code units); a lookbehind cannot see further back. */
+const INPUT_MASK_CONTEXT_CHARS = 4096;
+
 const NL = "\n";
 
 const CR = "\r";
@@ -99,11 +102,13 @@ export interface OutputSinkOptions {
 	/** Sanitize the assembled preview and the complete retained artifact before exposing either. */
 	sanitizeOutput?: (text: string) => string;
 	/**
-	 * With `sanitizeOutput`: how many leading characters of the not-yet-masked
-	 * input can be masked now (a value still arriving stays held). The sink then
+	 * With `sanitizeOutput`: where the not-yet-masked input, which starts at
+	 * `from` in `text`, can be cut and masked now (a value still arriving stays
+	 * held). Text before `from` is already released raw input, given as context
+	 * (the last {@link INPUT_MASK_CONTEXT_CHARS} characters of it). The sink then
 	 * masks at its input, so no cap or window ever cuts an unmasked value.
 	 */
-	sanitizeHoldback?: (pending: string) => number;
+	sanitizeHoldback?: (text: string, from: number) => number;
 	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
@@ -1021,9 +1026,13 @@ export class OutputSink {
 	#allocateArtifact?: ArtifactAllocator;
 	/** Masks finished text on the way out; unset when `#inputMask` already masked it on the way in. */
 	readonly #sanitizeOutput?: (text: string) => string;
-	readonly #inputMask?: { mask: (text: string) => string; holdback: (pending: string) => number };
+	readonly #inputMask?: { mask: (text: string) => string; holdback: (text: string, from: number) => number };
 	/** Input `#inputMask` is holding until it can be masked. */
 	#held = "";
+	/** Tail of the released raw input, so lookbehind still sees what preceded `#held`. */
+	#context = "";
+	/** Length of `#held` at the last scan that released nothing; 0 after a release. */
+	#fruitlessHeldLength = 0;
 	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
@@ -1140,14 +1149,22 @@ export class OutputSink {
 		const input = this.#inputMask;
 		if (input) {
 			if (inline === undefined) {
-				const pending = this.#held + chunk;
-				const end = input.holdback(pending);
-				this.#held = pending.slice(end);
-				if (end === 0) return;
-				chunk = input.mask(pending.slice(0, end));
+				this.#held += chunk;
+				// A scan costs the whole held text. After one that released nothing,
+				// text without whitespace (no new cut point) waits until it doubles.
+				if (this.#held.length < 2 * this.#fruitlessHeldLength && !/\s/.test(chunk)) return;
+				const from = this.#context.length;
+				const end = input.holdback(this.#context + this.#held, from) - from;
+				if (end === 0) {
+					this.#fruitlessHeldLength = this.#held.length;
+					return;
+				}
+				this.#fruitlessHeldLength = 0;
+				chunk = this.#maskReleased(this.#held.slice(0, end));
+				this.#held = this.#held.slice(end);
 			} else {
 				this.#flushHeld();
-				chunk = input.mask(chunk);
+				chunk = this.#maskReleased(chunk);
 				inline = input.mask(inline);
 			}
 		}
@@ -1159,7 +1176,23 @@ export class OutputSink {
 		if (!this.#inputMask || !this.#held) return;
 		const held = this.#held;
 		this.#held = "";
-		this.#accept(this.#inputMask.mask(held));
+		this.#fruitlessHeldLength = 0;
+		this.#accept(this.#maskReleased(held));
+	}
+
+	/** Mask `raw` as the continuation of the released input, and add it to the context. */
+	#maskReleased(raw: string): string {
+		const { mask } = this.#inputMask!;
+		const context = this.#context;
+		this.#context = (context + raw).slice(-INPUT_MASK_CONTEXT_CHARS);
+		if (!context) return mask(raw);
+		const before = mask(context);
+		const whole = mask(context + raw);
+		// Normally `before` is a prefix of `whole`. Where they differ, resume at the
+		// difference: that can repeat masked text but never emits unmasked input.
+		let at = 0;
+		while (at < before.length && before.charCodeAt(at) === whole.charCodeAt(at)) at++;
+		return whole.slice(at);
 	}
 
 	/** Store one chunk ready to be retained and hand it to the live preview. */

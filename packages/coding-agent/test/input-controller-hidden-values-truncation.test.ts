@@ -14,10 +14,11 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { OutputSummary } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { OutputSink, type OutputSummary } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { printRows } from "../src/ui/print-rows";
 import "../src/ui/styles/transcript/exec-run";
@@ -113,6 +114,31 @@ const cases = [
 		spills: false,
 	},
 ];
+
+describe("hidden values only a lookbehind identifies", () => {
+	it.each([
+		["in one chunk without a newline", "(?<=password: )\\S+", [`password: ${RULE_VALUE}`]],
+		["split in the middle of its line", "(?<=password: )\\S+", ["password: ", `${RULE_VALUE}\ndone\n`]],
+		["on the line after its label", "(?<=Key:\\n)\\S+", ["Key:\n", `${RULE_VALUE}\n`]],
+	])("masks a value %s", async (_name, content, chunks) => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content }]);
+		let live = "";
+		const sink = new OutputSink({
+			sanitizeOutput: text => obfuscator.obfuscate(text),
+			sanitizeHoldback: (text, from) => obfuscator.streamPrefixEnd(text, from),
+			onChunk: chunk => {
+				live += chunk;
+			},
+		});
+		for (const chunk of chunks) sink.push(chunk);
+		const { output } = await sink.dump();
+
+		const masked = obfuscator.obfuscate(chunks.join(""));
+		expect(fragmentIn(masked)).toBeUndefined();
+		expect(output).toBe(masked);
+		expect(live).toBe(masked);
+	});
+});
 
 describe("hidden values in cut or split local command output", () => {
 	let dir: TempDir | undefined;

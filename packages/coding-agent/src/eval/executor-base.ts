@@ -97,7 +97,7 @@ export interface KernelExecutorBaseOptions {
 	/** Mask captured output and errors before previews or spill files expose them. */
 	sanitizeOutput?: (text: string) => string;
 	/** Makes the sink mask its input; see `OutputSinkOptions.sanitizeHoldback`. */
-	sanitizeHoldback?: (pending: string) => number;
+	sanitizeHoldback?: (text: string, from: number) => number;
 	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
 	claimKernelRestartNotice?: () => boolean;
 }

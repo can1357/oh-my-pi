@@ -165,7 +165,7 @@ export interface BashExecutorOptions {
 	/** Mask captured output before previews or spill files expose it. */
 	sanitizeOutput?: (text: string) => string;
 	/** Makes the sink mask its input; see `OutputSinkOptions.sanitizeHoldback`. */
-	sanitizeHoldback?: (pending: string) => number;
+	sanitizeHoldback?: (text: string, from: number) => number;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
