@@ -109,6 +109,11 @@ export interface HostOptions extends Pick<
 	 * terminal-only painters lazily so native Tern sessions never load them.
 	 */
 	readonly beforeTerminalRenderer?: () => void;
+	/**
+	 * Cancels the start: a start this aborts before its handshake ends opens no surface, publishes no native
+	 * connection, hands the terminal back and rejects.
+	 */
+	readonly signal?: AbortSignal;
 }
 
 /** A running surface. */
@@ -408,11 +413,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const debugPath = Bun.env.OMP_TUI_DEBUG;
 	const debug = debugPath ? new (await import("./debug/server")).DebugServer(debugPath) : undefined;
 
-	// A signal can release the driver while startup is awaiting the handshake.
-	// Do not reopen a surface after that release (or report a second fatal error).
-	if (stopped) {
+	// A signal can release the driver while startup is awaiting the handshake, and the caller can cancel the
+	// start meanwhile. Do not reopen a surface after either (or report a second fatal error): a host started
+	// since may own the native surface now.
+	if (stopped || options.signal?.aborted) {
 		offEarly();
 		connection?.close();
+		if (!stopped) {
+			stopped = true;
+			watchdog.stop();
+			await driver.stop();
+		}
 		throw markExpectedCleanupError(new Error("terminal stopped during startup"));
 	}
 
@@ -451,8 +462,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				backend.stop(false);
 			} finally {
 				connection.close();
-				nativeConnection = undefined;
-				nativeSurface.set(false);
+				// A host that started since owns what is published.
+				if (nativeConnection === connection) {
+					nativeConnection = undefined;
+					nativeSurface.set(false);
+				}
 			}
 		};
 		haltRenderer = () => {

@@ -611,6 +611,21 @@ export class FrameWriter {
 		this.#pushedCursor = undefined;
 	}
 
+	/** Stop without handing the terminal back: another writer owns it now, so nothing is written. */
+	abandon(): void {
+		if (!this.#started) return;
+		this.#epoch++;
+		this.#started = false;
+		this.#anchoring = false;
+		this.#resize?.cancel?.();
+		this.#resize = undefined;
+		this.#deferred = undefined;
+		this.#fill = undefined;
+		this.#refill = undefined;
+		this.#unflushedLeaveAlt = "";
+		this.#stoppedRestore = null;
+	}
+
 	/**
 	 * Hand the terminal back: leave the alternate screen, write the last frame
 	 * a resize or an anchor probe held back (inline, from where the viewport

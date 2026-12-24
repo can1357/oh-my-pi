@@ -453,4 +453,25 @@ describe("AgentSession.newSession boundary", () => {
 		}
 		expect(await childSwitch!).toBe(true);
 	});
+
+	it("runs a newer owner's before-switch reconciler after an older owner removed its own", async () => {
+		const { session, sessionManager } = await createHarness();
+		const cwd = sessionManager.getCwd();
+		const targetManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		await targetManager.ensureOnDisk();
+		const targetFile = targetManager.getSessionFile();
+		await targetManager.close();
+		if (!targetFile) throw new Error("Expected persisted target session");
+		const ran: string[] = [];
+		const removeOlder = session.setSessionBeforeSwitchReconciler(async () => {
+			ran.push("older");
+		});
+		session.setSessionBeforeSwitchReconciler(async () => {
+			ran.push("newer");
+		});
+		removeOlder();
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(ran).toEqual(["newer"]);
+	});
 });

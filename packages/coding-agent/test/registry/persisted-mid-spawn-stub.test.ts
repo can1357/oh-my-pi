@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -79,5 +79,63 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 		await registerPersistedSubagents(registry, path.join(tempDir.path(), "main.jsonl"));
 
 		expect(originalGet("Worker")).toMatchObject({ status: "running", session: liveSession });
+	});
+});
+
+describe("registerPersistedSubagents advisor transcripts", () => {
+	const ADVISOR_ID = "Main/advisor";
+	/** The advisor ref another session holds under the id, from its own transcript. */
+	const advisor = (sessionFile: string): RegisterInput => ({
+		id: ADVISOR_ID,
+		displayName: "advisor",
+		kind: "advisor",
+		parentId: "Main",
+		session: null,
+		sessionFile,
+		status: "parked",
+	});
+
+	/** A root session with one advisor transcript; returns the root's file. */
+	async function writeAdvisor(dir: string): Promise<string> {
+		const root = path.join(dir, "main.jsonl");
+		await Bun.write(root, `${JSON.stringify(header("main"))}\n`);
+		await Bun.write(path.join(dir, "main", "__advisor.jsonl"), `${JSON.stringify(header("advisor"))}\n`);
+		return root;
+	}
+
+	it("keeps an advisor registered while the transcript's metadata was being read", async () => {
+		using tempDir = TempDir.createSync("omp-advisor-claim-");
+		const root = await writeAdvisor(tempDir.path());
+		const registry = new AgentRegistry();
+		registry.register(advisor("/elsewhere/old/__advisor.jsonl"));
+		const originalGet = registry.get.bind(registry);
+		let injectClaim = true;
+		registry.get = id => {
+			const current = originalGet(id);
+			if (id === ADVISOR_ID && injectClaim) {
+				injectClaim = false;
+				queueMicrotask(() => registry.register(advisor("/elsewhere/live/__advisor.jsonl")));
+			}
+			return current;
+		};
+
+		await registerPersistedSubagents(registry, root);
+
+		expect(originalGet(ADVISOR_ID)?.sessionFile).toBe("/elsewhere/live/__advisor.jsonl");
+	});
+
+	it("keeps an advisor a removal listener registered when the scan replaced the stale one", async () => {
+		using tempDir = TempDir.createSync("omp-advisor-reentry-");
+		const root = await writeAdvisor(tempDir.path());
+		const registry = new AgentRegistry();
+		const stale = registry.register(advisor("/elsewhere/old/__advisor.jsonl"));
+		registry.onChange(event => {
+			if (event.type === "removed" && event.ref === stale)
+				registry.register(advisor("/elsewhere/live/__advisor.jsonl"));
+		});
+
+		await registerPersistedSubagents(registry, root);
+
+		expect(registry.get(ADVISOR_ID)?.sessionFile).toBe("/elsewhere/live/__advisor.jsonl");
 	});
 });

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `OutputLease` (`@oh-my-pi/pi-tui/driver/lease`) carries a terminal driver's right to write: `claim()` makes it the terminal's lease and revokes the one held before, `holds()` tells whether it still holds the terminal, `beginHandBack()`/`endHandBack()` bound the waits a hand-back keeps on its sink, the hold ends once the sink is idle after `endHandBack()`, `release()` drops its driver's error handler, and `revoked` and `waits` report its state; `SinkWaits` relays drain and flush waits on a sink, drops a flush whose signal aborts, and settles or drops them all at once. `ProcessTerminalDriver.holdsTerminal()` tells whether a driver still holds the terminal, and `TerminalPort.holdsTerminal()` lets an input half see that its driver was replaced. `StreamSink.discardQueued()` drops the queued output without writing any of it, `StreamSink.onIdle()` calls back once the sink will write nothing more on its own, counting output that its drain callbacks queue, and returns a function that cancels the wait, and `streamSink()`'s `admits` option stops a sink's own later writes.
+
+### Fixed
+
+- When a new terminal driver takes over the terminal, the driver it replaced stops writing at once: its queued output, its restore sequences and any repaint it starts are dropped instead of garbling the new driver's screen. At process exit it no longer restores raw mode, stdin or the console over the new driver's. A replaced driver delivers nothing to its listeners: no resize, input, capability, hello, disconnect, replay or repaint notice, and no `deferOutput()` resume, and its `present()` returns no history id. A stopping driver delivers resize and disconnect to its listeners until its hand-back's `release()`, and nothing after; it never runs the repaint or the `deferOutput()` resume of output it left queued. A stopped driver is no longer kept in memory by output it left queued. When drivers overlap, the one that hands the terminal back last restores the raw mode the terminal had before the first of them started, instead of leaving it in raw mode.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

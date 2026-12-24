@@ -145,12 +145,16 @@ export function isAutoTheme(): boolean {
 
 /**
  * Follow a terminal driver: its color depth, emoji support and, in auto mode,
- * its appearance. Returns a function that stops following.
+ * its appearance. Returns a function that stops following. A reload still loading
+ * when `signal` aborts publishes nothing.
  */
-export function followTerminal(driver: Pick<TerminalDriver, "capabilities" | "onCapabilities">): () => void {
-	void applyTerminalCapabilities(driver.capabilities);
+export function followTerminal(
+	driver: Pick<TerminalDriver, "capabilities" | "onCapabilities">,
+	signal?: AbortSignal,
+): () => void {
+	void applyTerminalCapabilities(driver.capabilities, signal);
 	return driver.onCapabilities(capabilities => {
-		void applyTerminalCapabilities(capabilities);
+		void applyTerminalCapabilities(capabilities, signal);
 	});
 }
 
@@ -158,11 +162,14 @@ export function followTerminal(driver: Pick<TerminalDriver, "capabilities" | "on
  * Follow capabilities reported outside a driver (embedders, tests). Resolves
  * true when they changed the theme (depth, emoji support, or the auto slot).
  */
-export async function applyTerminalCapabilities(capabilities: ThemeCapabilities): Promise<boolean> {
+export async function applyTerminalCapabilities(
+	capabilities: ThemeCapabilities,
+	signal?: AbortSignal,
+): Promise<boolean> {
 	ensureTheme();
 	followed = capabilities;
 	const before = untrack(currentTheme);
-	await controller!.applyCapabilities(capabilities);
+	await controller!.applyCapabilities(capabilities, signal);
 	return untrack(currentTheme) !== before;
 }
 
@@ -172,10 +179,13 @@ export async function setTerminalAppearance(appearance: "dark" | "light"): Promi
 	return await applyTerminalCapabilities({ ...followed!, dark: appearance === "dark" });
 }
 
-/** Switch to `name` and leave auto mode. On failure the built-in `dark` theme is applied. */
-export async function setTheme(name: string): Promise<ThemeResult> {
+/**
+ * Switch to `name` and leave auto mode. On failure the built-in `dark` theme is applied. A switch still loading
+ * when `signal` aborts applies nothing.
+ */
+export async function setTheme(name: string, signal?: AbortSignal): Promise<ThemeResult> {
 	ensureTheme();
-	return await controller!.setTheme(name);
+	return await controller!.setTheme(name, signal);
 }
 
 /** Show `name` without changing the remembered theme or the mode; a failure keeps the current theme. */
@@ -203,11 +213,12 @@ export async function setThemeSlot(appearance: "dark" | "light", name: string): 
 
 /**
  * Symbol preset override (`symbolPreset`); unset uses the theme file's preset. A terminal's preset
- * ({@link setTerminalSymbolPreset}) outranks it until cleared.
+ * ({@link setTerminalSymbolPreset}) outranks it until cleared. A reload still loading when `signal` aborts
+ * publishes nothing.
  */
-export async function setSymbolPreset(preset: SymbolPreset | undefined): Promise<void> {
+export async function setSymbolPreset(preset: SymbolPreset | undefined, signal?: AbortSignal): Promise<void> {
 	preferences = { ...preferences, symbolPreset: preset };
-	if (terminalSymbolPreset === undefined) await controller?.setSymbolPreset(preset);
+	if (terminalSymbolPreset === undefined) await controller?.setSymbolPreset(preset, signal);
 }
 
 /**

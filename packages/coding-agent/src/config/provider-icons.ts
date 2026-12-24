@@ -208,9 +208,9 @@ export function resolveUserPath(value: string, base: string): string {
 	return path.resolve(base, expandTilde(value));
 }
 
-/** Show the icons of the models.yml at `configPath` (the interactive session's registry file). */
-export function showProviderIconsFrom(configPath: string): void {
-	const file = path.resolve(configPath);
+/** Show the icons of the models.yml at `configPath` (the interactive session's registry file); `undefined` shows none. */
+export function showProviderIconsFrom(configPath: string | undefined): void {
+	const file = configPath === undefined ? undefined : path.resolve(configPath);
 	if (shownFile === file) return;
 	shownFile = file;
 	bump();

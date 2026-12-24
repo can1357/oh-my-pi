@@ -172,6 +172,12 @@ const NORMAL_KEYS = "\x1b[?1l\x1b>";
 /** Raw-mode restore failures of a revoked pty (terminal closed), which needs no restoring. */
 const REVOKED_TTY_ERRNOS = ["EIO", "EBADF", "ENXIO", "ENOTTY"] as const;
 
+/**
+ * The raw mode each stdin had before the first input to start on it took it over. An input that starts while another
+ * still holds the terminal sees raw mode, so the one that hands the terminal back restores this, not what it saw.
+ */
+const rawModeBaselines = new WeakMap<TtyInput, boolean>();
+
 /** Whether `error` is a revoked-pty errno, as `.code` or as Bun's codeless "setRawMode failed with errno: <n>". */
 function isRevokedTtyError(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException).code;
@@ -261,7 +267,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	#capabilities: TerminalCapabilities;
 	#started = false;
 	#drain: { promise: Promise<void>; activity(): void; da1(): void; finish(): void } | undefined;
-	#wasRaw = false;
 	/** The `hello` went out with this start's mode probes. */
 	#helloSent = false;
 	/** The batch carrying the `hello` settled without its reply: no TSP terminal reads this pane. */
@@ -549,7 +554,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		return promise;
 	}
 
-	#quiesce(): void {
+	/** End this instance's probes and timers; `restore` also writes the input-mode restoration to the terminal. */
+	#quiesce(restore = true): void {
 		this.#started = false;
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
@@ -570,11 +576,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		this.#syncCprPending();
 
-		const idempotentRestore = this.#idempotentRestoreSequence();
-		const popRestore = this.#popRestoreSequence();
+		const idempotentRestore = restore ? this.#idempotentRestoreSequence() : "";
+		const popRestore = restore ? this.#popRestoreSequence() : "";
 		this.#lastIdempotentRestore = idempotentRestore;
 		this.#lastPopRestore = popRestore;
-		this.#port.write(`${idempotentRestore}${popRestore}`);
+		if (restore) this.#port.write(`${idempotentRestore}${popRestore}`);
 		this.#cursorShape = undefined;
 		this.#progress = false;
 		this.#cancelProgress = null;
@@ -592,10 +598,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		return { data: this.#onData, end: this.#onEnd, close: this.#onClose, error: this.#onError };
 	}
 
-	stop(): void {
+	stop(options?: { readonly terminal?: boolean }): void {
 		if (!this.#started && !this.#drain) return;
+		const terminal = options?.terminal !== false;
 		try {
-			if (this.#started) this.#quiesce();
+			if (this.#started) this.#quiesce(terminal);
 		} finally {
 			this.#drain?.finish();
 			this.#drain = undefined;
@@ -607,21 +614,23 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
 			this.#stdin.off("error", this.#onError);
-			this.#stdin.pause();
+			if (terminal) this.#stdin.pause();
 			this.#stdout.off("resize", this.#onOsResize);
 			if (this.#platform !== "win32") this.#events.off("SIGWINCH", this.#onOsResize);
 			this.#events.off("exit", this.#onExit);
-			try {
-				if (this.#tmuxApcTitlesOff) {
-					setTmuxPaneApcTitles(true, this.#env, this.#tmux);
-					this.#tmuxApcTitlesOff = false;
+			if (terminal) {
+				try {
+					if (this.#tmuxApcTitlesOff) {
+						setTmuxPaneApcTitles(true, this.#env, this.#tmux);
+						this.#tmuxApcTitlesOff = false;
+					}
+					if (this.#savedConsoleMode !== null) {
+						this.#consoleMode.restore(this.#savedConsoleMode);
+						this.#savedConsoleMode = null;
+					}
+				} finally {
+					this.#leaveRawMode();
 				}
-				if (this.#savedConsoleMode !== null) {
-					this.#consoleMode.restore(this.#savedConsoleMode);
-					this.#savedConsoleMode = null;
-				}
-			} finally {
-				this.#leaveRawMode();
 			}
 		}
 
@@ -774,7 +783,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	#enterRawMode(): void {
 		const stdin = this.#stdin;
 		if (!stdin.isTTY || !stdin.setRawMode) return;
-		this.#wasRaw = stdin.isRaw ?? false;
+		if (!rawModeBaselines.has(stdin)) rawModeBaselines.set(stdin, stdin.isRaw ?? false);
 		try {
 			stdin.setRawMode(true);
 		} catch (error) {
@@ -785,8 +794,10 @@ export class ProcessTerminalInput implements TerminalInput {
 	#leaveRawMode(): void {
 		const stdin = this.#stdin;
 		if (!stdin.isTTY || !stdin.setRawMode) return;
+		const baseline = rawModeBaselines.get(stdin) ?? false;
+		rawModeBaselines.delete(stdin);
 		try {
-			stdin.setRawMode(this.#wasRaw);
+			stdin.setRawMode(baseline);
 		} catch (error) {
 			if (isRevokedTtyError(error)) return;
 			throw error;
@@ -823,7 +834,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	readonly #onExit = (): void => {
 		try {
-			this.stop();
+			this.stop(this.#port.holdsTerminal?.() === false ? { terminal: false } : undefined);
 		} catch (error) {
 			logger.warn("failed to restore raw mode on exit", { error: String(error) });
 		}

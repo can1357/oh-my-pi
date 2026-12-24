@@ -94,6 +94,11 @@ export class ThemeController {
 	#reloadTimer: NodeJS.Timeout | undefined;
 	#watching = false;
 	#loadError: ThemeLoadError | undefined;
+	/**
+	 * A cancelled reload left the absorbed capabilities or settings unpublished: the next follow reloads, unless a
+	 * preview or an applied theme published them since.
+	 */
+	#unpublished = false;
 	readonly #publish: (theme: ResolvedTheme, cause: ThemeChangeCause) => void;
 
 	constructor(
@@ -163,11 +168,13 @@ export class ThemeController {
 	/**
 	 * Follow the terminal: depth from its color support, the auto slot from its
 	 * appearance, emoji glyph forms from its emoji support, the typo mark from its
-	 * underline styles. Reloads only when one changed.
+	 * underline styles. Reloads only when one changed, or when a cancelled reload
+	 * left the last change unpublished; a reload still loading when `signal` aborts
+	 * publishes nothing.
 	 */
-	async applyCapabilities(capabilities: ThemeCapabilities): Promise<void> {
-		if (!this.#absorb(capabilities)) return;
-		await this.#reload("terminal");
+	async applyCapabilities(capabilities: ThemeCapabilities, signal?: AbortSignal): Promise<void> {
+		if (!this.#absorb(capabilities) && !this.#unpublished) return;
+		await this.#reload("terminal", signal);
 	}
 
 	#absorb(capabilities: ThemeCapabilities): boolean {
@@ -189,21 +196,37 @@ export class ThemeController {
 		return changed;
 	}
 
-	/** Switch to `name` and leave auto mode. On failure the built-in dark theme is applied. */
-	async setTheme(name: string): Promise<ThemeResult> {
+	/**
+	 * Switch to `name` and leave auto mode. On failure the built-in dark theme is applied. A switch still
+	 * loading when `signal` aborts, or when a newer request or disposal supersedes it, applies nothing.
+	 */
+	async setTheme(name: string, signal?: AbortSignal): Promise<ThemeResult> {
+		// A call made after its signal aborted changes nothing: not the mode, and not a load still in flight.
+		if (signal?.aborted) return { success: false, error: "Theme change cancelled" };
 		this.#auto = false;
 		const request = ++this.#request;
 		try {
 			const theme = await loadTheme(name, this.options);
-			if (request !== this.#request) return { success: false, error: "Theme change superseded by a newer request" };
+			const dropped = this.#dropSwitch(request, signal);
+			if (dropped) return dropped;
 			this.#apply(name, theme, "switch");
 			return { success: true };
 		} catch (error) {
-			if (request !== this.#request) return { success: false, error: "Theme change superseded by a newer request" };
+			const superseded = this.#dropSwitch(request);
+			if (superseded) return superseded;
 			const fallback = await loadTheme(FALLBACK_THEME, this.options);
+			const dropped = this.#dropSwitch(request, signal);
+			if (dropped) return dropped;
 			this.#apply(FALLBACK_THEME, fallback, "switch");
 			return { success: false, error: errorMessage(error) };
 		}
+	}
+
+	/** Why a switch that loaded must not apply: a newer request (or disposal) took over, or its caller cancelled it. */
+	#dropSwitch(request: number, signal?: AbortSignal): ThemeResult | undefined {
+		if (request !== this.#request) return { success: false, error: "Theme change superseded by a newer request" };
+		if (signal?.aborted) return { success: false, error: "Theme change cancelled" };
+		return undefined;
 	}
 
 	/** Show `name` without changing the mode or the remembered theme; a failure keeps the current theme. */
@@ -212,6 +235,8 @@ export class ThemeController {
 		try {
 			const theme = await loadTheme(name, this.options);
 			if (request !== this.#request) return { success: false, error: "Theme preview superseded by a newer request" };
+			// It carries the absorbed capabilities: an unchanged follow must not reload the remembered theme over it.
+			this.#unpublished = false;
 			this.#publish(theme, "preview");
 			return { success: true };
 		} catch (error) {
@@ -237,9 +262,10 @@ export class ThemeController {
 		if (this.#auto) await this.#reload("settings");
 	}
 
-	async setSymbolPreset(preset: SymbolPreset | undefined): Promise<void> {
+	/** A reload still loading when `signal` aborts publishes nothing. */
+	async setSymbolPreset(preset: SymbolPreset | undefined, signal?: AbortSignal): Promise<void> {
 		this.#symbolPreset = preset;
-		await this.#reload("settings");
+		await this.#reload("settings", signal);
 	}
 
 	async setColorBlindMode(enabled: boolean): Promise<void> {
@@ -256,24 +282,35 @@ export class ThemeController {
 		this.#rewatch();
 	}
 
-	/** Stop watching and cancel pending reloads. */
+	/** Stop watching and cancel pending reloads; a load still in flight applies nothing. */
 	dispose(): void {
+		this.#request++;
 		this.#watching = false;
 		this.#unwatch();
 	}
 
-	async #reload(cause: ThemeChangeCause): Promise<void> {
+	async #reload(cause: ThemeChangeCause, signal?: AbortSignal): Promise<void> {
 		const name = this.#auto ? this.#autoName() : this.#name;
 		const request = ++this.#request;
+		// A cancel leaves the absorbed change unpublished from that moment: a follow of the same capabilities while
+		// the cancelled load still runs must reload them.
+		const onAbort = () => {
+			if (request === this.#request) this.#unpublished = true;
+		};
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
 		try {
 			const theme = await loadTheme(name, this.options);
-			if (request === this.#request) this.#apply(name, theme, cause);
+			if (request !== this.#request || signal?.aborted) return;
+			this.#apply(name, theme, cause);
 		} catch (error) {
 			logger.warn("Theme reload failed", { name, error: errorMessage(error) });
 			if (request !== this.#request || !this.#auto) return;
 			const fallback = await loadTheme(FALLBACK_THEME, this.options);
-			if (request === this.#request)
-				this.#apply(FALLBACK_THEME, fallback, cause, { name, error: errorMessage(error) });
+			if (request !== this.#request || signal?.aborted) return;
+			this.#apply(FALLBACK_THEME, fallback, cause, { name, error: errorMessage(error) });
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -282,6 +319,7 @@ export class ThemeController {
 		const renamed = name !== this.#name;
 		this.#name = name;
 		this.#loadError = loadError;
+		this.#unpublished = false;
 		this.#publish(theme, cause);
 		if (renamed && this.#watching) this.#rewatch();
 	}

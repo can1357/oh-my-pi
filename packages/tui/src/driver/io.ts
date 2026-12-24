@@ -16,6 +16,11 @@ import type { MultiplexerId } from "./mux/detect";
 /** Where the input half writes its mode toggles and probe queries. */
 export interface TerminalPort {
 	write(data: string): void;
+	/**
+	 * Whether this port's driver still holds the terminal (absent: always). At process exit an input whose driver no
+	 * longer does releases only its own listeners: stdin, raw mode and the console are the owner's to restore.
+	 */
+	holdsTerminal?(): boolean;
 }
 
 /** The terminal's identity: what environment detection and probes concluded. */
@@ -69,8 +74,11 @@ export interface TerminalInput extends Pick<
 	restoreSequence?(options?: { readonly idempotentOnly?: boolean }): string;
 	/** Stdin listeners owned by this input half while started. */
 	stdinListeners?(): TerminalStdinListenerMap;
-	/** Relinquish stdin synchronously (also works when a drain is in progress). */
-	stop(): void;
+	/**
+	 * Relinquish stdin synchronously (also works when a drain is in progress). `terminal: false` releases only this
+	 * instance's listeners, drain and decoder: a driver started since owns stdin, raw mode and the terminal's modes.
+	 */
+	stop(options?: { readonly terminal?: boolean }): void;
 	/** The writer is switching to (`true`) or back from the alternate screen; returns the bytes to wrap the switch in. */
 	switchScreen(alternate: boolean): ScreenSwitch;
 	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;

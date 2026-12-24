@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,6 +14,7 @@ import {
 	ThemeController,
 	type ThemeLoadError,
 } from "@oh-my-pi/pi-tui/theme/index";
+import * as loader from "@oh-my-pi/pi-tui/theme/loader";
 
 const TRUECOLOR_DARK = {
 	truecolor: true,
@@ -48,6 +49,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	if (originalAgentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = originalAgentDirEnv;
 	__resetDirsFromEnvForTests();
@@ -187,5 +189,229 @@ describe("ThemeController", () => {
 		} finally {
 			themes.dispose();
 		}
+	});
+});
+
+/** Hold the next load of theme `name`, once it loaded, until `release`. */
+function holdLoad(name: string): { readonly entered: Promise<void>; readonly release: () => void } {
+	const entered = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const load = loader.loadTheme;
+	let armed = true;
+	vi.spyOn(loader, "loadTheme").mockImplementation(async (requested, options) => {
+		const theme = await load(requested, options);
+		if (requested !== name || !armed) return theme;
+		armed = false;
+		entered.resolve();
+		await released.promise;
+		return theme;
+	});
+	return { entered: entered.promise, release: released.resolve };
+}
+
+/** Write a custom theme `name` (the built-in dark colors) to the custom themes directory. */
+async function writeCustomTheme(name: string): Promise<void> {
+	const json = structuredClone(builtinThemes().dark!);
+	json.name = name;
+	await Bun.write(path.join(getCustomThemesDir(), `${name}.json`), JSON.stringify(json));
+}
+
+describe("ThemeController loads that end unapplied", () => {
+	it("applies no switch its caller cancelled while the theme loaded", async () => {
+		const themes = controller();
+		const loading = holdLoad("titanium");
+		const cancel = new AbortController();
+		const switching = themes.setTheme("titanium", cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		loading.release();
+		expect((await switching).success).toBe(false);
+		expect(published.map(theme => theme.name)).toEqual(["dark"]);
+		expect(themes.name).toBe("dark");
+	});
+
+	it("changes nothing for a switch cancelled before it began: auto mode stays and a reload in flight applies", async () => {
+		const themes = controller();
+		const loading = holdLoad("light");
+		const following = themes.applyCapabilities(TRUECOLOR_LIGHT);
+		await loading.entered;
+		expect(await themes.setTheme("titanium", AbortSignal.abort())).toEqual({
+			success: false,
+			error: "Theme change cancelled",
+		});
+		loading.release();
+		await following;
+		expect(themes.auto).toBe(true);
+		expect(published.map(theme => theme.name)).toEqual(["dark", "light"]);
+	});
+
+	it("applies no fallback its caller cancelled while the fallback loaded", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const switching = themes.setTheme("__missing__", cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		loading.release();
+		expect((await switching).success).toBe(false);
+		expect(published).toHaveLength(1);
+	});
+
+	it("publishes nothing from a reload still loading when its controller is disposed", async () => {
+		const themes = controller({ dark: "titanium" });
+		const loading = holdLoad("titanium");
+		const reloading = themes.applyCapabilities(PALETTE_DARK);
+		await loading.entered;
+		themes.dispose();
+		const count = published.length;
+		loading.release();
+		await reloading;
+		expect(published).toHaveLength(count);
+	});
+
+	it("publishes no reload that a preview superseded while it loaded", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const following = themes.applyCapabilities(PALETTE_DARK);
+		await loading.entered;
+		expect(await themes.preview("titanium")).toEqual({ success: true });
+		loading.release();
+		await following;
+		expect(published.map(theme => theme.name)).toEqual(["dark", "titanium"]);
+	});
+
+	it("applies no fallback a newer switch superseded while the fallback loaded", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const switching = themes.setTheme("__missing__");
+		await loading.entered;
+		expect(await themes.setTheme("light")).toEqual({ success: true });
+		loading.release();
+		expect(await switching).toEqual({ success: false, error: "Theme change superseded by a newer request" });
+		expect(themes.name).toBe("light");
+		expect(published.map(theme => theme.name)).toEqual(["dark", "light"]);
+	});
+
+	it("publishes no symbol preset reload its caller cancelled", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const presetting = themes.setSymbolPreset("ascii", cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		loading.release();
+		await presetting;
+		expect(published).toHaveLength(1);
+	});
+
+	it("publishes no auto-mode fallback its caller cancelled while the fallback loaded", async () => {
+		const themes = controller({ dark: "__missing__" });
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const following = themes.applyCapabilities(PALETTE_DARK, cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		loading.release();
+		await following;
+		expect(published).toHaveLength(1);
+	});
+
+	it("applies a terminal's capabilities a successor follows while a cancelled reload of them still loads", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const cancelled = themes.applyCapabilities(PALETTE_DARK, cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		await themes.applyCapabilities(PALETTE_DARK);
+		loading.release();
+		await cancelled;
+		expect(published).toHaveLength(2);
+		expect(published.at(-1)!.depth).toBe("256");
+	});
+
+	it("keeps a preview shown after a reload was cancelled when the terminal is followed again unchanged", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const cancelled = themes.applyCapabilities(PALETTE_DARK, cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		expect((await themes.preview("titanium")).success).toBe(true);
+		loading.release();
+		await cancelled;
+		await themes.applyCapabilities(PALETTE_DARK);
+		expect(published.map(theme => theme.name)).toEqual(["dark", "titanium"]);
+	});
+
+	it("publishes nothing more on the follow after one that published what a cancelled follow left", async () => {
+		const themes = controller();
+		await themes.applyCapabilities(PALETTE_DARK, AbortSignal.abort());
+		await themes.applyCapabilities(PALETTE_DARK);
+		const count = published.length;
+		await themes.applyCapabilities(PALETTE_DARK);
+		expect(published).toHaveLength(count);
+	});
+
+	it("owes nothing for a cancelled follow that a newer reload superseded", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const cancelled = themes.applyCapabilities(PALETTE_DARK, cancel.signal);
+		await loading.entered;
+		await themes.setSymbolPreset("ascii");
+		cancel.abort();
+		loading.release();
+		await cancelled;
+		const count = published.length;
+		await themes.applyCapabilities(PALETTE_DARK);
+		expect(published).toHaveLength(count);
+	});
+
+	it("owes nothing when a follow's signal aborts after its reload published", async () => {
+		const themes = controller();
+		const cancel = new AbortController();
+		await themes.applyCapabilities(PALETTE_DARK, cancel.signal);
+		cancel.abort();
+		const count = published.length;
+		await themes.applyCapabilities(PALETTE_DARK);
+		expect(published).toHaveLength(count);
+	});
+});
+
+describe("ThemeController explicit switches while the terminal changes", () => {
+	it("applies an explicit switch over an appearance-only change that lands while it loads, and leaves auto mode", async () => {
+		await writeCustomTheme("held");
+		const themes = controller();
+		const loading = holdLoad("held");
+		const switching = themes.setTheme("held");
+		await loading.entered;
+		await themes.applyCapabilities(TRUECOLOR_LIGHT);
+		loading.release();
+		expect(await switching).toEqual({ success: true });
+		expect(themes.name).toBe("held");
+		expect(themes.auto).toBe(false);
+		expect(published.map(theme => theme.name)).toEqual(["dark", "held"]);
+	});
+
+	it("applies the newer of two explicit switches and drops the older one", async () => {
+		await writeCustomTheme("newer");
+		const themes = controller();
+		const older = themes.setTheme("titanium");
+		const newer = themes.setTheme("newer");
+		expect(await older).toEqual({ success: false, error: "Theme change superseded by a newer request" });
+		expect(await newer).toEqual({ success: true });
+		expect(themes.name).toBe("newer");
+		expect(published.map(theme => theme.name)).toEqual(["dark", "newer"]);
+	});
+});
+
+describe("ThemeController previews while the terminal is followed", () => {
+	it("applies on the next follow the capabilities a cancelled reload left, once a preview has failed", async () => {
+		const themes = controller();
+		await themes.applyCapabilities(PALETTE_DARK, AbortSignal.abort());
+		expect((await themes.preview("__missing__")).success).toBe(false);
+		await themes.applyCapabilities(PALETTE_DARK);
+		expect(published.at(-1)!.depth).toBe("256");
 	});
 });

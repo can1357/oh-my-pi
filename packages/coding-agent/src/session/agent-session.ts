@@ -4426,14 +4426,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#sessionBeforeSwitchReconciler: (() => Promise<void>) | undefined;
 
-	setSessionBeforeSwitchReconciler(reconciler: (() => Promise<void>) | null): void {
+	/** The returned function removes `reconciler` only while it is still the one installed. */
+	setSessionBeforeSwitchReconciler(reconciler: (() => Promise<void>) | null): () => void {
 		this.#sessionBeforeSwitchReconciler = reconciler ?? undefined;
+		return () => {
+			if (reconciler && this.#sessionBeforeSwitchReconciler === reconciler) {
+				this.#sessionBeforeSwitchReconciler = undefined;
+			}
+		};
 	}
 
 	#sessionSwitchReconciler: (() => Promise<void>) | undefined;
 
-	setSessionSwitchReconciler(reconciler: (() => Promise<void>) | null): void {
+	/** The returned function removes `reconciler` only while it is still the one installed. */
+	setSessionSwitchReconciler(reconciler: (() => Promise<void>) | null): () => void {
 		this.#sessionSwitchReconciler = reconciler ?? undefined;
+		return () => {
+			if (reconciler && this.#sessionSwitchReconciler === reconciler) this.#sessionSwitchReconciler = undefined;
+		};
 	}
 
 	/**
@@ -16023,13 +16033,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.setModel(model, role, options);
 	}
 
-	/** Selects a model for this session without updating persisted model settings. */
+	/**
+	 * Selects a model for this session without updating persisted model settings. Once `signal` aborts, a
+	 * selection still loading the model's metadata ends without committing it.
+	 */
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: TemporaryModelOptions,
+		signal?: AbortSignal,
 	): Promise<void> {
-		await this.#models.setModelTemporary(model, thinkingLevel, options);
+		await this.#models.setModelTemporary(
+			model,
+			thinkingLevel,
+			options,
+			"explicit",
+			signal && (() => !signal.aborted),
+		);
 	}
 
 	/** Apply an agent URL change using the same session-only controls as the model and effort pickers. */

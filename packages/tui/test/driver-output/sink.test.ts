@@ -1,4 +1,5 @@
 import { describe, expect, it, spyOn, vi } from "bun:test";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,6 +13,138 @@ function fakeStream() {
 	return {
 		writes,
 		stream: { write: (data: string) => (writes.push(data), true), writableLength: 42, once: () => {} },
+	};
+}
+
+/** A Node-like stream that every write backpressures until the test calls `drain()`. */
+function backpressuredStream(extra: { isTTY?: boolean; fd?: number } = {}) {
+	const events = new EventEmitter();
+	const writes: string[] = [];
+	const stream = {
+		...extra,
+		writableNeedDrain: false,
+		write(data: string) {
+			writes.push(data);
+			stream.writableNeedDrain = true;
+			return false;
+		},
+		once: (event: "drain", listener: () => void) => events.once(event, listener),
+	};
+	const drain = (): void => {
+		stream.writableNeedDrain = false;
+		events.emit("drain");
+	};
+	return { stream, writes, drain };
+}
+
+/** A file in a new temporary directory, opened for writing, to give a sink its fd; disposal closes and removes both. */
+async function outputFile() {
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-ui-sink-"));
+	const file = path.join(dir, "out.bin");
+	const handle = await fs.promises.open(file, "w");
+	return {
+		fd: handle.fd,
+		text: () => Bun.file(file).text(),
+		size: async () => (await fs.promises.stat(file)).size,
+		async [Symbol.asyncDispose]() {
+			await handle.close();
+			await fs.promises.rm(dir, { recursive: true, force: true });
+		},
+	};
+}
+
+/**
+ * Fails the next fd write with `code`. `failed` settles right after the sink's completion callback ran; disposal
+ * restores `fs.write`.
+ */
+function failNextWrite(code: string): { readonly failed: Promise<void>; [Symbol.dispose](): void } {
+	const failed = Promise.withResolvers<void>();
+	const write = spyOn(fs, "write").mockImplementationOnce(
+		Object.assign(
+			(...args: unknown[]) => {
+				const callback = args.at(-1);
+				queueMicrotask(() => {
+					if (typeof callback === "function") callback(Object.assign(new Error(code), { code }), 0);
+					failed.resolve();
+				});
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		),
+	);
+	return { failed: failed.promise, [Symbol.dispose]: () => write.mockRestore() };
+}
+
+/** A TTY stream that takes every write and never needs a drain. */
+function acceptingStream(fd: number) {
+	const writes: string[] = [];
+	const stream = {
+		isTTY: true,
+		fd,
+		writableNeedDrain: false,
+		write: (data: string) => (writes.push(data), true),
+		once: () => {},
+	};
+	return { stream, writes, drain: () => {} };
+}
+
+/**
+ * A TTY stream sink whose first fd write fails with EINVAL, so it falls back to stream writes. The stream backpressures
+ * every write until `drain()`; with `backpressure: false` it is an {@link acceptingStream}.
+ */
+async function fallbackSink(options: { admits?: () => boolean; backpressure?: boolean } = {}) {
+	const { backpressure = true, ...sinkOptions } = options;
+	const out = await outputFile();
+	const failing = failNextWrite("EINVAL");
+	const { stream, writes, drain } = backpressure
+		? backpressuredStream({ isTTY: true, fd: out.fd })
+		: acceptingStream(out.fd);
+	return {
+		sink: streamSink(stream, { conpty: () => false, ...sinkOptions }),
+		writes,
+		drain,
+		failed: failing.failed,
+		async [Symbol.asyncDispose]() {
+			failing[Symbol.dispose]();
+			await out[Symbol.asyncDispose]();
+		},
+	};
+}
+
+/**
+ * Makes the OS hold the next fd write: its bytes land at once, and its completion waits for `release()`. `completed`
+ * settles right after the sink's completion callback ran; `calls()` counts every `fs.write` from now on. Disposal
+ * releases the write and restores `fs.write`.
+ */
+function holdNextWrite(): {
+	readonly release: () => void;
+	readonly completed: Promise<void>;
+	readonly calls: () => number;
+	[Symbol.dispose](): void;
+} {
+	const released = Promise.withResolvers<void>();
+	const completed = Promise.withResolvers<void>();
+	const write = spyOn(fs, "write").mockImplementationOnce(
+		Object.assign(
+			(...args: unknown[]) => {
+				const callback = args.at(-1);
+				if (typeof callback !== "function") throw new Error("fs.write without a callback");
+				const written: unknown = Reflect.apply(fs.writeSync, fs, args.slice(0, -1));
+				void released.promise.then(() => {
+					Reflect.apply(callback, undefined, [null, written, args[1]]);
+					completed.resolve();
+				});
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		),
+	);
+	return {
+		release: () => released.resolve(),
+		completed: completed.promise,
+		calls: () => write.mock.calls.length,
+		[Symbol.dispose]() {
+			released.resolve();
+			write.mockRestore();
+		},
 	};
 }
 
@@ -248,6 +381,366 @@ describe("streamSink", () => {
 			write.mockRestore();
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("writes nothing of a small tail discardQueued() drops while an EAGAIN retry is pending", async () => {
+		await using out = await outputFile();
+		const eagain = Promise.withResolvers<void>();
+		const failWithEagain = Object.assign(
+			(...args: unknown[]) => {
+				const callback = args.at(-1);
+				queueMicrotask(() => {
+					if (typeof callback === "function") callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
+					eagain.resolve();
+				});
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		);
+		const write = spyOn(fs, "write").mockImplementationOnce(failWithEagain);
+		vi.useFakeTimers();
+		try {
+			const sink = streamSink(
+				{ write: () => true, once: () => {}, isTTY: true, fd: out.fd },
+				{ conpty: () => false },
+			);
+			sink.write("stale frame");
+			await eagain.promise;
+			sink.discardQueued?.();
+			vi.advanceTimersByTime(10);
+			await sink.flush();
+			expect(sink.pending()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+			write.mockRestore();
+		}
+		expect(await out.text()).toBe("");
+	});
+
+	it("calls onIdle back only once a batch its drain callback queued has gone out", async () => {
+		await using out = await outputFile();
+		using held = holdNextWrite();
+		const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: out.fd }, { conpty: () => false });
+		const batch = "Z".repeat(100 * 1024);
+		sink.write("first");
+		sink.onDrain(() => sink.write(batch));
+		// pending() reads 0 also before the drain callback queued the batch: what has gone out is on disk.
+		const idle = Promise.withResolvers<number>();
+		sink.onIdle?.(() => idle.resolve(fs.fstatSync(out.fd).size));
+		held.release();
+		expect(await idle.promise).toBe("first".length + batch.length);
+		expect(await out.text()).toBe(`first${batch}`);
+	});
+
+	it("keeps a flush a drain callback started pending until the write it queued completes", async () => {
+		await using out = await outputFile();
+		const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: out.fd }, { conpty: () => false });
+		sink.write("batch-one-");
+		// The first write is already with the OS; the hold takes the write the drain callback queues.
+		using held = holdNextWrite();
+		const callbackRan = Promise.withResolvers<void>();
+		let flushed = false;
+		sink.onDrain(() => {
+			sink.write("batch-two");
+			void sink.flush().then(() => {
+				flushed = true;
+			});
+			callbackRan.resolve();
+		});
+		await callbackRan.promise;
+		await Promise.resolve();
+		expect(held.calls()).toBe(1);
+		expect(flushed).toBe(false);
+		held.release();
+		await held.completed;
+		await Promise.resolve();
+		expect(flushed).toBe(true);
+		expect(await out.text()).toBe("batch-one-batch-two");
+	});
+
+	it("never calls an idle callback whose wait was cancelled", async () => {
+		await using out = await outputFile();
+		using held = holdNextWrite();
+		const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: out.fd }, { conpty: () => false });
+		sink.write("first");
+		let cancelledRan = false;
+		const cancel = sink.onIdle?.(() => {
+			cancelledRan = true;
+		});
+		const idle = Promise.withResolvers<void>();
+		sink.onIdle?.(idle.resolve);
+		cancel?.();
+		held.release();
+		await idle.promise;
+		expect(cancelledRan).toBe(false);
+	});
+
+	it("calls an idle callback back once a fatal write error ends it", async () => {
+		await using out = await outputFile();
+		using failing = failNextWrite("EIO");
+		const errors: unknown[] = [];
+		const sink = streamSink(
+			{ write: () => true, once: () => {}, isTTY: true, fd: out.fd },
+			{ conpty: () => false, onError: error => errors.push(error) },
+		);
+		sink.write("first");
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		expect(idle).toBe(0);
+		await failing.failed;
+		expect(errors).toHaveLength(1);
+		expect(idle).toBe(1);
+	});
+
+	it("calls an idle callback back once dropQueued drops a backlog no write carries", async () => {
+		await using out = await outputFile();
+		using failing = failNextWrite("EAGAIN");
+		vi.useFakeTimers();
+		try {
+			const sink = streamSink(
+				{ write: () => true, once: () => {}, isTTY: true, fd: out.fd },
+				{ conpty: () => false },
+			);
+			sink.write("F".repeat(16 * 1024));
+			await failing.failed;
+			let idle = 0;
+			sink.onIdle?.(() => idle++);
+			expect(idle).toBe(0);
+			expect(sink.dropQueued?.()).toBe("dropped");
+			expect(idle).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("calls an idle callback back once discardQueued drops its queue", async () => {
+		await using out = await outputFile();
+		using failing = failNextWrite("EAGAIN");
+		vi.useFakeTimers();
+		try {
+			const sink = streamSink(
+				{ write: () => true, once: () => {}, isTTY: true, fd: out.fd },
+				{ conpty: () => false },
+			);
+			sink.write("F".repeat(16 * 1024));
+			await failing.failed;
+			let idle = 0;
+			sink.onIdle?.(() => idle++);
+			expect(idle).toBe(0);
+			sink.discardQueued?.();
+			expect(idle).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("settles its waits and reports the error when its fallback's stream write throws", async () => {
+		await using out = await outputFile();
+		using failing = failNextWrite("EINVAL");
+		const errors: unknown[] = [];
+		const sink = streamSink(
+			{
+				isTTY: true,
+				fd: out.fd,
+				write() {
+					throw new Error("EPIPE");
+				},
+				once: () => {},
+			},
+			{ conpty: () => false, onError: error => errors.push(error) },
+		);
+		sink.write("first");
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		let flushed = false;
+		void sink.flush().then(() => {
+			flushed = true;
+		});
+		await failing.failed;
+		await Promise.resolve();
+		expect(idle).toBe(1);
+		expect(flushed).toBe(true);
+		expect(errors).toHaveLength(1);
+	});
+
+	it("reports a stream sink idle at once while its stream still needs drain", () => {
+		const { stream, writes, drain } = backpressuredStream();
+		const sink = streamSink(stream);
+		sink.write("first");
+		sink.onDrain(() => sink.write("second"));
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		expect(idle).toBe(1);
+		drain();
+		expect(writes).toEqual(["first", "second"]);
+		expect(idle).toBe(1);
+	});
+
+	it("settles at its fallback to stream writes an idle wait made before it, while the stream still needs drain", async () => {
+		await using fallback = await fallbackSink();
+		const { sink, writes, drain } = fallback;
+		sink.write("first");
+		sink.onDrain(() => sink.write("second"));
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		expect(idle).toBe(0);
+		await fallback.failed;
+		expect(idle).toBe(1);
+		drain();
+		expect(writes).toEqual(["first", "second"]);
+		expect(idle).toBe(1);
+	});
+
+	it("settles a flush that a stream sink's drain callback started only once the batch it wrote has drained", async () => {
+		const { stream, writes, drain } = backpressuredStream();
+		const sink = streamSink(stream);
+		sink.write("first");
+		let flushed = false;
+		sink.onDrain(() => {
+			sink.write("second");
+			void sink.flush().then(() => {
+				flushed = true;
+			});
+		});
+		drain();
+		await Promise.resolve();
+		expect(writes).toEqual(["first", "second"]);
+		expect(flushed).toBe(false);
+		drain();
+		await Promise.resolve();
+		expect(flushed).toBe(true);
+	});
+
+	it("after falling back to stream writes, settles a flush its drain callback started only once the batch it wrote has drained", async () => {
+		await using fallback = await fallbackSink();
+		const { sink, writes, drain } = fallback;
+		sink.write("first");
+		let flushed = false;
+		sink.onDrain(() => {
+			sink.write("second");
+			void sink.flush().then(() => {
+				flushed = true;
+			});
+		});
+		await fallback.failed;
+		expect(writes).toEqual(["first"]);
+		drain();
+		await Promise.resolve();
+		expect(writes).toEqual(["first", "second"]);
+		expect(flushed).toBe(false);
+		drain();
+		await Promise.resolve();
+		expect(flushed).toBe(true);
+	});
+
+	it("reports idle at once after falling back to stream writes while its stream still needs drain", async () => {
+		await using fallback = await fallbackSink();
+		const { sink, drain } = fallback;
+		sink.write("first");
+		await fallback.failed;
+		let idle = 0;
+		sink.onIdle?.(() => idle++);
+		expect(idle).toBe(1);
+		drain();
+		expect(idle).toBe(1);
+	});
+
+	it("keeps a stream flush and drain callback pending when syncWrites is called after fd fallback", async () => {
+		await using fallback = await fallbackSink();
+		const { sink, drain } = fallback;
+		sink.write("A");
+		await fallback.failed;
+		let flushed = false;
+		void sink.flush().then(() => {
+			flushed = true;
+		});
+		let drains = 0;
+		sink.onDrain(() => drains++);
+		sink.syncWrites?.("flush");
+		sink.syncWrites?.("drop");
+		await Promise.resolve();
+		expect(flushed).toBe(false);
+		expect(drains).toBe(0);
+		drain();
+		await Promise.resolve();
+		expect(flushed).toBe(true);
+		expect(drains).toBe(1);
+	});
+
+	it("keeps a flush made before its fallback to stream writes pending through syncWrites until the stream drains", async () => {
+		await using fallback = await fallbackSink();
+		const { sink, drain } = fallback;
+		sink.write("first");
+		let flushed = false;
+		void sink.flush().then(() => {
+			flushed = true;
+		});
+		await fallback.failed;
+		sink.syncWrites?.("flush");
+		sink.syncWrites?.("drop");
+		await Promise.resolve();
+		expect(flushed).toBe(false);
+		drain();
+		await Promise.resolve();
+		expect(flushed).toBe(true);
+	});
+
+	it("settles a flush made before its fallback to stream writes at once when the stream needs no drain", async () => {
+		await using fallback = await fallbackSink({ backpressure: false });
+		const { sink, writes } = fallback;
+		sink.write("first");
+		let flushed = false;
+		void sink.flush().then(() => {
+			flushed = true;
+		});
+		await fallback.failed;
+		await Promise.resolve();
+		expect(writes).toEqual(["first"]);
+		expect(flushed).toBe(true);
+	});
+
+	it("starts no write of its queue while its owner does not admit its writes", async () => {
+		await using out = await outputFile();
+		using held = holdNextWrite();
+		let open = true;
+		const sink = streamSink(
+			{ write: () => true, once: () => {}, isTTY: true, fd: out.fd },
+			{ conpty: () => false, admits: () => open },
+		);
+		sink.write("F".repeat(256 * 1024));
+		open = false;
+		held.release();
+		await held.completed;
+		expect(held.calls()).toBe(1);
+		expect(await out.size()).toBe(64 * 1024);
+		sink.discardQueued?.();
+		await sink.flush();
+	});
+
+	it("writes no replay after a write it cut off while its owner does not admit its writes", async () => {
+		await using out = await outputFile();
+		using held = holdNextWrite();
+		let open = true;
+		const sink = streamSink(
+			{ write: () => true, once: () => {}, isTTY: true, fd: out.fd },
+			{ conpty: () => false, admits: () => open },
+		);
+		sink.write("first");
+		expect(sink.syncWrites?.("flush")).toBe("in-flight");
+		const size = await out.size();
+		open = false;
+		held.release();
+		await held.completed;
+		expect(await out.size()).toBe(size);
+		await sink.flush();
+	});
+
+	it("hands its unsent bytes to no stream when it falls back while its owner does not admit its writes", async () => {
+		let open = true;
+		await using fallback = await fallbackSink({ admits: () => open });
+		fallback.sink.write("frame");
+		open = false;
+		await fallback.failed;
+		expect(fallback.writes).toEqual([]);
 	});
 
 	it("closes a hyperlink a dropped backlog cut off without moving the cursor", () => {

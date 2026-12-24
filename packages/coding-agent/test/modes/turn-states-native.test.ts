@@ -231,6 +231,7 @@ describe("turn states", () => {
 		cfgCompactionIdleThresholdTokens.set(session.settings, 1);
 		cfgCompactionSpotlightTargetTokens.set(session.settings, 80_000);
 		session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		mode.isInitialized = true;
 		mode.eventController.subscribeToAgent();
 		new InputController(mode).setupKeyHandlers();
 		mode.syncComposerState();

@@ -721,6 +721,8 @@ export class ExtensionRunner {
 	#contextProjections = new WeakMap<AgentMessage, number | bigint | null>();
 	/** Latest `session_start` broadcast, replayed to extensions added afterwards. */
 	#sessionStartEvent: RunnerEmitEvent | undefined;
+	/** The lifetime of that broadcast's host: once it aborts, replays and todo backend calls do nothing for it. */
+	#sessionStartLifetime: AbortSignal | undefined;
 	/** The newest todo list not yet handed to its backend; see {@link syncTodoBackend}. */
 	#todoPending: TodoBackendList | undefined;
 	/** Tail of the todo backend calls, which run one at a time. Never rejects. */
@@ -1407,7 +1409,7 @@ export class ExtensionRunner {
 				});
 			}
 		}
-		if (this.#sessionStartEvent) await this.#emitTo(added, this.#sessionStartEvent);
+		if (this.#sessionStartEvent) await this.#emitTo(added, this.#sessionStartEvent, this.#sessionStartLifetime);
 	}
 
 	getExtensionPaths(): string[] {
@@ -2000,6 +2002,8 @@ export class ExtensionRunner {
 		this.#todoQueued = false;
 		const pending = this.#todoPending;
 		this.#todoPending = undefined;
+		// The host whose `session_start` let the calls through stopped: a list queued since goes nowhere.
+		if (this.#sessionStartLifetime?.aborted) return;
 		// A list set before the session changed belongs to the session left behind; the change sets its own.
 		if (!pending || pending.sessionId !== this.sessionManager.getSessionId()) return;
 		const owner = this.getTodoBackends().get(pending.backend);
@@ -2462,12 +2466,20 @@ export class ExtensionRunner {
 		return handlerResult as R | undefined;
 	}
 
-	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
-		const result = await this.#emitTo(this.extensions, event);
+	/**
+	 * A `lifetime` its host aborted while the handlers ran drops the broadcast's process-wide work after them; a
+	 * `session_start` it ends is not recorded for later extensions.
+	 */
+	async emit<TEvent extends RunnerEmitEvent>(
+		event: TEvent,
+		lifetime?: AbortSignal,
+	): Promise<RunnerEmitResult<TEvent>> {
+		const result = await this.#emitTo(this.extensions, event, lifetime);
 		// Recorded once the broadcast ends: an extension added mid-broadcast is
 		// reached by the live iteration, one added later gets the replay.
-		if (event.type === "session_start") {
+		if (event.type === "session_start" && !lifetime?.aborted) {
 			this.#sessionStartEvent = event;
+			this.#sessionStartLifetime = lifetime;
 			if (this.#todoPending && !this.#todoClosed) this.#queueTodoBackendCall();
 		}
 		return result;
@@ -2476,6 +2488,7 @@ export class ExtensionRunner {
 	async #emitTo<TEvent extends RunnerEmitEvent>(
 		extensions: readonly Extension[],
 		event: TEvent,
+		lifetime?: AbortSignal,
 	): Promise<RunnerEmitResult<TEvent>> {
 		// Defer the per-event context allocation (and the Promise.race/Bun.sleep
 		// timeout machinery) to the first matching handler. Streaming sessions emit
@@ -2590,8 +2603,13 @@ export class ExtensionRunner {
 		// do this: in-process subagents share process.env, and a subagent's session
 		// start must not hand its values to the parent's commands. A process that
 		// hosts several top-level sessions (ACP) still has one spawn environment,
-		// which follows the latest of their events.
-		if (ctx !== undefined && this.agent.kind === "main" && SESSION_IDENTITY_EVENTS[event.type] === true) {
+		// which follows the latest of their events: not those of a host that stopped meanwhile.
+		if (
+			ctx !== undefined &&
+			!lifetime?.aborted &&
+			this.agent.kind === "main" &&
+			SESSION_IDENTITY_EVENTS[event.type] === true
+		) {
 			refreshShellConfigCache();
 		}
 

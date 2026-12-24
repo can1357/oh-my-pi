@@ -631,29 +631,38 @@ async function registerPersistedSubagentsFromDir(
 					rootSessionId(),
 				]);
 				if (!shouldContinue()) return;
-				// The id is reused across `/new`; refresh it to the current session's file.
-				if (existing) registry.unregister(advisorId);
-				registry.register({
-					id: advisorId,
-					displayName,
-					kind: "advisor",
-					parentId: owner,
-					session: null,
-					sessionFile,
-					sessionStorage: storage,
-					activity: metadata.activity,
-					createdAt: metadata.createdAt,
-					lastActivity: metadata.lastActivity,
-					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
-					status: "parked",
-				});
-				owned?.set(advisorId, sessionFile);
-				transcripts.push({
-					id: advisorId,
-					sessionFile,
-					createdAt: metadata.createdAt,
-					lastActivity: metadata.lastActivity,
-				});
+				// The id is reused across `/new`; refresh it to the current session's file. The metadata reads
+				// yield, and the removal's listeners run before the registration: an advisor registered under the
+				// id meanwhile stays.
+				const vacated = !existing || registry.unregister(advisorId, existing);
+				const registered =
+					vacated &&
+					registry.registerIfAvailable(
+						{
+							id: advisorId,
+							displayName,
+							kind: "advisor",
+							parentId: owner,
+							session: null,
+							sessionFile,
+							sessionStorage: storage,
+							activity: metadata.activity,
+							createdAt: metadata.createdAt,
+							lastActivity: metadata.lastActivity,
+							history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
+							status: "parked",
+						},
+						null,
+					);
+				if (registered) {
+					owned?.set(advisorId, sessionFile);
+					transcripts.push({
+						id: advisorId,
+						sessionFile,
+						createdAt: metadata.createdAt,
+						lastActivity: metadata.lastActivity,
+					});
+				}
 			} else if (existing) {
 				owned?.set(advisorId, sessionFile);
 				transcripts.push({

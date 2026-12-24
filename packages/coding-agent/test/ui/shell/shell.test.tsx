@@ -309,6 +309,12 @@ describe("Shell", () => {
 			sink: {
 				write: data => term.options.sink!.write(data),
 				flush: () => flush.current?.() ?? Promise.resolve(),
+				// Its writes land at once, so it is idle at once; the hand-back still awaits a held flush.
+				onIdle: callback => {
+					callback();
+					return () => {};
+				},
+				discardQueued: () => {},
 			},
 		};
 		return { driver, flush };

@@ -55,7 +55,16 @@ export async function startProcessDriver(
 		conpty: false,
 		tmux: () => null,
 		...options,
-		sink: { write: data => void output.push(data), flush: () => Promise.resolve() },
+		sink: {
+			write: data => void output.push(data),
+			flush: () => Promise.resolve(),
+			// Writes land at once: nothing is ever queued, so the sink is always idle.
+			onIdle: callback => {
+				callback();
+				return () => {};
+			},
+			discardQueued: () => {},
+		},
 		stdin,
 		stdout: new MemoryStdout(),
 		events: new Emitter(),

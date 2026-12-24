@@ -68,6 +68,7 @@ export interface ShellStartOptions extends Pick<
 	| "reduceMotion"
 	| "clear"
 	| "holdFirstFrame"
+	| "signal"
 > {
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
@@ -248,6 +249,7 @@ export class Shell {
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.clear ? { clear: true } : {}),
 			...(options.holdFirstFrame ? { holdFirstFrame: true } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});
 		// A stop() issued while the host started must not find it installed afterwards: hand it straight back.

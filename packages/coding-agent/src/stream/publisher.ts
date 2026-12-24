@@ -23,6 +23,7 @@ export interface StreamPublisherOptions {
 	redactor: StreamRedactor;
 	onStatus: (status: { viewers: number } | null) => void;
 	onChat?: (message: StreamChatMessage) => void;
+	signal?: AbortSignal;
 }
 
 export interface LazyStreamPublisherOptions extends Omit<StreamPublisherOptions, "redactor"> {
@@ -71,12 +72,17 @@ async function openStreamSocket(options: Omit<StreamPublisherOptions, "redactor"
 		logConnectFailure(error);
 		return null;
 	}
+	if (options.signal?.aborted) return null;
 
 	let conn: IpcConnection;
 	try {
 		conn = await IpcConnection.connect(endpoint, { framing: "lines", timeoutMs: CONNECT_TIMEOUT_MS });
 	} catch (error) {
 		logConnectFailure(error);
+		return null;
+	}
+	if (options.signal?.aborted) {
+		conn.destroy();
 		return null;
 	}
 
@@ -172,6 +178,10 @@ export class StreamPublisher {
 	static async connect(options: StreamPublisherOptions): Promise<StreamPublisher | null> {
 		const opened = await openStreamSocket(options);
 		if (!opened) return null;
+		if (options.signal?.aborted) {
+			opened.conn.destroy();
+			return null;
+		}
 		return StreamPublisher.#create(opened, options, options.redactor);
 	}
 
@@ -179,11 +189,19 @@ export class StreamPublisher {
 	static async connectLazy(options: LazyStreamPublisherOptions): Promise<StreamPublisher | null> {
 		const opened = await openStreamSocket(options);
 		if (!opened) return null;
+		if (options.signal?.aborted) {
+			opened.conn.destroy();
+			return null;
+		}
 		let redactor: StreamRedactor;
 		try {
 			redactor = await options.loadRedactor();
 		} catch (error) {
 			logger.debug("stream: could not initialize row redaction", { error: String(error) });
+			opened.conn.destroy();
+			return null;
+		}
+		if (options.signal?.aborted) {
 			opened.conn.destroy();
 			return null;
 		}

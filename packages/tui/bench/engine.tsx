@@ -156,6 +156,11 @@ async function buildUi(blocks: number) {
 				written += d.length;
 			},
 			flush: async () => {},
+			onIdle: callback => {
+				callback();
+				return () => {};
+			},
+			discardQueued: () => {},
 		},
 		input: () => new FakeInput() as never,
 	});

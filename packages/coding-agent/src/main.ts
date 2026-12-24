@@ -99,6 +99,7 @@ import {
 import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
+import { InteractiveModeStoppedError } from "./modes/interactive-mode-stopped-error";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
@@ -734,6 +735,7 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
+	onInteractiveModeCreated?: (mode: InteractiveMode) => void,
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -753,6 +755,7 @@ async function runInteractiveMode(
 			startupLease?.frame,
 			subagentEventBus,
 		);
+		onInteractiveModeCreated?.(mode);
 		startupLease?.adopt();
 	} catch (error) {
 		startupLease?.dispose();
@@ -801,8 +804,8 @@ async function runInteractiveMode(
 		// terminal is still open keeps running: its user is there. The watchdog
 		// polls on its own thread, so a blocked main thread, or an exit held by a
 		// wedged native task, cannot leave an orphan that keeps running. It is
-		// armed here, once per process: `init` runs again after `stop`, and the
-		// modes that `omp render` and tests build are not the terminal's process.
+		// armed here, once per process: the modes that `omp render` and tests
+		// build are not the terminal's process.
 		const terminalFds = [0, 1, 2].filter(fd => tty.isatty(fd));
 		if (process.platform !== "win32" && process.ppid > 1 && terminalFds.length > 0) {
 			startParentWatchdog(process.ppid, {
@@ -900,6 +903,8 @@ async function runInteractiveMode(
 		} finally {
 			mode.stop();
 		}
+		// A stop during init cancelled this startup: there is no failure to report.
+		if (error instanceof InteractiveModeStoppedError) return;
 		throw error;
 	}
 
@@ -1800,6 +1805,8 @@ export interface RunRootCommandDependencies {
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
 	forceSetupWizard?: boolean;
+	/** Own the mode synchronously after construction, before setup or initialization can suspend. */
+	onInteractiveModeCreated?: (mode: InteractiveMode) => void;
 }
 
 /**
@@ -2751,6 +2758,7 @@ export async function runRootCommand(
 						: undefined,
 					modelFallbackMessage,
 					initialAudios,
+					deps.onInteractiveModeCreated,
 				);
 			} finally {
 				startupLease?.dispose();
