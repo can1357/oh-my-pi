@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Tools, model requests and subagent results now wait until the session file is saved.
-- The first message of a new session is now saved before it is sent, so a crash before the reply no longer loses it.
+- Tools, model requests and subagent results now wait until the session file is saved. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
+- The first message of a new session is now saved before it is sent, so a crash before the reply no longer loses it. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 

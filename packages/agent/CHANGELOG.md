@@ -4,7 +4,7 @@
 
 ### Added
 
-- `Agent.setWaitForSaves()` and the `waitForSaves` loop option hold each model request and tool until the host has saved the transcript.
+- `Agent.setWaitForSaves()` and the `waitForSaves` loop option hold each model request and tool until the host has saved the transcript. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24
 

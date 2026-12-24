@@ -4,8 +4,8 @@
 
 ### Added
 
-- `EventStream.delivered()` resolves once the consumer has handled every event pushed so far.
-- Every Cursor tool handler now receives the request's abort signal in its frame context; before, only `delete` and `readMcpResource` did.
+- `EventStream.delivered()` resolves once the consumer has handled every event pushed so far. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
+- Every Cursor tool handler now receives the request's abort signal in its frame context; before, only `delete` and `readMcpResource` did. ([#24252](https://github.com/can1357/oh-my-pi/pull/24252) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.13] - 2026-12-24
 
