@@ -20,7 +20,11 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
 import { formatModelStringWithRouting } from "../config/model-resolver";
-import { collectOnlineTinyCandidates, expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
+import {
+	collectOnlineTinyCandidates,
+	expandOnlineTinyModelFallbacks,
+	TITLE_MODEL_ROLES,
+} from "../tiny/online-candidates";
 import type { Settings } from "../config/settings";
 import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
@@ -175,13 +179,13 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 	const availableModels = roleCandidatePool("tiny", settings, registry);
 	if (availableModels.length === 0) return [];
 
-	const models = collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, availableModels).map(
+	const models = collectOnlineTinyCandidates(TITLE_MODEL_ROLES, settings, availableModels).map(
 		candidate => candidate.model,
 	);
 	if (offline) {
 		const seen = new Set(models.map(formatModelStringWithRouting));
 		const sameProviderModels = availableModels.filter(model => model.provider === currentModel?.provider);
-		for (const { model } of collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, sameProviderModels)) {
+		for (const { model } of collectOnlineTinyCandidates(TITLE_MODEL_ROLES, settings, sameProviderModels)) {
 			const key = formatModelStringWithRouting(model);
 			if (seen.has(key)) continue;
 			seen.add(key);

@@ -22,7 +22,7 @@ retry:
 
 An explicit empty chain keeps each workload local. Leaving a model-kind chain unset instead uses that role's built-in priority list. The `default` fallback chain does not apply to `speech`, `dictation`, or `judge`.
 
-omp downloads a local model only when you ask for it. Selecting one that is not on disk downloads nothing: omp shows the command that downloads it, once per process, and the feature stays off or uses its usual fallback until then. Downloaded models work offline. `omp setup` also offers the common models with their sizes; none is selected by default.
+omp downloads a local model only when you ask for it. Selecting one that is not on disk downloads nothing: omp shows the command that downloads it, once per process, and the feature stays off or uses its usual fallback until then. Downloaded models work offline. `omp setup` also offers local models with their sizes; none is selected by default. For `dictation` and `tiny` it offers the first local model that the role or its fallbacks use, or the default one when they use none. A `tiny` model that this computer cannot run is not offered.
 
 Inspect the catalog with `omp models --kind tiny`, `omp models --kind tts`, and `omp models --kind stt`. `omp tiny-models list` shows which tiny, word completion (`smollm`), and memory search models are downloaded. Download one with `omp tiny-models download <model-id>`, or every usable tiny model and `smollm` with `omp tiny-models download all`. Run `omp setup speech` to choose, persist, and download the local speech and dictation models selected by their roles.
 

@@ -32,7 +32,12 @@ import {
 	setTheme,
 } from "../ui/theme/service";
 import { createModelBrowserSource } from "./model-browser-source";
-import { downloadSetupLocalModels, listSetupLocalModels } from "./setup-local-models";
+import {
+	downloadSetupLocalModels,
+	listSetupLocalModels,
+	type SetupLocalModel,
+	setupLocalModels,
+} from "./setup-local-models";
 import {
 	cfgColorBlindMode,
 	cfgComposerShape,
@@ -88,6 +93,8 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		colorBlind: cfgColorBlindMode.get(ctx.settings),
 	});
 	const startLook = configuredLook();
+	/** The models last offered: a pick downloads what the user saw, even if its role resolves differently by then. */
+	let localModels: readonly SetupLocalModel[] = [];
 	return {
 		get composerShape() {
 			return cfgComposerShape.get(ctx.settings);
@@ -161,8 +168,11 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			await ctx.session.refreshAfterLogin(provider);
 		},
 		openInBrowser: url => ctx.openInBrowser(url),
-		listLocalModels: () => listSetupLocalModels(ctx.settings),
-		downloadLocalModels: ids => void downloadSetupLocalModels(ctx.settings, ids),
+		listLocalModels: async () => {
+			localModels = setupLocalModels(ctx.settings, ctx.session.modelRegistry);
+			return listSetupLocalModels(localModels);
+		},
+		downloadLocalModels: ids => void downloadSetupLocalModels(localModels, ids),
 	};
 }
 

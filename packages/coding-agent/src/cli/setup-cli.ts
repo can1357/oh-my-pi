@@ -9,7 +9,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { formatKeyHint } from "../ui/keys/hints";
 import { Settings } from "../config/settings";
 import { ModelRegistry } from "../config/model-registry";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
+import { localCandidateIds, resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
@@ -127,17 +127,6 @@ interface SpeechComponent {
 }
 
 type SpeechRole = "speech" | "dictation";
-
-/** The local models of `role`: its attempt order, built-in fallbacks included, then the rest of its own list. */
-function localCandidateIds(role: SpeechRole, settings: Settings, registry: ModelRegistry): string[] {
-	const pool = roleCandidatePool(role, settings, registry);
-	const chain = resolveRoleChain(role, settings, pool).map(candidate => candidate.model);
-	// A list of models resolves to its first usable entry only.
-	const listed = resolveConfiguredModelPatterns(settings.getModelRole(role), settings).map(
-		pattern => resolveModelRoleValue(pattern, pool, { settings }).model,
-	);
-	return [...chain, ...listed].flatMap(model => (model?.provider === "local" ? [model.id] : []));
-}
 
 function resolveLocalSpeechModelId(role: SpeechRole, settings: Settings, registry: ModelRegistry): string {
 	const id = localCandidateIds(role, settings, registry)[0];

@@ -4,6 +4,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	cfgSetupVersion,
@@ -29,6 +30,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/setup";
 import { getSeenDefaultsPath, TempDir } from "@oh-my-pi/pi-utils";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { sttClient } from "@oh-my-pi/pi-coding-agent/stt/asr-client";
+import { getSttModelSpec, type SttModelKey } from "@oh-my-pi/pi-coding-agent/stt/models";
+import { getTinyLocalModelSpec, type TinyLocalModelKey } from "@oh-my-pi/pi-coding-agent/tiny/models";
+import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import type { SceneResult, SetupHost } from "../src/ui/setup/types";
@@ -37,6 +43,7 @@ import { fakeHost } from "./ui/setup/host";
 import { changedDefaultScene } from "../src/ui/setup/scenes/changed-default";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 function fakeContextWithConfiguredModel(): InteractiveModeContext {
@@ -664,6 +671,107 @@ describe("setup wizard local models scene", () => {
 
 	it("downloads exactly the selected models", async () => {
 		expect(await run(["\x1b[B", " ", "\r"])).toEqual({ result: "done", events: ["downloadLocalModels tts"] });
+	});
+});
+
+describe("setup wizard local model offers", () => {
+	const CLOUD = "xai-oauth/grok-voice-transcribe-2.0";
+	let authStorage: AuthStorage;
+
+	beforeEach(() => {
+		authStorage = createInMemoryAuthStorage();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		authStorage.close();
+	});
+
+	/** A setup host whose `role` has `value` and `fallbacks`; an undefined one is left unset. */
+	function hostFor(role: "dictation" | "tiny", value?: string, fallbacks?: string[]): SetupHost {
+		const settings = Settings.isolated({
+			...(value !== undefined && { modelRoles: { [role]: value } }),
+			...(fallbacks && { "retry.fallbackChains": { [role]: fallbacks } }),
+		});
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		return createSetupHost({ settings, session: { modelRegistry } } as unknown as InteractiveModeContext);
+	}
+
+	it.each<{ config: string; value?: string; fallbacks?: string[]; key: SttModelKey }>([
+		{
+			config: "the first model of a list",
+			value: "local/nemotron-streaming-en-0.6b,local/whisper-base",
+			fallbacks: [],
+			key: "nemotron-streaming-en-0.6b",
+		},
+		{
+			config: "the local fallback of a cloud model",
+			value: CLOUD,
+			fallbacks: ["local/whisper-base"],
+			key: "whisper-base",
+		},
+		{
+			config: "the local model after a cloud one in a list",
+			value: `${CLOUD},local/whisper-small`,
+			fallbacks: [],
+			key: "whisper-small",
+		},
+		{ config: "the default without a local model", value: CLOUD, fallbacks: [], key: "fluid-speech-pro" },
+		{ config: "the default without a dictation role", key: "fluid-speech-pro" },
+	])("offers and downloads $config for dictation", async ({ value, fallbacks, key }) => {
+		const download = vi.spyOn(sttClient, "downloadModel").mockResolvedValue({ ok: false });
+		const host = hostFor("dictation", value, fallbacks);
+		const offer = (await host.listLocalModels()).find(({ id }) => id === "stt");
+		const spec = getSttModelSpec(key)!;
+		expect(offer).toMatchObject({ label: spec.label, size: spec.sizeHint });
+		host.downloadLocalModels(["stt"]);
+		expect(download.mock.calls.map(([modelKey]) => modelKey)).toEqual([key]);
+	});
+
+	it.each<{ config: string; value?: string; fallbacks?: string[]; key: TinyLocalModelKey }>([
+		{ config: "the configured model", value: "local/lfm2.5-350m", key: "lfm2.5-350m" },
+		{
+			config: "the local fallback of a cloud model",
+			value: "anthropic/claude-haiku-4-5",
+			fallbacks: ["local/falcon-h1-90m"],
+			key: "falcon-h1-90m",
+		},
+		{ config: "the default without a tiny role", key: "lfm2.5-230m" },
+	])("offers and downloads $config for session titles", async ({ value, fallbacks, key }) => {
+		const download = vi.spyOn(tinyTitleClient, "downloadModel").mockResolvedValue({ ok: false });
+		const host = hostFor("tiny", value, fallbacks);
+		const offer = (await host.listLocalModels()).find(({ id }) => id === "tiny");
+		expect(offer?.label).toBe(getTinyLocalModelSpec(key)!.label);
+		host.downloadLocalModels(["tiny"]);
+		expect(download.mock.calls.map(([modelKey]) => modelKey)).toEqual([key]);
+	});
+
+	it("offers the local title model that only the default fallback chain names", async () => {
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({
+			modelRoles: { tiny: "anthropic/claude-haiku-4-5" },
+			"retry.fallbackChains": { default: ["local/lfm2.5-350m"] },
+		});
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		const host = createSetupHost({ settings, session: { modelRegistry } } as unknown as InteractiveModeContext);
+		const offer = (await host.listLocalModels()).find(({ id }) => id === "tiny");
+		expect(offer?.label).toBe(getTinyLocalModelSpec("lfm2.5-350m")!.label);
+	});
+
+	it("downloads the offered model even when the role changes before the pick", async () => {
+		const download = vi.spyOn(sttClient, "downloadModel").mockResolvedValue({ ok: false });
+		const settings = Settings.isolated({ modelRoles: { dictation: "local/whisper-base" } });
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		const host = createSetupHost({ settings, session: { modelRegistry } } as unknown as InteractiveModeContext);
+		await host.listLocalModels();
+		settings.setModelRole("dictation", "local/whisper-large-v3-turbo");
+		host.downloadLocalModels(["stt"]);
+		expect(download.mock.calls.map(([modelKey]) => modelKey)).toEqual(["whisper-base"]);
+	});
+
+	it("offers no model for session titles when this computer cannot run the configured one", async () => {
+		const offers = await hostFor("tiny", "local/qwen3-1.7b").listLocalModels();
+		expect(offers.map(({ id }) => id)).not.toContain("tiny");
 	});
 });
 
