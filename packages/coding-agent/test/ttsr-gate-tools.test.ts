@@ -45,6 +45,9 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { fakeJudge } from "./helpers/ttsr-judged-rules";
 import { toolSession } from "./helpers/ucodingagen7";
 
+// POSIX mode bits do not deny reads to root and are not enforced on Windows.
+const skipPermissionTests = process.platform === "win32" || process.getuid?.() === 0;
+
 const EXT = ".gated";
 const SECRET = `src/secret/a${EXT}`;
 const OPEN = `src/open/a${EXT}`;
@@ -829,16 +832,27 @@ describe("a gate on the files a language server changes", () => {
 		expect(await textOf("src/free/n.txt")).toBe("target()\n");
 	});
 
-	it.each([false, true])("[gate-154] lists a moved directory only for a rule that can cover lsp: %s", async covers => {
-		// The directory cannot be listed, which a move does not need and the gate does.
+	/** Moves `src/open`, holding a directory that cannot be listed, under a rule on `tool`; what `src` holds then. */
+	const moveLocked = async (tool: string) => {
 		await fs.mkdir(path.join(cwd, "src/open/locked"), { mode: 0 });
-		const [args, responses] = cases.rename;
-		const documentChanges = [move("src/open", "src/moved")];
-		const call = run(args, responses({ documentChanges }), { scope: [covers ? "tool:lsp" : "tool:bash"] });
-		await call.catch(() => {});
-		const open = covers ? "open" : "moved";
-		expect((await fs.readdir(path.join(cwd, "src"))).sort()).toEqual([open, "secret"]);
-		await fs.chmod(path.join(cwd, "src", open, "locked"), 0o755);
+		try {
+			const [args, responses] = cases.rename;
+			const documentChanges = [move("src/open", "src/moved")];
+			await run(args, responses({ documentChanges }), { scope: [`tool:${tool}`] }).catch(() => {});
+			return (await fs.readdir(path.join(cwd, "src"))).sort();
+		} finally {
+			for (const parent of ["open", "moved"]) {
+				await fs.chmod(path.join(cwd, "src", parent, "locked"), 0o755).catch(() => {});
+			}
+		}
+	};
+
+	it("[gate-154] moves a directory that cannot be listed when no gate rule covers lsp", async () => {
+		expect(await moveLocked("bash")).toEqual(["moved", "secret"]);
+	});
+
+	it.skipIf(skipPermissionTests)("[gate-163] moves no directory a gate on lsp cannot list", async () => {
+		expect(await moveLocked("lsp")).toEqual(["open", "secret"]);
 	});
 
 	/** Runs `args` with a signal that aborts once the gate has allowed the files the server changes. */
