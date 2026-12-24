@@ -252,7 +252,7 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
+import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -365,6 +365,7 @@ import {
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
+	cfgAsideHoldLatest,
 	cfgTuiMaxFps,
 	cfgTuiImeSafeCursor,
 	cfgTuiMaxInlineImages,
@@ -2275,6 +2276,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
+		this.#eventBusUnsubscribers.push(
+			cfgAsideHoldLatest.listen(this.settings, hold => {
+				if (!hold) this.#btwController.placeHeldAside();
+			}),
+		);
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
@@ -8247,6 +8253,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.submitFollowUp(question, images);
 	}
 
+	stageBtwAside(message: BtwSpanMessage): BtwAsideStage | undefined {
+		return this.#btwController.stageAside(message);
+	}
+
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
 		return this.#btwController.askWhileWorking(message);
 	}
@@ -8296,8 +8306,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.handleFoldKey();
 	}
 
-	retireHeldAside(): void {
-		this.#btwController.retireHeldAside();
+	foldAnsweredAside(): void {
+		this.#btwController.foldAnsweredAside();
 	}
 
 	async handleBtwBranch(
