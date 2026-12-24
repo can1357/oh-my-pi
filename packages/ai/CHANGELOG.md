@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Codex WebSocket turns staying on SSE for the rest of the session after one WebSocket failure; the WebSocket is retried after `PI_CODEX_WEBSOCKET_FALLBACK_COOLDOWN_MS` (default five minutes) ([#13102](https://github.com/can1357/oh-my-pi/issues/13102), [#20416](https://github.com/can1357/oh-my-pi/pull/20416) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
