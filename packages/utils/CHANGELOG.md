@@ -5,6 +5,7 @@
 ### Added
 
 - Added a `busyTimeoutMs` option to `openSqliteReader`, for readers that must not wait for another connection's lock.
+- Added a `readOnly` option to `openSqliteReader`, for readers that must never write another connection's changes into the database when they close.
 
 ## [19.8.13] - 2026-12-24
 

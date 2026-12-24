@@ -45,11 +45,15 @@ export function composedCatalogDbPath(cacheDbPath: string = getModelDbPath()): s
 	return path.join(dir, `${name}-catalog.db`);
 }
 
-/** Runs `read` without ever waiting for a lock; undefined when there is no readable database. */
+/**
+ * Runs `read` without ever waiting for a lock; undefined when there is no readable database. Read-only,
+ * because closing a read-write handle can write a catalog another process has just stored. Apple's SQLite
+ * needs the WAL sidecars for that and keeps them after a store; without them the catalog is composed again.
+ */
 function readCatalogDb<T>(cacheDbPath: string | undefined, read: (db: Database) => T): T | undefined {
 	if (cacheDbPath === IN_MEMORY) return undefined;
 	try {
-		using db = openSqliteReader(composedCatalogDbPath(cacheDbPath), { busyTimeoutMs: 0 });
+		using db = openSqliteReader(composedCatalogDbPath(cacheDbPath), { busyTimeoutMs: 0, readOnly: true });
 		return read(db);
 	} catch (error) {
 		if (!isEnoent(error)) logger.debug("Could not read the composed catalog", { error: String(error) });

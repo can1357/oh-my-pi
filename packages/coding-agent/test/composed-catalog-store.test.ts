@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -25,6 +26,7 @@ beforeEach(() => {
 	now = Date.now();
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	globalThis.Worker = NativeWorker;
 	await composedCatalogWrites();
 	temp.removeSync();
@@ -105,6 +107,30 @@ await storeComposedCatalog(${JSON.stringify(composedCatalogDbPath(cacheDbPath))}
 	for (const child of children) expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
 	expect(kept()).toBe("age-0");
 	expect(readComposedCatalog("age-0", now, cacheDbPath)).toEqual(new Uint8Array(2_000_000));
+}, 20_000);
+
+it("never writes a catalog to disk from the thread that reads one, even when it closes last", async () => {
+	const dbPath = composedCatalogDbPath(cacheDbPath);
+	await storeComposedCatalog(dbPath, catalog("old", now - 1));
+	const close = Database.prototype.close;
+	/** The database file just before and just after the reader closes it. */
+	const files: Buffer[] = [];
+	// Another process stores its catalog, and is gone again, while the reader still has the database open.
+	vi.spyOn(Database.prototype, "close").mockImplementationOnce(function (this: Database, throwOnError?: boolean) {
+		Bun.spawnSync([
+			process.execPath,
+			"-e",
+			`import { storeComposedCatalog } from ${STORE_MODULE};
+await storeComposedCatalog(${JSON.stringify(dbPath)}, { inputs: "new", createdAt: ${now}, expiresAt: ${now + HOUR}, payload: new Uint8Array(2_000_000) });`,
+		]);
+		files.push(readFileSync(dbPath));
+		close.call(this, throwOnError);
+		files.push(readFileSync(dbPath));
+	});
+	expect(kept()).toBe("old");
+	expect(files).toHaveLength(2);
+	expect(files[1].equals(files[0])).toBe(true);
+	expect(readComposedCatalog("new", now, cacheDbPath)).toEqual(new Uint8Array(2_000_000));
 }, 20_000);
 
 it("goes on without the stored catalog while the OS refuses a worker, and stores the next one", async () => {
