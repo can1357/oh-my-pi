@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+
 ### Fixed
 
 - Muse Glimmer ids (`glimmer*`, `muse-glimmer-*`) now classify as family `muse-glimmer` with the Llama 4 tokenizer; `muse-glimmer-1.5` parses as its own release ([#24203](https://github.com/can1357/oh-my-pi/issues/24203), [#24221](https://github.com/can1357/oh-my-pi/pull/24221) by [@koeria](https://github.com/koeria)).
