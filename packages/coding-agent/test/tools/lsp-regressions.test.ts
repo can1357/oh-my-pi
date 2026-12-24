@@ -849,6 +849,36 @@ describe("lsp regressions", () => {
 		expect(updated[19]).toBe("  let value20 = 20;");
 	});
 
+	it("excludes CRLF line endings from line-only code action ranges", async () => {
+		const targetPath = path.join(cwd, "crlf-lines.ts");
+		const lines = ["const value1 = 1;", "", '  const label = "😀";'];
+		await Bun.write(targetPath, `${lines.join("\r\n")}\r\n`);
+		const late: Diagnostic = {
+			range: { start: { line: 2, character: 2 }, end: { line: 2, character: 8 } },
+			message: "unused label",
+			severity: 1,
+		};
+		const server = quickFixServer(
+			() => "Fix label",
+			() => "var ",
+		);
+		useServers({ "fake-lsp": { ...FAKE_TS, isLinter: true } });
+		const client = await startClient({ isLinter: true });
+		client.diagnostics.set(fileToUri(targetPath), { diagnostics: [late], version: 1 });
+
+		await runLsp({ action: "code_actions", file: targetPath, line: 3 });
+
+		const requests = server.messages("textDocument/codeAction").map(message => message.params as CodeActionParams);
+		expect(requests.length).toBeGreaterThan(0);
+		for (const request of requests) {
+			expect(request.range).toEqual({
+				start: { line: 2, character: 2 },
+				end: { line: 2, character: lines[2].length },
+			});
+			expect(request.context.diagnostics).toEqual([late]);
+		}
+	});
+
 	it("keeps every diagnostic for a code actions request with no line or symbol", async () => {
 		const targetPath = path.join(cwd, "whole-file.ts");
 		const lines = Array.from({ length: 20 }, (_, index) => `const value${index + 1} = ${index + 1};`);

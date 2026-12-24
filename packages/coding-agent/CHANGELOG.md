@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- LSP `code_actions` requests with a line and no symbol now extend the requested range to the end of the line, so language servers return actions anywhere on that line ([#24190](https://github.com/can1357/oh-my-pi/pull/24190) by [@eggpeat](https://github.com/eggpeat)).
+- LSP `code_actions` requests with a line and no symbol now extend the requested range to the end of the line, so language servers return actions anywhere on that line; pass `symbol` for actions tied to a specific position ([#24190](https://github.com/can1357/oh-my-pi/pull/24190) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.14] - 2026-12-24
 
