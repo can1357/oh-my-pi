@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Mermaid flowcharts cutting off subgraph titles wider than the boxes inside.
+- Fixed Mermaid flowcharts cutting off subgraph titles wider than the boxes inside ([#24242](https://github.com/can1357/oh-my-pi/pull/24242) by [@loishi](https://github.com/loishi)).
 
 ## [19.8.13] - 2026-12-24
 
