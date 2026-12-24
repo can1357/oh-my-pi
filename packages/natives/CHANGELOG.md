@@ -10,6 +10,9 @@
 - Fixed the built-in `perl` corrupting existing non-ASCII text when inserting an environment variable’s value into a file ([#24094](https://github.com/can1357/oh-my-pi/pull/24094) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed the built-in `awk` rejecting slashes inside regular expression bracket expressions, such as `/[/]/` ([#24095](https://github.com/can1357/oh-my-pi/pull/24095) by [@alphastorm](https://github.com/alphastorm)).
 - Fixed Computer Use screenshot capture on affected Wayland compositors, including Niri ([#23976](https://github.com/can1357/oh-my-pi/pull/23976) by [@dbydd](https://github.com/dbydd)).
+### Fixed
+
+- Fixed the shell's process-group termination refusing only non-positive pgids: pgid 1 would have broadcast `kill(-1, signal)` to every permitted process. `kill_process_group` now rejects pgid 1 as well ([#24034](https://github.com/can1357/oh-my-pi/issues/24034)).
 
 ## [19.8.12] - 2026-12-23
 
