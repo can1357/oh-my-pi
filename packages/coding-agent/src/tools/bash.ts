@@ -82,6 +82,7 @@ import type { BashInteractiveResult } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { bashInterception } from "./bash-interceptor";
+import { nestedCallOrigin } from "./context";
 import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
@@ -1178,6 +1179,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		},
 	): ShellCommands | undefined {
 		const { recorder, onChange, lifetime, context, toolCallId } = options;
+		const origin = nestedCallOrigin(context, toolCallId);
 		const live = shellCommandsWithO2ctl(
 			this.session,
 			names,
@@ -1185,7 +1187,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				session: this.session,
 				toolCallId,
 				signal: lifetime.signal,
-				context: context && { ...context, parentToolCallId: toolCallId },
+				context: context && { ...context, parentToolCallId: toolCallId, origin },
 				onDispatch: (dispatch, index) => {
 					recorder.finish(dispatch, index);
 					onChange?.();
@@ -1204,7 +1206,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				session: this.session,
 				toolCallId: `${toolCallId}:job`,
 				signal: lifetime.jobSignal,
-				context: backgroundJobToolContext(this.session, context, toolCallId),
+				context: backgroundJobToolContext(this.session, context, toolCallId, origin),
 			}),
 			lifetime.jobSignal,
 		);
@@ -1945,6 +1947,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 	}
 
+	waitsFor(args: unknown) {
+		return (args as Partial<BashToolInput>).pty === true ? everyCall : OBSERVED_BY.exec;
+	}
+
 	async execute(
 		toolCallId: string,
 		input: BashToolInput,
@@ -1995,7 +2001,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
-		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
+		const earlier = earlierCalls(ctx, signal, this.waitsFor({ pty }));
 		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
@@ -2089,7 +2095,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (shellPatch === null) {
 					throw new ToolError("apply_patch is a tool, not a shell command: call it with the patch text.");
 				}
-				const patched = await applyPatch.execute(toolCallId, { input: shellPatch }, signal, undefined, ctx);
+				const patched = await applyPatch.execute(
+					toolCallId,
+					{ input: shellPatch },
+					signal,
+					undefined,
+					ctx && { ...ctx, origin: nestedCallOrigin(ctx, toolCallId) },
+				);
 				return { content: patched.content, isError: patched.isError, details: {} };
 			}
 		}

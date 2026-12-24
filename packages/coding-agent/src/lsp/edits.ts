@@ -1,10 +1,12 @@
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, isEnotdir, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { type ChangedFile, type JudgeFiles, UnknownFilesError } from "../tools/earlier-calls";
+import { formatPathRelativeToCwd, removalDestination, writeDestination } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
-import { ToolError } from "../tools/tool-errors";
+import { ToolError, throwIfAborted } from "../tools/tool-errors";
 import type {
 	CreateFile,
 	CreateFileOptions,
@@ -220,7 +222,7 @@ export async function applyEditsThenRename(
 // Workspace Edit Application
 // =============================================================================
 
-type WorkspaceEditOp =
+export type WorkspaceEditOp =
 	| { kind: "text"; uri: string; edits: TextEdit[] }
 	| { kind: "create"; uri: string; options?: CreateFileOptions }
 	| { kind: "rename"; oldUri: string; newUri: string; options?: RenameFileOptions }
@@ -302,6 +304,171 @@ function planDocumentChanges(documentChanges: NonNullable<WorkspaceEdit["documen
 	return ops;
 }
 
+/** The operations of `edit` in the order {@link applyWorkspaceEdit} runs them. */
+export function workspaceEditOps(edit: WorkspaceEdit): WorkspaceEditOp[] {
+	if (edit.documentChanges) return planDocumentChanges(edit.documentChanges);
+	return Object.entries(edit.changes ?? {}).map(([uri, edits]) => ({ kind: "text", uri, edits }));
+}
+
+/**
+ * Has `judgeFiles` judge every file `ops` change, and rejects when it refuses one or `signal` aborted meanwhile. Every
+ * edit a language server decides on passes here before its first write, whatever applies it, with its operations in the
+ * order they will run. The files are listed at most once, and only when `judgeFiles` asks for them.
+ */
+export async function judgeWorkspaceEdit(
+	ops: readonly WorkspaceEditOp[],
+	judgeFiles: JudgeFiles | undefined,
+	signal?: AbortSignal,
+): Promise<void> {
+	let files: Promise<ChangedFile[]> | undefined;
+	await judgeFiles?.(() => (files ??= changedFiles(ops)));
+	throwIfAborted(signal);
+}
+
+/**
+ * The files `ops` change, create, move or delete, with the text they write to each. A directory they move or delete
+ * counts with every file in it, a moved one at both ends, and so does a directory that a move overwrites. Where a file
+ * moves to also counts with the text written to it before the move.
+ *
+ * All of it is read from the disk before the first operation runs. An edit is refused when its earlier operations can
+ * make that wrong for a later one: when they change a link, when a move takes along what they put there, or when a path
+ * leads nowhere yet. Otherwise no path leads elsewhere later, so a file can be created or moved and then edited.
+ */
+async function changedFiles(ops: readonly WorkspaceEditOp[]): Promise<ChangedFile[]> {
+	const written: ChangedFile[] = [];
+	const moved = new Map<string, ChangedFile>();
+	/** The text written so far, by the file it is in. */
+	const texts = new Map<string, readonly string[]>();
+	/** Where the operations so far put a file or directory. */
+	const placed: string[] = [];
+	const assertKnown = (index: number, file: string, destination: string | undefined) => {
+		if (destination === undefined && index > 0) {
+			throw unreadableEdit(`changes ${file}, and where that leads can depend on the changes before it`);
+		}
+	};
+	for (const [index, op] of ops.entries()) {
+		if (op.kind === "text" || op.kind === "create") {
+			const file = uriToFile(op.uri);
+			const destination = await writeDestination(file);
+			assertKnown(index, file, destination);
+			if (op.kind === "text") {
+				const text = op.edits.map(({ newText }) => newText);
+				written.push({ path: file, text, destination });
+				const key = foldPath(destination ?? file);
+				texts.set(key, [...(texts.get(key) ?? []), ...text]);
+			} else {
+				written.push({ path: file, destination });
+				placed.push(destination ?? file);
+			}
+			continue;
+		}
+		const source = await readTree(uriToFile(op.kind === "delete" ? op.uri : op.oldUri));
+		const dest = op.kind === "rename" ? await readTree(uriToFile(op.newUri)) : undefined;
+		assertKnown(index, source.root, source.entry);
+		if (dest) assertKnown(index, dest.root, dest.entry);
+		const link = source.link ?? dest?.link;
+		if (link !== undefined && index < ops.length - 1) {
+			throw unreadableEdit(`moves, replaces or deletes the link ${link} and then makes more changes`);
+		}
+		addMoved(moved, source, source.names);
+		if (!dest) continue;
+		if (placed.some(entry => pathsOverlap(entry, source.entry ?? source.root))) {
+			throw unreadableEdit(`moves ${source.root} after it created or moved files there`);
+		}
+		addMoved(moved, dest, dest.names);
+		addMoved(moved, dest, source.names, name => texts.get(foldPath(path.join(source.entry ?? source.root, name))));
+		placed.push(dest.entry ?? dest.root);
+	}
+	return [...written, ...moved.values()];
+}
+
+/** The refusal of a server edit that does something, `what`, whose files the disk cannot tell before it runs. */
+function unreadableEdit(what: string): UnknownFilesError {
+	return new UnknownFilesError(
+		`Refused an edit of the language server, and wrote none of it: it ${what}. A \`gate: before\` rule covers \`lsp\`, ` +
+			"and which files such an edit changes cannot be told before it runs. Split the edit: make the move or deletion " +
+			"in a call of its own (a move with `rename_file`), then repeat this call for the rest.",
+	);
+}
+
+/** What a move or deletion of `root` takes along. */
+interface Tree {
+	root: string;
+	/** Where `root` really is, the links of its directory followed; unset when that cannot be told. */
+	entry: string | undefined;
+	/** `""` for `root` itself, and the relative paths of the files and links in it. */
+	names: string[];
+	/** The first link among them. */
+	link?: string;
+}
+
+async function readTree(root: string): Promise<Tree> {
+	const entry = await removalDestination(root);
+	const tree: Tree = { root, entry, names: [""] };
+	const stat = entry === undefined ? undefined : await entryStat(entry);
+	if (entry === undefined || !stat) return tree;
+	if (stat.isSymbolicLink()) tree.link = root;
+	if (!stat.isDirectory()) return tree;
+	for await (const { path: file, isLink } of entriesBelow(entry)) {
+		const name = path.relative(entry, file);
+		tree.names.push(name);
+		if (isLink) tree.link ??= path.join(root, name);
+	}
+	return tree;
+}
+
+/** Adds the files `names` in the directory `root`, really at `entry`, to `moved`, with the text they bring along. */
+function addMoved(
+	moved: Map<string, ChangedFile>,
+	{ root, entry }: Tree,
+	names: readonly string[],
+	textOf?: (name: string) => readonly string[] | undefined,
+): void {
+	for (const name of names) {
+		const file = path.join(root, name);
+		const destination = entry === undefined ? undefined : path.join(entry, name);
+		const key = `${file}\0${destination}`;
+		const text = textOf?.(name) ?? moved.get(key)?.text;
+		moved.set(key, { path: file, ...(text && { text }), moved: true, destination });
+	}
+}
+
+/** `file` without its case and Unicode form, which some filesystems ignore. */
+function foldPath(file: string): string {
+	return file.normalize("NFC").toLowerCase();
+}
+
+/** Whether one path is the other or below it, whatever their case and Unicode form. */
+function pathsOverlap(a: string, b: string): boolean {
+	const [first, second] = [foldPath(a), foldPath(b)];
+	return pathIsWithinLexical(first, second) || pathIsWithinLexical(second, first);
+}
+
+/** What `file` itself is, a link not followed; undefined when it is missing. */
+async function entryStat(file: string): Promise<Stats | undefined> {
+	try {
+		return await fs.lstat(file);
+	} catch (error) {
+		if (isEnoent(error) || isEnotdir(error)) return undefined;
+		throw error;
+	}
+}
+
+/**
+ * Everything in the directory `root` and the directories below it, except those directories. A link is listed and never
+ * entered, as a move or deletion of `root` treats it; a recursive `readdir` would enter it, and fail on a cycle.
+ */
+export async function* entriesBelow(root: string): AsyncGenerator<{ path: string; isFile: boolean; isLink: boolean }> {
+	const directories = [root];
+	for (const directory of directories) {
+		for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+			const entryPath = path.join(directory, entry.name);
+			if (entry.isDirectory()) directories.push(entryPath);
+			else yield { path: entryPath, isFile: entry.isFile(), isLink: entry.isSymbolicLink() };
+		}
+	}
+}
+
 /** One filesystem mutation actually performed by {@link applyWorkspaceEdit}. */
 export type ExecutedWorkspaceChange =
 	| { kind: "edit"; uri: string }
@@ -340,14 +507,13 @@ interface FileContents extends FileSnapshot {
 
 /** Contents of the regular files at or below `root`. Symlinks and what cannot be read go unjournaled. */
 async function snapshotFiles(root: string): Promise<FileContents[]> {
-	let files: string[];
+	const files: string[] = [];
 	try {
 		const stat = await fs.lstat(root);
 		if (stat.isDirectory()) {
-			const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
-			files = entries.filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
-		} else {
-			files = stat.isFile() ? [root] : [];
+			for await (const entry of entriesBelow(root)) if (entry.isFile) files.push(entry.path);
+		} else if (stat.isFile()) {
+			files.push(root);
 		}
 	} catch {
 		return [];

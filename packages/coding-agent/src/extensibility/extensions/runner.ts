@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import type { AcpToolApprovals } from "../../session/acp-tool-approvals";
 import {
 	type AgentMessage,
@@ -9,8 +10,10 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	type EarlierToolCall,
 	isNonBlankContext,
 	joinAdditionalContext,
+	type ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
@@ -43,7 +46,9 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
-import { ApprovalBroker } from "../../tools/approval";
+import { ApprovalBroker, resolveToolTier } from "../../tools/approval";
+import { nestedCallOrigin } from "../../tools/context";
+import { earlierCalls, findsTargets } from "../../tools/earlier-calls";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -55,6 +60,7 @@ import { readonlySkillCopy, type Skill } from "../skills";
 import { startExtensionAgent } from "./agent-run";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
+import { foundFilesJudge, judgesFoundFiles } from "./found-files";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
@@ -167,6 +173,51 @@ export interface ToolCallPreflight {
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
 	cancel?: (toolCallId: string) => void;
 	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
+}
+
+/** A call the approval gate allowed, with the arguments that will run. */
+export interface ToolGuardCall {
+	toolCallId: string;
+	tool: AgentTool;
+	/** The arguments that run, secrets restored; only local checks read them. */
+	args: unknown;
+	/** What a judge may see of `args`, configured secrets masked; `args` when unset. */
+	judgmentArgs?: unknown;
+	/** Masks configured secrets in other text a judge is shown about the call; unset when there are none. */
+	sanitizeText?: (text: string) => string;
+	/**
+	 * Groups calls the model sent before it saw any of their results: the parallel calls of one message, with every
+	 * call they make in turn (an `eval` cell's, the tool commands of a `bash` call).
+	 */
+	batchId?: string;
+	/** The calls this one runs for, outermost first; unset for a call the model sent itself. */
+	callers?: readonly string[];
+	tier: ToolTier;
+	/** The user approved this call in a prompt. */
+	prompted?: boolean;
+	/**
+	 * The name the model called the tool by (`tool.name`, or its custom wire name `apply_patch`); unset for a
+	 * call that is not the model's own (bridged from an eval cell), which may have used either.
+	 */
+	name?: string;
+	/** Waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
+	earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined;
+	/**
+	 * Finds what the gate judges in place of the call's own tool and arguments, or undefined for nothing to judge, or
+	 * the `refusal` of a call the gate cannot judge; it reads the disk, so it is called only when a gate rule can cover
+	 * the tool.
+	 */
+	findJudged?: () => Promise<Pick<ToolGuardCall, "tool" | "args" | "judgmentArgs"> | { refusal: string } | undefined>;
+	/** Told the files the gate judged the call on; the call must then run with them as its `judgedTargets`. */
+	onTargets?: (targets: EditTarget[]) => void;
+}
+
+/**
+ * Screens a call the approval gate allowed. Returns the refusal shown to the model in place of the
+ * result, or undefined to run the call.
+ */
+export interface ToolCallGuard {
+	check(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
@@ -865,6 +916,9 @@ export class ExtensionRunner {
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
+	#toolGuard?: ToolCallGuard;
+	/** Native calls tools delegated to so far. */
+	#delegations = 0;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -875,6 +929,15 @@ export class ExtensionRunner {
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
+	}
+
+	setToolGuard(guard: ToolCallGuard | undefined): void {
+		this.#toolGuard = guard;
+	}
+
+	/** The installed tool guard's refusal for an approved call; undefined when none is installed or it allows the call. */
+	async runToolGuard(call: ToolGuardCall, signal?: AbortSignal): Promise<string | undefined> {
+		return this.#toolGuard?.check(call, signal);
 	}
 
 	async runToolCallPreflightBefore(
@@ -924,9 +987,11 @@ export class ExtensionRunner {
 	 * Run the native built-in of `name` with `params` and return its result — the delegation target
 	 * of a same-tool `ctx.invokeTool`. Calls the unwrapped native `execute` directly with the loop's
 	 * ordinary tool context, so it inherits the caller's already-granted approval (the caller is the
-	 * same tool) rather than re-running the gate. `depth` guards a wrapper that recurses into itself;
-	 * it is per call chain (threaded from the caller), not session-global, so concurrent independent
-	 * delegations do not interfere.
+	 * same tool) rather than re-running the approval gate. A native tool that finds its files on disk or
+	 * while it runs is still judged by the rule gates, on `params`, which the caller's own call need not
+	 * show, and on the files it finds. `depth` guards a wrapper that recurses into itself; it is per call
+	 * chain (threaded from the caller), not session-global, so concurrent independent delegations do not
+	 * interfere.
 	 */
 	async invokeNativeTool<TDetails = unknown>(
 		name: string,
@@ -935,6 +1000,8 @@ export class ExtensionRunner {
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback<TDetails>;
 			depth?: number;
+			/** The caller's tool call id; the native call runs under it with an `:invoke:<depth>` suffix. */
+			callerId?: string;
 			/**
 			 * The caller tool's own context. Reused for the native call so metadata the native tool
 			 * reads — `toolCall` (write/edit LSP batch flushing) and provider metadata /
@@ -950,13 +1017,44 @@ export class ExtensionRunner {
 		if (depth >= 8) {
 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
 		}
-		const toolCallId = `invoke-${name}-${Date.now().toString(36)}-${depth}`;
+		// Numbered, since one caller can delegate more than once.
+		const toolCallId = `${options?.callerId ?? `invoke-${name}`}:invoke:${depth}:${++this.#delegations}`;
+		let context = options?.callerContext ?? resolved.makeContext();
+		if (options?.callerId !== undefined) {
+			context = { ...context, origin: nestedCallOrigin(context, options.callerId) };
+		}
+		const findsFiles = judgesFoundFiles(resolved.tool);
+		if (findsFiles || findsTargets(resolved.tool)) {
+			const { origin, toolCall, toolSecrets: secrets, toolGuard } = context;
+			const check = (guarded: ToolGuardCall) =>
+				toolGuard ? toolGuard.check(guarded, options?.signal) : this.runToolGuard(guarded, options?.signal);
+			const call: ToolGuardCall = {
+				toolCallId,
+				tool: resolved.tool,
+				args: params,
+				judgmentArgs: secrets?.sanitizeArguments(params, name),
+				sanitizeText: secrets?.sanitizeText,
+				batchId: origin?.batchId ?? toolCall?.batchId,
+				// When this call is refused, the caller passing the gates ended no row of refusals.
+				callers: origin?.callers,
+				tier: resolveToolTier(resolved.tool, params, context),
+				// Approval and the harm guard decided on the caller's call; only rule gates judge again.
+				prompted: true,
+				earlier: matches => earlierCalls(context, options?.signal, matches),
+				onTargets: judgedTargets => {
+					context = { ...context, judgedTargets };
+				},
+			};
+			const refusal = await check(call);
+			if (refusal !== undefined) throw new Error(refusal);
+			if (findsFiles) context = { ...context, judgeFiles: foundFilesJudge(call, context, this.cwd, check) };
+		}
 		return (await resolved.tool.execute(
 			toolCallId,
 			params as never,
 			options?.signal,
 			options?.onUpdate as never,
-			options?.callerContext ?? resolved.makeContext(),
+			context,
 		)) as AgentToolResult<TDetails>;
 	}
 
@@ -2166,6 +2264,8 @@ export class ExtensionRunner {
 			toolName: string;
 			extensionPath?: string;
 			depth?: number;
+			/** The tool call id `ctx.invokeTool` delegates for. */
+			toolCallId?: string;
 			context?: AgentToolContext;
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback;
@@ -2292,6 +2392,7 @@ export class ExtensionRunner {
 				ui: delegation.context.ui,
 				hasUI: delegation.context.hasUI,
 				toolCall: delegation.context.toolCall,
+				origin: delegation.context.origin,
 			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
@@ -2302,6 +2403,7 @@ export class ExtensionRunner {
 								signal: options?.signal ?? delegation.signal,
 								onUpdate: options?.onUpdate ?? delegation.onUpdate,
 								depth: (delegation.depth ?? 0) + 1,
+								callerId: delegation.toolCallId,
 								callerContext: delegation.context,
 							})
 					: undefined,

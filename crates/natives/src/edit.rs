@@ -44,8 +44,11 @@ use omp_edit::{
 	EditError, EditMode, EditResult, Location, PathPolicy, Resolved, Session, UrlAnswer,
 	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
-	path_policy::{RecoveryGlob, canonical_key},
-	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
+	path_policy::{PathRoots, RecoveryGlob, canonical_key},
+	session::{
+		self, ApplyRequest, EditWriter, PreviewBatch, SessionConfig, TargetFile, WriteRequest,
+		WriteResponse,
+	},
 	store,
 	stream_json::snapshot_from_text,
 	text::normalize_to_lf,
@@ -132,6 +135,8 @@ pub struct EditUrlResolution {
 	pub error:         Option<String>,
 	/// Writable while plan mode is active (sandbox-scoped scheme).
 	pub plan_writable: bool,
+	/// `path` is a local copy of a remote file, which the host writes instead.
+	pub mirror:        Option<bool>,
 }
 
 /// One file's streamed diff preview.
@@ -211,6 +216,10 @@ pub struct EditWriteResponse {
 pub struct EditApplyRequest {
 	pub lsp_batch_id: Option<String>,
 	pub lsp_flush:    bool,
+	/// The answer of [`EditSession::targets`] for the same arguments: the edit
+	/// then writes only to those files, and fails when they no longer hold,
+	/// instead of searching for missing paths itself.
+	pub targets:      Option<Vec<EditTarget>>,
 }
 
 /// One file's apply outcome.
@@ -548,6 +557,9 @@ async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlAnswer {
 		Err(err) => Err(err),
 	};
 	match answer {
+		Ok(EditUrlResolution { path: Some(path), error: None, mirror: Some(true), .. }) => {
+			UrlAnswer::Mirror(PathBuf::from(path))
+		},
 		Ok(answer) => UrlAnswer::from_host(
 			url,
 			answer.path.map(PathBuf::from),
@@ -639,6 +651,59 @@ async fn resolve_misses(
 	progressed
 }
 
+/// A path an edit names and the file it edits for it.
+#[napi(object)]
+pub struct EditTarget {
+	/// The path as the arguments spell it.
+	pub path:      String,
+	/// The file, relative to the working directory when it is recovered below
+	/// it or backs an internal URL from there. Undefined for a missing path with
+	/// no single file to recover it to.
+	pub file:      Option<String>,
+	/// Absolute path of `file`.
+	pub location:  Option<String>,
+	/// The entry the edit changes, when it was looked up: where `location` led,
+	/// symlinks followed, or for a deleted or moved file the entry removed,
+	/// which may be a link itself.
+	pub canonical: Option<String>,
+	/// Where `location` led then, every symlink followed.
+	pub followed:  Option<String>,
+}
+
+impl From<session::EditTarget> for EditTarget {
+	fn from(target: session::EditTarget) -> Self {
+		let text = |Location::Disk(path): Location| path.to_string_lossy().into_owned();
+		let mut result = Self {
+			path:      target.authored,
+			file:      None,
+			location:  None,
+			canonical: None,
+			followed:  None,
+		};
+		if let Some(TargetFile { resolved, canonical, followed }) = target.file {
+			result.file = Some(resolved.display);
+			result.location = Some(text(resolved.location));
+			result.canonical = Some(text(canonical));
+			result.followed = Some(text(followed));
+		}
+		result
+	}
+}
+
+impl From<EditTarget> for session::EditTarget {
+	fn from(target: EditTarget) -> Self {
+		let destinations = target.canonical.zip(target.followed);
+		let file = target.file.zip(target.location).zip(destinations).map(
+			|((display, location), (canonical, followed))| TargetFile {
+				resolved:  Resolved { display, location: PathBuf::from(location).into() },
+				canonical: PathBuf::from(canonical).into(),
+				followed:  PathBuf::from(followed).into(),
+			},
+		);
+		Self { authored: target.path, file }
+	}
+}
+
 /// One edit tool call's streaming session.
 #[napi]
 pub struct EditSession {
@@ -717,6 +782,9 @@ impl EditSession {
 		let mut session = shared.session.lock().await;
 		shared.drain_into(&mut session);
 		let writer = TsfnWriter { tsfn: writer };
+		if let Some(targets) = request.targets {
+			session.settle_targets(targets.into_iter().map(Into::into).collect());
+		}
 		let request =
 			ApplyRequest { lsp_batch_id: request.lsp_batch_id, lsp_flush: request.lsp_flush };
 		// Apply never reuses preview-time answers (resolved before approval,
@@ -792,6 +860,38 @@ impl EditSession {
 				is_error:   true,
 			},
 		})
+	}
+
+	/// The file the edit would write for each path its arguments name, move
+	/// destinations included, found the way `apply` finds it. Searches the
+	/// working directory only for paths that are missing, and changes nothing.
+	/// An internal URL is resolved to the local file behind it, and left out
+	/// when it is refused or edits a remote file. Pass the answer to `apply` to
+	/// keep the edit to these files.
+	#[napi]
+	pub async fn targets(&self) -> Vec<EditTarget> {
+		let shared = Arc::clone(&self.shared);
+		let mut session = shared.session.lock().await;
+		shared.drain_into(&mut session);
+		let resolver = shared.resolver();
+		let mut resolved = HashSet::new();
+		// Every pass follows newly answered URLs or paths, and an answered one
+		// never misses again.
+		loop {
+			let targets = session.targets();
+			if let Some(resolver) = &resolver
+				&& resolve_misses(&mut session, resolver, &mut resolved).await
+			{
+				continue;
+			}
+			let missing = session.take_recovery_misses();
+			if missing.is_empty() {
+				return targets.into_iter().map(Into::into).collect();
+			}
+			for (authored, answer) in recover_all(&shared.cwd, missing).await {
+				session.provide_recovery(authored, answer);
+			}
+		}
 	}
 
 	/// Stop the preview pump and release buffers.
@@ -918,6 +1018,13 @@ pub struct EditMatcherEntry {
 	pub digest: String,
 }
 
+/// `(path, section)`: the payload text about one file, patch grammar kept.
+#[napi(object)]
+pub struct EditMatcherSection {
+	pub path: String,
+	pub text: String,
+}
+
 /// A destructive file operation a payload declares.
 #[napi(object)]
 pub struct EditFileOpIntent {
@@ -927,26 +1034,51 @@ pub struct EditFileOpIntent {
 	pub to:   Option<String>,
 }
 
-/// Static projection of a payload: target paths, per-file digests, and
-/// delete/move intents.
+/// Static projection of a payload: target paths, per-file digests, delete/move
+/// intents, and each file's section of the payload.
 #[napi(object)]
 pub struct EditInspection {
 	pub paths:    Vec<String>,
 	pub entries:  Vec<EditMatcherEntry>,
 	pub file_ops: Vec<EditFileOpIntent>,
+	pub sections: Vec<EditMatcherSection>,
+	/// Paths the call also writes text to that its payload does not hold.
+	pub unseen:   Vec<String>,
 }
 
-/// Inspect `argsJson` (the JSON-serialized, possibly partial tool args)
-/// without touching the filesystem.
+/// The directories an inspected payload's paths resolve against.
+#[napi(object)]
+pub struct EditInspectRoots {
+	pub cwd:      String,
+	pub home_dir: String,
+}
+
+/// Inspect `argsJson` (the JSON-serialized, possibly partial tool args).
+///
+/// With `roots`, paths resolve the way an edit session resolves them, so a move
+/// destination also gets what the payload writes to its source under another
+/// spelling; that looks up the paths of a payload that moves files on disk.
+/// Without `roots` nothing touches the filesystem.
 #[napi]
-pub fn edit_inspect(mode: String, args_json: String) -> Result<EditInspection> {
+pub fn edit_inspect(
+	mode: String,
+	args_json: String,
+	roots: Option<EditInspectRoots>,
+) -> Result<EditInspection> {
 	let mode = parse_mode(&mode)?;
 	let snapshot = snapshot_from_text(&args_json, false, true);
 	let engine = omp_edit::modes::engine_for(mode, true, 0.95, false, 0);
-	let inspection = engine.inspect(&snapshot);
+	let inspection = match &roots {
+		Some(roots) => engine.inspect_in(&snapshot, PathRoots {
+			cwd:      Path::new(&roots.cwd),
+			home_dir: Path::new(&roots.home_dir),
+		}),
+		None => engine.inspect(&snapshot),
+	};
+	let unseen = inspection.unseen;
 	Ok(EditInspection {
-		paths:    inspection.paths,
-		entries:  inspection
+		paths: inspection.paths,
+		entries: inspection
 			.entries
 			.into_iter()
 			.map(|(path, digest)| EditMatcherEntry { path, digest })
@@ -963,6 +1095,12 @@ pub fn edit_inspect(mode: String, args_json: String) -> Result<EditInspection> {
 				},
 			})
 			.collect(),
+		sections: inspection
+			.sections
+			.into_iter()
+			.map(|(path, text)| EditMatcherSection { path, text })
+			.collect(),
+		unseen,
 	})
 }
 

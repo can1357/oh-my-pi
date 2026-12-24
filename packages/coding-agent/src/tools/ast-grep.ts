@@ -22,6 +22,7 @@ import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
+import { openedPaths } from "./opened-paths";
 import {
 	expandDelimitedPathEntries,
 	parseSearchPath,
@@ -126,6 +127,11 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
 		);
+	/** The paths the search can look at, as {@link openedPaths} names them. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		return openedPaths(toPathList((args as { path?: string } | null | undefined)?.path), this.session);
+	}
+	readonly waitsFor = () => OBSERVED_BY.read;
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as { pat?: unknown; path?: string } | null | undefined;
 		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat });
@@ -181,7 +187,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstGrepToolDetails>> {
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const pattern = params.pat.trim();

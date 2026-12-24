@@ -27,6 +27,7 @@ import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { ovnfsCommand } from "../task/settings";
 import type { ToolSession } from "../tools";
+import type { ToolCallOrigin } from "../tools/context";
 import { owningSessionId } from "../tools/session-id";
 import { sessionShellSpeech } from "../tts/shell-speech";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -43,6 +44,8 @@ export interface EvalShellBridgeOptions {
 	signal?: AbortSignal;
 	/** Enclosing eval call, for the tool commands the command runs. */
 	parentToolCallId?: string;
+	/** Where the calls the cell makes come from. */
+	origin?: ToolCallOrigin;
 	emitStatus?: (event: JsStatusEvent) => void;
 	/** Each file the command changed, for the eval card; the session's journal records it either way. */
 	onFileChange?: (change: FileChange) => void;
@@ -99,7 +102,11 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			session,
 			toolCallId,
 			signal,
-			context: toolContext && { ...toolContext, parentToolCallId: options.parentToolCallId },
+			context: toolContext && {
+				...toolContext,
+				parentToolCallId: options.parentToolCallId,
+				origin: options.origin,
+			},
 			onDispatch: dispatch => {
 				options.emitStatus?.({
 					op: dispatch.tool,
@@ -119,7 +126,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			session,
 			toolCallId: `${toolCallId}:job`,
 			signal,
-			context: backgroundJobToolContext(session, toolContext, options.parentToolCallId),
+			context: backgroundJobToolContext(session, toolContext, options.parentToolCallId, options.origin),
 		}),
 		signal,
 	);

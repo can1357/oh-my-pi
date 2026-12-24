@@ -9,6 +9,33 @@ import type { Rule } from "../capability/rule";
 export interface TtsrToolScope {
 	toolName?: string;
 	pathGlob?: Bun.Glob;
+	/** The text of `pathGlob`. */
+	pathPattern?: string;
+}
+
+/**
+ * Names of a call's file that are not known yet: all start with `prefix` and have the last segment `end`, when that is
+ * known. `load` answers undefined when it cannot find them.
+ */
+export interface NameLookup {
+	prefix: string;
+	end?: string;
+	load(): Promise<string[] | undefined>;
+}
+
+/** Whether the glob `pattern` could match a name one of `lookups` may find. One without `/` also matches base names. */
+export function mayMatchNames(pattern: string, lookups: readonly NameLookup[]): boolean {
+	const glob = pattern.trim();
+	const literal = /^[^*?[\]{}!\\]*/.exec(glob)?.[0] ?? "";
+	const slash = glob.lastIndexOf("/");
+	const tail = glob.slice(slash + 1);
+	// Within braces that `/` ends no segment (`{a/b,c}`), and a negated or escaped glob is not read here.
+	const whole = !/^!|\\/.test(glob) && tail.split("{").length === tail.split("}").length;
+	const last = whole ? new Bun.Glob(tail) : undefined;
+	return lookups.some(({ prefix, end }) => {
+		if (end !== undefined && last?.match(end) === false) return false;
+		return slash === -1 || literal.startsWith(prefix) || prefix.startsWith(literal);
+	});
 }
 
 /** Normalizes Windows separators so rule globs match on every platform. */
@@ -59,5 +86,5 @@ export function parseToolScopeToken(token: string): TtsrToolScope | undefined {
 	const hasToolPrefix = groups?.prefix !== undefined;
 	const toolName = (groups?.tool ?? (hasToolPrefix ? undefined : groups?.bare))?.trim().toLowerCase();
 	const pathPattern = groups?.path?.trim();
-	return pathPattern ? { toolName, pathGlob: new Bun.Glob(pathPattern) } : { toolName };
+	return pathPattern ? { toolName, pathGlob: new Bun.Glob(pathPattern), pathPattern } : { toolName };
 }

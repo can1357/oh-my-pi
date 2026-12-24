@@ -468,6 +468,7 @@ describe("ChainJudge", () => {
 		const onRejection = vi.fn();
 		onJudgeRejection(registry, onRejection);
 		expect(hasNativeJudge(settings, registry)).toBe(true);
+		expect(judge({ sessionModel: ONLINE }).hasCandidate()).toBe(true);
 
 		await expect(judge({ sessionModel: ONLINE, onUsage }).judge(LEVEL_REQUEST)).rejects.toThrow("402");
 		// Billing does not recover on a timer: hours later the route is still skipped, and judge-gated tools stay off.
@@ -476,6 +477,7 @@ describe("ChainJudge", () => {
 
 		expect(onRejection).toHaveBeenCalledTimes(1);
 		expect(hasNativeJudge(settings, registry)).toBe(false);
+		expect(judge({ sessionModel: ONLINE }).hasCandidate()).toBe(false);
 		expect(nativeJudgeRejection(settings, registry)).toBe("typesafe/jev-preview rejected the account (402)");
 		const findSession = {
 			cwd: process.cwd(),

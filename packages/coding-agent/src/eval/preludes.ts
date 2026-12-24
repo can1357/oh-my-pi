@@ -25,7 +25,7 @@ export interface EvalPreludeContext {
 	 * no budget of its own takes this one. 0 when the cell has no timeout; absent when the call comes from no cell.
 	 */
 	cellTimeoutMs?: number;
-	/** Ordinary agent tool context used for settings, UI, and provider metadata. */
+	/** Ordinary agent tool context used for settings, UI, provider metadata, and the origin of the cell's calls. */
 	context?: AgentToolContext;
 	/** Progress receiver shared with the active eval call. */
 	onUpdate?: AgentToolUpdateCallback<unknown>;

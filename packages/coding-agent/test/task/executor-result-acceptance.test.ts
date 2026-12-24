@@ -727,6 +727,7 @@ describe("runSubprocess result acceptance", () => {
 		// The parent's message reaches the idle child through the real bus and bridge, as a live send would.
 		let finish: ((error?: unknown) => void | Promise<void>) | undefined;
 		const bridge = new IrcBridge({
+			sessionManager: { appendCustomEntry: () => "entry" },
 			isDisposed: () => false,
 			isStreaming: () => false,
 			planModeEnabled: () => false,

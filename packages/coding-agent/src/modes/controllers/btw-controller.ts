@@ -31,6 +31,7 @@ import {
 	runBtwTurn,
 } from "../../session/btw-turn";
 import { BTW_INJECT_MESSAGE_TYPE } from "../../session/messages";
+import type { BtwInjectDetails } from "../../session/transcript/messages";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { actionKey } from "../../ui/keys/hints";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
@@ -1239,6 +1240,8 @@ export class BtwController {
 		record: BtwHistoryRecord,
 		key: string,
 		text: string,
+		/** See {@link BtwInjectDetails.request}. */
+		request: string,
 		options?: {
 			readonly images?: ImageContent[];
 			readonly span?: BtwSpan;
@@ -1286,15 +1289,21 @@ export class BtwController {
 				setDelivery("failed");
 			},
 			undefined,
-			span && turnIndex !== undefined
-				? { images: options?.images, span, turnIndex, onQueued: message => (queuedMessage = message) }
-				: undefined,
+			{
+				request,
+				images: options?.images,
+				card:
+					span && turnIndex !== undefined
+						? { span, turnIndex, onQueued: message => (queuedMessage = message) }
+						: undefined,
+			},
 		);
 	}
 
 	/** Steers main with the block a span turn holds, as soon as it closes; a failed send stays ready for retry. */
 	#steerHeld(request: BtwRequest, key: string, text: string): Promise<void> {
-		return this.#deliverInject(request.record, key, text, {
+		// The user sent the question, not the block the side model wrote for it.
+		return this.#deliverInject(request.record, key, text, request.question, {
 			images: request.images,
 			span: request.span,
 			turnIndex: request.spanTurnIndex,
@@ -1322,6 +1331,7 @@ export class BtwController {
 		await this.#deliverInject(
 			record,
 			getBtwTurnKey(record),
+			text,
 			text,
 			spanReq?.span ? { images: spanReq.images, span: spanReq.span, turnIndex: spanReq.spanTurnIndex } : undefined,
 		);
@@ -1353,8 +1363,9 @@ export class BtwController {
 		const key = getBtwTurnKey(record);
 		this.#steers.set(key, "sending");
 		this.#bumpCard(record.id);
+		const text = renderBtwSteerPrompt(conversation);
 		await this.#sendToMain(
-			renderBtwSteerPrompt(conversation),
+			text,
 			`steer:${key}`,
 			(sent, reason) => {
 				if (sent) this.#steers.set(key, "sent");
@@ -1365,6 +1376,8 @@ export class BtwController {
 				else this.#hint("/btw conversation not sent");
 			},
 			() => this.#steers.delete(key),
+			undefined,
+			{ request: text },
 		);
 	}
 
@@ -1386,12 +1399,16 @@ export class BtwController {
 		/**
 		 * A `btw → main` request's images (its question's), and the aside card already showing it: while that card
 		 * is on screen, main's transcript draws no `btw → main` block for it (one after a rebuild drops the card).
+		 * `request` is what the user asked for in it ({@link BtwInjectDetails.request}).
 		 */
 		inject?: {
+			readonly request: string;
 			readonly images?: ImageContent[];
-			readonly span: BtwSpan;
-			readonly turnIndex: number;
-			readonly onQueued?: (message: AgentMessage) => void;
+			readonly card?: {
+				readonly span: BtwSpan;
+				readonly turnIndex: number;
+				readonly onQueued: (message: AgentMessage) => void;
+			};
 		},
 	): Promise<void> {
 		const session = this.ctx.session;
@@ -1436,9 +1453,9 @@ export class BtwController {
 			onPromptQueued: (messages: readonly AgentMessage[]) => {
 				queued = true;
 				const message = messages.at(-1);
-				if (!inject || !message) return;
-				const { span, turnIndex, onQueued } = inject;
-				onQueued?.(message);
+				if (!inject?.card || !message) return;
+				const { span, turnIndex, onQueued } = inject.card;
+				onQueued(message);
 				const prev = span.metaByTurn.get(turnIndex) ?? { autoSteer: true };
 				span.metaByTurn.set(turnIndex, { ...prev, injected: message });
 				this.#watchAsideDelivery(span, turnIndex, message);
@@ -1460,11 +1477,12 @@ export class BtwController {
 				});
 			} else {
 				const images = inject?.images;
-				await session.promptCustomMessage(
+				await session.promptCustomMessage<BtwInjectDetails>(
 					{
 						customType: BTW_INJECT_MESSAGE_TYPE,
 						content: images?.length ? [{ type: "text", text }, ...images] : text,
 						display: true,
+						details: inject && { request: inject.request },
 						attribution: "user",
 					},
 					{ ...delivery, queueChipText: text },

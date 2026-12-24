@@ -317,6 +317,13 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		return procReferenceDoc.trim();
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		const named = target(url);
+		if (named.action === "stdin") return [`proc://${named.id}`];
+		const stream = named.action === "streams" && named.stream !== undefined ? `/${named.stream}` : "";
+		return [`proc://${named.id}/${named.action}${stream}`];
+	}
+
 	/**
 	 * A project service's output log. Jobs and running agents have no log file,
 	 * so their URLs (and the listing) locate to null without contacting the daemon;

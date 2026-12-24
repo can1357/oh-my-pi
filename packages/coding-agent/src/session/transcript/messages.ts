@@ -33,6 +33,15 @@ export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
  */
 export const BTW_INJECT_MESSAGE_TYPE = "btw-inject";
 
+/** Details of a {@link BTW_INJECT_MESSAGE_TYPE} message. */
+export interface BtwInjectDetails {
+	/**
+	 * What the user asked for: the message's text when the user sent it, or only the words the user typed when an
+	 * aside steered main with a draft nobody confirmed.
+	 */
+	request: string;
+}
+
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";

@@ -13,6 +13,7 @@ import {
 	resolveApprovalFromContext,
 } from "../approval";
 import { listenWorkerErrors } from "../../subprocess/worker-client";
+import type { ToolCallOrigin } from "../context";
 import type { ToolSession } from "../index";
 import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
 import {
@@ -109,7 +110,7 @@ const DEFAULT_TIMEOUTS: ComputerSupervisorTimeouts = { startMs: START_TIMEOUT_MS
 export type ComputerSessionToolCaller = (
 	name: string,
 	args: unknown,
-	options: { session: ToolSession; signal?: AbortSignal; emitStatus?: () => void },
+	options: { session: ToolSession; origin?: ToolCallOrigin; signal?: AbortSignal; emitStatus?: () => void },
 ) => Promise<unknown>;
 
 /** Native physical-Escape stop counts, read on the host so they outlive the worker that observed them. */
@@ -445,6 +446,7 @@ export class ComputerSupervisor implements ComputerController {
 				void this.#serve(message.id, pending, controller =>
 					this.#callSessionTool(message.name, message.args, {
 						session: this.#session,
+						origin: pending.context?.origin,
 						signal: controller.signal,
 						emitStatus: () => {},
 					}),

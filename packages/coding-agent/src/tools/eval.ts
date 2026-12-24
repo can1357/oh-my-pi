@@ -1,8 +1,15 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	EarlierToolCall,
+} from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { nestedCallOrigin, type ToolCallOrigin } from "./context";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
@@ -164,6 +171,8 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 /** The single cell an eval call runs, resolved against its backend. */
 interface ResolvedEvalCell extends PreparedEvalSource {
 	toolCallId: string;
+	/** Where the calls the cell makes come from. */
+	origin: ToolCallOrigin;
 	title?: string;
 	displayCode: string;
 	/** The cell selects an environment (`%environment` etc.), committed only after success. */
@@ -341,6 +350,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		this.#proxyExecutor = options?.proxyExecutor;
 	}
 
+	readonly waitsFor = () => (call: EarlierToolCall) => call.name === "eval" || OBSERVED_BY.exec(call);
+
 	async execute(
 		toolCallId: string,
 		params: typeof evalSchema.infer,
@@ -350,7 +361,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
 		// kernel runs one foreground cell at a time in the order the model wrote them.
-		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		const earlier = earlierCalls(ctx, signal, this.waitsFor());
 		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		// A program parses the result: Spotlight's markers and cut lines would corrupt it.
@@ -412,6 +423,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const sessionAbortController = new AbortController();
 		const cell: ResolvedEvalCell = {
 			toolCallId,
+			origin: nestedCallOrigin(ctx, toolCallId),
 			title: params.title,
 			...source,
 			displayCode: params.code,
@@ -662,6 +674,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					cwd: session.cwd,
 					sessionId: session.getEvalSessionId?.() ?? defaultEvalSessionId(session),
 					parentToolCallId: cell.toolCallId,
+					origin: cell.origin,
 					sessionFile: session.getSessionFile?.() ?? undefined,
 					kernelOwnerId: session.getEvalKernelOwnerId?.() ?? undefined,
 					signal: AbortSignal.any(signals),

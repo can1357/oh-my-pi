@@ -406,11 +406,13 @@ async function isJsonQueryFile(filePath: string): Promise<boolean> {
 	const stat = await Bun.file(filePath).stat();
 	if (!stat.isFile()) return false;
 	// JSON names always admit; other names must open like JSON, so media keeps its vision-question route.
-	const jsonName = JSON_FILE_PATTERN.test(filePath);
-	return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
-		if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
-		return jsonName || opensLikeJson(header);
-	});
+	return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => isJsonQueryHeader(filePath, header));
+}
+
+/** Whether a file named `name` and opening with `header` takes a JSON selector, rather than a vision question. */
+export function isJsonQueryHeader(name: string, header: Uint8Array): boolean {
+	if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
+	return JSON_FILE_PATTERN.test(name) || opensLikeJson(header);
 }
 
 /** Whether text read from `name` (a path or URL) takes a JSON selector: a JSON name, or content opening like JSON. */

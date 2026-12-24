@@ -40,6 +40,10 @@ export class AttachmentProtocolHandler implements ProtocolHandler {
 		};
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		return [attachmentUri(url)];
+	}
+
 	async locate(url: InternalUrl, context?: ResolveContext): Promise<string | null> {
 		const uri = attachmentUri(url);
 		const attachments = context?.session?.getImageAttachments?.() ?? [];

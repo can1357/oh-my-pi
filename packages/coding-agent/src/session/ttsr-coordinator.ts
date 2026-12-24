@@ -14,24 +14,36 @@ import {
 	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge, ToolCall } from "@oh-my-pi/pi-ai";
-import { logger, prompt, relativePathWithinRoot, withTimeout } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, relativePathWithinRoot, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "../capability/rule";
 import type { Settings } from "../config/settings";
+import { InternalUrlRouter } from "../internal-urls";
+import type { ResolveContext } from "../internal-urls/types";
+import type { ToolGuardCall } from "../extensibility/extensions/runner";
 import {
+	type GateCandidate,
+	JUDGED_RULE_THRESHOLD,
+	judgeRuleProbabilities,
 	judgeRules,
+	type RuleProbabilities,
 	type TtsrCheckOptions,
 	type TtsrManager,
 	type TtsrMatchContext,
 	type TtsrOutput,
 } from "../export/ttsr";
+import type { NameLookup } from "../export/ttsr-scope";
+import { gateTimeoutMs } from "../export/ttsr-settings";
+import ttsrGateRefusedTemplate from "../prompts/system/ttsr-gate-refused.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrProseNoticeTemplate from "../prompts/system/ttsr-prose-notice.md" with { type: "text" };
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
+import { fileOrder, findsTargets, type FoundTarget, waitsForCalls } from "../tools/earlier-calls";
+import type { GateVerdict } from "../tools/tool-guard";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { SessionManager } from "./session-manager";
-import { TtsrToolInspector } from "./ttsr-outputs";
+import { type GateOutput, TtsrToolInspector } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
 	| "aborted"
@@ -75,6 +87,20 @@ interface TtsrContinueOptions {
 	onError?: () => void;
 }
 
+/** What the gate rules made of one output of a call: the first rule that refuses it, if any. */
+interface OutputVerdict {
+	output: TtsrOutput;
+	rule?: Rule;
+	unjudged?: boolean;
+	truncated?: boolean;
+}
+
+/** What a gate judges of one call: its tool, arguments and id, the name the model called it by, and its batch's earlier calls. */
+export type GatedCall = Pick<
+	ToolGuardCall,
+	"toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText" | "findJudged" | "onTargets"
+>;
+
 /** Capabilities the TTSR coordinator borrows from its owning session. */
 export interface TtsrCoordinatorHost {
 	agent: Agent;
@@ -87,6 +113,8 @@ export interface TtsrCoordinatorHost {
 	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
+	/** What the names of the files behind internal URLs depend on: the session's skills, agents and settings. */
+	urlContext?(): ResolveContext;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
 	/** Delivers a judged-rule warning without interrupting the run. */
@@ -128,6 +156,19 @@ export class TtsrCoordinator {
 		this.#inspector = new TtsrToolInspector(
 			() => host.agent.state.tools,
 			() => host.sessionManager.getCwd(),
+			// Gates and interrupt rules still see the call, but only its serialized arguments: a
+			// file-globbed rule may now miss it, so say so where the user looks, not only in the log.
+			(toolName, hook, error) => {
+				const reason = error instanceof Error ? error.message : String(error);
+				host
+					.emitSessionEvent({
+						type: "notice",
+						level: "warning",
+						message: `TTSR: the ${toolName} tool's ${hook} hook failed (${reason}); its calls are matched and gated on their raw arguments, so file-scoped rules may not apply to them.`,
+						source: "ttsr",
+					})
+					.catch(() => {});
+			},
 		);
 	}
 
@@ -706,6 +747,197 @@ export class TtsrCoordinator {
 			warning,
 			rules.map(rule => rule.name),
 		);
+	}
+
+	/**
+	 * Judges a call against `gate: before` rules before it runs: the refusal shown in place of its
+	 * result, or none to run it, and whether any gate rule covered the call at all. The call keeps the
+	 * name the model called the tool by, which rule scopes name; a call without one (bridged from an
+	 * eval cell, which reaches a tool by either name) matches scopes naming the tool or its wire name.
+	 * When the judge is off, fails, outlasts `ttsr.gateTimeoutMs`, answers no probability in 0..1 or
+	 * can read only part of the call, each rule's `onJudgeError` decides. Rejects when `signal` aborts
+	 * the gate at any point: an aborted call is neither refused nor run. A call that finds its files on
+	 * disk is judged after the earlier calls of its batch it runs after, on the files it would write as
+	 * well as the paths it names, and is handed those files to write no other; a read
+	 * or search is judged after the calls it waits for itself. Neither wait nor finding the files is timed.
+	 */
+	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
+		const manager = this.#manager;
+		let { tool } = call;
+		// No name from the model: a bridged call matches scopes under its wire name too.
+		const wireName = call.name === undefined ? tool.customWireName?.toLowerCase() : undefined;
+		const toolAliases = wireName ? [wireName] : [];
+		const names = [(call.name ?? tool.name).toLowerCase(), ...toolAliases];
+		// A call no gate can cover runs as it would without gates.
+		if (!manager?.gatesTool(names)) return { covered: false };
+		if (call.findJudged) {
+			const found = await untilAborted(signal, call.findJudged);
+			if (!found) return { covered: false };
+			if ("refusal" in found) return { covered: true, refusal: found.refusal };
+			call = { ...call, ...found };
+			tool = call.tool;
+		}
+		let targets: FoundTarget[] = [];
+		if (isRecord(call.args) && findsTargets(tool)) {
+			const earlier = call.earlier?.(fileOrder("write", tool.touchedFiles(call.args)));
+			if (earlier) {
+				await earlier;
+				// The tool memoizes what it finds per arguments object, and approval already made it look: copies are read anew.
+				const args = { ...call.args };
+				const { judgmentArgs } = call;
+				call = {
+					...call,
+					args,
+					judgmentArgs: judgmentArgs !== call.args && isRecord(judgmentArgs) ? { ...judgmentArgs } : args,
+				};
+			}
+			const { args } = call;
+			targets = await untilAborted(signal, () => tool.findTargets(args));
+			call.onTargets?.(targets);
+		}
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: call.toolCallId,
+			name: call.name ?? call.tool.name,
+			// A lenient tool also takes a bare string, which holds the call's files and text like an object.
+			arguments: isRecord(call.args) || typeof call.args === "string" ? (call.args as ToolCall["arguments"]) : {},
+		};
+		const judgmentArgs = typeof call.args === "string" ? call.sanitizeText?.(call.args) : call.judgmentArgs;
+		// The tool waits for these calls itself, so waiting here first delays nothing.
+		const matches = waitsForCalls(tool) ? tool.waitsFor(call.args) : undefined;
+		const earlier = matches && call.earlier?.(matches);
+		if (earlier) await untilAborted(signal, earlier);
+		const settings = this.#host.settings;
+		// Read from the operator layers only; a project layer does not set the gate's wait.
+		const timeout = AbortSignal.timeout(gateTimeoutMs(settings.grantAuthority?.() ?? settings));
+		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		const urlContext = this.#host.urlContext?.();
+		const inspector = this.#inspector.forGate(urlContext);
+		const recovered = inspector.nameLookups(tool, toolCall.arguments, deadline);
+		const verdicts = await Promise.all(
+			inspector
+				.gateOutputs(toolCall, call.tool, judgmentArgs)
+				.flatMap(output => inspector.withTargets(output, targets, call.sanitizeText))
+				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases, urlContext, recovered)),
+		);
+		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
+		// between still rejects.
+		signal?.throwIfAborted();
+		const covered = verdicts.some(verdict => verdict !== undefined);
+		const refused = verdicts.find(verdict => verdict?.rule !== undefined);
+		if (!refused?.rule) return { covered };
+		const { rule, output, unjudged, truncated } = refused;
+		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules: [rule] }).catch(() => {});
+		return {
+			covered,
+			refusal: prompt.render(ttsrGateRefusedTemplate, {
+				name: rule.name,
+				path: this.#displayRulePath(rule.path),
+				subject: output.subject,
+				content: rule.content,
+				unjudged,
+				truncated,
+			}),
+		};
+	}
+
+	/**
+	 * Undefined when no gate rule covers `output`; else the first gate rule that refuses it, or no rule
+	 * when every one allows it. Rules whose `astCondition` or file names must be found first are judged apart
+	 * from the others, so waiting for a grammar download never uses up the others' time; one still undecided
+	 * at `deadline` is left to its `onJudgeError`. Tool scopes also match `toolAliases`; `recovered` looks up the files
+	 * the call opens in place of missing ones.
+	 */
+	async #gateOutput(
+		manager: TtsrManager,
+		{ output, judged: shown }: GateOutput,
+		signal: AbortSignal | undefined,
+		deadline: AbortSignal,
+		toolAliases: readonly string[] | undefined,
+		urlContext: ResolveContext | undefined,
+		recovered: readonly NameLookup[],
+	): Promise<OutputVerdict | undefined> {
+		const urls = InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], {
+			...urlContext,
+			signal: deadline,
+		});
+		const lookups = [...urls, ...recovered];
+		const ready: GateCandidate[] = [];
+		const waiting: GateCandidate[] = [];
+		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases, lookups)) {
+			(candidate.astMatch ? waiting : ready).push(candidate);
+		}
+		let refused = false;
+		// One output has one language and one set of files, so these all wait for the same grammar and names.
+		const judgeWaiting = async (): Promise<OutputVerdict | undefined> => {
+			const matches = await Promise.all(
+				waiting.map(({ astMatch }) => astMatch && untilAborted(deadline, astMatch).catch(() => true)),
+			);
+			if (refused) return undefined;
+			return this.#judgeCandidates(
+				waiting.filter((_, index) => matches[index]),
+				shown,
+				signal,
+				deadline,
+			);
+		};
+		const later = judgeWaiting();
+		// Awaited below, unless the rules judged first refuse the call or the call is aborted.
+		later.catch(() => {});
+		const verdict = await this.#judgeCandidates(ready, shown, signal, deadline);
+		if (verdict?.rule) {
+			refused = true;
+			return verdict;
+		}
+		return (await later) ?? verdict;
+	}
+
+	/**
+	 * Undefined without `candidates`; else the first one, in rule order, that refuses `shown` (`unjudged`
+	 * when the judge gave no answer, `truncated` when it read only a prefix), or no rule when all allow it.
+	 */
+	async #judgeCandidates(
+		candidates: readonly GateCandidate[],
+		shown: TtsrOutput,
+		signal: AbortSignal | undefined,
+		deadline: AbortSignal,
+	): Promise<OutputVerdict | undefined> {
+		if (candidates.length === 0) return undefined;
+		const judge = this.#host.ruleJudge();
+		let judged: RuleProbabilities | undefined;
+		if (judge) {
+			try {
+				judged = await untilAborted(deadline, () =>
+					judgeRuleProbabilities(judge, shown, candidates, { signal: deadline }),
+				);
+			} catch (error) {
+				// A call the user aborted says nothing about the judge.
+				if (signal?.aborted) throw error;
+				logger.warn("TTSR gate judge failed; onJudgeError decides", {
+					subject: shown.subject,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		const truncated = judged?.truncated === true;
+		for (const [index, { rule }] of candidates.entries()) {
+			const probability = judged?.probabilities[index];
+			// A probability outside 0..1 is no answer.
+			const answered = probability !== undefined && probability >= 0 && probability <= 1;
+			// A yes about the part the judge read refuses; a no covers only that part.
+			if (answered && probability >= JUDGED_RULE_THRESHOLD) return { rule, output: shown, unjudged: false };
+			if (answered && !truncated) continue;
+			if (rule.onJudgeError === "block") return { rule, output: shown, unjudged: true, truncated };
+			if (truncated) {
+				logger.warn("TTSR gate judge read only part of the call; running it", {
+					rule: rule.name,
+					subject: shown.subject,
+				});
+			} else if (judged) {
+				logger.warn("TTSR gate judge gave no answer; running the call", { rule: rule.name });
+			}
+		}
+		return { output: shown };
 	}
 
 	/**

@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { callSessionTool } from "../../eval/js/tool-bridge";
+import type { ToolCallOrigin } from "../context";
 import type { ToolSession } from "../index";
 import {
 	bindRunFacade,
@@ -74,6 +75,8 @@ export interface RunInProcessOptions {
 	signal?: AbortSignal;
 	/** The calling tool session (host tool calls). */
 	session: ToolSession;
+	/** Where the run's host tool calls come from. */
+	origin?: ToolCallOrigin;
 	/** Session facts for the facades. */
 	snapshot: SessionSnapshot;
 	/** Managed tab name, used in diagnostics when a run times out waiting for the shared JS realm. */
@@ -394,7 +397,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 			},
 			callTool: (name, args) => {
 				throwIfAborted(signal);
-				return callSessionTool(name, args, { session: opts.session, signal });
+				return callSessionTool(name, args, { session: opts.session, origin: opts.origin, signal });
 			},
 		};
 		// Awaited backend/tool calls observe the abort signal, but a synchronous infinite loop cannot be interrupted.

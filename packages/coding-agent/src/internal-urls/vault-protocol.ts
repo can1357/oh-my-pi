@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which } from "@oh-my-pi/pi-utils";
+import { $which, logger, resolveEquivalentPath, untilAborted } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, settings } from "../config/settings";
 
 import vaultDoc from "../prompts/internal-urls/vault.md" with { type: "text" };
@@ -9,6 +9,7 @@ import {
 	contentTypeForPath,
 	ensureCreatableWithinRoot,
 	ensureWithinRoot,
+	relativePathName,
 	validateRelativePath,
 } from "./filesystem-resource";
 import { parseInternalUrl } from "./parse";
@@ -20,10 +21,13 @@ import type {
 	ResolveContext,
 	SchemeSpec,
 } from "./types";
+import { spellingsOf } from "../tools/path-utils";
 import { cfgVaultEnabled } from "../tools/settings";
 
 const DARWIN_OBSIDIAN_BINARY = "/Applications/Obsidian.app/Contents/MacOS/obsidian";
 const DEFAULT_OBSIDIAN_TIMEOUT_MS = 30_000;
+/** How long rules go without asking the CLI for the vaults again, whether it answered or failed. */
+const VAULT_NAMES_TTL_MS = 60_000;
 
 type ContentType = InternalResource["contentType"];
 type VaultParamValue = string | true;
@@ -121,6 +125,8 @@ let cachedObsidianBinary: string | null | undefined;
 let binaryOverrideForTests: string | null | undefined;
 let cachedVaultDirectory: Map<string, string> | undefined;
 let cachedActiveVaultPath: string | undefined;
+/** The last lookup of the vaults for rules: whether it succeeded, and until when that holds. */
+let vaultNames = { found: false, until: 0 };
 const cachedVaultInfo = new Map<string, string>();
 
 function encodePathComponent(component: string): string {
@@ -580,6 +586,8 @@ export class VaultProtocolHandler implements ProtocolHandler {
 
 	readonly #spawnObsidian: typeof spawnObsidian;
 	readonly #resolveObsidianBinary: () => string | null;
+	/** Lookups by the signal of the gate that started them, which all its rules share. */
+	readonly #vaultLookups = new WeakMap<AbortSignal, Promise<boolean>>();
 
 	constructor(options: VaultProtocolHandlerOptions = {}) {
 		this.#spawnObsidian = options.spawnObsidian ?? spawnObsidian;
@@ -591,6 +599,7 @@ export class VaultProtocolHandler implements ProtocolHandler {
 		binaryOverrideForTests = undefined;
 		cachedVaultDirectory = undefined;
 		cachedActiveVaultPath = undefined;
+		vaultNames = { found: false, until: 0 };
 		cachedVaultInfo.clear();
 	}
 
@@ -642,6 +651,63 @@ export class VaultProtocolHandler implements ProtocolHandler {
 		return hasObsidian() ? vaultDoc.trim() : undefined;
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		const { display } = makeVaultReference(url.rawHost || url.hostname);
+		return [`vault://${display}/${relativePathName(decodeVaultPath(url).relativePath)}`];
+	}
+
+	/** The file as every vault holding it names it: `_` and the active vault's own name, two names of one root, a vault inside another. */
+	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[] | undefined> {
+		const { relativePath } = decodeVaultPath(url);
+		if (!isVaultEnabled()) return [];
+		// Without the CLI no further vault can be found, by the tool either.
+		if (this.#resolveObsidianBinary() !== null && !(await this.#findVaults(context))) return undefined;
+		const root = getCachedVaultRoot(makeVaultReference(url.rawHost || url.hostname));
+		if (root === undefined) return [];
+		// A link in the vault keeps its own name beside those of the links and the file it leads to.
+		const { paths: files, unresolved } = spellingsOf(path.join(resolveEquivalentPath(root), relativePath), new Map());
+		if (unresolved) return undefined;
+		const vaults = [...(cachedVaultDirectory ?? [])];
+		if (cachedActiveVaultPath) vaults.push(["_", cachedActiveVaultPath]);
+		const names: string[] = [];
+		for (const [name, vaultRoot] of vaults) {
+			const realRoot = resolveEquivalentPath(vaultRoot);
+			for (const file of files) {
+				const below = path.relative(realRoot, file);
+				if (below === ".." || below.startsWith(`..${path.sep}`) || path.isAbsolute(below)) continue;
+				names.push(`vault://${name}/${below.replaceAll("\\", "/")}`);
+			}
+		}
+		return names;
+	}
+
+	/** Whether the vaults and the active one are known, asking the Obsidian CLI once per `context.signal` when that is due. */
+	#findVaults(context?: ResolveContext): Promise<boolean> | boolean {
+		if (Date.now() < vaultNames.until) return vaultNames.found;
+		const signal = context?.signal;
+		const running = signal && this.#vaultLookups.get(signal);
+		if (running) return running;
+		const lookup = untilAborted(signal, () =>
+			Promise.all([this.#askVaultDirectory(context), this.#resolveVaultRoot(makeVaultReference("_"), context)]),
+		).then(
+			() => {
+				vaultNames = { found: true, until: Date.now() + VAULT_NAMES_TTL_MS };
+				return true;
+			},
+			(error: unknown) => {
+				// A call the user aborted says nothing about the CLI; one that ran out of time does.
+				if (signal?.aborted && signal.reason?.name !== "TimeoutError") return false;
+				vaultNames = { found: false, until: Date.now() + VAULT_NAMES_TTL_MS };
+				logger.warn("Obsidian vaults could not be named; gate rules that may match the URL count as matching", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return false;
+			},
+		);
+		if (signal) this.#vaultLookups.set(signal, lookup);
+		return lookup;
+	}
+
 	/**
 	 * Vault file or directory backing a plain filesystem URL; null for listings,
 	 * vault info, `?op=` queries, and missing entries without `create`. `create`
@@ -672,7 +738,10 @@ export class VaultProtocolHandler implements ProtocolHandler {
 	}
 
 	async #loadVaultDirectory(context?: ResolveContext): Promise<Map<string, string>> {
-		if (cachedVaultDirectory) return cachedVaultDirectory;
+		return cachedVaultDirectory ?? this.#askVaultDirectory(context);
+	}
+
+	async #askVaultDirectory(context?: ResolveContext): Promise<Map<string, string>> {
 		const result = await this.#spawn(["vaults", "verbose"], context);
 		assertCliSuccess("vaults", result);
 		cachedVaultDirectory = parseVaultDirectory(result.stdout);

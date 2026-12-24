@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::Path};
 
 use common::Workspace;
 use omp_edit::{
-	EditMode,
+	ApplyRequest, EditMode,
 	diff_string::{CompactDiffOptions, build_compact_diff_preview},
 	modes::{
 		engine_for,
@@ -818,6 +818,31 @@ async fn coding_agent_hashline_executor_cases_run_through_session() {
 		.record(&canonical_key(&artifact).into(), source, None);
 	let args =
 		json!({ "input": format!("[cfg-module-hygiene-plan.md#{tag}]\nPUT 4.=4:\n+- new\n") });
+	let session_of = |args: &Value| {
+		let mut session = plan.session();
+		session.set_args_json(&args.to_string());
+		session.finish();
+		session
+	};
+	let [target] = session_of(&args).targets().try_into().expect("one target");
+	assert_eq!(target.authored, "cfg-module-hygiene-plan.md");
+	assert_eq!(target.file.expect("rebound").resolved.location, artifact.clone().into());
+
+	// Settled while two sandbox files share the tag, the edit does not follow
+	// the one that is left when it applies.
+	let twin = canonical_key(&sandbox_root.join("old/cfg-module-hygiene-plan.md")).into();
+	plan.store.record(&twin, source, None);
+	let settled = session_of(&args).targets();
+	plan.store.invalidate(&twin);
+	let mut session = session_of(&args);
+	session.settle_targets(settled);
+	let error = session
+		.apply(ApplyRequest::default(), &common::DiskWriter::default())
+		.await
+		.expect_err("the rebound file was not settled on");
+	assert!(error.to_string().contains("which was not checked"), "{error}");
+	assert_eq!(std::fs::read_to_string(&artifact).expect("artifact"), source);
+
 	let outcome = plan
 		.apply_json(&args, &common::DiskWriter::default())
 		.await

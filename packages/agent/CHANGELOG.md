@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AgentTool.matcherSections(args)` returns each touched file's section of a multi-file payload, so pre-execution TTSR gates judge each file on its own; `partial` marks a file that also gets text the arguments do not hold ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

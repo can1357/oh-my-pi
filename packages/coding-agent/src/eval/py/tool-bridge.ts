@@ -9,6 +9,7 @@
  */
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../../tools";
+import type { ToolCallOrigin } from "../../tools/context";
 import type { FileChange } from "../../tools/file-changes";
 import { callSessionTool, type JsStatusEvent } from "../js/tool-bridge";
 import type { CellTouchLog } from "../touch-log";
@@ -21,6 +22,8 @@ export interface PyToolBridgeEntry {
 	 */
 	signal?: AbortSignal;
 	parentToolCallId?: string;
+	/** Where the calls the cell makes come from. */
+	origin?: ToolCallOrigin;
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
 	/**
@@ -90,6 +93,7 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 	const call = callSessionTool(name, args, {
 		session: entry.toolSession,
 		parentToolCallId: entry.parentToolCallId,
+		origin: entry.origin,
 		signal: entry.signal,
 		cellTimeoutMs: entry.cellTimeoutMs,
 		emitStatus: entry.emitStatus,

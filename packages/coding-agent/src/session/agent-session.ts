@@ -281,6 +281,7 @@ import { parseTurnBudget } from "../modes/turn-budget";
 import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
+import { isPlanApproval, PLAN_APPROVAL_ENTRY, type PlanApproval } from "../plan-mode/plan-approval";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import type { PlanModeState } from "../plan-mode/state";
 import goalModeContextPrompt from "../prompts/goals/goal-mode-context.md" with { type: "text" };
@@ -331,7 +332,14 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
-import { type AskToolDetails } from "../tools/details/ask";
+import {
+	ASK_CONSENT_ENTRY,
+	type AskConsent,
+	type AskToolDetails,
+	isAskConsent,
+	maskAskConsent,
+} from "../tools/details/ask";
+import { isParentRequest, PARENT_REQUEST_ENTRY } from "./parent-request";
 import { recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
@@ -365,6 +373,7 @@ import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
+import { ToolGuard, type ToolGuardAgent } from "../tools/tool-guard";
 import { currentThreadId, isMainThread } from "../thread/identity";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
@@ -628,7 +637,7 @@ import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
-import { isUserRequestEntry, userTurnDraft } from "./transcript/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry, userTurnDraft } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
 import { TextToolCallConsent } from "./text-tool-call-consent";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
@@ -3535,11 +3544,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			schedulePostPromptTask: (task, options) => this.#schedulePostPromptTask(task, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			promptGeneration: () => this.#promptGeneration,
+			urlContext: () => ({
+				cwd: this.sessionManager.getCwd(),
+				settings: this.settings,
+				skills: this.skills,
+				activeRepoRoot: this.activeRepoRoot,
+				sessionFile: this.sessionFile,
+				sessionStorage: this.sessionManager.getStorage(),
+				agentRegistry: this.#agentRegistry,
+				agentId: this.#agentId,
+			}),
 			ruleJudge: () => this.ruleJudge(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,
 		};
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
+		if (config.ttsrManager?.hasGateRules() && !this.ruleJudge()) {
+			logger.warn("TTSR gate rules have no judge (ttsr.judge); each rule's onJudgeError decides its calls");
+		}
 		this.#extensionRunner?.setToolCallPreflight?.({
 			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
@@ -3569,6 +3591,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 			},
 		});
+		this.#extensionRunner?.setToolGuard?.(
+			this.createToolGuard({
+				messages: () => this.agent.state.messages,
+				stop: reason => {
+					void this.abort({ reason });
+				},
+			}),
+		);
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
@@ -3795,6 +3825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
+			createToolGuard: agent => this.createToolGuard(agent),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
@@ -4938,6 +4969,99 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * A tool guard for one agent of this session, with counts of its own. What the user asked for (requests, consents,
+	 * allowances) is the session's for every agent: an advisor's own input quotes tool output, which asks for nothing.
+	 */
+	createToolGuard(agent: ToolGuardAgent): ToolGuard {
+		return new ToolGuard({
+			...agent,
+			settings: this.settings,
+			cwd: () => this.sessionManager.getCwd(),
+			judge: () => {
+				const judge = resolveJudge({
+					settings: this.settings,
+					registry: this.#modelRegistry,
+					sessionModel: this.model,
+					sessionId: this.sessionId,
+					metadataResolver: provider => this.agent.metadataForProvider(provider),
+					purpose: "tool-guard",
+					onUsage: journalJudgmentUsage(this.sessionManager),
+					telemetry: this.agent.telemetry,
+					cache: sharedJudgmentCache(),
+					costGate: this.#costGate,
+				});
+				// The judgment carries the user's requests, so it follows the session's credential redaction and
+				// masks configured secrets in what the guard does not mask itself (the directories).
+				const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
+				const obfuscator = this.#obfuscator;
+				return {
+					judge: (request, options) => {
+						const masked =
+							obfuscator?.obfuscates() && isRecord(request.state)
+								? {
+										...request,
+										state: obfuscateToolArguments(obfuscator, request.state) as typeof request.state,
+									}
+								: request;
+						return withCredentialRedaction(redact, () => judge.judge(masked, options));
+					},
+					available: () => judge.hasCandidate(),
+				};
+			},
+			mask: text => this.#obfuscator?.obfuscate(text) ?? text,
+			// The built-in `ask` form's own records, kept per answer on the branch: an extension's `ask`, a
+			// result hook, or a tool registered later cannot add or forge one. A form answered again through /tree
+			// is recorded ahead of its one result, so of the records before a result only the latest counts; a
+			// provider that reuses the call id in a later run does so after that result.
+			askConsents: () => {
+				const consents = new Set<AskConsent>();
+				const unresolved = new Map<string, AskConsent>();
+				for (const entry of this.sessionManager.getBranch()) {
+					if (entry.type === "message" && entry.message.role === "toolResult") {
+						unresolved.delete(entry.message.toolCallId);
+					} else if (
+						entry.type === "custom" &&
+						entry.customType === ASK_CONSENT_ENTRY &&
+						isAskConsent(entry.data)
+					) {
+						const replaced = unresolved.get(entry.data.toolCallId);
+						if (replaced) consents.delete(replaced);
+						consents.add(entry.data);
+						unresolved.set(entry.data.toolCallId, entry.data);
+					}
+				}
+				return [...consents];
+			},
+			// The IRC bridge's own records, for the same reason.
+			parentRequests: () =>
+				this.sessionManager
+					.getBranch()
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === PARENT_REQUEST_ENTRY && isParentRequest(entry.data)
+							? [entry.data]
+							: [],
+					),
+			// The plan review's own record: the message that hands the agent the plan is the harness's.
+			approvedPlan: () => {
+				const entry = this.sessionManager
+					.getBranchView()
+					.findLast(candidate => candidate.type === "custom" && candidate.customType === PLAN_APPROVAL_ENTRY);
+				return entry?.type === "custom" && isPlanApproval(entry.data) ? entry.data : undefined;
+			},
+			gate: (call, signal) => this.#ttsr.gateToolCall(call, signal),
+			sessionId: () => this.sessionManager.getSessionId(),
+			// Compaction replaces the context, not the branch: the requests stay readable there.
+			requestMessages: () =>
+				this.sessionManager.getBranch().flatMap(entry => {
+					if (entry.type === "message") return [entry.message];
+					if (entry.type !== "custom_message") return [];
+					const message = customMessageEntryMessage(entry);
+					return message ? [message] : [];
+				}),
+		});
+	}
+
 	/** Run session work outside an agent run (prompt setup, manual maintenance) under the agent's log context. */
 	#inLogContext<T>(work: () => T): T {
 		return this.agent.logContext ? logger.withContext(this.agent.logContext, work) : work();
@@ -5199,6 +5323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			costGate: this.#costGate,
 		});
 	}
 
@@ -10778,6 +10903,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	setPlanReferencePath(path: string): void {
 		this.#planReferencePath = path;
 		this.#planReferenceApproved = true;
+	}
+
+	/**
+	 * Records a plan the user approved in a review, which the tool guard counts as what they asked for. An approval
+	 * the user did not give (`--plan-yolo`, an extension's answer) is not recorded. Configured secrets are masked.
+	 */
+	recordPlanApproval(plan: string): void {
+		const approval: PlanApproval = { plan: this.#obfuscator?.obfuscate(plan) ?? plan, timestamp: Date.now() };
+		this.sessionManager.appendCustomEntry(PLAN_APPROVAL_ENTRY, approval);
 	}
 
 	getPlanReferencePath(): string {
@@ -17752,6 +17886,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const slate = toolRounds > 0 ? this.#sideTools?.create(new Set(toolNames)) : undefined;
 		const sideTools = new Map(slate?.tools.map(tool => [tool.name, tool]));
 		const roundMessages: Message[] = [];
+		const toolGuard = this.createToolGuard({
+			messages: () => [...snapshot, ...roundMessages],
+			stop: reason => streamAbort.abort(new Error(reason)),
+		});
 		try {
 			for (let round = 0; ; round++) {
 				// Rounds read as one reply: what the model wrote before its calls, then after them.
@@ -17805,7 +17943,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const results = await Promise.all(
 					calls.map((call, index) =>
 						round < toolRounds
-							? this.#runSideTool(call, sideTools, model, streamAbort, args.signal, {
+							? this.#runSideTool(call, sideTools, toolGuard, model, streamAbort, args.signal, {
 									batchId: batch.batchId,
 									index,
 									total: batch.total,
@@ -17815,6 +17953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					),
 				);
 				roundMessages.push(roundMessage, ...results);
+				streamAbort.signal.throwIfAborted();
 				assertEphemeralTurnReady();
 				context = obfuscateProviderContext(this.#obfuscator, {
 					...sideContext,
@@ -17855,6 +17994,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runSideTool(
 		call: ToolCall,
 		tools: ReadonlyMap<string, AgentTool>,
+		toolGuard: ToolGuard,
 		model: Model,
 		abort: AbortController,
 		callerSignal: AbortSignal | undefined,
@@ -17876,7 +18016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,
-				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()] },
+				context && { ...context, abort: () => abort.abort(), toolNames: [...tools.keys()], toolGuard },
 			);
 			const readsImages = model.input.includes("image");
 			return {
@@ -19155,9 +19295,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isError: reanswer.isError === true,
 				timestamp: Date.now(),
 			};
+			// The form ran outside a turn and recorded no consent. The branch still holds the replaced answer's, so
+			// record this one's ahead of the result, as a live `ask` does. An answer the timeout submitted is no
+			// consent: its record is empty and only retires the old one.
+			const given = reanswer.details?.timedOut ? undefined : reanswer.details;
+			const consent: AskConsent = {
+				toolCallId: targetEntry.message.toolCallId,
+				answers: given?.answers ?? [],
+				...(given?.notes ? { notes: given.notes } : {}),
+			};
+			const consentId = this.sessionManager.appendCustomEntryToBranch(
+				ASK_CONSENT_ENTRY,
+				maskAskConsent(consent, text => this.#obfuscator?.obfuscate(text) ?? text),
+				targetEntry.parentId,
+			);
 			// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
 			// so it must not record the pre-navigation leaf as its own.
-			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, targetEntry.parentId, {
+			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, consentId, {
 				preserveActiveLeaf: false,
 			});
 			isAskReanswerCompletion = true;

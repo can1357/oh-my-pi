@@ -9,8 +9,8 @@ use crate::{
 		parse_apply_patch_hunks, parse_diff_hunks,
 	},
 	engine::{
-		EditMode, FileOp, FileOpIntent, HeaderKind, Inspection, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		EditMode, FileOp, FileOpIntent, HeaderKind, Inspection, ModeEngine, NamedTarget, PreviewFile,
+		Resolved, StagedFile, resolve_each,
 	},
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource, persist_new},
@@ -2080,6 +2080,47 @@ impl ModeEngine for PatchEngine {
 		}])
 	}
 
+	fn resolve_targets(
+		&self,
+		args: &ArgSnapshot,
+		files: &mut dyn FileSource,
+		_store: &EditStore,
+	) -> Vec<NamedTarget> {
+		let Some(path) = args.path.as_ref() else {
+			return Vec::new();
+		};
+		// As in `stage`, the first operation decides whether the file must exist.
+		let Some(first) = args
+			.edits
+			.iter()
+			.find(|entry| entry.closed || args.complete)
+		else {
+			return Vec::new();
+		};
+		let Ok(op) = Operation::parse(first.op.as_deref()) else {
+			return Vec::new();
+		};
+		let mut targets = resolve_each(vec![path.clone()], op != Operation::Create, files);
+		// `stage` makes one change of all entries: a removal when the last one
+		// deletes the file or an update moves it.
+		let is_op =
+			|entry: &EditEntry, op| Operation::parse(entry.op.as_deref()).is_ok_and(|is| is == op);
+		let removed = args
+			.edits
+			.last()
+			.is_some_and(|last| is_op(last, Operation::Delete))
+			|| args
+				.edits
+				.iter()
+				.any(|entry| entry.rename.is_some() && is_op(entry, Operation::Update));
+		for source in &mut targets {
+			source.removed = removed;
+		}
+		let renames = args.edits.iter().filter_map(|entry| entry.rename.clone());
+		targets.extend(resolve_each(renames.collect(), false, files));
+		targets
+	}
+
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
 		let Some(path) = args.path.as_ref().filter(|path| !path.is_empty()) else {
 			return Inspection::default();
@@ -2088,18 +2129,13 @@ impl ModeEngine for PatchEngine {
 		let mut file_ops = Vec::new();
 		for entry in &args.edits {
 			if let Some(diff) = &entry.diff {
-				// Create bodies may omit `+` prefixes; their digest is then the
-				// whole text. The digest describes the lines the file will hold,
-				// so it reads the same LF-normalized text the engines apply.
-				let normalized = normalize_to_lf(diff);
-				let diff = normalized.as_ref();
-				let added = super::added_lines(diff.split('\n')).unwrap_or_else(|| {
-					if entry.op.as_deref() == Some("create") {
-						diff.to_owned()
-					} else {
-						String::new()
-					}
-				});
+				// The digest describes the lines the file will hold, so it reads
+				// the same normalized text the engines apply.
+				let added = if entry.op.as_deref() == Some("create") {
+					normalize_create_content(diff)
+				} else {
+					super::added_lines(normalize_to_lf(diff).split('\n')).unwrap_or_default()
+				};
 				match &mut digest {
 					Some(current) => {
 						current.push('\n');
@@ -2117,11 +2153,18 @@ impl ModeEngine for PatchEngine {
 				file_ops.push(FileOpIntent::Move { from: path.clone(), to: rename.clone() });
 			}
 		}
-		Inspection {
-			paths: vec![path.clone()],
-			entries: digest.map_or_default(|value| vec![(path.clone(), value)]),
-			file_ops,
+		let mut entries = digest.map_or_default(|value| vec![(path.clone(), value)]);
+		let unseen = FileOpIntent::destinations(&file_ops);
+		// `stage` applies every entry to the one file, then writes it to the
+		// destination.
+		if let Some((_, digest)) = entries.first().cloned() {
+			for to in &unseen {
+				if !entries.iter().any(|(known, _)| known == to) {
+					entries.push((to.clone(), digest.clone()));
+				}
+			}
 		}
+		Inspection { paths: vec![path.clone()], entries, file_ops, sections: Vec::new(), unseen }
 	}
 }
 
@@ -2147,6 +2190,8 @@ mod tests {
 		};
 		assert_eq!(inspect("+one\n+two"), vec![("a.txt".to_owned(), "one\ntwo".to_owned())]);
 		assert_eq!(inspect("one\ntwo"), vec![("a.txt".to_owned(), "one\ntwo".to_owned())]);
+		// Only a `+` on every row is a prefix; otherwise it is the file's text.
+		assert_eq!(inspect("one\n+two"), vec![("a.txt".to_owned(), "one\n+two".to_owned())]);
 	}
 
 	#[test]

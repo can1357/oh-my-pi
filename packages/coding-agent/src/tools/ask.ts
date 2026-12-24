@@ -37,10 +37,12 @@ import {
 	type SwipeCard,
 	type TextField,
 } from "./html-form/parse";
+import { pictureFiles } from "./html-form/pictures";
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
-import type { AskToolDetails } from "./details/ask";
+import { literalPaths } from "./opened-paths";
+import { ASK_CONSENT_ENTRY, type AskConsent, type AskToolDetails, maskAskConsent } from "./details/ask";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
@@ -488,10 +490,16 @@ async function askFieldByField(
 export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
 	readonly approval = "read" as const;
-	/** Touches no file: later edits run while the user answers. */
+	/** Changes no file: later edits run while the user answers. */
 	touchedFiles(): readonly string[] {
 		return [];
 	}
+	/** The local pictures of the form, which are read when it opens. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const html = recoverAskHtml(args);
+		return html === undefined ? undefined : literalPaths(pictureFiles(parseHtmlForm(html), this.session.cwd));
+	}
+	readonly waitsFor = () => everyCall;
 	readonly label = "Ask";
 	readonly summary = "Ask the user to fill in a form";
 	readonly parameters = askSchema;
@@ -573,7 +581,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
@@ -725,6 +733,21 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			...(notes ? { notes: resultNotes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};
+		// The user's own submission, recorded here rather than read back from the result, which a `tool_result` hook
+		// can rewrite: the tool guard counts only these as consents. A form the timeout submitted is no answer. The
+		// record goes to the session file and the judge model, so configured secrets are masked in it.
+		if (!answered.timedOut) {
+			const consent: AskConsent = {
+				toolCallId,
+				answers: details.answers,
+				...(details.notes ? { notes: details.notes } : {}),
+			};
+			const { obfuscate } = this.session;
+			this.session.sessionManager?.appendCustomEntry(
+				ASK_CONSENT_ENTRY,
+				obfuscate ? maskAskConsent(consent, obfuscate) : consent,
+			);
+		}
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
 			json: JSON.stringify(data, null, 2),

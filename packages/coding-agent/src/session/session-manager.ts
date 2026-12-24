@@ -4801,6 +4801,23 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Append a custom entry under `parentId` without moving the active leaf; returns its id, to branch from. */
+	appendCustomEntryToBranch(customType: string, data: unknown, parentId: string | null): string {
+		if (parentId !== null && !this.#index.has(parentId)) throw new Error(`Entry ${parentId} not found`);
+		const entry: CustomEntry = {
+			type: "custom",
+			customType,
+			data,
+			...this.#freshEntryFields(),
+			parentId,
+			activeLeafId: this.#index.leafId(),
+		};
+		// As in `appendMessageToBranch`: the entry never joins the active branch.
+		this.#index.detachBranchView();
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
 	/** Record usage on its initiating branch without moving a successor branch or session. */
 	appendModelUsage(
 		usage: ModelUsageRecord,

@@ -74,6 +74,12 @@ export function validateRelativePath(relativePath: string, scheme: string): void
 	}
 }
 
+/** The one spelling by which rules name the file at a decoded URL-relative path: no `//`, `/./` or trailing `/`. */
+export function relativePathName(relativePath: string): string {
+	const name = path.posix.normalize(relativePath.replaceAll("\\", "/")).replace(/\/$/, "");
+	return name === "." ? "" : name;
+}
+
 /** Thrown when an internal URL resolves outside its scheme root. */
 export class UrlContainmentError extends Error {
 	override name = "UrlContainmentError";

@@ -14,6 +14,7 @@ import { isScoutSpawnable } from "../task/spawn-policy";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import { findHintVisible } from "./jfind";
+import { openedPaths } from "./opened-paths";
 import { applyListLimit } from "./list-limit";
 import {
 	assertNotFilesystemRoot,
@@ -154,6 +155,11 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			},
 		);
 	};
+	/** The paths the search can look at, `pattern` joined to `path`, as {@link openedPaths} names them. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		return openedPaths(toPathList(globSearchPath(args)), this.session);
+	}
+	readonly waitsFor = () => OBSERVED_BY.read;
 	readonly formatApprovalDetails = (args: unknown): string[] =>
 		searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)));
 	readonly loadMode = "essential";
@@ -212,7 +218,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
 		if (undeclared.length > 0) {

@@ -21,6 +21,7 @@ import {
 	isRecord,
 	isWsl,
 	prompt,
+	resolveEquivalentPath,
 	splitPathAndSel,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
@@ -435,6 +436,231 @@ async function tryRealpath(target: string): Promise<string | null> {
 	} catch {
 		return null;
 	}
+}
+
+/** The most paths {@link spellingsOf} compares for one file. */
+const MAX_SPELLINGS = 256;
+
+/** The paths that lead to one file, see {@link spellingsOf}. */
+export interface PathSpellings {
+	/** With the links of its directory followed, and a link it names itself not. */
+	entries: readonly string[];
+	/** Where the path leads with every link followed, also to a file that does not exist yet, then {@link entries}. */
+	paths: readonly string[];
+	/** Not every path can be told: a link loop, a directory that may not be searched, or more than {@link MAX_SPELLINGS}. */
+	unresolved: boolean;
+}
+
+/**
+ * The absolute `file` as given, and each path that following its links one at a time gives, in any order: a link that
+ * leads to another link also counts as that one. Names are also given in the letter case the disk has, where that can
+ * differ. What does not exist stays as it is. `cache` holds the answers for one lookup of many files, by path.
+ */
+export function spellingsOf(file: string, cache: Map<string, PathSpellings>): PathSpellings {
+	const known = cache.get(file);
+	if (known) return known;
+	const normalized = path.normalize(file);
+	// A lookup of `link/` follows the link instead of finding it.
+	const slashed = normalized.endsWith(path.sep) && normalized !== path.parse(normalized).root;
+	const plain = slashed ? normalized.slice(0, -1) : normalized;
+	if (plain !== file) {
+		const spellings = parentSpellings(file, spellingsOf(plain, cache), cache);
+		cache.set(file, spellings);
+		return spellings;
+	}
+	const parent = path.dirname(file);
+	const above = parent === file ? undefined : spellingsOf(parent, cache);
+	let followed: readonly string[] = [];
+	let unresolved = above?.unresolved ?? false;
+	try {
+		followed = [realPath(file)];
+	} catch (error) {
+		// A name too long or with a NUL byte names no file, like a missing one.
+		const missing =
+			isEnoent(error) ||
+			isEnotdir(error) ||
+			hasFsCode(error, "ENAMETOOLONG") ||
+			hasFsCode(error, "ERR_INVALID_ARG_VALUE");
+		unresolved ||= !missing;
+		// A write through a link to a missing file creates that file.
+		if (missing && typeof linkTextSync(file) === "string") {
+			const destination = writeDestinationSync(file);
+			const target = destination === undefined ? undefined : spellingsOf(destination, cache);
+			followed = target?.paths ?? [];
+			unresolved ||= target?.unresolved ?? true;
+		}
+	}
+	const name = followed.length === 0 ? path.basename(file) : nameOnDisk(file, followed[0]);
+	const linked = (above?.paths ?? []).map(directory => path.join(directory, name));
+	const paths = new Set(followed);
+	// A path that is its own destination holds no link. Each path below has one link less, so this ends.
+	const link = unresolved || followed.length === 0 || followed[0] === file ? undefined : linkTextSync(file);
+	if (typeof link === "string") {
+		for (const next of new Set((above?.paths ?? []).map(directory => namedFrom(directory, link)))) {
+			const spellings = next === undefined ? undefined : spellingsOf(next, cache);
+			for (const spelling of spellings?.paths ?? []) paths.add(spelling);
+			unresolved ||= spellings?.unresolved ?? true;
+			if (unresolved) break;
+		}
+	}
+	for (const spelling of [...linked, file]) paths.add(spelling);
+	const complete = paths.size <= MAX_SPELLINGS;
+	const spellings = {
+		entries: Array.from(new Set([file, ...linked])),
+		paths: complete ? Array.from(paths) : Array.from(paths).slice(0, MAX_SPELLINGS),
+		unresolved: unresolved || !complete,
+	};
+	cache.set(file, spellings);
+	return spellings;
+}
+
+/**
+ * The path that `name` is from the absolute `directory`, with no link followed except where a `..` leaves the directory
+ * a link leads to, as the kernel does. `undefined` when that cannot be told, also after `budget.links` links.
+ */
+function namedFrom(directory: string, name: string, budget = { links: MAX_LINKS }): string | undefined {
+	const target = stripWindowsExtendedLengthPathPrefix(name);
+	const { root } = path.parse(target);
+	let reached = root ? path.resolve(directory, root) : directory;
+	for (const part of target.slice(root.length).split(process.platform === "win32" ? /[\\/]/ : "/")) {
+		if (part === "" || part === ".") continue;
+		if (part !== "..") {
+			reached = path.join(reached, part);
+			continue;
+		}
+		for (let link = linkTextSync(reached); link !== undefined; link = linkTextSync(reached)) {
+			if (link === null || --budget.links < 0) return undefined;
+			const next = namedFrom(path.dirname(reached), link, budget);
+			if (next === undefined) return undefined;
+			reached = next;
+		}
+		reached = path.dirname(reached);
+	}
+	return reached;
+}
+
+/**
+ * The {@link spellingsOf} a `file` that is not normalized, `plain` being those of the normalized one: tools that open it
+ * as it is reach another file when a `..` in it comes after a link, since it then leaves the link's destination. Windows
+ * resolves each `..` before it follows links.
+ */
+function parentSpellings(file: string, plain: PathSpellings, cache: Map<string, PathSpellings>): PathSpellings {
+	if (process.platform === "win32" || !file.split("/").includes("..")) return plain;
+	const named = namedFrom(path.parse(file).root, file);
+	if (named === undefined) return { ...plain, unresolved: true };
+	const opened = spellingsOf(named, cache);
+	return {
+		entries: Array.from(new Set([...plain.entries, ...opened.entries])),
+		paths: Array.from(new Set([...opened.paths, ...plain.paths])),
+		unresolved: plain.unresolved || opened.unresolved,
+	};
+}
+
+/** `file` with every link followed; on Windows only the native call also settles the letter case. */
+function realPath(file: string): string {
+	if (process.platform === "win32") {
+		try {
+			return stripWindowsExtendedLengthPathPrefix(fs.realpathSync.native(file));
+		} catch {
+			// Some drivers cannot name an open file; the call below walks the path instead.
+		}
+	}
+	return fs.realpathSync(file);
+}
+
+/** The name of the existing entry `file`, which leads to `real`, in the letter case the disk has. */
+function nameOnDisk(file: string, real: string): string {
+	const name = path.basename(file);
+	if (process.platform !== "win32" && process.platform !== "darwin") return name;
+	try {
+		if (!fs.lstatSync(file).isSymbolicLink()) return path.basename(real);
+		const fold = (text: string) => text.normalize("NFC").toLowerCase();
+		const names = fs.readdirSync(path.dirname(file));
+		return names.includes(name) ? name : (names.find(other => fold(other) === fold(name)) ?? name);
+	} catch {
+		return name;
+	}
+}
+
+/** As many links as Linux follows in one lookup. */
+const MAX_LINKS = 40;
+
+/** What a link holds; `undefined` for an entry that is no link or does not exist, `null` when that cannot be told. */
+type LinkText = string | undefined | null;
+
+async function linkText(entry: string): Promise<LinkText> {
+	try {
+		if (!(await fs.promises.lstat(entry)).isSymbolicLink()) return undefined;
+		return await fs.promises.readlink(entry);
+	} catch (error) {
+		return isEnoent(error) ? undefined : null;
+	}
+}
+
+function linkTextSync(entry: string): LinkText {
+	try {
+		return fs.lstatSync(entry).isSymbolicLink() ? fs.readlinkSync(entry) : undefined;
+	} catch (error) {
+		return isEnoent(error) ? undefined : null;
+	}
+}
+
+/**
+ * Where a write to the absolute `filePath` lands: symlinks followed as the kernel follows them (a `..` after a link
+ * leaves the link's destination), also ones whose destination does not exist yet. `undefined` when it cannot be told
+ * (a link loop, an unreadable entry).
+ */
+export async function writeDestination(filePath: string): Promise<string | undefined> {
+	const walk = followLinks(filePath);
+	let step = walk.next();
+	while (!step.done) step = walk.next(await linkText(step.value));
+	return step.value;
+}
+
+/** {@link writeDestination} for callers that cannot await. */
+function writeDestinationSync(filePath: string): string | undefined {
+	const walk = followLinks(filePath);
+	let step = walk.next();
+	while (!step.done) step = walk.next(linkTextSync(step.value));
+	return step.value;
+}
+
+/** The walk of {@link writeDestination}: yields each entry on the way and is sent its {@link LinkText}. */
+function* followLinks(filePath: string): Generator<string, string | undefined, LinkText> {
+	const separator = process.platform === "win32" ? /[\\/]/ : "/";
+	let { root: reached } = path.parse(filePath);
+	const ahead = filePath.slice(reached.length).split(separator).reverse();
+	let links = 0;
+	for (let name = ahead.pop(); name !== undefined; name = ahead.pop()) {
+		if (name === "" || name === ".") continue;
+		if (name === "..") {
+			reached = path.dirname(reached);
+			continue;
+		}
+		const entry = path.join(reached, name);
+		const link = yield entry;
+		if (link === null) return undefined;
+		if (link === undefined) {
+			reached = entry;
+			continue;
+		}
+		if (++links > MAX_LINKS) return undefined;
+		const { root } = path.parse(link);
+		if (root) reached = path.resolve(reached, root);
+		ahead.push(...link.slice(root.length).split(separator).reverse());
+	}
+	// No link is left: this only settles the spelling (letter case, Windows short names).
+	return resolveEquivalentPath(reached, { throughMissing: true });
+}
+
+/**
+ * The entry a removal of the absolute `filePath` removes: the links of its directory followed, a link it names itself
+ * not. `undefined` when it cannot be told, as for {@link writeDestination}.
+ */
+export async function removalDestination(filePath: string): Promise<string | undefined> {
+	if (!(await isSymlink(filePath))) return writeDestination(filePath);
+	const directory = await writeDestination(path.dirname(filePath));
+	return directory === undefined ? undefined : path.join(directory, path.basename(filePath));
 }
 
 /** Whether the path itself is a symlink, without following it. */
@@ -1341,8 +1567,8 @@ export async function resolveReadPath(filePath: string, cwd: string): Promise<st
 	return resolved;
 }
 
-/** {@link resolveReadPath} for {@link probeLiteralPathExistsSync}; blocks the event loop on every probe. */
-function resolveReadPathSync(filePath: string, cwd: string): string {
+/** {@link resolveReadPath} for callers that cannot await; blocks the event loop on every probe. */
+export function resolveReadPathSync(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
 	for (const candidate of readPathCandidates(resolved)) {
 		if (fileExistsSync(candidate)) return candidate;
@@ -1361,7 +1587,7 @@ async function findUniqueWorkspaceSuffixWithGlob(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	globImpl: typeof glob,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	const normalized = rawPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 	if (!normalized) return null;
 
@@ -1381,7 +1607,7 @@ async function findUniqueWorkspaceSuffixWithGlob(
 		matches = result.matches.map(match => match.path);
 	} catch {
 		if (signal?.aborted) throw new ToolAbortError();
-		return null;
+		return undefined;
 	}
 
 	if (matches.length !== 1) return null;
@@ -1393,13 +1619,13 @@ async function findUniqueWorkspaceSuffixWithGlob(
 
 /**
  * Find a unique workspace entry whose trailing path matches a missing authored path.
- * Returns `null` for no match, ambiguity, timeout, or scan failure.
+ * Returns `null` for no match or ambiguity, `undefined` when the search timed out or failed.
  */
 export async function findUniqueWorkspaceSuffix(
 	rawPath: string,
 	cwd: string,
 	signal?: AbortSignal,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	return findUniqueWorkspaceSuffixWithGlob(rawPath, cwd, signal, glob);
 }
 
@@ -1409,7 +1635,7 @@ export async function findUniqueWorkspaceSuffixWithGlobForTest(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	globImpl: typeof glob,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	return findUniqueWorkspaceSuffixWithGlob(rawPath, cwd, signal, globImpl);
 }
 

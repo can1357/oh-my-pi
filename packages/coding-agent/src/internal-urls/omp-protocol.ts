@@ -101,6 +101,10 @@ export class OmpProtocolHandler implements ProtocolHandler {
 		}
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		return [`omp://${ompDocRel(url)}`];
+	}
+
 	/** Async counterpart of {@link locateSync}; null instead of undefined. */
 	async locate(url: InternalUrl, _context?: ResolveContext, _options?: LocateOptions): Promise<string | null> {
 		// Async filesystem calls: the markdown linkifier awaits this off the

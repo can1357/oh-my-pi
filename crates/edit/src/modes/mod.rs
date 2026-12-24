@@ -53,3 +53,21 @@ pub(crate) fn added_lines<'a>(rows: impl Iterator<Item = &'a str>) -> Option<Str
 	}
 	out
 }
+
+/// Appends `text` to `path`'s section in [`crate::Inspection::sections`],
+/// merging repeat sections of one path.
+pub(crate) fn push_section(sections: &mut Vec<(String, String)>, path: &str, text: &str) {
+	if let Some((_, existing)) = sections.iter_mut().find(|(candidate, _)| candidate == path) {
+		existing.push('\n');
+		existing.push_str(text);
+	} else {
+		sections.push((path.to_owned(), text.to_owned()));
+	}
+}
+
+/// A file section's payload text: the span from its header to the next
+/// header (or the envelope end) without the delimiting line breaks. Trailing
+/// spaces belong to the last row (a removed Markdown hard break, say) and stay.
+pub(crate) fn section_text(span: &str) -> &str {
+	span.trim_start().trim_end_matches(['\n', '\r'])
+}

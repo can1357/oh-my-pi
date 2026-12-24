@@ -103,6 +103,35 @@ function parseRemotePath(url: InternalUrl): { homeRelative: boolean; decoded: st
 	return { homeRelative, decoded };
 }
 
+/** Decode a URL user or host as the connection does; one with a malformed escape stays as written. */
+function decodeAuthorityPart(part: string): string {
+	try {
+		return decodeURIComponent(part);
+	} catch {
+		return part;
+	}
+}
+
+/**
+ * The names of the remote file `url` opens on `host` as `user`, both decoded. Its `..` segments stay, since the remote
+ * resolves them after symlinks. As in {@link canonicalSshUrl}, only a literal `/~` is HOME; an `@` or `:` within the
+ * user or host stays encoded too, as a literal one splits off a user or port.
+ */
+function remoteNames(url: InternalUrl, user: string, host: string): string[] {
+	const { homeRelative, decoded } = parseRemotePath(url);
+	let path = decoded.replace(/\/(?:\.?\/)+/g, "/").replace(/\/\.?$/, "");
+	if (!homeRelative && path.startsWith("/~")) path = `/%7E${path.slice(2)}`;
+	// Only the remote knows whether this is a directory, which has the same names with and without its final slash.
+	const paths = path ? [path, `${path}/`] : ["/"];
+	const encoded = (part: string) =>
+		part.startsWith("[") ? part : part.replace(/[@:/%]/g, char => encodeURIComponent(char));
+	const login = user && `${encoded(user)}@`;
+	// Without a port SSH uses 22, unless its configuration names another; the gate then judges a call too many.
+	const ports = !url.port || url.port === "22" ? ["", ":22"] : [`:${url.port}`];
+	const hosts = new Set([encoded(host), encoded(host.toLowerCase())]);
+	return paths.flatMap(file => [...hosts].flatMap(name => ports.map(port => `ssh://${login}${name}${port}${file}`)));
+}
+
 /** The HOME-relative `decoded` path (`/~/x`) below `home`. */
 function joinRemoteHome(home: string, decoded: string): string {
 	// Concatenate rather than normalize: remote .. and symlink semantics
@@ -410,6 +439,23 @@ export class SshProtocolHandler implements ProtocolHandler {
 			}
 		},
 	};
+
+	openedNames(url: InternalUrl): string[] {
+		return remoteNames(url, decodeAuthorityPart(url.username), decodeAuthorityPart(url.hostname));
+	}
+
+	/** `ssh://root%40host` connects as `ssh://root@host` does, unless a configured host has that name. */
+	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+		const user = decodeAuthorityPart(url.username);
+		const host = decodeAuthorityPart(url.hostname);
+		const destination = user ? `${user}@${host}` : host;
+		const at = destination.lastIndexOf("@");
+		if (at <= 0) return [];
+		if ((await loadConfiguredHosts(context?.cwd)).some(entry => entry.name === destination)) return [];
+		return user
+			? remoteNames(url, "", destination)
+			: remoteNames(url, destination.slice(0, at), destination.slice(at + 1));
+	}
 
 	/** Advertised only when an `ssh` client is on PATH. */
 	promptDoc(): string | undefined {

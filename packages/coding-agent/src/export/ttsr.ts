@@ -7,11 +7,13 @@
  *
  * Judged rules (`question`) never match mid-stream: the session asks the judge
  * model about each completed output ({@link TtsrManager.judgedCandidates}) and
- * delivers a yes as a non-interrupting warning.
+ * delivers a yes as a non-interrupting warning. Gate rules (`gate: before`) are
+ * judged on each tool call before it runs ({@link TtsrManager.gateCandidates});
+ * a yes refuses the call.
  */
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { AstMatchStrictness, astMatch, truncateToTokens } from "@oh-my-pi/pi-natives";
+import { AstMatchStrictness, astMatch, truncateToTokens, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { countCapturingGroups, type LinearRegExp, type RegexStream } from "@oh-my-pi/pi-utils/regex";
 import { compileRuleCondition, type Rule } from "../capability/rule";
@@ -19,6 +21,8 @@ import { ensureGrammar } from "../utils/grammars";
 import {
 	compileRulePathGlobs,
 	matchesRulePathGlob,
+	mayMatchNames,
+	type NameLookup,
 	normalizeRulePath,
 	parseToolScopeToken,
 	type TtsrToolScope,
@@ -34,8 +38,14 @@ export interface TtsrMatchContext {
 	toolName?: string;
 	/** Candidate file paths associated with the current stream chunk. */
 	filePaths?: string[];
+	/** Paths whose first extension names the content's language, when they are not `filePaths`. */
+	languagePaths?: string[];
 	/** Stable key to isolate buffering (for example a tool call ID). */
 	streamKey?: string;
+	/** The call also writes text to these files that the matched content does not hold. */
+	partial?: boolean;
+	/** Where one of the files is cannot be told, so it may be any file: every path glob matches. */
+	unresolved?: boolean;
 }
 
 /** Options for {@link TtsrManager.checkDelta} and {@link TtsrManager.checkSnapshot}. */
@@ -70,6 +80,16 @@ export interface JudgedCandidate {
 	question: string;
 }
 
+/** A gate rule that covers one tool call, unless its `astCondition` turns out not to match. */
+export interface GateCandidate extends JudgedCandidate {
+	/**
+	 * Set while only the rule's `astCondition`, or names of the file still looked up, can tell whether it covers
+	 * the call. Can take minutes to settle when the language's grammar is downloaded first. True as well when that
+	 * grammar cannot be installed or loaded: the rule may cover the call, so it is not dropped.
+	 */
+	astMatch?: Promise<boolean>;
+}
+
 /** Yes-probability at or above which a judged rule counts as violated. */
 export const JUDGED_RULE_THRESHOLD = 0.7;
 /**
@@ -85,27 +105,47 @@ export function jevPrefix(text: string, maxTokens: number): string {
 	return end === text.length ? text : text.slice(0, end);
 }
 
+/** Each candidate's yes-probability from one judge request, and whether the judge read all of the content. */
+export interface RuleProbabilities {
+	/** Index for index with the candidates. */
+	probabilities: number[];
+	/** The content passed {@link JUDGED_CONTENT_MAX_TOKENS}: the judge read only its prefix. */
+	truncated: boolean;
+}
+
 /**
- * Ask every candidate's question about `output` in one request — Jev bills the
- * shared state once — and return the rules judged violated. Judge failures
- * propagate to the caller.
+ * Ask every candidate's question about `output` in one request (Jev bills the
+ * shared state once) and return each candidate's yes-probability. Judge
+ * failures propagate to the caller.
  */
+export async function judgeRuleProbabilities(
+	judge: Judge,
+	output: TtsrOutput,
+	candidates: readonly JudgedCandidate[],
+	options?: JudgeOptions,
+): Promise<RuleProbabilities> {
+	const questions: Record<string, NoulQuestion> = {};
+	for (const [index, candidate] of candidates.entries()) {
+		questions[`q${index}`] = { type: "noul", instructions: candidate.question };
+	}
+	const content = jevPrefix(output.content, JUDGED_CONTENT_MAX_TOKENS);
+	const { answers } = await judge.judge({ state: { output: output.subject, content }, questions }, options);
+	return {
+		probabilities: candidates.map((_, index) => answers[`q${index}`].noul),
+		truncated: content.length < output.content.length,
+	};
+}
+
+/** The candidates {@link judgeRuleProbabilities} judges violated. */
 export async function judgeRules(
 	judge: Judge,
 	output: TtsrOutput,
 	candidates: readonly JudgedCandidate[],
 	options?: JudgeOptions,
 ): Promise<Rule[]> {
-	const questions: Record<string, NoulQuestion> = {};
-	for (const [index, candidate] of candidates.entries()) {
-		questions[`q${index}`] = { type: "noul", instructions: candidate.question };
-	}
-	const { answers } = await judge.judge(
-		{ state: { output: output.subject, content: jevPrefix(output.content, JUDGED_CONTENT_MAX_TOKENS) }, questions },
-		options,
-	);
+	const { probabilities } = await judgeRuleProbabilities(judge, output, candidates, options);
 	return candidates
-		.filter((_, index) => answers[`q${index}`].noul >= JUDGED_RULE_THRESHOLD)
+		.filter((_, index) => probabilities[index] >= JUDGED_RULE_THRESHOLD)
 		.map(candidate => candidate.rule);
 }
 
@@ -125,6 +165,8 @@ interface TtsrEntry {
 	astConditions: string[];
 	/** Judge question; set → conditions only prefilter completed output, never stream matches. */
 	question?: string;
+	/** `gate: before`: `question` is judged on each in-scope tool call before it runs, never after output. */
+	gate: boolean;
 	scope: TtsrScope;
 	globalPathGlobs?: Bun.Glob[];
 }
@@ -578,6 +620,7 @@ export class TtsrManager {
 	#canMatchText = false;
 	#canMatchThinking = false;
 	#hasJudgedRules = false;
+	#hasGateRules = false;
 
 	constructor(settings?: TtsrSettingsSource) {
 		if (typeof settings === "function") {
@@ -703,8 +746,9 @@ export class TtsrManager {
 		return toolName ? `tool:${toolName}` : "tool";
 	}
 
-	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext): boolean {
-		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0) {
+	/** With `lookups`, also whether a name they may find could match. */
+	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext, lookups: readonly NameLookup[] = []): boolean {
+		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0 || context.unresolved) {
 			return true;
 		}
 
@@ -714,10 +758,16 @@ export class TtsrManager {
 			}
 		}
 
-		return false;
+		return entry.rule.globs?.some(glob => glob.trim() && mayMatchNames(glob, lookups)) === true;
 	}
 
-	#matchesScope(entry: TtsrEntry, context: TtsrMatchContext): boolean {
+	/** `toolAliases` (lowercase) are further names a tool scope matches besides `context.toolName`; `lookups` as above. */
+	#matchesScope(
+		entry: TtsrEntry,
+		context: TtsrMatchContext,
+		toolAliases?: readonly string[],
+		lookups: readonly NameLookup[] = [],
+	): boolean {
 		if (context.source === "text") {
 			return entry.scope.allowText;
 		}
@@ -732,10 +782,16 @@ export class TtsrManager {
 
 		const toolName = context.toolName?.trim().toLowerCase();
 		for (const toolScope of entry.scope.toolScopes) {
-			if (toolScope.toolName && toolScope.toolName !== toolName) {
+			if (toolScope.toolName && toolScope.toolName !== toolName && !toolAliases?.includes(toolScope.toolName)) {
 				continue;
 			}
-			if (toolScope.pathGlob && !matchesRulePathGlob(toolScope.pathGlob, context.filePaths)) {
+			const { pathGlob, pathPattern = "" } = toolScope;
+			if (
+				pathGlob &&
+				!context.unresolved &&
+				!matchesRulePathGlob(pathGlob, context.filePaths) &&
+				!mayMatchNames(pathPattern, lookups)
+			) {
 				continue;
 			}
 			return true;
@@ -756,11 +812,31 @@ export class TtsrManager {
 		const conditions = this.#compileConditions(rule);
 		const astConditions = (rule.astCondition ?? []).map(pattern => pattern.trim()).filter(p => p.length > 0);
 		const question = rule.question?.trim() || undefined;
+		const gate = rule.gate === "before";
+		if (gate && !question) {
+			logger.warn("TTSR gate rule has no question, skipping rule", { ruleName: rule.name });
+			return false;
+		}
 		if (conditions.length === 0 && astConditions.length === 0 && !question) {
 			return false;
 		}
 
 		const scope = this.#buildScope(rule);
+		if (gate) {
+			// Gates judge tool calls only; with no `scope` that is every tool call.
+			if (rule.scope?.length && (scope.allowText || scope.allowThinking)) {
+				logger.warn("TTSR gate rule judges tool calls only, ignoring text and thinking scope", {
+					ruleName: rule.name,
+				});
+			}
+			scope.allowText = false;
+			scope.allowThinking = false;
+			if (rule.repeatMode || rule.interruptMode) {
+				logger.warn("TTSR gate rule judges every call, ignoring repeatMode and interruptMode", {
+					ruleName: rule.name,
+				});
+			}
+		}
 		if (!this.#hasReachableScope(scope)) {
 			logger.warn("TTSR scope excludes all streams, skipping rule", {
 				ruleName: rule.name,
@@ -775,10 +851,13 @@ export class TtsrManager {
 			conditionTraits: conditions.map(analyzeCondition),
 			astConditions,
 			question,
+			gate,
 			scope,
 			globalPathGlobs,
 		});
-		if (question) {
+		if (gate) {
+			this.#hasGateRules = true;
+		} else if (question) {
 			this.#hasJudgedRules = true;
 		} else {
 			if (scope.allowText) this.#canMatchText = true;
@@ -884,9 +963,9 @@ export class TtsrManager {
 		return buffer;
 	}
 
-	/** Derive an ast-grep language alias from candidate paths (bare extension, e.g. "ts"), if any. */
-	#deriveLang(filePaths: string[] | undefined): string | undefined {
-		for (const filePath of filePaths ?? []) {
+	/** Derive an ast-grep language alias from the context's paths (bare extension, e.g. "ts"), if any. */
+	#deriveLang({ filePaths, languagePaths = filePaths }: TtsrMatchContext): string | undefined {
+		for (const filePath of languagePaths ?? []) {
 			const ext = path.extname(normalizeRulePath(filePath));
 			if (ext.length > 1) {
 				return ext.slice(1).toLowerCase();
@@ -909,7 +988,7 @@ export class TtsrManager {
 			return [];
 		}
 
-		const lang = this.#deriveLang(context.filePaths);
+		const lang = this.#deriveLang(context);
 		if (!lang) {
 			return [];
 		}
@@ -954,7 +1033,18 @@ export class TtsrManager {
 		return matches;
 	}
 
-	async #astConditionsMatch(patterns: string[], source: string, lang: string): Promise<boolean> {
+	/**
+	 * Whether any of `patterns` matches `source`. `withoutGrammar` is the answer when the on-demand
+	 * grammar of `lang` cannot be installed or loaded; an unsupported language never matches. A
+	 * `partial` source always matches otherwise, since the rest of the text may.
+	 */
+	async #astConditionsMatch(
+		patterns: string[],
+		source: string,
+		lang: string,
+		withoutGrammar = false,
+		partial = false,
+	): Promise<boolean> {
 		try {
 			await ensureGrammar({ lang });
 			const result = await astMatch({
@@ -964,14 +1054,15 @@ export class TtsrManager {
 				strictness: AstMatchStrictness.Smart,
 				limit: 1,
 			});
-			return result.totalMatches > 0;
+			return partial || result.totalMatches > 0;
 		} catch (error) {
-			logger.warn("TTSR ast match failed, treating as no match", {
+			const matched = withoutGrammar && wasmGrammarFor({ lang }) !== null;
+			logger.warn(`TTSR ast match failed, treating as ${matched ? "a possible" : "no"} match`, {
 				patterns,
 				lang,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return false;
+			return matched;
 		}
 	}
 
@@ -988,9 +1079,25 @@ export class TtsrManager {
 		return false;
 	}
 
-	/** True when any registered rule is judged (`question`). */
+	/** True when any registered rule is judged after output (`question` without `gate`). */
 	hasJudgedRules(): boolean {
 		return this.#settings.enabled && this.#hasJudgedRules;
+	}
+
+	/** True when any registered rule gates tool calls before they run (`gate: before`). */
+	hasGateRules(): boolean {
+		return this.#settings.enabled && this.#hasGateRules;
+	}
+
+	/** Whether a gate rule is scoped to a tool of any of `names` (lowercase), path globs aside. */
+	gatesTool(names: readonly string[]): boolean {
+		if (!this.hasGateRules()) return false;
+		for (const { gate, scope } of this.#rules.values()) {
+			if (!gate) continue;
+			if (scope.allowAnyTool) return true;
+			if (scope.toolScopes.some(({ toolName }) => !toolName || names.includes(toolName))) return true;
+		}
+		return false;
 	}
 
 	/**
@@ -1006,6 +1113,7 @@ export class TtsrManager {
 		for (const entry of this.#rules.values()) {
 			if (
 				!entry.question ||
+				entry.gate ||
 				!this.#canTrigger(entry.rule) ||
 				!this.#matchesScope(entry, context) ||
 				!this.#matchesGlobalPaths(entry, context) ||
@@ -1018,8 +1126,57 @@ export class TtsrManager {
 		return candidates;
 	}
 
-	async #passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): Promise<boolean> {
-		if (entry.conditions.length === 0 && entry.astConditions.length === 0) {
+	/**
+	 * Gate rules to ask about one tool call before it runs: in scope, inside the
+	 * rule's path globs, and past the `condition`/`astCondition` prefilter. No
+	 * repeat gate: a refused call retried unchanged is judged again. Tool scopes
+	 * match `context.toolName` or any of `toolAliases` (lowercase). A rule that only
+	 * a name `lookups` finds could match stays undecided until they are loaded.
+	 */
+	gateCandidates(
+		content: string,
+		context: TtsrMatchContext,
+		toolAliases?: readonly string[],
+		lookups: readonly NameLookup[] = [],
+	): GateCandidate[] {
+		if (!this.hasGateRules()) {
+			return [];
+		}
+		const candidates: GateCandidate[] = [];
+		for (const entry of this.#rules.values()) {
+			if (!entry.gate || !entry.question) continue;
+			const matches = (paths: TtsrMatchContext, pending?: readonly NameLookup[]) =>
+				this.#matchesScope(entry, paths, toolAliases, pending) && this.#matchesGlobalPaths(entry, paths, pending);
+			const matched = matches(context);
+			if (!matched && !matches(context, lookups)) continue;
+			let passes = this.#passesPrefilter(entry, content, context);
+			if (passes === false) continue;
+			if (!matched) {
+				const named = Promise.all(lookups.map(lookup => lookup.load())).then(names => {
+					const known = names.filter(found => found !== undefined).flat();
+					return (
+						names.includes(undefined) ||
+						matches({ ...context, filePaths: [...(context.filePaths ?? []), ...known] })
+					);
+				});
+				passes = Promise.all([passes, named]).then(results => results.every(Boolean));
+			}
+			candidates.push({
+				rule: entry.rule,
+				question: entry.question,
+				astMatch: passes === true ? undefined : passes,
+			});
+		}
+		return candidates;
+	}
+
+	/**
+	 * Whether `content` passes the entry's prefilter; a promise when only its `astCondition` can tell.
+	 * A gate rule also passes when the grammar its `astCondition` needs is unavailable, or when the call
+	 * writes text there that `content` does not hold.
+	 */
+	#passesPrefilter(entry: TtsrEntry, content: string, context: TtsrMatchContext): boolean | Promise<boolean> {
+		if (entry.conditions.length === 0 ? entry.astConditions.length === 0 : context.partial) {
 			return true;
 		}
 		if (
@@ -1030,10 +1187,9 @@ export class TtsrManager {
 		) {
 			return true;
 		}
-		const lang = context.source === "tool" ? this.#deriveLang(context.filePaths) : undefined;
-		return lang !== undefined && entry.astConditions.length > 0
-			? this.#astConditionsMatch(entry.astConditions, content, lang)
-			: false;
+		const lang = context.source === "tool" ? this.#deriveLang(context) : undefined;
+		if (lang === undefined || entry.astConditions.length === 0) return false;
+		return this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate, context.partial);
 	}
 
 	/**
@@ -1209,6 +1365,7 @@ export class TtsrManager {
 		this.#canMatchText = replacement.#canMatchText;
 		this.#canMatchThinking = replacement.#canMatchThinking;
 		this.#hasJudgedRules = replacement.#hasJudgedRules;
+		this.#hasGateRules = replacement.#hasGateRules;
 		this.resetBuffer();
 
 		if (!this.#settings.enabled) return registered;

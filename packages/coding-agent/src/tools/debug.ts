@@ -37,6 +37,7 @@ import type { ToolSession } from ".";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import type { OutputMeta } from "./output-meta-format";
+import { openedPaths, payloadPaths } from "./opened-paths";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
@@ -548,6 +549,9 @@ function resolveDisassemblyReference(
 	);
 }
 
+/** The debugger sessions of this process, once a call loaded them; there are none before. */
+let loadedSessions: DapSessionManager | undefined;
+
 export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDetails> {
 	readonly name = "debug";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
@@ -594,6 +598,24 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		return cfgDebugEnabled.get(session.settings) ? new DebugTool(session) : null;
 	}
 
+	/**
+	 * The source file of a breakpoint, the program, which is found from the call's own `cwd`, and the files in the
+	 * arguments of a custom request, which the adapter can also look up from the directory it runs in.
+	 */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { action, program, file, cwd, arguments: request } = args as Partial<DebugParams>;
+		const names = typeof file === "string" ? [file] : [];
+		if (typeof program === "string") {
+			names.push(cwd ? resolveToCwd(program, resolveToCwd(cwd, this.session.cwd)) : program);
+		}
+		const opened = openedPaths(names, this.session);
+		if (action !== "custom_request" || !request) return opened;
+		const running = loadedSessions?.listSessions().map(session => session.cwd) ?? [];
+		return [...(opened ?? []), ...payloadPaths(request, [this.session.cwd, ...running])];
+	}
+
+	readonly waitsFor = () => everyCall;
+
 	async execute(
 		_toolCallId: string,
 		params: DebugParams,
@@ -602,7 +624,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<DebugExecutionDetails>> {
 		// One debugger session drives a live program the batch's earlier calls may have rebuilt or changed.
-		const earlier = earlierCalls(context, signal, everyCall);
+		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
 		// Keep adapter config and transport off the startup graph while leaving
 		// the wrapper, schema, and approval available to the tool registry.
@@ -614,6 +636,7 @@ export class DebugTool implements AgentTool<typeof debugSchema, DebugExecutionDe
 			selectAttachAdapter,
 			selectLaunchAdapter,
 		} = await import("../dap");
+		loadedSessions = dapSessionManager;
 		const timeoutSec = clampTimeout("debug", params.timeout, cfgToolsMaxTimeout.get(this.session.settings));
 		const timeoutSignal = AbortSignal.timeout(timeoutSec * 1000);
 		const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;

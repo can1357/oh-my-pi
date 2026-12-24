@@ -115,6 +115,12 @@ export interface SchemeWritePolicy {
 	 * waits for every earlier conflicting call of the batch.
 	 */
 	rewrites?(url: InternalUrl, session: ToolSession | undefined): string | undefined;
+	/**
+	 * The local files a handler write of `content` to this URL would change now, `conflict://*` included. A rule gate
+	 * judges the write on them and hands them over as `toolCall.context.judgedTargets`; the handler then changes no
+	 * other file.
+	 */
+	changes?(url: InternalUrl, content: string, session: ToolSession): Promise<readonly string[]>;
 }
 
 /**
@@ -324,6 +330,8 @@ export interface ResolveContext {
 	sessionId?: string;
 	/** Registry that owns the calling session; defaults to the process-wide registry. */
 	agentRegistry?: AgentRegistryApi;
+	/** The calling agent's id in {@link agentRegistry}, for the names that depend on the caller (`agent://parent`). */
+	agentId?: string;
 	/** Settings of the calling session (used by `issue://`/`pr://` for cache TTLs). */
 	settings?: Settings;
 	/** Caller's abort signal. */
@@ -491,6 +499,22 @@ export interface ProtocolHandler {
 	 * N bytes" result and may carry transcript-only display details.
 	 */
 	write?(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult | void>;
+	/**
+	 * The file `url` opens, as rules name it: parsed by the function {@link locate}, {@link resolve} or {@link write}
+	 * parses it with, every spelling of one file (percent-encoding, `//`, `/./`, a default file left out) reduced to
+	 * the same names. `context` holds what the names depend on (skills, agents, settings), when the caller has it.
+	 * Throws where the handler would refuse the URL. `null` states that rules match the scheme's URLs as they are
+	 * written. Every handler must say one or the other: the router refuses a built-in one that does not, and matches
+	 * the URLs of any other as they are written.
+	 */
+	openedNames?: ((url: InternalUrl, context?: ResolveContext) => string[]) | null;
+	/**
+	 * Further names of the file `url` opens that take a lookup, such as those of other roots holding it; undefined when
+	 * the lookup fails. Only a `gate: before` rule that names the scheme asks for them.
+	 */
+	otherNames?(url: InternalUrl, context?: ResolveContext): Promise<string[] | undefined>;
+	/** The last segment that every name {@link otherNames} finds for `url` has; undefined when it can differ. */
+	otherNamesEnd?(url: InternalUrl): string | undefined;
 	/** Mirror-edit hooks: present exactly when `spec.write.edits` is set (the router enforces this at registration). */
 	readonly edit?: RemoteEditHooks;
 	/**

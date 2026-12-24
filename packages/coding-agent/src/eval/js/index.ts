@@ -53,6 +53,7 @@ export default {
 			onStatus: opts.onStatus,
 			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
+			origin: opts.origin,
 			session: opts.session,
 			localRoots: resolveEvalUrlRoots(opts.session),
 		});

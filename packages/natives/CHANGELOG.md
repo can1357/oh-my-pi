@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `editInspect()` results now include `sections`, each touched file's part of the payload, and `unseen`, the files that also get text the payload does not hold; an optional `roots` argument resolves paths as an edit session does ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `EditSession.targets()` reports the file an edit would write for each path it names, and passing that answer to `EditSession.apply()` as `targets` keeps the edit to those files; `EditUrlResolution.mirror` marks a URL answer that is a local copy of a remote file, which is no target ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

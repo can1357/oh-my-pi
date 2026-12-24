@@ -30,6 +30,7 @@ import {
 	buildDirectoryResource,
 	contentTypeForPath,
 	ensureCreatableWithinRoot,
+	relativePathName,
 	UrlContainmentError,
 	validateRelativePath,
 } from "./filesystem-resource";
@@ -95,6 +96,14 @@ function findUrlSkill(url: InternalUrl, skills: readonly Skill[]): UrlSkill {
 	return { skill, urlPath };
 }
 
+/** The path `urlPath` names inside its skill, after traversal checks; undefined for the skill's instruction file. */
+function skillRelativePath(urlPath: string): string | undefined {
+	if (!urlPath || urlPath === "/") return undefined;
+	const relativePath = decodeURIComponent(urlPath.slice(1));
+	validateRelativePath(relativePath, "skill");
+	return relativePath;
+}
+
 /**
  * Path `urlPath` addresses inside `skill`, after traversal and plugin-root containment
  * checks. An empty path addresses the skill's instruction file, or its base
@@ -109,11 +118,10 @@ async function skillTargetPath(
 	contain = false,
 ): Promise<SkillTarget> {
 	let resolvedPath: string;
-	if (!urlPath || urlPath === "/") {
+	const relativePath = skillRelativePath(urlPath);
+	if (relativePath === undefined) {
 		resolvedPath = path.resolve(directory ? skill.baseDir : skill.filePath);
 	} else {
-		const relativePath = decodeURIComponent(urlPath.slice(1));
-		validateRelativePath(relativePath, "skill");
 		resolvedPath = path.resolve(skill.baseDir, relativePath);
 		const resolvedBaseDir = path.resolve(skill.baseDir);
 		if (!resolvedPath.startsWith(resolvedBaseDir + path.sep) && resolvedPath !== resolvedBaseDir) {
@@ -371,6 +379,16 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			// which now finds the old skill gone and rediscovers it.
 			return readSkillTarget(url, await locateSkillTarget(url, context, false));
 		}
+	}
+
+	/** A bare URL and one of the instruction file it reads share both names. A skill not loaded yet is named as spelled. */
+	openedNames(url: InternalUrl, context?: ResolveContext): string[] {
+		const known = findKnownUrlSkill(url, context?.skills ?? getActiveSkills());
+		const base = `skill://${known?.skill.name ?? (url.rawHost || url.hostname)}`;
+		const main = known ? relativePathName(path.relative(known.skill.baseDir, known.skill.filePath)) : "SKILL.md";
+		const relativePath = skillRelativePath(known?.urlPath ?? url.pathname);
+		const name = relativePath === undefined ? main : relativePathName(relativePath);
+		return name === main ? [base, `${base}/${name}`] : [`${base}/${name}`];
 	}
 
 	/**

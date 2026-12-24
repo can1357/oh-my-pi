@@ -4,7 +4,7 @@
 //! Threading and callbacks live in the napi layer; this type is single
 //! threaded and pure apart from file reads and the writer trait.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
@@ -13,14 +13,14 @@ use crate::{
 		BlockContextSource, CompactDiffOptions, build_compact_diff_preview, generate_diff_string,
 	},
 	engine::{
-		EditMode, FileOp, FileOpIntent, HeaderKind, Location, ModeEngine, PreviewFile, Resolved,
-		StagedFile,
+		EditMode, FileOp, FileOpIntent, HeaderKind, Location, ModeEngine, NamedTarget, PreviewFile,
+		Resolved, StagedFile,
 	},
 	error::{EditError, EditResult},
 	files::{FileCache, FileSource},
 	modes::hashline::syntax::{MAX_PARSED_SOURCE_BYTES, has_syntax_oracle},
 	notebook,
-	path_policy::{PathPolicy, UrlAnswer},
+	path_policy::{PathPolicy, UrlAnswer, removal_destination, write_destination},
 	store::{EditStore, file_hash, seen_lines_from_body},
 	stream_json::ArgStream,
 	text::{normalize_to_lf, strip_bom, utf16_len},
@@ -136,6 +136,38 @@ pub const EDIT_RESULT_SEPARATOR: &str = "\n\n";
 /// count as seen, so a run of up to `2 * N + 1` rows renders whole.
 const RESPONSE_ADDED_RUN_CONTEXT_LINES: usize = 20;
 
+/// A path an edit names and the file it edits for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditTarget {
+	pub authored: String,
+	/// `None` for a missing path with no single file to recover it to.
+	pub file:     Option<TargetFile>,
+}
+
+/// The file of an [`EditTarget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFile {
+	pub resolved:  Resolved,
+	/// The entry the edit changes, when it was looked up: where the location
+	/// led, symlinks followed, or for a removed file the entry removed, which
+	/// may be a link itself.
+	pub canonical: Location,
+	/// Where the location led then, every symlink followed.
+	pub followed:  Location,
+}
+
+/// The `canonical` and `followed` of a [`TargetFile`] at `path` now; `None`
+/// where that cannot be told.
+fn destinations(path: &Path, removed: bool) -> (Option<Location>, Option<Location>) {
+	let followed = write_destination(path).map(Location::Disk);
+	let changed = if removed {
+		removal_destination(path).map(Location::Disk)
+	} else {
+		followed.clone()
+	};
+	(changed, followed)
+}
+
 /// Per-call edit session.
 pub struct Session {
 	config:          SessionConfig,
@@ -149,6 +181,8 @@ pub struct Session {
 	final_pass_done: bool,
 	/// Apply began: URL answers provided from here on belong to apply.
 	applying:        bool,
+	/// See [`Self::settle_targets`].
+	settled:         Option<Vec<EditTarget>>,
 }
 
 impl Session {
@@ -171,6 +205,7 @@ impl Session {
 			previewed: 0,
 			final_pass_done: false,
 			applying: false,
+			settled: None,
 		}
 	}
 
@@ -246,25 +281,123 @@ impl Session {
 		self.generation += 1;
 	}
 
+	/// Keep [`Self::apply`] to `targets`, the [`Self::targets`] of the same
+	/// arguments looked up earlier: missing paths take their answers from them,
+	/// never from a new search, and an edit of any other file fails before the
+	/// first write.
+	pub fn settle_targets(&mut self, targets: Vec<EditTarget>) {
+		self.settled = Some(targets);
+	}
+
 	/// Enter the apply phase (idempotent), stage the finished arguments in
 	/// memory without writing, and list the authored paths that were missing
 	/// on disk with no recovery answer, so the host can answer them before
 	/// [`Self::apply`] writes anything. Staging failures are left for
-	/// [`Self::apply`] to raise. Empty while the arguments are incomplete.
+	/// [`Self::apply`] to raise. Empty while the arguments are incomplete, and
+	/// with settled targets, which answer every miss.
 	pub fn apply_recovery_misses(&mut self) -> Vec<String> {
 		self.begin_apply();
+		loop {
+			self.files.clear();
+			let snapshot = self.args.snapshot();
+			if !snapshot.complete {
+				return Vec::new();
+			}
+			// A probe: staging into the live store would record what a rejection
+			// reveals (unseen lines become seen, so the real apply passes the
+			// guard) and move clipboard registers.
+			let _ = self
+				.engine
+				.stage(&snapshot, &mut self.files, &self.store.fork());
+			let misses = self.files.take_recovery_misses();
+			let Some(settled) = &self.settled else {
+				return misses;
+			};
+			if misses.is_empty() {
+				return misses;
+			}
+			for authored in misses {
+				let file = settled
+					.iter()
+					.find(|target| target.authored == authored)
+					.and_then(|target| target.file.as_ref())
+					.map(|file| file.resolved.clone());
+				self.files.provide_recovery(authored, file);
+			}
+		}
+	}
+
+	/// The file the arguments edit for each path they name, move destinations
+	/// included, resolved as staging resolves it. Stages and reads nothing.
+	/// An internal URL is reported with the local file behind it, and left out
+	/// when it edits none (a remote file) or has no host answer, which
+	/// [`Self::take_unresolved`] then lists; paths missing without a recovery
+	/// answer are left for [`Self::take_recovery_misses`].
+	pub fn targets(&mut self) -> Vec<EditTarget> {
 		self.files.clear();
 		let snapshot = self.args.snapshot();
-		if !snapshot.complete {
-			return Vec::new();
-		}
-		// A probe: staging into the live store would record what a rejection
-		// reveals (unseen lines become seen, so the real apply passes the
-		// guard) and move clipboard registers.
-		let _ = self
+		self
 			.engine
-			.stage(&snapshot, &mut self.files, &self.store.fork());
-		self.files.take_recovery_misses()
+			.resolve_targets(&snapshot, &mut self.files, &self.store)
+			.into_iter()
+			.filter(|target| !self.files.is_mirror(&target.resolved.display))
+			.map(|NamedTarget { authored, resolved: mut file, removed }| {
+				let file = (!self.files.is_unrecovered(&authored)).then(|| {
+					let policy = &self.config.policy;
+					let Location::Disk(path) = &file.location;
+					if policy.url_key(&file.display).is_some() {
+						let shown = path.strip_prefix(&policy.cwd).unwrap_or(path);
+						file.display = shown.to_string_lossy().into_owned();
+					}
+					let (canonical, followed) = destinations(path, removed);
+					TargetFile {
+						canonical: canonical.unwrap_or_else(|| file.location.clone()),
+						followed:  followed.unwrap_or_else(|| file.location.clone()),
+						resolved:  file,
+					}
+				});
+				EditTarget { authored, file }
+			})
+			.collect()
+	}
+
+	/// Refuse files the edit was not settled on, among them one a symlink or an
+	/// internal URL leads to only since. Remote files always pass: only their
+	/// local copy has a location, and the host fetches it anew for each call.
+	fn check_settled(&self, staged: &[StagedFile]) -> EditResult<()> {
+		let Some(settled) = &self.settled else {
+			return Ok(());
+		};
+		let is_settled = |location: &Location, removed: bool| {
+			let Location::Disk(path) = location;
+			let (canonical, followed) = destinations(path, removed);
+			settled
+				.iter()
+				.filter_map(|target| target.file.as_ref())
+				.any(|known| {
+					known.resolved.location == *location
+						&& canonical.as_ref() == Some(&known.canonical)
+						&& followed.as_ref() == Some(&known.followed)
+				})
+		};
+		let changed = staged
+			.iter()
+			.flat_map(|file| {
+				let moved = file.move_to.as_ref();
+				let removed = file.op == FileOp::Delete || moved.is_some();
+				std::iter::once((&file.display, &file.location, removed))
+					.chain(moved.map(|to| (&to.display, &to.location, false)))
+			})
+			.find(|(display, location, removed)| {
+				!self.files.is_mirror(display) && !is_settled(location, *removed)
+			});
+		let Some((display, ..)) = changed else {
+			return Ok(());
+		};
+		Err(EditError::apply(format!(
+			"This edit would change {display}, which was not checked: the edit or the files on disk \
+			 changed after the check. Nothing was written; re-read the file and send the edit again."
+		)))
 	}
 
 	/// Enter the apply phase (idempotent) and list the internal URL targets
@@ -352,6 +485,7 @@ impl Session {
 			return Err(EditError::parse("Edit arguments were incomplete"));
 		}
 		let staged = self.engine.stage(&snapshot, &mut self.files, &self.store)?;
+		self.check_settled(&staged)?;
 		for file in &staged {
 			self.files.enforce_write(
 				&file.display,
@@ -639,25 +773,29 @@ mod tests {
 	}
 
 	fn patch_session(root: &std::path::Path, input: &str) -> Session {
+		session_for(root, EditMode::ApplyPatch, &serde_json::json!({ "input": input }))
+	}
+
+	fn session_for(root: &std::path::Path, mode: EditMode, args: &serde_json::Value) -> Session {
 		let config = SessionConfig {
-			mode:               EditMode::ApplyPatch,
-			policy:             PathPolicy {
+			mode,
+			policy: PathPolicy {
 				cwd:                  root.to_owned(),
 				home_dir:             root.to_owned(),
-				url_schemes:          Vec::new(),
+				url_schemes:          vec!["local".to_owned()],
 				url_alias_schemes:    Vec::new(),
 				plan_writable_roots:  Vec::new(),
 				plan_active:          false,
 				block_auto_generated: false,
 			},
-			allow_fuzzy:        true,
-			fuzzy_threshold:    0.95,
+			allow_fuzzy: true,
+			fuzzy_threshold: 0.95,
 			enforce_seen_lines: false,
-			max_columns:        0,
-			raw_input:          false,
+			max_columns: 0,
+			raw_input: false,
 		};
 		let mut session = Session::new(config, EditStore::new());
-		session.set_args_json(&serde_json::json!({ "input": input }).to_string());
+		session.set_args_json(&args.to_string());
 		session.finish();
 		session
 	}
@@ -708,6 +846,86 @@ mod tests {
 		assert_eq!(session.apply_recovery_misses(), ["src/a.ts"]);
 		session.provide_recovery("src/a.ts".to_owned(), Some(answer));
 		assert!(session.apply_recovery_misses().is_empty());
+	}
+
+	/// The missing paths, then the paths edited as another file once every miss
+	/// is answered with `deep/<path>`.
+	fn targets_of(mode: EditMode, args: &serde_json::Value) -> (Vec<String>, Vec<(String, String)>) {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("here.ts"), "old\n").unwrap();
+		let mut session = session_for(tmp.path(), mode, args);
+		session.targets();
+		let missed = session.take_recovery_misses();
+		for authored in &missed {
+			let display = format!("deep/{authored}");
+			let location = tmp.path().join(&display).into();
+			session.provide_recovery(authored.clone(), Some(Resolved { location, display }));
+		}
+		let targets = session.targets();
+		assert!(session.take_recovery_misses().is_empty());
+		let recovered = targets
+			.into_iter()
+			.map(|target| (target.authored, target.file.unwrap().resolved.display))
+			.filter(|(authored, file)| authored != file)
+			.collect();
+		(missed, recovered)
+	}
+
+	#[test]
+	fn only_paths_an_edit_needs_to_exist_are_recovered_targets() {
+		use serde_json::json;
+		let recovered = (vec!["a.ts".to_owned()], vec![("a.ts".to_owned(), "deep/a.ts".to_owned())]);
+		let literal = (Vec::new(), Vec::new());
+		let update = json!({ "op": "update", "diff": "@@\n-old\n+new" });
+		let create = json!({ "op": "create", "diff": "new" });
+		for (mode, args, expected) in [
+			(EditMode::Patch, json!({ "path": "a.ts", "edits": [update] }), &recovered),
+			(EditMode::Patch, json!({ "path": "here.ts", "edits": [update] }), &literal),
+			(EditMode::Patch, json!({ "path": "a.ts", "edits": [create, update] }), &literal),
+			(
+				EditMode::Replace,
+				json!({ "path": "a.ts", "old_string": "old", "new_string": "new" }),
+				&recovered,
+			),
+			(
+				EditMode::Sloppy,
+				json!({ "input": "@@:open a.ts\n@@:find\nold\n@@:rep\nnew" }),
+				&recovered,
+			),
+			(
+				EditMode::Sloppy,
+				json!({ "input": "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch" }),
+				&literal,
+			),
+			(EditMode::Hashline, json!({ "input": "[a.ts#ABCD]\nPUT 1.=1:\n+new" }), &literal),
+		] {
+			assert_eq!(&targets_of(mode, &args), expected, "{mode:?} {args}");
+		}
+	}
+
+	#[test]
+	fn apply_patch_recovers_no_path_the_patch_itself_added_or_removed() {
+		let patch = |sections: &str| serde_json::json!({ "input": format!("*** Begin Patch\n{sections}\n*** End Patch") });
+		let update = |path: &str| format!("*** Update File: {path}\n@@\n-old\n+new");
+		for sections in [
+			format!("*** Add File: a.ts\n+old\n{}", update("a.ts")),
+			format!("*** Delete File: here.ts\n{}", update("here.ts")),
+			format!("*** Update File: here.ts\n*** Move to: a.ts\n{}", update("a.ts")),
+			format!("*** Update File: local://notes.md\n*** Move to: a.ts\n{}", update("a.ts")),
+		] {
+			assert_eq!(
+				targets_of(EditMode::ApplyPatch, &patch(&sections)),
+				(vec![], vec![]),
+				"{sections}"
+			);
+		}
+		let mixed = format!("{}\n{}\n*** Delete File: b.ts", update("here.ts"), update("a.ts"));
+		let (missed, targets) = targets_of(EditMode::ApplyPatch, &patch(&mixed));
+		assert_eq!(missed, ["a.ts", "b.ts"]);
+		assert_eq!(targets, [
+			("a.ts".to_owned(), "deep/a.ts".to_owned()),
+			("b.ts".to_owned(), "deep/b.ts".to_owned()),
+		]);
 	}
 
 	#[test]

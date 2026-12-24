@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- An opt-in tool guard (`tools.guard.enabled`) asks the judge model about risky tool calls and refuses those the user did not ask for ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
+- TTSR rules can gate tool calls before they run: a `question` rule with `gate: before` is judged on each in-scope tool call and a yes refuses it; `onJudgeError` covers judge failures, and judged-rule requests count toward the cost cap ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
+### Changed
+
+- `lsp` no longer applies edits a language server sends outside a running command or raw request ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
+### Fixed
+
+- TTSR rules now match the full text of files the edit tool creates, including `*** Add File:` in `apply_patch` mode ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- TTSR rules now match the text a `write` puts in the file, without the `[path#TAG]` headers and `N:` prefixes hashline mode strips from it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `security_scan` now resolves a relative `output_root` in the session's working directory and expands `~` in it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

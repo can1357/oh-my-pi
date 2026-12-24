@@ -202,6 +202,12 @@ interface RefLookup {
 	storage?: SessionStorage;
 }
 
+/** The ref `agentId` names: exact, then case-insensitive, since agent ids are human-typed (e.g. AuthLoader). */
+function findAgentRef(refs: readonly AgentRef[], agentId: string): AgentRef | undefined {
+	const lower = agentId.toLowerCase();
+	return refs.find(ref => ref.id === agentId) ?? refs.find(ref => ref.id.toLowerCase() === lower);
+}
+
 /**
  * `full` for `history://current/full`, `bare` for `history://current` (which
  * means the same unless an agent is named `current`), undefined for any other
@@ -559,6 +565,32 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		return historyPromptDoc.trim();
 	}
 
+	/** The agent by its registered id, whatever case the URL writes it in; `current` and `current/full` name one branch. */
+	openedNames(url: InternalUrl, context?: ResolveContext): string[] {
+		const agentId = url.rawHost || url.hostname;
+		const refs = (context?.agentRegistry ?? AgentRegistry.global()).list();
+		const ref = findAgentRef(
+			refs.filter(candidate => candidate.kind !== "advisor"),
+			agentId,
+		);
+		const current = currentRoute(url);
+		const own = context?.agentId;
+		if (current === "full" || (current && !ref)) {
+			return ["history://current", "history://current/full", ...(own ? [`history://${own}`] : [])];
+		}
+		const id = ref?.id ?? agentId;
+		return id && id === own ? [`history://${id}`, "history://current"] : [`history://${id}`];
+	}
+
+	/** The id of a retained transcript that no registered agent has, whatever case the URL writes it in. */
+	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+		const agentId = url.rawHost || url.hostname;
+		if (!agentId || currentRoute(url)) return [];
+		const { ref, root, storage } = await this.#lookup(agentId, context);
+		const id = ref?.id ?? (await this.#findTranscript(agentId, root, storage))?.id;
+		return id ? [`history://${id}`] : [];
+	}
+
 	/**
 	 * The JSONL session file the transcript is rendered from. The index and
 	 * `history://current/full` render from memory, so they locate to null, as
@@ -606,13 +638,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
 		const { visible, root, storage } = await this.#roster(context);
-		let ref = visible.find(candidate => candidate.id === agentId);
-		if (!ref) {
-			// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
-			const lower = agentId.toLowerCase();
-			ref = visible.find(candidate => candidate.id.toLowerCase() === lower);
-		}
-		return { ref, visible, root, storage };
+		return { ref: findAgentRef(visible, agentId), visible, root, storage };
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {

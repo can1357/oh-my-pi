@@ -26,7 +26,7 @@ export async function findSuffixMatchCached(
 ): Promise<{ absolutePath: string; displayPath: string } | null> {
 	const hit = cache.get(rawPath);
 	if (hit !== undefined) return hit;
-	const result = await findUniqueWorkspaceSuffix(rawPath, session.cwd, signal);
+	const result = (await findUniqueWorkspaceSuffix(rawPath, session.cwd, signal)) ?? null;
 	cache.set(rawPath, result);
 	return result;
 }

@@ -25,14 +25,15 @@ import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
-import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
+import { formatPathRelativeToCwd, isInternalUrlPath, resolveToCwd } from "./path-utils";
 
 // Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
 // so the schema does NOT enum-restrict voice_id; this constant drives the description and
 // the voices the shell's `say` matches by name.
 export const XAI_BUILTIN_VOICES = ["ara", "eve", "leo", "rex", "sal"] as const;
 
-type TtsCodec = "mp3" | "wav";
+const TTS_CODECS = ["mp3", "wav"] as const;
+type TtsCodec = (typeof TTS_CODECS)[number];
 
 /** One tool call may fall through every backend in the chain, so the cap is the
  *  shared floor, not xAI's own 60,000-character limit. */
@@ -49,6 +50,19 @@ const ttsSchema = type({
 	sample_rate: "number.integer?",
 	bit_rate: "number.integer?",
 });
+
+/**
+ * The files a call can write: the one it names, and its siblings in each codec, since the speech model that answers
+ * decides which codec is written.
+ */
+export function ttsFiles(args: unknown, cwd: string): string[] {
+	const { output_path: file } = args as Partial<typeof ttsSchema.infer>;
+	if (!file) return [];
+	// `execute` refuses to write an internal URL.
+	if (isInternalUrlPath(file)) return [file];
+	const outputPath = resolveToCwd(file, cwd);
+	return [file, ...TTS_CODECS.map(codec => resolveCodecPath(outputPath, codec))];
+}
 
 type TtsResult = AgentToolResult<TtsToolDetails, typeof ttsSchema.infer>;
 

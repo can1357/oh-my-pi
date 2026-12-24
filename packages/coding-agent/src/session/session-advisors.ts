@@ -45,6 +45,7 @@ import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
+import type { ToolGuard, ToolGuardAgent } from "../tools/tool-guard";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
 	type AdvisorReviewMode,
@@ -499,9 +500,14 @@ export interface AdvisorToolFactory {
 	names(): readonly string[];
 	/**
 	 * Build the granted `names` against a new tool session. `agent` names who calls them for extension hooks and
-	 * approvals (default: the advisor).
+	 * approvals (default: the advisor). Calls a tool makes itself (an eval cell's) run under `getToolContext`,
+	 * the caller's own context; without it, under the primary's.
 	 */
-	create(names: ReadonlySet<string>, agent?: ExtensionAgentIdentity): AdvisorToolSlate;
+	create(
+		names: ReadonlySet<string>,
+		agent?: ExtensionAgentIdentity,
+		getToolContext?: () => AgentToolContext | undefined,
+	): AdvisorToolSlate;
 }
 
 /** Inputs that configure the advisor roster owned by a session. */
@@ -576,6 +582,8 @@ export interface SessionAdvisorsHost {
 	planModeState(): PlanModeState | undefined;
 	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
+	/** A tool guard of the advisor's own: it reads the advisor's transcript, and its refusals stop only the advisor. */
+	createToolGuard?(agent: ToolGuardAgent): ToolGuard;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	sendCustomMessage(message: CustomMessagePayload, options?: AdvisorMessageDeliveryOptions): Promise<boolean>;
@@ -1476,7 +1484,15 @@ export class SessionAdvisors {
 				config.tools === undefined ? new Set([...ADVISOR_DEFAULT_TOOL_NAMES, "recall"]) : new Set(config.tools);
 			// A fresh slate per advisor: tool state such as repeat-read counts must
 			// reflect this advisor's own reads, not its siblings' (#18834).
-			const slate = this.#advisorTools?.create(names);
+			const toolGuard = this.#host.createToolGuard?.({
+				messages: () => advisorAgent.state.messages,
+				stop: reason => {
+					logger.warn("tool guard stopped an advisor review", { advisor: advisorName, reason });
+					advisorReviewStopped = true;
+					advisorAgent.abort(new Error(reason));
+				},
+			});
+			const slate = this.#advisorTools?.create(names, undefined, () => getAdvisorScopedToolContext());
 			const tools = (slate?.tools ?? []).filter(t => names.has(t.name));
 			const advisorLoopTools: AgentTool<any>[] = [adviseTool, ...tools];
 			const advisorToolMap = new Map<string, AgentTool<any>>();
@@ -1537,13 +1553,14 @@ export class SessionAdvisors {
 			// The primary's context, scoped to this advisor: a tool that cancels
 			// (`ask`) stops the advisor, and `bash` / `toolInterceptor` judge commands
 			// against the tools the advisor has, not the primary's.
-			const getAdvisorScopedToolContext: SessionAdvisorsOptions["getToolContext"] = toolCall => {
+			const getAdvisorScopedToolContext: NonNullable<SessionAdvisorsOptions["getToolContext"]> = toolCall => {
 				const context = this.#advisorGetToolContext?.(toolCall);
 				if (!context) return undefined;
 				return {
 					...context,
 					abort: () => advisorAgent.abort(),
 					toolNames: advisorAgent.state.tools.map(tool => tool.name),
+					toolGuard,
 				};
 			};
 			const advisorCursorExecHandlers = async () => {
@@ -1560,6 +1577,8 @@ export class SessionAdvisors {
 					// `always-ask`.
 					getToolContext: () => getAdvisorScopedToolContext(),
 					getJudge: (purpose, s) => this.#host.getJudge?.(purpose, s),
+					runToolGuard: async (tool, args, tier, signal) =>
+						toolGuard?.check({ toolCallId: `cursor:${tool.name}`, tool, args, tier }, signal),
 					allowDirectFileMutation: advisorCanMutateFiles,
 					// Gated on the advisor's own grant: the factory builds a fresh
 					// tool, so handing it over unconditionally would give a roster
@@ -1715,6 +1734,7 @@ export class SessionAdvisors {
 				prompt: async input => {
 					let quarantined: string | undefined;
 					advisorLoopGuard.reset();
+					toolGuard?.startRun();
 					advisorReviewStopped = false;
 					advisorReviewStart = advisorAgent.state.messages.length;
 					advisorReviewCompacted = false;

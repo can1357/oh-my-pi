@@ -380,6 +380,31 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
+	 * A URL with a JSON path also has the name of the whole output it is read from. A local id also names the agent a
+	 * message to it reaches ({@link resolveRecipient}).
+	 */
+	openedNames(url: InternalUrl, context?: ResolveContext): string[] {
+		const pid = crossInstanceEnabled(context) ? pidTarget(url) : undefined;
+		const id = pid
+			? pid.local
+				? (pid.address.id ?? MAIN_AGENT_ID)
+				: formatPeerAddress(pid.address)
+			: url.rawHost || url.hostname;
+		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
+		const ids = new Set([id]);
+		if (!pid || pid.local) {
+			const registry = context?.agentRegistry ?? AgentRegistry.global();
+			const senderId = context?.agentId ?? MAIN_AGENT_ID;
+			const recipient = resolveRecipient(registry, senderId, id).trim();
+			ids.add(recipient);
+			if (resolveRecipient(registry, senderId, "parent") === recipient) ids.add("parent");
+		}
+		return Array.from(
+			new Set([...ids].flatMap(name => [`agent://${[name, ...segments].join("/")}`, `agent://${name}`])),
+		);
+	}
+
+	/**
 	 * The `<id>.md` output file. JSON-path URLs (`/<json-path>`) render a value
 	 * rather than the file, so they locate to null, as do missing ids. So does an
 	 * output superseded by a running turn, or an empty one: a located file is

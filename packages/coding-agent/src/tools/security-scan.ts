@@ -1,5 +1,7 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult, ToolTier } from "@oh-my-pi/pi-agent-core";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import securityScanDescription from "../prompts/tools/security-scan.md" with { type: "text" };
 import { selectSecurityOAuthAccount } from "../security/auth";
 import {
@@ -14,6 +16,8 @@ import type { SecurityTargetRequest } from "../security/preflight";
 import { SecurityStore } from "../security/store";
 import { spawnRootSessionId } from "../task/root-session";
 import type { ToolSession } from "./index";
+import { openedPaths } from "./opened-paths";
+import { resolveToCwd } from "./path-utils";
 import { cfgSecurityEnabled } from "./settings";
 import { ToolError } from "./tool-errors";
 
@@ -96,6 +100,23 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 
 	constructor(readonly session: ToolSession) {}
 
+	/**
+	 * The files a scan reads, which it looks up in the repository root, and the directory it writes; not the ones it
+	 * leaves out.
+	 */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { include_paths = [], knowledge_base_paths = [], output_root } = args as Partial<SecurityScanParams>;
+		const names = include_paths.map(name => name.replaceAll("\\", "/")).concat(knowledge_base_paths);
+		const { cwd } = this.session;
+		const root = names.length > 0 ? (vcs.git(cwd)?.info().repoRoot ?? cwd) : cwd;
+		const files = names.map(name => path.resolve(root, name));
+		if (output_root) files.push(output_root);
+		return openedPaths(files, this.session);
+	}
+
+	/** The scan starts without waiting. */
+	readonly waitsFor = () => undefined;
+
 	async execute(
 		_toolCallId: string,
 		params: SecurityScanParams,
@@ -144,7 +165,7 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 				const plan = await coordinator.preflight({
 					target: targetFromParams(params),
 					knowledgeBasePaths: params.knowledge_base_paths,
-					outputRoot: params.output_root,
+					outputRoot: params.output_root && resolveToCwd(params.output_root, this.session.cwd),
 					archiveExisting: params.archive_existing,
 					credentialId: params.credential_id,
 					model,

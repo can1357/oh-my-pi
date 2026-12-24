@@ -1,7 +1,10 @@
 import type { AgentToolContext, AgentToolResult, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { EditTarget } from "@oh-my-pi/pi-natives";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
+import type { ToolCallGuard } from "../extensibility/extensions/runner";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import type { ApprovalBroker } from "./approval";
+import type { JudgeFiles } from "./earlier-calls";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
 
@@ -16,6 +19,26 @@ export interface ToolSecretBoundary {
 		deliver: (update: AgentToolResult<unknown>) => void,
 	): void;
 	sanitizeText(text: string): string;
+}
+
+/** Where a call the model did not send itself comes from: the model's call at the top, and every call in between. */
+export interface ToolCallOrigin {
+	/** The batch of the message that holds the model's call; that call's own id when it has none (Cursor ran it). */
+	batchId: string;
+	/** The enclosing calls, outermost first. */
+	callers: readonly string[];
+}
+
+/** The origin of the calls that `toolCallId`, itself running under `context`, makes. */
+export function nestedCallOrigin(
+	context: Pick<AgentToolContext, "origin" | "toolCall"> | undefined,
+	toolCallId: string,
+): ToolCallOrigin {
+	const origin = context?.origin;
+	return {
+		batchId: origin?.batchId ?? context?.toolCall?.batchId ?? toolCallId,
+		callers: origin ? [...origin.callers, toolCallId] : [toolCallId],
+	};
 }
 
 declare module "@oh-my-pi/pi-agent-core" {
@@ -45,6 +68,14 @@ declare module "@oh-my-pi/pi-agent-core" {
 		approvalUnavailable?: string;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
+		/** The user approved `acpApprovedArgs` in a permission dialog for this call, not through a remembered answer. */
+		acpPrompted?: boolean;
+		/** The tool guard of the agent making the call, when it is not the session's own agent (an advisor, a side turn). */
+		toolGuard?: ToolCallGuard;
+		/** The files a rule gate judged this very call on: it writes to no other, and searches for none. */
+		judgedTargets?: EditTarget[];
+		/** Set for a tool that finds the files it changes while it runs; it changes none this rejects. */
+		judgeFiles?: JudgeFiles;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
 		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
 		/** Set only after an interactive prompt approves provider computer safety checks. */
@@ -55,6 +86,11 @@ declare module "@oh-my-pi/pi-agent-core" {
 		programmatic?: boolean;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
+		/**
+		 * The calls this one runs for (an extension tool that delegates to a built-in included) and the message they
+		 * start in; unset for a call the model sent itself.
+		 */
+		origin?: ToolCallOrigin;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;
 		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */

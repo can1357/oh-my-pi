@@ -1,7 +1,8 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { BUILTIN_DEFAULTS_PROVIDER_ID, type Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { bucketRules } from "@oh-my-pi/pi-coding-agent/capability/rule-buckets";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { logger } from "@oh-my-pi/pi-utils";
 
 function source(provider: string): Rule["_source"] {
 	return { provider, providerName: provider, path: "/tmp/rule.md", level: "user" };
@@ -12,6 +13,10 @@ function makeRule(partial: Partial<Rule>): Rule {
 }
 
 describe("bucketRules", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	it("replaces an edited TTSR rule while preserving its injection state", () => {
 		const mgr = new TtsrManager({
 			enabled: true,
@@ -85,6 +90,24 @@ describe("bucketRules", () => {
 		expect(mgr.hasJudgedRules()).toBe(true);
 		// Its condition only gates the question; streamed text never interrupts.
 		expect(mgr.checkDelta("all tests pass", { source: "text" })).toEqual([]);
+	});
+
+	it("warns about a gate rule without a question at session start instead of dropping it silently", () => {
+		const warn = vi.spyOn(logger, "warn");
+		const mgr = new TtsrManager();
+		const gate = makeRule({
+			name: "no-rm",
+			gate: "before",
+			onJudgeError: "block",
+			scope: ["tool:bash"],
+			description: "never delete outside the project",
+		});
+
+		const { rulebookRules } = bucketRules([gate], mgr);
+
+		expect(warn).toHaveBeenCalledWith(expect.any(String), { ruleName: "no-rm" });
+		expect(mgr.hasGateRules()).toBe(false);
+		expect(rulebookRules.map(r => r.name)).toEqual(["no-rm"]);
 	});
 
 	it("splits non-TTSR rules into always-apply and rulebook by metadata", () => {

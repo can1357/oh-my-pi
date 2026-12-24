@@ -11,8 +11,10 @@
  */
 import * as path from "node:path";
 import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
-import { splitInternalUrlSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
+import { logger, splitInternalUrlSel, splitUrlScheme } from "@oh-my-pi/pi-utils";
+import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { ToolError } from "../tools/tool-errors";
+import type { NameLookup } from "../export/ttsr-scope";
 import type { ToolSession } from "../tools";
 import { TIER_RANK } from "../tools/approval";
 import { AgentProtocolHandler } from "./agent-protocol";
@@ -90,6 +92,12 @@ const QUERY_START_RE = /\?[\w.-]*=/;
 // Selectors a mutating tool accepts: whole-file display modes that do not change which bytes are addressed.
 const WHOLE_FILE_SELECTOR_RE = /^(?:raw|conflicts)$/i;
 
+/** A registered URL a write names, with its scheme. */
+export interface WriteUrlTarget {
+	url: InternalUrl;
+	spec: SchemeSpec;
+}
+
 /** Process-global scheme registry; tools route internal URLs through its spec-driven API. */
 export class InternalUrlRouter {
 	static #instance: InternalUrlRouter | undefined;
@@ -98,7 +106,9 @@ export class InternalUrlRouter {
 	/** Scheme whose handler resolves resources of unregistered custom schemes (MCP resource URIs). */
 	readonly #resourceFallbackScheme: string;
 	/** Schemes the constructor registers: OMP-owned, never replaced by hosts. */
-	readonly #builtinSchemes: ReadonlySet<string>;
+	readonly #builtinSchemes: ReadonlySet<string> | undefined;
+	/** Schemes already reported for not naming their files. */
+	readonly #unnamedSchemes = new Set<string>();
 
 	constructor() {
 		const resourceFallback = new McpProtocolHandler();
@@ -177,12 +187,19 @@ export class InternalUrlRouter {
 		if (spec.write?.scope === "sandbox" && (!spec.linkable || !handler.locateSync)) {
 			throw new Error(`${scheme}:// spec.write.scope "sandbox" requires spec.linkable and a locateSync() hook`);
 		}
+		if (handler.openedNames === undefined) {
+			const problem = `${scheme}:// handler does not say which file a URL opens: openedNames is missing`;
+			if (!this.#builtinSchemes) throw new Error(problem);
+			// A handler from outside OMP may predate the hook: rules match its URLs as they are written.
+			if (!this.#unnamedSchemes.has(scheme)) logger.warn(problem);
+			this.#unnamedSchemes.add(scheme);
+		}
 		this.#handlers.set(scheme.toLowerCase(), handler);
 	}
 
 	/** Whether the router constructor registered `scheme` (case-insensitive): an OMP-owned scheme hosts may not replace. */
 	isBuiltin(scheme: string): boolean {
-		return this.#builtinSchemes.has(scheme.toLowerCase());
+		return this.#builtinSchemes?.has(scheme.toLowerCase()) === true;
 	}
 
 	/** Remove a scheme's handler; true when one was registered. */
@@ -400,8 +417,62 @@ export class InternalUrlRouter {
 		return registered.handler.enumerate(parseInternalUrl(registered.url), context);
 	}
 
+	/**
+	 * The names rules know the file by that a tool opens for the URL `input`, without its `[path#TAG]` header, `@`
+	 * marker and selector ({@link ProtocolHandler.openedNames}); the decoded URL when its handler names no file or
+	 * refuses it. Undefined when `input` is no registered URL.
+	 */
+	openedNames(input: string, context?: ResolveContext): string[] | undefined {
+		const registered = this.#registered(unwrapHashlineHeaderPath(input).trim().replace(/^@/, ""));
+		if (!registered) return undefined;
+		const url = this.split(registered.url).path;
+		try {
+			const names = registered.handler.openedNames?.(parseInternalUrl(url), context);
+			if (names) return names;
+		} catch {
+			// The tool refuses the URL with this error: no file is opened.
+		}
+		const rest = url.slice(registered.scheme.length);
+		try {
+			return [registered.scheme + decodeURIComponent(rest)];
+		} catch {
+			return [registered.scheme + rest];
+		}
+	}
+
+	/**
+	 * The lookups of further names of the files the URLs among `inputs` open ({@link ProtocolHandler.otherNames}), one
+	 * per file and none started yet.
+	 */
+	nameLookups(inputs: readonly string[], context: ResolveContext): NameLookup[] {
+		const lookups: NameLookup[] = [];
+		const seen = new Set<string>();
+		for (const input of inputs) {
+			const registered = this.#registered(input);
+			const custom = registered ? null : extractUriScheme(input);
+			if (custom && this.#isResourceFallbackScheme(custom)) {
+				// Read as the MCP resource that `mcp://<uri>` names too.
+				const prefix = `${this.#resourceFallbackScheme}://`;
+				lookups.push({ prefix, load: async () => [prefix + input] });
+			}
+			if (!registered?.handler.otherNames) continue;
+			const { handler, scheme, url: named } = registered;
+			try {
+				const url = parseInternalUrl(this.split(named).path);
+				const [name = named] = handler.openedNames?.(url, context) ?? [];
+				if (seen.has(name)) continue;
+				seen.add(name);
+				const end = handler.otherNamesEnd?.(url);
+				lookups.push({ prefix: `${scheme}://`, end, load: async () => handler.otherNames?.(url, context) });
+			} catch {
+				// The tool refuses the URL with this error: no file is opened.
+			}
+		}
+		return lookups;
+	}
+
 	/** Parsed URL and scheme spec of a registered `input`, for the `write` tool's routing and gates; undefined for non-URLs. */
-	writeTarget(input: string): { url: InternalUrl; spec: SchemeSpec } | undefined {
+	writeTarget(input: string): WriteUrlTarget | undefined {
 		const registered = this.#registered(input);
 		return registered && { url: parseInternalUrl(registered.url), spec: registered.handler.spec };
 	}
@@ -422,6 +493,13 @@ export class InternalUrlRouter {
 		const rewrites = registered?.handler.spec.write?.rewrites;
 		if (!registered || !rewrites) return null;
 		return rewrites(parseInternalUrl(registered.url), session);
+	}
+
+	/** The local files a handler write of `content` to `input` would change now; none when its scheme declares none. */
+	async changedFiles(input: string, content: string, session: ToolSession): Promise<readonly string[]> {
+		const registered = this.#registered(input);
+		const changes = registered?.handler.spec.write?.changes;
+		return registered && changes ? changes(parseInternalUrl(registered.url), content, session) : [];
 	}
 
 	/**

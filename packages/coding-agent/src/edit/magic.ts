@@ -90,11 +90,6 @@ export interface MagicSection {
 	change: string;
 }
 
-/** Files a payload names so far, in order and without repeats; tolerates a payload still streaming in. */
-export function magicEditPaths(input: string): string[] {
-	return [...new Set(splitMagicSections(input).runs.map(run => run.path))];
-}
-
 /**
  * Split a `magic` edit payload into one section per named file, in order of
  * first appearance. Repeated headers for the same file merge into one section.

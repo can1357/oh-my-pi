@@ -253,6 +253,8 @@ impl ModeEngine for ReplaceEngine {
 				vec![(path.clone(), introduced.join("\n"))]
 			},
 			file_ops: Vec::new(),
+			sections: Vec::new(),
+			unseen:   Vec::new(),
 		}
 	}
 }

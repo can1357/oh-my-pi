@@ -10,11 +10,12 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "../tools/earlier-calls";
+import { openedPaths, payloadPaths } from "../tools/opened-paths";
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
 import { truncateForPrompt } from "../tools/approval";
-import { formatPathRelativeToCwd, resolveSyscallTarget, resolveToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, isInternalUrlPath, resolveSyscallTarget, resolveToCwd } from "../tools/path-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
@@ -68,10 +69,13 @@ import {
 } from "./diagnostics";
 import {
 	applyEditsThenRename,
+	entriesBelow,
+	judgeWorkspaceEdit,
 	flattenWorkspaceTextEdits,
 	type RenameReferenceEdit,
 	rangesOverlap,
 	sortAndValidateTextEdits,
+	type WorkspaceEditOp,
 } from "./edits";
 import { detectLspmux } from "./lspmux";
 import {
@@ -183,14 +187,12 @@ async function enumerateRenamePairs(
 		add("");
 		return { pairs, workspaceProbes: [...probes.values()], exceeded: false };
 	}
-	const entries = await fs.promises.readdir(source, { recursive: true, withFileTypes: true });
-	for (const entry of entries) {
-		if (!entry.isFile()) continue;
+	for await (const entry of entriesBelow(source)) {
+		if (!entry.isFile) continue;
 		if (pairs.length >= MAX_RENAME_PAIRS) {
 			return { pairs, workspaceProbes: [...probes.values()], exceeded: true };
 		}
-		const parent = entry.parentPath ?? source;
-		add(path.relative(source, path.join(parent, entry.name)));
+		add(path.relative(source, entry.path));
 	}
 	return { pairs, workspaceProbes: [...probes.values()], exceeded: false };
 }
@@ -379,6 +381,22 @@ async function probeRustupProxy(command: string, signal: AbortSignal | undefined
 	}
 }
 
+/** The files the JSON `payload` can name, by URI or by path; none when it is no JSON, which no server is sent. */
+function payloadFiles(payload: string, cwd: string): string[] {
+	let params: unknown;
+	try {
+		params = JSON.parse(payload);
+	} catch {
+		return [];
+	}
+	return payloadPaths(params, [cwd]);
+}
+
+/** The path `rename_file` moves `source` to: a bare name renames in place, so it stays next to the source. */
+function renameDestination(source: string, newName: string): string {
+	return /[\\/]/.test(newName) ? newName : path.join(path.dirname(source), newName);
+}
+
 export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Theme> {
 	readonly name = "lsp";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
@@ -400,7 +418,48 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 	readonly parameters = lspSchema;
 	readonly strict = true;
 
+	/** The language server names further files to change while the call runs, judged through `context.judgeFiles`. */
+	readonly judgesFoundFiles = true;
+
 	constructor(private readonly session: ToolSession) {}
+
+	/** The file or glob the call names, both ends of a `rename_file`, and the files in the payload of a `request`. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const ends = this.#renameEnds(args);
+		if (ends) return openedPaths(ends, this.session, { moved: true });
+		const { action, file, payload } = args as Partial<LspParams>;
+		const names = typeof file === "string" && file !== "*" ? [file] : [];
+		const opened = openedPaths(names, this.session);
+		if (action !== "request" || typeof payload !== "string") return opened;
+		return [...(opened ?? []), ...payloadFiles(payload, this.session.cwd)];
+	}
+
+	/**
+	 * A move carries text its arguments do not hold, so no prefilter can rule its files out. A move to another file type
+	 * is matched at each end in that end's language.
+	 */
+	matcherSections(args: unknown) {
+		const ends = this.#renameEnds(args);
+		if (!ends) return undefined;
+		const text = JSON.stringify(args);
+		return Array.from(Map.groupBy(ends, end => path.extname(end).toLowerCase()).values(), names => ({
+			path: names[0],
+			paths: openedPaths(names, this.session, { moved: true }),
+			text,
+			partial: true,
+		}));
+	}
+
+	/** The source of a `rename_file` and the destination `execute` moves it to; undefined for another action. */
+	#renameEnds(args: unknown): string[] | undefined {
+		const { action, file, new_name: newName } = args as Partial<LspParams>;
+		if (action !== "rename_file" || typeof file !== "string" || !file) return undefined;
+		// `execute` refuses to move an internal URL.
+		if (typeof newName !== "string" || isInternalUrlPath(file)) return [file];
+		return [file, renameDestination(resolveToCwd(file, this.session.cwd), newName)];
+	}
+
+	readonly waitsFor = () => OBSERVED_BY.read;
 
 	get description(): string {
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
@@ -424,9 +483,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<LspToolDetails>> {
 		// Diagnostics, hovers and renames see the files as the batch's earlier calls left them.
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
 		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
+		const judgeFiles = context?.judgeFiles;
 		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(action)) {
 			throw new ToolError(`LSP action ${action} is disabled in this read-only session`);
 		}
@@ -788,10 +848,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 
 			const source = resolveToCwd(file, this.session.cwd);
-			// A bare name renames in place: it stays next to the source.
-			const dest = /[\\/]/.test(new_name)
-				? resolveToCwd(new_name, this.session.cwd)
-				: path.join(path.dirname(source), new_name);
+			const dest = resolveToCwd(renameDestination(source, new_name), this.session.cwd);
 
 			if (source === dest) {
 				return {
@@ -1136,6 +1193,17 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Apply the reference edits and move as one unit: a failed move rolls
 			// the reference edits back so the source, destination, and every
 			// reference file are left unchanged.
+			// The gate judged the two paths the call names, not the references, what a directory holds, or the text the
+			// server writes to a file that then moves.
+			const ops: WorkspaceEditOp[] = referenceEdits.map(({ filePath, edits }) => ({
+				kind: "text",
+				uri: fileToUri(filePath),
+				edits,
+			}));
+			if (sourceStat.isDirectory() || ops.length > 0) {
+				ops.push({ kind: "rename", oldUri: fileToUri(source), newUri: fileToUri(dest) });
+			}
+			await judgeWorkspaceEdit(ops, judgeFiles, signal);
 			await applyEditsThenRename(referenceEdits, renameSource, renameDest, this.session.recordFileChange);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 
@@ -1295,13 +1363,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				if (documentPath) {
 					await reconcileFileFromDisk(client, documentPath, signal);
 				}
-				const result =
-					method === "workspace/executeCommand"
-						? await executeCommand(client, requestParams, {
-								signal,
-								recordFileChange: this.session.recordFileChange,
-							})
-						: await sendRequest(client, method, requestParams, signal);
+				const { recordFileChange } = this.session;
+				const result = await executeCommand(client, requestParams, {
+					signal,
+					recordFileChange,
+					judgeFiles,
+					method,
+				});
 				const formatted =
 					result === null || result === undefined
 						? "null"
@@ -1316,6 +1384,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				if (err instanceof ToolAbortError || signal?.aborted) {
 					throw new ToolAbortError();
 				}
+				if (err instanceof ToolError) throw err;
 				const msg = err instanceof Error ? err.message : String(err);
 				// Echo a (truncated) preview of the params we sent so the caller can
 				// tell parse / shape errors (e.g. nested args dropped, missing field)
@@ -1890,6 +1959,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								return applyWorkspaceEditWithLsp(edit, this.session.cwd, {
 									signal,
 									recordFileChange: this.session.recordFileChange,
+									judgeFiles,
 								});
 							},
 							executeCommand: async commandItem => {
@@ -1899,7 +1969,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 										command: commandItem.command,
 										arguments: commandItem.arguments ?? [],
 									},
-									{ signal, recordFileChange: this.session.recordFileChange },
+									{ signal, recordFileChange: this.session.recordFileChange, judgeFiles },
 								);
 							},
 						});
@@ -2014,6 +2084,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
 								signal,
 								recordFileChange: this.session.recordFileChange,
+								judgeFiles,
 							});
 							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;
 							// Whatever still names the old symbol was not renamed.

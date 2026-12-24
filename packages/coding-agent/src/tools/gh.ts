@@ -197,6 +197,18 @@ export class GithubTool implements AgentTool<typeof githubSchema, GhToolDetails>
 		this.#session = session;
 	}
 
+	/** A file of the remote repository, so a local link of that name is not followed. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { path } = args as Partial<GithubInput>;
+		const whole = normalizeOptionalString(path);
+		if (!path || !whole) return undefined;
+		// A path with a range that names no file is read as a literal name, so both can be the file.
+		const names = [whole, whole.replace(FILE_LINE_RANGE_SUFFIX, "")].map(name => name.replace(/\/+$/, ""));
+		return Array.from(new Set([path, ...names]));
+	}
+
+	readonly waitsFor = () => undefined;
+
 	static createIf(session: ToolSession): GithubTool | null {
 		return github.available() ? new GithubTool(session) : null;
 	}

@@ -33,6 +33,9 @@ pub enum UrlAnswer {
 	/// A local backing file; normal filesystem canonicalization and stamps
 	/// apply.
 	Backed { path: PathBuf, plan_writable: bool },
+	/// A local copy of a remote file: edits read and stage it, and the host
+	/// writes them back to the remote file, so no local file is edited.
+	Mirror(PathBuf),
 	/// A model-facing host refusal, propagated verbatim.
 	Refused(String),
 }
@@ -111,7 +114,9 @@ impl PathPolicy {
 					.get(url.as_ref())
 					.ok_or_else(|| EditError::UnresolvedUrl(url.as_ref().to_owned()))?;
 				match resolution {
-					UrlAnswer::Backed { path, .. } => Location::Disk(path.clone()),
+					UrlAnswer::Backed { path, .. } | UrlAnswer::Mirror(path) => {
+						Location::Disk(path.clone())
+					},
 					UrlAnswer::Refused(error) => return Err(EditError::apply(error.clone())),
 				}
 			},
@@ -122,7 +127,7 @@ impl PathPolicy {
 	}
 
 	/// [`Self::url_target`] for an already-unwrapped display path.
-	fn url_key<'a>(&self, display: &'a str) -> Option<Cow<'a, str>> {
+	pub(crate) fn url_key<'a>(&self, display: &'a str) -> Option<Cow<'a, str>> {
 		match self.address(display) {
 			Address::Url(url) => Some(url),
 			Address::Path | Address::Refused(_) => None,
@@ -172,19 +177,8 @@ impl PathPolicy {
 		Address::Refused(unknown_uri_target(display, None))
 	}
 
-	/// Resolve a filesystem path (never a URL) against `cwd` and `home_dir`,
-	/// lexically normalized so the path written is the path plan mode judged.
 	fn resolve_path(&self, display: &str) -> PathBuf {
-		let expanded = expand_path(display, &self.home_dir);
-		if expanded.chars().all(|c| c == '/') {
-			return self.cwd.clone();
-		}
-		// `/tmp` names the directory the shell and the other file tools use.
-		#[cfg(windows)]
-		if let Some(temp) = omp_vfs::msys::tmp_alias(expanded.as_bytes()) {
-			return temp;
-		}
-		lexical_absolute(Path::new(&expanded), &self.cwd)
+		PathRoots { cwd: &self.cwd, home_dir: &self.home_dir }.resolve(display)
 	}
 
 	/// Enforce plan-mode write restrictions: renames and deletes are refused;
@@ -356,10 +350,133 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 	}
 }
 
+/// Where a write to `path` lands, symlinks followed as the kernel follows them
+/// (a `..` after a link leaves the link's destination), also ones whose
+/// destination does not exist yet. `None` when it cannot be told (a link loop,
+/// an unreadable entry).
+pub(crate) fn write_destination(path: &Path) -> Option<PathBuf> {
+	// As many links as Linux follows in one lookup.
+	const MAX_LINKS: usize = 40;
+	if let Some(real) = physical_path(path) {
+		return Some(real);
+	}
+	// A link on the way dangles: follow the path one component at a time.
+	let names = |path: &Path| -> Vec<OsString> {
+		path
+			.components()
+			.rev()
+			.map(|component| component.as_os_str().to_owned())
+			.collect()
+	};
+	let mut ahead = names(path);
+	let mut reached = PathBuf::new();
+	let mut links = 0;
+	while let Some(name) = ahead.pop() {
+		if name == "." {
+			continue;
+		}
+		if name == ".." {
+			reached.pop();
+			continue;
+		}
+		let entry = reached.join(name);
+		// A root or prefix, first in an absolute path, replaces what was reached.
+		if entry.file_name().is_none() {
+			reached = entry;
+			continue;
+		}
+		match std::fs::symlink_metadata(&entry) {
+			Ok(metadata) if metadata.is_symlink() => {
+				links += 1;
+				if links > MAX_LINKS {
+					return None;
+				}
+				ahead.extend(names(&std::fs::read_link(&entry).ok()?));
+			},
+			Ok(_) => reached = entry,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => reached = entry,
+			Err(_) => return None,
+		}
+	}
+	// No link is left: this only settles the spelling (letter case, Windows
+	// short names).
+	physical_path(&reached)
+}
+
+/// The entry a removal of `path` removes: the links of its directory followed,
+/// a link it names itself not. `None` as for [`write_destination`].
+pub(crate) fn removal_destination(path: &Path) -> Option<PathBuf> {
+	if !path.is_symlink() {
+		return write_destination(path);
+	}
+	Some(write_destination(path.parent()?)?.join(path.file_name()?))
+}
+
+/// The directories authored paths resolve against.
+#[derive(Debug, Clone, Copy)]
+pub struct PathRoots<'a> {
+	pub cwd:      &'a Path,
+	pub home_dir: &'a Path,
+}
+
+impl PathRoots<'_> {
+	/// Resolve a filesystem path (never a URL), lexically normalized so the
+	/// path written is the path plan mode judged.
+	fn resolve(&self, display: &str) -> PathBuf {
+		let expanded = expand_path(display, self.home_dir);
+		if expanded.chars().all(|c| c == '/') {
+			return self.cwd.to_path_buf();
+		}
+		// `/tmp` names the directory the shell and the other file tools use.
+		#[cfg(windows)]
+		if let Some(temp) = omp_vfs::msys::tmp_alias(expanded.as_bytes()) {
+			return temp;
+		}
+		lexical_absolute(Path::new(&expanded), self.cwd)
+	}
+}
+
+/// The file an authored path names, found the way staging finds it.
+pub(crate) struct NamedFile {
+	/// Equal for every spelling of one file.
+	pub key:      PathBuf,
+	/// Set for a missing path, which staging recovers to the one file below
+	/// `cwd` whose path ends with it.
+	pub recovery: Option<RecoveryGlob>,
+}
+
+impl NamedFile {
+	/// Without `roots`, paths are only normalized and never missing.
+	pub fn new(authored: &str, roots: Option<PathRoots<'_>>) -> Self {
+		let authored = unwrap_hashline_header_path(authored);
+		let Some(roots) = roots else {
+			return Self { key: lexical_normalize(Path::new(authored)), recovery: None };
+		};
+		let path = roots.resolve(authored);
+		let recovery = if path.exists() {
+			None
+		} else {
+			RecoveryGlob::new(authored)
+		};
+		Self { key: canonical_key(&path), recovery }
+	}
+
+	/// Whether both can name one file; `cwd` is a [`canonical_key`].
+	pub fn may_be(&self, other: &Self, cwd: &Path) -> bool {
+		let recovers = |missing: &Self, file: &Self| {
+			missing
+				.recovery
+				.as_ref()
+				.is_some_and(|glob| glob.recovers_to(&file.key, cwd))
+		};
+		self.key == other.key || recovers(self, other) || recovers(other, self)
+	}
+}
+
 fn expand_path(value: &str, home: &Path) -> String {
 	// Native Windows paths are preserved, but the TypeScript-only WSL and
 	// `normalizeWindowsDriveAliasPath` environment probes are intentionally
-	// omitted; only its `/tmp` alias applies, in `PathPolicy::resolve_path`.
+	// omitted; only its `/tmp` alias applies, in `PathRoots::resolve`.
 	let mut value = value.to_owned();
 	if value.starts_with(':') {
 		let rest = &value[1..];
@@ -561,6 +678,18 @@ impl RecoveryGlob {
 	/// component `name`) is a candidate recovery.
 	pub fn matches(&self, path: &[u8], name: &[u8], file_type: FileType) -> bool {
 		matches!(file_type, FileType::File | FileType::Dir) && self.0.is_match_base(path, name)
+	}
+
+	/// Whether the walk below `cwd` could recover the path to the file at
+	/// `key` (both [`canonical_key`]s). A `key` that is missing too can keep
+	/// `\` separators, which recovery reads as `/`.
+	fn recovers_to(&self, key: &Path, cwd: &Path) -> bool {
+		let Ok(relative) = key.strip_prefix(cwd) else {
+			return false;
+		};
+		let path = relative.to_string_lossy().replace('\\', "/");
+		let name = path.rsplit('/').next().unwrap_or_default();
+		self.matches(path.as_bytes(), name.as_bytes(), FileType::File)
 	}
 }
 

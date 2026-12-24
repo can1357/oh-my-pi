@@ -39,6 +39,8 @@ const watchedFileChanges: unknown[] = [];
 const willRenameFiles: unknown[] = [];
 const didRenameFiles: unknown[] = [];
 let nextServerRequestId = 1;
+/** The request that `test/defer` left open or answered, whose edit `test/sendDeferred` sends. */
+let deferred: { id: string | number; edit: unknown } | undefined;
 const pendingServerRequests = new Map<
 	string | number,
 	{ resolve: (response: { result: unknown; error: unknown }) => void }
@@ -118,6 +120,7 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 				watchedFileChanges: [...watchedFileChanges],
 				willRenameFiles: [...willRenameFiles],
 				didRenameFiles: [...didRenameFiles],
+				deferred: deferred !== undefined,
 			});
 			break;
 		}
@@ -140,6 +143,24 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 			respond(id, response);
 			break;
 		}
+		case "test/defer": {
+			const params = message.params as { edit?: unknown; answer?: boolean };
+			deferred = { id, edit: params.edit };
+			if (params.answer) respond(id, null);
+			break;
+		}
+		case "test/sendDeferred":
+			respond(id, await requestClient("workspace/applyEdit", { edit: deferred?.edit }));
+			break;
+		case "test/answerDeferred":
+			if (deferred) respond(deferred.id, null);
+			respond(id, null);
+			break;
+		case "test/editAndAnswer":
+			// Answers without waiting for the client to apply the edit.
+			void requestClient("workspace/applyEdit", message.params);
+			respond(id, null);
+			break;
 		case "shutdown":
 			respond(id, null);
 			break;

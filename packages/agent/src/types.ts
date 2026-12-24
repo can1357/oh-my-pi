@@ -1278,6 +1278,22 @@ export interface AgentTool<
 	 */
 	matcherEntries?: (args: unknown) => readonly { path: string; digest: string }[] | undefined;
 
+	/**
+	 * Each touched file paired with its section of a multi-file payload, wire
+	 * grammar kept: what the call removes from that file, whether it deletes or
+	 * moves it (a move destination gets the sections whose content the move
+	 * carries), and nothing about the payload's other files. Pre-execution
+	 * TTSR gates judge each one under that file alone. `partial` marks a file
+	 * the call also writes text to that its arguments do not hold (the rest of a
+	 * moved file, say), so no prefilter can rule it out. `paths` are the names a
+	 * gate matches the section by instead of `path`; it does not follow a link
+	 * among them, since the call may move the link itself. Returns `undefined` (or
+	 * empty) when the whole payload is about one file and holds all it writes.
+	 */
+	matcherSections?: (
+		args: unknown,
+	) => readonly { path: string; text: string; partial?: boolean; paths?: readonly string[] }[] | undefined;
+
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;
 

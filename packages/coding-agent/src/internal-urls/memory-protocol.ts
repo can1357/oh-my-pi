@@ -11,6 +11,7 @@ import {
 	containedRealPath,
 	contentTypeForPath,
 	ensureCreatableWithinRoot,
+	relativePathName,
 	validateRelativePath,
 } from "./filesystem-resource";
 import type {
@@ -68,10 +69,8 @@ function memoryRootsForContext(context: ResolveContext | undefined, caller: Agen
 	return memoryRootsFromRegistry();
 }
 
-/**
- * Resolve a memory:// URL to an absolute filesystem path under memory root.
- */
-function resolveMemoryUrlToPath(url: InternalUrl, memoryRoot: string): string {
+/** The path a memory:// URL names under a memory root; the summary file when it names none. */
+function memoryRelativePath(url: InternalUrl): string {
 	const namespace = url.rawHost || url.hostname;
 	if (!namespace) {
 		throw new Error("memory:// URL requires a namespace: memory://root");
@@ -80,21 +79,23 @@ function resolveMemoryUrlToPath(url: InternalUrl, memoryRoot: string): string {
 		throw new Error(`Unknown memory namespace: ${namespace}. Supported: ${MEMORY_NAMESPACE}`);
 	}
 
-	const rawPathname = url.rawPathname ?? url.pathname;
-	const hasPath = rawPathname && rawPathname !== "/" && rawPathname !== "";
-	if (!hasPath) {
-		return path.resolve(memoryRoot, DEFAULT_MEMORY_FILE);
-	}
+	if (isBareMemoryUrl(url)) return DEFAULT_MEMORY_FILE;
 	let relativePath: string;
 	try {
-		relativePath = decodeURIComponent(rawPathname.slice(1));
+		relativePath = decodeURIComponent((url.rawPathname ?? url.pathname).slice(1));
 	} catch {
 		throw new Error(`Invalid URL encoding in memory:// path: ${url.href}`);
 	}
 
 	validateRelativePath(relativePath, "memory");
+	return relativePath;
+}
 
-	return path.resolve(memoryRoot, relativePath);
+/**
+ * Resolve a memory:// URL to an absolute filesystem path under memory root.
+ */
+function resolveMemoryUrlToPath(url: InternalUrl, memoryRoot: string): string {
+	return path.resolve(memoryRoot, memoryRelativePath(url));
 }
 
 /**
@@ -339,6 +340,15 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 	/** Advertised only when the session's memory backend owns the file-backed `memory://root` namespace. */
 	promptDoc(host: SchemeHost): string | undefined {
 		return host.memoryBackend === "local" ? memoryDoc.trim() : undefined;
+	}
+
+	/** `memory://root` and the summary file it reads share both names; a path after a memory id is ignored. */
+	openedNames(url: InternalUrl): string[] {
+		const namespace = url.rawHost || url.hostname;
+		if (namespace && namespace !== MEMORY_NAMESPACE) return [`memory://${namespace}`];
+		const name = relativePathName(memoryRelativePath(url));
+		const base = `memory://${MEMORY_NAMESPACE}`;
+		return name === DEFAULT_MEMORY_FILE ? [base, `${base}/${name}`] : [`${base}/${name}`];
 	}
 
 	/**

@@ -8,6 +8,7 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	EarlierToolCall,
 	ReadTarget,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
@@ -32,6 +33,7 @@ import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
+import type { NameLookup } from "../export/ttsr-scope";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
 import {
@@ -102,12 +104,15 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import { missingNames, openedPaths, splitTopLevelSemicolons } from "./opened-paths";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
+	findUniqueWorkspaceSuffix,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
 	resolveReadPath,
+	resolveReadPathSync,
 	specialFileKind,
 	splitDelimitedPathEntry,
 	splitMixedUrlPathList,
@@ -1331,29 +1336,6 @@ const kSpotlightWindow = Symbol("read.spotlightWindow");
  */
 const kSpotlightWide = Symbol("read.spotlightWide");
 
-/** Split `text` on `;` outside quotes and `()`/`[]`/`{}` nesting, where a jq filter keeps its own `;`. */
-function splitTopLevelSemicolons(text: string): string[] {
-	const parts: string[] = [];
-	let depth = 0;
-	let quoted = false;
-	let start = 0;
-	for (let i = 0; i < text.length; i++) {
-		const ch = text[i];
-		if (quoted) {
-			if (ch === "\\") i++;
-			else if (ch === '"') quoted = false;
-		} else if (ch === '"') quoted = true;
-		else if (ch === "(" || ch === "[" || ch === "{") depth++;
-		else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
-		else if (ch === ";" && depth === 0) {
-			parts.push(text.slice(start, i).trim());
-			start = i + 1;
-		}
-	}
-	parts.push(text.slice(start).trim());
-	return parts.filter(part => part.length > 0);
-}
-
 /**
  * Split a `;` list whose parts carry `?q=` queries (`a.json?q=.x;b.json?q=.y`) before query routing claims the
  * rest of the list as one filter. Every part must name an existing file or a routed URL.
@@ -1609,6 +1591,28 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		return [`Path: ${rawPath.length > 0 ? truncateForPrompt(rawPath) : "(missing)"}`];
 	};
+	/** The files the read can open, so rules match them whatever selector, query or list the path carries. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const readPath = args && typeof args === "object" && "path" in args ? args.path : undefined;
+		return typeof readPath === "string" ? openedPaths([readPath], this.session) : undefined;
+	}
+	/** The files a read of a missing path is recovered to, for rules on them: found by a search of the workspace. */
+	readonly nameLookups = (args: unknown, signal: AbortSignal): NameLookup[] => {
+		const readPath = args && typeof args === "object" && "path" in args ? args.path : undefined;
+		if (typeof readPath !== "string") return [];
+		return missingNames([readPath], this.session).map(name => {
+			let found: Promise<string[] | undefined> | undefined;
+			return { prefix: "", load: () => (found ??= this.#recoveredNames(name, signal)) };
+		});
+	};
+	async #recoveredNames(name: string, signal: AbortSignal): Promise<string[] | undefined> {
+		const missing = resolveReadPathSync(name, this.session.cwd);
+		const match = isRemoteMountPath(missing) ? null : await findUniqueWorkspaceSuffix(name, this.session.cwd, signal);
+		// The read searches again, and may find what this search had no time for.
+		if (match === undefined) return undefined;
+		const file = match?.absolutePath ?? (await this.#approvedPlanAlias(missing, signal));
+		return file === undefined ? [] : [file];
+	}
 	/**
 	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
 	 * unknown for a `;` list. A URL whose handler rewrites a local file (`conflict://N`) names that file, so reads
@@ -1631,6 +1635,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			return key === undefined ? undefined : [key];
 		}
 		return this.approvalCacheTargets(args);
+	}
+	waitsFor(args: unknown): ((call: EarlierToolCall) => boolean) | undefined {
+		const files = this.touchedFiles(args);
+		return files?.length === 0 ? undefined : fileOrder("read", files);
 	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
@@ -2391,9 +2399,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// Beside an earlier call that may change files (a `bash` before this read in the same message), wait for it
 		// so the read returns the file as it left it. The model sees the batch's results only after every call ends,
 		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.
-		const earlier = isSingleWebUrl(effectiveParams.path)
-			? undefined
-			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(effectiveParams)));
+		const waitsFor = this.waitsFor(effectiveParams);
+		const earlier = waitsFor && earlierCalls(toolContext, signal, waitsFor);
 		if (earlier) await earlier;
 		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;

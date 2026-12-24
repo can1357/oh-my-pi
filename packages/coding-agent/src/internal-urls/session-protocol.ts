@@ -146,6 +146,19 @@ async function listProjectSessions(cwd: string): Promise<SessionInfo[]> {
 	return scanned.length > 0 ? scanned : listing.sessions;
 }
 
+/** The session id or prefix `url` names; empty for the list of sessions. */
+function sessionQuery(url: InternalUrl): string {
+	return decodeURIComponent(url.rawHost || url.hostname).trim();
+}
+
+/** The session `idQuery` names: one of this project (`local`), else one of any project. */
+async function findSession(local: readonly SessionInfo[], idQuery: string): Promise<SessionInfo | undefined> {
+	const found = matchSession(local, idQuery);
+	if (found) return found;
+	const all = await listAllSessionsForPicker(new FileSessionStorage(), new Set(), getSessionsDir());
+	return matchSession(all.sessions, idQuery) ?? matchSession(await all.complete, idQuery);
+}
+
 /** Read-only protocol handler for past conversation transcripts (`session://`). */
 export class SessionProtocolHandler implements ProtocolHandler {
 	readonly scheme = "session";
@@ -159,9 +172,21 @@ export class SessionProtocolHandler implements ProtocolHandler {
 		return sessionPromptDoc.trim();
 	}
 
+	openedNames(url: InternalUrl): string[] {
+		return [`session://${sessionQuery(url)}`];
+	}
+
+	/** The session by its whole id, for a URL that gives a prefix or another letter case. */
+	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[]> {
+		const targetId = sessionQuery(url);
+		if (!targetId) return [];
+		const found = await findSession(await listProjectSessions(context?.cwd ?? process.cwd()), targetId);
+		return found ? [`session://${found.id}`] : [];
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const cwd = context?.cwd ?? process.cwd();
-		const targetId = decodeURIComponent(url.rawHost || url.hostname).trim();
+		const targetId = sessionQuery(url);
 		const local = await listProjectSessions(cwd);
 
 		if (!targetId) {
@@ -185,11 +210,7 @@ export class SessionProtocolHandler implements ProtocolHandler {
 			};
 		}
 
-		let found = matchSession(local, targetId);
-		if (!found) {
-			const allListing = await listAllSessionsForPicker(new FileSessionStorage(), new Set(), getSessionsDir());
-			found = matchSession(allListing.sessions, targetId) ?? matchSession(await allListing.complete, targetId);
-		}
+		const found = await findSession(local, targetId);
 		if (!found) {
 			throw new Error(`Session not found: ${targetId}. List recent project sessions with session://`);
 		}
