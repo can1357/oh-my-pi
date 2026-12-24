@@ -23,8 +23,6 @@ const PORTABLE_AUDIO: Record<string, true> = {
 	"audio/mpeg": true,
 	"audio/mp3": true,
 };
-/** Also taken by Gemini's Interactions API; checked against Google AI Ultra. */
-const INTERACTIONS_AUDIO: Record<string, true> = { "audio/mp4": true, "audio/ogg": true, "audio/webm": true };
 
 // Keyed on the history block, so a recording is converted once and every request repeats the same bytes.
 const converted = new WeakMap<AudioContent, Promise<AudioContent | undefined>>();
@@ -121,10 +119,7 @@ export async function loadProviderMedia(
 				clips.push({ message, block, size: base64Length(file.size), load, omitted: item });
 			} else if (item.type === "audio" && sendsAudio && !isUnresolvedBlobRef(item.data)) {
 				let audio: AudioContent | undefined = item;
-				const mimeType = item.mimeType.toLowerCase();
-				const taken =
-					PORTABLE_AUDIO[mimeType] || (model.api === "google-interactions" && INTERACTIONS_AUDIO[mimeType]);
-				if (!taken || item.data.length > budget) {
+				if (!PORTABLE_AUDIO[item.mimeType.toLowerCase()] || item.data.length > budget) {
 					const conversion = converted.get(item) ?? convertToMp3(item);
 					converted.set(item, conversion);
 					audio = await untilAborted(signal, conversion);
