@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A cell's `tool.<name>()` calls count toward `model.toolCallLoopGuard`, so a cell that keeps repeating a call or a failure gets the model redirected, with none of the call's arguments or results added to context ([#18871](https://github.com/can1357/oh-my-pi/issues/18871), [#20415](https://github.com/can1357/oh-my-pi/pull/20415) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
@@ -149,7 +153,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- A cell's `tool.<name>()` calls count toward `model.toolCallLoopGuard` across turns, including calls that fail to dispatch, so a loop of repeated cell calls gets the model redirected while the cell still runs to the end ([#18871](https://github.com/can1357/oh-my-pi/issues/18871), [#20415](https://github.com/can1357/oh-my-pi/pull/20415) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
