@@ -148,7 +148,7 @@ The same file also exposes non-tool helpers used by `/todo`:
 - Error strings come from the helpers in `packages/coding-agent/src/tools/todo.ts`, including:
    - `Missing list for init operation`
    - `Missing task content`
-   - `Duplicate phase "..." in init list` / `Duplicate task "..." in init list`
+   - `Duplicate task "..." in init list; remove the repeat and retry init with unique task contents` (one message per distinct repeated task)
    - `Task "..." not found` with an extra empty-list hint when applicable, or a hint that tasks are referenced by content (not `task-N` IDs) when the missing content looks like an ID
    - `Missing phase name`
    - `Phase "..." not found`
@@ -165,7 +165,7 @@ The same file also exposes non-tool helpers used by `/todo`:
 
 ## Notes
 
-- Task lookup is exact string equality inside the tool. The model-facing prompt says task content and phase names are identifiers and should stay unique; `append` enforces task uniqueness globally, and `init` rejects duplicate phase names and duplicate task contents in its payload.
+- Task lookup is exact string equality inside the tool. The model-facing prompt says task content and phase names are identifiers and should stay unique; `append` enforces task uniqueness globally, and `init` rejects duplicate task contents in its payload. `init` merges entries that repeat a phase name into one phase, with their items in list order, because a multi-step plan is often written one step per entry.
 - `findTaskByContent(...)` returns the first matching task across phases. Duplicate task contents make later targeted ops ambiguous.
 - `normalizeInProgressTask(...)` runs once after the op, not mid-op. A single op (e.g. `init`) can build an intermediate invalid state and rely on final normalization.
 - `storage: "session"` means the session has a session-file backing; it does not mean this tool wrote a durable custom entry.
