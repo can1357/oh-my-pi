@@ -60,7 +60,15 @@ await session.dispose();
 
 ## Process shutdown
 
-Importing the SDK installs no signal or fatal-error handlers; the host owns its process lifecycle. OMP's registered cleanup still runs when the process exits. To run it earlier in an asynchronous shutdown, call `postmortem.cleanup()` from `@oh-my-pi/pi-utils` after disposing sessions.
+Importing the SDK installs no signal or fatal-error handlers; the host owns its process lifecycle. OMP's registered cleanup still starts when the process exits, but `process.exit()` does not wait for its asynchronous parts, such as judge answers still queued for the answer cache. An answer lost this way is billed again the next time the same question is asked. Before calling `process.exit()`, dispose sessions and then await `postmortem.cleanup()` from `@oh-my-pi/pi-utils`; it waits up to 3 seconds for the queued answers:
+
+```ts
+import { postmortem } from "@oh-my-pi/pi-utils";
+
+await session.dispose();
+await postmortem.cleanup();
+process.exit(0);
+```
 
 ## What `createAgentSession()` discovers by default
 
