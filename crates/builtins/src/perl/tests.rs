@@ -207,6 +207,73 @@ async fn cancelled_run_skips_end_blocks() {
 }
 
 #[tokio::test]
+async fn env_replacement_preserves_file_bytes() {
+	let cwd = tempfile::tempdir().unwrap();
+	let path = cwd.path().join("u.txt");
+	let env = [("OMP_PERL_FALLBACK", "0"), ("V", "naïve → ok")];
+	for flags in [&[][..], &["-CS"][..]] {
+		fs::write(&path, "café X").unwrap();
+		let mut argv = vec!["perl"];
+		argv.extend(flags);
+		argv.extend(["-0pi", "-e", "s/X/$ENV{V}/", "u.txt"]);
+		let (status, stdout, stderr) = run_extra_bytes(&argv, b"", cwd.path(), &env).await;
+		assert_eq!(status, 0);
+		assert_eq!(fs::read(&path).unwrap(), "café naïve → ok".as_bytes());
+		assert_eq!((stdout, stderr), (Vec::new(), Vec::new()));
+	}
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn env_keys_and_child_values_keep_native_bytes() {
+	let cwd = tempfile::tempdir().unwrap();
+	let env = [("OMP_PERL_FALLBACK", "0"), ("OMP_PERL_TÉST", "naïve → ok"), ("OMP_PERL_CHILD", "naïve → ok")];
+	let script = r#"
+my ($key) = grep /^OMP_PERL_T.*ST$/, keys %ENV;
+print join(':', length($key), length($ENV{$key}), length($ENV{"OMP_PERL_T\xc3\x89ST"})), "\n";
+my $inherited = qx'printf "%s" "$OMP_PERL_CHILD"';
+$ENV{OMP_PERL_CHILD} = "caf\xc3\xa9";
+my $assigned = qx'printf "%s" "$OMP_PERL_CHILD"';
+print join(':', (map { length($_), unpack("H*", $_) } $inherited, $assigned)), "\n";
+"#;
+	for flags in [&[][..], &["-CS"][..]] {
+		let mut argv = vec!["perl"];
+		argv.extend(flags);
+		argv.extend(["-e", script]);
+		let (status, stdout, stderr) = run_extra_bytes(&argv, b"", cwd.path(), &env).await;
+		assert_eq!(status, 0, "{stderr:?}");
+		assert_eq!(stdout, b"14:13:13\n13:6e61c3af766520e28692206f6b:5:636166c3a9\n");
+		assert!(stderr.is_empty(), "{stderr:?}");
+	}
+}
+
+#[tokio::test]
+async fn perl_source_paths_keep_native_bytes() {
+	let cwd = tempfile::tempdir().unwrap();
+	fs::create_dir(cwd.path().join("lïb")).unwrap();
+	fs::write(cwd.path().join("lïb/Bö.pm"), b"sub source_paths { (__FILE__, (caller)[1]) } 1;\n").unwrap();
+	fs::write(cwd.path().join("lïb/Cö.pm"), b"sub from_env { 'env path' } 1;\n").unwrap();
+	fs::write(cwd.path().join("café.pl"), r#"
+binmode STDOUT;
+require "Bö.pm";
+my @paths = ($0, __FILE__, source_paths(), $INC{"Bö.pm"});
+print join(':', map { length($_), utf8::is_utf8($_) ? 1 : 0 } @paths), "\n";
+require "./$ENV{PERL5LIB}/Cö.pm";
+print from_env(), "\n";
+"#).unwrap();
+	let env = [("OMP_PERL_FALLBACK", "0"), ("PERL5LIB", "lïb")];
+	for flags in [&[][..], &["-CS"][..]] {
+		let mut argv = vec!["perl"];
+		argv.extend(flags);
+		argv.push("café.pl");
+		let (status, stdout, stderr) = run_extra_bytes(&argv, b"", cwd.path(), &env).await;
+		assert_eq!(status, 0, "{}", String::from_utf8_lossy(&stderr));
+		assert_eq!(stdout, b"8:0:8:0:11:0:8:0:11:0\nenv path\n");
+		assert!(stderr.is_empty(), "{stderr:?}");
+	}
+}
+
+#[tokio::test]
 async fn corpus() {
 	// Cargo runs tests in the crate; Bazel stages the corpus under the workspace runfiles root.
 	let root = Path::new("src/perl/tests/corpus");

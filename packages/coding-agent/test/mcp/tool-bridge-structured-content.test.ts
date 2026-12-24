@@ -184,7 +184,7 @@ describe("MCP bridge structuredContent", () => {
 		});
 		const { value, details: bridged } = evalDetails(tool.name, {}, result);
 		expect(bridged.structuredContent).toEqual(structuredContent);
-		expect(value.hasError).toBe(true);
+		expect(value.isError).toBe(true);
 		expect(value.text).not.toContain(bigBody);
 		expect(value.text).toContain(`local://${artifactId}.log`);
 

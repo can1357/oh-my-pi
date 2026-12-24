@@ -40,7 +40,7 @@ import {
 	toLines,
 	UNRECORDED,
 } from "./attribution";
-import type { ChangeJournal, ChangeRecord } from "./journal";
+import type { ChangeJournal, ChangeRecord, RecordedWrite } from "./journal";
 import { formatTextPatch } from "./patch";
 
 /** Files above this size are selected whole, without line attribution. */
@@ -528,6 +528,41 @@ function reachability(root: string): (file: string) => Promise<boolean> {
 }
 
 /**
+ * The contents around `writes` to convert to git form, in order. A write mostly starts from what the
+ * previous one left, so a content equal to the one before it is listed once.
+ */
+function snapshotInputs(file: string, writes: readonly RecordedWrite[] = []): PendingFile["inputs"] {
+	const encoder = new TextEncoder();
+	const inputs: PendingFile["inputs"] = [];
+	let last: string | undefined;
+	for (const write of writes) {
+		for (const text of [write.before, write.after]) {
+			if (text === null || text === last) continue;
+			last = text;
+			inputs.push({ path: file, data: encoder.encode(text) });
+		}
+	}
+	return inputs;
+}
+
+/** `writes` as line snapshots, from `converted`: their {@link snapshotInputs} in git form. */
+function recordedEdits(writes: readonly RecordedWrite[], converted: readonly Uint8Array[]): RecordedEdit[] {
+	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+	let next = 0;
+	let last: string | undefined;
+	let lines: readonly string[] = [];
+	const linesOf = (text: string | null): readonly string[] => {
+		if (text === null) return toLines(null);
+		if (text !== last) {
+			last = text;
+			lines = toLines(decoder.decode(converted[next++]));
+		}
+		return lines;
+	};
+	return writes.map(write => ({ actor: write.agent, before: linesOf(write.before), after: linesOf(write.after) }));
+}
+
+/**
  * One changed path of the worktree against `head` (`sha: null` on an unborn HEAD; `mode: null`
  * when HEAD lacks the path). `"skip"` for submodules and other directories; a {@link PendingFile}
  * for content compared in its git form. A path `reachable` rejects is absent from the worktree.
@@ -630,36 +665,38 @@ async function loadFile(
 	// Capped: decodeText rejects anything longer than MAX_TEXT_BYTES, so a larger HEAD blob is never needed whole.
 	const headBytes =
 		head.sha && head.mode ? (await repo.showBlob(`${head.sha}:${file}`, MAX_TEXT_BYTES + 1, signal)).data : null;
+	const headText = headBytes === null ? null : decodeText(headBytes);
+	// Recorded history matters only for the writes HEAD does not hold yet, and not at all when
+	// HEAD's side is not text: such a file is committed whole.
+	const history = journal && records.length > 0 && headText !== undefined ? journal : null;
 	const [snapshots, headMoved] = await Promise.all([
-		journal && records.length > 0 ? journal.snapshots(records) : undefined,
+		history?.snapshots(records, headText),
 		head.sha && head.mode && records.length > 0
 			? headMovedSince(repo, head.sha, file, records[0].at, head.recent)
 			: false,
 	]);
-	const encoder = new TextEncoder();
-	const recorded = (snapshots ?? []).flatMap(snapshot => [snapshot.before, snapshot.after]);
-	const inputs = [
-		...(workBytes === null ? [] : [workBytes]),
-		...recorded.flatMap(text => (text === null ? [] : [encoder.encode(text)])),
-	].map(data => ({ path: file, data }));
+	const inputs = snapshotInputs(file, snapshots);
+	if (workBytes !== null) inputs.unshift({ path: file, data: workBytes });
 	return {
 		inputs,
 		async finish(cleaned) {
-			let next = 0;
-			const gitForm = workBytes === null ? null : cleaned[next++];
-			const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-			const snapshotLines = (text: string | null) => toLines(text === null ? null : decoder.decode(cleaned[next++]));
-			const headText = headBytes === null ? null : decodeText(headBytes);
+			const gitForm = workBytes === null ? null : cleaned[0];
 			const workText = gitForm === null ? null : decodeText(gitForm);
 			if (headText === undefined || workText === undefined) return whole("content", gitForm);
 			if (headText === workText) return head.mode === mode ? undefined : whole("mode", gitForm);
+			let writes = snapshots;
+			let converted = workBytes === null ? cleaned : cleaned.slice(1);
+			// A replay that starts at HEAD's content opens with the write that left it, `converted[0]` in git
+			// form. That differs from HEAD when HEAD was committed before an attribute that cleans it (CRLF
+			// under `text eol=lf`), or when git keeps the CRLF the write put in: then replay every write.
+			if (history && writes?.[0]?.settled && headBytes !== null && Buffer.compare(converted[0], headBytes) !== 0) {
+				writes = await history.snapshots(records);
+				const entries = snapshotInputs(file, writes);
+				converted = entries.length > 0 ? await repo.worktreeToGit(entries, signal) : [];
+			}
 			const headLines = toLines(headText);
 			const workLines = toLines(workText);
-			const edits = snapshots?.map((snapshot): RecordedEdit => ({
-				actor: snapshot.agent,
-				before: snapshotLines(snapshot.before),
-				after: snapshotLines(snapshot.after),
-			}));
+			const edits = writes && recordedEdits(writes, converted);
 			const steps = historySteps(headLines, edits ?? [], workLines);
 			const attribution = attribute(headLines, steps, workLines, headMoved);
 			const change: TextFileChange = { ...base, head: headText, work: workText };
@@ -778,6 +815,11 @@ export class Draft {
 	/** Changed paths in the draft. */
 	get paths(): string[] {
 		return this.#files.map(file => file.path);
+	}
+
+	/** Whether unselected changes may be the agent's: some await review, or nothing is attributed without a journal. */
+	get needsReview(): boolean {
+		return this.#files.some(file => !this.journaled || this.#describeFile(file).review.length > 0);
 	}
 
 	/** Exact content to commit per path with anything selected. */
