@@ -175,6 +175,14 @@ describe("TodoTool operations", () => {
 		expect(text(await run({ op: "view", quiet: true }))).toContain("    - [X] step 1");
 	});
 
+	it("quiet rm of one of two identical tasks reports the removal", async () => {
+		const dup: TodoItem = { content: "dup", status: "completed" };
+		const { run } = setup([{ name: "Work", tasks: [{ ...dup }, { ...dup }] }]);
+
+		const rm = await run({ op: "rm", task: "dup", quiet: true });
+		expect(text(rm)).toBe(["  - removed: dup (Work)", "Overall: 1/1 done, 0 open."].join("\n"));
+	});
+
 	it.each([
 		["flat items", { op: "init", items: [{ phase: "Investigate", items: ["find usage"] }, "write issue"] }],
 		[
