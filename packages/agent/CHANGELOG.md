@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
