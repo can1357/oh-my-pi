@@ -4056,7 +4056,11 @@ export function finalizeCustomToolCallInputDone(
  * GPT-6.2 the API removes reasoning items that follow an edited or inserted
  * prefix and reports each removal with reason `prefix_mismatch`.
  */
-export function recordResponsesInputTransformations(output: AssistantMessage, value: unknown): void {
+export function recordResponsesInputTransformations(
+	output: AssistantMessage,
+	value: unknown,
+	history?: readonly Message[],
+): void {
 	if (!Array.isArray(value)) return;
 	const transformations: ProviderInputTransformation[] = [];
 	for (const entry of value) {
@@ -4065,8 +4069,32 @@ export function recordResponsesInputTransformations(output: AssistantMessage, va
 	}
 	if (transformations.length === 0) return;
 	output.inputTransformations = transformations;
-	const removed = transformations.filter(transformation => transformation.reason === "prefix_mismatch");
-	if (removed.length === 0) return;
+	// The server reports the same removals on every replay. Compare with the last reply
+	// in this branch, including after a restart, without retaining a session-wide ID set.
+	const previous = history?.findLast(message => message.role === "assistant");
+	const prior =
+		previous?.api === output.api && previous.provider === output.provider && previous.model === output.model
+			? previous.inputTransformations
+			: undefined;
+	let reported: Set<string> | undefined;
+	let removed: ProviderInputTransformation[] | undefined;
+	for (let index = 0; index < transformations.length; index++) {
+		const change = transformations[index];
+		if (change.reason !== "prefix_mismatch") continue;
+		if (prior?.length && typeof change.id === "string" && change.id) {
+			// Identical lists need no lookup table.
+			if (prior[index]?.reason === change.reason && prior[index].id === change.id) continue;
+			if (!reported) {
+				reported = new Set();
+				for (const old of prior) {
+					if (old.reason === "prefix_mismatch" && typeof old.id === "string") reported.add(old.id);
+				}
+			}
+			if (reported.has(change.id)) continue;
+		}
+		(removed ??= []).push(change);
+	}
+	if (!removed) return;
 	logger.warn(`${output.provider}: API removed reasoning items after conversation prefix changed`, {
 		model: output.model,
 		count: removed.length,
@@ -4086,6 +4114,8 @@ function getOpenAIResponsesTerminalEvent(event: ResponseStreamEvent): OpenAIResp
 }
 
 export interface ProcessResponsesStreamOptions {
+	/** Prior replies let repeated prefix removals stay in the response without warning again. */
+	history?: readonly Message[];
 	onFirstToken?: () => void;
 	onOutputItemDone?: (item: ResponseOutputItem) => void;
 	/**
@@ -4796,7 +4826,7 @@ export async function processResponsesStream<TApi extends Api>(
 				// terminal event, a sibling of `response`.
 				applyCopilotUsageFrame(output.usage, terminalEvent);
 			}
-			recordResponsesInputTransformations(output, response?.input_transformations);
+			recordResponsesInputTransformations(output, response?.input_transformations, options?.history);
 			calculateCost(model, output.usage, output.timestamp);
 			applyProviderReportedCost(model, output.usage, response?.usage);
 			const echo = (response as { service_tier?: unknown } | undefined)?.service_tier;
