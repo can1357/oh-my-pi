@@ -4,11 +4,11 @@
 
 ### Added
 
-- Set `judgment.pruneCache: false` in the global config to keep every cached judge answer and its billing data; the cache then grows without a limit.
+- Set `judgment.pruneCache: false` in the global config to keep every cached judge answer and its billing data; the cache then grows without a limit ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 
-- Upgrading an older judgment cache no longer stalls when billed requests reference missing answers, so pruning and compaction can finish.
+- Upgrading an older judgment cache no longer stalls when billed requests reference missing answers, so pruning and compaction can finish ([#24152](https://github.com/can1357/oh-my-pi/pull/24152) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.14] - 2026-12-24
 
