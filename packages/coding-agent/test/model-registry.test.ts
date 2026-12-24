@@ -421,6 +421,25 @@ describe("ModelRegistry", () => {
 			expect(registry.find("openai-codex", otherProvider.id)).toBeUndefined();
 		});
 
+		test("pi-native models follow what their gateway last advertised about tool result details", async () => {
+			const kept = getBundledModels("openai-codex").find(model => modelKind(model) === "chat")!;
+			const { ignoresToolResultDetails: _, ...unadvertised } = toPiNativeModelSpec(kept);
+			const roster = { models: [{ ...unadvertised, ignoresToolResultDetails: true }] as object[] };
+			const { fetch } = routes({ [`${GATEWAY}/v1/pi/models`]: roster });
+			const registry = create(
+				{ "openai-codex": { baseUrl: GATEWAY, apiKey: "gateway-token", transport: "pi-native" } },
+				{ fetch },
+			);
+			const advertised = () => registry.find("openai-codex", kept.id)?.ignoresToolResultDetails;
+
+			expect(advertised()).toBeUndefined();
+			await registry.refreshProvider("openai-codex", "online");
+			expect(advertised()).toBe(true);
+			roster.models = [unadvertised];
+			await registry.refreshProvider("openai-codex", "online");
+			expect(advertised()).toBeUndefined();
+		});
+
 		test("provider base URL ignores a judge row's own endpoint after discovery (#20581)", async () => {
 			// OpenCode Go lists its Jev judge (on the Console System One endpoint) ahead of
 			// chat rows; the usage probe must still read the chat base URL.

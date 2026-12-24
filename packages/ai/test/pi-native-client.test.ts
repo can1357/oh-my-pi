@@ -200,6 +200,33 @@ describe("streamPiNative request shape", () => {
 		});
 	});
 
+	it("leaves tool results' details out only when the gateway advertised that its adapter ignores them", async () => {
+		const result = {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text" as const, text: "ok" }],
+			isError: false,
+			timestamp: 1,
+		};
+		const complete = (): Context => ({
+			...baseContext,
+			messages: [...baseContext.messages, { ...result, details: { output: "full output" } }],
+		});
+		const stripped: Context = { ...baseContext, messages: [...baseContext.messages, result] };
+		for (const [ignoresToolResultDetails, sent] of [
+			[true, stripped],
+			[undefined, complete()],
+			[false, complete()],
+		] as const) {
+			const callerContext = complete();
+			const { fetch, body } = capture();
+			await streamPiNative(fakeModel({ ignoresToolResultDetails }), callerContext, { ...key, fetch }).result();
+			expect(body().context).toEqual(sent);
+			expect(callerContext).toEqual(complete());
+		}
+	});
+
 	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {
 		const { fetch, body } = capture();
 		const model = getBundledModel("openai", "gpt-4o-mini");

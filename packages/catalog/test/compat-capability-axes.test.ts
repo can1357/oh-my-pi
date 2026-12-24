@@ -8,7 +8,11 @@ import {
 	resolveSideTurnCache,
 } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
+import {
+	ignoresToolResultDetails,
+	requiresNativeTools,
+	requiresToolFreeHistoryForToolOptOut,
+} from "@oh-my-pi/pi-catalog/compat/tools";
 import { fetchPiNativeModels, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { getBundledModel, getBundledModels, type GeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
@@ -34,6 +38,13 @@ test("transports that cannot encode output limits are omitted", () => {
 test("requiresNativeTools marks only cursor-agent transports", () => {
 	expect(requiresNativeTools(fixture("cursor", m => m.api === "cursor-agent"))).toBe(true);
 	expect(requiresNativeTools(fixture("gitlab-duo", m => m.api === "anthropic-messages"))).toBe(false);
+});
+
+test("ignoresToolResultDetails holds only for adapters declared not to read them", () => {
+	const claude = getBundledModel("anthropic", "claude-sonnet-4-6")!;
+	expect(ignoresToolResultDetails(claude)).toBe(true);
+	expect(ignoresToolResultDetails(fixture("cursor", m => m.api === "cursor-agent"))).toBe(false);
+	expect(ignoresToolResultDetails({ ...claude, api: "extension-api" })).toBe(false);
 });
 
 test("requiresToolFreeHistoryForToolOptOut marks only bedrock-converse-stream", () => {
