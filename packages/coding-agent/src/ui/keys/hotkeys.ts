@@ -1,7 +1,8 @@
 /**
  * The `/hotkeys` reference: the composer's fixed editing keys and every app
  * action with the keys the user's bindings give it, as markdown tables
- * (Navigation, Editing, Other). Unbound actions read `Disabled`.
+ * (Navigation, Editing, Other). Unbound actions read `Disabled`, except the live
+ * toggle: it ships unbound and `/live` works without it, so it is listed only when bound.
  */
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
@@ -50,6 +51,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 	if (quittingExitKeys.length > 0 || deletingExitKeys.length === 0)
 		exitRows.push({ keys: [{ keys: quittingExitKeys }], action: "Exit" });
 	const pushToTalk = keybindings.keysFor("app.stt.pushToTalk").length > 0;
+	const liveKeys = keybindings.keysFor("app.live.toggle");
 	return [
 		{
 			title: "Navigation",
@@ -126,7 +128,9 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 						? "Speech-to-text (push-to-talk): hold to record, release to transcribe"
 						: "Speech-to-text (push-to-talk) (disabled)",
 				},
-				{ keys: [act("app.live.toggle")], action: "Start/stop live voice mode (/live)" },
+				...(liveKeys.length > 0
+					? [{ keys: [{ keys: liveKeys }], action: "Start/stop live voice mode (/live)" }]
+					: []),
 				{
 					keys: [
 						act("app.agents.hub"),
