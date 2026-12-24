@@ -25,6 +25,7 @@ import { registerOnBoard } from "../../daemon/client";
 import {
 	BaseKernel,
 	getRemainingTimeMs,
+	isTimeoutReason,
 	type KernelExecuteOptions,
 	type KernelExecuteResult,
 	type KernelStartOptions,
@@ -106,6 +107,8 @@ export interface PythonKernelAvailability {
 	runtime?: PythonRuntime;
 	/** Cancellation or an exhausted probe budget does not establish runtime unavailability. */
 	transient?: boolean;
+	/** The probe and its retry ran out of time; implies {@link transient}. */
+	timedOut?: boolean;
 }
 
 export interface PythonPreludeSource {
@@ -195,18 +198,29 @@ async function probePythonKernelAvailability(
 		if (runtimes.length === 0) {
 			return { ok: false, reason: "Python executable not found on PATH" };
 		}
-		const result = await probeCandidates(
-			runtimes.map(runtime => ({
-				command: [runtime.pythonPath, "-c", PYTHON_VERSION_PROBE],
-				env: runtime.env,
-				label: runtime.pythonPath,
-				describeExit: describePythonProbeExit,
-			})),
-			// A removed session cwd makes posix_spawn fail with ENOENT; spawn from a
-			// directory that still exists. runner.py keeps it when the per-request
-			// chdir into the session cwd fails.
-			{ cwd: getSafeProjectCwd(cwd), signal: probeOpts?.signal, timeoutMs: probeOpts?.timeoutMs },
-		);
+		const candidates = runtimes.map(runtime => ({
+			command: [runtime.pythonPath, "-c", PYTHON_VERSION_PROBE],
+			env: runtime.env,
+			label: runtime.pythonPath,
+			describeExit: describePythonProbeExit,
+		}));
+		const signal = probeOpts?.signal;
+		// A zero or absent timeout leaves only the probe's own ceiling.
+		const deadlineMs = probeOpts?.timeoutMs ? Date.now() + probeOpts.timeoutMs : undefined;
+		// A removed session cwd makes posix_spawn fail with ENOENT; spawn from a
+		// directory that still exists. runner.py keeps it when the per-request
+		// chdir into the session cwd fails.
+		const spawnCwd = getSafeProjectCwd(cwd);
+		let result = await probeCandidates(candidates, { cwd: spawnCwd, signal, timeoutMs: probeOpts?.timeoutMs });
+		if (!result.ok && result.timedOut && !signal?.aborted) {
+			// A busy machine can starve one start of a healthy interpreter. The caller's
+			// timeout and cancellation bound both attempts, so a hung one still ends (#9466).
+			const remainingMs = getRemainingTimeMs(deadlineMs);
+			if (remainingMs !== 0) {
+				logger.warn("Python availability probe timed out; retrying once", { failures: result.failures });
+				result = await probeCandidates(candidates, { cwd: spawnCwd, signal, timeoutMs: remainingMs });
+			}
+		}
 		if (result.ok) {
 			const runtime = runtimes[result.index];
 			return { ok: true, pythonPath: runtime.pythonPath, runtime };
@@ -219,11 +233,20 @@ async function probePythonKernelAvailability(
 				transient: true,
 			};
 		}
+		const tried = `Tried: ${result.failures.join("; ")}`;
+		if (result.timedOut) {
+			return {
+				ok: false,
+				pythonPath: runtimes[0].pythonPath,
+				reason: `No Python interpreter started in time. ${tried}`,
+				transient: true,
+				timedOut: true,
+			};
+		}
 		return {
 			ok: false,
 			pythonPath: runtimes[0].pythonPath,
-			reason: `No working Python interpreter found. Tried: ${result.failures.join("; ")}`,
-			...(result.timedOut ? { transient: true } : {}),
+			reason: `No working Python interpreter found. ${tried}`,
 		};
 	} catch (err) {
 		return { ok: false, reason: err instanceof Error ? err.message : String(err), transient: true };
@@ -442,7 +465,25 @@ export class PythonKernel extends BaseKernel {
 		if (process.platform === "darwin") spawnEnv.MallocLargeCache ??= "0";
 
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
-		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
+		try {
+			return await PythonKernel.#launch(options, runtime.pythonPath, scriptPath, spawnEnv);
+		} catch (err) {
+			// Retry only the start's own budget running out, not the caller's cancellation or deadline.
+			if (!isTimeoutReason(err) || options.signal?.aborted || getRemainingTimeMs(options.deadlineMs) === 0)
+				throw err;
+			logger.warn("Python kernel start timed out; retrying once", { pythonPath: runtime.pythonPath });
+			return await PythonKernel.#launch(options, runtime.pythonPath, scriptPath, spawnEnv);
+		}
+	}
+
+	/** Spawn one runner process and initialize it; a failed start shuts the process down before throwing. */
+	static async #launch(
+		options: PythonKernelStartOptions,
+		pythonPath: string,
+		scriptPath: string,
+		spawnEnv: Record<string, string>,
+	): Promise<PythonKernel> {
+		const kernel = new PythonKernel(Snowflake.next(), pythonPath);
 		const interruptEvent =
 			process.platform === "win32"
 				? WindowsInterruptEvent.create(`Local\\omp-python-interrupt-${process.pid}-${kernel.id}`)
@@ -452,7 +493,7 @@ export class PythonKernel extends BaseKernel {
 
 		let proc: Subprocess<"pipe", "pipe", "pipe">;
 		try {
-			proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
+			proc = Bun.spawn([pythonPath, "-u", scriptPath], {
 				// See probePythonKernelAvailability: survive a removed session cwd.
 				cwd: getSafeProjectCwd(options.cwd),
 				detached: shouldDetachKernel(process.platform),
@@ -476,7 +517,7 @@ export class PythonKernel extends BaseKernel {
 			kind: "external",
 			scope: { kind: "session", id: options.sessionId || `process-${process.pid}` },
 			key: `python-eval:${proc.pid}`,
-			label: `python eval (${path.basename(runtime.pythonPath)})`,
+			label: `python eval (${path.basename(pythonPath)})`,
 			pid: proc.pid,
 		});
 		// Exit covers every teardown path: shutdown, kill, and crashes.
@@ -486,7 +527,11 @@ export class PythonKernel extends BaseKernel {
 		});
 
 		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
-		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);
+		// At least 1 ms: `executeWithBudget` treats 0 as unbounded.
+		const startupBudget = Math.max(
+			1,
+			Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS),
+		);
 
 		try {
 			const initScript = buildInitScript(options.cwd, options.env);

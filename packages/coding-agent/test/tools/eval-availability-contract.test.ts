@@ -109,6 +109,59 @@ describe("eval Python availability contract", () => {
 		expect(languages(tool)).toEqual(["py", "js"]);
 	});
 
+	it("retries a timed-out probe once, within the caller's timeout and cancellation", async () => {
+		const owner = session();
+		const timedOut = { ok: false as const, aborted: false, timedOut: true, failures: ["python (probe timed out)"] };
+		const candidateProbe = vi.spyOn(probe, "probeCandidates");
+		const check = (options: { timeoutMs?: number; signal?: AbortSignal }) =>
+			pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { ...options, forceProbe: true });
+
+		candidateProbe.mockResolvedValueOnce(timedOut).mockResolvedValueOnce({ ok: true, index: 0 });
+		expect(await check({ timeoutMs: 30_000 })).toMatchObject({ ok: true, pythonPath: "/tmp/broken-python" });
+		expect(candidateProbe.mock.calls[1]?.[1].timeoutMs).toBeLessThanOrEqual(30_000);
+
+		candidateProbe.mockClear();
+		candidateProbe.mockResolvedValue(timedOut);
+		expect(await check({})).toMatchObject({ ok: false, timedOut: true });
+		expect(candidateProbe).toHaveBeenCalledTimes(2);
+
+		candidateProbe.mockClear();
+		const clock = vi.spyOn(Date, "now");
+		candidateProbe.mockImplementation(async () => {
+			clock.mockReturnValue(Number.MAX_SAFE_INTEGER);
+			return timedOut;
+		});
+		expect(await check({ timeoutMs: 5_000 })).toMatchObject({ ok: false, timedOut: true });
+		expect(candidateProbe).toHaveBeenCalledTimes(1);
+		clock.mockRestore();
+
+		candidateProbe.mockClear();
+		const controller = new AbortController();
+		candidateProbe.mockImplementation(async () => {
+			controller.abort();
+			return timedOut;
+		});
+		expect(await check({ signal: controller.signal })).toMatchObject({ ok: false });
+		expect(candidateProbe).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a probe that ran out of time as a slow start, not as a missing Python", async () => {
+		const owner = session();
+		vi.spyOn(probe, "probeCandidates").mockResolvedValue({
+			ok: false,
+			aborted: false,
+			timedOut: true,
+			failures: ["/tmp/broken-python (probe timed out)"],
+		});
+		vi.spyOn(pythonBackend, "checkAvailability").mockImplementation((_session, options) =>
+			pyKernel.checkPythonKernelAvailability(owner.cwd, undefined, { ...options, forceProbe: true }),
+		);
+		const execution = new EvalTool(owner).execute("py-slow", { language: "py", code: "print(1)" });
+		await expect(execution).rejects.toThrow(/did not start in time.*Retry/);
+		await expect(execution).rejects.toThrow("/tmp/broken-python (probe timed out)");
+		await expect(execution).rejects.not.toThrow(/No working Python|provide a working Python/i);
+	});
+
 	it("does not advertise Python again when it is the only enabled runtime and its probe failed", async () => {
 		const owner = session({ "eval.js": false });
 		const tool = new EvalTool(owner);

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Python `eval` cells no longer fail when the interpreter is slow to start once, for example on a busy Windows machine: a start that times out is retried once within the cell's timeout, and a check that ran out of time no longer says there is no working Python ([#24270](https://github.com/can1357/oh-my-pi/issues/24270)).
 - Images, pages and SVG figures in `/btw` and aside answers now show as pictures instead of raw `<img>`, `<iframe>` or SVG source.
 - A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).

@@ -200,9 +200,16 @@ async function resolveBackend(
 	const availability = await pythonBackend.checkAvailability(session, probeOpts);
 	throwIfAborted(probeOpts.signal);
 	if (availability.ok) return pythonBackend;
-	const remedy = backends.js
-		? 'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).'
-		: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
+	let remedy: string;
+	if (availability.timedOut) {
+		remedy = "Python did not start in time; the machine may be busy. Retry the call.";
+	} else if (backends.js) {
+		remedy =
+			'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).';
+	} else {
+		remedy =
+			'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
+	}
 	if (!availability.reason) throw new ToolError(remedy);
 	const reason = truncateToWidth(
 		replaceTabs(sanitizeText(shortenEmbeddedPaths(availability.reason))).replaceAll("\n", " "),

@@ -48,6 +48,8 @@ Kernel startup sequence:
 3. Send an init request that runs `os.chdir(cwd)`, injects env entries, and adds `cwd` to `sys.path`.
 4. Execute `PYTHON_PRELUDE` (idempotent — only initializes once per process).
 
+The availability check and each of steps 3 and 4 get at most 10 seconds. A check or kernel start that runs out of that time is retried once with a new process, as long as the cell's timeout has time left and the call was not cancelled.
+
 Kernel shutdown:
 
 - Send `{"type": "exit"}` over stdin.
@@ -248,6 +250,7 @@ Output is streamed through `OutputSink` in `packages/coding-agent/src/tools/stre
 
 - **Python backend not available** — Check `eval.py`, `PI_PY`, and that `python`/`python3` is on PATH. If another backend is enabled, use its advertised language token.
 - **No working Python** — Install a modern Python 3 interpreter, configure `python.interpreter`, or place a compatible venv at the managed Python path (default `~/.omp/python-env`). `omp setup python --check` reports the resolved interpreter.
+- **Python did not start in time / `Python kernel init timed out`** — The interpreter was too slow to start twice in a row, usually because the machine is busy, or the cell's timeout ran out first. Run the cell again, with a larger `timeout` if it was set below the default.
 - **Execution hangs then times out** — Increase `timeout` for legitimate work or set it to `0` to disable the watchdog. For stuck native code, cancellation sends `SIGINT` first and then escalates; session mode recreates the kernel on the next request if it had to be killed.
 - **Memory grows during a long session** — In `session` mode, top-level Python values stay in the retained subprocess. Output truncation and shadow-snapshot limits do not bound its live memory, and there is no automatic memory limit or warning. Use `%whos` to inspect retained names and `del name` for values no longer needed. To release the interpreter's memory, save any state you need, wait for active cells to finish, then run a new eval call with `reset: true` (for example, `{"language":"py","code":"print('ready')","reset":true}`). Reset discards user-defined Python globals and may interrupt other work sharing that kernel.
 - **stdin/input prompts in Python code** — `input()` is not supported; pass data programmatically.

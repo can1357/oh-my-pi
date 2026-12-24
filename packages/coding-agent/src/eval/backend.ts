@@ -55,6 +55,8 @@ export interface BackendAvailability {
 	ok: boolean;
 	/** Why the backend cannot run (e.g. which interpreters failed to start); surfaced in the eval error. */
 	reason?: string;
+	/** The check ran out of time, so the runtime may still work; a later call can succeed. */
+	timedOut?: boolean;
 }
 
 /** Pluggable language backend for the eval tool. */
