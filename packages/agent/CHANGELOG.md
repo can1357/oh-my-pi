@@ -4,7 +4,7 @@
 
 ### Added
 
-- `Agent.setWaitForSaves()` and the `waitForSaves` loop option hold each model request and each tool until the host has saved the transcript so far, and tell the host which of the two is waiting. The host is also asked before the new messages of a request are announced. Aborting ends the wait.
+- `Agent.setWaitForSaves()` and the `waitForSaves` loop option hold each model request and tool until the host has saved the transcript.
 
 ## [19.8.13] - 2026-12-24
 
