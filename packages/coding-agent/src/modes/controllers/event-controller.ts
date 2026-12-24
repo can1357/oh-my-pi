@@ -519,6 +519,8 @@ export class EventController {
 	 * (`advisor`, until `advisor_catchup_end`).
 	 */
 	#waitPhase: "async" | "advisor" | undefined;
+	/** A run that closes without waking reuses the paused loop's messages in `agent_end`. */
+	readonly #predictedPauses = new WeakSet<readonly AgentMessage[]>();
 	/** The `advisor` wait's row text. */
 	#advisorWaitLabel = "";
 	/**
@@ -3253,6 +3255,17 @@ export class EventController {
 		// Nothing streams now, so a command issued from here mounts immediately;
 		// earlier queued panels would otherwise render out of order much later.
 		this.ctx.flushPendingCommandOutput();
+		if (
+			event.yielded &&
+			event.awaiting &&
+			this.ctx.viewSession === this.ctx.session &&
+			!this.#stoppedWaiting &&
+			this.isAwaitingAsyncWork() &&
+			this.#settledRunStatus(event, this.#retryPending).state === "done"
+		) {
+			this.#predictedPauses.add(event.messages);
+			this.composerPrediction.request();
+		}
 	}
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
@@ -3400,9 +3413,12 @@ export class EventController {
 	 * interrupted, a pending auto-retry will start the turn over (a cancelled
 	 * retry leaves the user at the prompt), or a voice call delegated the turn
 	 * (the call speaks its answer; no "ready" marker mid-conversation). Reads
-	 * the turn's own `agent_end` messages for the reason `sendErrorNotification` does.
+	 * the loop's own messages rather than the mutable active transcript.
 	 */
-	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>, retryPending: boolean): RunFlowStatus {
+	#settledRunStatus(
+		event: Extract<AgentSessionEvent, { type: "agent_end" | "agent_pause" }>,
+		retryPending: boolean,
+	): RunFlowStatus {
 		if (retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
@@ -3450,7 +3466,12 @@ export class EventController {
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
 		if (options?.interrupted) return;
-		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
+		if (
+			!this.#predictedPauses.has(event.messages) &&
+			this.#settledRunStatus(event, this.#retryPending).state === "done"
+		) {
+			this.composerPrediction.request();
+		}
 		this.sendErrorNotification(event);
 		// A voice call's delegated turn settles quietly (`#settledRunStatus`): no "Complete" toast mid-call.
 		if (!this.ctx.session.activeVoiceCall) this.sendCompletionNotification(event);

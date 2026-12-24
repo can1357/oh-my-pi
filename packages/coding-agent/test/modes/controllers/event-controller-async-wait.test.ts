@@ -21,7 +21,7 @@ import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import {
 	AGENT_START,
 	agentEnd,
@@ -138,11 +138,11 @@ describe("EventController — run paused on outside work", () => {
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const markActivityEnd = vi.spyOn(ctx.statusLine, "markActivityEnd");
 		const notify = vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
-		const predict = vi.spyOn(controller.composerPrediction, "request");
 		controller.subscribeToAgent();
 		await emit(yieldedPause());
 		expect(markActivityEnd).not.toHaveBeenCalled();
 
+		const predict = vi.spyOn(controller.composerPrediction, "request");
 		await controller.stopAwaitingAsyncWork();
 		expect(abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
 		end();
@@ -164,14 +164,14 @@ describe("EventController — run paused on outside work", () => {
 	});
 });
 
-describe("EventController — ending the wait on a real session", () => {
+describe("EventController — background work in a real session", () => {
 	const cleanups: Array<() => unknown> = [];
 	afterEach(async () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	});
 
-	it("folds a job result that lands after the wait was ended into context without starting a turn", async () => {
-		const tempDir = TempDir.createSync("pi-async-wait-esc-");
+	async function openSession({ predictions = false } = {}) {
+		const tempDir = TempDir.createSync("pi-async-wait-");
 		cleanups.push(() => tempDir.remove());
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
@@ -192,10 +192,19 @@ describe("EventController — ending the wait on a real session", () => {
 			manager.cancelAll();
 			await manager.dispose();
 		});
+		const side = createMockModel({
+			responses: [{ content: ["Check whether the job finished"], stopReason: "stop" }],
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"composer.predictions": predictions,
+		});
 		const session = new AgentSession({
 			agent,
+			sideStreamFn: side.stream,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			settings,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 			agentId: "Main",
 			asyncJobManager: manager,
@@ -203,15 +212,64 @@ describe("EventController — ending the wait on a real session", () => {
 		cleanups.push(() => session.dispose());
 		const gate = Promise.withResolvers<string>();
 		cleanups.push(() => gate.resolve("done"));
-		manager.register("bash", "sleep 150", async () => await gate.promise, { ownerId: "Main" });
-
-		const ctx = createInteractiveModeContext({ session, sessionManager });
+		const ctx = createInteractiveModeContext({ session, sessionManager, settings });
 		const controller = new EventController(ctx);
+		cleanups.push(() => controller.dispose());
 		const events: AgentSessionEvent[] = [];
 		session.subscribe(event => {
 			events.push(event);
 			void controller.dispatchSessionEvent(event);
 		});
+		return { manager, session, controller, ctx, events, mock, side, gate };
+	}
+
+	it.each([
+		{ holdsRun: true, boundary: "agent_pause" },
+		{ holdsRun: false, boundary: "agent_end" },
+	])("shows a prediction at $boundary with holdsRun: $holdsRun", async ({ holdsRun, boundary }) => {
+		const { manager, session, controller, ctx, events, side, gate } = await openSession({ predictions: true });
+		const job = manager.register("bash", "sleep 150", () => gate.promise, {
+			ownerId: "Main",
+			origin: "shellChild",
+			holdsRun,
+		});
+		const generation = manager.getJob(job)?.generation;
+		if (generation === undefined) throw new Error("Expected the job to be registered");
+		const predict = vi.spyOn(session, "runEphemeralTurn");
+		ctx.composer.setPredictions({
+			choices: () => controller.composerPrediction.choices,
+			shown: () => controller.composerPrediction.shown(),
+			accepted: rank => controller.composerPrediction.accepted(rank),
+		});
+		const terminal = attachTerminal(ctx);
+		cleanups.push(() => terminal.dispose());
+
+		await session.prompt("start the long job");
+		await session.waitForIdle();
+		await controller.runSerialized(async () => {});
+		expect(
+			events.filter(event => event.type === "agent_pause" || event.type === "agent_end").map(event => event.type),
+		).toEqual([boundary]);
+		expect(session.isRunActive).toBe(holdsRun);
+		expect(predict).toHaveBeenCalledTimes(1);
+		await predict.mock.results[0]!.value;
+		expect(side.calls).toHaveLength(1);
+		terminal.render();
+		expect(terminal.screen().join("\n")).toContain("Check whether the job finished");
+		expect(ctx.composer.text()).toBe("");
+
+		if (holdsRun) {
+			// A job disappearing without a wake closes the run, but does not produce a new reply.
+			manager.retireShellJob(job, generation);
+			await session.waitForRunEnd();
+			await controller.runSerialized(async () => {});
+			expect(predict).toHaveBeenCalledTimes(1);
+		}
+	});
+
+	it("folds a job result that lands after the wait was ended into context without starting a turn", async () => {
+		const { manager, session, controller, ctx, events, mock, gate } = await openSession();
+		manager.register("bash", "sleep 150", () => gate.promise, { ownerId: "Main" });
 		const ends = () => events.filter(event => event.type === "agent_end").length;
 		await session.prompt("start the long job");
 		await session.waitForIdle();
