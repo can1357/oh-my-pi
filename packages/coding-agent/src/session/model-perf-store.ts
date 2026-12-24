@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
-import { parseServiceTier, type ServiceTier } from "@oh-my-pi/pi-ai";
+import { parseServiceTier, type ServiceTier } from "@oh-my-pi/pi-ai/types";
 import {
 	checkpointWal,
 	getDbBusyTimeoutMs,
@@ -289,13 +289,18 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT N
 
 	/** Runs `body` in one write transaction, on a store that holds agent.db's aggregates. */
 	#write<T>(body: () => T): T {
-		this.#followReplacement();
-		return this.#db
-			.transaction(() => {
-				this.#move();
-				return body();
-			})
-			.immediate();
+		for (;;) {
+			this.#followReplacement();
+			const result = this.#db
+				.transaction(() => {
+					this.#move();
+					return body();
+				})
+				.immediate();
+			// Replaced while this waited for the lock: the write went to the file moved aside, so repeat it in the new one.
+			const identity = sqliteFileIdentity(this.#dbPath);
+			if (identity === undefined || identity === this.#identity) return result;
+		}
 	}
 
 	/**

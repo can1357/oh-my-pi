@@ -43,6 +43,40 @@ it.skipIf(process.platform === "win32")("stores a batch in the file another proc
 	expect(samplesOf("openai/gpt-5")).toEqual({ samples: 1 });
 });
 
+it.skipIf(process.platform === "win32")(
+	"stores a batch in the file that replaces the store during a lock wait",
+	async () => {
+		using store = perfStore();
+		store.apply("w", [batch(1, "openai/gpt-5")]);
+		const replacement = dir.join("replacement.db");
+		new ModelPerfStore(replacement, dbPath()).close();
+		const holder = ({ data }: MessageEvent<{ path: string; replacement: string }>) => {
+			// Runs from its source text in the worker, out of reach of this file's imports.
+			const { Database: Peer } = require("bun:sqlite") as { Database: typeof Database };
+			const { renameSync } = require("node:fs") as typeof fs;
+			const peer = new Peer(data.path);
+			peer.run("BEGIN IMMEDIATE");
+			postMessage("locked");
+			// Late enough for the store to be waiting by then.
+			Bun.sleepSync(300);
+			for (const suffix of ["", "-wal", "-shm"]) renameSync(data.path + suffix, `${data.path}.aside${suffix}`);
+			renameSync(data.replacement, data.path);
+			peer.run("COMMIT");
+			peer.close();
+		};
+		const worker = new Worker(`data:text/javascript,${encodeURIComponent(`onmessage = ${holder}`)}`);
+		const locked = Promise.withResolvers<void>();
+		worker.addEventListener("message", () => locked.resolve());
+		worker.addEventListener("error", (event: ErrorEvent) => locked.reject(new Error(event.message)));
+		worker.postMessage({ path: perfPath(), replacement });
+		await locked.promise;
+		store.apply("w", [batch(2, "openai/late")]);
+		worker.terminate();
+		expect(fs.existsSync(replacement)).toBe(false);
+		expect(samplesOf("openai/late")).toEqual({ samples: 1 });
+	},
+);
+
 it("does not report a batch stored when the database could not be opened", async () => {
 	const worker = new Worker(new URL("../src/session/model-perf-worker.ts", import.meta.url).href, {
 		type: "module",
