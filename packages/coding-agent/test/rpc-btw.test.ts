@@ -114,13 +114,13 @@ describe("RPC /btw", () => {
 
 	test("an inject turn drafts a steering prompt that its completed frame carries parsed", async () => {
 		const { rpc, injects, settled } = await start({ BTW_INJECT_SETTING: "0" });
-		const asked = await rpc.btw("what should I tell it?", undefined, true);
+		const asked = await rpc.btw("what should I tell it about ^anthropic/claude-sonnet-4-5?", undefined, true);
 		expect(await settled(asked.id)).toMatchObject({
 			status: "complete",
 			answer: "Draft below.\n<inject>\tFix the build first.  </inject>",
 		});
 		// Started frame has none; the completed frame carries the block as the TUI sends it.
-		expect(injects).toEqual([undefined, "Fix the build first."]);
+		expect(injects).toEqual([undefined, "Fix the build first.\n\n^anthropic/claude-sonnet-4-5"]);
 
 		// The flag is per turn: with btw.inject off, a follow-up without it neither asks for nor reports a block.
 		await rpc.btw("and then tell it?", asked.id);

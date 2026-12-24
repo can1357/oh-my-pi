@@ -2754,9 +2754,10 @@ export class SessionTools {
 	takeSessionAgentNotice(
 		ahead: Iterable<AgentMessage> = [],
 		only?: ReadonlySet<string>,
+		context: Iterable<AgentMessage> = this.#host.agent.state.messages,
 	): CustomMessage<SessionAgentNoticeDetails> | undefined {
 		const known = new Set(this.#promptSurface.sessionAgents.map(agent => agent.name));
-		for (const messages of [this.#host.agent.state.messages, ahead]) {
+		for (const messages of [context, ahead]) {
 			for (const message of messages) {
 				if (message.role !== "custom" || message.customType !== SESSION_AGENT_NOTICE_TYPE) continue;
 				const details = message.details;

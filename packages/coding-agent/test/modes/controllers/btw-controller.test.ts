@@ -95,6 +95,7 @@ function fakeSession(runEphemeralTurn: Turn, extra: object = {}): FakeSession {
 			isStreaming: false,
 			messages: [] as Message[],
 			runEphemeralTurn,
+			resolveModelMention: () => undefined,
 			subscribe(listener: (event: { type: string; message?: unknown }) => void) {
 				listeners.add(listener);
 				return () => listeners.delete(listener);
@@ -1988,6 +1989,95 @@ describe("BtwController while working", () => {
 		const text = cardText(ctx, "first question");
 		expect(text).toContain("Halfway there");
 		expect(text).toContain("second question");
+	});
+
+	it.each(["<inject/>", "<inject></inject>", "<inject>use it</inject>"])(
+		"restores mention provenance for %s",
+		async answer => {
+			const prompt = mainPrompt();
+			const session = fakeSession(answering(answer), {
+				prompt,
+				isStreaming: true,
+				resolveModelMention: (selector: string) =>
+					selector === "openai/gpt-test" ? { selector, name: "test" } : undefined,
+			});
+			const controller = track(new BtwController(makeCtx(session)));
+			const message = said("use ^openai/gpt-test");
+			message.draft.text = 'use <MDL id="1" agent="m9" name="test"/>';
+			expect(await controller.askWhileWorking(message)).toBe(true);
+			await until(() => prompt.mock.calls.length === 1);
+			expect(prompt.mock.calls[0]![0]).toBe(
+				answer.includes("use it") ? "use it\n\n^openai/gpt-test" : message.question,
+			);
+			expect(session.queuedMessages[0]).toMatchObject({
+				details: { richText: [expect.any(String), { type: "model", selector: "openai/gpt-test" }] },
+			});
+		},
+	);
+
+	it("does not resend an earlier aside's model mention with a later turn's steer", async () => {
+		const prompt = mainPrompt();
+		const turn = vi.fn(async (args: TurnArgs) =>
+			reply(args.promptText.includes("rename foo to bar") ? "<inject/>" : "Noted."),
+		);
+		const session = fakeSession(turn as unknown as Turn, {
+			prompt,
+			isStreaming: true,
+			resolveModelMention: (selector: string) =>
+				selector === "openai/gpt-test" ? { selector, name: "test" } : undefined,
+		});
+		const controller = track(new BtwController(makeCtx(session)));
+		expect(await controller.askWhileWorking(said("have ^openai/gpt-test review the parser"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		await controller.flush();
+		await drain();
+		expect(await controller.askWhileWorking(said("rename foo to bar"))).toBe(true);
+		await until(() => prompt.mock.calls.length === 1);
+		expect(prompt.mock.calls[0]![0]).toBe("rename foo to bar");
+		expect(session.queuedMessages[0]).toMatchObject({ details: { richText: ["rename foo to bar"] } });
+	});
+
+	it("recognises an earlier turn's model selector when a later steer names it", async () => {
+		const prompt = mainPrompt();
+		const turn = vi.fn(async (args: TurnArgs) =>
+			reply(
+				args.promptText.includes("rename foo to bar")
+					? "<inject>tell ^openai/gpt-test to rename foo</inject>"
+					: "Noted.",
+			),
+		);
+		const session = fakeSession(turn as unknown as Turn, {
+			prompt,
+			isStreaming: true,
+			resolveModelMention: (selector: string) =>
+				selector === "openai/gpt-test" ? { selector, name: "test" } : undefined,
+		});
+		const controller = track(new BtwController(makeCtx(session)));
+		expect(await controller.askWhileWorking(said("have ^openai/gpt-test review the parser"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		await controller.flush();
+		await drain();
+		expect(await controller.askWhileWorking(said("rename foo to bar"))).toBe(true);
+		await until(() => prompt.mock.calls.length === 1);
+		expect(prompt.mock.calls[0]![0]).toBe("tell ^openai/gpt-test to rename foo");
+		expect(session.queuedMessages[0]).toMatchObject({
+			details: {
+				richText: [
+					"tell ",
+					{ type: "model", selector: "openai/gpt-test", name: "openai/gpt-test" },
+					" to rename foo",
+				],
+			},
+		});
+	});
+
+	it("does not append a prose caret that names no model when an aside is rewritten", async () => {
+		const prompt = mainPrompt();
+		const session = fakeSession(answering("<inject>fix the digit regex</inject>"), { prompt, isStreaming: true });
+		const controller = track(new BtwController(makeCtx(session)));
+		expect(await controller.askWhileWorking(said("the regex ^\\d+$ is wrong, fix it"))).toBe(true);
+		await until(() => prompt.mock.calls.length === 1);
+		expect(prompt.mock.calls[0]![0]).toBe("fix the digit regex");
 	});
 
 	it("passes verbatim <inject/> steers to main as typed without echoing a redundant arrow line", async () => {
