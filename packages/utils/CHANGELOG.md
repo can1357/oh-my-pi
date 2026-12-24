@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Parsing HTML with a nested `<constructor>` tag no longer throws or closes the surrounding paragraph.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
