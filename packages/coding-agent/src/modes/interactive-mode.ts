@@ -104,6 +104,7 @@ import {
 	type JudgmentBatchProgress,
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
+import { onMissingLocalModel } from "../downloads/missing-model";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
 import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
@@ -1824,6 +1825,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 		this.#eventBusUnsubscribers.push(onDownloadActivity(activity => this.hud.progress.downloads.update(activity)));
+		this.#eventBusUnsubscribers.push(onMissingLocalModel(message => this.showWarning(message)));
 		applyFileLinkSetting();
 		this.#mouseCapture = cfgTuiMouse.get(this.settings);
 		this.#eventBusUnsubscribers.push(

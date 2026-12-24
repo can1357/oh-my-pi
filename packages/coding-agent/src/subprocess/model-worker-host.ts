@@ -201,20 +201,34 @@ export class ModelWorkerHost<
 		);
 	}
 
-	async downloadModel(modelKey: Key, options: ModelDownloadOptions<Progress> = {}): Promise<ModelDownloadResult> {
+	/** Explicit download: fetch missing model files, then load the model. */
+	downloadModel(modelKey: Key, options: ModelDownloadOptions<Progress> = {}): Promise<ModelDownloadResult> {
+		return this.#prepareModel("download", modelKey, options);
+	}
+
+	/** Load a model from disk; fails when its files are missing. */
+	loadModel(modelKey: Key, options: ModelDownloadOptions<Progress> = {}): Promise<ModelDownloadResult> {
+		return this.#prepareModel("load", modelKey, options);
+	}
+
+	async #prepareModel(
+		type: "download" | "load",
+		modelKey: Key,
+		options: ModelDownloadOptions<Progress>,
+	): Promise<ModelDownloadResult> {
 		if (options.signal?.aborted) return { ok: false };
 		const unsubscribe = options.onProgress ? this.onProgress(options.onProgress) : undefined;
 		try {
 			return await this.request<ModelDownloadResult>(
 				options.signal,
-				// Every model worker's Inbound union carries this `download` request; the generic cannot prove it.
-				id => ({ type: "download", id, modelKey }) as unknown as Inbound,
+				// The Inbound union of a worker whose client calls this carries the request; the generic cannot prove it.
+				id => ({ type, id, modelKey }) as unknown as Inbound,
 				resolve => ({ kind: "download", modelKey, resolve }),
 				resolve => resolve({ ok: false }),
 			);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			logger.debug(`${this.#options.name}: local model download failed`, { modelKey, error: message });
+			logger.debug(`${this.#options.name}: local model ${type} failed`, { modelKey, error: message });
 			return { ok: false, error: message };
 		} finally {
 			unsubscribe?.();

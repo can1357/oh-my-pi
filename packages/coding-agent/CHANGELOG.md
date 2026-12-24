@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Local models are no longer downloaded automatically. When a selected title, memory, word completion, memory search, dictation, or speech model is not on disk, omp shows the command that downloads it and downloads nothing. Models already on disk keep working. Download others with `omp tiny-models download <model>` or `omp setup speech`.
+
+### Added
+
+- `omp setup` offers local models with their download sizes; none is selected by default.
+- `omp tiny-models` lists and downloads memory search models, and shows which models are already downloaded.
+
+### Fixed
+
+- Leaving a model picker in `omp setup speech` without a choice no longer downloads the current model.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `allowDownload: false` in the local model initializer options fails with `EmbeddingModelMissingError` instead of downloading an embedding model that is not fully cached.
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed

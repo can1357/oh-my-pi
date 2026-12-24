@@ -13,6 +13,7 @@ import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
+import { LOCAL_MODEL_NOTICE_SOURCE, onMissingLocalModel } from "../downloads/missing-model";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
@@ -499,6 +500,7 @@ async function runPrintModeCore(
 				event.source === COST_GATE_NOTICE_SOURCE ||
 				event.source === HINDSIGHT_NOTICE_SOURCE ||
 				event.source === MNEMOPI_NOTICE_SOURCE ||
+				event.source === LOCAL_MODEL_NOTICE_SOURCE ||
 				event.source === SPOTLIGHT_NOTICE_SOURCE)
 		) {
 			// Text mode renders no session notices, but an automatic sign-out must not stay
@@ -513,6 +515,8 @@ async function runPrintModeCore(
 			writeStderrLine(`Retrying (${event.attempt}/${event.maxAttempts}): ${singleLine(event.errorMessage)}`);
 		}
 	});
+	using hints = new DisposableStack();
+	hints.defer(onMissingLocalModel(message => session.emitNotice("warning", message, LOCAL_MODEL_NOTICE_SOURCE)));
 
 	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");

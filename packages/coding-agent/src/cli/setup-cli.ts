@@ -241,9 +241,13 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 	}
 
 	const interactive = Boolean(process.stdout.isTTY);
+	let skipped = false;
 	for (const component of components) {
-		if (interactive && component.pick) {
-			await component.pick();
+		// Leaving the picker without a choice is not a request to download.
+		if (interactive && component.pick && !(await component.pick())) {
+			skipped = true;
+			console.log(chalk.dim(`${component.name} skipped`));
+			continue;
 		}
 		if (await component.isReady()) {
 			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${component.name} ready`));
@@ -264,6 +268,7 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 		}
 	}
 
+	if (skipped) return;
 	console.log(chalk.green(`\n${currentTheme().symbols.symbol("status.success")} Speech is ready`));
 	console.log(
 		chalk.dim(

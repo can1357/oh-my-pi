@@ -5,7 +5,7 @@
  * sentence-sized chunks ({@link SpeakableStream}) and synthesized through the
  * streaming TTS worker, so arbitrarily long text starts playing after its first
  * sentence and plays gaplessly. --out concatenates the streamed segments into
- * one WAV. The first run downloads the configured local model into the cache.
+ * one WAV. The local model must be downloaded first (`omp setup speech`).
  */
 
 import { getProjectDir } from "@oh-my-pi/pi-utils";
@@ -61,16 +61,6 @@ export default class Say extends Command {
 		}
 
 		let exitCode = 0;
-		const unsubscribe = ttsClient.onProgress(event => {
-			if (event.status === "progress" && typeof event.progress === "number") {
-				process.stderr.write(
-					`\r${chalk.dim(`downloading ${event.file ?? model}: ${Math.round(event.progress)}%`)}`,
-				);
-			} else if (event.status === "done" || event.status === "ready") {
-				// Clear the progress line once the download finishes.
-				process.stderr.write("\r\x1b[K");
-			}
-		});
 
 		try {
 			const text = flags.file ? await Bun.file(flags.file).text() : (args.text ?? "");
@@ -139,7 +129,6 @@ export default class Say extends Command {
 			process.stderr.write(chalk.red(`error: ${err instanceof Error ? err.message : String(err)}\n`));
 			exitCode = 1;
 		} finally {
-			unsubscribe();
 			await shutdownTtsClient();
 		}
 

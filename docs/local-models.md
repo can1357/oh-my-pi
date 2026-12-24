@@ -22,7 +22,9 @@ retry:
 
 An explicit empty chain keeps each workload local. Leaving a model-kind chain unset instead uses that role's built-in priority list. The `default` fallback chain does not apply to `speech`, `dictation`, or `judge`.
 
-Inspect the catalog with `omp models --kind tiny`, `omp models --kind tts`, and `omp models --kind stt`. Download tiny models with `omp tiny-models list`, `omp tiny-models download <model-id>`, or `omp tiny-models download all`. Run `omp setup speech` to choose, persist, and download the local speech and dictation models selected by their roles.
+omp downloads a local model only when you ask for it. Selecting one that is not on disk downloads nothing: omp shows the command that downloads it, once per process, and the feature stays off or uses its usual fallback until then. Downloaded models work offline. `omp setup` also offers the common models with their sizes; none is selected by default.
+
+Inspect the catalog with `omp models --kind tiny`, `omp models --kind tts`, and `omp models --kind stt`. `omp tiny-models list` shows which tiny, word completion (`smollm`), and memory search models are downloaded. Download one with `omp tiny-models download <model-id>`, or every usable tiny model and `smollm` with `omp tiny-models download all`. Run `omp setup speech` to choose, persist, and download the local speech and dictation models selected by their roles.
 
 The tiny-model CLI and source registry retain **title** and **memory** groupings because those are the workloads used to benchmark and recommend model sizes. They are not runtime model classes: every entry in both groups has catalog kind `tiny`, and any compatible entry can be assigned to `tiny`, `memory`, or `judge`. Choose based on quality and resource needs rather than the CLI grouping alone.
 
@@ -71,8 +73,8 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
      default.
 - **MLX backend (Apple silicon)**: `PI_TINY_DEVICE=mlx` (or `metal`) swaps the worker itself, not
   the ONNX provider: the per-model worker is `mlx-server.py` running from a pinned `mlx-lm` venv
-  that omp installs under `~/.omp/agent/cache/tiny-mlx-runtime/` on first use (via `uv`, else
-  `python3 -m venv` with Python ≥ 3.10). It downloads the model's pre-quantized 4-bit MLX export
+  that omp installs under `~/.omp/agent/cache/tiny-mlx-runtime/` when a downloaded model first runs or `omp tiny-models download` runs (via `uv`, else
+  `python3 -m venv` with Python ≥ 3.10). The download command fetches the model's pre-quantized 4-bit MLX export
   (`mlxRepo` in the registry) into `~/.omp/agent/cache/tiny-models/mlx/` with per-byte progress
   (both directories sit under `$XDG_CACHE_HOME/omp/cache/` instead when XDG caching is enabled),
   loads it with `mlx_lm.load`, and speaks the exact protocol the ONNX worker speaks, so titles,
@@ -101,7 +103,7 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
    - Conclusion: **1B–1.7B models are viable on CPU.**
 - **`session_options.graphOptimizationLevel`** trades load vs inference speed: `disabled` = fastest
   load, slightly slower inference; `all` = default.
-- **First run** downloads weights from the HF Hub to a cache dir (q4 weights ~150MB–1.1GB depending
+- **`omp tiny-models download`** fetches weights from the HF Hub to a cache dir (q4 weights ~150MB–1.1GB depending
   on model); subsequent **warm** loads are sub-second to ~3s. Inference is async and
   background-friendly for memory tasks; titles are semi-interactive.
 
@@ -133,7 +135,7 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
 | LFM2.5-350M        | 292MB |     166 / 266ms |      4/30 | Aggressively terse, often a one-word label      |
 
 **Shipped local options**: `lfm2.5-230m`, `lfm2.5-350m`, `falcon-h1-90m`.
-When `modelRoles.tiny` is unset, title generation resolves its built-in online role path; no local weights are downloaded automatically. A local primary is an explicit no-billing boundary: if its worker fails or returns no title, the session stays untitled instead of falling through to an online model. `display.stepSummaries` captions follow the same rule: a failing local primary leaves the step uncaptioned and sends no step text online. The default download for a bare `omp tiny-models` command is `lfm2.5-230m`.
+When `modelRoles.tiny` is unset, title generation resolves its built-in online role path. A local primary is an explicit no-billing boundary: if its worker fails or returns no title, the session stays untitled instead of falling through to an online model. `display.stepSummaries` captions follow the same rule: a failing local primary leaves the step uncaptioned and sends no step text online. The default download for a bare `omp tiny-models` command is `lfm2.5-230m`.
 
 ## Task 2: Mnemopi memory (`modelRoles.memory`)
 
@@ -193,7 +195,7 @@ Of the runnable options, `lfm2-1.2b` loads fastest and is a solid all-rounder; n
 
 **Configured local options**: `llama3.2:3b`, `qwen3-1.7b` (ONNX-disabled as described above),
 `gemma-3-1b`, `qwen2.5-1.5b`, `lfm2-1.2b`.
-When `modelRoles.memory` is unset, it resolves through the effective `tiny` role and then the built-in smol priority list; no local weights are downloaded automatically.
+When `modelRoles.memory` is unset, it resolves through the effective `tiny` role and then the built-in smol priority list.
 
 ### Mnemopi parser behavior
 
@@ -274,7 +276,7 @@ In Tern, click the microphone beside Send, speak when **Recording · Stop** appe
 ## Integration notes
 
 - Local tiny inference for title, memory, or judgment workloads is selected with a `local/<model-id>` role assignment. An unset `tiny` role stays on its online default; an unset `memory` role follows the effective `tiny` role and can therefore become local when `tiny` is local. Unset `speech` and `dictation` roles use their own built-in priority lists, whose first candidates are local.
-- Local inference runs **in a worker** (off the main thread); weights are downloaded only when a local candidate is used or explicitly prefetched with `omp tiny-models` or `omp setup speech`, then cached on disk.
+- Local inference runs **in a worker** (off the main thread); weights are downloaded only by `omp tiny-models download`, `omp setup speech`, or the models selected in `omp setup`, then cached on disk.
 - Session-title generation uses `modelRoles.tiny`; Mnemopi extraction and consolidation use `modelRoles.memory` when its LLM mode is enabled. Their distinct prompts and benchmark groups do not impose separate runtime model types.
 - Auto-thinking, Smart unexpected-stop detection, typed Eval judgments, and AI-assisted git staging use the `judge` role. Assign `typesafe/jev-1.14.0` for TypeSafe or a compatible local tiny model for on-device judgment; order alternatives under `retry.fallbackChains.judge`.
 - Managed memory extraction uses the shared line-format, small-talk-guarded system prompt on both local and online transports. A local primary additionally selects the local consolidation prompt. Explicit external Mnemopi endpoints remain authoritative instead of being replaced by the memory role.

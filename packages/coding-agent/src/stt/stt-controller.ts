@@ -9,7 +9,9 @@ import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleCha
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
-import { downloadSttModel, isSttModelCached } from "./downloader";
+import { claimMissingLocalModel, missingLocalModelMessage } from "../downloads/missing-model";
+import { isSttModelCached, loadSttModel } from "./downloader";
+import { missingSttModel } from "./model-files";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
@@ -217,16 +219,22 @@ export class STTController {
 		// modelRoles.dictation mid-session re-runs preflight for the new model.
 		if (this.#resolvedModelKey === modelKey) return modelKey;
 		try {
+			const spec = resolveSttModelSpec(modelKey);
+			if (!(await isSttModelCached(modelKey))) {
+				// The command is named once per process; later attempts only say why nothing is recording.
+				const missing = missingSttModel(spec);
+				options.showWarning(
+					claimMissingLocalModel(missing)
+						? missingLocalModelMessage(missing)
+						: `Dictation is unavailable: ${spec.label} is not downloaded.`,
+				);
+				return null;
+			}
 			// Native streaming needs a ready recognizer before the microphone opens;
 			// otherwise the first words queue behind a cold model load. Buffered
 			// models can still warm in the background while recording.
-			const spec = resolveSttModelSpec(modelKey);
-			const online = spec.engine === "sherpa" && spec.mode === "online";
-			if (!online && (await isSttModelCached(modelKey))) {
-				this.#warmModel(modelKey);
-			} else {
-				await downloadSttModel(modelKey, undefined, { signal });
-			}
+			if (spec.engine === "sherpa" && spec.mode === "online") await loadSttModel(modelKey, { signal });
+			else this.#warmModel(modelKey);
 			this.#resolvedModelKey = modelKey;
 			return modelKey;
 		} catch (err) {
@@ -241,12 +249,11 @@ export class STTController {
 
 	/** Warm the speech model in the worker without blocking recording. The worker
 	 *  memoizes the load, so the stream/transcribe path reuses it and the model is
-	 *  hot by the time recording stops. Only called when the weights are already
-	 *  cached, so no network fetch happens. On load failure (corrupt cache, OOM,
+	 *  hot by the time recording stops. On load failure (corrupt cache, OOM,
 	 *  runtime install) invalidate the resolved key so the next toggle re-runs
 	 *  preflight and retries instead of skipping it forever. */
 	#warmModel(modelKey: SttModelKey): void {
-		void downloadSttModel(modelKey).catch(err => {
+		void loadSttModel(modelKey).catch(err => {
 			// Guard against a concurrent model switch clobbering a newer resolution.
 			if (!this.#disposed && this.#resolvedModelKey === modelKey) this.#resolvedModelKey = null;
 			logger.debug("stt: background model warmup failed", {

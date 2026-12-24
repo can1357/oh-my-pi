@@ -2,6 +2,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { errorMessage, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
+import { allowModelDownloads, assertModelDownloadsAllowed, modelDownloadsAllowed } from "../downloads/consent";
+import { LocalModelMissingError } from "../downloads/missing-model";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
@@ -29,6 +31,7 @@ import {
 	sttModelCacheDir,
 	type TransformersSttModelSpec,
 } from "./models";
+import { missingSttModel, needsEndpointer, SILERO_VAD_FILE, SILERO_VAD_REPO, sttModelPresent } from "./model-files";
 import {
 	loadSherpaRuntime,
 	SHERPA_PACKAGE,
@@ -59,9 +62,6 @@ const HF_RESOLVE_BASE = "https://huggingface.co";
 // Coalesce download progress so streaming a multi-hundred-MB model file doesn't
 // flood the IPC channel with one event per chunk.
 const PROGRESS_EMIT_BYTES = 4_000_000;
-// Silero VAD (MIT, ~2 MB) splits live audio into utterances for the non-streaming models.
-const SILERO_VAD_REPO = "istupakov/silero-vad-onnx";
-const SILERO_VAD_FILE = "silero_vad.onnx";
 // Speech probability gate, 0.5 s of silence ends an utterance, and utterances
 // stay within the ~30 s the transducers and Whisper windows are trained on.
 const SILERO_VAD_SETTINGS = {
@@ -261,6 +261,7 @@ async function downloadSherpaFile(
 	transport: SttTransport,
 	requestId: string,
 ): Promise<void> {
+	assertModelDownloadsAllowed(`${repo}/${filename}`);
 	const url = `${HF_RESOLVE_BASE}/${repo}/resolve/${revision}/${filename}`;
 	const response = await fetch(url, { redirect: "follow" });
 	if (!response.ok || !response.body) {
@@ -378,11 +379,6 @@ function loadSherpa(modelKey: SttModelKey, transport: SttTransport, requestId: s
 	);
 }
 
-/** Whether a model decodes whole utterances and so needs the VAD endpointer for live sessions. */
-function needsEndpointer(spec: SttModel): boolean {
-	return !(spec.engine === "sherpa" && spec.mode === "online");
-}
-
 /** A Silero-VAD-driven endpointer for one live session (the detector holds per-stream state). */
 async function createEndpointer(
 	modelKey: SttModelKey,
@@ -448,9 +444,20 @@ async function loadSherpaModel(
 	return model;
 }
 
+/**
+ * Refuse a model whose files are not all on disk, unless this request is an
+ * explicit download or joins a load already running. Checked before the model's
+ * runtime is touched, so a missing model installs nothing either.
+ */
+async function assertModelOnDisk(spec: SttModel, modelKey: SttModelKey): Promise<void> {
+	if (modelDownloadsAllowed() || models.has(modelKey)) return;
+	if (!(await sttModelPresent(spec, sttModelDtypeOverride))) throw new LocalModelMissingError(missingSttModel(spec));
+}
+
 async function loadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<LoadedModel> {
 	const spec = getSttModelSpec(modelKey);
 	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
+	await assertModelOnDisk(spec, modelKey);
 	const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
 	if (cached) return cached;
 
@@ -559,11 +566,12 @@ async function transcribeAudio(
 
 async function handleBatchRequest(
 	transport: SttTransport,
-	request: Extract<SttWorkerInbound, { type: "transcribe" | "download" }>,
+	request: Extract<SttWorkerInbound, { type: "transcribe" | "download" | "load" }>,
 ): Promise<void> {
 	try {
-		if (request.type === "download") {
-			await loadModel(request.modelKey, transport, request.id);
+		if (request.type === "download" || request.type === "load") {
+			const load = () => loadModel(request.modelKey, transport, request.id);
+			await (request.type === "download" ? allowModelDownloads(load) : load());
 			transport.send({ type: "downloaded", id: request.id });
 			return;
 		}
@@ -624,15 +632,16 @@ function startStreamingSession(
 	const model = Promise.resolve().then(() => loadModel(request.modelKey, sessionTransport, request.id));
 	// Windows binds every later `onnxruntime.dll` import to the first one loaded. Whisper's
 	// onnxruntime-node binding fails on Sherpa's older copy, while Sherpa runs on Whisper's,
-	// so a Whisper session loads its model before the Sherpa VAD.
-	const runtimeLoaded = spec.engine === "transformers" ? model : Promise.resolve();
+	// so a Whisper session loads its model before the Sherpa VAD. A model that is
+	// not on disk must not install the Sherpa runtime either.
+	const modelUsable = () => (spec.engine === "transformers" ? model : assertModelOnDisk(spec, request.modelKey));
 	const session: StreamingSession = {
 		id: request.id,
 		spec,
 		language: request.language,
 		model,
 		endpointer: needsEndpointer(spec)
-			? runtimeLoaded.then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
+			? modelUsable().then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
 			: undefined,
 		audioQueue: [],
 		lastPartial: "",
@@ -827,6 +836,7 @@ export function startSttWorker(transport: SttTransport): void {
 				return;
 			case "transcribe":
 			case "download":
+			case "load":
 				void handleBatchRequest(transport, message);
 				return;
 			default:

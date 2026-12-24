@@ -22,7 +22,7 @@ import {
 	type TextPredictReply,
 	textPredictKey,
 } from "./protocol";
-import { getSmolLmModelDir, prefetchSmolLmWeights } from "./smollm-weights";
+import { getSmolLmModelDir, reportSmolLmMissing } from "./smollm-weights";
 
 /** A first `complete` may wait for its engine to open and ingest history. */
 const COMPLETE_TIMEOUT_MS = 30_000;
@@ -119,9 +119,8 @@ class TextPredictionClient {
 	 * (e.g. it failed to load).
 	 */
 	async complete(engine: TextPredictMethod, before: string, prefix: string): Promise<TextPrediction> {
-		// SmolLM's weights download here, in the interactive process (shown in the
-		// download HUD), only once the user has chosen SmolLM.
-		if (engine === "smollm") prefetchSmolLmWeights();
+		// The daemon answers from ngram while the weights are missing; the user is told here.
+		if (engine === "smollm") void reportSmolLmMissing();
 		const suggestion = await this.#call("complete", { method: engine, before, prefix }, COMPLETE_TIMEOUT_MS);
 		return { engine, suggestion };
 	}

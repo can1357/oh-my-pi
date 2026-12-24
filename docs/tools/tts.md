@@ -49,7 +49,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 
 ## Modes / Variants
 
-- Local: Phonon 31M on-device inference (native omp-natives runtime, English only, 24 kHz); always WAV/PCM16. Model weights (~68 MB) may need downloading before local inference can run.
+- Local: Phonon 31M on-device inference (native omp-natives runtime, English only, 24 kHz); always WAV/PCM16. Model weights (~68 MB) must be downloaded first with `omp setup speech`.
 - xAI: Grok Voice cloud synthesis; MP3 or WAV.
 - OpenAI-compatible speech: selected cloud model and endpoint; MP3 or WAV.
 - Xiaomi (`xiaomi-tts`): MiMo TTS preset voices; MP3 or WAV.
@@ -58,7 +58,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 ## Side Effects
 
 - Filesystem: writes the destination, or a sibling `.wav` when the chain reaches local (or a WAV-only cloud model) for a non-WAV destination, or a sibling `.mp3` when an MP3-only cloud model serves a `.wav` destination.
-- Network: cloud synthesis calls the selected endpoint; local model loading may download/cache weights.
+- Network: cloud synthesis calls the selected endpoint; local synthesis never downloads weights.
 - Session state: reads cwd, model registry, session id, speech-role settings, `tts.localVoice`, and `tts.localSpeed`.
 - Cancellation: cloud requests combine the caller signal with a 60-second timeout; local synthesis receives the caller signal.
 - Streaming: single-shot; no `onUpdate` progress.
@@ -76,7 +76,8 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Empty candidate chain: `No available speech model matches the speech role.`
 - All retryable candidates failed: `Speech synthesis failed for every candidate: <provider/model>: <error>; ...`.
 - Cloud HTTP errors include status and at most the first 300 characters of provider detail.
-- A local worker `null` response reports the model id and possible worker/model-download issue.
+- A local model that is not downloaded returns the command that downloads it.
+- A local worker `null` response reports the model id and possible worker issue.
 - Caller cancellation, the cloud timeout, filesystem write errors, unsupported speech APIs, and thrown local-worker failures propagate rather than becoming fallback results.
 
 ## Notes

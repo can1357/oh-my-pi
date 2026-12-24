@@ -28,6 +28,8 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../tools";
 import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/tts";
+import { LocalModelMissingError, reportMissingLocalModel } from "../downloads/missing-model";
+import { missingTtsModel } from "./checkpoint";
 import { isTtsModelCached } from "./downloader";
 import {
 	DEFAULT_TTS_VOICE,
@@ -129,10 +131,18 @@ export class ShellSpeechHost {
 				if (typeof request.id === "number") this.#speaking.get(request.id)?.abort();
 				return { configured: true };
 			}
-			const backends = this.#backends();
-			const usable = request.required === true ? backends.length > 0 : await this.#configured(backends);
-			if (!usable) return { configured: false };
-			if (request.op === ShellSpeechOp.Voices) return { configured: true, voices: backendVoices(backends[0]!) };
+			const required = request.required === true;
+			const candidates = this.#backends();
+			const backends = await this.#installed(candidates, required);
+			const first = backends[0];
+			if (!first) {
+				const missing = candidates[0]?.kind === "local" ? getTtsLocalModelSpec(candidates[0].modelKey) : undefined;
+				if (required && missing) throw new LocalModelMissingError(missingTtsModel(missing));
+				return { configured: false };
+			}
+			// An installed local model counts as set up; a cloud model speaks only when the user chose speech.
+			if (!required && first.kind === "cloud" && !this.#userSetUp()) return { configured: false };
+			if (request.op === ShellSpeechOp.Voices) return { configured: true, voices: backendVoices(first) };
 			return await this.#speak(backends, request);
 		} catch (error) {
 			return { configured: true, error: toError(error).message };
@@ -162,13 +172,28 @@ export class ShellSpeechHost {
 		return backends;
 	}
 
-	/** Whether the user set speech up, so `say` should prefer it over the system synthesizer. */
-	async #configured(backends: SpeechBackend[]): Promise<boolean> {
-		const first = backends[0];
-		if (!first) return false;
+	/** Whether the user chose speech: vocalization is on, or the speech role is set. */
+	#userSetUp(): boolean {
 		const { settings } = this.#session;
-		if (cfgSpeechEnabled.get(settings) || Object.hasOwn(settings.getModelRoles(), "speech")) return true;
-		return first.kind === "local" && (await this.#services.isModelCached(first.modelKey));
+		return cfgSpeechEnabled.get(settings) || Object.hasOwn(settings.getModelRoles(), "speech");
+	}
+
+	/**
+	 * `candidates` without local models that are not downloaded: the next candidate, or the system
+	 * synthesizer, speaks instead. A user who chose speech is told how to download the model; a
+	 * `required` request with nothing left gets that text as its error.
+	 */
+	async #installed(candidates: SpeechBackend[], required: boolean): Promise<SpeechBackend[]> {
+		const installed: SpeechBackend[] = [];
+		for (const backend of candidates) {
+			if (backend.kind === "cloud" || (await this.#services.isModelCached(backend.modelKey))) {
+				installed.push(backend);
+				continue;
+			}
+			const spec = getTtsLocalModelSpec(backend.modelKey);
+			if (spec && !required && this.#userSetUp()) reportMissingLocalModel(missingTtsModel(spec));
+		}
+		return installed;
 	}
 
 	async #speak(backends: SpeechBackend[], request: ShellSpeechRequest): Promise<ShellSpeechResponse> {

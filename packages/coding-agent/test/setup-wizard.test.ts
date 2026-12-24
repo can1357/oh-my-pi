@@ -33,6 +33,7 @@ import { jsx, signal } from "@oh-my-pi/pi-tui";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { findProblems } from "../scripts/setting-defaults";
+import { fakeHost } from "./ui/setup/host";
 import { changedDefaultScene } from "../src/ui/setup/scenes/changed-default";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
@@ -629,6 +630,40 @@ describe("setup wizard glyph scene", () => {
 			expect(await finished).toBe("done");
 			expect(cfgSymbolPreset.get(settings)).toBe("nerd");
 		});
+	});
+});
+
+describe("setup wizard local models scene", () => {
+	const localModels = [
+		{ id: "tiny", label: "LFM2.5 230M", size: "214 MB", purpose: "session titles", downloaded: false },
+		{ id: "tts", label: "Phonon 31M", size: "68 MB", purpose: "spoken replies", downloaded: false },
+		{ id: "stt", label: "Whisper", size: "77 MB", purpose: "dictation", downloaded: true },
+	];
+
+	async function run(keys: readonly string[]) {
+		const listed = Promise.resolve(localModels);
+		const host = { ...fakeHost(), listLocalModels: () => listed };
+		return withScene("local-models", host, async (term, finished, mount) => {
+			mount();
+			// The scene awaits this same resolved list before it shows the models.
+			await listed;
+			for (const key of keys) term.handleInput(key);
+			return { result: await finished, events: host.events };
+		});
+	}
+
+	it.each([
+		{ keys: ["\r"], how: "Enter with nothing selected" },
+		{ keys: ["\x1b"], how: "Escape" },
+		{ keys: [" ", " ", "\r"], how: "Enter after deselecting" },
+		{ keys: [" ", "\x1b"], how: "Escape with a selection" },
+		{ keys: ["\x1b[A", " ", "\r"], how: "picking a model that is already downloaded" },
+	])("downloads nothing on $how", async ({ keys }) => {
+		expect(await run(keys)).toEqual({ result: "skipped", events: [] });
+	});
+
+	it("downloads exactly the selected models", async () => {
+		expect(await run(["\x1b[B", " ", "\r"])).toEqual({ result: "done", events: ["downloadLocalModels tts"] });
 	});
 });
 

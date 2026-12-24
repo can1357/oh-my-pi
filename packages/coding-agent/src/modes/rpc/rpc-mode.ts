@@ -59,6 +59,7 @@ import {
 	type WordCompletionQuery,
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
+import { LOCAL_MODEL_NOTICE_SOURCE, onMissingLocalModel } from "../../downloads/missing-model";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
@@ -2248,6 +2249,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
+	onMissingLocalModel(message => session.emitNotice("warning", message, LOCAL_MODEL_NOTICE_SOURCE));
 	await goalController.reconcile();
 	await goalController.settled();
 

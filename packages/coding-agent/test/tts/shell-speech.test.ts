@@ -8,6 +8,10 @@ import type { SpeechRequest, SpeechResult } from "@oh-my-pi/pi-ai/speech";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	onMissingLocalModel,
+	resetMissingLocalModelsForTests,
+} from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	ShellSpeechHost,
@@ -54,7 +58,7 @@ class FakeServices implements ShellSpeechServices {
 	streams: StreamCall[] = [];
 	players: FakePlayer[] = [];
 	cloud: Array<{ model: Model; request: SpeechRequest }> = [];
-	cached = false;
+	cached = true;
 	/** When set, a stream never produces audio until its signal aborts. */
 	stalled = false;
 	cloudAnswer: (model: Model) => SpeechResult = () => {
@@ -142,22 +146,40 @@ afterEach(() => {
 });
 
 describe("say through the session's speech setup", () => {
-	test("declines until speech is set up, and still speaks when the shell requires it", async () => {
+	test("declines until the local model is downloaded, even when the shell requires speech", async () => {
 		const { host, services } = createHost({ settings: Settings.isolated() });
+		services.cached = false;
 
 		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hello." })).toEqual({ configured: false });
 		expect(await host.handle({ op: ShellSpeechOp.Voices })).toEqual({ configured: false });
 		expect(services.streams).toHaveLength(0);
 
-		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 2, text: "Hello.", required: true })).toEqual({
-			configured: true,
-		});
-		expect(services.streams.map(call => call.modelKey)).toEqual(["phonon-31m"]);
-		expect(services.players[0]?.events).toEqual(["start:24000", "end"]);
+		const required = await host.handle({ op: ShellSpeechOp.Speak, id: 2, text: "Hello.", required: true });
+		expect(required.error).toContain("omp setup speech");
+		expect(services.streams).toHaveLength(0);
 
 		// An installed local model counts as set up.
 		services.cached = true;
 		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 3, text: "Again." })).toEqual({ configured: true });
+		expect(services.streams.map(call => call.modelKey)).toEqual(["phonon-31m"]);
+		expect(services.players[0]?.events).toEqual(["start:24000", "end"]);
+	});
+
+	test("leaves the text to the system synthesizer and names the command once when the chosen model is missing", async () => {
+		resetMissingLocalModelsForTests();
+		const hints: string[] = [];
+		const unsubscribe = onMissingLocalModel(message => hints.push(message));
+		try {
+			const { host, services } = createHost({ settings: Settings.isolated({ "speech.enabled": true }) });
+			services.cached = false;
+			for (const id of [1, 2]) {
+				expect(await host.handle({ op: ShellSpeechOp.Speak, id, text: "Hello." })).toEqual({ configured: false });
+			}
+			expect(services.streams).toHaveLength(0);
+			expect(hints).toEqual([expect.stringContaining("omp setup speech")]);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	test("maps the say voice and words-per-minute rate onto the local model", async () => {

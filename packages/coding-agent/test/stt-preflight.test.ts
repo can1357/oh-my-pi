@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
+import { resetMissingLocalModelsForTests } from "@oh-my-pi/pi-coding-agent/downloads/missing-model";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { STTController, type STTControllerDependencies } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -23,7 +24,7 @@ const registry: STTControllerDependencies["registry"] = {
 	resolver: () => () => "test-key",
 };
 
-const touch = (file: string) => Bun.write(file, "x");
+const touch = (file: string) => Bun.write(file, "{}");
 
 describe("isSttModelCached completeness", () => {
 	let state: SettingsTestState | undefined;
@@ -46,7 +47,15 @@ describe("isSttModelCached completeness", () => {
 		{
 			model: "whisper-base",
 			repo: WHISPER_BASE_REPO,
-			files: ["config.json", "onnx/encoder_model.onnx", "onnx/decoder_model_merged.onnx"],
+			files: [
+				"config.json",
+				"preprocessor_config.json",
+				"tokenizer.json",
+				"tokenizer_config.json",
+				"onnx/encoder_model_quantized.onnx",
+				"onnx/decoder_model_merged_quantized.onnx",
+				"../../istupakov/silero-vad-onnx/silero_vad.onnx",
+			],
 		},
 		{
 			model: ONLINE,
@@ -58,7 +67,6 @@ describe("isSttModelCached completeness", () => {
 		for (const file of files) await touch(path.join(dir, file));
 		expect(await downloader.isSttModelCached(model)).toBe(true);
 		for (const file of files) {
-			if (file === "config.json") continue;
 			const cached = path.join(dir, file);
 			await fs.rename(cached, `${cached}.part`);
 			expect(await downloader.isSttModelCached(model)).toBe(false);
@@ -106,11 +114,11 @@ describe("STTController preflight", () => {
 	function warmup() {
 		const called = Promise.withResolvers<void>();
 		const ready = Promise.withResolvers<void>();
-		const download = vi.spyOn(downloader, "downloadSttModel").mockImplementation(() => {
+		const load = vi.spyOn(downloader, "loadSttModel").mockImplementation(() => {
 			called.resolve();
 			return ready.promise;
 		});
-		return { called: called.promise, ready: ready.resolve, download };
+		return { called: called.promise, ready: ready.resolve, load };
 	}
 
 	beforeEach(async () => {
@@ -133,22 +141,21 @@ describe("STTController preflight", () => {
 
 	it("starts cached offline recording even while its background warmup is unresolved", async () => {
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		const { download } = warmup();
+		const { load } = warmup();
 		const { target, toggle, notifications } = setup();
 		await toggle();
 		expect(target.state).toBe("recording");
 		expect(asrClient.sttClient.startStream).toHaveBeenCalledWith("whisper-base", expect.anything());
-		expect(download).toHaveBeenCalledTimes(1);
+		expect(load).toHaveBeenCalledTimes(1);
 		expect(notifications.showStatus).not.toHaveBeenCalled();
 	});
 
 	it.each([
-		{ model: ONLINE, cached: true, dispose: false },
-		{ model: ONLINE, cached: true, dispose: true },
-		{ model: "whisper-base", cached: false, dispose: false },
-	])("waits before recording $model (cached=$cached, disposed=$dispose)", async ({ model, cached, dispose }) => {
+		{ model: ONLINE, dispose: false },
+		{ model: ONLINE, dispose: true },
+	])("waits before recording $model (disposed=$dispose)", async ({ model, dispose }) => {
 		settings.setModelRole("dictation", `local/${model}`);
-		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(cached);
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		const { called, ready } = warmup();
 		const { target, toggle, capture } = setup();
 		const toggling = toggle();
@@ -167,11 +174,12 @@ describe("STTController preflight", () => {
 
 	it("cancels a pending load without a warning, then preflights again", async () => {
 		settings.setModelRole("dictation", `local/${ONLINE}`);
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		const called = Promise.withResolvers<void>();
-		const download = vi.spyOn(downloader, "downloadSttModel").mockImplementation((_key, _progress, options) => {
+		const load = vi.spyOn(downloader, "loadSttModel").mockImplementation((_key, options) => {
 			called.resolve();
 			const { promise, reject } = Promise.withResolvers<void>();
-			options?.signal?.addEventListener("abort", () => reject(new Error("Failed to download speech model")));
+			options?.signal?.addEventListener("abort", () => reject(new Error("Failed to load speech model")));
 			return promise;
 		});
 		const { target, start, capture, notifications } = setup();
@@ -183,10 +191,27 @@ describe("STTController preflight", () => {
 		expect(capture).not.toHaveBeenCalled();
 		expect(asrClient.sttClient.startStream).not.toHaveBeenCalled();
 		expect(notifications.showWarning).not.toHaveBeenCalled();
-		download.mockResolvedValue();
+		load.mockResolvedValue();
 		await start();
-		expect(download).toHaveBeenCalledTimes(2);
+		expect(load).toHaveBeenCalledTimes(2);
 		expect(target.state).toBe("recording");
+	});
+
+	it("does not record or download when the model is missing, and names the command once", async () => {
+		resetMissingLocalModelsForTests();
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(false);
+		const download = vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		const load = vi.spyOn(downloader, "loadSttModel").mockResolvedValue();
+		const { target, toggle, capture, notifications } = setup();
+		await toggle();
+		await toggle();
+		expect(target.state).toBe("idle");
+		expect(capture).not.toHaveBeenCalled();
+		expect(download).not.toHaveBeenCalled();
+		expect(load).not.toHaveBeenCalled();
+		const warnings = notifications.showWarning.mock.calls.map(([message]) => String(message));
+		expect(warnings).toHaveLength(2);
+		expect(warnings.filter(message => message.includes("omp setup speech"))).toHaveLength(1);
 	});
 
 	it("re-runs preflight only when the role model changes", async () => {

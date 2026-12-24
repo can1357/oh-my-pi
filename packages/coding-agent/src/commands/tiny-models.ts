@@ -13,7 +13,7 @@ export default class TinyModels extends Command {
 			options: ACTIONS,
 		}),
 		model: Args.string({
-			description: "Model key (`smollm` = word completion), or all",
+			description: "Model key from `list` (`smollm` = word completion, `bge-base-en-v1.5` = memory search), or all",
 			required: false,
 		}),
 	};

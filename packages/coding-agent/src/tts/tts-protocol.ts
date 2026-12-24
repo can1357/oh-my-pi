@@ -39,7 +39,8 @@ export type TtsWorkerOutbound =
 	| { type: "pong"; id: string }
 	| { type: "audio"; id: string; pcm: Float32Array; sampleRate: number }
 	| { type: "downloaded"; id: string }
-	| { type: "error"; id: string; error: string }
+	// `missing`: the model is not on disk and the request may not download it.
+	| { type: "error"; id: string; error: string; missing?: true }
 	| { type: "progress"; id: string; event: TtsProgressEvent }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }
 	// One synthesized segment of a streaming session, in emission order, followed

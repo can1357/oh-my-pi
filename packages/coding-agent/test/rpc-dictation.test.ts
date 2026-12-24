@@ -248,7 +248,7 @@ describe("RpcDictationBridge", () => {
 
 	test("streaming STT combines committed segments with replacing partials and flushes the last segment", async () => {
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		vi.spyOn(downloader, "loadSttModel").mockResolvedValue();
 		let stream: asr.SttStreamOptions | undefined;
 		vi.spyOn(asr.sttClient, "startStream").mockImplementation((_key, options) => {
 			stream = options;
@@ -277,15 +277,15 @@ describe("RpcDictationBridge", () => {
 
 	test("cancels the real STT preflight before it can open the microphone", async () => {
 		const preflight = Promise.withResolvers<void>();
-		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(false);
-		vi.spyOn(downloader, "downloadSttModel").mockImplementation((_key, _progress, options) => {
+		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
+		vi.spyOn(downloader, "loadSttModel").mockImplementation((_key, options) => {
 			const pending = Promise.withResolvers<void>();
 			options?.signal?.addEventListener("abort", () => pending.reject(new Error("cancelled")), { once: true });
 			preflight.resolve();
 			return pending.promise;
 		});
 		const openMic = vi.fn(async () => ({ stop: vi.fn() }));
-		const { bridge, frames } = sttHarness("local", "whisper-base", "unused", openMic);
+		const { bridge, frames } = sttHarness("local", "nemotron-streaming-en-0.6b", "unused", openMic);
 		const rejected = bridge.start("preflight").catch((error: unknown) => error);
 		await preflight.promise;
 		expect(await bridge.stop()).toEqual({ text: "" });
@@ -296,7 +296,7 @@ describe("RpcDictationBridge", () => {
 
 	test("stopping while the microphone is still opening ends without a warning and closes a late recorder", async () => {
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue();
+		vi.spyOn(downloader, "loadSttModel").mockResolvedValue();
 		const stream = { pushAudio: vi.fn(), cancel: vi.fn(), stop: vi.fn(async () => "never transcribed") };
 		vi.spyOn(asr.sttClient, "startStream").mockReturnValue(stream);
 		const opening = Promise.withResolvers<AbortSignal>();

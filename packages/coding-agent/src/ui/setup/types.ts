@@ -20,6 +20,17 @@ export interface ThemeLook {
 	readonly colorBlind: boolean;
 }
 
+/** One local model the user may choose to download. */
+export interface LocalModelOffer {
+	readonly id: string;
+	readonly label: string;
+	/** Download size as shown to the user. */
+	readonly size: string;
+	/** What omp uses it for. */
+	readonly purpose: string;
+	readonly downloaded: boolean;
+}
+
 /** The models the host knows: the setup model scene lists the chat models of `available`; role chips resolve over `all`. */
 export interface HostModels {
 	readonly available: readonly Model[];
@@ -63,6 +74,11 @@ export interface SetupHost {
 	selectModel(model: Model, selector: string): Promise<void>;
 	refreshProvider?(provider: string): Promise<void> | void;
 	openInBrowser?(url: string): void;
+
+	/** Local models setup offers, with their state on disk. */
+	listLocalModels(): Promise<readonly LocalModelOffer[]>;
+	/** Download the picked offers in the background, after setup moved on. */
+	downloadLocalModels(ids: readonly string[]): void;
 }
 
 /** What a mounted scene gets from the wizard. */

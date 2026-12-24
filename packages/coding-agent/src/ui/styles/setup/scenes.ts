@@ -50,6 +50,7 @@ function paintChoiceScene(node: UiNode, cx: PaintContext): Block {
 
 defineRolePainter("col", "omp.setup.glyph", paintChoiceScene);
 defineRolePainter("col", "omp.setup.updates", paintChoiceScene);
+defineRolePainter("col", "omp.setup.local-models", paintChoiceScene);
 
 /** Terminal facts of the composer scene's preview. */
 type PreviewTerm = { readonly shape?: string };

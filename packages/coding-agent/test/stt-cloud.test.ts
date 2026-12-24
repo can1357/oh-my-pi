@@ -193,7 +193,7 @@ describe("STTController cloud transcription", () => {
 		const model = getBundledModel("local", "whisper-base");
 		settings.setModelRole("dictation", "local/whisper-base");
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
-		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue(undefined);
+		vi.spyOn(downloader, "loadSttModel").mockResolvedValue(undefined);
 		const pushAudio = vi.fn();
 		const stop = vi.fn().mockResolvedValue("local transcript");
 		const startStream = vi.spyOn(asrClient.sttClient, "startStream").mockReturnValue({

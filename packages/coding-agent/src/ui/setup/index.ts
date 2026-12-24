@@ -1,6 +1,7 @@
 export * from "./scenes/choice";
 export * from "./scenes/composer";
 export * from "./scenes/glyph";
+export * from "./scenes/local-models";
 export * from "./scenes/updates";
 export * from "./types";
 export * from "./scenes/theme";

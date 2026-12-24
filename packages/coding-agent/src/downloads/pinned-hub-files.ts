@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { sha256File } from "../utils/file-hash";
+import { assertModelDownloadsAllowed } from "./consent";
 import { downloadFile } from "./file";
 
 /** One file fetched from `repo` at `revision` into the install directory. */
@@ -106,8 +107,9 @@ export async function pinnedHubFilesReady(dir: string, files: readonly PinnedHub
 /**
  * Ensure every file of `files` is present and verified in `dir`, downloading
  * any that are missing or corrupt. Cross-process safe via an OS file lock.
+ * Missing files are only fetched inside `allowModelDownloads`.
  *
- * @throws when a download fails, is aborted through `signal`, or does not
+ * @throws when files are missing and no download was requested, or when a download fails, is aborted through `signal`, or does not
  * match its pinned size/digest.
  */
 export async function installPinnedHubFiles(
@@ -118,6 +120,7 @@ export async function installPinnedHubFiles(
 	const { signal, onProgress } = options;
 	const stamp = readyStamp(files);
 	if ((await readReadyMarker(dir)) === stamp) return;
+	assertModelDownloadsAllowed(files[0]?.repo ?? dir);
 	await fs.mkdir(dir, { recursive: true });
 	await withFileLock(`${dir}.install`, async () => {
 		if ((await readReadyMarker(dir)) === stamp) return;

@@ -44,7 +44,7 @@ it.each([
 	spyOn(tinyTitleClient, "downloadModel").mockResolvedValue({ ok: false, error });
 	try {
 		await expect(runTinyModelsCommand({ action: "download", model, flags: { json } })).rejects.toThrow(
-			"One or more tiny title models failed to download",
+			"One or more local models failed to download",
 		);
 	} finally {
 		if (isTTY) Object.defineProperty(process.stdout, "isTTY", isTTY);

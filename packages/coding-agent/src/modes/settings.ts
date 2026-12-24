@@ -1612,7 +1612,8 @@ export const cfgSpellingAutocomplete = register({
 			{
 				value: "smollm",
 				label: "SmolLM",
-				description: "Small on-device language model blended with N-gram (downloads weights on first use)",
+				description:
+					"Small on-device language model blended with N-gram (needs `omp tiny-models download smollm`, 147 MB)",
 			},
 			...(process.platform === "darwin"
 				? [{ value: "apple" as const, label: "Apple", description: "macOS dictionary completions" }]

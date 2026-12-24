@@ -35,11 +35,14 @@ interface LoadedModel {
 let loaded: Promise<LoadedModel> | null = null;
 let loadedKey = "";
 
-async function loadModel(model: MnemopiEmbedModelId, cacheDir: string | undefined): Promise<LoadedModel> {
-	// Route through mnemopi's shared initializer so the worker inherits BOTH
-	// cache heals (sidecar re-fetch AND corrupt-model quarantine/retry) —
-	// fastembed/onnxruntime still load only in this child address space, the
-	// initializer calls loadFastembed() itself.
+async function loadModel(
+	model: MnemopiEmbedModelId,
+	cacheDir: string | undefined,
+	allowDownload: boolean,
+): Promise<LoadedModel> {
+	// Route through mnemopi's shared initializer so the worker inherits its
+	// corrupt-model quarantine; fastembed/onnxruntime still load only in this
+	// child address space, the initializer calls loadFastembed() itself.
 	// Cast: `model` arrives as a string from the parent (resolved by
 	// mnemopi's `fastembedModelName`); the parent only ever passes pre-vetted
 	// fast-* identifiers.
@@ -47,14 +50,26 @@ async function loadModel(model: MnemopiEmbedModelId, cacheDir: string | undefine
 		model: model as StandardEmbeddingModel,
 		cacheDir,
 		showDownloadProgress: false,
+		allowDownload,
 	});
 	return { model, cacheDir, instance };
 }
 
-function ensureLoaded(model: MnemopiEmbedModelId, cacheDir: string | undefined): Promise<LoadedModel> {
+async function ensureLoaded(
+	model: MnemopiEmbedModelId,
+	cacheDir: string | undefined,
+	allowDownload = false,
+): Promise<LoadedModel> {
 	const key = `${model}\u0000${cacheDir ?? ""}`;
-	if (loaded !== null && loadedKey === key) return loaded;
-	const loading = loadModel(model, cacheDir).catch(error => {
+	if (loaded !== null && loadedKey === key) {
+		const running = loaded;
+		if (!allowDownload) return running;
+		// A load that may not download can still be about to fail on a missing file.
+		const resident = await running.catch(() => undefined);
+		if (resident) return resident;
+		if (loaded !== null && loaded !== running) return loaded;
+	}
+	const loading = loadModel(model, cacheDir, allowDownload).catch(error => {
 		// Failed loads must not poison the cache — a retry with the same key
 		// should re-attempt the load.
 		if (loaded === loading) {
@@ -92,7 +107,7 @@ async function handleEmbed(message: Extract<MnemopiEmbedWorkerInbound, { type: "
 
 async function handleInit(message: Extract<MnemopiEmbedWorkerInbound, { type: "init" }>): Promise<void> {
 	try {
-		await ensureLoaded(message.model, message.cacheDir);
+		await ensureLoaded(message.model, message.cacheDir, message.download);
 		send({ type: "ready", id: message.id });
 	} catch (error) {
 		send({

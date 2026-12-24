@@ -32,6 +32,7 @@ import {
 	setTheme,
 } from "../ui/theme/service";
 import { createModelBrowserSource } from "./model-browser-source";
+import { downloadSetupLocalModels, listSetupLocalModels } from "./setup-local-models";
 import {
 	cfgColorBlindMode,
 	cfgComposerShape,
@@ -160,6 +161,8 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			await ctx.session.refreshAfterLogin(provider);
 		},
 		openInBrowser: url => ctx.openInBrowser(url),
+		listLocalModels: () => listSetupLocalModels(ctx.settings),
+		downloadLocalModels: ids => void downloadSetupLocalModels(ctx.settings, ids),
 	};
 }
 

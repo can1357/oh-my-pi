@@ -42,9 +42,12 @@ export interface SpeechUnitParams {
 /** Which speech worker a unit runs. */
 export type SpeechFlavor = "stt" | "tts";
 
-/** Unit key: the worker flavor plus the effective tiny-model device/dtype it was started under. */
+/**
+ * Unit key: the worker flavor plus the effective tiny-model device/dtype it was started under.
+ * `v2` workers download only on a `download` request; a worker an older omp started must not be reused.
+ */
 export function speechUnitKey(flavor: SpeechFlavor, env: Record<string, string>): string {
-	return `${flavor}:${env.PI_TINY_DEVICE || "auto"}:${env.PI_TINY_DTYPE || "auto"}`;
+	return `${flavor}:v2:${env.PI_TINY_DEVICE || "auto"}:${env.PI_TINY_DTYPE || "auto"}`;
 }
 
 /** Build {@link SpeechUnitParams} from a worker spawn command and env; `fallbackCwd` when the command has none. */

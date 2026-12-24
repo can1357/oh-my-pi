@@ -1,3 +1,5 @@
+import type { MissingLocalModel } from "../downloads/missing-model";
+
 /** Local model the `tiny-models` CLI downloads when none is named. */
 export const DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY = "lfm2.5-230m";
 
@@ -123,6 +125,11 @@ export function getTinyLocalModelSpec(key: string): TinyTitleLocalModelSpec | un
 		TINY_TITLE_LOCAL_MODELS.find(model => model.key === key) ??
 		TINY_MEMORY_LOCAL_MODELS.find(model => model.key === key)
 	);
+}
+
+/** The hint for a tiny text model that is not on disk. */
+export function missingTinyModel(spec: TinyTitleLocalModelSpec): MissingLocalModel {
+	return { id: `tiny:${spec.key}`, label: spec.label, command: `omp tiny-models download ${spec.key}` };
 }
 
 export function isTinyLocalModelKey(value: string): value is TinyLocalModelKey {

@@ -1,6 +1,8 @@
 import { logger, toError } from "@oh-my-pi/pi-utils";
+import { reportMissingLocalModel } from "../downloads/missing-model";
 import { type ModelWorkerMessage, type ModelWorkerSender, ModelWorkerHost } from "../subprocess/model-worker-host";
 import { SMOKE_TEST_TIMEOUT_MS } from "../subprocess/worker-client";
+import { missingTtsModel } from "./checkpoint";
 import { getTtsLocalModelSpec, isTtsLocalModelKey, type TtsLocalModelKey } from "./models";
 import type { TtsProgressEvent, TtsWorkerInbound, TtsWorkerOutbound } from "./tts-protocol";
 
@@ -287,7 +289,9 @@ export class TtsClient {
 			pending.reject(new Error(message.error));
 			return;
 		}
-		this.#host.emitProgress({ modelKey: pending.modelKey, status: "error" }, message.error);
+		const spec = message.missing ? getTtsLocalModelSpec(pending.modelKey) : undefined;
+		if (spec) reportMissingLocalModel(missingTtsModel(spec));
+		else this.#host.emitProgress({ modelKey: pending.modelKey, status: "error" }, message.error);
 		if (pending.kind === "synthesize") pending.resolve(null);
 		else if (pending.kind === "download") pending.resolve({ ok: false, error: message.error });
 		else pending.channel.fail(new Error(message.error));

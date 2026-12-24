@@ -28,6 +28,9 @@ import {
 	type TransformersRuntimeMetadata,
 } from "../subprocess/worker-runtime";
 import { renderTextChatTemplate } from "./completion-prompt";
+import { allowModelDownloads, modelDownloadsAllowed } from "../downloads/consent";
+import { LocalModelMissingError } from "../downloads/missing-model";
+import { TEXT_GENERATION_LAYOUT, transformersModelPresent } from "../downloads/model-files";
 import {
 	resolveTinyModelDevicePreference,
 	type TinyModelDevicePreference,
@@ -38,6 +41,7 @@ import { resolveTinyModelDtypeOverride, type TinyModelDtype } from "./dtype";
 import {
 	getTinyLocalModelSpec,
 	isTinyLocalModelKey,
+	missingTinyModel,
 	type TinyLocalModelKey,
 	type TinyTitleLocalModelSpec,
 } from "./models";
@@ -186,11 +190,21 @@ class OnnxModel {
 		throw new Error("No tiny model devices configured");
 	}
 
-	/** Resident pipeline, loading (with progress for `requestId`) on first use. */
-	pipeline(reply: ReplyTransport, requestId: string): Promise<TextGenerationPipeline> {
+	/**
+	 * Resident pipeline, loading (with progress for `requestId`) on first use.
+	 * Only a load inside {@link allowModelDownloads} fetches missing files.
+	 */
+	async pipeline(reply: ReplyTransport, requestId: string): Promise<TextGenerationPipeline> {
 		if (this.#pipeline) return this.#pipeline;
 		if (this.#spec.onnxUnsupportedReason) {
 			return Promise.reject(new Error(`${this.#modelKey} is unavailable: ${this.#spec.onnxUnsupportedReason}`));
+		}
+		if (!modelDownloadsAllowed()) {
+			const repoDir = path.join(getTinyModelsCacheDir(), this.#spec.repo);
+			const dtype = this.#dtypeOverride ?? this.#spec.dtype;
+			if (!(await transformersModelPresent(repoDir, TEXT_GENERATION_LAYOUT, dtype))) {
+				throw new LocalModelMissingError(missingTinyModel(this.#spec));
+			}
 		}
 		const startedAt = performance.now();
 		const loaded = this.#loadRuntime(reply, requestId)
@@ -267,7 +281,7 @@ export async function startTinyWorkerFromEnvironment(): Promise<void> {
 	const handle = async (request: Extract<TinyWorkerRequest, { type: "load" | "chat" }>): Promise<void> => {
 		try {
 			if (request.type === "load") {
-				await model.pipeline(stdoutReply, request.id);
+				await allowModelDownloads(() => model.pipeline(stdoutReply, request.id));
 				model.sendReady(stdoutReply, request.id);
 				stdoutReply.send({ type: "loaded", id: request.id });
 				return;
@@ -278,7 +292,8 @@ export async function startTinyWorkerFromEnvironment(): Promise<void> {
 			stdoutReply.send({
 				type: "error",
 				id: request.id,
-				error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+				error: errorText(error),
+				...(error instanceof LocalModelMissingError ? { missing: true } : {}),
 			});
 		}
 	};
