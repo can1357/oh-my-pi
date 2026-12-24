@@ -34,7 +34,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
+import { APPROVE_ARM_MS, QUEUE_REST_MS } from "../../../modes/view-model/overlays/approval-dialog";
 import "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
@@ -177,7 +177,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	// Enter confirms it, so arrows reach the choices instead of a forced deny.
 	const navigated = signal(false);
 	// When an approve key last queued the draft: held down or pressed twice, it meets an
-	// empty composer next, and must not approve until it has rested for the arming delay.
+	// empty composer next, and must not approve until it has rested for QUEUE_REST_MS.
 	let queuedAt: number | undefined;
 	// A fresh draft starts unnavigated: an arrow pressed before the draft existed
 	// must not turn this draft's Enter into an approval instead of a steer.
@@ -298,10 +298,11 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				resetCountdown();
 				if (matchesAnyKey(key, appApproveKeys())) {
 					const at = now();
-					if (options.draft?.hasDraft() && !matchesAnyKey(key, approveKeysFor(true).approve)) {
+					const queues = !matchesAnyKey(key, approveKeysFor(true).approve);
+					if (queues && options.draft?.hasDraft()) {
 						queuedAt = at;
 						options.draft.queue();
-					} else if (queuedAt !== undefined && (key.kind === "repeat" || at - queuedAt < APPROVE_ARM_MS))
+					} else if (queues && queuedAt !== undefined && (key.kind === "repeat" || at - queuedAt < QUEUE_REST_MS))
 						queuedAt = at;
 					else if (armed()) props.onApprove({ kind: "once" });
 					return true;

@@ -934,9 +934,27 @@ describe("ExtensionUiController tool approval", () => {
 			await flushMicrotasks();
 			expect(h.approvalSlot()).toBe(true);
 			expect(queued).toHaveBeenCalledTimes(1);
-			now += 1_000;
+			now += 3_000;
 			h.press(key);
 			expect(await pending).toBe("once");
+		});
+
+		// Without reported event types an auto-repeat arrives as a plain press, first after the OS repeat delay.
+		it.each([660, 1_800])("does not approve when the held key first repeats as a press after %d ms", async delay => {
+			const { h, pending, queued } = queueing(composer => composer.setText("also run the tests"));
+			h.press(key);
+			await flushMicrotasks();
+			now += delay;
+			h.press(key);
+			for (let i = 0; i < 100; i++) {
+				now += 33;
+				h.press(key);
+			}
+			await flushMicrotasks();
+			expect(h.approvalSlot()).toBe(true);
+			expect(queued).toHaveBeenCalledTimes(1);
+			h.press("escape");
+			expect(await pending).toBe("deny");
 		});
 
 		it("approves with an empty composer once armed, also after an attached image was removed", async () => {
@@ -991,7 +1009,7 @@ describe("ExtensionUiController tool approval", () => {
 			expect(handleFollowUp).toHaveBeenCalledTimes(1);
 			expect(h.approvalSlot()).toBe(true);
 			h.composer.setText("draft");
-			now = 4_000;
+			now += 100;
 			h.press("alt+y");
 			expect(await pending).toBe("once");
 			expect(h.composer.text()).toBe("draft");
