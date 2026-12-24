@@ -49,7 +49,7 @@ mod image;
 mod indexed_array;
 pub mod invocation;
 pub mod ir;
-mod mem;
+pub(crate) mod mem;
 mod mem_store;
 mod packed_names;
 mod pvec;

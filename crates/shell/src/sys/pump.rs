@@ -722,60 +722,7 @@ mod tests {
 	use std::{os::fd::AsRawFd, thread};
 
 	use super::*;
-
-	/// A document whose handles share one offset, as a here-document's do.
-	struct Doc {
-		data: Arc<[u8]>,
-		pos:  Arc<Mutex<usize>>,
-	}
-
-	impl Doc {
-		fn open(data: &Arc<[u8]>) -> FdRef {
-			FdRef::from_file(Box::new(Self { data: Arc::clone(data), pos: Arc::default() }))
-		}
-	}
-
-	impl File for Doc {
-		fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-			let mut pos = self.pos.lock();
-			let rest = &self.data[*pos..];
-			let n = rest.len().min(buf.len());
-			buf[..n].copy_from_slice(&rest[..n]);
-			*pos += n;
-			Poll::Ready(Ok(n))
-		}
-
-		fn poll_write(&mut self, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<io::Result<usize>> {
-			Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
-		}
-
-		fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-			Poll::Ready(Ok(()))
-		}
-
-		fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
-			let mut pos = self.pos.lock();
-			let (from, by) = match to {
-				io::SeekFrom::Start(at) => (0, at as isize),
-				io::SeekFrom::Current(by) => (*pos, by as isize),
-				io::SeekFrom::End(by) => (self.data.len(), by as isize),
-			};
-			*pos = from.checked_add_signed(by).unwrap();
-			Ok(*pos as u64)
-		}
-
-		fn kind(&self) -> crate::bash::FileKind {
-			crate::bash::FileKind::Regular
-		}
-
-		fn os_handle(&self) -> Option<crate::bash::OsHandle> {
-			None
-		}
-
-		fn dup(&self) -> io::Result<Box<dyn File>> {
-			Ok(Box::new(Self { data: Arc::clone(&self.data), pos: Arc::clone(&self.pos) }))
-		}
-	}
+	use crate::bash::mem::MemBuf;
 
 	/// `len` bytes that tell their place in the stream apart.
 	fn stream(len: usize) -> Arc<[u8]> {
@@ -819,7 +766,7 @@ mod tests {
 		// More than the OS pipe and the pump hold together.
 		let data = stream(300_000);
 		for pipe_size in [None, Some(4096)] {
-			let fd = Doc::open(&data);
+			let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
 			let feed = Feed::new(fd.clone()).unwrap();
 			let child = feed.child_end().unwrap();
 			if let Some(size) = pipe_size {
@@ -864,7 +811,7 @@ mod tests {
 	#[test]
 	fn a_child_keeps_its_input_where_the_shell_cannot_read_it() {
 		let data = stream(300_000);
-		let fd = Doc::open(&data);
+		let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
 		let feed = Feed::new(fd.clone()).unwrap();
 		feed.0.state.lock().reader = Some(Err(io::ErrorKind::Unsupported.into()));
 		let child = feed.child_end().unwrap();
@@ -951,7 +898,7 @@ mod tests {
 	#[test]
 	fn a_shell_reader_on_another_thread_sees_feeds_come_and_go() {
 		let data = stream(4 << 20);
-		let fd = Doc::open(&data);
+		let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
 		let reader = thread::spawn({
 			let fd = fd.clone();
 			move || {
