@@ -101,13 +101,13 @@ Modern mode:
 - Responses are JSON or an SSE stream ending with the response. `subscriptions/listen` is a POST whose stream stays open. Closing the stream is the cancellation.
 - No session id, GET stream, DELETE or `Last-Event-ID`.
 
-Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close. A GET answered with 405, another error status or a body that is not `text/event-stream` runs without a listener; a listener stream that ends without a resumable event id is dropped while the session stays open. Session loss is a 404 on a POST that carried the session id.
+Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close. A GET answered with 405, another error status or a body that is not `text/event-stream` runs without a listener; a listener stream that ends without a resumable event id is dropped while the session stays open. Session loss is a 404 on a POST that carried the session id. Aborting an unanswered request drops its response and sends `notifications/cancelled`, because this revision does not read a disconnect as a cancellation.
 
 Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport does not refresh credentials: on `401`/`403` the session's refresh hook resolves new headers, the link retargets to that identity, and the request is retried once.
 
 ### Legacy HTTP+SSE (`host/sse-upstream.ts`)
 
-Revision 2024-11-05: GET the configured URL, read the `endpoint` event (same origin required), POST JSON-RPC there, receive responses on the stream. Stream loss fails accepted requests as non-retryable.
+Revision 2024-11-05: GET the configured URL, read the `endpoint` event (same origin required), POST JSON-RPC there, receive responses on the stream. Aborting an unanswered request sends `notifications/cancelled`. Stream loss fails accepted requests as non-retryable.
 
 ## Legacy adapter
 

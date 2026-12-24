@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling a tool call to a remote MCP server from before the 2026-07-28 protocol (Streamable HTTP or SSE), or letting it time out, now tells the server to stop instead of leaving the call running there ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
