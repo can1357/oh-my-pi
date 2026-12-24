@@ -174,8 +174,10 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 		expect(session.sessionManager.getUsageStatistics()).toMatchObject({ cacheRead: 100_000, aiuNano: 400_000_000 });
 	});
 
-	it("keeps a refresh still in flight across /new out of the new session's totals", async () => {
+	it("keeps a refresh still in flight across /new out of the new session's totals and its end event", async () => {
 		vi.useFakeTimers();
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => events.push(event));
 		const held = Promise.withResolvers<void>();
 		reply = held.promise;
 		warmer.start({ model, context: { messages: [] }, options: { cacheRetention: "short" } }, () => undefined);
@@ -187,5 +189,9 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 		held.resolve();
 		await flushMicrotasks();
 		expect(session.sessionManager.getUsageStatistics()).toMatchObject({ cacheRead: 0, aiuNano: 0 });
+		// Event usage is what the totals already include, so an unrecorded refresh reports none.
+		const end = events.find(event => event.type === "cache_warming_end");
+		expect(end).toMatchObject({ outcome: "hit" });
+		expect(end).not.toHaveProperty("usage");
 	});
 });

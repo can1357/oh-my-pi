@@ -198,7 +198,10 @@ function harness(overrides: Partial<CacheWarmerDeps> = {}, script?: ReplayScript
 		getMode: () => state.mode,
 		...overrides,
 	});
-	warmer.onWarmed = (message, extensionOverride) => state.warmed.push({ message, extensionOverride });
+	warmer.onWarmed = (message, extensionOverride) => {
+		state.warmed.push({ message, extensionOverride });
+		return true;
+	};
 	warmer.onRefreshStart = refresh => state.refreshes.push({ type: "start", ...refresh });
 	warmer.onRefreshEnd = refresh => state.refreshes.push({ type: "end", ...refresh });
 	return Object.assign(state, { warmer });
@@ -691,7 +694,10 @@ describe("cache warmer lifecycle", () => {
 			},
 		});
 		const refreshes: Array<CacheRefreshOutcome | undefined> = [];
-		h.warmer.onWarmed = (_message, _extensionOverride, refresh) => refreshes.push(refresh);
+		h.warmer.onWarmed = (_message, _extensionOverride, refresh) => {
+			refreshes.push(refresh);
+			return true;
+		};
 		const payloads: unknown[] = [];
 		start(h, { onPayload: payload => void payloads.push(payload) });
 		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: 500 })));

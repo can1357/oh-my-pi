@@ -3119,9 +3119,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				sessionId: this.sessionManager.getSessionId(),
 				parentId: this.sessionManager.getLeafId(),
 			});
-			warmer.onWarmed = (message, extensionOverride, refresh, owner) => {
-				if (owner) this.#recordCacheWarmUsage(message, extensionOverride, refresh, owner);
-			};
+			warmer.onWarmed = (message, extensionOverride, refresh, owner) =>
+				owner !== undefined && this.#recordCacheWarmUsage(message, extensionOverride, refresh, owner);
 			warmer.onRefreshStart = refresh => void this.#emitSessionEvent({ type: "cache_warming_start", ...refresh });
 			warmer.onRefreshEnd = refresh => void this.#emitSessionEvent({ type: "cache_warming_end", ...refresh });
 			this.subscribeRunState(state => {
@@ -8394,15 +8393,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.startBridgeCompaction();
 	}
 
-	/** Persist a completed warm request as off-transcript usage so session totals include its cost. */
+	/**
+	 * Persist a completed warm request as off-transcript usage so session totals include its cost. Returns
+	 * whether it was recorded: not once the session has moved on from `owner`'s transcript.
+	 */
 	#recordCacheWarmUsage(
 		message: AssistantMessage,
 		extensionOverride: boolean,
 		refresh: CacheRefreshOutcome | undefined,
 		owner: CacheRefreshOwner,
-	): void {
+	): boolean {
 		try {
-			this.sessionManager.appendModelUsage(
+			const entryId = this.sessionManager.appendModelUsage(
 				{
 					purpose: extensionOverride ? "cache-warm:extension-override" : "cache-warm",
 					api: message.api,
@@ -8415,10 +8417,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					ttft: message.ttft,
 					...(refresh ? { cacheRefresh: refresh } : {}),
 				},
-				owner,
+				// A refresh that still answers for the conversation goes at its end, where the cache status looks for
+				// it: a rename or another call's usage may have followed the entry it was sent from.
+				refresh ? { ...owner, parentId: this.sessionManager.getLeafId() } : owner,
 			);
+			return entryId !== undefined;
 		} catch (error) {
 			logger.debug("Failed to persist cache-warm usage", { error: String(error) });
+			return false;
 		}
 	}
 
