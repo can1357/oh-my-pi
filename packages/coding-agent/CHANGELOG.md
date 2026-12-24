@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cursor's native StrReplace edits now receive the full unshaped file under Spotlight instead of folded-output markers ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
@@ -175,7 +179,6 @@
 - Starting omp from a source checkout no longer repoints Chrome's browser relay at that checkout
 - Zed and other ACP editors now show one line when a background job finishes, instead of the full notice written for the model
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
-- Cursor's native StrReplace edits now receive the full unshaped file under Spotlight instead of folded-output markers ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
 - Ollama and Ollama Cloud decision models such as Clef now work as the `judge` role without a `models.yml` entry, instead of failing with HTTP 400 and falling back to the next judge ([#23859](https://github.com/can1357/oh-my-pi/issues/23859)).
