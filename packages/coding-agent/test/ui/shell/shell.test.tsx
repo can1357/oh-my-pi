@@ -7,6 +7,9 @@ import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { findNode } from "@oh-my-pi/pi-coding-agent/ui/node-tree";
 import { Overlays, Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+// A Shell's first terminal start loads the terminal styles (about 175 modules) before its first frame. Loaded here,
+// with the file, that cold load stays out of the 5 s timeout of the first test that starts a real terminal.
+import "@oh-my-pi/pi-coding-agent/ui/styles/index";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
