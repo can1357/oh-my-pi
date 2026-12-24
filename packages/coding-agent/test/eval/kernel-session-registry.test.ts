@@ -93,6 +93,17 @@ function gatedRegistry(executeWithKernel: ExecuteFakeKernel, deadAtStart = [0], 
 }
 
 const echo: ExecuteFakeKernel = async (_kernel, code) => ({ cancelled: false, value: code });
+const kernelIndex: ExecuteFakeKernel = async kernel => ({ cancelled: false, value: `${kernel.index}` });
+
+/** Parks every shutdown of `kernel` until the returned release is called. */
+function holdShutdown(kernel: FakeKernel): () => void {
+	const gate = Promise.withResolvers<void>();
+	kernel.shutdown = async () => {
+		await gate.promise;
+		return await FakeKernel.prototype.shutdown.call(kernel);
+	};
+	return gate.resolve;
+}
 
 async function expectCancelled(execution: Promise<unknown>, timedOut = false): Promise<void> {
 	await expect(execution).rejects.toBeInstanceOf(TestCancelledError);
@@ -710,6 +721,116 @@ describe("kernel restart notice claim", () => {
 			}
 			await fake.registry.disposeAll();
 		}
+	});
+
+	it("does not expire a running ttl 0 cell when a shorter-ttl cell finishes beside it", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		await using fake = gatedRegistry(
+			async (kernel, code) => {
+				if (code === "long") {
+					started.resolve();
+					await release.promise;
+				}
+				return echo(kernel, code, {});
+			},
+			[],
+			[],
+		);
+		const long = fake.run("long", { sessionId: "overlap", kernelIdleTtlMs: 0 });
+		try {
+			await started.promise;
+			await fake.run("short", { sessionId: "overlap", kernelIdleTtlMs: 30 });
+			await Bun.sleep(90);
+			expect(fake.kernels[0]?.shutdowns).toBe(0);
+		} finally {
+			release.resolve();
+			await long;
+		}
+	});
+
+	it("disposeByOwner shuts down a startup pending behind an expiring session", async () => {
+		await using fake = gatedRegistry(kernelIndex, [], [1]);
+		const owned = { sessionId: "behind-expiry", kernelOwnerId: "owner-a" };
+		await fake.run("arm", { ...owned, kernelIdleTtlMs: 30 });
+		const releaseShutdown = holdShutdown(fake.kernels[0]!);
+		try {
+			await Bun.sleep(70);
+			const pending = Promise.allSettled([fake.run("pending", { ...owned, kernelIdleTtlMs: 0 })]);
+			await fake.started(1);
+			const disposal = fake.registry.disposeByOwner("owner-a");
+			releaseShutdown();
+			fake.release(1);
+			await Promise.all([disposal, pending]);
+			expect(fake.kernels[1]).toMatchObject({ shutdowns: 1, alive: false });
+			expect(fake.registry.liveKernelsOwnedBy("owner-a")).toEqual([]);
+		} finally {
+			releaseShutdown();
+		}
+	});
+
+	it("disposeAll waits for a superseded kernel's expiry shutdown without repeating it", async () => {
+		await using fake = gatedRegistry(kernelIndex, [], []);
+		await fake.run("arm", { sessionId: "superseded", kernelIdleTtlMs: 30 });
+		const releaseShutdown = holdShutdown(fake.kernels[0]!);
+		try {
+			await Bun.sleep(70);
+			await fake.run("fresh", { sessionId: "superseded", kernelIdleTtlMs: 0 });
+			const disposal = fake.registry.disposeAll();
+			expect(await settlesThisTurn(disposal)).toBe(false);
+			releaseShutdown();
+			await disposal;
+			expect(fake.kernels[0]?.shutdowns).toBe(1);
+		} finally {
+			releaseShutdown();
+		}
+	});
+
+	it("disposeAll shares the expiry shutdown of a still-current session", async () => {
+		await using fake = gatedRegistry(kernelIndex, [], []);
+		await fake.run("arm", { sessionId: "expiring", kernelIdleTtlMs: 30 });
+		const releaseShutdown = holdShutdown(fake.kernels[0]!);
+		try {
+			await Bun.sleep(70);
+			const disposal = fake.registry.disposeAll();
+			expect(await settlesThisTurn(disposal)).toBe(false);
+			releaseShutdown();
+			await disposal;
+			expect(fake.kernels[0]?.shutdowns).toBe(1);
+		} finally {
+			releaseShutdown();
+		}
+	});
+
+	it("reset discards a startup pending behind an expiring session", async () => {
+		await using fake = gatedRegistry(kernelIndex, [], [1]);
+		const session = { sessionId: "reset-pending", kernelIdleTtlMs: 0 };
+		await fake.run("arm", { ...session, kernelIdleTtlMs: 30 });
+		const releaseShutdown = holdShutdown(fake.kernels[0]!);
+		try {
+			await Bun.sleep(70);
+			const pending = Promise.allSettled([fake.run("pending", session)]);
+			await fake.started(1);
+			const reset = fake.run("reset", { ...session, reset: true });
+			releaseShutdown();
+			fake.release(1);
+			expect((await reset).value).toBe("2");
+			await pending;
+			expect(fake.kernels[1]).toMatchObject({ shutdowns: 1, alive: false });
+		} finally {
+			releaseShutdown();
+		}
+	});
+
+	it("honours the ttl of a caller that joins a pending startup", async () => {
+		await using fake = gatedRegistry(kernelIndex, [], [0]);
+		const first = fake.run("first", { sessionId: "joined", kernelIdleTtlMs: 60_000 });
+		await fake.started(0);
+		const joiner = fake.run("joiner", { sessionId: "joined", kernelIdleTtlMs: 30 });
+		fake.release(0);
+		await Promise.all([first, joiner]);
+		await Bun.sleep(90);
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
 	});
 
 	it("gives no notice after disposeAll or an explicit reset", async () => {
