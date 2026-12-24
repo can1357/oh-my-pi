@@ -61,8 +61,20 @@ type HistoryRow = {
 /** Prompts drained together: one transaction. */
 interface PromptBatch {
 	readonly rows: QueuedPrompt[];
-	readonly state: Int32Array;
+	/** The batch's {@link InsertState}, then the use count announced for each row (0 before). */
+	readonly cell: Int32Array;
 	readonly done: PromiseWithResolvers<void>;
+	/** Already sent again once, because another process had replaced the store. */
+	resent?: true;
+}
+
+/** What the queued writes will leave of one prompt. */
+interface QueuedChange {
+	readonly prompt: string;
+	/** The row stored now, which the change replaces or removes. */
+	readonly storedId: number | undefined;
+	/** The prompt as recall lists it once written; undefined for a deleted one. */
+	readonly entry: HistoryEntry | undefined;
 }
 
 /**
@@ -328,7 +340,7 @@ export class HistoryStorage {
 	#addListener?: () => void;
 	#errorListener?: (error: unknown) => void;
 	#writeFailureReported = false;
-	/** Prompts accepted by {@link add} and not yet written, oldest first: those of `#batches`, then the drain's. */
+	/** Prompts {@link add} and {@link delete} accepted and the drain still holds, oldest first. */
 	#queued: QueuedPrompt[] = [];
 	/** Coalesces submitted prompts into one deferred transaction off the submit keystroke. */
 	#drain = new AsyncDrain<QueuedPrompt>(HISTORY_FLUSH_DELAY_MS, { unref: true });
@@ -340,6 +352,10 @@ export class HistoryStorage {
 	#worker: Worker | undefined;
 	/** A blocking {@link #settle} runs, and takes new batches itself. */
 	#settling = false;
+	/** The latest unfinished {@link searchSteps}; until it ends, every read here sees the store as it began. */
+	#scan: object | undefined;
+	/** Batches stored during `#scan`, which reads do not see yet. */
+	#landed: PromptBatch[] = [];
 	/** Negative stand-in ids handed out for queued prompts without a stored row, keyed by prompt. */
 	#provisionalIds = new Map<string, number>();
 
@@ -470,8 +486,7 @@ END;
 	#close(): void {
 		// Blocks, for at most the time limit once the worker is writing: also process.on("exit") ends here.
 		const settled = this.#settle(performance.now() + CLOSE_TIMEOUT_MS);
-		if (!settled)
-			logger.warn("Prompt history is still being saved; closing without it", { prompts: this.#queued.length });
+		if (!settled) logger.warn("Prompt history was still being saved; closed without it");
 		if (!this.#connected) return;
 		// The disk that held the prompts up would hold the checkpoint up too.
 		if (settled) {
@@ -502,9 +517,10 @@ END;
 	#write(rows: QueuedPrompt[]): Promise<void> {
 		const batch: PromptBatch = {
 			rows,
-			state: new Int32Array(new SharedArrayBuffer(4)),
+			cell: new Int32Array(new SharedArrayBuffer(4 * (rows.length + 1))),
 			done: Promise.withResolvers<void>(),
 		};
+		this.#queued = [];
 		this.#batches.push(batch);
 		if (!this.#posted && !this.#settling) this.#postNext();
 		return batch.done.promise;
@@ -515,7 +531,7 @@ END;
 			this.#followReplacement();
 			// A store left without a connection by a failed repair is repaired again, like a damaged one.
 			if (this.#connected && this.#post(batch)) return;
-			this.#finish(batch, () => this.#store(batch.rows));
+			this.#finish(batch, () => this.#store(batch));
 		}
 		this.#dropWorker();
 	}
@@ -531,8 +547,9 @@ END;
 		this.#posted = batch;
 		const request: InsertRequest = {
 			dbPath: this.#dbPath,
+			identity: this.#identity,
 			rows: batch.rows,
-			cell: batch.state.buffer as SharedArrayBuffer,
+			cell: batch.cell.buffer as SharedArrayBuffer,
 			busyTimeoutMs: getDbBusyTimeoutMs(),
 		};
 		this.#worker.postMessage(request);
@@ -548,17 +565,25 @@ END;
 			if (!batch) return;
 			logger.warn("History insert worker stopped", { error: message });
 			// The transaction is stored whole or not at all, and a repeated one only counts a use twice.
-			const stored = Atomics.load(batch.state, 0) === InsertState.Stored;
-			this.#finish(batch, () => (stored ? undefined : this.#store(batch.rows)));
+			const stored = Atomics.load(batch.cell, 0) === InsertState.Stored;
+			this.#finish(batch, () => (stored ? undefined : this.#store(batch)));
 			this.#postNext();
 		};
 		worker.addEventListener("message", (event: MessageEvent<InsertReply>) => {
 			const batch = this.#posted;
 			// A close gave up on it.
-			if (this.#worker !== worker || !batch) return worker.terminate();
-			const failure = event.data.error;
-			const error = failure && Object.assign(new Error(failure.message), { code: failure.code });
-			this.#finish(batch, () => (isSqliteCorruptionError(error) ? this.#store(batch.rows) : error));
+			if (this.#worker !== worker || !batch) return;
+			const outcome = Atomics.load(batch.cell, 0);
+			if (outcome === InsertState.Replaced && !batch.resent) {
+				batch.resent = true;
+				batch.cell.fill(0);
+				this.#posted = undefined;
+			} else if (outcome === InsertState.Replaced || outcome === InsertState.Damaged) {
+				this.#finish(batch, () => this.#store(batch));
+			} else {
+				const failure = event.data.error;
+				this.#finish(batch, () => failure && Object.assign(new Error(failure.message), { code: failure.code }));
+			}
 			this.#postNext();
 		});
 		worker.addEventListener("error", (event: ErrorEvent) => {
@@ -579,9 +604,10 @@ END;
 	#finish(batch: PromptBatch, store: () => unknown): void {
 		this.#batches.shift();
 		this.#posted = undefined;
-		this.#queued.splice(0, batch.rows.length);
 		try {
-			this.#report(store());
+			const error = store();
+			if (error === undefined && this.#scan) this.#landed.push(batch);
+			this.#report(error);
 			batch.done.resolve();
 		} catch (error) {
 			batch.done.reject(error);
@@ -590,8 +616,8 @@ END;
 
 	/**
 	 * Writes every queued prompt before returning; false when the worker's write was not done at `until`
-	 * (`performance.now()`), which leaves the rest unwritten. A worker that has not begun is not waited
-	 * for: the write happens here.
+	 * (`performance.now()`), which fails it and the rest. A worker that has not begun is not waited for:
+	 * the write happens here.
 	 */
 	#settle(until: number): boolean {
 		this.#settling = true;
@@ -599,34 +625,34 @@ END;
 			void this.#drain.flush();
 			let running = false;
 			for (let batch = this.#batches[0]; batch; batch = this.#batches[0]) {
-				const { rows, state } = batch;
+				const { cell } = batch;
 				if (running && !this.#posted) this.#post(batch);
 				const waits =
 					this.#posted === batch &&
 					(running ||
-						Atomics.compareExchange(state, 0, InsertState.Queued, InsertState.TakenBack) !== InsertState.Queued);
+						Atomics.compareExchange(cell, 0, InsertState.Queued, InsertState.TakenBack) !== InsertState.Queued);
 				if (waits) {
-					for (let at = Atomics.load(state, 0); at <= InsertState.Running; at = Atomics.load(state, 0)) {
+					for (let at = Atomics.load(cell, 0); at <= InsertState.Running; at = Atomics.load(cell, 0)) {
 						const left = until - performance.now();
-						if (left > 0) Atomics.wait(state, 0, at, left);
+						if (left > 0) Atomics.wait(cell, 0, at, left);
 						else {
-							// Its reply ends the worker; a batch it has not begun must not follow.
-							Atomics.compareExchange(state, 0, InsertState.Queued, InsertState.TakenBack);
-							this.#worker = undefined;
+							// A batch the worker has not begun must not follow.
+							Atomics.compareExchange(cell, 0, InsertState.Queued, InsertState.TakenBack);
+							this.#dropWorker();
+							for (let late = this.#batches[0]; late; late = this.#batches[0]) {
+								this.#finish(late, () => new Error("The prompt history closed before the write was done"));
+							}
 							return false;
 						}
 					}
 					running = true;
 				}
-				const outcome = waits ? Atomics.load(state, 0) : InsertState.TakenBack;
+				const outcome = waits ? Atomics.load(cell, 0) : InsertState.TakenBack;
 				if (outcome === InsertState.Stored) this.#finish(batch, () => undefined);
 				else if (outcome === InsertState.Failed) {
 					// Its reply, which says why, needs the event loop; writing again here could wait as long again.
 					this.#finish(batch, () => new Error("The history insert worker could not store the prompts"));
-				} else {
-					this.#followReplacement();
-					this.#finish(batch, () => this.#store(rows));
-				}
+				} else this.#finish(batch, () => this.#store(batch));
 			}
 			this.#dropWorker();
 			return true;
@@ -648,10 +674,11 @@ END;
 	}
 
 	/** Writes one batch here, repairing a damaged store. Returns the error, or undefined once it is stored. */
-	#store(rows: QueuedPrompt[]): unknown {
-		const error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
+	#store(batch: PromptBatch): unknown {
+		this.#followReplacement();
+		const error = this.#connected ? this.#tryInsertBatch(batch) : undefined;
 		if (this.#connected && !isSqliteCorruptionError(error)) return error;
-		return this.#reopenRepaired() ?? this.#tryInsertBatch(rows);
+		return this.#reopenRepaired() ?? this.#tryInsertBatch(batch);
 	}
 
 	/** Failures are logged, and reported once per outage. */
@@ -668,10 +695,10 @@ END;
 		this.#addListener?.();
 	}
 
-	/** The error writing `rows` failed with, or undefined once they are stored. */
-	#tryInsertBatch(rows: QueuedPrompt[]): unknown {
+	/** The error writing `batch` failed with, or undefined once it is stored. */
+	#tryInsertBatch({ rows, cell }: PromptBatch): unknown {
 		try {
-			insertPrompts(this.#db, rows);
+			insertPrompts(this.#db, rows, cell);
 			return undefined;
 		} catch (error) {
 			return error;
@@ -753,7 +780,7 @@ END;
 	 * Recall and search see the prompt as soon as `add()` returns, but the write
 	 * is queued so the submit keystroke never waits on disk: queued prompts are
 	 * written by a worker in one transaction {@link HISTORY_FLUSH_DELAY_MS} later, or at
-	 * once by {@link flush}, {@link delete}, {@link HistoryStorage.close}, and the
+	 * once by {@link flush}, {@link HistoryStorage.close}, and the
 	 * exit-only postmortem hook. Resolves once the write is done. Failures are
 	 * logged, not thrown; the error listener is notified once per outage until a
 	 * write succeeds.
@@ -768,8 +795,7 @@ END;
 			sessionId: session || undefined,
 			createdAt: Math.floor(Date.now() / 1000),
 		};
-		this.#queued.push(row);
-		return this.#drain.push(row, rows => this.#write(rows));
+		return this.#push(row);
 	}
 
 	/** Writes every queued prompt now; resolves once they are persisted or their failure is reported. */
@@ -777,28 +803,35 @@ END;
 		return this.#drain.flush();
 	}
 
+	#push(row: QueuedPrompt): Promise<void> {
+		this.#queued.push(row);
+		return this.#drain.push(row, rows => this.#write(rows));
+	}
+
 	/**
-	 * Deletes a stored prompt and its search index entry. Queued prompts are
-	 * written first, so a queued resubmission cannot re-insert the prompt, and a
-	 * provisional id from {@link getRecent} or {@link search} deletes the row its
-	 * queued write created.
+	 * Deletes a stored or queued prompt and its search index entry. Recall and search drop it at once;
+	 * the deletion is written in turn behind the prompts queued before it, so none of them brings the
+	 * prompt back. Resolves once that is done. When the write fails the prompt is listed again, and the
+	 * failure is reported like one of {@link add}.
 	 */
-	delete(id: number): void {
-		this.#settle(Number.POSITIVE_INFINITY);
-		// A failed repair leaves no store to delete from; the next write repairs it again.
-		if (!this.#connected) {
-			logger.warn("HistoryStorage delete skipped: the store is not open", { id });
-			return;
+	async delete(id: number): Promise<void> {
+		try {
+			const prompt = this.#promptOf(id);
+			if (prompt === undefined) return;
+			void this.#push({ prompt, deleted: true, cwd: undefined, sessionId: undefined, createdAt: 0 });
+			await this.flush();
+		} catch (error) {
+			logger.error("HistoryStorage delete failed", { id, error: String(error) });
 		}
+	}
+
+	/** The prompt an id from {@link getRecent} or {@link search} stands for. */
+	#promptOf(id: number): string | undefined {
 		if (id >= 0) {
-			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
-			return;
+			return this.#db.query<{ prompt: string }, [number]>("SELECT prompt FROM history WHERE id = ?").get(id)?.prompt;
 		}
-		for (const [prompt, provisional] of this.#provisionalIds) {
-			if (provisional !== id) continue;
-			this.#db.query("DELETE FROM history WHERE prompt = ?").run(prompt);
-			return;
-		}
+		for (const [prompt, provisional] of this.#provisionalIds) if (provisional === id) return prompt;
+		return undefined;
 	}
 
 	/** Returns unique prompts ordered by their most recent submission. */
@@ -807,7 +840,7 @@ END;
 		if (safeLimit === 0) return [];
 
 		try {
-			const queued = this.#queuedEntries();
+			const queued = this.#queuedChanges();
 			// Each queued prompt can displace its own stored row, so read that many more.
 			const rows = this.#stmts.recent.all(...historyFilterParams(filter), safeLimit + queued.length) as HistoryRow[];
 			return this.#withQueued(queued, rows, filter, safeLimit);
@@ -845,21 +878,30 @@ END;
 		// Both drop the terms without a letter or digit.
 		const words = wordQuery(query);
 		if (terms.length === 0 || !words) return [];
-		const queued = this.#queuedEntries().filter(entry => promptMatchesTerms(entry.prompt, terms, words));
-		// Each matching queued prompt can displace its own stored row, so read that many more.
-		const ids = yield* this.#scanMatches(terms, words, safeLimit + queued.length, filter);
-		// The scan read only ids: whole prompts (some megabytes) are fetched for the winners alone.
-		const rows: HistoryRow[] = [];
+		const scan = {};
+		this.#scan = scan;
 		try {
-			for (const id of ids) {
-				yield;
-				const row = this.#stmts.row.get(id);
-				if (row) rows.push(row);
+			const queued = this.#queuedChanges().filter(change => promptMatchesTerms(change.prompt, terms, words));
+			// Each matching queued prompt can displace its own stored row, so read that many more.
+			const ids = yield* this.#scanMatches(terms, words, safeLimit + queued.length, filter);
+			// The scan read only ids: whole prompts (some megabytes) are fetched for the winners alone.
+			const rows: HistoryRow[] = [];
+			try {
+				for (const id of ids) {
+					yield;
+					const row = this.#stmts.row.get(id);
+					if (row) rows.push(row);
+				}
+			} catch (error) {
+				logger.error("HistoryStorage search row fetch failed", { error: String(error) });
 			}
-		} catch (error) {
-			logger.error("HistoryStorage search row fetch failed", { error: String(error) });
+			return this.#withQueued(queued, rows, filter, safeLimit);
+		} finally {
+			if (this.#scan === scan) {
+				this.#scan = undefined;
+				this.#landed = [];
+			}
 		}
-		return this.#withQueued(queued, rows, filter, safeLimit);
 	}
 
 	/**
@@ -897,7 +939,7 @@ END;
 	searchWords(words: WordQuery, limit: number, filter: HistoryFilter = {}): HistoryEntry[] {
 		const safeLimit = this.#normalizeLimit(limit);
 		if (safeLimit === 0) return [];
-		const queued = this.#queuedEntries().filter(entry => words.test(entry.prompt));
+		const queued = this.#queuedChanges().filter(change => words.test(change.prompt));
 		// Each matching queued prompt can displace its own stored row, so read that many more.
 		const rows = this.#ftsRows(words, safeLimit + queued.length, filter);
 		return this.#withQueued(queued, rows, filter, safeLimit);
@@ -914,34 +956,57 @@ END;
 	}
 
 	/**
-	 * Queued prompts as recall lists them once written: one entry per prompt,
-	 * newest submission first, with its latest provenance and its stored use
-	 * count plus the queued submissions. A prompt without a stored row gets a
-	 * negative provisional id that {@link delete} accepts.
+	 * What the queued writes will leave, one change per prompt, newest first: its latest provenance, and its
+	 * stored use count plus the queued submissions. A prompt that gets a new row has a negative provisional
+	 * id, which {@link delete} accepts.
 	 */
-	#queuedEntries(): HistoryEntry[] {
-		const entries = new Map<string, HistoryEntry>();
-		// The worker may have stored its batch without having been heard yet.
-		const stored = this.#posted && Atomics.load(this.#posted.state, 0) === InsertState.Stored;
-		const first = stored ? this.#posted!.rows.length : 0;
-		for (let index = this.#queued.length - 1; index >= first; index--) {
-			const row = this.#queued[index];
-			const entry = entries.get(row.prompt);
-			if (entry) {
-				entry.useCount++;
-				continue;
+	#queuedChanges(): QueuedChange[] {
+		const rowsByPrompt = new Map<string, { row: QueuedPrompt; batch?: PromptBatch; index: number }[]>();
+		const collect = (rows: QueuedPrompt[], batch?: PromptBatch): void => {
+			for (const [index, row] of rows.entries()) {
+				const earlier = rowsByPrompt.get(row.prompt) ?? [];
+				// Moves the prompt behind the ones queued before this row.
+				rowsByPrompt.delete(row.prompt);
+				rowsByPrompt.set(row.prompt, [...earlier, { row, batch, index }]);
 			}
-			const stored = this.#storedRow(row.prompt);
-			entries.set(row.prompt, {
-				id: stored?.id ?? this.#provisionalId(row.prompt),
-				prompt: row.prompt,
-				created_at: row.createdAt,
-				cwd: row.cwd,
-				sessionId: row.sessionId,
-				useCount: (stored?.use_count ?? 0) + 1,
+		};
+		for (const batch of this.#landed) collect(batch.rows, batch);
+		for (const batch of this.#batches) collect(batch.rows, batch);
+		collect(this.#queued);
+
+		const changes: QueuedChange[] = [];
+		for (const [prompt, queued] of rowsByPrompt) {
+			// Read before the announced counts: a stored row that has a write then always comes with its count.
+			const stored = this.#storedRow(prompt);
+			let base = stored?.use_count ?? 0;
+			let useCount = base;
+			let replaced = !stored;
+			for (const { row, batch, index } of queued) {
+				if (row.deleted) {
+					base = useCount = 0;
+					replaced = true;
+					continue;
+				}
+				const announced = batch ? Atomics.load(batch.cell, index + 1) : 0;
+				useCount = announced ? Math.max(base, announced) : useCount + 1;
+			}
+			const { row } = queued.at(-1)!;
+			changes.push({
+				prompt,
+				storedId: stored?.id,
+				entry: row.deleted
+					? undefined
+					: {
+							id: replaced ? this.#provisionalId(prompt) : stored!.id,
+							prompt,
+							created_at: row.createdAt,
+							cwd: row.cwd,
+							sessionId: row.sessionId,
+							useCount,
+						},
 			});
 		}
-		return [...entries.values()];
+		return changes.reverse();
 	}
 
 	/** Id and use count of the readable stored row for `prompt`, which the queued upsert will update in place. */
@@ -972,14 +1037,15 @@ END;
 	 * write will leave them: a queued prompt replaces its stored row, which drops
 	 * out even when the queued provenance no longer matches `filter`.
 	 */
-	#withQueued(queued: HistoryEntry[], rows: HistoryRow[], filter: HistoryFilter, limit: number): HistoryEntry[] {
+	#withQueued(queued: QueuedChange[], rows: HistoryRow[], filter: HistoryFilter, limit: number): HistoryEntry[] {
 		if (queued.length === 0) return rows.slice(0, limit).map(row => this.#toEntry(row));
 		const queuedPrompts = new Set<string>();
 		const entries: HistoryEntry[] = [];
-		for (const entry of queued) {
-			queuedPrompts.add(entry.prompt);
+		for (const { prompt, entry } of queued) {
+			queuedPrompts.add(prompt);
 			// The JS form of historyFilterClause: an omitted field matches every prompt.
 			if (
+				entry &&
 				(filter.cwd === undefined || entry.cwd === filter.cwd) &&
 				(filter.sessionId === undefined || entry.sessionId === filter.sessionId) &&
 				inWindow(entry.created_at * 1000, filter.window)
@@ -1007,16 +1073,16 @@ END;
 		const words = wordQuery(query);
 		if (!words) return excerpts;
 
-		const queued = this.#queued.length
-			? this.#queuedEntries()
-					.filter(
-						entry =>
-							(!sessionIds || (entry.sessionId !== undefined && sessionIds.has(entry.sessionId))) &&
-							words.test(entry.prompt),
-					)
-					.sort((a, b) => b.created_at - a.created_at)
-			: [];
-		const overridden = queued.length ? new Set(queued.map(entry => entry.id)) : undefined;
+		const changes = this.#queuedChanges();
+		const queued = changes
+			.flatMap(change => change.entry ?? [])
+			.filter(
+				entry =>
+					(!sessionIds || (entry.sessionId !== undefined && sessionIds.has(entry.sessionId))) &&
+					words.test(entry.prompt),
+			)
+			.sort((a, b) => b.created_at - a.created_at);
+		const overridden = changes.length ? new Set(changes.map(change => change.storedId)) : undefined;
 		// A queued passage or the rowid of the newest matching stored prompt, in rank order.
 		const winners = new Map<string, number | string>();
 		const stored: number[] = [];
@@ -1296,6 +1362,7 @@ export async function smokeTestHistoryInsertWorker(): Promise<void> {
 	try {
 		const request: InsertRequest = {
 			dbPath: temp.join("history.db"),
+			identity: undefined,
 			rows: [],
 			cell: new SharedArrayBuffer(4),
 			busyTimeoutMs: getDbBusyTimeoutMs(),

@@ -2027,7 +2027,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			storage.setSessionResolver(() => this.sessionManager.getSessionId());
 			storage.setAddListener(syncTextPrediction);
 			storage.setErrorListener(() => {
-				this.showWarning("Prompt history could not be saved; this prompt may be unavailable after restart.");
+				this.showWarning(
+					"Prompt history could not be saved; your latest prompt or deletion may be missing after a restart.",
+				);
 			});
 		} catch (error) {
 			logger.warn("History storage unavailable", { error: String(error) });
