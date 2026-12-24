@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
