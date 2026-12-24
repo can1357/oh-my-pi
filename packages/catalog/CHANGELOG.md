@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Gemini models on Venice get their tool schemas sent in Google's dialect, so a JSON Schema `type` array no longer makes Venice reject the request ([#12269](https://github.com/can1357/oh-my-pi/issues/12269), [#20413](https://github.com/can1357/oh-my-pi/pull/20413) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.14] - 2026-12-24
 
 ### Changed
