@@ -1,0 +1,102 @@
+// Bitdeer AI Model Studio: serverless open-weight models behind an
+// OpenAI-compatible API at https://api-inference.bitdeer.ai/v1.
+// API reference: https://docs.bitdeer.ai/docs/api.md
+
+provider "bitdeer" {
+	default-model "zai-org/GLM-5.3"
+	env "BITDEER_API_KEY"
+	// `/v1/models` is the published roster, and Bitdeer retires models often
+	// (docs.bitdeer.ai/docs/guides/deprecations/deprecation-history.md).
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Bitdeer AI"
+
+	// `/v1/models` rows carry only ids, so discovery takes everything else from
+	// these rows. Limits, modalities and prices are from the model pages at
+	// https://www.bitdeer.ai/en/model/explore (2026-12-25). Prices are the
+	// discounted rates Bitdeer bills; it announces no end date for them.
+	seed api="openai-completions" base-url="https://api-inference.bitdeer.ai/v1" bundle="always" precedence="seed" {
+		model "zai-org/GLM-5.4" name="GLM 5.4" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.4 output=4.4 cache-read=0.18 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "zai-org/GLM-5.3" name="GLM 5.3" {
+			reasoning #true
+			input "text"
+			cost input=0.63 output=1.98 cache-read=0.117 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "zai-org/GLM-5.3-Flash" name="GLM 5.3 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.0825 output=0.275 cache-read=0.0165 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "deepseek-ai/DeepSeek-V4.1-Flash-1214" name="DeepSeek V4.1 Flash 1214" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.09 output=0.36 cache-read=0.0018 cache-write=0
+			limits context=1048576 max-tokens=393216
+		}
+		model "deepseek-ai/DeepSeek-V4.1-Flash-1017" name="DeepSeek V4.1 Flash 1017" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.144 output=0.576 cache-read=0.0029 cache-write=0
+			limits context=1048576 max-tokens=393216
+		}
+		model "Qwen/Qwen4-35B-A3B" name="Qwen4 35B A3B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.06 output=0.36 cache-read=0.03 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "Qwen/Qwen3.8-27B" name="Qwen3.8 27B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.4 output=2.4 cache-read=0.08 cache-write=0
+			limits context=262144 max-tokens=131072
+		}
+		// The page lists a 1048576 output limit, the whole context window; its
+		// `max_tokens` parameter stops at 131072.
+		model "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B" name="Nemotron 3.5 Super VL" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.4 cache-read=0.08 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+	}
+
+	// Message roles are `system`, `user`, `assistant` and `tool`.
+	supports-developer-role #false
+	reasoning-content-field "reasoning_content"
+	// Every model takes OpenAI `reasoning_effort`, and `none` turns reasoning off
+	// where the model allows it. GLM 5.3+ does not; classes/glm.kdl owns that.
+	thinking-mode "effort"
+	reasoning-disable-mode "none-effort"
+
+	// Class-level, so a new release listed before its seed row exists still
+	// reasons.
+	class "glm" {
+		thinking-upgrade-neutral #true
+	}
+	class "deepseek" {
+		thinking-upgrade-neutral #true
+	}
+	class "qwen" {
+		thinking-format "openai"
+		thinking-upgrade-neutral #true
+		revision ">=3.8 <4" {
+			thinking-efforts "low" "medium" "xhigh"
+		}
+		revision ">=4" {
+			thinking-efforts "low" "high" "xhigh"
+		}
+	}
+	// Its page lists no effort levels, only that reasoning can be turned off.
+	models "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B" {
+		thinking-efforts "high"
+		thinking-default-level "high"
+	}
+}

@@ -8,6 +8,7 @@
 - GPT models on Stencil Cloud take tools added mid-conversation, so enabling one keeps the prompt cache
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- Added the Bitdeer AI provider with GLM 5.4, GLM 5.3, DeepSeek V4.1 Flash, Qwen4 35B and other open-weight models. Sign in with `/login bitdeer` or set `BITDEER_API_KEY` ([#24291](https://github.com/can1357/oh-my-pi/pull/24291) by [@dagurval](https://github.com/dagurval))
 
 ### Fixed
 
