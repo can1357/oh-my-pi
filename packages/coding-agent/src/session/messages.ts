@@ -983,7 +983,7 @@ function hasVideoPreview(part: UserContentBlock): part is VideoBlock {
 	return (part.type === "video" || part.type === "video_data") && part.preview !== undefined;
 }
 
-/** Preview-less copies by original block: later stages hash a video's bytes once per block object. */
+/** Preview-less copies by original block: later stages keep what they convert a video to on its block object. */
 const previewlessVideos = new WeakMap<VideoBlock, VideoBlock>();
 
 function withoutVideoPreview(video: VideoBlock): VideoBlock {
