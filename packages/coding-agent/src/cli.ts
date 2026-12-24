@@ -510,6 +510,9 @@ function runtimeFlagsForRespawn(execArgv: readonly string[]): string[] {
 	return flags;
 }
 
+/** Commands whose session mode shows missing-model hints itself. */
+const SESSION_COMMANDS: ReadonlySet<string> = new Set(["launch", "acp", "join"]);
+
 /** Whether this CLI route can enter the terminal UI and use `/restart`. */
 function canRestartFromTerminal(argv: string[]): boolean {
 	const routed = resolveCliArgv(argv);
@@ -705,6 +708,10 @@ export async function runCli(argv: string[]): Promise<void> {
 			return;
 		}
 		runningCommand = resolved.argv[0];
+		if (isProcessEntry && !helpOrVersion && !SESSION_COMMANDS.has(runningCommand ?? "")) {
+			const { printMissingLocalModels } = await import("./downloads/missing-model");
+			printMissingLocalModels();
+		}
 		await run({ bin: APP_NAME, version: VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
 	} finally {
 		stopStartupComposer?.();

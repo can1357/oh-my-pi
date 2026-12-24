@@ -29,7 +29,7 @@ import {
 } from "../subprocess/worker-runtime";
 import { renderTextChatTemplate } from "./completion-prompt";
 import { allowModelDownloads, modelDownloadsAllowed } from "../downloads/consent";
-import { LocalModelMissingError } from "../downloads/missing-model";
+import { IncompleteModelDownloadError, LocalModelMissingError } from "../downloads/missing-model";
 import { TEXT_GENERATION_LAYOUT, transformersModelPresent } from "../downloads/model-files";
 import {
 	resolveTinyModelDevicePreference,
@@ -190,25 +190,36 @@ class OnnxModel {
 		throw new Error("No tiny model devices configured");
 	}
 
+	#filesPresent(): Promise<boolean> {
+		return transformersModelPresent(
+			path.join(getTinyModelsCacheDir(), this.#spec.repo),
+			TEXT_GENERATION_LAYOUT,
+			this.#dtypeOverride ?? this.#spec.dtype,
+		);
+	}
+
 	/**
 	 * Resident pipeline, loading (with progress for `requestId`) on first use.
 	 * Only a load inside {@link allowModelDownloads} fetches missing files.
 	 */
 	async pipeline(reply: ReplyTransport, requestId: string): Promise<TextGenerationPipeline> {
-		if (this.#pipeline) return this.#pipeline;
+		const download = modelDownloadsAllowed();
+		// A download must not be answered by a model in memory whose files have gone.
+		if (this.#pipeline && (!download || (await this.#filesPresent()))) return this.#pipeline;
 		if (this.#spec.onnxUnsupportedReason) {
 			return Promise.reject(new Error(`${this.#modelKey} is unavailable: ${this.#spec.onnxUnsupportedReason}`));
 		}
-		if (!modelDownloadsAllowed()) {
-			const repoDir = path.join(getTinyModelsCacheDir(), this.#spec.repo);
-			const dtype = this.#dtypeOverride ?? this.#spec.dtype;
-			if (!(await transformersModelPresent(repoDir, TEXT_GENERATION_LAYOUT, dtype))) {
-				throw new LocalModelMissingError(missingTinyModel(this.#spec));
-			}
+		if (!download && !(await this.#filesPresent())) {
+			throw new LocalModelMissingError(missingTinyModel(this.#spec));
 		}
 		const startedAt = performance.now();
 		const loaded = this.#loadRuntime(reply, requestId)
-			.then(transformers => this.#loadPipelineWithDeviceFallback(transformers, reply, requestId))
+			.then(async transformers => {
+				const result = await this.#loadPipelineWithDeviceFallback(transformers, reply, requestId);
+				// transformers.js loads without files it treats as optional, but inference needs them.
+				if (download && !(await this.#filesPresent())) throw new IncompleteModelDownloadError(this.#spec.label);
+				return result;
+			})
 			.then(
 				({ generator, device }) => {
 					logger.debug("tiny-model: local model loaded", {

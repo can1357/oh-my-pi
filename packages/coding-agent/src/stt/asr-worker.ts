@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { errorMessage, getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import { allowModelDownloads, assertModelDownloadsAllowed, modelDownloadsAllowed } from "../downloads/consent";
-import { LocalModelMissingError } from "../downloads/missing-model";
+import { IncompleteModelDownloadError, LocalModelMissingError } from "../downloads/missing-model";
 import type {
 	AutomaticSpeechRecognitionOutput,
 	AutomaticSpeechRecognitionPipeline,
@@ -455,10 +455,22 @@ async function assertModelOnDisk(spec: SttModel, modelKey: SttModelKey): Promise
 	throw new LocalModelMissingError(await missingSttModel(spec, sttModelDtypeOverride));
 }
 
+/** Forget a model in memory whose files are not all on disk, so that a download fetches them. */
+async function dropIncompleteModel(spec: SttModel, modelKey: SttModelKey): Promise<void> {
+	const resident = models.get(modelKey);
+	if (!resident) return;
+	await resident.catch(() => undefined);
+	if (models.get(modelKey) !== resident || (await sttModelPresent(spec, sttModelDtypeOverride))) return;
+	models.delete(modelKey);
+	vadModel = undefined;
+}
+
 async function loadModel(modelKey: SttModelKey, transport: SttTransport, requestId: string): Promise<LoadedModel> {
 	const spec = getSttModelSpec(modelKey);
 	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
-	await assertModelOnDisk(spec, modelKey);
+	const download = modelDownloadsAllowed();
+	if (download) await dropIncompleteModel(spec, modelKey);
+	else await assertModelOnDisk(spec, modelKey);
 	const cached = replayCachedReady(models, modelKey, transport, requestId, ASR_TASK, spec.repo);
 	if (cached) return cached;
 
@@ -469,20 +481,23 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 		// Prefetch the live-session VAD with the model so the first recording never waits on it.
 		needsEndpointer(spec) && ensureVadModel(modelKey, transport, requestId),
 	]);
-	const loaded = loading.then(
-		([model]) => {
+	const loaded = loading
+		.then(async ([model]) => {
+			// The runtime loads without files it treats as optional, but dictation needs them.
+			if (download && !(await sttModelPresent(spec, sttModelDtypeOverride))) {
+				throw new IncompleteModelDownloadError(spec.label);
+			}
 			transport.send({
 				type: "progress",
 				id: requestId,
 				event: { modelKey, status: "ready", task: ASR_TASK, model: spec.repo },
 			});
 			return model;
-		},
-		error => {
+		})
+		.catch(error => {
 			models.delete(modelKey);
 			throw error;
-		},
-	);
+		});
 	models.set(modelKey, loaded);
 	return loaded;
 }

@@ -28,6 +28,7 @@ const registry: STTControllerDependencies["registry"] = {
 
 const WHISPER_BASE_FILES = [
 	"config.json",
+	"generation_config.json",
 	"preprocessor_config.json",
 	"tokenizer.json",
 	"tokenizer_config.json",

@@ -12,6 +12,7 @@ import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { sha256File } from "../utils/file-hash";
 import { assertModelDownloadsAllowed } from "./consent";
 import { downloadFile } from "./file";
+import { modelFilesPresent } from "./model-files";
 
 /** One file fetched from `repo` at `revision` into the install directory. */
 export interface PinnedHubFile {
@@ -99,9 +100,15 @@ async function fetchVerified(
 	});
 }
 
-/** Whether every file of `files` is installed and verified in `dir` (one small file read). */
+/** Whether every file of `files` was verified when it was installed in `dir`, and is still there. */
 export async function pinnedHubFilesReady(dir: string, files: readonly PinnedHubFile[]): Promise<boolean> {
-	return (await readReadyMarker(dir)) === readyStamp(files);
+	return (
+		(await readReadyMarker(dir)) === readyStamp(files) &&
+		(await modelFilesPresent(
+			dir,
+			files.map(file => file.target),
+		))
+	);
 }
 
 /**
@@ -118,12 +125,11 @@ export async function installPinnedHubFiles(
 	options: InstallPinnedHubFilesOptions = {},
 ): Promise<void> {
 	const { signal, onProgress } = options;
-	const stamp = readyStamp(files);
-	if ((await readReadyMarker(dir)) === stamp) return;
+	if (await pinnedHubFilesReady(dir, files)) return;
 	assertModelDownloadsAllowed(files[0]?.repo ?? dir);
 	await fs.mkdir(dir, { recursive: true });
 	await withFileLock(`${dir}.install`, async () => {
-		if ((await readReadyMarker(dir)) === stamp) return;
+		if (await pinnedHubFilesReady(dir, files)) return;
 		let finished = 0;
 		for (const file of files) {
 			signal?.throwIfAborted();
@@ -134,7 +140,7 @@ export async function installPinnedHubFiles(
 			finished += file.size;
 			report(file.size);
 		}
-		await Bun.write(path.join(dir, READY_MARKER), `${stamp}\n`);
+		await Bun.write(path.join(dir, READY_MARKER), `${readyStamp(files)}\n`);
 		logger.debug("pinned hub files: ready", { dir, files: files.map(file => file.target) });
 	});
 }

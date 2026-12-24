@@ -93,7 +93,13 @@ describe("with a precision chosen only in config.yml", () => {
 
 	it("lists a model as downloaded only when that precision is on disk", async () => {
 		const repo = path.join(getTinyModelsCacheDir(), getTinyLocalModelSpec(model)!.repo);
-		for (const file of ["config.json", "tokenizer.json", "tokenizer_config.json", "onnx/model_q4.onnx"]) {
+		for (const file of [
+			"config.json",
+			"generation_config.json",
+			"tokenizer.json",
+			"tokenizer_config.json",
+			"onnx/model_q4.onnx",
+		]) {
 			await Bun.write(path.join(repo, file), "{}");
 		}
 		const ready = async () => {

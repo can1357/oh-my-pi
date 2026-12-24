@@ -1,0 +1,84 @@
+import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { aiStage } from "../src/cli/git-tui/ai-stage";
+import {
+	holdMissingLocalModels,
+	printMissingLocalModels,
+	reportMissingLocalModel,
+	resetMissingLocalModelsForTests,
+} from "../src/downloads/missing-model";
+import { isolatedCliEnv } from "./helpers/Ucodingagen29";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+
+const cliEntry = path.join(import.meta.dir, "../src/cli.ts");
+const COMMAND = "omp tiny-models download lfm2-1.2b";
+const LOCAL_JUDGE = "modelRoles:\n  judge: local/lfm2-1.2b\nretry:\n  fallbackChains:\n    judge: []\n";
+
+let state: SettingsTestState | undefined;
+let dir = "";
+
+beforeEach(async () => {
+	state = beginSettingsTest();
+	dir = await fs.realpath(TempDir.createSync("omp-cli-model-hint-").path());
+	resetMissingLocalModelsForTests();
+});
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	resetMissingLocalModelsForTests();
+	restoreSettingsTestState(state);
+	await removeWithRetries(dir);
+});
+
+it.each([{ flags: [] }, { flags: ["--json"] }])(
+	"names the download command on stderr when `omp find $flags` lacks its local judge",
+	async ({ flags }) => {
+		const home = path.join(dir, "home");
+		await Bun.write(path.join(home, ".omp/agent/config.yml"), LOCAL_JUDGE);
+		await Bun.write(path.join(dir, "work/login.ts"), "export const loginPage = 1;\n");
+		const proc = Bun.spawn([process.execPath, cliEntry, "find", "login page", ".", "--no-spotlight", ...flags], {
+			cwd: path.join(dir, "work"),
+			env: isolatedCliEnv(home),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stdout, stderr] = await Promise.all([
+			proc.exited,
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+		]);
+		expect(exitCode, stderr).toBe(1);
+		expect(stderr.split(COMMAND)).toHaveLength(2);
+		expect(stdout).not.toContain(COMMAND);
+		if (flags.length > 0) expect(JSON.parse(stdout)).toMatchObject({ coverage: "unavailable" });
+	},
+	60_000,
+);
+
+it("fails AI staging with the download command when its local judge is missing", async () => {
+	setAgentDir(path.join(dir, "agent"));
+	await Bun.write(path.join(dir, "agent/config.yml"), LOCAL_JUDGE);
+	const cwd = path.join(dir, "repo");
+	await Bun.write(path.join(cwd, "login.ts"), "export const loginPage = 1;\n");
+	expect(Bun.spawnSync(["git", "init", "-q", cwd]).exitCode).toBe(0);
+	const staging = aiStage({ cwd, instruction: "the login page", files: [{ path: "login.ts", kind: "untracked" }] });
+	await expect(staging).rejects.toThrow(COMMAND);
+}, 60_000);
+
+it("keeps hints off the screen while a terminal app owns it", () => {
+	const written: string[] = [];
+	spyOn(process.stderr, "write").mockImplementation(chunk => {
+		written.push(String(chunk));
+		return true;
+	});
+	const stop = printMissingLocalModels();
+	const release = holdMissingLocalModels();
+	reportMissingLocalModel({ id: "test", label: "Model", command: COMMAND });
+	expect(written).toEqual([]);
+	release();
+	stop();
+	expect(written).toEqual([expect.stringContaining(COMMAND)]);
+});

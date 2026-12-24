@@ -17,6 +17,7 @@ import {
 	onMissingLocalModel,
 	resetMissingLocalModelsForTests,
 } from "../../src/downloads/missing-model";
+import { installPinnedHubFiles, pinnedHubFilesReady } from "../../src/downloads/pinned-hub-files";
 import * as venv from "../../src/eval/py/venv";
 import { MnemopiEmbedClient } from "../../src/mnemopi/embed-client";
 import { closeTextPrediction, requestTextPrediction } from "../../src/predict/client";
@@ -111,6 +112,32 @@ describe("a local model that is not on disk", () => {
 	});
 });
 
+it("notices when an installed file has gone, and a download fetches only that one", async () => {
+	const root = path.join(dir, "pinned");
+	const file = (target: string) => ({
+		repo: "test/model",
+		revision: "main",
+		source: target,
+		target,
+		size: 2,
+		sha256: new Bun.CryptoHasher("sha256").update("{}").digest("hex"),
+	});
+	const files = [file("config.json"), file("weights.bin")];
+	const serve = async (input: string | URL | Request): Promise<Response> => {
+		requests.push(path.basename(input instanceof Request ? input.url : String(input)));
+		return new Response("{}");
+	};
+	spyOn(globalThis, "fetch").mockImplementation(Object.assign(serve, { preconnect: () => {} }));
+	await allowModelDownloads(() => installPinnedHubFiles(root, files));
+	expect(await pinnedHubFilesReady(root, files)).toBe(true);
+	await fs.rm(path.join(root, "weights.bin"));
+	expect(await pinnedHubFilesReady(root, files)).toBe(false);
+	requests = [];
+	await allowModelDownloads(() => installPinnedHubFiles(root, files));
+	expect(requests).toEqual(["weights.bin"]);
+	expect(await pinnedHubFilesReady(root, files)).toBe(true);
+});
+
 it("keeps word completion alive when the model cache cannot be read", async () => {
 	// A directory where the ready marker belongs: reading it fails with something other than ENOENT.
 	await fs.mkdir(path.join(getSmolLmModelDir(), ".omp-ready"), { recursive: true });
@@ -135,6 +162,7 @@ it("counts a tiny model as downloaded only with all of its files", async () => {
 	const weights = "onnx/model_q4.onnx_data";
 	const files = {
 		"config.json": JSON.stringify({ "transformers.js_config": { use_external_data_format: true } }),
+		"generation_config.json": "{}",
 		"tokenizer.json": "{}",
 		"tokenizer_config.json": "{}",
 		"onnx/model_q4.onnx": "x",
@@ -144,6 +172,9 @@ it("counts a tiny model as downloaded only with all of its files", async () => {
 	expect(await client.isDownloaded(TINY)).toBe(false);
 	await fs.rename(path.join(repo, `${weights}.part`), path.join(repo, weights));
 	expect(await client.isDownloaded(TINY)).toBe(true);
+	// transformers.js loads without this one, but then generation misses the model's stop tokens.
+	await fs.rm(path.join(repo, "generation_config.json"));
+	expect(await client.isDownloaded(TINY)).toBe(false);
 });
 
 it("runs the ONNX files a download fell back to when the MLX runtime could not be installed", async () => {
@@ -151,7 +182,13 @@ it("runs the ONNX files a download fell back to when the MLX runtime could not b
 	spyOn(device, "tinyMlxSupported").mockReturnValue(true);
 	const bootstrap = spyOn(venv, "ensureManagedVenv").mockRejectedValue(new Error("mlx-lm needs `uv` or Python"));
 	const repo = path.join(getTinyModelsCacheDir(), getTinyLocalModelSpec(TINY)!.repo);
-	for (const file of ["config.json", "tokenizer.json", "tokenizer_config.json", "onnx/model_q4.onnx"]) {
+	for (const file of [
+		"config.json",
+		"generation_config.json",
+		"tokenizer.json",
+		"tokenizer_config.json",
+		"onnx/model_q4.onnx",
+	]) {
 		await Bun.write(path.join(repo, file), "{}");
 	}
 	const client = new TinyTitleClient();

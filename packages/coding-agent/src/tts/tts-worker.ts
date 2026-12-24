@@ -2,7 +2,7 @@ import { PhononTts } from "@oh-my-pi/pi-natives";
 import { allowModelDownloads } from "../downloads/consent";
 import { LocalModelMissingError } from "../downloads/missing-model";
 import { errorText, replayCachedReady, sendLog } from "../subprocess/worker-runtime";
-import { ensureTtsCheckpoint } from "./checkpoint";
+import { ensureTtsCheckpoint, ttsCheckpointReady } from "./checkpoint";
 import {
 	getTtsLocalModelSpec,
 	resolveTtsSpeed,
@@ -141,6 +141,9 @@ async function handleQueuedRequest(
 ): Promise<void> {
 	try {
 		if (request.type === "download") {
+			const spec = getTtsLocalModelSpec(request.modelKey);
+			// A download must not be answered by a model in memory whose files have gone.
+			if (spec && !(await ttsCheckpointReady(spec))) models.delete(request.modelKey);
 			await allowModelDownloads(() => loadModel(request.modelKey, transport, request.id));
 			transport.send({ type: "downloaded", id: request.id });
 			return;

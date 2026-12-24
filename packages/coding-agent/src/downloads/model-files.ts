@@ -48,7 +48,11 @@ const DTYPE_SUFFIX: Record<Exclude<TinyModelDtype, "auto">, string> = {
 	q1f16: "_q1f16",
 };
 
-/** Files a transformers.js pipeline loads besides `config.json` and its weights. */
+/**
+ * Files inference needs besides `config.json` and the weights. That includes files transformers.js
+ * loads without when they are missing: `generation_config.json` holds a model's stop tokens and
+ * Whisper's language and task tokens.
+ */
 export interface TransformersModelLayout {
 	files: readonly string[];
 	/** ONNX graphs under `onnx/`, without the precision suffix. */
@@ -57,13 +61,13 @@ export interface TransformersModelLayout {
 
 /** Layout of a decoder-only text generation model. */
 export const TEXT_GENERATION_LAYOUT: TransformersModelLayout = {
-	files: ["tokenizer.json", "tokenizer_config.json"],
+	files: ["generation_config.json", "tokenizer.json", "tokenizer_config.json"],
 	graphs: ["model"],
 };
 
 /** Layout of a Whisper speech recognition model. */
 export const WHISPER_LAYOUT: TransformersModelLayout = {
-	files: ["preprocessor_config.json", "tokenizer.json", "tokenizer_config.json"],
+	files: ["generation_config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json"],
 	graphs: ["encoder_model", "decoder_model_merged"],
 };
 

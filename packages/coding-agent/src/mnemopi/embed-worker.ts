@@ -10,6 +10,7 @@
  */
 
 import { defaultLocalModelInitializer, type StandardEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core";
+import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
 import { getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
 import { claimWorkerStdout, type WorkerStdout } from "../daemon/modules/speech-frames";
 import { startParentWatchdog } from "../subprocess/parent-watchdog";
@@ -67,7 +68,8 @@ async function ensureLoaded(
 		if (!allowDownload) return running;
 		// A load that may not download can still be about to fail on a missing file.
 		const resident = await running.catch(() => undefined);
-		if (resident) return resident;
+		// Nor may a model in memory whose files have gone answer a download.
+		if (resident && (await isFastembedModelCached(model, cacheDir ?? getFastembedCacheDir()))) return resident;
 		if (loaded !== null && loaded !== running) return loaded;
 	}
 	const loading = loadModel(model, cacheDir, allowDownload).catch(error => {

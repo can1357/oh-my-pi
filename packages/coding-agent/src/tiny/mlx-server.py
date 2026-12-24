@@ -153,6 +153,9 @@ def download_repo(emit, request_id, model_key, repo, model_dir):
                 out.write(chunk)
                 loaded += len(chunk)
                 progress(name)
+        # A connection that closes early ends the read without an error.
+        if os.path.getsize(part) != size:
+            raise RuntimeError(f"{name} ({repo}) was not downloaded completely. Run the download again.")
         os.replace(part, target)
         progress(name, force=True)
     with open(os.path.join(model_dir, COMPLETE_MARKER), "w", encoding="utf-8") as fh:
@@ -171,6 +174,9 @@ class Model:
         self.loaded = None
 
     def ensure(self, emit, request_id, download=False):
+        if download and not _is_downloaded(self.model_dir):
+            # A download must not be answered by a model in memory whose files have gone.
+            self.loaded = None
         if self.loaded is None:
             if download:
                 download_repo(emit, request_id, self.model_key, self.repo, self.model_dir)

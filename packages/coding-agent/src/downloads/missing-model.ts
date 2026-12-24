@@ -35,6 +35,15 @@ export class LocalModelMissingError extends Error {
 	}
 }
 
+/** Thrown by an explicit download that ended while a file the model needs is still missing. */
+export class IncompleteModelDownloadError extends Error {
+	override readonly name = "IncompleteModelDownloadError";
+
+	constructor(label: string) {
+		super(`${label} was not downloaded completely: a required file is missing. Run the download again.`);
+	}
+}
+
 type Listener = (message: string) => void;
 
 const CHANNEL = "omp.missing-local-model";
@@ -88,6 +97,24 @@ export function onMissingLocalModel(listener: Listener): () => void {
 		if (listeners.length > 0) return;
 		channel?.close();
 		channel = undefined;
+	};
+}
+
+/** Show missing-model hints on stderr: the default for CLI commands, where stdout is the result. */
+export function printMissingLocalModels(): () => void {
+	return onMissingLocalModel(message => void process.stderr.write(`${message}\n`));
+}
+
+/**
+ * Collect missing-model hints while a terminal app owns the screen. The returned
+ * function stops collecting and passes them on to the listener below.
+ */
+export function holdMissingLocalModels(): () => void {
+	const held: string[] = [];
+	const stop = onMissingLocalModel(message => held.push(message));
+	return () => {
+		stop();
+		for (const message of held) listeners.at(-1)?.(message);
 	};
 }
 
