@@ -57,6 +57,7 @@
 ### Added
 
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
+- `/dose` changes how Muse Glimmer 1.5 on Stencil Cloud behaves by pushing single neurons: pick a preset (`/dose cheese`), scale or mix them (`/dose french*0.5 caps`), or name neurons yourself (`/dose L43N1087+0.2 L46N9231-0.2`). `/dose off` stops.
 
 ### Fixed
 

@@ -248,6 +248,19 @@ provider "stencil" {
 		}
 		reasoning-content-field "reasoning_content"
 		max-tokens-field "max_tokens"
+		// `/dose` presets. Each still finishes its answers at high effort; some
+		// other known neurons (e.g. L33N2852-1) make it think without end.
+		dose-presets {
+			absurd "L33N12626+1"
+			caps "L46N9231-0.2"
+			cheese "L43N1087+1"
+			dog "L43N18301-0.2"
+			french "L41N12411+1"
+			german "L34N9305-1"
+			ghost "L42N11164-0.15"
+			investor "L29N4882-1"
+			zen "L33N12370+1"
+		}
 	}
 
 	models "xai/grok-imagine-image-2.0" "xai/grok-imagine-image" {
