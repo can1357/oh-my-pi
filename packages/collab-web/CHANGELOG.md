@@ -4,7 +4,7 @@
 
 ### Added
 
-- Web guests and session exports now show `generate_sound` calls as a readable card with the request, timed lines and result
+- Web guests and session exports now show `generate_sound` calls as a readable card with the request, timed lines and result ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
 
 ## [19.5.1] - 2026-12-11
 

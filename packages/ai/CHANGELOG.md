@@ -8,7 +8,7 @@
 
 ### Added
 
-- Added `createSoundClient` for generating, extending and re-fetching clips with OpenAI Sound through a ChatGPT login
+- Added `createSoundClient` for generating, extending and re-fetching clips with OpenAI Sound through a ChatGPT login ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
 
 ## [19.8.13] - 2026-12-24
 

@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added a `generate_sound` tool that makes sound effects, ambience, music and speech with OpenAI Sound, using a paid ChatGPT login. It can also extend clips, reopen past ones, and find, preview or save voices; turn it on with `generate_sound.enabled`
+- Added a `generate_sound` tool that makes sound effects, ambience, music and speech with OpenAI Sound, using a paid ChatGPT login. It can also extend clips, reopen past ones, and find, preview or save voices; turn it on with `generate_sound.enabled` ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
 
 ## [19.8.14] - 2026-12-24
 
