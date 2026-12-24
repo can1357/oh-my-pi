@@ -347,6 +347,10 @@ describe("one-shot side request state", () => {
 			const first = await main([question]);
 			const replay = await main([question, first, userMessage("Next")]);
 			expect(replay.inputTransformations).toEqual([removed]);
+			const { inputTransformations: _, ...unfinished } = replay;
+			for (const stopReason of ["aborted", "error"] as const) {
+				await main([question, first, userMessage("Next"), { ...unfinished, stopReason }, userMessage("Again")]);
+			}
 			expect(warnings).toHaveLength(1);
 			await main([question, { ...first, model: "other-model" }, userMessage("Switched model")]);
 			await main([userMessage("Separate history")]);
