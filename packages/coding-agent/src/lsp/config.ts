@@ -48,8 +48,14 @@ interface NestedServers {
 	servers: Record<string, ServerConfig>;
 	/** Every nested server, resolved per project for files outside `cwd`. */
 	candidates: Readonly<Record<string, ServerConfig>>;
+	/** Enabled built-in Python type-checker configs, used to pick one primary server per nested Python root. */
+	pythonCandidates: Readonly<Record<string, ServerConfig>>;
+	/** Servers explicitly configured (and not disabled) in user or session-root LSP config files. */
+	explicitServers: ReadonlySet<string>;
 	/** Files that triggered nested activation inside `cwd`, replayed on config refresh. */
 	activationFiles: Set<string>;
+	/** Per-root Python primary server selections for nested Python projects inside `cwd`. */
+	pythonProjects: Map<string, ProjectServers>;
 	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
 	external: Map<string, ProjectServers>;
 }
@@ -420,6 +426,133 @@ function selectTypescriptServer(servers: Record<string, ServerConfig>, cwd: stri
 	};
 }
 
+// =============================================================================
+// Python Server Selection
+// =============================================================================
+
+/** Built-in primary (non-linter) Python type checkers, in default preference order. */
+const PYTHON_TYPE_CHECKERS = ["ty", "basedpyright", "pyright", "pylsp"] as const;
+type PythonTypeChecker = (typeof PYTHON_TYPE_CHECKERS)[number];
+const PYTHON_TYPE_CHECKER_SET: ReadonlySet<string> = new Set<string>(PYTHON_TYPE_CHECKERS);
+
+/** Root markers belonging to built-in Python type checkers (excludes linter-only ruff.toml). */
+const PYTHON_TYPE_CHECKER_MARKERS = [
+	"pyproject.toml",
+	"ty.toml",
+	"pyrightconfig.json",
+	"setup.py",
+	"setup.cfg",
+	"requirements.txt",
+	"Pipfile",
+];
+
+/** Config filenames a nested project directory may hold to override its LSP server choice. */
+const PROJECT_LSP_CONFIG_FILES = [
+	"lsp.json",
+	".lsp.json",
+	"lsp.yml",
+	".lsp.yml",
+	"lsp.yaml",
+	".lsp.yaml",
+	path.join(".omp", "lsp.json"),
+	path.join(".omp", "lsp.yml"),
+	path.join(".omp", "lsp.yaml"),
+	path.join(".pi", "lsp.json"),
+	path.join(".claude", "lsp.json"),
+];
+
+function readNestedProjectExplicitPythonServers(projectDir: string): {
+	explicit: Set<string>;
+	disabled: Set<string>;
+} {
+	const explicit = new Set<string>();
+	const disabled = new Set<string>();
+	for (const rel of PROJECT_LSP_CONFIG_FILES) {
+		const parsed = readConfigFile(path.join(projectDir, rel), adaptConfig);
+		if (!parsed) continue;
+		for (const [name, override] of Object.entries(parsed.servers)) {
+			if (!PYTHON_TYPE_CHECKER_SET.has(name)) continue;
+			if (override.disabled === true) {
+				explicit.delete(name);
+				disabled.add(name);
+			} else {
+				disabled.delete(name);
+				explicit.add(name);
+			}
+		}
+	}
+	return { explicit, disabled };
+}
+
+/** Detect built-in Python type checkers explicitly configured by project files in `projectDir`. */
+function projectPreferredPythonCheckers(projectDir: string): PythonTypeChecker[] {
+	const detected = new Set<PythonTypeChecker>();
+	if (fs.existsSync(path.join(projectDir, "ty.toml"))) {
+		detected.add("ty");
+	}
+	const pyprojectPath = path.join(projectDir, "pyproject.toml");
+	if (fs.existsSync(pyprojectPath)) {
+		try {
+			const parsed = Bun.TOML.parse(fs.readFileSync(pyprojectPath, "utf-8")) as unknown;
+			const tool = isRecord(parsed) && isRecord(parsed.tool) ? parsed.tool : null;
+			if (tool) {
+				if (isRecord(tool.ty)) detected.add("ty");
+				if (isRecord(tool.basedpyright)) detected.add("basedpyright");
+				if (isRecord(tool.pyright)) detected.add("pyright");
+			}
+		} catch {}
+	}
+	const hasPyrightConfig = fs.existsSync(path.join(projectDir, "pyrightconfig.json"));
+	if (hasPyrightConfig) {
+		detected.add("pyright");
+	}
+
+	const ordered: PythonTypeChecker[] = [];
+	for (const checker of PYTHON_TYPE_CHECKERS) {
+		if (detected.has(checker)) ordered.push(checker);
+	}
+	// pyrightconfig.json / [tool.pyright] are also read natively by basedpyright when pyright is absent.
+	if ((hasPyrightConfig || detected.has("pyright")) && !ordered.includes("basedpyright")) {
+		ordered.push("basedpyright");
+	}
+	return ordered;
+}
+
+/**
+ * Keep at most one built-in primary Python type-checking server per project while leaving
+ * linter-only servers (`ruff`) and custom Python servers intact.
+ *
+ * Precedence:
+ * 1. Explicit user/project LSP config entries (if any resolved built-in checker was explicitly configured,
+ *    keep those explicit checkers and drop unconfigured built-in checkers).
+ * 2. Project-local tool config (`ty.toml` / `[tool.ty]`, `[tool.basedpyright]`,
+ *    `[tool.pyright]` / `pyrightconfig.json`).
+ * 3. Default precedence: `ty` > `basedpyright` > `pyright` > `pylsp`.
+ */
+function selectPythonServer(
+	servers: Record<string, ServerConfig>,
+	projectDir: string,
+	explicitServers: ReadonlySet<string> = new Set(),
+): void {
+	const present = PYTHON_TYPE_CHECKERS.filter(name => servers[name]?.resolvedCommand);
+	if (present.length <= 1) return;
+
+	const explicitPresent = present.filter(name => explicitServers.has(name));
+	if (explicitPresent.length > 0) {
+		const keep = new Set<string>(explicitPresent);
+		for (const name of present) {
+			if (!keep.has(name)) delete servers[name];
+		}
+		return;
+	}
+
+	const preferred = projectPreferredPythonCheckers(projectDir);
+	const chosen = preferred.find(name => servers[name]?.resolvedCommand) ?? present[0];
+	for (const name of present) {
+		if (name !== chosen) delete servers[name];
+	}
+}
+
 function readMarketplaceLspConfig(root: ClaudePluginRoot): NormalizedConfig | null {
 	const catalogPaths = [
 		path.resolve(root.path, "..", "..", "marketplace.json"),
@@ -525,9 +658,17 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	}).reverse();
 
 	let idleTimeoutMs: number = DEFAULT_IDLE_TIMEOUT_MS;
+	const explicitServers = new Set<string>();
 	for (const source of configSources) {
 		const parsed = source.read();
 		if (!parsed) continue;
+		for (const [name, override] of Object.entries(parsed.servers)) {
+			if (override.disabled === true) {
+				explicitServers.delete(name);
+			} else {
+				explicitServers.add(name);
+			}
+		}
 		mergedServers = mergeServers(mergedServers, parsed.servers);
 		if (parsed.idleTimeoutMs !== undefined) {
 			idleTimeoutMs = parsed.idleTimeoutMs;
@@ -537,11 +678,15 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH)
 	const servers: Record<string, ServerConfig> = {};
 	const nested: Record<string, ServerConfig> = {};
+	const pythonCandidates: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
 	const candidates = applyRuntimeDefaults(mergedServers);
 	for (const name in candidates) {
 		const config = candidates[name];
 		if (config.disabled) continue;
+		if (PYTHON_TYPE_CHECKER_SET.has(name)) {
+			pythonCandidates[name] = config;
+		}
 		if (!hasRootMarkers(cwd, config.rootMarkers)) {
 			if (config.rootMarkers.length > 0) nested[name] = config;
 			continue;
@@ -554,11 +699,21 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 		servers[name] = { ...config, resolvedCommand: resolved };
 	}
 	selectTypescriptServer(servers, cwd);
+	selectPythonServer(servers, cwd, explicitServers);
 
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: { cwd, servers: nested, candidates: { ...nested }, activationFiles: new Set(), external: new Map() },
+		nested: {
+			cwd,
+			servers: nested,
+			candidates: { ...nested },
+			pythonCandidates,
+			explicitServers,
+			activationFiles: new Set(),
+			pythonProjects: new Map(),
+			external: new Map(),
+		},
 		unresolved,
 		policy,
 	};
@@ -585,18 +740,65 @@ function nearestRootMarkerDir(filePath: string, markers: string[]): string | nul
 }
 
 /**
+ * Resolve and select the built-in Python type checker(s) for a nested Python root inside `cwd`.
+ * Kept separate from `config.servers` so opening a nested project never leaks its primary Python
+ * server onto files at the workspace root or in sibling roots.
+ */
+function resolveNestedPythonProject(config: LspConfig, pyRoot: string): ProjectServers {
+	const nested = config.nested!;
+	const policy = config.policy ?? DEFAULT_LSP_SOURCE_POLICY;
+	const servers: Record<string, ServerConfig> = {};
+	const unresolved: Record<string, ServerConfig> = {};
+	const considered = new Set<string>();
+	const nestedOverrides = policy.projectConfig
+		? readNestedProjectExplicitPythonServers(pyRoot)
+		: { explicit: new Set<string>(), disabled: new Set<string>() };
+	const effectiveExplicit = new Set<string>(nested.explicitServers);
+	for (const name of nestedOverrides.disabled) effectiveExplicit.delete(name);
+	for (const name of nestedOverrides.explicit) effectiveExplicit.add(name);
+	const localRoots = isInside(pyRoot, nested.cwd) ? [pyRoot, nested.cwd] : [nested.cwd, pyRoot];
+
+	for (const [name, serverConfig] of Object.entries(nested.pythonCandidates)) {
+		if (nestedOverrides.disabled.has(name)) continue;
+		if (!hasRootMarkers(pyRoot, serverConfig.rootMarkers)) continue;
+		considered.add(name);
+		const resolved = resolveCommand(serverConfig.command, nested.cwd, localRootsFor(policy, localRoots));
+		if (resolved) servers[name] = { ...serverConfig, resolvedCommand: resolved };
+		else unresolved[name] = serverConfig;
+	}
+	selectPythonServer(servers, pyRoot, effectiveExplicit);
+	return { servers, unresolved, considered };
+}
+
+function nestedPythonProject(config: LspConfig, pyRoot: string): ProjectServers {
+	const nested = config.nested!;
+	const cached = nested.pythonProjects.get(pyRoot);
+	if (cached) return cached;
+	const project = resolveNestedPythonProject(config, pyRoot);
+	nested.pythonProjects.set(pyRoot, project);
+	return project;
+}
+
+/**
  * Enable the nested servers that claim `filePath`, a file inside the session cwd, and have a
  * root marker above it, resolving their binary from the nearer of that project and the cwd first.
  */
 function activateNestedServers(config: LspConfig, filePath: string): void {
 	const nested = config.nested;
 	if (!nested || !isInside(filePath, nested.cwd)) return;
+	const resolvedCwd = path.resolve(nested.cwd);
 	const activated: Record<string, ServerConfig> = {};
 	let projectDir: string | undefined;
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
 		const markerDir = nearestRootMarkerDir(filePath, serverConfig.rootMarkers);
 		if (!markerDir) continue;
+		// Built-in Python type checkers for a nested subproject are selected per Python root so
+		// opening a nested file never adds a second primary checker to the workspace root.
+		if (PYTHON_TYPE_CHECKER_SET.has(name) && path.resolve(markerDir) !== resolvedCwd) {
+			nested.activationFiles.add(filePath);
+			continue;
+		}
 		delete nested.servers[name];
 		nested.activationFiles.add(filePath);
 		const localRoots = isInside(markerDir, nested.cwd) ? [markerDir, nested.cwd] : [nested.cwd, markerDir];
@@ -615,6 +817,7 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 	if (projectDir === undefined) return;
 	selectTypescriptServer(activated, projectDir);
 	Object.assign(config.servers, activated);
+	selectPythonServer(config.servers, resolvedCwd, nested.explicitServers);
 }
 
 /**
@@ -647,6 +850,7 @@ function resolveProjectServers(nested: NestedServers, markerDir: string): Projec
 		else unresolved[candidate] = serverConfig;
 	}
 	selectTypescriptServer(servers, markerDir);
+	selectPythonServer(servers, markerDir, nested.explicitServers);
 	return { servers, unresolved, considered };
 }
 
@@ -717,15 +921,21 @@ export function refreshConfig(cwd: string, policy: LspSourcePolicy): LspConfig {
 	const nested = config.nested;
 	if (previous && nested) {
 		for (const file of previous.activationFiles) activateNestedServers(config, file);
+		for (const dir of previous.pythonProjects.keys()) {
+			nested.pythonProjects.set(dir, resolveNestedPythonProject(config, dir));
+		}
 		for (const dir of previous.external.keys()) nested.external.set(dir, resolveProjectServers(nested, dir));
 	}
 	return config;
 }
 
-/** Current client configurations, including those lazily resolved for projects outside the session cwd. */
+/** Current client configurations, including those lazily resolved for nested or external projects. */
 export function resolvedServerConfigs(config: LspConfig): ServerConfig[] {
 	const servers = Object.values(config.servers);
 	if (config.nested) {
+		for (const { servers: projectServers } of config.nested.pythonProjects.values()) {
+			for (const name in projectServers) servers.push(projectServers[name]);
+		}
 		for (const { servers: projectServers } of config.nested.external.values()) {
 			for (const name in projectServers) servers.push(projectServers[name]);
 		}
@@ -768,6 +978,22 @@ export function getServersForFile(config: LspConfig, file: string): Array<[strin
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
 		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
 	}
+	const nested = config.nested;
+	if (nested && isInside(filePath, nested.cwd)) {
+		const handlesPython = Object.values(nested.pythonCandidates).some(serverConfig =>
+			serverHandlesFile(serverConfig, filePath),
+		);
+		if (handlesPython) {
+			const pyRoot = nearestRootMarkerDir(filePath, PYTHON_TYPE_CHECKER_MARKERS);
+			if (pyRoot && path.resolve(pyRoot) !== path.resolve(nested.cwd) && isInside(pyRoot, nested.cwd)) {
+				const project = nestedPythonProject(config, pyRoot);
+				for (const checker of PYTHON_TYPE_CHECKERS) matches.delete(checker);
+				for (const [name, serverConfig] of Object.entries(project.servers)) {
+					if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
+				}
+			}
+		}
+	}
 	// A file outside the cwd is served by its own project's servers, never another project's.
 	for (const [name, , project] of externalProjects(config, filePath)) {
 		const server = project?.servers[name];
@@ -799,7 +1025,18 @@ export function describeMissingServers(config: LspConfig, file: string): string 
 		`${name}: no ${serverConfig.rootMarkers.join(", ")} in the file's directory or its parents`;
 	const nested = config.nested;
 	if (nested && isInside(filePath, nested.cwd)) {
+		const pyRoot = nearestRootMarkerDir(filePath, PYTHON_TYPE_CHECKER_MARKERS);
+		const nestedPy =
+			pyRoot && path.resolve(pyRoot) !== path.resolve(nested.cwd) && isInside(pyRoot, nested.cwd)
+				? nested.pythonProjects.get(pyRoot)
+				: undefined;
+		for (const [name, serverConfig] of Object.entries(nestedPy?.unresolved ?? {})) {
+			if (serverHandlesFile(serverConfig, filePath)) {
+				reasons.push(`${name}: \`${serverConfig.command}\` not found on PATH`);
+			}
+		}
 		for (const name in nested.servers) {
+			if (nestedPy?.considered.has(name)) continue;
 			const serverConfig = nested.servers[name];
 			if (serverHandlesFile(serverConfig, filePath)) reasons.push(missingMarker(name, serverConfig));
 		}
