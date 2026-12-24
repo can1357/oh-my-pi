@@ -641,7 +641,6 @@ function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 	const editedPaths: string[] = [];
 	let cardable = 0;
 	let bytes = 0;
-	let omitted = 0;
 	let budgetFull = false;
 	let hasDiff = false;
 	let oversizedFirst: EditToolPerFileResult | undefined;
@@ -659,7 +658,6 @@ function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 			entry.diff.length <= MAX_CHANGE_TEXT_BYTES - bytes - separator ? Buffer.byteLength(entry.diff) : -1;
 		if (files.length >= MAX_CHANGE_CARDS || diffBytes < 0 || bytes + separator + diffBytes > MAX_CHANGE_TEXT_BYTES) {
 			budgetFull = true;
-			omitted += entry.move ? 2 : 1;
 			oversizedFirst ??= entry;
 			continue;
 		}
@@ -677,13 +675,16 @@ function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 }
 
 /**
- * How many omitted cards one Codex patch change counts as, without building its preview:
- * the same kinds {@link codexPatchFile} cards, a move counting as its two files.
+ * The files one Codex patch change edits, without building its preview: the same kinds
+ * {@link codexPatchFile} cards, a move naming its source and destination.
  */
-function codexPatchOmitted(raw: unknown): number {
+function codexPatchPaths(file: string, raw: unknown): string[] {
 	const change = codexFileChange(raw);
-	if (change?.kind === "update") return stringField(change.body, "move_path") ? 2 : 1;
-	return change?.kind === "add" || change?.kind === "delete" ? 1 : 0;
+	if (change?.kind === "update") {
+		const move = stringField(change.body, "move_path");
+		return move ? [file, move] : [file];
+	}
+	return change?.kind === "add" || change?.kind === "delete" ? [file] : [];
 }
 
 function codexPatchCall(input: string | undefined): NativeCall | undefined {
@@ -697,10 +698,9 @@ function codexPatchCall(input: string | undefined): NativeCall | undefined {
 			const failed = ended?.exitCode !== undefined && ended.exitCode !== 0;
 			const details = failed || result.isError ? undefined : codexPatchDetails(result.extra);
 			if (!ended && !details) return undefined;
-			const editedPaths = files.flatMap(file => (file.sourcePath ? [file.sourcePath, file.path] : [file.path]));
 			return {
 				...(ended ? { content: [{ type: "text", text: ended.output }], isError: result.isError || failed } : {}),
-				...(details ? { details: { ...details, editedPaths } } : {}),
+				...(details ? { details } : {}),
 			};
 		},
 	};
@@ -827,7 +827,7 @@ function codexScriptActivity(items: unknown): {
 				if (!isRecord(item.changes)) break;
 				for (const filePath in item.changes) {
 					if (budgetFull) {
-						omittedChanges += codexPatchOmitted(item.changes[filePath]);
+						omittedChanges += codexPatchPaths(filePath, item.changes[filePath]).length;
 						continue;
 					}
 					const file = codexPatchFile(filePath, item.changes[filePath]);

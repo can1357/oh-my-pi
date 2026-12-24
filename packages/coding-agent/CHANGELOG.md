@@ -2,15 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming sessions with large saved Bash or eval diffs now shows a bounded set of previews and a count of the remaining files instead of freezing the TUI, and a cut-short imported Codex patch now says so on its card ([#23061](https://github.com/can1357/oh-my-pi/issues/23061)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
-
-### Fixed
-
-- Resuming sessions with large saved Bash or eval diffs now shows a bounded set of previews and a count of the remaining files instead of freezing the TUI, and a cut-short imported Codex patch now says so on its card ([#23061](https://github.com/can1357/oh-my-pi/issues/23061)).
 
 ## [19.8.13] - 2026-12-24
 
@@ -153,7 +153,6 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Resuming sessions with large saved Bash or eval diffs now shows a bounded set of previews and a count of the remaining files instead of freezing the TUI ([#23061](https://github.com/can1357/oh-my-pi/issues/23061)).
 
 ## [19.8.10] - 2026-12-22
 
