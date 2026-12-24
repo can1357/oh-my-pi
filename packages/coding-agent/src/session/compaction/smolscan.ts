@@ -29,6 +29,7 @@ import {
 	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
+import { truncate } from "@oh-my-pi/pi-utils/format";
 import smolscanMarkPrompt from "../../prompts/session/smolscan-mark.md" with { type: "text" };
 import { getEditInputPaths } from "../../tools/details/edit";
 
@@ -133,10 +134,6 @@ interface SmolscanCell {
 
 function collapseWs(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
-}
-
-function clip(text: string, max: number): string {
-	return text.length <= max ? text : `${text.slice(0, max)}…`;
 }
 
 /** Keep the head and tail of `text` within `cap` characters, marking the elided middle. */
@@ -396,7 +393,7 @@ function mineAnchors(records: readonly SmolscanRecord[]): CellAnchors {
 			if (touched.read) read.add(touched.read);
 			for (const p of touched.modified) modified.add(p);
 			if (tool === "bash" && typeof args.command === "string" && commands.length < 6) {
-				commands.push(clip(collapseWs(args.command), 140));
+				commands.push(truncate(collapseWs(args.command), 140));
 			}
 			const argText = JSON.stringify(args);
 			addPaths(argText);
@@ -406,7 +403,7 @@ function mineAnchors(records: readonly SmolscanRecord[]): CellAnchors {
 			const sample = r.text.length > 24_000 ? `${r.text.slice(0, 14_000)}\n${r.text.slice(-10_000)}` : r.text;
 			if (r.isError && errors.length < 4) {
 				const line = firstLine(sample);
-				if (line) errors.push(`${r.tool ?? "tool"}: ${clip(line, 160)}`);
+				if (line) errors.push(`${r.tool ?? "tool"}: ${truncate(line, 160)}`);
 			}
 			addPaths(sample);
 			addMetrics(sample);
@@ -489,12 +486,15 @@ function buildLedger(compacted: readonly SmolscanTurn[], files: { read: string[]
 				let outcome = "";
 				if (next?.kind === "result" && next.text) {
 					const lines = next.text.split("\n");
-					outcome = clip(collapseWs(lines.findLast(line => OUTCOME_LINE_RE.test(line)) ?? lines[0] ?? ""), 140);
+					outcome = truncate(
+						collapseWs(lines.findLast(line => OUTCOME_LINE_RE.test(line)) ?? lines[0] ?? ""),
+						140,
+					);
 				}
-				checks.push(`Turn #${t.turn}: \`${clip(command, 110)}\`${outcome ? ` → ${outcome}` : ""}`);
+				checks.push(`Turn #${t.turn}: \`${truncate(command, 110)}\`${outcome ? ` → ${outcome}` : ""}`);
 			} else if (r.kind === "result" && r.isError) {
 				const line = firstLine(r.text);
-				if (line) errors.push(`Turn #${t.turn} (${r.tool ?? "tool"}): ${clip(line, 150)}`);
+				if (line) errors.push(`Turn #${t.turn} (${r.tool ?? "tool"}): ${truncate(line, 150)}`);
 			}
 		}
 	}
@@ -529,9 +529,9 @@ function formatCall(r: SmolscanRecord, maxChars = 320): string {
 		const value = args[key];
 		if (value === undefined || value === null) continue;
 		const text = collapseWs(typeof value === "string" ? value : JSON.stringify(value));
-		parts.push(`${key}=${JSON.stringify(clip(text, 180))}`);
+		parts.push(`${key}=${JSON.stringify(truncate(text, 180))}`);
 	}
-	return `[CALL ${r.tool ?? "tool"}(${clip(parts.length > 0 ? parts.join(", ") : JSON.stringify(args), maxChars)})]`;
+	return `[CALL ${r.tool ?? "tool"}(${truncate(parts.length > 0 ? parts.join(", ") : JSON.stringify(args), maxChars)})]`;
 }
 
 /** Render one cell for the `@smol` prompt: open content (capped) or deterministic anchors. */

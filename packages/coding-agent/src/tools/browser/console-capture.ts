@@ -1,5 +1,6 @@
 import { isLocalOrMetadataHost } from "@oh-my-pi/pi-ai/utils/proxy";
 import { toError } from "@oh-my-pi/pi-utils";
+import { truncate } from "@oh-my-pi/pi-utils/format";
 import type { Protocol } from "devtools-protocol";
 import type { CDPSession, ConsoleMessage, HTTPRequest, Page } from "puppeteer-core";
 
@@ -106,10 +107,6 @@ const MAX_ARG_CHARS = 8_192;
 const MAX_TEXT_CHARS = 16_384;
 const MAX_STACK_CHARS = 32_768;
 
-function boundedText(value: string, limit: number): string {
-	return value.length <= limit ? value : `${value.slice(0, limit)}…`;
-}
-
 /**
  * Render one console argument as text without throwing.
  *
@@ -173,9 +170,9 @@ function errorLocation(error: Error): string | undefined {
 
 function boundedArgument(value: unknown): unknown {
 	const json = JSON.stringify(value);
-	if (json === undefined) return boundedText(String(value), MAX_ARG_CHARS);
+	if (json === undefined) return truncate(String(value), MAX_ARG_CHARS);
 	if (json.length <= MAX_ARG_CHARS) return value;
-	return `${json.slice(0, MAX_ARG_CHARS)}…`;
+	return truncate(json, MAX_ARG_CHARS);
 }
 
 async function serializeArgument(message: ConsoleMessage, index: number): Promise<unknown> {
@@ -187,7 +184,7 @@ async function serializeArgument(message: ConsoleMessage, index: number): Promis
 	try {
 		return boundedArgument(await handle.jsonValue());
 	} catch {
-		return boundedText(handle.toString(), MAX_ARG_CHARS);
+		return truncate(handle.toString(), MAX_ARG_CHARS);
 	}
 }
 
@@ -207,7 +204,7 @@ async function serializeRemoteObject(session: CDPSession, object: Protocol.Runti
 			// Fall through to the DevTools description when the object cannot be serialized.
 		}
 	}
-	return boundedText(object.description ?? object.className ?? object.type, MAX_ARG_CHARS);
+	return truncate(object.description ?? object.className ?? object.type, MAX_ARG_CHARS);
 }
 
 /**
@@ -316,7 +313,7 @@ export class PageConsoleCapture {
 					ts,
 					type: "console",
 					level: consoleLevel(message),
-					text: boundedText(message.text(), MAX_TEXT_CHARS),
+					text: truncate(message.text(), MAX_TEXT_CHARS),
 					location: consoleLocation(message),
 					args,
 				});
@@ -330,9 +327,9 @@ export class PageConsoleCapture {
 				ts: Date.now(),
 				type: "pageerror",
 				level: "error",
-				text: boundedText(normalized.message || String(error), MAX_TEXT_CHARS),
+				text: truncate(normalized.message || String(error), MAX_TEXT_CHARS),
 				location: errorLocation(normalized),
-				stack: normalized.stack ? boundedText(normalized.stack, MAX_STACK_CHARS) : undefined,
+				stack: normalized.stack ? truncate(normalized.stack, MAX_STACK_CHARS) : undefined,
 			});
 		};
 		this.#requestFailedHandler = request => {
@@ -344,7 +341,7 @@ export class PageConsoleCapture {
 				ts: Date.now(),
 				type: "requestfailed",
 				level: "error",
-				text: boundedText(`${request.method()} ${url}: ${failure}`, MAX_TEXT_CHARS),
+				text: truncate(`${request.method()} ${url}: ${failure}`, MAX_TEXT_CHARS),
 				location: url,
 			});
 		};
@@ -467,7 +464,7 @@ export class PageConsoleCapture {
 			ts: Date.now(),
 			type: "requestfailed",
 			level: "error",
-			text: boundedText(`${request.method} ${request.url}: ${event.errorText}`, MAX_TEXT_CHARS),
+			text: truncate(`${request.method} ${request.url}: ${event.errorText}`, MAX_TEXT_CHARS),
 			location: request.url,
 		});
 	};
@@ -578,7 +575,7 @@ export class PageConsoleCapture {
 				ts: event.timestamp,
 				type: "console",
 				level: protocolConsoleLevel(event.type),
-				text: boundedText(text, MAX_TEXT_CHARS),
+				text: truncate(text, MAX_TEXT_CHARS),
 				location: protocolLocation(event.stackTrace) ?? fallbackUrl,
 				args,
 			});
@@ -603,7 +600,7 @@ export class PageConsoleCapture {
 					ts: event.timestamp,
 					type: "pageerror",
 					level: "error",
-					text: boundedText(text, MAX_TEXT_CHARS),
+					text: truncate(text, MAX_TEXT_CHARS),
 					location,
 				});
 			});
@@ -617,9 +614,9 @@ export class PageConsoleCapture {
 			ts: event.timestamp,
 			type: "pageerror",
 			level: "error",
-			text: boundedText(text, MAX_TEXT_CHARS),
+			text: truncate(text, MAX_TEXT_CHARS),
 			location,
-			stack: stack ? boundedText(stack, MAX_STACK_CHARS) : undefined,
+			stack: stack ? truncate(stack, MAX_STACK_CHARS) : undefined,
 		});
 	}
 
@@ -677,7 +674,11 @@ export const CMUX_CONSOLE_CAPTURE_SCRIPT = String.raw`(() => {
 	const safe = value => {
 		try {
 			const json = JSON.stringify(value);
-			return json && json.length > 8192 ? json.slice(0, 8192) + "…" : value;
+			if (!json || json.length <= 8192) return value;
+			let cut = 8191;
+			const last = json.charCodeAt(cut - 1);
+			if (last >= 0xd800 && last <= 0xdbff) cut--;
+			return json.slice(0, cut) + "…";
 		} catch { return text(value); }
 	};
 	const reasonText = value => {
