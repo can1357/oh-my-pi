@@ -7,6 +7,7 @@ import * as speech from "@oh-my-pi/pi-ai/speech";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import * as downloader from "@oh-my-pi/pi-coding-agent/tts/downloader";
 import { AudioChunkChannel, ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 import { resolveVocalizerSpeechChain, Vocalizer, type VocalizerPlayer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import { encodeWav } from "@oh-my-pi/pi-coding-agent/tts/wav";
@@ -49,11 +50,11 @@ function gatewayRegistry(settings: Settings): ModelRegistry {
 	return new ModelRegistry(authStorage, modelsPath, { settings });
 }
 
-function cloudSettings(fallbacks: string[] = []): Settings {
+function cloudSettings(fallbacks: string[] = [], primary = "gw/eleven"): Settings {
 	return Settings.isolated({
 		"speech.enabled": true,
 		"speech.cloud": true,
-		modelRoles: { speech: "gw/eleven" },
+		modelRoles: { speech: primary },
 		"retry.fallbackChains": { speech: fallbacks },
 	});
 }
@@ -164,13 +165,42 @@ describe("cloud speech vocalizer", () => {
 		expect(recording.written[1]![1]).toBeCloseTo(1, 3);
 	});
 
-	test("speaks through the configured cloud fallback when the local model cannot speak", async () => {
-		const settings = Settings.isolated({
-			"speech.enabled": true,
-			"speech.cloud": true,
-			modelRoles: { speech: "local/phonon-31m" },
-			"retry.fallbackChains": { speech: ["gw/eleven"] },
+	test("streams through a downloaded local model despite a configured cloud fallback", async () => {
+		const settings = cloudSettings(["gw/eleven"], "local/phonon-31m");
+		spyOn(downloader, "isTtsModelCached").mockResolvedValue(true);
+		const perSegment = spyOn(ttsClient, "synthesize").mockResolvedValue(null);
+		// One stream receives every segment, so the worker can join short sentences.
+		const streams: string[][] = [];
+		spyOn(ttsClient, "synthesizeStream").mockImplementation(() => {
+			const channel = new AudioChunkChannel();
+			const segments: string[] = [];
+			streams.push(segments);
+			return {
+				push: text => void segments.push(text),
+				end: () => {
+					channel.push({ index: 0, text: segments.join(" "), pcm: new Float32Array(3), sampleRate: 24_000 });
+					channel.close();
+				},
+				chunks: channel.iterator(),
+			};
 		});
+		const sent: string[] = [];
+		const { vocalizer, recording } = cloudVocalizer(settings, async (_model, request) => {
+			sent.push(request.text);
+			return wavResult([0.25], 24_000);
+		});
+
+		await speakEach(vocalizer, "Hello there. How are you?");
+
+		expect(streams).toEqual([["Hello there.", "How are you?"]]);
+		expect(recording.written.map(pcm => pcm.length)).toEqual([3]);
+		expect(perSegment).not.toHaveBeenCalled();
+		expect(sent).toEqual([]);
+	});
+
+	test("speaks through the configured cloud fallback when the local model is not downloaded", async () => {
+		const settings = cloudSettings(["gw/eleven"], "local/phonon-31m");
+		spyOn(downloader, "isTtsModelCached").mockResolvedValue(false);
 		stubLocalStream();
 		// What the client answers for a model that is not downloaded.
 		spyOn(ttsClient, "synthesize").mockResolvedValue(null);

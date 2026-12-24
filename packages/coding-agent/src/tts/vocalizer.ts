@@ -21,8 +21,9 @@
  * In both modes the synthesis session (worker, player) opens lazily on the
  * first speakable segment, and an idle timer speaks buffered text when
  * generation stalls (tool call, thinking block). The session is local Phonon
- * streaming unless `speech.cloud` is on and the speech role chain starts with
- * an explicitly configured cloud model, which then synthesizes each segment as WAV
+ * streaming unless `speech.cloud` is on and the speech role chain has an
+ * explicitly configured cloud model that comes first or follows a local model
+ * that is not downloaded; each segment is then synthesized on its own
  * ({@link createCloudSpeechStream}). One
  * {@link StreamingAudioPlayer} per utterance plays chunks back gaplessly;
  * utterance playback is chained so sequential utterances never overlap.
@@ -49,6 +50,7 @@ import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { createCloudSpeechStream } from "./cloud-stream";
+import { isTtsModelCached } from "./downloader";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS } from "./models";
 import { SpeakableStream } from "./speakable";
 import { BlockAccumulator, type SpeechEnhancer } from "./speech-enhancer";
@@ -110,6 +112,17 @@ export function resolveVocalizerSpeechChain(source: VocalizerModelSource): Model
 					(explicit && allowCloud && isSpeechApi(model.api) && speechModelSupportsFormat(model, "wav"))),
 		)
 		.map(candidate => candidate.model);
+}
+
+/** A stream usable before `opening` settles: input queues in order. `opening` must not reject. */
+function deferredStream(opening: Promise<TtsStreamHandle>): TtsStreamHandle {
+	return {
+		push: text => void opening.then(stream => stream.push(text)),
+		end: () => void opening.then(stream => stream.end()),
+		chunks: (async function* () {
+			yield* (await opening).chunks;
+		})(),
+	};
 }
 
 export interface VocalizerPlayer {
@@ -445,20 +458,37 @@ export class Vocalizer {
 				)
 			: [];
 		const first = chain[0];
-		// A chain with a cloud model synthesizes per segment, so a model that cannot speak (a local one
-		// that is not downloaded, too) gives way to the next; a local-only chain streams through the worker.
-		const handle =
-			source && chain.some(model => model.api !== "local-inference")
-				? createCloudSpeechStream({
-						chain,
-						resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
-						localVoice: voice,
-						localSpeed: speed,
-						onPermanentFailure: model =>
-							this.#cloudCooldowns.set(`${model.provider}/${model.id}`, Date.now() + CLOUD_FAILURE_COOLDOWN_MS),
-						signal: abort.signal,
-					})
-				: ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
+		const openLocal = (): TtsStreamHandle =>
+			ttsClient.synthesizeStream(first?.id ?? TTS_LOCAL_MODELS[0].key, { voice, speed, signal: abort.signal });
+		let handle: TtsStreamHandle;
+		if (source && chain.some(model => model.api !== "local-inference")) {
+			const openPerSegment = (): TtsStreamHandle =>
+				createCloudSpeechStream({
+					chain,
+					resolveApiKey: model => source.registry.resolver(model, source.getSessionId?.()),
+					localVoice: voice,
+					localSpeed: speed,
+					onPermanentFailure: model =>
+						this.#cloudCooldowns.set(`${model.provider}/${model.id}`, Date.now() + CLOUD_FAILURE_COOLDOWN_MS),
+					signal: abort.signal,
+				});
+			// The worker joins short sentences, which per-segment synthesis cannot, so a local model that
+			// comes first keeps its stream; only one that is not downloaded gives way to the next model.
+			handle =
+				first?.api === "local-inference"
+					? deferredStream(
+							isTtsModelCached(first.id).then(
+								installed => (installed ? openLocal() : openPerSegment()),
+								(error: unknown) => {
+									logger.debug("vocalizer: could not read the local speech model", { error: String(error) });
+									return openPerSegment();
+								},
+							),
+						)
+					: openPerSegment();
+		} else {
+			handle = openLocal();
+		}
 		const player = this.#createPlayer();
 		player.setGain(this.#ducked ? DUCK_GAIN : 1);
 		this.#liveAborts.add(abort);
