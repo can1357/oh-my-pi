@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LiteLLM video jobs now return their status and provider error messages instead of failing to decode the response ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

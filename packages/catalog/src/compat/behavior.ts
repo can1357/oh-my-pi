@@ -2,12 +2,13 @@
  * Typed accessors over the compiled runtime-behavior vocabulary
  * (`rules/runtime/behavior.kdl`): provider/model heuristics that run before
  * or outside exact bundled-model lookup — responses routing, API routing,
- * quota tiers, plan requirements, model limits, roster and discovery-mode
- * exclusions, hosted defaults, pricing peers, and per-role default models.
+ * quota tiers, plan requirements, model limits, roster exclusions, discovery
+ * modes, hosted defaults, pricing peers, and per-role default models.
  */
+import type { Api } from "../types";
 import { globMatch } from "./cascade";
 import rules from "./rules.json";
-import type { CompiledMatchList } from "./types";
+import type { CompiledDiscoveryModes, CompiledMatchList } from "./types";
 
 const behavior = rules.behavior;
 
@@ -146,9 +147,11 @@ export function isExcludedModel(provider: string, model: string): boolean {
 	return behavior.excludeModels.some(rule => rule.provider === provider && matchesList(rule.match, lower, lower));
 }
 
-/** Whether an exact upstream discovery mode is excluded from a provider's coding-model roster. */
-export function isExcludedDiscoveryMode(provider: string, mode: string): boolean {
-	return behavior.excludeDiscoveryModes.some(rule => rule.provider === provider && rule.modes.includes(mode));
+/** Runner API for an exact upstream mode, `null` to exclude it, or `undefined` for normal discovery. */
+export function discoveryModeApi(provider: string, mode: unknown): Api | null | undefined {
+	if (typeof mode !== "string") return undefined;
+	const rule: CompiledDiscoveryModes | undefined = behavior.discoveryModes.find(entry => entry.provider === provider);
+	return rule && Object.hasOwn(rule.modes, mode) ? rule.modes[mode] : undefined;
 }
 
 /**

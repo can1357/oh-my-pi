@@ -68,7 +68,7 @@ function collectReferencedProviders(): Map<string, string> {
 		behavior.hostedDefaults,
 		behavior.apiRoutes,
 		behavior.modelLimits,
-		behavior.excludeDiscoveryModes,
+		behavior.discoveryModes,
 		behavior.excludeModels,
 		behavior.planRequirements,
 		behavior.retryResetTimezones,
