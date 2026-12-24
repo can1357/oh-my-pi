@@ -8,7 +8,8 @@ import { Database } from "bun:sqlite";
  * of title models — the on-device ONNX models (LFM2.5 230M/350M, Falcon H1 90M) via
  * the tiny-title worker, plus a remote Ollama model (Llama 3.2 3B by default).
  * Each model lane runs concurrently; within a lane requests are sequential
- * because the local worker serializes generation on one pipeline.
+ * because the local worker serializes generation on one pipeline. Local models
+ * must be downloaded first (`omp tiny-models download <model>`).
  *
  * Results (per-sample titles + latency, plus per-model summaries) are written
  * to a timestamped JSON file so runs can be compared later.
@@ -25,7 +26,8 @@ import * as path from "node:path";
 import { prompt } from "@oh-my-pi/pi-utils";
 import titleSystemPrompt from "../src/prompts/system/title-system.md" with { type: "text" };
 import { preprocessTinyMessage } from "../src/tiny/message-preproc";
-import { isTinyTitleLocalModelKey } from "../src/tiny/models";
+import { missingLocalModelMessage } from "../src/downloads/missing-model";
+import { getTinyLocalModelSpec, isTinyTitleLocalModelKey, missingTinyModel } from "../src/tiny/models";
 import { normalizeGeneratedTitle } from "../src/tiny/text";
 import { shutdownTinyTitleClient, tinyTitleClient } from "../src/tiny/title-client";
 
@@ -238,6 +240,17 @@ function parseArgs(argv: string[]): BenchConfig {
 	};
 }
 
+/** Fail when a local model is not on disk: every title of its lane would be empty. */
+async function requireDownloaded(models: readonly string[]): Promise<void> {
+	const missing: string[] = [];
+	for (const model of models) {
+		const spec = getTinyLocalModelSpec(model);
+		if (!spec || !isTinyTitleLocalModelKey(model)) throw new Error(`Unknown local title model: ${model}`);
+		if (await tinyTitleClient.needsDownload(model)) missing.push(missingLocalModelMessage(missingTinyModel(spec)));
+	}
+	if (missing.length > 0) throw new Error(missing.join("\n"));
+}
+
 async function main(): Promise<void> {
 	const config = parseArgs(Bun.argv.slice(2));
 	const rng = createRng(config.seed);
@@ -249,8 +262,7 @@ async function main(): Promise<void> {
 		input: preprocessTinyMessage(row.prompt),
 	}));
 
-	const invalidLocal = config.localModels.filter(model => !isTinyTitleLocalModelKey(model));
-	if (invalidLocal.length > 0) throw new Error(`Unknown local title model(s): ${invalidLocal.join(", ")}`);
+	await requireDownloaded(config.localModels);
 
 	console.info(`Benchmarking ${rows.length} prompts (seed ${config.seed}) from ${config.dbPath}`);
 
