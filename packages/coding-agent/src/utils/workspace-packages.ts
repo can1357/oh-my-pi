@@ -34,7 +34,7 @@ export async function readWorkspacePatterns(root: string, rootManifest?: Workspa
 	const manifest = rootManifest ?? (await readWorkspaceManifest(path.join(root, "package.json")));
 	const patterns = workspacePatternsFromValue(manifest?.workspaces);
 	try {
-		const pnpmWorkspace = Bun.YAML.parse(await Bun.file(path.join(root, "pnpm-workspace.yaml")).text()) as unknown;
+		const pnpmWorkspace: unknown = Bun.YAML.parse(await Bun.file(path.join(root, "pnpm-workspace.yaml")).text());
 		if (isManifest(pnpmWorkspace)) patterns.push(...workspacePatternsFromValue(pnpmWorkspace.packages));
 	} catch {
 		// package.json workspaces are sufficient when no readable pnpm manifest exists.

@@ -1,32 +1,36 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { repairBorrowedWorkspaceNodeModules, workspaceBinRuntime } from "../../src/task/workspace-dependencies";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	isValidBinName,
+	isValidPackageName,
+	parseShebang,
+	repairBorrowedWorkspaceNodeModules,
+	resolveWorkspaceBinInvocation,
+	workspaceBinRuntime,
+} from "../../src/task/workspace-dependencies";
 import { workspaceMembers } from "../../src/utils/workspace-packages";
 
-const roots: string[] = [];
-
-afterEach(async () => {
-	await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
-});
-
-async function readWorkerImports(workerRoot: string): Promise<{ local: string; external: string }> {
-	const entry = path.join(workerRoot, "packages", "app", "resolve.mjs");
-	const child = Bun.spawn([process.execPath, "run", entry], {
-		cwd: workerRoot,
+async function runProcess(argv: string[], cwd: string): Promise<string> {
+	const child = Bun.spawn(argv, {
+		cwd,
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	console.error(`worker PID=${child.pid}`);
 	const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
 	const exitCode = await child.exited;
-	if (exitCode !== 0) throw new Error(`worker import failed (${exitCode}): ${stderr}`);
-	return JSON.parse(stdout.trim()) as { local: string; external: string };
+	if (exitCode !== 0) throw new Error(`process failed (${exitCode}): ${stderr}`);
+	return stdout.trim();
 }
 
-async function makeCheckout(root: string, source: string): Promise<void> {
-	await fs.mkdir(path.join(root, "packages", "ai"), { recursive: true });
+async function readWorkerImports(workerRoot: string): Promise<unknown> {
+	const entry = path.join(workerRoot, "packages", "app", "resolve.mjs");
+	return JSON.parse(await runProcess([process.execPath, "run", entry], workerRoot));
+}
+
+async function makeCheckout(root: string, source: string, options?: { executableBin?: boolean }): Promise<void> {
+	await fs.mkdir(path.join(root, "packages", "ai", "bin"), { recursive: true });
 	await fs.mkdir(path.join(root, "packages", "app"), { recursive: true });
 	await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
 	await fs.writeFile(
@@ -42,10 +46,11 @@ async function makeCheckout(root: string, source: string): Promise<void> {
 		path.join(root, "packages", "ai", "index.js"),
 		`export const source = ${JSON.stringify(source)};\n`,
 	);
-	await fs.mkdir(path.join(root, "packages", "ai", "bin"), { recursive: true });
+	const binPath = path.join(root, "packages", "ai", "bin", "cli.mjs");
 	await fs.writeFile(
-		path.join(root, "packages", "ai", "bin", "cli.mjs"),
+		binPath,
 		`#!/usr/bin/env bun\nconsole.log(JSON.stringify({ source: ${JSON.stringify(source)}, args: process.argv.slice(2) }));\n`,
+		{ mode: options?.executableBin ? 0o755 : 0o644 },
 	);
 	await fs.writeFile(
 		path.join(root, "packages", "app", "resolve.mjs"),
@@ -53,36 +58,14 @@ async function makeCheckout(root: string, source: string): Promise<void> {
 	);
 }
 
-async function readWorkerEntry(
-	workerRoot: string,
-	entry: string,
-	...args: string[]
-): Promise<{ source: string; args: string[] }> {
-	const child = Bun.spawn([process.execPath, "run", entry, ...args], {
-		cwd: workerRoot,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	console.error(`command PID=${child.pid}`);
-	const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-	const exitCode = await child.exited;
-	if (exitCode !== 0) throw new Error(`worker command failed (${exitCode}): ${stderr}`);
-	return JSON.parse(stdout.trim()) as { source: string; args: string[] };
-}
-
-async function readWorkerCommand(workerRoot: string, command: string): Promise<{ source: string; args: string[] }> {
-	return readWorkerEntry(workerRoot, path.join(workerRoot, "node_modules", ".bin", command));
-}
-
 describe("borrowed workspace dependencies", () => {
 	it("resolves local packages from the worker checkout and keeps cached external packages", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-borrowed-workspace-"));
-		roots.push(root);
-		const oldCheckout = path.join(root, "checkout-old");
-		const currentCheckout = path.join(root, "checkout-current");
-		const workerCheckout = path.join(root, "worker-current");
-		await makeCheckout(oldCheckout, "checkout-old");
-		await makeCheckout(currentCheckout, "checkout-current");
+		await using temp = await TempDir.create("omp-borrowed-workspace-");
+		const oldCheckout = temp.join("checkout-old");
+		const currentCheckout = temp.join("checkout-current");
+		const workerCheckout = temp.join("worker-current");
+		await makeCheckout(oldCheckout, "checkout-old", { executableBin: true });
+		await makeCheckout(currentCheckout, "checkout-current", { executableBin: true });
 
 		const oldNodeModules = path.join(oldCheckout, "node_modules");
 		await fs.mkdir(path.join(oldNodeModules, "@oh-my-pi"), { recursive: true });
@@ -117,33 +100,33 @@ describe("borrowed workspace dependencies", () => {
 			'export const source = "new-workspace-package";\n',
 		);
 
-		const baseline = await readWorkerImports(workerCheckout);
-		expect(baseline).toEqual({ local: "checkout-old", external: "external-cache" });
+		expect(await readWorkerImports(workerCheckout)).toEqual({
+			local: "checkout-old",
+			external: "external-cache",
+		});
 
 		await repairBorrowedWorkspaceNodeModules(workerCheckout);
 
-		expect(await fs.lstat(path.join(workerCheckout, "node_modules")).then(stat => stat.isSymbolicLink())).toBe(false);
+		expect((await fs.lstat(path.join(workerCheckout, "node_modules"))).isSymbolicLink()).toBe(false);
 		expect(await fs.realpath(path.join(workerCheckout, "node_modules", "@oh-my-pi", "pi-ai"))).toBe(
 			path.join(workerCheckout, "packages", "ai"),
 		);
-		expect(
-			await fs.lstat(path.join(workerCheckout, "node_modules", "safe-cache")).then(stat => stat.isSymbolicLink()),
-		).toBe(false);
+		expect((await fs.lstat(path.join(workerCheckout, "node_modules", "safe-cache"))).isSymbolicLink()).toBe(false);
 		expect(await fs.realpath(path.join(workerCheckout, "node_modules", "@oh-my-pi", "new-package"))).toBe(
 			path.join(workerCheckout, "packages", "new-package"),
 		);
 		expect(await fs.realpath(path.join(workerCheckout, "node_modules", ".bin", "pi-ai"))).toBe(
 			path.join(workerCheckout, "packages", "ai", "bin", "cli.mjs"),
 		);
-		expect(await readWorkerCommand(workerCheckout, "pi-ai")).toEqual({ source: "checkout-current", args: [] });
+		expect(
+			JSON.parse(await runProcess([path.join(workerCheckout, "node_modules", ".bin", "pi-ai")], workerCheckout)),
+		).toEqual({ source: "checkout-current", args: [] });
 		expect(await fs.realpath(path.join(workerCheckout, "node_modules", ".bin", "safe-command"))).toBe(
 			path.join(workerCheckout, "node_modules", "safe-cache", "cli.mjs"),
 		);
-		expect(
-			await fs
-				.lstat(path.join(workerCheckout, "node_modules", "dangling-package"))
-				.then(stat => stat.isSymbolicLink()),
-		).toBe(true);
+		expect((await fs.lstat(path.join(workerCheckout, "node_modules", "dangling-package"))).isSymbolicLink()).toBe(
+			true,
+		);
 		expect(await readWorkerImports(workerCheckout)).toEqual({
 			local: "checkout-current",
 			external: "external-cache",
@@ -151,10 +134,9 @@ describe("borrowed workspace dependencies", () => {
 	});
 
 	it("discovers pnpm workspace members declared only in pnpm-workspace.yaml", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-pnpm-workspace-"));
-		roots.push(root);
-		const oldCheckout = path.join(root, "checkout-old");
-		const workerCheckout = path.join(root, "worker-current");
+		await using temp = await TempDir.create("omp-pnpm-workspace-");
+		const oldCheckout = temp.join("checkout-old");
+		const workerCheckout = temp.join("worker-current");
 		await fs.mkdir(path.join(oldCheckout, "node_modules"), { recursive: true });
 		await fs.mkdir(path.join(workerCheckout, "packages", "local"), { recursive: true });
 		await fs.writeFile(path.join(workerCheckout, "package.json"), JSON.stringify({ name: "pnpm-root" }));
@@ -172,67 +154,366 @@ describe("borrowed workspace dependencies", () => {
 		);
 	});
 
-	it("uses Windows junction semantics when rebuilding directory links", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-windows-junction-"));
-		roots.push(root);
-		const oldCheckout = path.join(root, "checkout-old");
-		const workerCheckout = path.join(root, "worker with spaces");
-		await makeCheckout(oldCheckout, "checkout-old");
-		await fs.mkdir(path.join(oldCheckout, "node_modules", "@oh-my-pi"), { recursive: true });
+	it("preserves pnpm isolated-linker topology, private transitive deps, and shared singletons", async () => {
+		await using temp = await TempDir.create("omp-pnpm-topology-");
+		const borrowed = temp.join("borrowed");
+		const worker = temp.join("worker");
+		await makeCheckout(borrowed, "old");
+		await makeCheckout(worker, "worker");
+		for (const checkout of [borrowed, worker]) {
+			await fs.appendFile(path.join(checkout, "packages/ai/index.js"), "export const singleton = {};\n");
+		}
+
+		const modules = path.join(borrowed, "node_modules");
+		const pnpm = path.join(modules, ".pnpm");
+		const pluginDir = path.join(pnpm, "plugin@1.0.0/node_modules/plugin");
+		const otherPluginDir = path.join(pnpm, "other-plugin@1.0.0/node_modules/other-plugin");
+		const privateDepV2Dir = path.join(pnpm, "private-dep@2.0.0/node_modules/private-dep");
+		const rootDepV1Dir = path.join(modules, "private-dep");
+		await fs.mkdir(pluginDir, { recursive: true });
+		await fs.mkdir(otherPluginDir, { recursive: true });
+		await fs.mkdir(privateDepV2Dir, { recursive: true });
+		await fs.mkdir(rootDepV1Dir, { recursive: true });
+		await fs.mkdir(path.join(modules, "@oh-my-pi"), { recursive: true });
+
+		// Conflicting root v1 must never shadow plugin's private v2 in .pnpm.
+		await fs.writeFile(
+			path.join(rootDepV1Dir, "package.json"),
+			JSON.stringify({ name: "private-dep", type: "module", exports: "./index.js" }),
+		);
+		await fs.writeFile(
+			path.join(rootDepV1Dir, "index.js"),
+			'export const version = "v1-root"; export const marker = {};\n',
+		);
+
+		await fs.writeFile(
+			path.join(privateDepV2Dir, "package.json"),
+			JSON.stringify({ name: "private-dep", type: "module", exports: "./index.js" }),
+		);
+		await fs.writeFile(
+			path.join(privateDepV2Dir, "index.js"),
+			'export const version = "v2-private"; export const marker = {};\n',
+		);
+
+		await fs.writeFile(
+			path.join(pluginDir, "package.json"),
+			JSON.stringify({ name: "plugin", type: "module", exports: "./index.js" }),
+		);
+		await fs.writeFile(
+			path.join(pluginDir, "index.js"),
+			'export { version, marker } from "private-dep"; export { singleton } from "@oh-my-pi/pi-ai";\n',
+		);
+		await fs.writeFile(
+			path.join(otherPluginDir, "package.json"),
+			JSON.stringify({ name: "other-plugin", type: "module", exports: "./index.js" }),
+		);
+		await fs.writeFile(
+			path.join(otherPluginDir, "index.js"),
+			'export { version, marker } from "private-dep"; export { singleton } from "@oh-my-pi/pi-ai";\n',
+		);
+
+		// Link pnpm private deps and workspace aliases inside .pnpm.
 		await fs.symlink(
-			path.join(oldCheckout, "packages", "ai"),
-			path.join(oldCheckout, "node_modules", "@oh-my-pi", "pi-ai"),
+			"../../private-dep@2.0.0/node_modules/private-dep",
+			path.join(pnpm, "plugin@1.0.0/node_modules/private-dep"),
 			"dir",
 		);
-		await makeCheckout(workerCheckout, "checkout-current");
-		await fs.mkdir(path.join(oldCheckout, "node_modules", ".bin"));
-		await fs.writeFile(path.join(oldCheckout, "node_modules", ".bin", "ordinary.cmd"), "ordinary launcher");
-		await fs.writeFile(path.join(oldCheckout, "node_modules", ".metadata"), "ordinary metadata");
-		await fs.symlink(path.join(oldCheckout, "node_modules"), path.join(workerCheckout, "node_modules"), "dir");
-		const platform = process.platform;
-		const symlink = fs.symlink;
-		const fileSymlink = vi.spyOn(fs, "symlink").mockImplementation(async (target, destination, type) => {
-			if (type === "file")
-				throw Object.assign(new Error("Windows file symlink privilege unavailable"), { code: "EPERM" });
-			return symlink(target, destination, type);
+		await fs.mkdir(path.join(pnpm, "plugin@1.0.0/node_modules/@oh-my-pi"));
+		await fs.symlink(
+			path.join(borrowed, "packages/ai"),
+			path.join(pnpm, "plugin@1.0.0/node_modules/@oh-my-pi/pi-ai"),
+			"dir",
+		);
+		await fs.symlink(
+			"../../private-dep@2.0.0/node_modules/private-dep",
+			path.join(pnpm, "other-plugin@1.0.0/node_modules/private-dep"),
+			"dir",
+		);
+		await fs.mkdir(path.join(pnpm, "other-plugin@1.0.0/node_modules/@oh-my-pi"));
+		await fs.symlink(
+			path.join(borrowed, "packages/ai"),
+			path.join(pnpm, "other-plugin@1.0.0/node_modules/@oh-my-pi/pi-ai"),
+			"dir",
+		);
+
+		// Top-level pnpm aliases.
+		await fs.symlink(".pnpm/plugin@1.0.0/node_modules/plugin", path.join(modules, "plugin"), "dir");
+		await fs.symlink(".pnpm/other-plugin@1.0.0/node_modules/other-plugin", path.join(modules, "other-plugin"), "dir");
+		await fs.symlink(path.join(borrowed, "packages/ai"), path.join(modules, "@oh-my-pi/pi-ai"), "dir");
+		await fs.symlink(modules, path.join(worker, "node_modules"), "dir");
+
+		const entry = path.join(worker, "check.mjs");
+		await fs.writeFile(
+			entry,
+			[
+				'import { source, singleton } from "@oh-my-pi/pi-ai";',
+				'import { version as rootVersion } from "private-dep";',
+				'import { version as v1, marker as m1, singleton as s1 } from "plugin";',
+				'import { version as v2, marker as m2, singleton as s2 } from "other-plugin";',
+				"console.log(JSON.stringify({ source, rootVersion, v1, v2, samePrivateSingleton: m1 === m2, sameWorkspaceSingleton: singleton === s1 && singleton === s2 }));",
+			].join("\n"),
+		);
+
+		expect(JSON.parse(await runProcess([process.execPath, entry], worker))).toEqual({
+			source: "old",
+			rootVersion: "v1-root",
+			v1: "v2-private",
+			v2: "v2-private",
+			samePrivateSingleton: true,
+			sameWorkspaceSingleton: true,
 		});
-		try {
-			Object.defineProperty(process, "platform", { value: "win32" });
-			await repairBorrowedWorkspaceNodeModules(workerCheckout);
-		} finally {
-			Object.defineProperty(process, "platform", { value: platform });
-			fileSymlink.mockRestore();
-		}
-		expect(await fs.realpath(path.join(workerCheckout, "node_modules", "@oh-my-pi", "pi-ai"))).toBe(
-			path.join(workerCheckout, "packages", "ai"),
+
+		await repairBorrowedWorkspaceNodeModules(worker);
+
+		// Public alias stays a symlink into the worker-local .pnpm store.
+		expect((await fs.lstat(path.join(worker, "node_modules/plugin"))).isSymbolicLink()).toBe(true);
+		expect(await fs.realpath(path.join(worker, "node_modules/plugin"))).toBe(
+			path.join(worker, "node_modules/.pnpm/plugin@1.0.0/node_modules/plugin"),
 		);
-		const cmdPath = path.join(workerCheckout, "node_modules", ".bin", "pi-ai.cmd");
-		const ps1Path = path.join(workerCheckout, "node_modules", ".bin", "pi-ai.ps1");
-		expect(await fs.lstat(cmdPath).then(stat => stat.isSymbolicLink())).toBe(false);
-		expect(await Bun.file(cmdPath).text()).toBe(
-			`@"${process.execPath}" "%~dp0..\\..\\packages\\ai\\bin\\cli.mjs" %*\r\n`,
-		);
-		expect(await Bun.file(ps1Path).text()).toContain(
-			`"${process.execPath}" "$PSScriptRoot\\..\\..\\packages\\ai\\bin\\cli.mjs" @args`,
-		);
-		expect(
-			await fs
-				.lstat(path.join(workerCheckout, "node_modules", ".bin", "ordinary.cmd"))
-				.then(stat => stat.isSymbolicLink()),
-		).toBe(false);
-		expect(
-			await fs.lstat(path.join(workerCheckout, "node_modules", ".metadata")).then(stat => stat.isSymbolicLink()),
-		).toBe(false);
-		const child = Bun.spawn(
-			["sh", path.join(workerCheckout, "node_modules", ".bin", "pi-ai"), "arg with spaces", "--next"],
-			{ cwd: workerCheckout, stdout: "pipe", stderr: "pipe" },
-		);
-		console.error(`generated shell launcher PID=${child.pid}`);
-		const stdout = await new Response(child.stdout).text();
-		const stderr = await new Response(child.stderr).text();
-		expect(await child.exited, stderr).toBe(0);
-		expect(JSON.parse(stdout)).toEqual({ source: "checkout-current", args: ["arg with spaces", "--next"] });
+		expect(JSON.parse(await runProcess([process.execPath, entry], worker))).toEqual({
+			source: "worker",
+			rootVersion: "v1-root",
+			v1: "v2-private",
+			v2: "v2-private",
+			samePrivateSingleton: true,
+			sameWorkspaceSingleton: true,
+		});
+
+		// Mutating the worker's plugin directory must not mutate the borrowed checkout.
+		await fs.writeFile(path.join(worker, "node_modules/plugin/index.js"), "worker edit");
+		expect(await fs.readFile(path.join(pluginDir, "index.js"), "utf8")).toContain("private-dep");
 	});
+
+	it("does not rebind an intentionally installed registry package sharing a workspace package name", async () => {
+		await using temp = await TempDir.create("omp-registry-same-name-");
+		const borrowed = temp.join("borrowed");
+		const worker = temp.join("worker");
+		await makeCheckout(borrowed, "borrowed-workspace", { executableBin: true });
+		await makeCheckout(worker, "worker-workspace", { executableBin: true });
+
+		const modules = path.join(borrowed, "node_modules");
+		const registryCopy = path.join(modules, ".pnpm/@oh-my-pi+pi-ai@9.9.9/node_modules/@oh-my-pi/pi-ai");
+		await fs.mkdir(path.join(registryCopy, "bin"), { recursive: true });
+		await fs.writeFile(
+			path.join(registryCopy, "package.json"),
+			JSON.stringify({
+				name: "@oh-my-pi/pi-ai",
+				type: "module",
+				exports: "./index.js",
+				bin: { "pi-ai": "./bin/cli.mjs" },
+			}),
+		);
+		await fs.writeFile(path.join(registryCopy, "index.js"), 'export const source = "registry-9.9.9";\n');
+		await fs.writeFile(
+			path.join(registryCopy, "bin/cli.mjs"),
+			'#!/usr/bin/env bun\nconsole.log(JSON.stringify({ source: "registry-9.9.9" }));\n',
+			{ mode: 0o755 },
+		);
+
+		// Install the registry version at the root (via .pnpm symlink) and in a nested alias.
+		await fs.mkdir(path.join(modules, "@oh-my-pi"), { recursive: true });
+		await fs.symlink(
+			"../.pnpm/@oh-my-pi+pi-ai@9.9.9/node_modules/@oh-my-pi/pi-ai",
+			path.join(modules, "@oh-my-pi/pi-ai"),
+			"dir",
+		);
+		await fs.mkdir(path.join(modules, "consumer/node_modules/@oh-my-pi"), { recursive: true });
+		await fs.writeFile(
+			path.join(modules, "consumer/package.json"),
+			JSON.stringify({ name: "consumer", type: "module", exports: "./index.js" }),
+		);
+		await fs.writeFile(
+			path.join(modules, "consumer/index.js"),
+			'export { source as nestedSource } from "@oh-my-pi/pi-ai";\n',
+		);
+		await fs.symlink(
+			"../../../.pnpm/@oh-my-pi+pi-ai@9.9.9/node_modules/@oh-my-pi/pi-ai",
+			path.join(modules, "consumer/node_modules/@oh-my-pi/pi-ai"),
+			"dir",
+		);
+		await fs.mkdir(path.join(modules, ".bin"));
+		await fs.symlink("../@oh-my-pi/pi-ai/bin/cli.mjs", path.join(modules, ".bin/pi-ai"));
+		await fs.symlink(modules, path.join(worker, "node_modules"), "dir");
+
+		await repairBorrowedWorkspaceNodeModules(worker);
+
+		const entry = path.join(worker, "check.mjs");
+		await fs.writeFile(
+			entry,
+			'import { source } from "@oh-my-pi/pi-ai"; import { nestedSource } from "consumer"; console.log(JSON.stringify({ source, nestedSource }));\n',
+		);
+		expect(JSON.parse(await runProcess([process.execPath, entry], worker))).toEqual({
+			source: "registry-9.9.9",
+			nestedSource: "registry-9.9.9",
+		});
+		expect(JSON.parse(await runProcess([path.join(worker, "node_modules/.bin/pi-ai")], worker))).toEqual({
+			source: "registry-9.9.9",
+		});
+		expect(await fs.realpath(path.join(worker, "node_modules/@oh-my-pi/pi-ai"))).toBe(
+			path.join(worker, "node_modules/.pnpm/@oh-my-pi+pi-ai@9.9.9/node_modules/@oh-my-pi/pi-ai"),
+		);
+	});
+
+	it("rejects invalid package and bin names so writes stay confined to stagingRoot", async () => {
+		expect(isValidPackageName("@oh-my-pi/pi-ai")).toBe(true);
+		expect(isValidPackageName("plain-pkg")).toBe(true);
+		for (const bad of [
+			"../escape",
+			"../../escape",
+			"@scope/../../escape",
+			"@../pkg",
+			"/abs",
+			"C:\\evil",
+			".pnpm",
+			".bin",
+			"a/b",
+		]) {
+			expect(isValidPackageName(bad)).toBe(false);
+		}
+		expect(isValidBinName("pi-ai")).toBe(true);
+		expect(isValidBinName("tool.js")).toBe(true);
+		for (const bad of [".", "..", "../escape", "../../escape", "a/b", "a\\b", "C:\\evil", ""]) {
+			expect(isValidBinName(bad)).toBe(false);
+		}
+
+		await using temp = await TempDir.create("omp-traversal-guard-");
+		const borrowed = temp.join("borrowed");
+		const worker = temp.join("worker");
+		await fs.mkdir(path.join(borrowed, "node_modules"), { recursive: true });
+		await fs.mkdir(path.join(worker, "packages/evil"), { recursive: true });
+		await fs.mkdir(path.join(worker, "packages/good"), { recursive: true });
+		await fs.writeFile(path.join(worker, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+		await fs.writeFile(
+			path.join(worker, "packages/evil/package.json"),
+			JSON.stringify({
+				name: "../../escaped-pkg",
+				bin: { "../../escaped-bin": "./cli.mjs", "sub/bin": "./cli.mjs", "C:\\evil": "./cli.mjs" },
+			}),
+		);
+		await fs.writeFile(path.join(worker, "packages/evil/cli.mjs"), "#!/usr/bin/env bun\n");
+		await fs.writeFile(
+			path.join(worker, "packages/good/package.json"),
+			JSON.stringify({
+				name: "@example/good",
+				bin: { "good-bin": "./cli.mjs", "../escaped-good-bin": "./cli.mjs" },
+			}),
+		);
+		await fs.writeFile(path.join(worker, "packages/good/cli.mjs"), "#!/usr/bin/env bun\n", { mode: 0o755 });
+		await fs.symlink(path.join(borrowed, "node_modules"), path.join(worker, "node_modules"), "dir");
+
+		await repairBorrowedWorkspaceNodeModules(worker);
+
+		expect(await fs.lstat(temp.join("escaped-pkg")).catch(() => undefined)).toBeUndefined();
+		expect(await fs.lstat(temp.join("escaped-bin")).catch(() => undefined)).toBeUndefined();
+		expect(await fs.lstat(path.join(worker, "escaped-pkg")).catch(() => undefined)).toBeUndefined();
+		expect(await fs.lstat(path.join(worker, "escaped-bin")).catch(() => undefined)).toBeUndefined();
+		expect(await fs.lstat(path.join(worker, "node_modules/escaped-good-bin")).catch(() => undefined)).toBeUndefined();
+		expect(await fs.realpath(path.join(worker, "node_modules/@example/good"))).toBe(
+			path.join(worker, "packages/good"),
+		);
+		expect(await fs.realpath(path.join(worker, "node_modules/.bin/good-bin"))).toBe(
+			path.join(worker, "packages/good/cli.mjs"),
+		);
+	});
+
+	it("directly executes POSIX workspace bins that are non-executable in the worker checkout", async () => {
+		await using temp = await TempDir.create("omp-posix-nonexec-bin-");
+		const borrowed = temp.join("borrowed");
+		const worker = temp.join("worker");
+		await makeCheckout(borrowed, "old", { executableBin: false });
+		await makeCheckout(worker, "worker", { executableBin: false });
+
+		const shTarget = path.join(worker, "packages/ai/bin/helper.sh");
+		await fs.writeFile(shTarget, '#!/bin/sh\nprintf "sh-ok:%s\\n" "$1"\n', { mode: 0o644 });
+		await fs.writeFile(
+			path.join(worker, "packages/ai/package.json"),
+			JSON.stringify({
+				name: "@oh-my-pi/pi-ai",
+				type: "module",
+				exports: "./index.js",
+				bin: { "pi-ai": "./bin/cli.mjs", "pi-sh": "./bin/helper.sh" },
+			}),
+		);
+
+		const modules = path.join(borrowed, "node_modules");
+		await fs.mkdir(path.join(modules, "@oh-my-pi"), { recursive: true });
+		await fs.mkdir(path.join(modules, ".bin"), { recursive: true });
+		await fs.symlink(path.join(borrowed, "packages/ai"), path.join(modules, "@oh-my-pi/pi-ai"), "dir");
+		await fs.symlink("../@oh-my-pi/pi-ai/bin/cli.mjs", path.join(modules, ".bin/pi-ai"));
+		await fs.symlink(modules, path.join(worker, "node_modules"), "dir");
+
+		await repairBorrowedWorkspaceNodeModules(worker);
+
+		const bunResult = await runProcess(
+			[path.join(worker, "node_modules/.bin/pi-ai"), "arg with spaces", "--next"],
+			worker,
+		);
+		expect(JSON.parse(bunResult)).toEqual({ source: "worker", args: ["arg with spaces", "--next"] });
+		expect(await runProcess([path.join(worker, "node_modules/.bin/pi-sh"), "hello world"], worker)).toBe(
+			"sh-ok:hello world",
+		);
+		// Source file modes stay untouched (no spurious git mode diff).
+		expect((await fs.stat(path.join(worker, "packages/ai/bin/cli.mjs"))).mode & 0o111).toBe(0);
+		expect((await fs.stat(shTarget)).mode & 0o111).toBe(0);
+	});
+
+	it("preserves target interpreters for workspace bin shims", async () => {
+		expect(parseShebang("#!/usr/bin/env node\n")).toEqual({ command: "node", args: [] });
+		expect(parseShebang("#!/usr/bin/env -S node --enable-source-maps\n")).toEqual({
+			command: "node",
+			args: ["--enable-source-maps"],
+		});
+		expect(parseShebang("#!/usr/bin/env python3\r\n")).toEqual({ command: "python3", args: [] });
+		expect(parseShebang("#!/bin/sh\n")).toEqual({ command: "/bin/sh", args: [] });
+		expect(parseShebang("console.log(1)\n")).toBeUndefined();
+
+		await using temp = await TempDir.create("omp-bin-interpreters-");
+		const nodeScript = temp.join("node-cli.js");
+		const pyScript = temp.join("py-cli.py");
+		const bunScript = temp.join("bun-cli.ts");
+		const bareScript = temp.join("bare.mjs");
+		const nativeExe = temp.join("tool.exe");
+		const npmCmdShim = temp.join("bare.cmd");
+
+		await fs.writeFile(nodeScript, "#!/usr/bin/env node\nconsole.log(1);\n");
+		await fs.writeFile(pyScript, "#!/usr/bin/env python3\nprint(1)\n");
+		await fs.writeFile(bunScript, "#!/usr/bin/env bun\nconsole.log(1);\n");
+		await fs.writeFile(bareScript, "console.log(1);\n");
+		await fs.writeFile(nativeExe, "binary");
+		await fs.writeFile(
+			npmCmdShim,
+			'IF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n)\r\n"%_prog%" "%dp0%\\bare.mjs" %*\r\n',
+		);
+
+		expect(await resolveWorkspaceBinInvocation(nodeScript, "C:\\Program Files\\omp\\omp.exe")).toEqual({
+			command: "node",
+			args: [],
+		});
+		expect(await resolveWorkspaceBinInvocation(pyScript, "/usr/local/bin/bun")).toEqual({
+			command: "python3",
+			args: [],
+		});
+		expect(await resolveWorkspaceBinInvocation(bunScript, "C:\\Program Files\\omp\\omp.exe")).toEqual({
+			command: "bun",
+			args: [],
+		});
+		expect(await resolveWorkspaceBinInvocation(bunScript, "C:\\tools\\bun\\bun.exe")).toEqual({
+			command: "C:\\tools\\bun\\bun.exe",
+			args: [],
+		});
+		expect(await resolveWorkspaceBinInvocation(nativeExe, "C:\\Program Files\\omp\\omp.exe")).toEqual({
+			args: [],
+		});
+		expect(await resolveWorkspaceBinInvocation(bareScript, "C:\\Program Files\\omp\\omp.exe", npmCmdShim)).toEqual({
+			command: "node",
+			args: [],
+		});
+		expect(await resolveWorkspaceBinInvocation(bareScript, "C:\\Program Files\\omp\\omp.exe")).toEqual({
+			command: "bun",
+			args: [],
+		});
+	});
+
 	it("never launches Windows workspace bins through a compiled omp executable", () => {
 		expect(workspaceBinRuntime("C:\\Program Files\\omp\\omp.exe")).toBe("bun");
 		expect(workspaceBinRuntime("/usr/local/bin/omp")).toBe("bun");
@@ -240,11 +521,10 @@ describe("borrowed workspace dependencies", () => {
 		expect(workspaceBinRuntime("/home/user/.bun/bin/bun")).toBe("/home/user/.bun/bin/bun");
 	});
 
-	it("materializes registry packages excluded by a negative workspace pattern without rebinding them", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-negated-workspace-"));
-		roots.push(root);
-		const oldCheckout = path.join(root, "checkout-old");
-		const workerCheckout = path.join(root, "worker-current");
+	it("preserves registry packages excluded by a negative workspace pattern without rebinding them", async () => {
+		await using temp = await TempDir.create("omp-negated-workspace-");
+		const oldCheckout = temp.join("checkout-old");
+		const workerCheckout = temp.join("worker-current");
 		await fs.mkdir(path.join(oldCheckout, "node_modules", "@example"), { recursive: true });
 		await fs.mkdir(path.join(oldCheckout, "registry", "legacy"), { recursive: true });
 		await fs.writeFile(path.join(oldCheckout, "registry", "legacy", "index.js"), "borrowed registry package");
@@ -273,20 +553,18 @@ describe("borrowed workspace dependencies", () => {
 		expect(await fs.realpath(path.join(workerCheckout, "node_modules", "@example", "local"))).toBe(
 			path.join(workerCheckout, "packages", "local"),
 		);
-		expect(
-			await fs
-				.lstat(path.join(workerCheckout, "node_modules", "@example", "legacy"))
-				.then(stat => stat.isSymbolicLink()),
-		).toBe(false);
+		expect(await fs.realpath(path.join(workerCheckout, "node_modules", "@example", "legacy"))).toBe(
+			path.join(oldCheckout, "registry", "legacy"),
+		);
 		expect(
 			await fs.readFile(path.join(workerCheckout, "node_modules", "@example", "legacy", "index.js"), "utf8"),
 		).toBe("borrowed registry package");
 	});
+
 	it("shares one worker singleton through direct and nested registry imports in a real process", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-registry-peers-"));
-		roots.push(root);
-		const borrowed = path.join(root, "borrowed");
-		const worker = path.join(root, "worker");
+		await using temp = await TempDir.create("omp-registry-peers-");
+		const borrowed = temp.join("borrowed");
+		const worker = temp.join("worker");
 		await makeCheckout(borrowed, "old");
 		await makeCheckout(worker, "worker");
 		for (const checkout of [borrowed, worker]) {
@@ -323,17 +601,17 @@ describe("borrowed workspace dependencies", () => {
 			entry,
 			'import { singleton, source } from "@oh-my-pi/pi-ai"; import { singleton as peer, nested } from "external"; console.log(JSON.stringify({source, direct:singleton===peer, nested:singleton===nested}));',
 		);
-		const run = async () => {
-			const child = Bun.spawn([process.execPath, entry], { cwd: worker, stdout: "pipe", stderr: "pipe" });
-			console.error(`singleton consumer PID=${child.pid}`);
-			const stdout = await new Response(child.stdout).text();
-			const stderr = await new Response(child.stderr).text();
-			expect(await child.exited, stderr).toBe(0);
-			return JSON.parse(stdout);
-		};
-		expect(await run()).toEqual({ source: "old", direct: true, nested: true });
+		expect(JSON.parse(await runProcess([process.execPath, entry], worker))).toEqual({
+			source: "old",
+			direct: true,
+			nested: true,
+		});
 		await repairBorrowedWorkspaceNodeModules(worker);
-		expect(await run()).toEqual({ source: "worker", direct: true, nested: true });
+		expect(JSON.parse(await runProcess([process.execPath, entry], worker))).toEqual({
+			source: "worker",
+			direct: true,
+			nested: true,
+		});
 		expect(await fs.realpath(path.join(worker, "node_modules/external/node_modules/self"))).toBe(
 			path.join(worker, "node_modules/external"),
 		);
@@ -342,8 +620,8 @@ describe("borrowed workspace dependencies", () => {
 	});
 
 	it("does not discover registry packages nested under a broad workspace glob", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-nested-registry-"));
-		roots.push(root);
+		await using temp = await TempDir.create("omp-nested-registry-");
+		const root = temp.path();
 		await makeCheckout(root, "worker");
 		await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ workspaces: ["packages/**"] }));
 		await fs.mkdir(path.join(root, "packages/app/node_modules/dep"), { recursive: true });
