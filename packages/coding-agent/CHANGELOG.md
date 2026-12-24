@@ -5,6 +5,8 @@
 ### Fixed
 
 - Shell commands now keep internal URLs intact for omp, including through launchers, without skipping URL resolution when `omp` is just an argument. ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat)).
+## [19.8.14] - 2026-12-24
+
 ### Added
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
