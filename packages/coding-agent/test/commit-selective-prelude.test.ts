@@ -95,7 +95,8 @@ describe("commit draft output in eval", () => {
 				details: remaining,
 			});
 
-			const amend = language === "js" ? "{ amend: true }" : "amend=True";
+			// Without a journal the leftover may be the agent's, so a reword must say it leaves it out.
+			const amend = language === "js" ? "{ amend: true, allowEmpty: true }" : "amend=True, allow_empty=True";
 			expect(await run(`await d.commit("feat: reworded", ${amend})`)).toContain("message only, no changes added");
 		});
 	}

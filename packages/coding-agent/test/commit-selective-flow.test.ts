@@ -1398,6 +1398,17 @@ describe("selective commit flow", () => {
 		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(tree);
 	});
 
+	it("refuses a message-only amend while a draft without a journal leaves changes unattributed", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.txt": "a\n" });
+		await repo.edit({ "a.txt": "a\nmore\n" });
+		const head = await repo.head();
+		await expect(
+			repo.commit(await repo.draft({ journal: null }), { subject: "feat: reworded", amend: true }),
+		).rejects.toThrow("changes await review");
+		expect(await repo.head()).toBe(head);
+	});
+
 	it("still lets Git reject a message-only amend that would leave an empty commit", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "seed.txt": "seed\n" });

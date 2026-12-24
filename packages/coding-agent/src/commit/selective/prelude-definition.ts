@@ -157,7 +157,6 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				return { text: `${message}\n${summary}`, details: { summary } };
 			}
 			case "commit": {
-				const messageOnly = draft.selection().length === 0;
 				const outcome = await commitSelection(
 					draft,
 					{
@@ -182,7 +181,7 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				const lines = [`[${draft.branch ?? "HEAD"} ${outcome.sha.slice(0, 10)}] ${outcome.subject}`];
 				if (outcome.amended) {
 					lines.push(
-						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})${messageOnly ? "; message only, no changes added" : ""}`,
+						`amended ${outcome.amended.slice(0, 10)} (parent ${outcome.parent?.slice(0, 10) ?? "none, root commit"})${outcome.messageOnly ? "; message only, no changes added" : ""}`,
 					);
 				}
 				lines.push(`${outcome.paths.length} path(s): ${outcome.paths.join(", ")}`);

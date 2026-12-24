@@ -52,6 +52,8 @@ export interface CommitOutcome {
 	parent: string | null;
 	/** On amend, the commit that was replaced. */
 	amended?: string;
+	/** On amend, whether only the message changed because nothing was selected. */
+	messageOnly?: boolean;
 	/** Staged content kept in the shared index, or warnings publishing the index. */
 	indexNotes: string[];
 }
@@ -226,5 +228,5 @@ export async function commitSelection(
 		parent === null
 			? (await repo.lsTree(sha, [])).map(entry => entry.path)
 			: await repo.changedFiles({ base: parent, head: sha });
-	return { sha, subject, paths, parent, amended: base ?? undefined, indexNotes };
+	return { sha, subject, paths, parent, amended: base ?? undefined, messageOnly: patches.length === 0, indexNotes };
 }
