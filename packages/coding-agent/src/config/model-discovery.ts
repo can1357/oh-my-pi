@@ -29,6 +29,7 @@ import {
 	OPENROUTER_BASE_URL,
 	perTokenPricingCost,
 	resolveLiteLLMApi,
+	toMediaInputCapabilities,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { ollamaInputModalitiesFromCapabilities, ollamaJudgeSpec } from "@oh-my-pi/pi-catalog/provider-models/ollama";
 import {
@@ -36,7 +37,6 @@ import {
 	withAdvertisedEfforts,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
-	INPUT_MODALITIES,
 	type InputModality,
 	type KindApiKind,
 	type ModelKind,
@@ -498,22 +498,6 @@ function extractLlamaCppModelContextWindows(
 	};
 }
 
-function extractLlamaCppModelInputCapabilities(
-	architecture: Record<string, unknown> | undefined,
-): InputModality[] | undefined {
-	if (!Array.isArray(architecture?.input_modalities)) {
-		return undefined;
-	}
-	const modalities = new Set<string>();
-	for (const modality of architecture.input_modalities) {
-		if (typeof modality === "string") {
-			modalities.add(modality.toLowerCase());
-		}
-	}
-	const input = INPUT_MODALITIES.filter(modality => modalities.has(modality));
-	return input.length > 0 ? input : ["text"];
-}
-
 function parseLlamaCppModelList(payload: unknown): LlamaCppModelListEntry[] {
 	if (!Array.isArray(payload)) {
 		return [];
@@ -528,7 +512,9 @@ function parseLlamaCppModelList(payload: unknown): LlamaCppModelListEntry[] {
 				id: item.id,
 				decision:
 					Array.isArray(architecture?.output_modalities) && architecture.output_modalities.includes("decisions"),
-				input: extractLlamaCppModelInputCapabilities(architecture),
+				input: Array.isArray(architecture?.input_modalities)
+					? toMediaInputCapabilities(architecture.input_modalities)
+					: undefined,
 				...extractLlamaCppModelContextWindows(item),
 				configuredContextWindow: extractLlamaCppConfiguredContextWindow(item),
 			},
@@ -1048,9 +1034,7 @@ function extractOpenAIModelsListInputCapabilities(item: {
 		architecture?.input_modalities,
 		metadata?.input_modalities,
 	]);
-	if (modalities.size === 0) return undefined;
-	const input = INPUT_MODALITIES.filter(modality => modalities.has(modality));
-	return input.length > 0 ? input : ["text"];
+	return modalities.size > 0 ? toMediaInputCapabilities([...modalities]) : undefined;
 }
 
 /**

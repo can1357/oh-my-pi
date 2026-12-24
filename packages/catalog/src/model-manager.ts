@@ -764,20 +764,12 @@ function mergeDynamicModel<TApi extends Api>(
 	// reference's image support, while scoping to `["image"]` preserves
 	// bundled `audio`/`video` that those flags do not report.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
-	const authoritativeModalities =
-		!endpointChanged && Array.isArray(authority.input) ? new Set<InputModality>(authority.input) : undefined;
-	const mergedInput: InputModality[] = [];
-	for (const modality of INPUT_MODALITIES) {
-		const isAuthoritative =
-			endpointChanged || authority.input === true || authoritativeModalities?.has(modality) === true;
-		if (
-			isAuthoritative
-				? dynamicModel.input.includes(modality)
-				: existingModel.input.includes(modality) || dynamicModel.input.includes(modality)
-		) {
-			mergedInput.push(modality);
-		}
-	}
+	const liveInput = endpointChanged || authority.input;
+	const mergedInput = INPUT_MODALITIES.filter(modality => {
+		if (dynamicModel.input.includes(modality)) return true;
+		const live = typeof liveInput === "boolean" ? liveInput : liveInput.includes(modality);
+		return !live && existingModel.input.includes(modality);
+	});
 	// Providers with authoritative reasoning metadata must not regain a
 	// stale bundled dial after explicitly reporting no reasoning. Others
 	// retain the additive fallback for discovery that omits capabilities.

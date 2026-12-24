@@ -143,13 +143,10 @@ function toInputCapabilities(value: unknown): ("text" | "image")[] {
 	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
 }
 
-/** {@link toInputCapabilities} with audio and video, for hosts known to forward them (OpenRouter, Baseten). */
-function toMediaInputCapabilities(value: unknown): InputModality[] {
-	if (!Array.isArray(value)) return ["text"];
-	const present = new Set(
-		value.filter((entry): entry is string => typeof entry === "string").map(s => s.toLowerCase()),
-	);
-	const input = INPUT_MODALITIES.filter(modality => present.has(modality));
+/** {@link toInputCapabilities} with audio and video, for hosts known to forward them. */
+export function toMediaInputCapabilities(value: readonly unknown[]): InputModality[] {
+	const present = value.map(entry => (typeof entry === "string" ? entry.toLowerCase() : undefined));
+	const input = INPUT_MODALITIES.filter(modality => present.includes(modality));
 	return input.length > 0 ? input : ["text"];
 }
 

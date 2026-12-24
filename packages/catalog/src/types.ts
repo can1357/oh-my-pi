@@ -1188,9 +1188,9 @@ export interface ResolvedOpenAISharedCompat {
 	toolSchemaFlavor?: OpenAICompat["toolSchemaFlavor"];
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
 	stripImageInput: boolean;
-	/** Audio formats accepted natively by `input_audio` (e.g. `["wav", "mp3"]`); other formats are transcoded. */
 	/** Wire encoding for audio parts on OpenAI-compatible inputs (`input-audio` vs `audio-url`). */
 	openaiAudioInputFormat?: OpenAICompat["openaiAudioInputFormat"];
+	/** Audio formats accepted natively by `input_audio` (e.g. `["wav", "mp3"]`); other formats are transcoded. */
 	openaiAudioFormats?: OpenAICompat["openaiAudioFormats"];
 	/** Flatten/reject leftover root `anyOf`/`oneOf` unions in strict tool schemas (xAI's function-calling validator 400s on them). */
 	rejectRootObjectUnion: boolean;

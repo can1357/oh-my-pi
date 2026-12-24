@@ -47,7 +47,7 @@ import {
 	stripFireworksDeepSeekThinkingToggle,
 } from "../src/provider-models/openai-compat";
 import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "../src/provider-models/special";
-import { type Api, INPUT_MODALITIES, type InputModality, type Model, type ModelSpec } from "../src/types";
+import { type Api, INPUT_MODALITIES, type Model, type ModelSpec } from "../src/types";
 import { cleanModelName } from "../src/utils";
 import { mergeCopilotApiHeaders } from "../src/wire/github-copilot";
 import {
@@ -322,27 +322,6 @@ function createGlobalModelsDevReferenceMap(modelsDevModels: readonly ModelSpec[]
 	return references;
 }
 
-function mergeCrossProviderInputCapabilities(
-	current: readonly InputModality[],
-	reference: readonly InputModality[],
-): InputModality[] {
-	if (current.length === 0) {
-		const fallback = INPUT_MODALITIES.filter(
-			modality => (modality === "text" || modality === "image") && reference.includes(modality),
-		);
-		return fallback.length > 0 ? fallback : ["text"];
-	}
-	// Preserve explicit non-text rows (e.g. audio-only STT endpoints) verbatim rather than
-	// inventing text/image capabilities from an unrelated provider's models.dev entry.
-	if (!current.includes("text")) {
-		return INPUT_MODALITIES.filter(modality => current.includes(modality));
-	}
-	const merged = new Set<InputModality>(current);
-	if (reference.includes("image")) {
-		merged.add("image");
-	}
-	return INPUT_MODALITIES.filter(modality => merged.has(modality));
-}
 export function applyGlobalModelsDevFallback(
 	models: readonly ModelSpec[],
 	modelsDevModels: readonly ModelSpec[],
@@ -385,7 +364,13 @@ export function applyGlobalModelsDevFallback(
 			...model,
 			name: reference.name,
 			reasoning: reference.reasoning,
-			input: mergeCrossProviderInputCapabilities(model.input, reference.input),
+			// models.dev speaks for the model's text and images; whether this host forwards audio and video is its own
+			// claim, and a row without text (speech-to-text) keeps exactly what it reported.
+			input: model.input.includes("text")
+				? INPUT_MODALITIES.filter(modality =>
+						(modality === "audio" || modality === "video" ? model : reference).input.includes(modality),
+					)
+				: model.input,
 			// Fill unknown endpoint limits from same-id stencil.so references, but keep
 			// provider-specific values when discovery returned them explicitly.
 			contextWindow: model.contextWindow ?? reference.contextWindow,
