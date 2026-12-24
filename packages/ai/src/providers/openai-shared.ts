@@ -3067,7 +3067,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		else if (kind && kind !== "computer" && modelSupportsVideoRead(model)) replaysVideoCall = true;
 		else if (kind || !hasResponsesItemId(block.id)) lostItemId = true;
 	}
-	const keepsItemIds = replaysComputerCall || replaysVideoCall || !lostItemId;
+	const keepsReasoningIds = replaysComputerCall || replaysVideoCall || !lostItemId;
 	const reasoningItems = new Map<AssistantMessage["content"][number], ResponseReasoningItemParam>();
 	let replaysItemIds = false;
 	if (includeThinkingSignatures && assistantMsg.stopReason !== "error") {
@@ -3075,9 +3075,12 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			const parsed = block.type === "thinking" && parseResponseReasoningReplayItem(block.thinkingSignature);
 			if (!parsed) continue;
 			const item = requiresReasoningItem ? withRequiredReasoningText(parsed) : parsed;
-			if (item.id && keepsItemIds) {
+			if (item.id && keepsReasoningIds) {
 				reasoningItems.set(block, item);
-				replaysItemIds = true;
+				// Beside a computer call only the reasoning keeps its id, as in native replay, and the
+				// final replay pass drops that too when call repair turns the call into a message.
+				if (replaysComputerCall && !replaysVideoCall) provisionalOpenAIResponsesComputerReasoningItems.add(item);
+				else replaysItemIds = true;
 			} else if (item.encrypted_content || item.content?.length) {
 				// Without its id, only an item that carries its reasoning is worth sending.
 				const { id: _id, ...withoutId } = item;
@@ -3277,14 +3280,6 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		const reasoningText =
 			carriedReasoningText.length > 0 ? carriedReasoningText : SYNTHETIC_REASONING_REPLAY_PLACEHOLDER;
 		outputItems.unshift(createSyntheticResponsesReasoningItem(reasoningText, synthesizedReasoningItemId));
-	}
-
-	// Call repair turns an unanswered computer call into a message, and the ids
-	// replayed beside it must go too. A video call always stays.
-	if (replaysItemIds && replaysComputerCall && !replaysVideoCall) {
-		for (const item of outputItems) {
-			if (item.type !== "computer_call") provisionalOpenAIResponsesComputerReasoningItems.add(item);
-		}
 	}
 
 	return outputItems;

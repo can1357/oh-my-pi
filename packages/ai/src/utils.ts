@@ -258,9 +258,6 @@ function isOpenAIResponsesClientInputBoundary(item: Record<string, unknown>): bo
 	}
 }
 
-/** Items whose ids are valid only while the computer call of their response survives call repair. */
-export const provisionalOpenAIResponsesComputerReasoningItems = new WeakSet<object>();
-
 function collectOpenAIResponsesComputerLinkedReasoningItems(
 	items: Array<Record<string, unknown>>,
 	requireLaterOutput: boolean,
@@ -289,7 +286,7 @@ function collectOpenAIResponsesComputerLinkedReasoningItems(
 	for (const item of items) {
 		if (isOpenAIResponsesClientInputBoundary(item)) {
 			responseReasoningItems.length = 0;
-		} else if (item.type === "reasoning" || provisionalOpenAIResponsesComputerReasoningItems.has(item)) {
+		} else if (item.type === "reasoning") {
 			responseReasoningItems.push(item);
 		} else if (
 			item.type === "computer_call" &&
@@ -301,6 +298,8 @@ function collectOpenAIResponsesComputerLinkedReasoningItems(
 	}
 	return computerLinkedReasoningItems;
 }
+
+export const provisionalOpenAIResponsesComputerReasoningItems = new WeakSet<object>();
 
 export function sanitizeOpenAIResponsesHistoryItemsForReplay(
 	items: Array<Record<string, unknown>>,
@@ -355,10 +354,10 @@ function collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(
 }
 
 /**
- * Copy-on-write removal of `id` from the items that `shouldStrip` selects; shared by the
- * computer-call reasoning-ID replay passes.
+ * Copy-on-write removal of `id` from the reasoning items (with a string `id`) that `shouldStrip`
+ * selects; shared by the computer-call reasoning-ID replay passes.
  */
-function stripItemIds(
+function stripReasoningItemIds(
 	items: ResponseInput,
 	shouldStrip: (item: ResponseInput[number], record: Record<string, unknown>) => boolean,
 ): ResponseInput {
@@ -367,7 +366,7 @@ function stripItemIds(
 	for (let index = 0; index < items.length; index++) {
 		const item = items[index]!;
 		const record = records[index]!;
-		if (!shouldStrip(item, record)) {
+		if (item.type !== "reasoning" || !shouldStrip(item, record)) {
 			sanitized?.push(item);
 			continue;
 		}
@@ -383,24 +382,21 @@ export function stripOpenAIResponsesComputerLinkedReasoningIdsForReplay(items: R
 	const records = items as unknown as Array<Record<string, unknown>>;
 	const linkedReasoningItems = collectOpenAIResponsesComputerLinkedReasoningItems(records, false);
 	const retainedReasoningItems = collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(records);
-	return stripItemIds(
+	return stripReasoningItemIds(
 		items,
-		(item, record) =>
-			item.type === "reasoning" &&
-			typeof record.id === "string" &&
-			linkedReasoningItems.has(record) &&
-			!retainedReasoningItems.has(record),
+		(_item, record) =>
+			typeof record.id === "string" && linkedReasoningItems.has(record) && !retainedReasoningItems.has(record),
 	);
 }
 
 /**
- * Finalize provisional native-computer item IDs after the complete
+ * Finalize provisional native-computer reasoning IDs after the complete
  * Responses input has been rebuilt, model-adapted, and orphan-repaired.
  */
 export function stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(items: ResponseInput): ResponseInput {
 	const records = items as unknown as Array<Record<string, unknown>>;
 	const linkedReasoningItems = collectOpenAIResponsesComputerLinkedReasoningItems(records, true);
-	return stripItemIds(
+	return stripReasoningItemIds(
 		items,
 		(item, record) =>
 			provisionalOpenAIResponsesComputerReasoningItems.has(item) &&

@@ -311,7 +311,7 @@ describe("openai-responses parseRequest", () => {
 		expect(replay({ ...CHECK_OUTPUT, call_id: "other" }).some(item => item.type === "reasoning")).toBe(false);
 	});
 
-	it("keeps item ids beside a computer call only while the call itself is replayed", () => {
+	it("keeps the reasoning id beside a computer call only while the call itself is replayed", () => {
 		const computerCall = {
 			type: "computer_call",
 			id: "cu_1",
@@ -340,7 +340,7 @@ describe("openai-responses parseRequest", () => {
 				responsesModel("gpt-5.6-sol", { supportsComputerUse }),
 			).flatMap(item => ("id" in item ? [item.id] : []));
 
-		expect(ids(true, [screenshot, CHECK_OUTPUT])).toEqual(["msg_commentary", "rs_tool", "cu_1"]);
+		expect(ids(true, [screenshot, CHECK_OUTPUT])).toEqual(["rs_tool", "cu_1"]);
 		expect(ids(true, [CHECK_OUTPUT])).toEqual([]);
 		expect(ids(false, [screenshot, CHECK_OUTPUT])).toEqual([]);
 	});
