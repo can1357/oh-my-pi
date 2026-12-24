@@ -2,13 +2,14 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
-
 ### Changed
 
 - `/login neuralwatt` now opens the Neuralwatt API key page before asking for a key ([#23930](https://github.com/can1357/oh-my-pi/pull/23930) by [@thmtz](https://github.com/thmtz)).
+
+### Added
+
+- Added `qianfan-token-plan-personal` for Baidu Qianfan personal subscriptions. Choose the personal Token Plan in `/login` and use its subscription key; the existing `qianfan` provider still uses the general API ([#23107](https://github.com/can1357/oh-my-pi/pull/23107) by [@sincerefly](https://github.com/sincerefly))
+- Added `supportsDoses` for models whose host accepts neuron doses, and the `dose-presets` rule that names doses for a model.
 
 ### Fixed
 

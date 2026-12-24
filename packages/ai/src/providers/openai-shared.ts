@@ -55,6 +55,7 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
+	type NeuronDose,
 	type ProviderInputTransformation,
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
@@ -1032,6 +1033,8 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
+	/** Stencil Cloud's name for {@link StreamOptions.doses}. */
+	steering?: readonly NeuronDose[];
 	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;

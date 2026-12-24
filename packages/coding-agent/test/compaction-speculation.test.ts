@@ -8,7 +8,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import {
+	type CompactionMethod,
+	HandoffTimeoutError,
+	resolveSpeculationMethod,
+} from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -690,18 +694,20 @@ describe("async speculative compaction", () => {
 
 	it("reports whether a failed bridge reached the provider, and offers none without a bridge-capable method", async () => {
 		const pending = appendPendingToolCall();
-		let billed = false;
-		maintenance = createMaintenance({
-			methodOrder: ["handoff"],
-			generateHandoffDocument: async (_instructions, options) => {
-				if (billed) options.onAttempt?.(assistantMessage("", model));
-				return undefined;
-			},
-		});
-		agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
-		expect(await maintenance.startBridgeCompaction()).toBe("failed-unaccepted");
-		billed = true;
-		expect(await maintenance.startBridgeCompaction()).toBe("failed-accepted");
+		for (const billed of [false, true]) {
+			maintenance = createMaintenance({
+				methodOrder: ["handoff"],
+				generateHandoffDocument: async (_instructions, options) => {
+					if (billed) options.onAttempt?.(assistantMessage("", model));
+					return undefined;
+				},
+			});
+			agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
+			expect(maintenance.bridgeCompactionEstimate(80_000)).toBeDefined();
+			expect(await maintenance.startBridgeCompaction()).toBe(billed ? "failed-accepted" : "failed-unaccepted");
+			// The unusable handoff is not offered to the next long tool call.
+			expect(maintenance.bridgeCompactionEstimate(80_000)).toBeUndefined();
+		}
 
 		// Soft summaries read nothing from the prompt cache; compaction hooks keep exact blocking semantics.
 		expect(createMaintenance({ methodOrder: ["soft"] }).bridgeCompactionEstimate(80_000)).toBeUndefined();
@@ -1047,6 +1053,72 @@ describe("async speculative compaction", () => {
 			expect(lastCompaction()?.summary).toContain("handoff plan 1");
 			expect(agent.state.messages).toContainEqual(added);
 			expect(events).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+		});
+
+		it.each([
+			["an unusable document", async () => undefined],
+			["a generation timeout", () => Promise.reject(new HandoffTimeoutError(60))],
+		])("falls back without re-sending the handoff after %s", async (_label, generate) => {
+			const failing = vi.fn<() => Promise<string | undefined>>(generate);
+			maintenance = createMaintenance({
+				methodOrder: ["handoff", "snapcompact"],
+				generateHandoffDocument: failing,
+			});
+			stubSnapcompact();
+
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(defer(THRESHOLD + 2_000)).toBe(false);
+			await runThreshold(THRESHOLD + 2_000);
+			expect(lastCompaction()?.method).toBe("snapcompact");
+			expect(failing).toHaveBeenCalledTimes(1);
+
+			// The committed compaction starts a new cycle with a fresh handoff attempt.
+			appendSummarizableConversation();
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(failing).toHaveBeenCalledTimes(2);
+		});
+
+		it.each([
+			["an unusable document", undefined, 1, "snapcompact"],
+			["a generation timeout", new HandoffTimeoutError(60), 1, "snapcompact"],
+			["a failure a retry can clear", new AIError.ProviderHttpError("Overloaded", 529), 2, "handoff"],
+		] as const)("settles an awaited handoff that ends in %s", async (_label, failure, requests, method) => {
+			const held = gate();
+			let call = 0;
+			generateHandoffDocument = vi.fn(async () => {
+				if (++call > 1) return `handoff plan ${call}`;
+				await held.hold();
+				if (failure) throw failure;
+				return "";
+			});
+			maintenance = createMaintenance({ methodOrder: ["handoff", "snapcompact"], generateHandoffDocument });
+			stubSnapcompact();
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await held.started;
+			const pendingThreshold = runThreshold(THRESHOLD + 8_192);
+			for (let i = 0; i < 10 && !maintenance.isCompacting; i++) await Promise.resolve();
+			expect(maintenance.isCompacting).toBe(true);
+
+			held.release();
+			await pendingThreshold;
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(requests);
+			expect(lastCompaction()?.method).toBe(method);
+		});
+
+		it("speculates the handoff again after a failure a retry can clear", async () => {
+			generateHandoffDocument.mockRejectedValueOnce(new AIError.ProviderHttpError("Overloaded", 529));
+			maintenance = createMaintenance({ methodOrder: ["handoff", "snapcompact"], generateHandoffDocument });
+
+			expect(defer(THRESHOLD + 1_000)).toBe(true);
+			await maintenance.speculationCompletion();
+			expect(defer(THRESHOLD + 2_000)).toBe(true);
+			await waitForState("armed");
+			await runThreshold(THRESHOLD + 2_000);
+			expect(lastCompaction()?.method).toBe("handoff");
+			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
 		});
 	});
 
@@ -1453,6 +1525,12 @@ describe("async speculative compaction", () => {
 });
 
 describe("resolveSpeculationMethod", () => {
+	it("prepares a handoff in the background by default when a vision model has no server compaction", () => {
+		const settings = cfgCompaction.get(Settings.isolated({}));
+		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-6"), settings)).toBe("remote");
+		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-5"), settings)).toBe("handoff");
+	});
+
 	it("speculates past snapcompact when the model's wire strips image input", () => {
 		const settings = cfgCompaction.get(Settings.isolated({ "compaction.methodOrder": ["snapcompact", "soft"] }));
 		// Same declared input; only the second drops images on the wire.
