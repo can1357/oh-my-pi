@@ -7626,6 +7626,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
 	}
 
+	/** The focus controller commits the new owner only after pending replies and live tools are restored. */
+	setBtwViewReady(ready: boolean): void {
+		this.#btwController.setViewReady(ready);
+	}
+
 	/** Park main before viewing an agent; reconcile optimistic prompts from durable history on return. */
 	parkView(): void {
 		this.#uiHelpers.parkView({

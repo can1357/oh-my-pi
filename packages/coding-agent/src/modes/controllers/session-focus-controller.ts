@@ -235,6 +235,7 @@ export class SessionFocusController {
 	/** Retarget core, both directions: swap subscription, transcript, and status line onto `target`. */
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
+		this.ctx.setBtwViewReady?.(false);
 		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
 		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
 		this.ctx.hud.tangents.viewed.set(target === this.ctx.session ? undefined : this.#focusedAgentId);
@@ -305,6 +306,7 @@ export class SessionFocusController {
 			});
 			await restored;
 			if (generation !== this.#attachGeneration) return;
+			this.ctx.setBtwViewReady?.(true);
 			await this.ctx.reloadTodos(target);
 			if (generation !== this.#attachGeneration) return;
 			this.ctx.updatePendingMessagesDisplay();
@@ -324,6 +326,9 @@ export class SessionFocusController {
 							"Focus attachment and main-session recovery both failed",
 						);
 					}
+				} else {
+					// The main view keeps its subscription after a failed replay: resume the side surfaces.
+					this.ctx.setBtwViewReady?.(true);
 				}
 			}
 			throw error;

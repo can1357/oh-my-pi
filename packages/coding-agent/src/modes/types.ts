@@ -1014,6 +1014,8 @@ export interface InteractiveModeContext {
 	 * individual parked blocks against durable history instead.
 	 */
 	parkView(): void;
+	/** Suspend side surfaces during focus replay; only the winning attachment resumes them. */
+	setBtwViewReady?(ready: boolean): void;
 	/**
 	 * In-place transcript rewind: drop the blocks at/after `message` when
 	 * none of their rows reached terminal scrollback. Returns

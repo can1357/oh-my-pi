@@ -808,21 +808,27 @@ describe("BtwController", () => {
 		});
 	});
 
-	it("keeps rendering a focused answer after returning to main, parking follow-ups until re-focus", async () => {
+	it("parks a focused answer and restores its completed panel only on re-focus", async () => {
 		const { pending, turn } = held();
 		const ctx = focus(makeCtx(fakeSession(answering())), focusedSession(turn));
 		const controller = track(new BtwController(ctx));
 		await controller.start("What is the worker doing?");
+		controller.setViewReady(false);
 		ctx.focusedAgentId = undefined;
+		controller.setViewReady(true);
 		turn.mock.calls[0]?.[0].onTextDelta?.("Streaming ");
 		pending.resolve(reply("Streaming worker answer"));
 		await drain();
 
-		expect(inlineText(ctx.shell, 120)).toContain("Streaming worker answer");
-		expect(controller.canCopy()).toBe(true);
+		expect(inlineText(ctx.shell)).toBe("");
+		expect(controller.canCopy()).toBe(false);
 		expect(controller.canFollowUp()).toBe(false);
 		expect(controller.canBranch()).toBe(false);
+		controller.setViewReady(false);
 		ctx.focusedAgentId = "Worker";
+		controller.setViewReady(true);
+		expect(inlineText(ctx.shell)).toContain("Streaming worker answer");
+		expect(controller.canCopy()).toBe(true);
 		expect(controller.canFollowUp()).toBe(true);
 	});
 
@@ -1622,6 +1628,58 @@ describe("BtwController while working", () => {
 			expect(order(ctx, parts).filter(part => part !== undefined)).toEqual(parts);
 		},
 	);
+
+	it.each([true, false])("parks a main /btw answer through completion and replay (native=%p)", async native => {
+		const { pending, turn } = held();
+		const ctx = makeCtx(fakeSession(turn));
+		setNative(ctx.shell, native);
+		const controller = track(new BtwController(ctx));
+		const surface = () => (native ? heldCard(ctx) : inlineText(ctx.shell));
+		await controller.start("main only");
+		expect(surface()).toContain("main only");
+		controller.setViewReady(false);
+		const worker = focusedSession(answering());
+		Object.assign(worker.sessionManager, { getBranch: () => [] });
+		focus(ctx, worker);
+		controller.setViewReady(true);
+		pending.resolve(reply("private answer"));
+		await drain();
+		expect(surface()).toBe("");
+		expect(controller.handleFoldKey()).toBe(false);
+		controller.setViewReady(false);
+		Object.assign(ctx, { focusedAgentId: undefined, viewSession: ctx.session });
+		await controller.placeNotes();
+		expect(surface()).toBe("");
+		controller.setViewReady(true);
+		expect(surface()).toContain("private answer");
+	});
+
+	it("places the aside after the anchored reply and its tools despite reversed provider timestamps", async () => {
+		const ctx = makeCtx(fakeSession(answering(), { isStreaming: true }), { "aside.holdLatest": false });
+		const controller = track(new BtwController(ctx, () => 10));
+		const stage = controller.stageAside(said("question"))!;
+		controller.setViewReady(false);
+		ctx.shell.transcript.clear();
+		const branch = ["user", "assistant", "toolResult", "assistant", "user"].map((role, i) => ({
+			id: "leaf-" + (i + 1),
+			type: "message",
+			message: { role, timestamp: i === 4 ? 1 : 100 + i },
+		}));
+		Object.assign(ctx.sessionManager, { getBranch: () => branch });
+		const labels = ["request", "reply", "tool output", "continuation", "next user"];
+		branch.forEach(({ message }, i) =>
+			ctx.transcriptBlocks.set(
+				message as never,
+				ctx.present(() => jsx("md", { text: labels[i]! })),
+			),
+		);
+		await controller.placeNotes();
+		expect(ctx.shell.transcript.blocks()).toHaveLength(5);
+		controller.setViewReady(true);
+		labels.splice(4, 0, "question");
+		expect(order(ctx, labels)).toEqual(labels);
+		stage.cancel();
+	});
 
 	it("keeps a held aside through a rebuild, and never places it in another agent's transcript", async () => {
 		const pending = Promise.withResolvers<TurnResult>();
