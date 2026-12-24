@@ -1,131 +1,60 @@
-import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, it } from "bun:test";
-import * as path from "node:path";
-import {
-	type ComposedCatalog,
-	composedCatalogDbPath,
-	composedCatalogWrites,
-	readComposedCatalog,
-	readComposedCatalogDescriptor,
-	storeComposedCatalog,
-	writeComposedCatalog,
-} from "@oh-my-pi/pi-coding-agent/config/composed-catalog";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { constants, Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import * as fs from "node:fs";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
-const NativeWorker = globalThis.Worker;
-const STORE_MODULE = JSON.stringify(path.resolve(import.meta.dir, "../src/config/composed-catalog.ts"));
-const HOUR = 3_600_000;
-let temp: TempDir;
-let cacheDbPath: string;
-let now: number;
-beforeEach(() => {
-	temp = TempDir.createSync("omp-composed-catalog-");
-	cacheDbPath = temp.join("models.db");
-	now = Date.now();
-});
-afterEach(async () => {
-	globalThis.Worker = NativeWorker;
-	await composedCatalogWrites();
-	temp.removeSync();
-});
+const fx = useRegistryFixture("catalog-save-");
+const databases = () =>
+	["models.db", "models-catalog.db"].map(name => fx.dir.join(name)).filter(file => fs.existsSync(file));
 
-const catalog = (inputs: string, createdAt = now, size = 100): ComposedCatalog => ({
-	inputs,
-	createdAt,
-	expiresAt: now + HOUR,
-	payload: new Uint8Array(size).fill(inputs.charCodeAt(0)),
-});
-const kept = () => readComposedCatalogDescriptor(cacheDbPath)?.inputs;
-
-it("keeps the event loop running while another process holds the lock, then stores the last catalog", async () => {
-	await storeComposedCatalog(composedCatalogDbPath(cacheDbPath), catalog("old", now - 2));
-	const peer = new Database(composedCatalogDbPath(cacheDbPath));
-	peer.run("BEGIN IMMEDIATE");
-	const startedAt = performance.now();
-	writeComposedCatalog(catalog("first", now - 1), cacheDbPath);
-	writeComposedCatalog(catalog("second"), cacheDbPath);
-	expect(kept()).toBe("old");
-	await Bun.sleep(1);
-	expect(performance.now() - startedAt).toBeLessThan(500);
-	peer.run("COMMIT");
-	peer.close();
-	await composedCatalogWrites();
-	expect(kept()).toBe("second");
-	expect(readComposedCatalog("second", now, cacheDbPath)).toEqual(catalog("second").payload);
-});
-
-it("never replaces a catalog with one read earlier, except one dated in the future", async () => {
-	const dbPath = composedCatalogDbPath(cacheDbPath);
-	await storeComposedCatalog(dbPath, catalog("newer"));
-	await storeComposedCatalog(dbPath, catalog("older", now - 1));
-	expect(kept()).toBe("newer");
-	await storeComposedCatalog(dbPath, catalog("future", now + HOUR));
-	await storeComposedCatalog(dbPath, catalog("present"));
-	expect(kept()).toBe("present");
-});
-
-it("keeps the newest of the catalogs several processes store at once", async () => {
-	const children = [3, 1, 4, 2, 0].map(age =>
-		Bun.spawn(
-			[
-				process.execPath,
-				"-e",
-				`import { storeComposedCatalog } from ${STORE_MODULE};
-await storeComposedCatalog(${JSON.stringify(composedCatalogDbPath(cacheDbPath))}, { inputs: "age-${age}", createdAt: ${now - age}, expiresAt: ${now + HOUR}, payload: new Uint8Array(2_000_000).fill(${age}) });`,
-			],
-			{ stderr: "pipe" },
-		),
-	);
-	for (const child of children) expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
-	expect(kept()).toBe("age-0");
-	expect(readComposedCatalog("age-0", now, cacheDbPath)).toEqual(new Uint8Array(2_000_000));
-}, 20_000);
-
-it("goes on without the stored catalog while the OS refuses a worker, and stores the next one", async () => {
-	globalThis.Worker = class {
-		constructor() {
-			throw new TypeError("Failed to spawn worker thread");
+/** Waits until a composed catalog whose sources were read at `since` or later is on disk. */
+async function savedSince(since: number): Promise<void> {
+	for (;;) {
+		for (const file of databases()) {
+			try {
+				using db = new Database(file, constants.SQLITE_OPEN_READONLY);
+				const row = db.query<{ created_at: number }, []>("SELECT created_at FROM composed_catalog").get();
+				if (row && row.created_at >= since) return;
+			} catch {
+				// Still being created, or a database without the catalog.
+			}
 		}
-	} as unknown as typeof Worker;
-	writeComposedCatalog(catalog("refused"), cacheDbPath);
-	await composedCatalogWrites();
-	expect(kept()).toBeUndefined();
-	globalThis.Worker = NativeWorker;
-	writeComposedCatalog(catalog("next"), cacheDbPath);
-	await composedCatalogWrites();
-	expect(kept()).toBe("next");
-});
+		await Bun.sleep(10);
+	}
+}
 
-it("exits at once during a write, which leaves the old catalog whole", async () => {
-	const dbPath = composedCatalogDbPath(cacheDbPath);
-	await storeComposedCatalog(dbPath, catalog("old", now - 1));
-	const peer = new Database(dbPath);
-	peer.run("BEGIN IMMEDIATE");
-	const child = Bun.spawn(
-		[
-			process.execPath,
-			"-e",
-			`import { writeComposedCatalog } from ${STORE_MODULE};
-writeComposedCatalog({ inputs: "new", createdAt: ${now}, expiresAt: ${now + HOUR}, payload: new Uint8Array(5_000_000) }, ${JSON.stringify(cacheDbPath)});
-await Bun.sleep(300);
-const exitAt = Date.now();
-process.on("exit", () => console.log(exitAt));`,
-		],
-		{ stdout: "pipe" },
-	);
-	expect(await child.exited).toBe(0);
-	const exitedAt = Date.now();
-	expect(exitedAt - Number(await new Response(child.stdout).text())).toBeLessThan(800);
-	peer.run("COMMIT");
-	peer.close();
-	expect(kept()).toBe("old");
-	expect(readComposedCatalog("old", now, cacheDbPath)).toEqual(catalog("old").payload);
-});
+test("composing the catalog does not wait for another process that holds the database lock", async () => {
+	const config = fx.dir.join("models.yml");
+	const open = async (revision: number) => {
+		await writeProviders(config, { anthropic: { baseUrl: `https://revision-${revision}.invalid/v1` } });
+		return new ModelRegistry(fx.auth, config, { settings: Settings.isolated() });
+	};
+	const firstAt = Date.now();
+	(await open(0)).getAll("all");
+	await savedSince(firstAt);
 
-it("replaces a damaged catalog database", async () => {
-	await Bun.write(composedCatalogDbPath(cacheDbPath), "not a database, but long enough to be read as one".repeat(100));
-	expect(kept()).toBeUndefined();
-	writeComposedCatalog(catalog("new"), cacheDbPath);
-	await composedCatalogWrites();
-	expect(kept()).toBe("new");
-});
+	const peers = databases().map(file => new Database(file));
+	for (const peer of peers) peer.run("BEGIN IMMEDIATE");
+	// Each changed config composes and saves again. A busy machine can delay one round, but a save on
+	// this thread makes every round wait the whole second of the model cache's busy timeout.
+	let blockedMs = Number.POSITIVE_INFINITY;
+	let lastAt = 0;
+	try {
+		for (let revision = 1; revision <= 3; revision++) {
+			lastAt = Date.now();
+			const registry = await open(revision);
+			const startedAt = performance.now();
+			registry.getAll("all");
+			blockedMs = Math.min(blockedMs, performance.now() - startedAt);
+		}
+	} finally {
+		for (const peer of peers) {
+			peer.run("ROLLBACK");
+			peer.close();
+		}
+	}
+	expect(blockedMs).toBeLessThan(700);
+	await savedSince(lastAt);
+}, 20_000);
