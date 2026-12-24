@@ -1745,6 +1745,9 @@ function streamCursorWithWireMode(
 					return;
 				}
 			}
+			// No retry continues the turn, so a refused leak is the error the user must see, however the stream ended.
+			const refusal = (openBlockState ?? retryContext?.blockState)?.toolCallMarkupRefusal;
+			if (refusal && !options?.signal?.aborted) error = new Error(refusal);
 			// A stream that dies mid-turn leaves blocks open, and this is the path it takes: `settleH2` rejects when the
 			// transport closes without `turnEnded`, so the success-path flush above never runs.
 			if (openBlockState) {
@@ -4167,7 +4170,8 @@ async function pairSynthesizedExecResult(
 }
 
 // Cursor's tool-call dialect; cursor-agent sometimes returns it as text instead of a tool call (issue 8495).
-const TOOL_CALL_MARKUP_LEAK = "<|open|>toolscall";
+// The `tool="` attribute is required so that a reply merely quoting the tag name is not refused.
+const TOOL_CALL_MARKUP_LEAK = '<|open|>toolscall tool="';
 
 /** Exported for tests: drives one Cursor interaction update through the streaming state machine. */
 export function processInteractionUpdate(
