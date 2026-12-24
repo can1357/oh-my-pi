@@ -239,18 +239,48 @@ describe("frustration dashboard", () => {
 
 		const { byModel } = await getFrustrationDashboardStats("all");
 		expect(byModel.map(row => [row.key, row.label, row.messages])).toEqual([
-			["deepseek/flash/4.0.0", "flash 4", 5],
+			["deepseek/flash/4.0.0", "flash 4", 3],
+			["deepseek/flash/4.0.0/0731", "flash 4-0731", 2],
 			["deepseek/pro/4.0.0", "pro 4", 1],
-			["deepseek/flash/4.1.0", "flash 4.1", 3],
+			["deepseek/flash/4.1.0/1017", "flash 4.1-1017", 1],
+			["deepseek/flash/4.1.0", "flash 4.1", 2],
 		]);
 		expect(byModel[0].models.toSorted()).toEqual([
 			"cline-free/deepseek-v4-flash",
 			"deepseek-v4-flash",
-			"deepseek-v4-flash-0731",
 			"deepseek-v4-flash-free",
-			"deepseek/deepseek-v4-flash-0731",
 		]);
-		expect(byModel[2].models.toSorted()).toEqual(["deepseek-flash", "deepseek-v4.1-flash"]);
+		expect(byModel[1].models.toSorted()).toEqual(["deepseek-v4-flash-0731", "deepseek/deepseek-v4-flash-0731"]);
+		expect(byModel[3].models).toEqual(["deepseek-flash"]);
+		expect(byModel[4].models.toSorted()).toEqual(["deepseek-flash", "deepseek-v4.1-flash"]);
+	});
+
+	it("splits GPT tiers, merges Kimi namespace variants, and classifies Muse Glimmer", async () => {
+		await initDb();
+		const t = Date.now() - 60_000;
+		insertUserMessageStats([
+			userMessage("m0", {}, "gpt-5.6-luna", "openai", t),
+			userMessage("m1", {}, "gpt-5.6-luna", "openai-codex", t + 1),
+			userMessage("m2", {}, "gpt-5.6-sol", "openai", t + 2),
+			userMessage("m3", {}, "gpt-5.6-luna-high", "openai", t + 3),
+			userMessage("m4", {}, "gpt-6.2-sol", "openai", t + 4),
+			userMessage("m5", {}, "cline-pass/kimi-k3", "cline-pass", t + 5),
+			userMessage("m6", {}, "kimi-k3", "moonshotai", t + 6),
+			userMessage("m7", {}, "muse-glimmer-30b", "ollama", t + 7),
+			userMessage("m8", {}, "glimmer-3.0bpw-uncensored", "lmstudio", t + 8),
+			userMessage("m9", {}, "stealth/ox-alpha", "openrouter", t + 9),
+		]);
+
+		const { byModel } = await getFrustrationDashboardStats("all");
+		expect(byModel.map(row => [row.key, row.label, row.family, row.messages])).toEqual([
+			["openai/luna/5.6.0", "luna 5.6", "luna", 3],
+			["openai/sol/5.6.0", "sol 5.6", "sol", 1],
+			["openai/sol/6.2.0", "sol 6.2", "sol", 1],
+			["kimi/k3", "k3", "k3", 2],
+			["meta/muse-glimmer", "muse-glimmer", "muse-glimmer", 2],
+			["stealth/ox-alpha", "stealth/ox-alpha", null, 1],
+		]);
+		expect(byModel[0].models.toSorted()).toEqual(["gpt-5.6-luna", "gpt-5.6-luna-high"]);
 	});
 
 	it("quotes and runs the judge once per unique unjudged prose, streaming verdicts into the dashboard", async () => {

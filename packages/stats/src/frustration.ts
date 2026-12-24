@@ -196,13 +196,18 @@ const DEEPSEEK_RELEASE_PATTERN = /-(\d{4})$/;
  * Canonical wire id for display: the taxonomy's logical id when the id was an
  * alias or effort variant, with billing (`-free`) and effort suffixes stripped.
  */
-function displayWireId(wireModel: string, logicalId: string | undefined, effortSuffixes: readonly { suffix: string }[]): string {
+function displayWireId(
+	wireModel: string,
+	logicalId: string | undefined,
+	effortSuffixes: readonly { suffix: string }[],
+): string {
 	let id = logicalId ?? wireModel;
 	const billing = billingVariantPlain(id);
 	if (billing) id = billing;
 	const lower = id.toLowerCase();
 	for (const rule of effortSuffixes) {
-		if (id.length > rule.suffix.length && lower.endsWith(rule.suffix)) return id.slice(0, id.length - rule.suffix.length);
+		if (id.length > rule.suffix.length && lower.endsWith(rule.suffix))
+			return id.slice(0, id.length - rule.suffix.length);
 	}
 	return id;
 }
