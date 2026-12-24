@@ -691,6 +691,29 @@ describe("AgentSession auto-compaction progress guard", () => {
 		});
 	});
 
+	it.each([
+		{ order: "shake alone", methods: ["shake"] as const, compacts: false },
+		{ order: "shake and a summary", methods: ["shake", "soft"] as const, compacts: true },
+	])("recovers with $order when a paste in the newest message overflows the window", async ({ methods, compacts }) => {
+		cfgCompactionMethodOrder.set(session.settings, [...methods]);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = compacts;
+		const { resume } = spyLoop();
+		const paste = `\`\`\`\n${"pasted log line\n".repeat(60_000)}\`\`\``;
+		sessionManager.appendMessage({ role: "user", content: "earlier request", timestamp: Date.now() });
+		sessionManager.appendMessage(
+			assistant({ content: [{ type: "text", text: "earlier answer" }], stopReason: "stop" }),
+		);
+		sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
+
+		await endTurn(overflow(), { compacts, persist: true });
+
+		expect(resume).toHaveBeenCalledTimes(1);
+		const kept = JSON.stringify(sessionManager.buildSessionContext().messages);
+		expect(kept).toContain("Find the error:");
+		expect(kept).not.toContain("pasted log line");
+	});
+
 	it("durably caps repeated empty length-stop recovery across restart (#10594)", async () => {
 		// An empty zero-token `length` turn with no handoff document re-entered
 		// shake-retry ~once/second and persisted hundreds of empty turns.

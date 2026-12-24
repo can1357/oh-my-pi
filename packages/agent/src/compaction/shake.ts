@@ -14,8 +14,8 @@
  *    always keeping the newest user message and latest assistant reply intact.
  *
  * Text the user typed is never trimmed; only large fenced/XML blocks inside
- * their older messages are. The rescue preset may drop such a block from the
- * newest message too.
+ * their older messages are. Their newest message loses such a block only when
+ * the context cannot fit with it (`ShakeConfig.newestUserBlocks`).
  *
  * Assistant thinking is a candidate whenever the caller measures what dropping
  * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
@@ -93,6 +93,11 @@ export interface ShakeConfig {
 	 */
 	compactStage?: boolean;
 	/**
+	 * Whether large fenced/XML blocks in the newest user message are eligible. Off by default: only a pass that
+	 * cannot fit the context without them sets it.
+	 */
+	newestUserBlocks?: boolean;
+	/**
 	 * Context tokens the next request stops sending when an assistant turn drops
 	 * its thinking blocks; `undefined` when the provider replays the turn
 	 * natively, which keeps them. Thinking is a shake candidate only when set:
@@ -130,6 +135,7 @@ export const RESCUE_SHAKE_CONFIG: ShakeConfig = {
 	// cannot drop its blocker is not a recovery.
 	protectTokens: 0,
 	compactStage: false,
+	newestUserBlocks: true,
 	protectedTools: [...AGGRESSIVE_SHAKE_CONFIG.protectedTools, isArtifactRecoveryToolResult],
 };
 
@@ -1202,8 +1208,7 @@ export function planProgressiveShake(
 		region =>
 			region.kind !== "prose" &&
 			region.kind !== "toolExchange" &&
-			// Rescue (no compact stage) may still drop a paste that alone overflows the window.
-			(region.entryIndex !== scan.lastUserEntryIndex || !allowCompactStage) &&
+			(region.entryIndex !== scan.lastUserEntryIndex || config.newestUserBlocks === true) &&
 			(!region.inProtectTail || (region.kind === "toolResult" && region.useless && !region.isError)),
 	);
 	const deadWeight = contentRegionsOutsideTail.filter(isDeadWeight).sort(byShedOrder);
