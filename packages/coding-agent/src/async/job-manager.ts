@@ -168,6 +168,13 @@ export interface EvictedJob {
 	delivered: boolean;
 	/** `expired`: retention ran out; `cleared`: its owner's session was reset, replaced, or switched. */
 	reason: "expired" | "cleared";
+	/**
+	 * The owner's session was reset (see `evictCompletedJobs`) after this job
+	 * settled or while it was still live, so a handle from before the reset must
+	 * not resolve through this record. Tracked apart from `reason`, which still
+	 * says why the row went and is what reader-facing text reports.
+	 */
+	handlesInvalidated?: boolean;
 }
 
 export interface AsyncJob {
@@ -655,6 +662,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #consumedJobResults = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #evicted = new Map<string, EvictedJob>();
+	/**
+	 * Live job ids whose owner's session was reset via `evictCompletedJobs`.
+	 * A job cancelled by that reset stays live until its retention timer runs,
+	 * so the mark outlives the reset and is copied onto its evicted record.
+	 */
+	readonly #invalidatedHandles = new Set<string>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Session-wide ids already exposed on background/settled jobs; auto slugs never recycle these. */
 	readonly #usedAutoIds = new Set<string>();
@@ -891,6 +904,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		this.#jobs.set(id, job);
 		this.#evicted.delete(id);
+		this.#invalidatedHandles.delete(id);
 		if (options?.onRetire) this.#retire.set(id, options.onRetire);
 		job.promise = (async () => {
 			try {
@@ -1021,6 +1035,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		this.#jobs.set(job.id, job);
 		this.#evicted.delete(job.id);
+		this.#invalidatedHandles.delete(job.id);
 		this.#recordAgentReply(job);
 		this.#enqueueDelivery(job.id, deliveryText);
 		this.#scheduleEviction(job.id);
@@ -1295,9 +1310,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Immediately evict completed and failed jobs matching the filter instead of
 	 * waiting for retention expiry, dropping every queued delivery so a prior
 	 * session's result can never be injected into a later transcript. Also marks
-	 * matching records already expired into `#evicted` as `cleared`, so a handle
-	 * from before the reset cannot resolve through them afterwards. Returns the
-	 * number of live jobs evicted.
+	 * every matching job — live ones here, already-evicted records below — as
+	 * handle-invalidated, so a handle from before the reset cannot resolve
+	 * through its record afterwards, including a job this reset cancelled that
+	 * only expires later. The eviction `reason` is left untouched: it is what
+	 * reader-facing text reports for why a row is gone. Returns the number of
+	 * live jobs evicted.
 	 *
 	 * A delivery whose sink call is already in flight (or drained onto a caller's
 	 * yield queue) is guarded by the owner's delivery generation, not the per-id
@@ -1306,13 +1324,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	evictCompletedJobs(filter?: AsyncJobFilter): number {
 		let evicted = 0;
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
+			this.#invalidatedHandles.add(job.id);
 			if (job.status !== "completed" && job.status !== "failed") continue;
 			this.acknowledgeDeliveries([job.id]);
 			if (this.#evictJob(job.id, "cleared")) evicted += 1;
 		}
 		for (const [id, record] of this.#evicted) {
-			if (record.reason !== "expired" || (filter && record.ownerId !== filter.ownerId)) continue;
-			this.#evicted.set(id, { ...record, reason: "cleared" });
+			if (filter && record.ownerId !== filter.ownerId) continue;
+			if (!record.handlesInvalidated) this.#evicted.set(id, { ...record, handlesInvalidated: true });
 		}
 		return evicted;
 	}
@@ -1496,6 +1515,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
 		this.#consumedJobResults.clear();
+		this.#invalidatedHandles.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#usedAutoIds.clear();
 		this.#deliverySinks.clear();
@@ -1701,6 +1721,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/** Drop a job row; `reason` leaves an {@link EvictedJob} record for a background job's id. */
 	#evictJob(jobId: string, reason?: EvictedJob["reason"]): boolean {
+		const handlesInvalidated = this.#invalidatedHandles.delete(jobId);
 		clearTimeout(this.#evictionTimers.get(jobId));
 		this.#evictionTimers.delete(jobId);
 		this.#suppressedDeliveries.delete(jobId);
@@ -1724,6 +1745,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				evictedAt: Date.now(),
 				delivered,
 				reason,
+				...(handlesInvalidated ? { handlesInvalidated: true } : {}),
 			});
 			if (this.#evicted.size > EVICTED_JOB_LIMIT) {
 				const oldest = this.#evicted.keys().next().value;

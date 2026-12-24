@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Eval `AgentHandle` `.status`, `.done()`, and `.cancel()` keep reporting a settled subagent after its job row is cleaned up, instead of throwing "unknown agent handle" ([[#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Eval `AgentHandle` `.status()` and `.cancel()` no longer throw "unknown agent handle" for a settled subagent whose retained snapshot was lost before its job row expired ([#24212](https://github.com/can1357/oh-my-pi/pull/24212) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.14] - 2026-12-24
 

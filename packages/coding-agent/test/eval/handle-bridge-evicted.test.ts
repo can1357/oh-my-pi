@@ -66,6 +66,9 @@ test("evicted handle rejects foreign owner, cleared jobs, non-task jobs, and unk
 
 	manager.evictCompletedJobs({ ownerId: "Main" });
 	expect(manager.getEvictedJob("cleared-1", { ownerId: "Main" })?.reason).toBe("cleared");
+	// The reset invalidates handle lookup without rewriting why the row went:
+	// reader-facing text still reports the bash row as expired, not cleared.
+	expect(manager.getEvictedJob("bash-1", { ownerId: "Main" })?.reason).toBe("expired");
 	for (const id of ["foreign-1", "cleared-1", "bash-1", "never-existed"]) {
 		expect(() => runEvalStatus({ item: { kind: "agent", id } }, { session })).toThrow(`unknown agent handle ${id}`);
 		expect(() => runEvalCancel({ item: { kind: "agent", id } }, { session })).toThrow(`unknown agent handle ${id}`);
@@ -122,4 +125,37 @@ test("an evicted agent handle expires 30 minutes after it settled", async () => 
 		await manager.dispose();
 		vi.useRealTimers();
 	}
+});
+
+test("session reset invalidates a job it cancelled once that row later expires", async () => {
+	const manager = new AsyncJobManager({ retentionMs: 10 });
+	managers.push(manager);
+	const gate = Promise.withResolvers<void>();
+	manager.register(
+		"task",
+		"cancelled-1",
+		async () => {
+			await gate.promise;
+			return "done";
+		},
+		{ id: "cancelled-1", ownerId: "Main", agentId: "cancelled-1" },
+	);
+	const session = sessionFor(manager);
+
+	// The reset cancels the running job; its row stays live until retention
+	// expires it afterwards, so invalidation cannot ride on the eviction reason.
+	manager.closeOwnerJobs("Main", "interactive");
+	manager.evictCompletedJobs({ ownerId: "Main" });
+	gate.resolve();
+	await waitForCondition(() => !manager.getJob("cancelled-1"));
+
+	const record = manager.getEvictedJob("cancelled-1", { ownerId: "Main" });
+	expect(record?.reason).toBe("expired");
+	expect(record?.handlesInvalidated).toBe(true);
+	expect(() => runEvalStatus({ item: { kind: "agent", id: "cancelled-1" } }, { session })).toThrow(
+		"unknown agent handle",
+	);
+	expect(() => runEvalCancel({ item: { kind: "agent", id: "cancelled-1" } }, { session })).toThrow(
+		"unknown agent handle",
+	);
 });

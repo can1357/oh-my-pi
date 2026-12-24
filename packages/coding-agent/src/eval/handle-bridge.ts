@@ -85,18 +85,24 @@ function parseSingleRef(args: unknown): EvalHandleRef {
 /**
  * The evicted record for a settled task job this owner may still inspect.
  * Only retention evictions within the handle lifetime qualify: a `cleared`
- * record means the owner's session was reset, a non-task record was never an
- * eval agent handle, and an older record outlived the 30-minute handle
- * retention (`EvictedJob` itself has no expiry).
+ * or handle-invalidated record means the owner's session was reset, a
+ * non-task record was never an eval agent handle, and an older record
+ * outlived the 30-minute handle retention (`EvictedJob` itself has no expiry).
  */
 function evictedAgentHandle(ref: EvalHandleRef, ownerId: string, manager: AsyncJobManagerApi): EvictedJob | undefined {
 	const evicted = manager.getEvictedJob(ref.id, { ownerId });
-	if (!evicted || evicted.type !== "task" || evicted.reason !== "expired") return undefined;
+	if (!evicted || evicted.type !== "task" || evicted.reason !== "expired" || evicted.handlesInvalidated) {
+		return undefined;
+	}
 	if (evicted.endTime === undefined || Date.now() - evicted.endTime >= AGENT_HANDLE_RETENTION_MS) return undefined;
 	return evicted;
 }
 
-function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions, allowEvicted = false): ResolvedHandle {
+function resolveHandle(
+	ref: EvalHandleRef,
+	options: EvalHandleBridgeOptions,
+	{ allowEvicted = false }: { allowEvicted?: boolean } = {},
+): ResolvedHandle {
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	if (ref.kind === "agent") {
 		const manager = options.session.asyncJobManager;
@@ -371,7 +377,7 @@ export async function runEvalWait(
 
 /** Return one handle's current state without waiting or consuming it. */
 export function runEvalStatus(args: unknown, options: EvalHandleBridgeOptions): EvalHandleSnapshot {
-	const resolved = resolveHandle(parseSingleRef(args), options, true);
+	const resolved = resolveHandle(parseSingleRef(args), options, { allowEvicted: true });
 	const result = snapshot(resolved);
 	if ("completion" in resolved) result.attempts = resolved.completion.attempts.map(attempt => ({ ...attempt }));
 	return result;
@@ -379,6 +385,6 @@ export function runEvalStatus(args: unknown, options: EvalHandleBridgeOptions): 
 
 /** Cancel one running eval handle owned by this session. */
 export function runEvalCancel(args: unknown, options: EvalHandleBridgeOptions): { cancelled: boolean } {
-	const resolved = resolveHandle(parseSingleRef(args), options, true);
+	const resolved = resolveHandle(parseSingleRef(args), options, { allowEvicted: true });
 	return { cancelled: cancelResolved(resolved, new ToolAbortError("Cancelled by eval handle")) };
 }
