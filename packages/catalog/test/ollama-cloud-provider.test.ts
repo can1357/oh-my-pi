@@ -188,12 +188,12 @@ describe("ollama-cloud provider support", () => {
 	});
 
 	test("prunes bundled models that live /api/tags no longer serves", async () => {
-		const bundledIds = getBundledModels("ollama-cloud").map(model => model.id);
-		expect(bundledIds).toContain("qwen3.5:397b");
-		const host = ollamaHost(["gpt-oss:120b", "glm-5.2"]);
+		const served = ["glm-5.2", "gpt-oss:120b"];
+		expect(getBundledModels("ollama-cloud").some(model => !served.includes(model.id))).toBe(true);
+		const host = ollamaHost(served);
 		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: host.fetch });
 		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
-		expect(models.map(model => model.id).sort()).toEqual(["glm-5.2", "gpt-oss:120b"]);
+		expect(models.map(model => model.id).sort()).toEqual(served);
 	});
 
 	test("keeps the bundled roster when no API key allows discovery", async () => {

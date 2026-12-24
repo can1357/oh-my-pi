@@ -9,11 +9,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type SpotlightClient,
 	SpotlightError,
 	type SpotlightRequest,
 } from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import { standaloneFindSpotlight, startSpotlightExperiment } from "@oh-my-pi/pi-coding-agent/spotlight/session";
+import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
 import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import { type CascadeOptions, type CascadeSpotlight, runCascade } from "@oh-my-pi/pi-coding-agent/tools/jfind/cascade";
 import { keywordsFromQuery } from "@oh-my-pi/pi-coding-agent/tools/jfind/keywords";
@@ -287,6 +290,13 @@ function findTool(cwd: string, settings: Record<string, unknown> = {}, modelRegi
 		settings: Settings.isolated({ "find.enabled": "on", ...settings }),
 		modelRegistry: modelRegistry ?? (new ModelRegistry(createInMemoryAuthStorage()) as never),
 	});
+}
+
+async function spotlightFindSettings(cwd: string, find?: boolean): Promise<Settings> {
+	const agentDir = path.join(cwd, ".agent");
+	const findLine = find === undefined ? "" : `      find: ${find}\n`;
+	await Bun.write(path.join(agentDir, "config.yml"), `spotlight:\n   experiment:\n      enabled: true\n${findLine}`);
+	return Settings.loadReadOnly({ cwd, agentDir, overrides: { "find.enabled": "on" } });
 }
 
 const firstText = (result: { content: Array<{ type: string; text?: string }> }) =>
@@ -852,6 +862,56 @@ describe("jfind cascade", () => {
 		const text = firstText(await findTool(dir).execute("no-hit", { query: "token parsing", grep_keywords: [] }));
 		expect(text).toContain("passages were verified in 0 of 30 eligible files");
 		expect(text).toContain("scored 30 filenames · read 20 files");
+	});
+
+	it.each([
+		{ find: undefined, ranker: "spotlight", requests: 1 },
+		{ find: false, ranker: "judge", requests: 0 },
+	])("uses and journals the $ranker filename ranker with the experiment on", async ({ find, ranker, requests }) => {
+		const cwd = await tree({ "token.ts": "export const token = 1;\n" });
+		const settings = await spotlightFindSettings(cwd, find);
+		const manager = SessionManager.inMemory(cwd);
+		const experiment = startSpotlightExperiment(settings, manager)!;
+		const auth = createInMemoryAuthStorage();
+		const rank = vi.spyOn(experiment.client, "rank").mockResolvedValue({
+			scores: { files: [0.9] },
+			inputTokens: 100,
+			costUsd: 0,
+			ms: 1,
+			requestId: null,
+		});
+		const judge = new FakeJudge(() => 0.9);
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+		try {
+			await new FindTool({
+				cwd,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings,
+				modelRegistry: new ModelRegistry(auth),
+				spotlight: experiment,
+			}).execute("search", { query: "parse a token", grep_keywords: [] });
+
+			expect(manager.getEntries()).toContainEqual(
+				expect.objectContaining({
+					type: "custom",
+					customType: SPOTLIGHT_ENTRY.find,
+					data: expect.objectContaining({ toolCallId: "search", ranker }),
+				}),
+			);
+			expect(rank).toHaveBeenCalledTimes(requests);
+		} finally {
+			experiment.client.close();
+			auth.close();
+			await manager.close();
+		}
+	});
+
+	it("omits the Spotlight ranker from omp find when only Spotlight filename ranking is disabled", async () => {
+		const spotlight = standaloneFindSpotlight(await spotlightFindSettings(await tree({}), false));
+		spotlight?.client.close();
+		expect(spotlight).toBeUndefined();
 	});
 
 	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {
