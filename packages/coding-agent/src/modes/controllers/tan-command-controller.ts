@@ -176,7 +176,7 @@ export class TanCommandController {
 			session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? parentSessionId : undefined);
 		const thinkingLevel = session.configuredThinkingLevel();
 		const systemPrompt = [...session.systemPrompt];
-		const systemPromptToolCommandNames = session.promptToolCommandNames;
+		const systemPromptToolCommands = session.promptToolCommands;
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		const toolNames = session.getEnabledToolNames();
@@ -299,7 +299,7 @@ export class TanCommandController {
 								model,
 								thinkingLevel,
 								systemPrompt,
-								systemPromptToolCommandNames,
+								systemPromptToolCommands,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),

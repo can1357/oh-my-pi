@@ -93,7 +93,12 @@ const SECOND_MODEL = createModel("mock-b");
 const PERSISTENT_MODEL = getBundledModel("openai-codex", "gpt-5.6-luna");
 /** A model whose prompt cache is declared to last an hour. */
 const HOUR_MODEL: Model = { ...createModel("mock-hour"), promptCache: { short: 3600 } };
-const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL, HOUR_MODEL];
+/** A model whose API carries mid-conversation tool changes. */
+const CARRYING_MODEL = {
+	...createModel("mock-carrying"),
+	compat: { ...FIRST_MODEL.compat, supportsMidConversationToolChanges: true },
+} as Model;
+const MODELS = [FIRST_MODEL, SECOND_MODEL, PERSISTENT_MODEL, HOUR_MODEL, CARRYING_MODEL];
 
 function newSession(options: SessionOptions = {}): TestSession {
 	const model = options.model ?? FIRST_MODEL;
@@ -441,6 +446,46 @@ describe("tool roster changes against a warm prompt cache", () => {
 			const resumed = await upgrade(transcript.sessionManager);
 
 			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+		});
+
+		/** A transcript another omp version wrote, whose last head still holds the spec of the withdrawn `read`. */
+		async function withdrawnTranscript() {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({ sessionManager, model: CARRYING_MODEL });
+			await roster(live, BOTH);
+			await live.session.prompt("first");
+			await roster(live, ["bash"]);
+			await live.session.prompt("second");
+			expect(live.wireTools).toEqual([BOTH, ["bash"]]);
+			for (const entry of sessionManager.getEntries()) {
+				if (entry.type !== "custom" || entry.customType !== "committed-head") continue;
+				Object.assign(entry.data as object, { version: "0.0.1" });
+			}
+			return { sessionManager, systemPrompt: live.systemPrompts[1]!, readSchema: live.wireSchemas[0]!.read };
+		}
+
+		it("folds the saved head after an upgrade when a withdrawn tool enabled again takes another call grammar", async () => {
+			const { sessionManager } = await withdrawnTranscript();
+			const readSpec = { customFormat: { syntax: "lark", definition: "start: /x/" } } as const;
+			const resumed = await upgrade(sessionManager, { model: CARRYING_MODEL, readSpec }, BOTH);
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read,bash;changed"]);
+			expect(resumed.wireSpecs[0]).toContain("start: /x/");
+		});
+
+		it("tells the model about a withdrawn tool the new version reshaped once a carry declares it again", async () => {
+			const { sessionManager, systemPrompt, readSchema } = await withdrawnTranscript();
+			const resumed = await upgrade(
+				sessionManager,
+				{ model: CARRYING_MODEL, readParameters: type({ path: "string" }), extraTools: [createTool("glob")] },
+				BOTH,
+			);
+			await roster(resumed, [...BOTH, "glob"]);
+			await resumed.session.prompt("third");
+
+			expect(resumed.systemPrompts.at(-1)).toEqual(systemPrompt);
+			expect(resumed.wireSchemas.at(-1)!.read).toEqual(readSchema);
+			expect(notices(resumed).at(-1)).toMatchObject({ details: { changed: ["read"] } });
 		});
 
 		it("records a security change that renders the same head, so a later resume keeps it", async () => {

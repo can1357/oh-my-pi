@@ -652,6 +652,12 @@ export interface BuildSystemPromptOptions {
 	subagent?: boolean;
 }
 
+/**
+ * Tool commands a system prompt lists, by name: the schema hash of one whose `--help` it inlines, null
+ * for one with a catalog line alone.
+ */
+export type PromptToolCommands = ReadonlyMap<string, string | null>;
+
 /** Result of building provider-facing system prompt messages. */
 export interface BuildSystemPromptResult {
 	/** Ordered system prompt blocks. Providers should preserve entries as distinct messages/blocks. */
@@ -666,6 +672,8 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
+	/** Schemas behind the help this prompt inlines for commands in `toolCommandCatalogNames`. */
+	toolCommandHashes?: PromptToolCommands;
 	/** Tool catalog block 0 renders; undefined when omitted. */
 	toolCatalog?: RenderedToolCatalog;
 }

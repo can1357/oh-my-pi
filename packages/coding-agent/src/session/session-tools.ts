@@ -66,7 +66,7 @@ import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
-import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
+import { type BuildSystemPromptResult, type PromptToolCommands, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
 	type ApprovalMode,
@@ -278,6 +278,8 @@ interface SessionToolsOptions {
 	systemPromptSources?: SystemPromptSources;
 	/** Tool commands `baseSystemPrompt` lists ({@link BuildSystemPromptResult.toolCommandCatalogNames}). */
 	toolCommandCatalogNames?: readonly string[];
+	/** See {@link BuildSystemPromptResult.toolCommandHashes}. */
+	toolCommandHashes?: PromptToolCommands;
 	/** The head a resumed transcript was last sent with, kept while its cache may still be warm. */
 	restoredHead?: PersistedHead;
 	skills?: Skill[];
@@ -430,7 +432,7 @@ export const cfgSecuritySettings = combine({
 const parameterHashes = new WeakMap<object, string>();
 
 /** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
-function parameterHash(tool: AgentTool): string {
+export function parameterHash(tool: AgentTool): string {
 	const parameters = tool.parameters as object;
 	let hash = parameterHashes.get(parameters);
 	if (hash === undefined) {
@@ -540,16 +542,16 @@ interface CommittedHead {
 	readonly surface: PromptSurface;
 	readonly promptSkills: Skill[];
 	readonly signature: string | undefined;
-	readonly toolCommandNames: ReadonlySet<string>;
+	readonly promptToolCommands: PromptToolCommands;
 	readonly routedToolCommandNames: ReadonlySet<string>;
 	/** Active tool names the head declares. */
 	readonly activeToolNames: readonly string[];
-	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
+	/** {@link parameterHash} of the live schema of each tool in {@link wire}, standby included, when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
 	/** See {@link PersistedHeadData.security}. */
 	readonly security: string | undefined;
 	/** See {@link PersistedHeadData.toolCommands}. */
-	readonly toolCommands: readonly string[] | undefined;
+	readonly toolCommands: PersistedHeadData["toolCommands"];
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -596,8 +598,11 @@ export interface PersistedHeadData {
 	readonly parameterHashes?: Readonly<Record<string, string>>;
 	/** The security settings the head was rendered under, serialized. Absent in older entries. */
 	readonly security?: string;
-	/** Built-in tool commands the system prompt's catalog lists. Absent in older entries. */
-	readonly toolCommands?: readonly string[];
+	/**
+	 * Built-in tool commands the system prompt lists: the schema hash of one whose `--help` it inlines,
+	 * null for one with a catalog line alone. Absent in older entries.
+	 */
+	readonly toolCommands?: Readonly<Record<string, string | null>>;
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -621,9 +626,14 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
 	const security = typeof data.security === "string" ? data.security : undefined;
-	const toolCommands = Array.isArray(data.toolCommands)
-		? data.toolCommands.filter((name): name is string => typeof name === "string")
-		: undefined;
+	let toolCommands: Record<string, string | null> | undefined;
+	if (isRecord(data.toolCommands)) {
+		toolCommands = {};
+		for (const [name, hash] of Object.entries(data.toolCommands)) {
+			if (hash !== null && typeof hash !== "string") return undefined;
+			toolCommands[name] = hash;
+		}
+	}
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -680,7 +690,7 @@ export interface HeadFold {
 	/** See {@link PersistedHeadData.security}. */
 	readonly security?: string;
 	/** See {@link PersistedHeadData.toolCommands}. */
-	readonly toolCommands?: readonly string[];
+	readonly toolCommands?: PersistedHeadData["toolCommands"];
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -789,13 +799,13 @@ export class SessionTools {
 	#transportDemotedNames = new Set<string>();
 	#bindsMcpToEval: SessionToolsOptions["bindsMcpToEval"];
 	/**
-	 * Tool command names the current base system prompt renders in its catalog
+	 * Tool commands the current base system prompt renders in its catalog
 	 * (the last rebuild's {@link BuildSystemPromptResult.toolCommandCatalogNames}). Consulted
 	 * when a pending mount notice is delivered: a command the outgoing prompt already
 	 * lists is recorded as announced without a redundant notice line. Empty when the
 	 * prompt carries no catalog (no mounts, or a custom prompt that omits the section).
 	 */
-	#basePromptToolCommandNames: ReadonlySet<string> = new Set();
+	#basePromptToolCommands: PromptToolCommands = new Map();
 	/**
 	 * Mounted MCP commands whose route line, with its catalog summary, the
 	 * committed base prompt renders. A command mounted since needs a notice even
@@ -899,7 +909,6 @@ export class SessionTools {
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
 		this.#systemPromptSources = options.systemPromptSources;
-		this.#basePromptToolCommandNames = new Set(options.toolCommandCatalogNames);
 		this.#skills = options.skills ?? [];
 		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
@@ -923,7 +932,7 @@ export class SessionTools {
 		}
 		this.#presentedMounts = this.#collectPresentedMounts();
 		this.#promptSurface = this.#derivePromptSurface();
-		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
+		this.#setBasePromptToolCommands(options);
 		this.#restartSeq = host.forcedSeq();
 		const restored = options.restoredHead;
 		const model = host.model();
@@ -995,8 +1004,8 @@ export class SessionTools {
 	}
 
 	/** Tool commands the current base system prompt lists. */
-	get promptToolCommandNames(): readonly string[] {
-		return [...this.#basePromptToolCommandNames];
+	get promptToolCommands(): PromptToolCommands {
+		return this.#basePromptToolCommands;
 	}
 
 	/**
@@ -2075,8 +2084,13 @@ export class SessionTools {
 		for (const name of names) mountedNames.add(name);
 	}
 
-	#setBasePromptToolCommandNames(names: readonly string[] | undefined): void {
-		this.#basePromptToolCommandNames = new Set(names);
+	#setBasePromptToolCommands({
+		toolCommandCatalogNames = [],
+		toolCommandHashes,
+	}: Pick<BuildSystemPromptResult, "toolCommandCatalogNames" | "toolCommandHashes">): void {
+		this.#basePromptToolCommands = new Map(
+			toolCommandCatalogNames.map(name => [name, toolCommandHashes?.get(name) ?? null]),
+		);
 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
 	}
 
@@ -2164,7 +2178,7 @@ export class SessionTools {
 				...previous,
 				wire,
 				activeToolNames: this.getActiveToolNames(),
-				parameterHashes: this.#liveParameterHashes(previous.parameterHashes),
+				parameterHashes: this.#declaredParameterHashes(wire, previous.parameterHashes),
 				toolsHash: headHashes(previous.systemPrompt, wire).toolsHash,
 			};
 			this.#heads.set(head.modelKey, head);
@@ -2179,7 +2193,7 @@ export class SessionTools {
 			this.#systemPromptSources = built.sources;
 			this.#promptSurface = rendered.candidate;
 			this.#headSignature = rendered.signature;
-			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
+			this.#setBasePromptToolCommands(built);
 			this.#host.clearMemoryPromotionSnapshot();
 		}
 		// Notice baselines follow only what a render (or a renderer-less head) actually declares.
@@ -2200,11 +2214,20 @@ export class SessionTools {
 		this.#host.onHeadFolded({ ...this.#foldOf(head), changed, cause });
 	}
 
-	/** {@link parameterHash} of each live tool; names in `kept` keep the hash they were declared with. */
-	#liveParameterHashes(kept?: ReadonlyMap<string, string>): Map<string, string> {
-		return new Map(
-			this.#host.agent.state.tools.map(tool => [tool.name, kept?.get(tool.name) ?? parameterHash(tool)]),
-		);
+	/**
+	 * {@link parameterHash} of each live tool and each `wire` standby one; names in `kept` keep the hash they
+	 * were declared with. A withdrawn tool stays in `kept`: enabled again, it is declared with its old spec.
+	 */
+	#declaredParameterHashes(wire: WireTools | undefined, kept?: ReadonlyMap<string, string>): Map<string, string> {
+		const hashes = new Map(kept);
+		for (const tool of this.#host.agent.state.tools) {
+			if (!hashes.has(tool.name)) hashes.set(tool.name, parameterHash(tool));
+		}
+		for (const { name } of wire?.standby ?? []) {
+			const tool = hashes.has(name) ? undefined : this.#toolRegistry.get(name);
+			if (tool) hashes.set(name, parameterHash(tool));
+		}
+		return hashes;
 	}
 
 	/** `head` as persisted. */
@@ -2247,17 +2270,19 @@ export class SessionTools {
 			surface: this.#promptSurface,
 			promptSkills: this.#promptSkills,
 			signature: this.#headSignature,
-			toolCommandNames: this.#basePromptToolCommandNames,
+			promptToolCommands: this.#basePromptToolCommands,
 			routedToolCommandNames: this.#basePromptRoutedToolCommandNames,
 			activeToolNames: [...activeToolNames],
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
-				: this.#liveParameterHashes(),
+				: this.#declaredParameterHashes(wire),
 			security: restored ? restored.security : this.#securityKey(),
 			toolCommands: restored
 				? restored.toolCommands
-				: [...this.#basePromptToolCommandNames].filter(name => this.#toolCommands?.builtInNames.has(name)),
+				: Object.fromEntries(
+						[...this.#basePromptToolCommands].filter(([name]) => this.#toolCommands?.builtInNames.has(name)),
+					),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2274,10 +2299,10 @@ export class SessionTools {
 	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
-		// The names follow the prompt: those of another render count only when it has the same bytes.
-		this.#basePromptToolCommandNames = new Set([
-			...(samePromptBlocks(this.#baseSystemPrompt, restored.systemPrompt) ? this.#basePromptToolCommandNames : []),
-			...(restored.toolCommands ?? []),
+		// The commands follow the prompt: those of another render count only when it has the same bytes.
+		this.#basePromptToolCommands = new Map([
+			...(samePromptBlocks(this.#baseSystemPrompt, restored.systemPrompt) ? this.#basePromptToolCommands : []),
+			...Object.entries(restored.toolCommands ?? {}),
 		]);
 		this.#baseSystemPrompt = restored.systemPrompt;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
@@ -2313,15 +2338,19 @@ export class SessionTools {
 	/**
 	 * Whether a head another omp version rendered can stay in use under this one. Added, removed and
 	 * reshaped tools ride the roster notice, which needs the declared schemas on record. Not carried: an
-	 * entry without the security settings or commands it was rendered from, a built-in command the catalog
-	 * lists that is gone, another tool-call dialect, and a declared tool that is now a bash command or is
-	 * called in another form (grammar, wire name, provider-native), which the notice cannot describe.
+	 * entry without the security settings, commands or schemas it was rendered from, a listed built-in
+	 * command that is gone or whose inlined help has another schema, another tool-call dialect, a declared
+	 * tool that is now a bash command, and a tool the head holds a spec for, withdrawn ones included, that
+	 * is called in another form (grammar, wire name, provider-native), which the notice cannot describe.
 	 */
 	#carriesUpgrade(persisted: PersistedHead): boolean {
 		const { version, wire, parameterHashes, security, toolCommands } = persisted;
 		if (version === undefined || !wire || !parameterHashes || security === undefined || !toolCommands) return false;
 		const mounted = this.#toolCommands?.mountedNames;
-		if (toolCommands.some(name => !mounted?.has(name))) return false;
+		for (const [name, hash] of Object.entries(toolCommands)) {
+			const tool = mounted?.has(name) ? this.#toolRegistry.get(name) : undefined;
+			if (!tool || (hash !== null && hash !== parameterHash(tool))) return false;
+		}
 		if (wire.tools.some(tool => mounted?.has(tool.name))) return false;
 		let live: WireTools | undefined;
 		try {
@@ -2331,10 +2360,11 @@ export class SessionTools {
 			return false;
 		}
 		if (!live || live.dialect !== wire.dialect) return false;
-		const declared = new Map(wire.tools.map(tool => [tool.name, tool]));
-		return live.tools.every(tool => {
-			const sent = declared.get(tool.name);
-			return !sent || callForm(sent) === callForm(tool);
+		// A disabled tool counts too: enabled later, a carry declares it with the saved spec.
+		return [...wire.tools, ...wire.standby].every(sent => {
+			if (parameterHashes[sent.name] === undefined) return false;
+			const tool = this.#toolRegistry.get(sent.name);
+			return !tool || callForm(sent) === callForm(tool);
 		});
 	}
 
@@ -2345,7 +2375,7 @@ export class SessionTools {
 		this.#promptSurface = head.surface;
 		this.#promptSkills = head.promptSkills;
 		this.#headSignature = head.signature;
-		this.#basePromptToolCommandNames = head.toolCommandNames;
+		this.#basePromptToolCommands = head.promptToolCommands;
 		this.#basePromptRoutedToolCommandNames = head.routedToolCommandNames;
 		this.#headModelKey = head.modelKey;
 		this.#applyAgentSystemPrompt(head.systemPrompt);
@@ -2593,7 +2623,7 @@ export class SessionTools {
 		// Calls are checked against the live schema while the model still sees the declared one.
 		const changed = liveTools
 			.filter(tool => {
-				const declaredHash = head.parameterHashes.get(tool.name);
+				const declaredHash = declared.has(tool.name) ? head.parameterHashes.get(tool.name) : undefined;
 				return declaredHash !== undefined && declaredHash !== parameterHash(tool);
 			})
 			.map(tool => tool.name);
@@ -2993,7 +3023,7 @@ export class SessionTools {
 		this.#ensureAnnouncedMountsSeeded();
 		let changed = false;
 		for (const name of pending.added) {
-			if (!this.#basePromptToolCommandNames.has(name)) continue;
+			if (!this.#basePromptToolCommands.has(name)) continue;
 			pending.added.delete(name);
 			this.#announcedMounts.add(name);
 			changed = true;
@@ -3039,7 +3069,7 @@ export class SessionTools {
 			// head was committed (the committed head never declared their route).
 			for (const name of pending.added) {
 				if (
-					(baseCatalogDelivered && this.#basePromptToolCommandNames.has(name)) ||
+					(baseCatalogDelivered && this.#basePromptToolCommands.has(name)) ||
 					(baseRoutesDelivered && this.#basePromptRoutedToolCommandNames.has(name))
 				) {
 					announcedMounts.add(name);

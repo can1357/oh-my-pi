@@ -320,7 +320,7 @@ import {
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
-import { toolReadsSkillUris } from "../system-prompt";
+import { type PromptToolCommands, toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
 	newSessionThinkingLevel,
@@ -3516,6 +3516,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
 			toolCommandCatalogNames: config.toolCommandCatalogNames,
+			toolCommandHashes: config.toolCommandHashes,
 			restoredHead: this.#persistedHeadFor(this.model),
 			skills: config.skills,
 			publishesSkills: config.publishesSkills,
@@ -8077,13 +8078,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
 		// A fold that reproduced the branch's persisted head changes nothing on the wire, and on disk only
-		// the security settings a resume compares.
+		// the security settings and command schemas a resume compares.
 		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
 		const sameBytes =
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
 			persisted.toolsHash === fold.toolsHash;
-		if (sameBytes && persisted.security === fold.security) return;
+		if (
+			sameBytes &&
+			persisted.security === fold.security &&
+			Bun.deepEquals(persisted.toolCommands, fold.toolCommands)
+		) {
+			return;
+		}
 		this.#unpersistedHead = fold;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
@@ -9685,8 +9692,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Tool commands the base system prompt lists. */
-	get promptToolCommandNames(): readonly string[] {
-		return this.#tools.promptToolCommandNames;
+	get promptToolCommands(): PromptToolCommands {
+		return this.#tools.promptToolCommands;
 	}
 
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */

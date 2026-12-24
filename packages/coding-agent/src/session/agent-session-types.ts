@@ -53,6 +53,7 @@ import type { ShellStream } from "../tools/shell-steps";
 import type { JobWidgetView } from "../tools/details/job-widget";
 import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SystemPromptSources } from "./context-usage";
+import type { PromptToolCommands } from "../system-prompt";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
@@ -427,6 +428,8 @@ export interface AgentSessionConfig {
 	systemPromptSources?: SystemPromptSources;
 	/** Tool commands the initial base prompt lists, as returned by `buildSystemPrompt`. */
 	toolCommandCatalogNames?: readonly string[];
+	/** Schemas behind the help the initial base prompt inlines for those commands. */
+	toolCommandHashes?: PromptToolCommands;
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */

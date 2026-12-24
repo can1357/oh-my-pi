@@ -1,4 +1,5 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -6,7 +7,12 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { persistedHeadOf } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { BUILTIN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 /** `ast_grep`'s line in the system prompt's command catalog. */
 const LISTED_COMMAND = "- `ast_grep` ";
@@ -52,7 +58,7 @@ it.each<[string, (parent: AgentSession) => Partial<CreateAgentSessionOptions>, b
 		"copied to a /tan fork",
 		parent => ({
 			systemPrompt: [...parent.systemPrompt],
-			systemPromptToolCommandNames: parent.promptToolCommandNames,
+			systemPromptToolCommands: parent.promptToolCommands,
 		}),
 		true,
 	],
@@ -94,6 +100,43 @@ it("folds a warm saved head once an update turns a tool it declares into a bash 
 });
 
 it.each([
+	["folds", "reshapes a built-in command whose help it inlines", "inline", true, false],
+	["keeps", "leaves the built-in commands whose help it inlines alone", "inline", false, true],
+	["keeps", "reshapes a built-in command it lists without help", "catalog", true, true],
+] as const)("%s a warm saved head when an update %s", async (_, __, commandDocs, reshaped, kept) => {
+	await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["openai"] });
+	const { sentPrompts, start } = sessionStarter(kit);
+	const sessionManager = SessionManager.inMemory(kit.dir.path());
+	const settings = () =>
+		Settings.isolated({
+			"compaction.enabled": false,
+			"astGrep.enabled": true,
+			"tools.commandDocs": commandDocs,
+		});
+	const live = await start(true, { sessionManager, settings: settings() });
+	await live.prompt("first");
+	expect(sentPrompts[0]?.includes("## ast_grep\n")).toBe(commandDocs === "inline");
+	markSavedByOtherVersion(sessionManager, "\nold wording");
+
+	if (reshaped) {
+		const createAstGrep = BUILTIN_TOOLS.ast_grep;
+		vi.spyOn(BUILTIN_TOOLS, "ast_grep").mockImplementation(async session => {
+			const tool = await createAstGrep(session);
+			return tool && Object.assign(tool, { parameters: type({ renamed_pattern: "string" }) });
+		});
+	}
+	const resumed = await start(true, { sessionManager, settings: settings() });
+	await resumed.prompt("second");
+
+	expect(sentPrompts).toHaveLength(2);
+	if (kept) expect(sentPrompts[1]).toBe(`${sentPrompts[0]}\nold wording`);
+	else {
+		expect(sentPrompts[1]).not.toContain("old wording");
+		expect(sentPrompts[1]).toContain("renamed_pattern");
+	}
+});
+
+it.each([
 	["still has every command it lists", true],
 	["adds a built-in command", false],
 ])("keeps a warm saved head when an update %s", async (_, listed) => {
@@ -102,7 +145,7 @@ it.each([
 	const sessionManager = SessionManager.inMemory(kit.dir.path());
 	const live = await start(listed, { sessionManager });
 	await live.prompt("first");
-	const listedCommands = live.promptToolCommandNames;
+	const listedCommands = [...live.promptToolCommands.keys()];
 	expect(listedCommands.includes("ast_grep")).toBe(listed);
 	expect(listedCommands).not.toHaveLength(0);
 	markSavedByOtherVersion(sessionManager, "\nold wording");
@@ -113,5 +156,5 @@ it.each([
 	expect(sentPrompts).toHaveLength(2);
 	expect(sentPrompts[1]).toBe(`${sentPrompts[0]}\nold wording`);
 	// A fork that copies this prompt records the commands it lists, not those of the new version's render.
-	expect(resumed.promptToolCommandNames).toEqual(listedCommands);
+	expect([...resumed.promptToolCommands.keys()]).toEqual(listedCommands);
 });

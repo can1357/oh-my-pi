@@ -315,6 +315,7 @@ import {
 import {
 	cfgSecuritySettings,
 	collectMountedMCPToolRoutes,
+	parameterHash,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
 	type SkillVisibilitySnapshot,
@@ -344,6 +345,7 @@ import {
 	loadProjectContextFiles as loadContextFilesInternal,
 	loadSystemPromptTemplateFile,
 	type PromptFiles,
+	type PromptToolCommands,
 	projectSystemPromptToolMetadata,
 	withoutAgentsMd,
 } from "./system-prompt";
@@ -867,8 +869,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
-	/** Tool commands a fixed `systemPrompt` copied from another session lists ({@link AgentSession.promptToolCommandNames}). */
-	systemPromptToolCommandNames?: readonly string[];
+	/** Tool commands a fixed `systemPrompt` copied from another session lists ({@link AgentSession.promptToolCommands}). */
+	systemPromptToolCommands?: PromptToolCommands;
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
@@ -5033,7 +5035,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
-					toolCommandCatalogNames: options.systemPromptToolCommandNames,
+					toolCommandCatalogNames: options.systemPromptToolCommands && [
+						...options.systemPromptToolCommands.keys(),
+					],
+					toolCommandHashes: options.systemPromptToolCommands,
 				};
 			}
 
@@ -5070,9 +5075,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						cfgToolsCommandInline.get(settings),
 					)
 				: undefined;
-			const projection = projectMountedMCPToolCommandGuidance(
-				collectMountedMCPToolRoutes(toolCommands ? listUngroupedToolCommands(toolCommands) : []),
+			const ungroupedCommands = toolCommands ? listUngroupedToolCommands(toolCommands) : [];
+			// A command without a catalog line has its help inlined.
+			const toolCommandHashes = new Map(
+				ungroupedCommands
+					.filter(tool => !toolCommandPromptDocs?.catalog.has(tool.name))
+					.map(tool => [tool.name, parameterHash(tool)]),
 			);
+			const projection = projectMountedMCPToolCommandGuidance(collectMountedMCPToolRoutes(ungroupedCommands));
 			const routedCatalogNames = new Set(
 				projection.mappings
 					.filter(mapping => toolCommandPromptDocs?.catalog.has(mapping.name))
@@ -5237,7 +5247,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
-				return defaultPrompt;
+				return { ...defaultPrompt, toolCommandHashes };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -5249,6 +5259,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolCommandCatalogNames: promptBlocks.some(block => block.includes(toolCommandDocs))
 					? defaultPrompt.toolCommandCatalogNames
 					: undefined,
+				toolCommandHashes,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
@@ -5433,6 +5444,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			systemPrompt,
 			sources: systemPromptSources,
 			toolCommandCatalogNames,
+			toolCommandHashes,
 		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
@@ -6395,6 +6407,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			modelInstructions: selectModelInstructions,
 			systemPromptSources,
 			toolCommandCatalogNames,
+			toolCommandHashes,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
