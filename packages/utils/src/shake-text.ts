@@ -232,7 +232,11 @@ function matchesWholeProseShake(original: string, candidate: string): boolean {
 	return expected === candidate && expectedOmitted === omittedLines;
 }
 
-/** Match unchanged text or in-place shake replacements of whole eligible blocks or Stage 4a prose, never surrounding edits. */
+/**
+ * Match unchanged text or in-place shake replacements of whole eligible blocks or Stage 4a prose, never surrounding edits.
+ * Prose compaction is verified directly against `original`, so consecutive shakes with no committed turn between them
+ * (for example, compacting a block first and then compacting the whole prose block) fail closed and return `false`.
+ */
 export function matchesShakenText(original: string, candidate: string): boolean {
 	if (original === candidate) return true;
 	if (!candidate.includes("[shaken ~") && !candidate.includes("compacted (~")) return false;

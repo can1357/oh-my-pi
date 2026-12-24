@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Kept live Antigravity CLI conversations intact after Stage 4a prose shake so the next turn resumes in place instead of replaying from scratch ([#24174](https://github.com/can1357/oh-my-pi/pull/24174) by [@eggpeat](https://github.com/eggpeat)).
+- Antigravity CLI now continues the live conversation after shake shortens a long earlier message, instead of replaying the whole chat and possibly failing on the replay size limit ([#24174](https://github.com/can1357/oh-my-pi/pull/24174) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.13] - 2026-12-24
 
