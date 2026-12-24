@@ -198,8 +198,19 @@ function sameStringSet(left: readonly string[], right: readonly string[]): boole
  */
 export const MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT = 16_000;
 
-/** Outcome of loading a rendered mental-model block with fetch failure kept distinct from empty content. */
-export type MentalModelsBlockLoadResult = { ok: true; block: string | undefined } | { ok: false };
+/**
+ * Outcome of loading a rendered mental-model block with fetch failure kept distinct from empty content.
+ * `paused` lists the visible models Hindsight no longer refreshes by itself, whether or not they have content.
+ */
+export type MentalModelsBlockLoadResult =
+	| { ok: true; block: string | undefined; paused: MentalModelSummary[] }
+	| { ok: false };
+
+/** Whether the last refresh failed after the last success, which stops Hindsight's automatic refreshes of the model. */
+function isMentalModelRefreshPaused(model: MentalModelSummary): boolean {
+	if (!model.last_refresh_failed_at) return false;
+	return !model.last_refreshed_at || Date.parse(model.last_refresh_failed_at) > Date.parse(model.last_refreshed_at);
+}
 
 /**
  * Pull the current mental-model snapshot while preserving whether the server
@@ -220,14 +231,14 @@ export async function tryLoadMentalModelsBlock(
 		return { ok: false };
 	}
 
-	const models = (response.items ?? []).filter(
-		m => modelVisibleForTags(m, visibleTags) && typeof m.content === "string" && m.content.trim().length > 0,
-	);
-	if (models.length === 0) return { ok: true, block: undefined };
+	const visible = (response.items ?? []).filter(m => modelVisibleForTags(m, visibleTags));
+	const paused = visible.filter(isMentalModelRefreshPaused);
+	const models = visible.filter(m => typeof m.content === "string" && m.content.trim().length > 0);
+	if (models.length === 0) return { ok: true, block: undefined, paused };
 
 	models.sort((a, b) => a.name.localeCompare(b.name));
 	const block = renderMentalModelsBlock(models, budgetChars);
-	return { ok: true, block: block || undefined };
+	return { ok: true, block: block || undefined, paused };
 }
 
 /**
@@ -368,7 +379,10 @@ function truncateTo(text: string, maxChars: number): string {
 export function summarizeMentalModel(model: MentalModelSummary): string {
 	const tags = model.tags && model.tags.length > 0 ? ` [${model.tags.join(", ")}]` : "";
 	const refreshed = model.last_refreshed_at ? ` (refreshed ${model.last_refreshed_at})` : " (never refreshed)";
-	return `- ${model.id}: ${model.name}${tags}${refreshed}`;
+	const paused = isMentalModelRefreshPaused(model)
+		? ` (automatic refresh paused: failed ${model.last_refresh_failed_at})`
+		: "";
+	return `- ${model.id}: ${model.name}${tags}${refreshed}${paused}`;
 }
 
 /**

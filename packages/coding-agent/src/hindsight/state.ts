@@ -6,7 +6,7 @@ import { findPersistedRecall, persistRecall } from "../memory-backend/recall-ent
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi, RetainResponse } from "./client";
+import type { HindsightClientApi, MentalModelSummary, RetainResponse } from "./client";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -471,6 +471,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 */
 	mentalModelsLoadPromise?: Promise<void>;
 	#mentalModelsLoadGeneration = 0;
+	/** Paused models from the latest load, held until a turn starts: nothing listens for notices during startup. */
+	#pausedMentalModels: MentalModelSummary[] = [];
+	/** Load that produced the list above, so an older load that finishes last cannot replace it. */
+	#pausedMentalModelsGeneration = 0;
+	/** Failures already shown, as `<id> <failure time>`. Kept across `/new`: the user has seen them. */
+	readonly #warnedMentalModelFailures = new Set<string>();
 	unsubscribe?: () => void;
 	/** Alias states delegate persistence config to a primary parent state. */
 	aliasOf?: HindsightSessionStateApi;
@@ -861,6 +867,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (this.config.mentalModelsEnabled && this.mentalModelsLoadPromise && this.mentalModelsLoadedAt === undefined) {
 			await Promise.race([this.mentalModelsLoadPromise, Bun.sleep(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS)]);
 		}
+		this.#warnPausedMentalModels();
 
 		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 
@@ -896,6 +903,24 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			context: context ?? undefined,
 			commit: () => this.#commitRecall(generation, context ?? "", true),
 		};
+	}
+
+	/** Warns once per failure about models that keep outdated content until the user refreshes them. */
+	#warnPausedMentalModels(): void {
+		const fresh = this.#pausedMentalModels.filter(
+			model => !this.#warnedMentalModelFailures.has(`${model.id} ${model.last_refresh_failed_at}`),
+		);
+		this.#pausedMentalModels = [];
+		if (fresh.length === 0) return;
+		for (const model of fresh) this.#warnedMentalModelFailures.add(`${model.id} ${model.last_refresh_failed_at}`);
+		const ids = memoryNoticeErrorText(fresh.map(model => model.id).join(", "));
+		this.session.emitNotice(
+			"warning",
+			fresh.length === 1
+				? `Mental model ${ids} is no longer refreshed automatically because its last refresh failed, so it may be outdated. Run /memory mm refresh ${ids}`
+				: `${fresh.length} mental models are no longer refreshed automatically because their last refresh failed, so they may be outdated: ${ids}. Run /memory mm refresh <id> for each. /memory mm list marks them all`,
+			HINDSIGHT_NOTICE_SOURCE,
+		);
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
@@ -1020,6 +1045,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.config.mentalModelMaxRenderChars,
 			this.recallTags,
 		);
+		// Kept even when the load missed the first-turn deadline: the warning never touches the prompt.
+		if (result.ok && generation > this.#pausedMentalModelsGeneration) {
+			this.#pausedMentalModels = result.paused;
+			this.#pausedMentalModelsGeneration = generation;
+		}
 		if (generation !== this.#mentalModelsLoadGeneration) return;
 		if (!result.ok) {
 			this.mentalModelsLoadedAt = Date.now();
