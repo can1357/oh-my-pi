@@ -524,7 +524,7 @@ fn possibly_cut_anchors(
 /// counts for a one-line `:raw` read: the file's bytes between LFs, so line 1's
 /// BOM and a CRLF's `\r` are included. `raw` numbers its lines as the
 /// normalized text does, since `normalize_to_lf` leaves a lone `\r` inside its
-/// line.
+/// line. `raw` is walked once, however many `lines` there are.
 fn unshowable_line_rejection(
 	section: &PatchSection,
 	raw: &str,
@@ -534,15 +534,22 @@ fn unshowable_line_rejection(
 	if max_raw_line_bytes == 0 {
 		return None;
 	}
-	lines.iter().find_map(|&line| {
-		let index = usize::try_from(line).ok()?.checked_sub(1)?;
-		let len = raw.split('\n').nth(index)?.len();
-		(len > max_raw_line_bytes).then(|| {
-			EditError::rejected(
-				Rejection::UnseenLines,
-				unshowable_line_message(section.path.as_str(), line, len, max_raw_line_bytes),
-			)
+	// In file order, so sorted by line number.
+	let long = (1u32..)
+		.zip(raw.split('\n'))
+		.filter_map(|(number, text)| {
+			(text.len() > max_raw_line_bytes).then_some((number, text.len()))
 		})
+		.collect::<Vec<_>>();
+	lines.iter().find_map(|&line| {
+		let at = long
+			.binary_search_by_key(&line, |&(number, _)| number)
+			.ok()?;
+		let len = long[at].1;
+		Some(EditError::rejected(
+			Rejection::UnseenLines,
+			unshowable_line_message(section.path.as_str(), line, len, max_raw_line_bytes),
+		))
 	})
 }
 
@@ -1226,6 +1233,21 @@ fn stage_section(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn unshowable_reply_names_the_first_over_limit_line_in_list_order() {
+		let section = PatchSection::new("a.txt".to_owned(), None, String::new());
+		// Line 1 is over 5 bytes only with both its BOM and its `\r`.
+		let raw = "\u{feff}ab\r\ncd\nxxxxxx\nyy\nzzzzzzz";
+		let reply = |lines: &[u32]| {
+			unshowable_line_rejection(&section, raw, lines, 5).map(|error| error.to_string())
+		};
+		let names = |line, len| Some(unshowable_line_message("a.txt", line, len, 5));
+		assert_eq!(reply(&[5, 3]), names(5, 7));
+		assert_eq!(reply(&[2, 2, 3, 5, 3]), names(3, 6));
+		assert_eq!(reply(&[0, 6, 2, 4, 2]), None);
+		assert_eq!(reply(&[0, 6, 1]), names(1, 6));
+	}
 
 	#[test]
 	fn shifted_images_maps_through_insertions() {
