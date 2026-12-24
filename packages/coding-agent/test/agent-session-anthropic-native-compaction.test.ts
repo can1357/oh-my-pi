@@ -144,7 +144,7 @@ describe("AgentSession Anthropic native compaction", () => {
 			agentDir: tempDir.path(),
 			sessionManager,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() }),
 			// Intent tracing is off by default outside the interactive TUI; the prefix check needs its field.
 			settings: Settings.isolated({
 				"compaction.methodOrder": ["remote"],

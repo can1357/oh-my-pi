@@ -44,7 +44,10 @@ describe("ModelRegistry LM Studio Fixes", () => {
 	let tempDir: string;
 	let authStorage: AuthStorage;
 	const createRegistry = async (fetch: FetchImpl) => {
-		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.json"), { fetch });
+		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.json"), {
+			settings: Settings.isolated(),
+			fetch,
+		});
 		await registry.refresh();
 		return registry;
 	};
@@ -268,6 +271,7 @@ describe("empty-fallback login placeholder vs. wire auth", () => {
 		storages.push(storage);
 		if (login) await storage.oauth.login(login.provider, { onAuth: () => {}, onPrompt: async () => login.key });
 		const registry = new ModelRegistry(storage, path.join(tempDir, "models.yml"), {
+			settings: Settings.isolated(),
 			cacheDbPath: path.join(tempDir, "models.db"),
 			fetch: hermeticFetch,
 		});

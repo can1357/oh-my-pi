@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, type Mock, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -62,7 +63,7 @@ async function spawn(routeOnly = false): Promise<{ exitCode: number; requests: s
 			? source(provider, sourceOptions)
 			: undefined,
 	);
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	const { requests, sourceSelector, targetSelector } = mockPrewalkModels(modelRegistry, cwd, routeOnly, "auto");
 
 	try {

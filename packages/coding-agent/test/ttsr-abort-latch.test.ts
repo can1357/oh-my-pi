@@ -46,7 +46,9 @@ beforeAll(async () => {
 	fs.mkdirSync(sharedDir, { recursive: true });
 	sharedAuthStorage = await AuthStorage.create(path.join(sharedDir, "auth.db"));
 	sharedAuthStorage.keys.setRuntime("anthropic", "test-key");
-	sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir, "models.yml"));
+	sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir, "models.yml"), {
+		settings: Settings.isolated(),
+	});
 });
 
 afterAll(() => {

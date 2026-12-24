@@ -205,7 +205,9 @@ describe("AgentSession retry delay cap", () => {
 		tempDir = TempDir.createSync("pi-retry-cap-");
 		// Fake Copilot keys must not reach github.com through the background billing probe.
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"), { copilotBillingProbe: false });
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
 	});
 
 	beforeEach(async () => {
@@ -386,7 +388,12 @@ describe("AgentSession retry delay cap", () => {
 			await storage.limits.markReached("opencode-go", "sibling-session", { retryAfterMs, providerTimed });
 			if (prior.restart) storage = await isolatedStorage(options, store);
 		}
-		return { storage, registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")) };
+		return {
+			storage,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml"), {
+				settings: Settings.isolated(),
+			}),
+		};
 	}
 
 	interface ReportCase {
@@ -700,7 +707,9 @@ describe("AgentSession retry delay cap", () => {
 			const stamps = { future: reset, expired: reset - 7200, malformed: "later" };
 			const { session, requested, times, events } = await run({
 				model: CODEX,
-				registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+				registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml"), {
+					settings: Settings.isolated(),
+				}),
 				pool: sessionId,
 				settings: { ...WAIT_FOR_RESET, "retry.maxDelayMs": 300_000, "retry.waitForUsageReset": optedIn },
 				replies: async ({ model, n }) => {
@@ -854,7 +863,9 @@ describe("AgentSession retry delay cap", () => {
 		const keys: string[] = [];
 		const { session, times, events } = retrySession({
 			model: CODEX,
-			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml"), {
+				settings: Settings.isolated(),
+			}),
 			pool: sessionId,
 			settings: WAIT_FOR_RESET,
 			clock: false,
@@ -1338,7 +1349,9 @@ describe("AgentSession retry delay cap", () => {
 		const keys: string[] = [];
 		const { session } = await run({
 			model: "devin/swe-1-6",
-			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml"), {
+				settings: Settings.isolated(),
+			}),
 			pool: true,
 			replies: ({ options }) => {
 				const key = keyOf(options);

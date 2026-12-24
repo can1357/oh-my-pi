@@ -31,7 +31,7 @@ const cleanups: (() => Promise<void>)[] = [];
 const sharedAuthStorage = createInMemoryAuthStorage();
 sharedAuthStorage.keys.setRuntime("mock", "test-key");
 sharedAuthStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(sharedAuthStorage);
+const modelRegistry = new ModelRegistry(sharedAuthStorage, undefined, { settings: Settings.isolated() });
 
 afterAll(() => sharedAuthStorage.close());
 afterEach(async () => {

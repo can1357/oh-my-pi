@@ -54,7 +54,9 @@ async function createSession(
 ): Promise<AgentSession> {
 	authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]);
-	modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+	modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+		settings: Settings.isolated(),
+	});
 	const created = new AgentSession({
 		agent: new Agent({ promptCacheKey, initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 		sessionManager: SessionManager.inMemory(),

@@ -3,6 +3,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -38,7 +39,7 @@ async function spawnTaskAgent({ parent: parentLevel, thinkingLevel, taskRole }: 
 	const model = Object.assign(createMockModel({ reasoning: true, handler: { content: ["done"] } }), {
 		thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } as const,
 	});
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
 	const bundledTask = getBundledAgent("task");
 	if (!bundledTask) throw new Error("Missing bundled task agent");

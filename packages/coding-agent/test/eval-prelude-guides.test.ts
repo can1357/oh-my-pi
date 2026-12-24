@@ -31,7 +31,7 @@ describe("Eval first-call guide messages", () => {
 		dir = temp.path();
 		authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	});
 	afterAll(async () => {
 		for (const session of sessions) await session.dispose();

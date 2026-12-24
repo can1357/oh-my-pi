@@ -114,7 +114,7 @@ export async function mockModelSession(
 		}),
 		sessionManager: sessionManager ?? SessionManager.inMemory(dir.path()),
 		settings: Settings.isolated(settings),
-		modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml")),
+		modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { settings: Settings.isolated() }),
 	});
 	return {
 		session,
