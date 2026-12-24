@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed collab guest replicas reporting Delivered for IRC messages that ran a local turn with guest credentials; such sends now fail with a clear error naming the replica. ([#22519](https://github.com/can1357/oh-my-pi/pull/22519) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -2417,8 +2417,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  #beginInFlight/#endInFlight so the turn is tracked and its settle re-drains anything that
 	 *  stranded during it. Park follow-ups held by a user interrupt so the wake turn's loop does
 	 *  not consume them. Restore them afterwards; the interrupt still suppresses their auto-resume.
-	 *  Returns whether the wake dispatches: false when it parked or deferred the records instead. */
+	 *  Returns whether the wake dispatches: false when it parked, deferred or dropped the records instead. */
 	#startIrcWake(wakeRecords: AgentMessage[]): boolean {
+		// Every IRC wake reaches a prompt through here. Once the replica header is installed a guest
+		// never runs an IRC turn locally, so the records are dropped. Before that, a join still pending
+		// ({@link isCollabReplica} only) leaves them to the local transcript, which the switch clears if the join succeeds.
+		if (this.sessionManager.getHeader()?.forkTrigger === "collab") return false;
 		if (this.#queueDrainPauseDepth > 0) {
 			this.#irc.queueAside(wakeRecords);
 			return false;
@@ -2521,6 +2525,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// agent.prompt() claims streaming with no await in between, and the
 				// yield contract above mutates synchronously, so no install can
 				// interleave here.
+				// A /join can install the replica header during the wait: repeat the entry gate.
+				// The records were shown at delivery, to the transcript the replica replaced.
+				if (this.sessionManager.getHeader()?.forkTrigger === "collab") {
+					logger.warn("IRC wake dropped: the session became a collab replica", { records: records.length });
+					return;
+				}
 				if (this.#workPoolYieldItems.length > 0) {
 					// A pooled turn owns this worker (installed, running, or
 					// dispatch-imminent): park wake-intended records where pooled
@@ -17279,8 +17289,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
+	/** Whether IRC delivery is refused: a guest holds this session, or its header is a "collab" fork. */
+	get refusesIrcDelivery(): boolean {
+		return this.#collabReplica || this.sessionManager.getHeader()?.forkTrigger === "collab";
+	}
+
 	/** Delivers an IRC message into this recipient session. */
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+		// A guest replica would run the turn with guest credentials; the IRC bus refuses it before enqueueing.
+		if (this.refusesIrcDelivery) {
+			return Promise.reject(
+				new Error(
+					"Collab guest replica cannot receive IRC messages: a local turn would run with guest credentials.",
+				),
+			);
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
 	}

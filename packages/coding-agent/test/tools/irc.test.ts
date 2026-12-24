@@ -3,6 +3,7 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -15,6 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -32,15 +34,21 @@ interface FakeSession {
 	setOutcome: (outcome: "injected" | "woken") => void;
 	/** Cause the next deliverIrcMessage call to throw. */
 	setError: (error: Error) => void;
+	/** Flip whether the session reports itself as a collab guest replica. */
+	setCollabReplica: (value: boolean) => void;
 }
 
-function makeFakeSession(): FakeSession {
+function makeFakeSession(options: { collabReplica?: boolean } = {}): FakeSession {
 	let outcome: "injected" | "woken" = "injected";
 	let nextError: Error | null = null;
+	let collabReplica = options.collabReplica === true;
 	const delivered: IrcMessage[] = [];
 	const relayed: CustomMessage[] = [];
 	const session = {
 		isStreaming: true,
+		get refusesIrcDelivery() {
+			return collabReplica;
+		},
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			if (nextError) {
 				const err = nextError;
@@ -64,14 +72,19 @@ function makeFakeSession(): FakeSession {
 		setError: error => {
 			nextError = error;
 		},
+		setCollabReplica: value => {
+			collabReplica = value;
+		},
 	};
 }
 
-function createRealSession(overrides: Record<string, unknown> = {}): {
+function createRealSession(
+	overrides: Record<string, unknown> = {},
+	sessionManager: SessionManager = SessionManager.inMemory("/tmp"),
+): {
 	session: AgentSession;
 	sessionManager: SessionManager;
 } {
-	const sessionManager = SessionManager.inMemory("/tmp");
 	const session = new AgentSession({
 		agent: new Agent({
 			initialState: {
@@ -397,6 +410,80 @@ describe("IRC", () => {
 			// Failed revival never enqueues: the message is lost, not buffered.
 			expect(bus.take("0-Parked")).toBeUndefined();
 		});
+
+		it("refuses a collab guest replica before any mailbox takes the message", async () => {
+			const replica = makeFakeSession({ collabReplica: true });
+			registry.register({ id: "0-Replica", displayName: "task", kind: "sub", session: replica.session });
+
+			const receipt = await send("0-Main", "0-Replica", "run with guest creds?");
+			expect(receipt).toEqual({
+				to: "0-Replica",
+				outcome: "failed",
+				error: expect.stringContaining("collab guest replica"),
+			});
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
+		});
+
+		it("executeSend renders a remote collab guest refusal as could-not-receive, not not-running, when the recipient is absent locally", async () => {
+			// Cross-process: the recipient lives in another omp instance (addressed by
+			// pid) and refuses as a collab guest replica. It is absent from this
+			// sender-local registry, so local absence alone would previously render
+			// 'is not running'; the failed receipt's error is authoritative.
+			const remotePid = process.pid + 4242;
+			const remoteTo = `${remotePid}/0-Replica`;
+			const collabError = `Agent "${remoteTo}" is a collab guest replica and cannot receive IRC messages: a local turn would run with guest credentials.`;
+			vi.spyOn(mesh, "agentMesh").mockReturnValue({
+				send: async (_to: unknown, _from: string, _body: string) => ({
+					to: remoteTo,
+					outcome: "failed",
+					error: collabError,
+				}),
+			} as never);
+			expect(registry.get(remoteTo)).toBeUndefined();
+
+			const result = await executeSend(
+				{ registry, senderId: "0-Main" },
+				{ to: remoteTo, message: "run with guest creds?", remote: true },
+			);
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+			expect(result.isError).toBe(true);
+			expect(text).toContain("could not receive the message");
+			expect(text).not.toContain("is not running");
+			expect(text).toContain("collab guest replica");
+			expect(result.details).toMatchObject({ op: "send", from: "0-Main", to: remoteTo });
+			expect(result.details?.receipts).toEqual([{ to: remoteTo, outcome: "failed", error: collabError }]);
+		});
+
+		it("does not hand a collab guest replica's message to a pending waiter", async () => {
+			const replica = makeFakeSession({ collabReplica: true });
+			registry.register({ id: "0-Replica", displayName: "task", kind: "sub", session: replica.session });
+
+			let received: unknown = "pending";
+			const waiting = bus.wait("0-Replica", {}, 1000).then(msg => {
+				received = msg;
+				return msg;
+			});
+			const receipt = await send("0-Main", "0-Replica", "run with guest creds?");
+			expect(receipt).toEqual({
+				to: "0-Replica",
+				outcome: "failed",
+				error: expect.stringContaining("collab guest replica"),
+			});
+			await new Promise(resolve => setTimeout(resolve, 5));
+			expect(received).toBe("pending");
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
+
+			// Once the replica flag clears, the same pending waiter must still take the next message.
+			replica.setCollabReplica(false);
+			expect(await send("0-Main", "0-Replica", "second")).toEqual({ to: "0-Replica", outcome: "injected" });
+			await new Promise(resolve => setTimeout(resolve, 5));
+			expect(received).toMatchObject({ body: "second" });
+			expect(await waiting).toMatchObject({ body: "second" });
+			expect(replica.delivered).toEqual([]);
+			expect(bus.take("0-Replica")).toBeUndefined();
+		});
 	});
 
 	describe("wake-turn replies to broadcasts", () => {
@@ -541,8 +628,8 @@ describe("IRC", () => {
 	});
 
 	describe("AgentSession.deliverIrcMessage", () => {
-		function realSession(streaming = false) {
-			const { session } = createRealSession();
+		function realSession(streaming = false, sessionManager?: SessionManager) {
+			const { session } = createRealSession({}, sessionManager);
 			sessions.push(session);
 			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 			if (streaming) Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
@@ -615,6 +702,40 @@ describe("IRC", () => {
 			await session.setWorkPoolYieldItems([]);
 			await until(() => promptSpy.mock.calls.length > 0, "the parked wake to resume");
 		});
+		it("drops a wake waiting on a yield change when the session becomes a collab replica meanwhile", async () => {
+			// A file-backed manager: the join below loads a replica file from disk.
+			using dir = TempDir.createSync("@irc-replica-");
+			const { session, promptSpy } = realSession(false, SessionManager.create(dir.path(), dir.path()));
+			const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			const gate = Promise.withResolvers<void>();
+			refresh.mockReturnValueOnce(gate.promise);
+			const cleared = session.setWorkPoolYieldItems([]);
+			const waiting = vi.spyOn(session, "whenWorkPoolYieldSettled");
+			await session.deliverIrcMessage(inbound("msg-join", "status?"));
+			await until(() => waiting.mock.calls.length > 0, "the wake to wait on the yield change");
+
+			const replicaPath = dir.join("replica.jsonl");
+			const header = {
+				type: "session",
+				version: 3,
+				id: "replica",
+				timestamp: new Date().toISOString(),
+				cwd: "/tmp",
+				forkTrigger: "collab",
+			};
+			await Bun.write(replicaPath, `${JSON.stringify(header)}\n`);
+			session.setCollabReplica(true);
+			expect(await session.switchSession(replicaPath, { preserveLocalCwd: true, keepModel: true })).toBe(true);
+			expect(session.sessionManager.getHeader()?.forkTrigger).toBe("collab");
+
+			gate.resolve();
+			await cleared;
+			await until(() => !session.isStreaming, "the wake to settle");
+			expect(promptSpy).not.toHaveBeenCalled();
+			expect(session.ircWakesPending).toBe(false);
+		});
+
 		it("starts one turn for IRC messages and background notices that land within the delivery window", async () => {
 			const { session, promptSpy } = realSession();
 			await session.deliverIrcMessage(inbound("msg-a", "first"));
