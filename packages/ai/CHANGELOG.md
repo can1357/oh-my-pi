@@ -45,6 +45,7 @@
 - Fixed Ollama structured tool calls reusing IDs across turns, preventing unrelated calls from sharing an identity in session history and compaction ([#23520](https://github.com/can1357/oh-my-pi/pull/23520) by [@robbietherobot64](https://github.com/robbietherobot64)).
 - A malformed login from an extension's credential source no longer stops the process or blocks login changes of other providers ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
 - An extension usage provider that throws while checking support no longer hides the usage of all other providers ([#23405](https://github.com/can1357/oh-my-pi/pull/23405) by [@Xytronix](https://github.com/Xytronix)).
+- The auth gateway's Anthropic `/v1/messages` no longer rejects unknown content blocks nested inside `tool_result` (such as Claude Code's `tool_reference`): nested text and image blocks are still validated, and `tool_reference` is preserved so deferred tool loading keeps working ([#23827](https://github.com/can1357/oh-my-pi/issues/23827)).
 
 ## [19.8.11] - 2026-12-23
 
