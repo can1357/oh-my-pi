@@ -1,4 +1,4 @@
-import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
+import { isReadableUrlPath, JSON_SELECTOR_QUERY_KEYS, type ReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
@@ -934,8 +934,6 @@ interface LocatedRead {
 	spec: SchemeSpec;
 	jsonSelector?: JsonSelector;
 }
-
-const JSON_SELECTOR_QUERY_KEYS = new Set(["q", "query", "raw", "compact", "offset", "limit"]);
 
 /** Do not take a selector from a URL with a protocol-owned query or fragment. */
 function parseUrlJsonSelector(url: InternalUrl, queryString: string): JsonSelector | null {

@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Shell } from "@oh-my-pi/pi-natives";
-import type { ReadToolDetails } from "./details/read";
+import { isJsonSelectorQuery, type ReadToolDetails } from "./details/read";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -112,9 +112,9 @@ export function splitJsonQueryTarget(readPath: string): { jsonPath: string; quer
  * `q` is percent-decoded but never form-decoded, so jq's `+` survives.
  */
 export function parseJsonSelector(queryString: string): JsonSelector | null {
+	if (!isJsonSelectorQuery(queryString)) return null;
 	const match = /(?:^|&)(?:q|query)=([^&]*)/.exec(queryString);
 	const params = new URLSearchParams(queryString);
-	if (!match && !["raw", "compact", "offset", "limit"].some(name => params.has(name))) return null;
 	const encodedQuery = match?.[1] || ".";
 	let query: string;
 	try {

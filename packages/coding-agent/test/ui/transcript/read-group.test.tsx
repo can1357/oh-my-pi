@@ -63,6 +63,15 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		}
 	});
 
+	test("a scheme-less URL read with a query links to the URL, not a local file", () => {
+		const group = new ReadGroup();
+		const block = mountBlock(group);
+		group.updateArgs({ path: "www.example.com/s?q=x" }, "a");
+		expect(propsOf(block()).href).toBe("https://www.example.com/s?q=x");
+		group.updateResult(result("ok", { kind: "url" }), false, "a");
+		expect(propsOf(block()).href).toBe("https://www.example.com/s?q=x");
+	});
+
 	test("streaming a compact read redraws its row in place", () => {
 		const group = new ReadGroup();
 		group.setPresenter(block => ({ compact: { label: block.isPartial ? "Reading" : "Read" } }));

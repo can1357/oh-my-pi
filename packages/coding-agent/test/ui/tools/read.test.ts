@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
 import * as url from "node:url";
-import { readPresenter } from "../../../src/ui/tools/read";
+import { readPresenter, type ReadTerm } from "../../../src/ui/tools/read";
 
 const STATE = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
 
@@ -35,10 +35,14 @@ test.each([
 	["a line range after the query", "data/a.json?q=.items:7-9", "data/a.json"],
 	["a selector before the query", "art/a.svg:img?q=what color", "art/a.svg"],
 	["q after another parameter", "data/a.json?raw=1&q=.name", "data/a.json"],
+	["the long name of q", "data/a.json?query=.name", "data/a.json"],
+	["an output flag alone", "data/a.json?raw=1", "data/a.json"],
+	["a page alone", "data/a.json?limit=5&offset=2", "data/a.json"],
 ])("a running read links to the file without its query: %s", (_name, target, file) => {
-	const head = readPresenter.call?.({ path: target }, STATE)?.head;
-	expect(head?.target).toBe(target);
-	expect(head?.href).toBe(fileUrl(file));
+	const view = readPresenter.call?.({ path: target }, STATE);
+	expect(view?.head?.target).toBe(target);
+	expect(view?.head?.href).toBe(fileUrl(file));
+	expect((view?.term as ReadTerm | undefined)?.link?.path).toBe(path.resolve(file));
 });
 
 test("a running read leaves other targets for the client to link", () => {
