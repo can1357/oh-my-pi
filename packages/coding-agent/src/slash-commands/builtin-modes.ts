@@ -41,6 +41,7 @@ import { modelMentionSelector } from "../session/model-mention-syntax";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
+import { dosePresets, formatDoses, parseDoses } from "./helpers/dose";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
@@ -930,6 +931,38 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				}
 			}
 			await runtime.output(formatSamplingParameter(parameter.name, session.agent[parameter.key]));
+		},
+	},
+	{
+		name: "dose",
+		icon: "gauge",
+		description: "Dose the model's neurons for this session, by preset or like L43N1087+0.2",
+		inlineHint: "[preset[*scale] | L<layer>N<neuron>±<dose> ... | off]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const { session } = runtime;
+			const { model } = session;
+			const args = command.args.trim();
+			if (args.toLowerCase() === "off") {
+				await session.setDoses(undefined);
+				await runtime.output("Neuron doses off.");
+				return;
+			}
+			if (!model?.supportsDoses) {
+				return usage(`${model?.name ?? "The current model"} does not take neuron doses.`, runtime);
+			}
+			const presets = dosePresets(model);
+			if (args) {
+				const parsed = parseDoses(args, presets);
+				if ("error" in parsed) return usage(parsed.error, runtime);
+				await session.setDoses({ modelId: model.id, neurons: parsed.neurons });
+			}
+			const { doses } = session;
+			await runtime.output(
+				doses?.modelId === model.id
+					? `Dosing ${formatDoses(doses.neurons)}. /dose off stops.`
+					: `No neurons dosed. Presets: ${Object.keys(presets).join(", ")}.`,
+			);
 		},
 	},
 	{

@@ -24,7 +24,7 @@ export type WizardTerm = { readonly rows: number };
 export type SceneFrameTerm = {
 	readonly title: string;
 	readonly subtitle?: string;
-	/** "Setup step N of M". */
+	/** "Setup step N of M"; empty when there is only one. */
 	readonly step: string;
 	/** Key hints on the last row. */
 	readonly footer: string;
@@ -40,7 +40,7 @@ const MIN_BODY_WIDTH = 20;
 /** Cells the body is indented. */
 const BODY_INDENT = 4;
 
-function termOf<T>(node: UiNode): T | undefined {
+export function termOf<T>(node: UiNode): T | undefined {
 	return (node.props() as { term?: T }).term;
 }
 
