@@ -1675,8 +1675,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#forcedHeadSeq = 0;
 	/** The latest fold not yet written to the branch; written when a primary model call sends it. */
 	#unpersistedHead: HeadFold | undefined;
-	/** The unwritten fold the model call in flight captured; written once that call goes out. */
+	/** The unwritten fold the model call in flight captured; written right before that call goes out. */
 	#inFlightFold: HeadFold | undefined;
+	/** The fold written for a request that has not gone out yet, and the head its model was last sent. */
+	#unsentHead: { entryId: string; fold: HeadFold; lastSent: PersistedHead | undefined } | undefined;
 	/**
 	 * Sanctioned moves of every model's request prefix so far: forced events, transcript changes and
 	 * message-layer rewrites. With {@link #modelPrefixEpochs}, the epoch the transforms that keep a sent
@@ -1728,6 +1730,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackExtensionTimers: ManagedTimers | undefined = undefined;
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
+	/** Messages queued on {@link #messageEndPersistenceTail} and not yet recorded. */
+	#messageEndsPending = 0;
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	/** {@link #branchMessagesByKey}'s index of `branch` up to `scanned`, valid for one body revision. */
 	#branchMessageIndex:
@@ -3021,7 +3025,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			entries: () => this.sessionManager.getEntriesView(),
 			persist: data => {
 				this.sessionManager.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
-				// A fresh session is written lazily at its first answer: a prompt scheduled before one must survive a quit.
+				// A fresh session is written lazily at its first request: a prompt scheduled before one must survive a quit.
 				if (data.prompts.length > 0) {
 					this.sessionManager.ensureOnDisk().catch((error: unknown) => {
 						logger.warn("Failed to write the session for a scheduled prompt", { error: String(error) });
@@ -3581,9 +3585,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const model = this.agent.state.model;
 			this.#replyPendingFor = model ? cacheModelKey(model.provider, model.id) : undefined;
 		});
+		this.agent.setWaitForSaves(before => {
+			if (before === "inputs") return this.#recordHeadBeforeInputs();
+			return before === "request" ? this.#saveBeforeRequest() : this.waitForSaves();
+		});
 		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
 		this.agent.setOnModelCallDispatch(() => {
-			this.#persistFoldedHead();
+			this.#unsentHead = undefined;
 			this.#tools.markHeadSent();
 		});
 		this.#secrets =
@@ -5643,6 +5651,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Resolves once everything recorded so far is saved, or its failure reported; `undefined` when
+	 * nothing is pending. Never rejects.
+	 */
+	waitForSaves(): Promise<void> | undefined {
+		if (this.#messageEndsPending === 0) return this.sessionManager.pendingSaves();
+		return this.#messageEndPersistenceTail.then(() => this.sessionManager.pendingSaves());
+	}
+
+	/**
+	 * Records the head the next request sends after the turns before it and ahead of the messages it adds:
+	 * a branch that starts before one of these messages then keeps the head it was sent with.
+	 */
+	#recordHeadBeforeInputs(): Promise<void> | undefined {
+		if (!this.#inFlightFold) return undefined;
+		return this.#messageEndPersistenceTail.then(() => this.#persistFoldedHead());
+	}
+
+	/**
+	 * {@link waitForSaves} for a model request about to go out: creates the file of a fresh session,
+	 * which otherwise waits for the first reply.
+	 */
+	async #saveBeforeRequest(): Promise<void> {
+		if (this.#messageEndsPending > 0) await this.#messageEndPersistenceTail;
+		if (!this.sessionManager.isSessionOnDisk()) {
+			try {
+				await this.sessionManager.ensureOnDisk();
+			} catch (error) {
+				logger.warn("Failed to write the session before a model request", { error: String(error) });
+			}
+		}
+		await this.sessionManager.pendingSaves();
+	}
+
+	/** {@link waitForSaves} for a tool Cursor runs during its reply. Ends early once `signal` aborts. */
+	async waitForCursorToolSaves(signal?: AbortSignal): Promise<void> {
+		// Always a promise: the bridge checks for a cancelled turn only after one.
+		const saves = this.waitForSaves();
+		if (saves) await untilAborted(signal, saves).catch(() => {});
+	}
+
+	/**
 	 * Await every in-flight event handler (and any it chains into) so a late
 	 * message/entry append cannot land after the caller clears session memory.
 	 * The agent must already be idle — otherwise new events keep arriving and
@@ -5724,6 +5773,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 		} finally {
+			// The run ends, and `prompt()` and `waitForIdle()` return, only after this task. An abort
+			// does not wait for the disk.
+			const saves = this.#abortUnwinds.size === 0 ? this.waitForSaves() : undefined;
+			if (saves) await untilAborted(this.#postPromptTasksAbortController.signal, saves).catch(() => {});
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();
 		}
@@ -5732,9 +5785,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
+		this.#messageEndsPending++;
 		const pending = this.#messageEndPersistenceTail
 			.then(() => this.#persistMessageEnd(message, promptGeneration))
 			.finally(() => {
+				this.#messageEndsPending--;
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
 					this.#pendingMessageEndPersistence.delete(key);
 				}
@@ -6294,7 +6349,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A model call the run captured but never sent leaves its head and fold as they were.
 			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();
-			this.#inFlightFold = undefined;
+			this.#withdrawUnsentHead();
 		}
 		if (event.type === "turn_start") {
 			this.#advisors.onPrimaryTurnStart();
@@ -8043,6 +8098,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pinnedTextVerbosity.clear();
 		this.#unpersistedHead = undefined;
 		this.#inFlightFold = undefined;
+		this.#unsentHead = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
 		this.#tools.reconcileHead().catch(error => {
@@ -8052,8 +8108,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The newest head persisted on this branch for `model`, kept so a resumed transcript keeps its bytes. */
 	#persistedHeadFor(model: Model | undefined): PersistedHead | undefined {
-		if (!model) return undefined;
-		const key = wireModelKey(model);
+		return model && this.#persistedHeadUnder(wireModelKey(model));
+	}
+
+	/** {@link #persistedHeadFor} by {@link wireModelKey}. */
+	#persistedHeadUnder(key: string): PersistedHead | undefined {
 		const branch = this.sessionManager.getBranchView();
 		const memo = this.#persistedHeadMemo;
 		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
@@ -8196,22 +8255,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Writes the fold the dispatched request captured to the branch as that request goes out. A fold
-	 * made while it was in flight stays unpersisted until a request sends it.
+	 * Writes the fold the next request captured to the branch, so it is saved before that request goes
+	 * out; {@link #withdrawUnsentHead} takes it back if it never does. A fold made after the capture
+	 * stays unpersisted until a request sends it.
 	 */
 	#persistFoldedHead(): void {
 		const fold = this.#inFlightFold;
 		if (!fold) return;
 		this.#inFlightFold = undefined;
+		const lastSent = this.#persistedHeadUnder(fold.modelKey);
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
+		this.#unsentHead = { entryId: this.#appendHeadEntry(fold, VERSION), fold, lastSent };
+	}
+
+	/**
+	 * The run stopped between writing a head and sending it: the provider still caches the head sent
+	 * before, so that one becomes the branch's newest again, and the next request writes its own.
+	 * A head the stopped request has not written yet is not written any more.
+	 */
+	#withdrawUnsentHead(): void {
+		this.#inFlightFold = undefined;
+		const unsent = this.#unsentHead;
+		if (!unsent) return;
+		this.#unsentHead = undefined;
+		this.#unpersistedHead ??= unsent.fold;
+		if (unsent.lastSent) this.#appendHeadEntry(unsent.lastSent, unsent.lastSent.version, unsent.entryId);
+	}
+
+	#appendHeadEntry(head: HeadFold | PersistedHead, version: string | undefined, withdraws?: string): string {
 		const data: PersistedHeadData = {
-			version: VERSION,
-			modelKey: fold.modelKey,
-			systemPrompt: [...fold.systemPrompt],
-			wire: fold.wire,
-			parameterHashes: fold.parameterHashes,
+			version,
+			modelKey: head.modelKey,
+			systemPrompt: [...head.systemPrompt],
+			wire: head.wire,
+			parameterHashes: head.parameterHashes,
+			withdraws,
 		};
-		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
+		return this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
 
 	/** Count of forced head-fold events so far (mode changes, compaction, explicit reloads, extension rewrites). */
@@ -15435,6 +15515,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
+			// A transition disconnects first, so its run's agent_end did not do this.
+			this.#withdrawUnsentHead();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
 			// Keep the abort barrier up until those handlers settle, then cancel
 			// anything they scheduled before making the session revivable. Only
@@ -16657,6 +16739,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!checkpointState) {
 			return;
 		}
+		// Read before the cut, which may drop the entry of a head sent while exploring.
+		const head = this.#tools.committedHead;
+		const lastSent = head && this.#persistedHeadUnder(head.modelKey);
 		this.#bash.withBranchTransition(() => {
 			try {
 				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
@@ -16705,10 +16790,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.#lastCompletedRewind = { report, startedAt: checkpointState.startedAt, rewoundAt };
-		// The branch cut may drop the entry of a fold made while exploring; the rewind branch
-		// continues under the live head, so record it there again.
-		const head = this.#tools.committedHead;
-		if (head) this.#unpersistedHead = { ...head, changed: false, cause: "rewind" };
+		// The rewind branch continues under the head sent last, so record it there again. A live head
+		// no request has sent yet is written by the request that sends it.
+		if (lastSent) this.#appendHeadEntry(lastSent, lastSent.version);
+		if (head) {
+			const liveSent = lastSent?.promptHash === head.promptHash && lastSent.toolsHash === head.toolsHash;
+			this.#unpersistedHead = liveSent ? undefined : { ...head, changed: false, cause: "rewind" };
+		}
 
 		if (activeMessages) {
 			for (const message of activeMessages) {

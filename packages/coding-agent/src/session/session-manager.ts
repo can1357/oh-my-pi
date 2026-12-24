@@ -2530,8 +2530,8 @@ export class SessionManager {
 		}
 
 		// Lazy gate: a brand-new session is not written until it has an assistant
-		// message (or someone forced creation), so sessions that never produce
-		// output never create a file.
+		// message or someone forces creation, as the first model request does, so
+		// sessions that never ask a model never create a file.
 		if (!this.#shouldHaveSessionFile()) {
 			this.#fileIsCurrent = false;
 			return;
@@ -3948,6 +3948,27 @@ export class SessionManager {
 		});
 	}
 
+	/**
+	 * Resolves once every entry handed to the store so far reached it, or its failure was reported;
+	 * `undefined` when nothing can be pending. A file store has written an entry when its append
+	 * returns; a store that defers its publishes (`defersSyncPublish`) has only queued it.
+	 */
+	pendingSaves(): Promise<void> | undefined {
+		if (!this.#persist || !this.#sessionFile || !this.#storage.defersSyncPublish) return undefined;
+		return this.#deferredPublishesSettled();
+	}
+
+	async #deferredPublishesSettled(): Promise<void> {
+		let generation: number;
+		do {
+			generation = this.#deferredPublishGen;
+			await this.#diskTail;
+			// The publish that failed reports it (`#noteDiskFailure`).
+			if (this.#sessionFile) await this.#storage.confirmWrites?.(this.#sessionFile).catch(() => {});
+			// Entries that raced a full rewrite go out in another one, issued when the first is confirmed.
+		} while (generation !== this.#deferredPublishGen);
+	}
+
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
@@ -4393,8 +4414,8 @@ export class SessionManager {
 	 * storage (the JSONL exists on disk / in the active storage backend).
 	 *
 	 * Session persistence is lazy: the file is only written once the history
-	 * contains an assistant message (or an explicit {@link ensureOnDisk}
-	 * caller forces it). Until then {@link getSessionFile} returns an allocated
+	 * contains an assistant message or an {@link ensureOnDisk} caller forces it,
+	 * as the first model request does. Until then {@link getSessionFile} returns an allocated
 	 * path that leads nowhere, so a `--resume <id>` hint built from it would
 	 * always fail. Consumers that advertise a resume command must gate on this
 	 * (issue #8860).

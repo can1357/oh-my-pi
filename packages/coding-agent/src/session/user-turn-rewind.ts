@@ -11,6 +11,7 @@ import {
 	readMessageRichText,
 	VIDEO_ATTACHMENT_TYPE,
 } from "./queued-messages";
+import { COMMITTED_HEAD_CUSTOM_TYPE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import {
 	imageContent,
@@ -27,8 +28,21 @@ export interface RewoundUserTurn {
 	images: ImageContent[];
 }
 
+/** Whether `entryId` records the head of a request that was stopped before it went out. */
+function isWithdrawnHead(session: SessionManager, entryId: string): boolean {
+	return session
+		.getEntriesView()
+		.some(
+			entry =>
+				entry.type === "custom" &&
+				entry.customType === COMMITTED_HEAD_CUSTOM_TYPE &&
+				isRecord(entry.data) &&
+				entry.data.withdraws === entryId,
+		);
+}
+
 /**
- * The branch ends before the request's first prelude. Source paths travel back to the editor
+ * The branch ends before the request's first prelude, and before a head recorded for it that was never sent. Source paths travel back to the editor
  * on the images they describe, not as messages in the conversation preceding the draft.
  */
 export function userTurnForRewind(session: SessionManager, entry: TranscriptEntryLike): RewoundUserTurn {
@@ -75,6 +89,9 @@ export function userTurnForRewind(session: SessionManager, entry: TranscriptEntr
 			images[index] = tagImageAttachmentSource(image, details.path, kind, { keptPath, videoId });
 		}
 	}
+
+	const before = parentId === null ? undefined : session.getEntry(parentId);
+	if (before && isWithdrawnHead(session, before.id)) parentId = before.parentId;
 
 	return {
 		parentId,

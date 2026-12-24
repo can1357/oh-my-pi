@@ -33,6 +33,10 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	resultSettled = false;
 	#failed = false;
 	#error: unknown = undefined;
+	/** Pending {@link delivered} wait. */
+	#delivered: PromiseWithResolvers<void> | undefined;
+	/** The consumer stopped reading. */
+	#abandoned = false;
 	/**
 	 * Consumer-side local operations currently in flight for this stream — a
 	 * provider transport waiting on a server-requested local tool bridge
@@ -158,21 +162,42 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 		return event;
 	}
 
+	/**
+	 * Resolves once the consumer has handled every event pushed so far, or stopped reading;
+	 * `undefined` when it already has. A stream nobody iterates never resolves it.
+	 */
+	delivered(): Promise<void> | undefined {
+		if (this.waiting.length > 0 || this.#abandoned) return undefined;
+		this.#delivered ??= Promise.withResolvers<void>();
+		return this.#delivered.promise;
+	}
+
+	#settleDelivered(): void {
+		this.#delivered?.resolve();
+		this.#delivered = undefined;
+	}
+
 	async *[Symbol.asyncIterator](): AsyncIterator<T> {
-		while (true) {
-			if (this.#queueHead < this.queue.length) {
-				yield this.#dequeue();
-			} else if (this.#failed) {
-				throw this.#error;
-			} else if (this.done) {
-				return;
-			} else {
-				const result = await new Promise<IteratorResult<T>>((resolve, reject) =>
-					this.waiting.push({ resolve, reject }),
-				);
-				if (result.done) return;
-				yield result.value;
+		try {
+			while (true) {
+				if (this.#queueHead < this.queue.length) {
+					yield this.#dequeue();
+				} else if (this.#failed) {
+					throw this.#error;
+				} else if (this.done) {
+					return;
+				} else {
+					const next = Promise.withResolvers<IteratorResult<T>>();
+					this.waiting.push(next);
+					this.#settleDelivered();
+					const result = await next.promise;
+					if (result.done) return;
+					yield result.value;
+				}
 			}
+		} finally {
+			this.#abandoned = true;
+			this.#settleDelivered();
 		}
 	}
 

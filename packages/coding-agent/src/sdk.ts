@@ -4831,6 +4831,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
+				waitForSaves: signal => session.waitForCursorToolSaves(signal),
 				getTodoPhases: () => session.getTodoPhases(),
 				commitTodoPhases: phases => session.commitTodoPhases(phases),
 				// `pi_grep` carries its own context width and match cap, which the

@@ -4097,6 +4097,12 @@ function extractIrcRecordText(content: string | ReadonlyArray<{ type: string; te
 		.join("\n");
 }
 
+/** Hold a subagent's result back until its transcript is saved; the caller's cancel ends the wait. */
+async function waitForSubagentSaves(session: AgentSession, signal?: AbortSignal): Promise<void> {
+	const saves = session.waitForSaves();
+	if (saves) await untilAborted(signal, saves).catch(() => {});
+}
+
 /**
  * Await `promise`, but reject as soon as `signal` aborts with whatever `checkAbort` throws, so the
  * caller's abort bookkeeping runs and the run unwinds instead of waiting on a dead promise.
@@ -4449,6 +4455,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			let result: SingleResult | undefined;
 			let finalizeError: unknown;
 			try {
+				if (!aborted) await waitForSubagentSaves(session, jobCancel.signal);
 				result = await finalizeRunResult({
 					monitor: turnMonitor,
 					discardSupersededYield: true,
@@ -4980,6 +4987,7 @@ async function driveFollowUpTurn(
 			if (active) monitor.captureSalvage(active);
 			monitor.finish();
 		}
+		if (!outcome.aborted) await waitForSubagentSaves(session, signal);
 
 		const result = await finalizeRunResult({
 			monitor,
@@ -6645,6 +6653,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			const session = monitor.takeActiveSession();
 			if (session) {
+				if (!aborted) await waitForSubagentSaves(session, signal);
 				monitor.captureSalvage(session);
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);

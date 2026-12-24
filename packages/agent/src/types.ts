@@ -563,6 +563,17 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onModelCallDispatch?: (context: Context) => void;
 
 	/**
+	 * Resolves once the host has saved everything it was told so far; `undefined` when nothing is
+	 * pending. Asked before each model request and before each tool runs (`before` says which), after
+	 * the consumer handled the events pushed until then, so neither starts on a transcript that could
+	 * still be lost. Also asked once more (`"inputs"`) before the events of the messages a request adds,
+	 * so the host can record ahead of them what else that request sends; it need not save anything then.
+	 * {@link onModelCallDispatch} follows only if the request goes out. An abort ends the wait. It must not
+	 * reject: a failed save is the host's to report. Needs a consumer iterating the stream.
+	 */
+	waitForSaves?: (before: "inputs" | "request" | "tool") => Promise<void> | undefined;
+
+	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
 	 * being requested. Authoritative when set: its return value (including
 	 * `undefined` = native tool calling) replaces the static {@link dialect}.

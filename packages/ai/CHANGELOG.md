@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `EventStream.delivered()` resolves once the consumer has handled every event pushed so far.
+- Every Cursor tool handler now receives the request's abort signal in its frame context; before, only `delete` and `readMcpResource` did.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

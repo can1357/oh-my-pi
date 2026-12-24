@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tools, model requests and subagent results now wait until the session file is saved.
+- The first message of a new session is now saved before it is sent, so a crash before the reply no longer loses it.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

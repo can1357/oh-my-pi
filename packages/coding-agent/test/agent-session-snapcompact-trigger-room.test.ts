@@ -360,8 +360,9 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 
 		expect(latestArchive(session)?.frames.length).toBeGreaterThan(0);
 		expect(first.compactions).toBe(1);
-		// The stored context at request time is the compacted history; the prompt rides on top.
-		expect(first.tokens + promptTokens).toBeLessThanOrEqual(TARGET * 100_000);
+		// The prompt is saved before the request, so the stored context at request time holds it.
+		expect(first.tokens).toBeGreaterThan(promptTokens);
+		expect(first.tokens).toBeLessThanOrEqual(TARGET * 100_000);
 	});
 
 	it("hands a pre-prompt archive the pending prompt pushes over the recovery band to the next method", async () => {

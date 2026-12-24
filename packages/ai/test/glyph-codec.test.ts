@@ -239,9 +239,12 @@ describe("glyph stream decode", () => {
 		const glyph = "\ue0a0";
 		const newGlyph = String.fromCodePoint(0xf0000);
 		let received = "";
+		let receivedSignal: AbortSignal | undefined;
+		const { signal } = new AbortController();
 		let localResult: ToolResultMessage | undefined;
 		const handlers: CursorExecHandlers = {
-			async piEdit(call) {
+			async piEdit(call, frame) {
+				receivedSignal = frame?.signal;
 				received = call.args.edits[0]?.newText ?? "";
 				localResult = {
 					role: "toolResult",
@@ -256,15 +259,19 @@ describe("glyph stream decode", () => {
 		};
 		const wrapped = activate(glyph).wrapCursorExecHandlers(handlers);
 		if (wrapped.piEdit === undefined) throw new Error("expected wrapped piEdit handler");
-		const result = await wrapped.piEdit({
-			toolCallId: "tool-1",
-			args: create(PiEditExecArgsSchema, {
-				path: "file.ts",
-				edits: [create(PiEditReplacementSchema, { oldText: "before", newText: "⟦Ue0a0⟧" })],
-			}),
-		});
+		const result = await wrapped.piEdit(
+			{
+				toolCallId: "tool-1",
+				args: create(PiEditExecArgsSchema, {
+					path: "file.ts",
+					edits: [create(PiEditReplacementSchema, { oldText: "before", newText: "⟦Ue0a0⟧" })],
+				}),
+			},
+			{ signal },
+		);
 
 		expect(received).toBe(glyph);
+		expect(receivedSignal).toBe(signal);
 		expect(localResult?.content[0]).toEqual({ type: "text", text: `new ${newGlyph}` });
 		if (!("role" in result) || result.role !== "toolResult") throw new Error("expected encoded tool result");
 		expect(result.content[0]).toEqual({ type: "text", text: "new ⟦Uf0000⟧" });

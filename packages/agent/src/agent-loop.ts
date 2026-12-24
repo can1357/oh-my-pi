@@ -63,7 +63,15 @@ import {
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { hasVisibleAssistantContent } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { editPayloadTools, inbandSystemPrompt, restoreReplyText } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
-import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import {
+	cloneJsonTree,
+	Laps,
+	logger,
+	sanitizeText,
+	structuredCloneJSON,
+	toError,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
@@ -2398,6 +2406,25 @@ async function prepareProviderCall(
 	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };
 }
 
+/** Wait until the host saved every event pushed so far, or `signal` aborts; the caller checks the signal. */
+async function waitForSaves(
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	saves: NonNullable<AgentLoopConfig["waitForSaves"]>,
+	before: "inputs" | "request" | "tool",
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	try {
+		await untilAborted(signal, async () => {
+			await stream.delivered();
+			// The request or tool this was for is already given up.
+			if (signal?.aborted) return;
+			await saves(before);
+		});
+	} catch (error) {
+		if (!signal?.aborted) throw error;
+	}
+}
+
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
@@ -2572,7 +2599,24 @@ async function streamAssistantResponse(
 			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
+			if (config.waitForSaves) await waitForSaves(stream, config.waitForSaves, "inputs", requestSignal);
 			onProviderStart?.();
+			if (config.waitForSaves) {
+				await waitForSaves(stream, config.waitForSaves, "request", requestSignal);
+				if (requestSignal?.aborted) {
+					const aborted = emitAbortedAssistantMessage(
+						null,
+						false,
+						new Set(),
+						context,
+						config,
+						stream,
+						requestSignal,
+					);
+					await finishChat(aborted);
+					return aborted;
+				}
+			}
 			config.onModelCallDispatch?.(llmContext);
 			const sentTools = promptToolWireTools ?? llmContext.tools;
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
@@ -4056,6 +4100,12 @@ async function executeToolCalls(
 				// A transform can cancel the external run after
 				// a queued wake already fixed the combined signal's reason.
 				if (abortBeforeToolExecution()) return;
+				if (config.waitForSaves) {
+					// Only what also stops the tool ends the wait: a tool that drains an interrupt runs despite it.
+					const ends = record.handlesToolInterrupt ? signal : record.signal;
+					await waitForSaves(stream, config.waitForSaves, "tool", ends);
+					if (abortBeforeToolExecution()) return;
+				}
 
 				// The cooperative steering signal and the passive-context sink
 				// ride the loop-owned ToolCallContext (surfacing as
