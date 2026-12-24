@@ -8647,7 +8647,7 @@ export class SessionMaintenance {
 				// No method is left, so what counts is whether the retry fits the window. When it does not, the newest
 				// user message gives up its large blocks. After another method the dead-end rescue does the same.
 				if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
-				if (!reclaimed || !this.#compactionCreatedRetryFit()) {
+				if ((reason === "overflow" && !reclaimed) || !this.#compactionCreatedRetryFit()) {
 					const rescued = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
 					if (countShakenItems(rescued) > 0) {
 						reclaimed = true;
@@ -8655,7 +8655,7 @@ export class SessionMaintenance {
 						this.#host.rebaseAfterCompaction();
 					}
 				}
-				stillOverThreshold = !this.#compactionCreatedRetryFit();
+				stillOverThreshold = !reclaimed || !this.#compactionCreatedRetryFit();
 			}
 			const shouldFallBack =
 				spotlightFailed ||

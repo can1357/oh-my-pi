@@ -714,24 +714,29 @@ describe("AgentSession auto-compaction progress guard", () => {
 		expect(kept).not.toContain("pasted log line");
 	});
 
-	it("keeps a fitting paste in the newest message when shake alone cannot reach a low threshold", async () => {
-		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
-		cfgCompactionThresholdTokens.set(session.settings, 20_000);
-		cfgContextPromotionEnabled.set(session.settings, false);
-		compactHookEnabled = false;
-		spyLoop();
-		const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
-		sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
+	it.each([
+		{
+			ending: "a finished reply",
+			reply: () =>
+				assistant({ content: [{ type: "text", text: "Found it." }], stopReason: "stop", usage: usage(60_000) }),
+		},
+		{ ending: "a reply cut at its length", reply: () => lengthStop([], 60_000) },
+	])(
+		"keeps a fitting paste in the newest message when shake alone stays above a low threshold after $ending",
+		async ({ reply }) => {
+			cfgCompactionMethodOrder.set(session.settings, ["shake"]);
+			cfgCompactionThresholdTokens.set(session.settings, 20_000);
+			cfgContextPromotionEnabled.set(session.settings, false);
+			compactHookEnabled = false;
+			spyLoop();
+			const paste = `\`\`\`\n${"pasted log line\n".repeat(10_000)}\`\`\``;
+			sessionManager.appendMessage({ role: "user", content: `Find the error:\n${paste}`, timestamp: Date.now() });
 
-		await endTurn(
-			assistant({ content: [{ type: "text", text: "Found it." }], stopReason: "stop", usage: usage(60_000) }),
-			{
-				persist: true,
-			},
-		);
+			await endTurn(reply(), { persist: true });
 
-		expect(JSON.stringify(sessionManager.buildSessionContext().messages)).toContain("pasted log line");
-	});
+			expect(JSON.stringify(sessionManager.buildSessionContext().messages)).toContain("pasted log line");
+		},
+	);
 
 	it("retries an overflow that shake alone brings back inside the window but not below a low threshold", async () => {
 		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
