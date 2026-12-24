@@ -233,16 +233,20 @@ describe("ReviewCommand", () => {
 		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
 	});
 
-	it.each(["pr://123", "pr://123/diff", "pr://123/diff/all", "pr://123/diff/1", "pr://123/diff/2?at=1710000000000"])(
-		"resolves short PR URI %s against the checkout repository",
-		async url => {
-			const ghRepoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
-			const diffSpy = mockPrDiff();
-			expect(await command(tmpDir).execute([url], HEADLESS)).toContain("PR owner/repo#123");
-			expect(ghRepoSpy).toHaveBeenCalledWith(tmpDir);
-			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
-		},
-	);
+	it.each([
+		"pr://123",
+		"pr://0123/diff/2",
+		"pr://123/diff",
+		"pr://123/diff/all",
+		"pr://123/diff/1",
+		"pr://123/diff/2?at=1710000000000",
+	])("resolves short PR URI %s against the checkout repository", async url => {
+		const ghRepoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
+		const diffSpy = mockPrDiff();
+		expect(await command(tmpDir).execute([url], HEADLESS)).toContain("PR owner/repo#123");
+		expect(ghRepoSpy).toHaveBeenCalledWith(tmpDir);
+		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
+	});
 
 	it("resolves short pr://N against a leading directory argument and preserves extra instructions", async () => {
 		const repoDir = path.join(tmpDir, "repo");
