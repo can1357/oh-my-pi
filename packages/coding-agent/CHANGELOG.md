@@ -51,6 +51,7 @@
 ### Changed
 
 - A mid-turn aside now folds when you click its first line, which also shows whether its request reached the agent. In Tern, asides and `/btw` notes have an always-visible fold chevron after the question instead of a minimize button.
+- A failed `tool.<name>()` call in eval now sets `isError` instead of `hasError`, and `result.isError` is `False` on success in Python ([#24099](https://github.com/can1357/oh-my-pi/pull/24099) by [@alphastorm](https://github.com/alphastorm)).
 
 ### Added
 
