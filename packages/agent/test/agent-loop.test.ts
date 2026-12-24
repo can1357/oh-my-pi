@@ -45,6 +45,7 @@ import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/ut
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { logger } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import {
 	createAssistantMessage,
@@ -4091,5 +4092,56 @@ describe("speculative tool execution", () => {
 		expect(SpeculativeOperationCoordinator.take(message)).toBeUndefined();
 		cleanup.resolve();
 		await closing;
+	});
+});
+
+describe("request preparation log", () => {
+	/** Runs one prompt whose request waits for `save`; `records` holds each logged outcome. */
+	function heldRequest(signal?: AbortSignal) {
+		const save = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		const records: Record<string, unknown>[] = [];
+		const record = (message: string, fields?: Record<string, unknown>) => {
+			if (message.includes("odel request preparation")) records.push(fields!);
+		};
+		const spies = [
+			vi.spyOn(logger, "debug").mockImplementation(record),
+			vi.spyOn(logger, "warn").mockImplementation(record),
+		];
+		const run = runLoop({
+			responses: [DONE],
+			signal,
+			waitForSaves: before => {
+				if (before !== "request") return undefined;
+				asked.resolve();
+				return save.promise;
+			},
+		}).finally(() => {
+			for (const spy of spies) spy.mockRestore();
+		});
+		return { asked: asked.promise, records, run, save };
+	}
+
+	it("counts the wait for saves and reports the request as sent only after it", async () => {
+		const { asked, records, run, save } = heldRequest();
+		await asked;
+		await Bun.sleep(60);
+		expect(records).toEqual([]);
+		save.resolve();
+		await run;
+		expect(records).toMatchObject([{ outcome: "sent", inputMessages: 1 }]);
+		expect(records[0]!.totalMs).toBeGreaterThanOrEqual(50);
+		expect(records[0]!.waitForSavesMs).toBeGreaterThanOrEqual(50);
+	});
+
+	it("reports a request stopped while it waits for saves as aborted", async () => {
+		const stop = new AbortController();
+		const { asked, records, run } = heldRequest(stop.signal);
+		await asked;
+		stop.abort();
+		const { events, mock } = await run;
+		expect(mock.calls).toHaveLength(0);
+		expect(eventsOf(events, "message_end").map(event => event.message.role)).toEqual(["user", "assistant"]);
+		expect(records).toMatchObject([{ outcome: "aborted", inputMessages: 1 }]);
 	});
 });

@@ -1749,9 +1749,12 @@ async function runLoopBody(
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
 							prep.laps.lap("requestSetupMs");
-							prep.end("sent", turnMessages.length);
 							emitTurnInputs();
 							inputsEmitted = true;
+						},
+						() => {
+							if (config.waitForSaves) prep.laps.lap("waitForSavesMs");
+							prep.end("sent", turnMessages.length);
 						},
 						message => {
 							const finalToolCalls = message.content.filter(
@@ -1776,14 +1779,16 @@ async function runLoopBody(
 							);
 						},
 					);
+					// Still open only when the run was stopped while the request waited for saves.
+					prep.end("aborted", turnMessages.length);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
-						prep.end("failed", turnMessages.length);
 						emitTurnInputs();
 					}
+					prep.end("failed", turnMessages.length);
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
 					if (err.recovered) {
 						if (harmonyTruncateResumeCount >= 2) {
@@ -2443,6 +2448,7 @@ async function streamAssistantResponse(
 	forcedToolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
 	onProviderStart?: () => void,
+	onDispatch?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
@@ -2617,6 +2623,7 @@ async function streamAssistantResponse(
 					return aborted;
 				}
 			}
+			onDispatch?.();
 			config.onModelCallDispatch?.(llmContext);
 			const sentTools = promptToolWireTools ?? llmContext.tools;
 			const textCallLacksIntent = (name: string, args: Readonly<Record<string, unknown>>): boolean =>
