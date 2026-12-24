@@ -95,8 +95,6 @@ export interface SoundClient {
 	voice(voiceId: string): Promise<SoundVoice>;
 	/** WAV bytes of a catalog voice's audition recording. Saved voices have none. */
 	previewVoice(voiceId: string): Promise<Uint8Array>;
-	/** Save a new voice to the account for good and return its ID. The service offers no way to delete it. */
-	createVoice(description: string, script: string): Promise<string>;
 	/** The account's clips, newest first. */
 	history(after?: string): Promise<SoundHistoryPage>;
 }

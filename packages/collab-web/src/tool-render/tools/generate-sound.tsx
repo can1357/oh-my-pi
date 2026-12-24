@@ -23,7 +23,6 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 const TEXT_FIELDS = [
 	["description", "description"],
 	["query", "query"],
-	["script", "script"],
 	["voice_id", "voice"],
 	["task_id", "task"],
 	["language", "language"],

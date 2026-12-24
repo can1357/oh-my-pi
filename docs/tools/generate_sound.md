@@ -22,8 +22,8 @@ Every generation counts against the plan's Sound limits. omp learns of a limit o
 
 | Field | Type | Used by | Description |
 | --- | --- | --- | --- |
-| `op` | `"generate" \| "voices" \| "create_voice" \| "result"` | all | Operation. |
-| `description` | `string` | `generate`, `create_voice` | What to hear, or how the new voice sounds. Required. |
+| `op` | `"generate" \| "voices" \| "result"` | all | Operation. |
+| `description` | `string` | `generate` | What to hear. Required. |
 | `seconds` | `0.1`–`180` | `generate` | Length of the new audio, in 0.1 s steps. Required. |
 | `output_path` | `string` | `generate`, `result`, voice preview | `.wav` file to write, relative to the session directory. |
 | `genres`, `instruments`, `keywords` | `string[]` | `generate` | Up to five each. |
@@ -36,7 +36,6 @@ Every generation counts against the plan's Sound limits. omp learns of a limit o
 | `seed` | `integer` | `generate` | Reuse for similar takes. |
 | `sampling` | `object` | `generate` | Denoising controls, see [Sampling](#sampling). |
 | `retry_task_id` | `string` | `generate` | Task the service left unconfirmed, resumed with its original request. |
-| `script` | `string` | `create_voice` | Sentence the voice is made from, 8 to 12 seconds long when spoken. Required. |
 | `query` | `string` | `voices` | Whole-word search query. |
 | `source` | `"saved" \| "catalog"` | `voices` | Limit the list to the account's saved voices or OpenAI's catalog. |
 | `limit` | `1`–`50` | `voices` | Voices to list. Default `10`. |
@@ -47,14 +46,13 @@ Every generation counts against the plan's Sound limits. omp learns of a limit o
 
 - `generate` writes a 48 kHz stereo 16-bit WAV. With `voice_id` it speaks the transcript in that voice. With `extend_path` it writes the earlier clip and its continuation as one file.
 - `voices` lists the account's saved voices, marked as saved, then OpenAI's voice catalog. A query ranks them by whole-word matches in their description. With `voice_id` it shows that voice, and with `output_path` as well it saves the voice's preview. Only catalog voices have previews.
-- `create_voice` makes a voice from a description and saves it to the ChatGPT account. The voice can then be used here and in ChatGPT.
 - `result` downloads a finished clip again. Pass the earlier file as `extend_path` when fetching a pending extension so both parts are joined. Without `task_id` it lists the account's clips, newest first, 20 at a time.
 
 ## Outputs & Side Effects
 
 - File-writing calls stage to a temporary sibling and rename into place, so a failed or cancelled in-place extension leaves the earlier clip intact. A replaced file keeps its permissions.
 - `voices` and `result` without an `output_path` need read approval; everything that writes a file needs write approval. `tools.restrictedFolders` covers both `output_path` and `extend_path`.
-- OpenAI offers no way to delete a saved voice, so `create_voice` asks for confirmation every time, in every approval mode including `yolo`. A run that cannot show a prompt, such as `omp -p`, refuses it. Set `tools.approval.generate_sound` to `prompt` to confirm every call, or `deny` to turn the tool off.
+- Set `tools.approval.generate_sound` to `prompt` to confirm every call, or `deny` to turn the tool off.
 
 ## Extending clips
 
@@ -77,7 +75,8 @@ Phases run up to and including step `until`, in increasing order. They need `ste
 
 - The whole recording, including an extended clip, can last 180 seconds.
 - A request waits up to three minutes, and the download that follows up to 90 seconds. When the tool runs as a shell command, a shorter `timeout` on that command cuts it off, and the generation still counts.
-- If the connection is lost or times out, the service may have finished anyway: check `result` without `task_id` before generating again, or `voices` before saving a voice again.
-- If a download or local save fails after a clip is generated, the error includes its task ID so it can be recovered with `result` without paying again.
+- If the connection is lost or times out, the service may have finished anyway: check `result` without `task_id` before generating again.
+- If a download or local save fails after a clip is generated, the error names the `result` call that recovers it without paying again. For an extension that call includes `extend_path`, so the earlier clip is kept.
+- The tool cannot create voices, because OpenAI offers no way to delete a saved one.
 - No songs with vocals, no imitation of a named artist, no voice cloning, and no audio as input.
 - Loudness is whatever the service returns, which ranges from near silence to full scale. The tool does not change it.
