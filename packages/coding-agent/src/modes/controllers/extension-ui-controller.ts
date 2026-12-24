@@ -712,8 +712,18 @@ export class ExtensionUiController {
 										...(grants.length > 0 ? { grants } : {}),
 										draft: {
 											// Every attachment has a chip in the text; an image slot without one is a removed image kept for undo.
-											hasDraft: () => composer.text().length > 0,
+											hasDraft: () => composer.text().trim() !== "",
 											queue: () => void this.ctx.handleFollowUp(),
+											onClick: listener =>
+												this.ctx.interceptInput(event => {
+													if (
+														event.type === "mouse" &&
+														event.mouse.action === "press" &&
+														!event.mouse.button.startsWith("wheel")
+													)
+														listener();
+													return false;
+												}),
 											handleInput: key => {
 												if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
 												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))

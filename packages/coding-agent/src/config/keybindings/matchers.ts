@@ -55,14 +55,15 @@ export function appApproveKeys(keybindings: KeybindingsManager = getKeybindings(
 /**
  * The approve keys by what they do in an approval prompt. While the composer holds a draft
  * (`drafting`), one that is also bound to `app.message.followUp` queues the draft, as in the
- * composer, instead of approving.
+ * composer, instead of approving. `resting` is a key that just did and does not approve yet.
  */
 export function approveKeysFor(
 	drafting: boolean,
+	resting?: string,
 	keybindings: KeybindingsManager = getKeybindings(),
 ): { readonly approve: readonly KeyId[]; readonly queue: readonly KeyId[] } {
 	const keys = appApproveKeys(keybindings);
-	if (!drafting) return { approve: keys, queue: [] };
+	if (!drafting) return { approve: keys.filter(key => canonicalKeyId(key) !== resting), queue: [] };
 	const queue = keys.filter(key => keybindings.matchesId(canonicalKeyId(key), "app.message.followUp"));
 	return { approve: keys.filter(key => !queue.includes(key)), queue };
 }

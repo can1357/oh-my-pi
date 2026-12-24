@@ -76,6 +76,8 @@ export interface ApprovalDialogOptions {
 		readonly hasDraft: Accessor<boolean>;
 		/** Queue the draft as a follow-up, as the composer does; the call stays pending. */
 		queue(): void;
+		/** Call `listener` on every click in the terminal; returns its removal. */
+		onClick(listener: () => void): () => void;
 		handleInput(key: KeyEvent): void;
 		handlePaste(paste: PasteEvent): void;
 	};
@@ -176,15 +178,35 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	// Navigating while drafting lifts that: the highlight follows the selection and
 	// Enter confirms it, so arrows reach the choices instead of a forced deny.
 	const navigated = signal(false);
-	// When an approve key last queued the draft: held down or pressed twice, it meets an
-	// empty composer next, and must not approve until it has rested for QUEUE_REST_MS.
-	let queuedAt: number | undefined;
+	// The key that queued the draft. Held down or pressed twice, it meets an empty composer next and must
+	// not approve: it rests until QUEUE_REST_MS without a press, or until the user does anything else.
+	const resting = signal<string | undefined>(undefined);
+	/** The key that queued a draft still in the composer, waiting for its attachments. */
+	let leaving: string | undefined;
+	let restTimer: Timer | undefined;
+	const rest = (key: string) => {
+		clearTimeout(restTimer);
+		restTimer = setTimeout(() => resting.set(undefined), QUEUE_REST_MS);
+		resting.set(key);
+	};
+	const endRest = () => {
+		clearTimeout(restTimer);
+		resting.set(undefined);
+	};
+	onCleanup(() => clearTimeout(restTimer));
+	const stopClicks = options.draft?.onClick(endRest);
+	if (stopClicks) onCleanup(stopClicks);
 	// A fresh draft starts unnavigated: an arrow pressed before the draft existed
 	// must not turn this draft's Enter into an approval instead of a steer.
 	effect(() => {
-		if (drafting()) navigated.set(false);
-		// A draft waiting for its attachments leaves only now, with the keys held meanwhile right behind it.
-		else if (queuedAt !== undefined) queuedAt = now();
+		if (drafting()) {
+			navigated.set(false);
+			endRest();
+		} else if (leaving !== undefined) {
+			// The keys held while the attachments loaded come right behind the draft.
+			rest(leaving);
+			leaving = undefined;
+		}
 	});
 	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
 	// Drawn natively (Tern), Approve Once and Deny are the buttons and only the other scopes are
@@ -210,6 +232,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const armed = () => now() - openedAt >= APPROVE_ARM_MS;
 	const choose = (id: string) => {
 		if (!ids.includes(id)) return;
+		endRest();
 		if (id === "remember") remember.set(!untrack(remember));
 		else if (id === "deny") props.onDeny();
 		else if (!armed()) return;
@@ -287,6 +310,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			term={() => ({
 				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
 				drafting: drafting(),
+				resting: resting(),
 				draftHost: options.draft !== undefined,
 				strict,
 				expandable: full !== undefined,
@@ -296,14 +320,15 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			onKey={key => {
 				if (key.kind === "release") return false;
 				resetCountdown();
+				if (key.id !== untrack(resting)) endRest();
+				leaving = undefined;
 				if (matchesAnyKey(key, appApproveKeys())) {
-					const at = now();
 					const queues = !matchesAnyKey(key, approveKeysFor(true).approve);
 					if (queues && options.draft?.hasDraft()) {
-						queuedAt = at;
 						options.draft.queue();
-					} else if (queues && queuedAt !== undefined && (key.kind === "repeat" || at - queuedAt < QUEUE_REST_MS))
-						queuedAt = at;
+						if (options.draft.hasDraft()) leaving = key.id;
+						rest(key.id);
+					} else if (untrack(resting) !== undefined || (queues && key.kind === "repeat")) rest(key.id);
 					else if (armed()) props.onApprove({ kind: "once" });
 					return true;
 				}
@@ -386,10 +411,13 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			onPaste={paste => {
 				if (!options.draft) return false;
 				resetCountdown();
+				endRest();
+				leaving = undefined;
 				options.draft.handlePaste(paste);
 				return true;
 			}}
 			onAction={act => {
+				endRest();
 				if (act === "approve") {
 					if (armed()) props.onApprove({ kind: "once" });
 				} else if (act === "deny") props.onDeny();
@@ -578,9 +606,9 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		);
 	}
 
-	/** Approve, with the key that approves now: none while every approve key queues the draft. */
+	/** Approve, with the key that approves now: none while every approve key queues the draft or rests. */
 	function approveButton(tone: ActionButtonProps["tone"]): JSXNode {
-		const key = approveKeysFor(drafting()).approve[0];
+		const key = approveKeysFor(drafting(), resting()).approve[0];
 		return (
 			<ActionButton
 				id="approve"

@@ -5,6 +5,7 @@
 ### Fixed
 
 - With a message in the composer, Ctrl+Q and Ctrl+Enter now queue it while a tool approval waits, instead of approving the call. With an empty composer they still approve.
+- Ctrl+Q and Ctrl+Enter no longer queue a blank message when the composer holds only spaces or line breaks.
 
 ## [19.8.14] - 2026-12-24
 

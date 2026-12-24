@@ -43,7 +43,13 @@ describe("approval navigation with a draft", () => {
 		const hasDraft = signal(true);
 		const dialog = mount({
 			now: () => now,
-			draft: { hasDraft, handleInput: key => void forwarded.push(key), queue: () => {}, handlePaste: () => {} },
+			draft: {
+				hasDraft,
+				handleInput: key => void forwarded.push(key),
+				queue: () => {},
+				onClick: () => () => {},
+				handlePaste: () => {},
+			},
 		});
 		now += 10_000;
 		try {
@@ -66,7 +72,13 @@ describe("approval navigation with a draft", () => {
 		const hasDraft = signal(true);
 		const dialog = mount({
 			now: () => now,
-			draft: { hasDraft, handleInput: key => void forwarded.push(key), queue: () => {}, handlePaste: () => {} },
+			draft: {
+				hasDraft,
+				handleInput: key => void forwarded.push(key),
+				queue: () => {},
+				onClick: () => () => {},
+				handlePaste: () => {},
+			},
 		});
 		now += 10_000;
 		try {
@@ -94,6 +106,7 @@ describe("approval navigation with a draft", () => {
 				hasDraft: () => text().length > 0,
 				handleInput: key => text.set(`${text.peek()}${key.id}`),
 				queue: () => {},
+				onClick: () => () => {},
 				handlePaste: () => {},
 			},
 		});
@@ -117,7 +130,13 @@ describe("approval navigation with a draft", () => {
 		const dialog = mount({
 			strictKeys: true,
 			now: () => now,
-			draft: { hasDraft, handleInput: key => void forwarded.push(key), queue: () => {}, handlePaste: () => {} },
+			draft: {
+				hasDraft,
+				handleInput: key => void forwarded.push(key),
+				queue: () => {},
+				onClick: () => () => {},
+				handlePaste: () => {},
+			},
 		});
 		now += 10_000;
 		try {
@@ -138,7 +157,13 @@ describe("approval navigation with a draft", () => {
 		const hasDraft = signal(false);
 		const dialog = mount({
 			now: () => now,
-			draft: { hasDraft, handleInput: key => void forwarded.push(key), queue: () => {}, handlePaste: () => {} },
+			draft: {
+				hasDraft,
+				handleInput: key => void forwarded.push(key),
+				queue: () => {},
+				onClick: () => () => {},
+				handlePaste: () => {},
+			},
 		});
 		now += 10_000;
 		try {
@@ -160,7 +185,7 @@ describe("approval navigation with a draft", () => {
 		const hasDraft = signal(true);
 		const dialog = mount({
 			now: () => now,
-			draft: { hasDraft, handleInput: () => {}, queue: () => {}, handlePaste: () => {} },
+			draft: { hasDraft, handleInput: () => {}, queue: () => {}, onClick: () => () => {}, handlePaste: () => {} },
 		});
 		now += 10_000;
 		try {
