@@ -10,13 +10,20 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import {
+	AgentBusyError,
+	extractIntent,
+	recordHandoff,
+	resolveTelemetry,
+	telemetrySessionId,
+} from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
+	flattenLine,
 	isRecord,
 	logger,
 	popLoopPhase,
@@ -116,6 +123,7 @@ import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
 	assertModelFitsTaskEffortCeiling,
+	capEffortCeilingAtParent,
 	clampThinkingLevelToCeiling,
 	effortCeilingFor,
 	prewalkWouldBeNoop,
@@ -155,6 +163,7 @@ import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
+import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
 import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
 import {
 	type AgentDefinition,
@@ -193,6 +202,7 @@ import {
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
+	cfgTaskCapEffortAtParent,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
@@ -569,6 +579,12 @@ export interface ExecutorOptions {
 	 */
 	pinnedModel?: boolean;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * The spawning session's effective thinking level (its resolved level under `auto`). The child never thinks
+	 * harder: an effort caps every level it resolves to, and `off` spawns it with thinking off. Unset (a parent
+	 * model without an effort surface, or a user's `^model:level` tag) leaves the child uncapped.
+	 */
+	parentThinkingLevel?: ThinkingLevel;
 	/** Caller-requested coarse effort (`lo`/`med`/`hi`); maps onto the resolved model's supported thinking range and wins over {@link thinkingLevel}. */
 	effort?: TaskEffort;
 	/** Caller's description of how open-ended the work is; rides the initial prompt into the child's `auto` thinking classifier. */
@@ -742,6 +758,8 @@ export interface ExecutorOptions {
 	rootSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
+	/** This spawn's place among the subagents its parent starts together; its first request writes or awaits their shared head. */
+	promptCacheMember?: PromptCacheFanoutMember;
 	/**
 	 * Keep the finished subagent addressable in the registry for IRC/revival.
 	 * Defaults to true. Eval bridge agents are programmatic one-shot helpers and
@@ -1644,6 +1662,8 @@ interface SubagentRunMonitor {
 	yieldTurnStopRequested(): boolean;
 	/** Resolves when the yield turn-stop session abort has settled (immediately when none fired). */
 	waitForYieldTurnStop(): Promise<void>;
+	/** Calls `listener` each time a yield or budget turn-stop fires, until the returned unsubscribe runs or the run finishes. */
+	onTurnStop(listener: () => void): () => void;
 	/**
 	 * While held, a successful terminal `yield` stops the free-running turn
 	 * (like a yield while something can still wake the run) instead of ending the run,
@@ -1791,6 +1811,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let yieldAcceptedAt: number | undefined;
 	let yieldTurnStopRequested = false;
 	let yieldTurnStopPromise: Promise<void> | null = null;
+	const turnStopListeners = new Set<() => void>();
+	const notifyTurnStop = () => {
+		for (const listener of turnStopListeners) listener();
+	};
 	/** Later steps remain: see {@link SubagentRunMonitor.holdForSteps}. */
 	let stepsHeld = false;
 	/** The latest yield reported an error (`status: "aborted"`). */
@@ -1920,6 +1944,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					});
 				})
 			: Promise.resolve();
+		notifyTurnStop();
 	};
 
 	const failWithError = (message: string) => {
@@ -1946,6 +1971,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					});
 				})
 			: Promise.resolve();
+		notifyTurnStop();
 	};
 
 	// Handle abort signal
@@ -2005,6 +2031,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		if (budgetStopRequested) {
 			return `Soft request budget exceeded (${progress.requests} requests; budget ${softRequestBudget})`;
 		}
+		// No abort was requested: the turn ended aborted on its own (e.g. a provider
+		// that stopped without an errorMessage), so nobody here can name a cause.
+		if (abortReason === undefined) return "Aborted with no reported cause";
 		return resolveSignalAbortReason();
 	};
 	const PROGRESS_COALESCE_MS = 150;
@@ -2941,6 +2970,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 			}
 		},
+		onTurnStop: listener => {
+			turnStopListeners.add(listener);
+			return () => {
+				turnStopListeners.delete(listener);
+			};
+		},
 		holdForSteps: (held: boolean) => {
 			stepsHeld = held;
 		},
@@ -3004,6 +3039,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		scheduleProgress,
 		finish: () => {
 			resolved = true;
+			turnStopListeners.clear();
 			listenerController.abort();
 			if (runtimeTimeoutId !== undefined) {
 				clearTimeout(runtimeTimeoutId);
@@ -3275,7 +3311,12 @@ async function driveSessionToResult(
 		// loop: a turn without a yield first waits for its run to end, then
 		// spends reminders only after there is nothing left to wait for.
 		// A yield also waits for the run to end; each delivered result
-		// supersedes the previous yield and demands a fresh one.
+		// supersedes the previous yield and demands a fresh one. A turn-stop
+		// that lands during either wait ends it early: after a yield, the
+		// branches below hand off or announce the jobs still running; after a
+		// budget stop, the ladder demands the forced final yield now, while
+		// jobs still run, instead of letting more wake turns spend requests
+		// past the budget before the run ends.
 		//
 		// A final yield while something can still wake the run (an owned
 		// background job, a live child agent, a queued peer message) is a
@@ -3314,6 +3355,20 @@ async function driveSessionToResult(
 					label,
 					error: err instanceof Error ? err.message : String(err),
 				});
+			}
+		};
+		const waitForRunEndOrTurnStop = async (): Promise<void> => {
+			checkAbort();
+			if (monitor.yieldTurnStopRequested()) return;
+			const wake = Promise.withResolvers<void>();
+			const unsubscribe = monitor.onTurnStop(wake.resolve);
+			let runEnd: Promise<void> | undefined;
+			try {
+				runEnd = session.waitForRunEnd();
+				await awaitAbortable(Promise.race([runEnd, wake.promise]));
+			} finally {
+				unsubscribe();
+				void runEnd?.catch(() => {});
 			}
 		};
 		const settle = async (): Promise<void> => {
@@ -3371,7 +3426,7 @@ async function driveSessionToResult(
 					break;
 				}
 				if (!yielded) {
-					await awaitAbortable(session.waitForRunEnd());
+					await waitForRunEndOrTurnStop();
 					continue;
 				}
 				if (!asyncPendingNoticeSent) {
@@ -3393,7 +3448,7 @@ async function driveSessionToResult(
 						continue;
 					}
 				}
-				await awaitAbortable(session.waitForRunEnd());
+				await waitForRunEndOrTurnStop();
 				// Results delivered before the run ended invalidated the
 				// recorded yield: the next iteration's ladder demands a fresh one.
 			}
@@ -3440,8 +3495,8 @@ async function driveSessionToResult(
 						// A real caller signal or the wall-clock timer carries a precise
 						// reason (signal.reason / "runtime limit exceeded"). An internal
 						// turn abort does NOT — prefer the assistant message's own
-						// errorMessage ("Request was aborted" or a specific stream error)
-						// over the misleading "Cancelled by caller".
+						// errorMessage ("Request was aborted" or a specific stream error),
+						// falling back to an unknown cause when it is blank.
 						abortReasonText ??= monitor.hasExplicitAbortReason()
 							? monitor.resolveAbortReasonText()
 							: lastAssistant.errorMessage?.trim() || monitor.resolveAbortReasonText();
@@ -4985,6 +5040,7 @@ interface SubagentLaunchInputs {
 	workPoolWorker: boolean;
 	resolveServiceTierByFamily?: CreateAgentSessionOptions["resolveServiceTierByFamily"];
 	onFirstChatDispatch?: () => void;
+	promptCacheMember?: PromptCacheFanoutMember;
 }
 
 /** Names of the child's explicitly supplied tools; they win over same-named MCP proxies on every rebind. */
@@ -5016,6 +5072,7 @@ function buildSubagentSessionOptions(
 		expectedAgentRef,
 		resolveServiceTierByFamily: launch?.resolveServiceTierByFamily,
 		onFirstChatDispatch: launch?.onFirstChatDispatch,
+		promptCacheMember: launch?.promptCacheMember,
 		workPoolWorker: launch?.workPoolWorker,
 		// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 		awaitingAssignment: launch !== undefined,
@@ -5863,10 +5920,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// exactly as an `effort` hint does.
 			// `task.maxEffortByModel` lowers the ceiling per model, so the session keeps
 			// the resolver and re-derives it for whichever model a fallback lands on.
-			const spawnEffortCeiling =
+			// The parent's effort caps the child on top of that ceiling; unlike it, a model whose floor is above the
+			// parent's effort runs at its floor instead of failing the spawn (see capEffortCeilingAtParent).
+			const taskCeiling =
 				options.effort !== undefined || options.perCallModelGrants ? taskEffortCeiling(settings) : undefined;
+			const parentThinking = cfgTaskCapEffortAtParent.get(settings) ? options.parentThinkingLevel : undefined;
+			const parentEffort =
+				parentThinking === ThinkingLevel.Off || parentThinking === ThinkingLevel.Inherit
+					? undefined
+					: parentThinking;
+			const spawnEffortCeiling = parentEffort ? capEffortCeilingAtParent(taskCeiling, parentEffort) : taskCeiling;
 			const modelEffortCeiling = effortCeilingFor(spawnEffortCeiling, model);
-			if (model) assertModelFitsTaskEffortCeiling(model, spawnEffortCeiling);
+			if (model) assertModelFitsTaskEffortCeiling(model, taskCeiling);
 			// A per-call `model`'s explicit `:level` comes from the same caller as
 			// `effort` and is the more precise of the two, so it wins; `:auto`
 			// names no level and leaves the hint in charge.
@@ -5889,11 +5954,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						? formatModelSelectorValue(progress.resolvedModelIdentity, displayLevel)
 						: progress.resolvedModelIdentity;
 			}
-			// Precedence: per-call `:level` > caller `effort` > explicit `:level`
-			// suffix on the resolved model pattern > agent-definition default
-			// (e.g. task's `auto`) > pattern-derived level.
+			// Precedence: a parent thinking `off` > per-call `:level` > caller `effort` > explicit `:level`
+			// suffix on the resolved model pattern > agent-definition default (e.g. task's `auto`) >
+			// pattern-derived level. The session clamps whichever wins to `spawnEffortCeiling`.
 			const effectiveThinkingLevel =
-				effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel));
+				parentThinking === ThinkingLevel.Off
+					? ThinkingLevel.Off
+					: (effortLevel ?? (explicitThinkingLevel ? explicitLevel : (thinkingLevel ?? resolvedThinkingLevel)));
 			resolvedAt = performance.now();
 			const effectiveCwd = worktree ?? cwd;
 			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Before the transcript opens (opening
@@ -5941,8 +6008,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							...options.parentTelemetry,
 							agent: subagentAgentIdentity,
 							// Clear parent's conversationId; the child loop falls back to
-							// its own AgentLoopConfig.sessionId.
+							// its own AgentLoopConfig.sessionId. The trace-wide session
+							// stays the parent's live session (the host sets it), else the root's.
 							conversationId: undefined,
+							sessionId: telemetrySessionId(options.parentTelemetry, options.rootSessionId),
 						}
 					: undefined;
 
@@ -6081,7 +6150,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 									allowedProvider,
 									perCallModelGrants,
 									modelRegistry,
-									effortCeiling: spawnEffortCeiling,
+									effortCeiling: taskCeiling,
 								}),
 								...(perCallModelGrants ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
@@ -6195,6 +6264,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						onFirstChatDispatch: () => {
 							firstChatDispatchAt ??= performance.now();
 						},
+						promptCacheMember: options.promptCacheMember,
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
@@ -6346,7 +6416,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						}
 					: {}),
 				// An `effort` hint's ceiling must survive a cold revive; a per-call worker's revival applies its own.
-				...(spawnEffortCeiling !== undefined && !perCallModelGrants ? { taskEffortCeiling: true } : {}),
+				...(taskCeiling !== undefined && !perCallModelGrants ? { taskEffortCeiling: true } : {}),
+				...(parentEffort !== undefined ? { parentEffortCeiling: parentEffort } : {}),
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
 				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),

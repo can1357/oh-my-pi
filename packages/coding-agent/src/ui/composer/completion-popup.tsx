@@ -4,7 +4,8 @@
  * and path rows, and the `@` paths of dialog fields (ask answers and notes).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { PopupItemTerm, PopupTerm } from "../styles/composer/popup";
 import "../styles/composer/popup";

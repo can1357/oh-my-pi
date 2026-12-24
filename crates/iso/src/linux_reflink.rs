@@ -8,73 +8,12 @@
 //! is no mount or kernel state to undo, so [`stop`](IsolationBackend::stop) is
 //! a recursive remove.
 
-use std::path::Path;
-
-use async_trait::async_trait;
-
-#[cfg(not(target_os = "linux"))]
-use crate::IsoError;
-use crate::{BackendKind, IsoResult, IsolationBackend, ProbeResult};
-
-pub struct LinuxReflinkBackend;
-
-pub fn backend() -> &'static dyn IsolationBackend {
-	&LinuxReflinkBackend
-}
-
-#[async_trait]
-impl IsolationBackend for LinuxReflinkBackend {
-	fn kind(&self) -> BackendKind {
-		BackendKind::LinuxReflink
-	}
-
-	fn probe(&self) -> ProbeResult {
-		#[cfg(target_os = "linux")]
-		{
-			ProbeResult::available()
-		}
-		#[cfg(not(target_os = "linux"))]
-		{
-			ProbeResult::unavailable("Linux FICLONE reflink isolation is only available on Linux")
-		}
-	}
-
-	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
-		#[cfg(target_os = "linux")]
-		{
-			imp::start(lower, merged)
-		}
-		#[cfg(not(target_os = "linux"))]
-		{
-			let _ = (lower, merged);
-			Err(IsoError::unavailable("Linux FICLONE reflink isolation is only available on Linux"))
-		}
-	}
-
-	fn clone_tree(&self, lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
-		#[cfg(target_os = "linux")]
-		{
-			imp::clone_tree(lower, merged, skip)
-		}
-		#[cfg(not(target_os = "linux"))]
-		{
-			let _ = (lower, merged, skip);
-			Err(IsoError::unavailable("Linux FICLONE reflink isolation is only available on Linux"))
-		}
-	}
-
-	fn stop(&self, merged: &Path) -> IsoResult<()> {
-		#[cfg(target_os = "linux")]
-		{
-			imp::stop(merged)
-		}
-		#[cfg(not(target_os = "linux"))]
-		{
-			let _ = merged;
-			Ok(())
-		}
-	}
-}
+os_clone_backend!(
+	LinuxReflinkBackend,
+	LinuxReflink,
+	target_os = "linux",
+	"Linux FICLONE reflink isolation is only available on Linux"
+);
 
 #[cfg(target_os = "linux")]
 mod imp {

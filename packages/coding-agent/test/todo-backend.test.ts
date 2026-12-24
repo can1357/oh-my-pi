@@ -23,6 +23,7 @@ import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTodoBackend } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
@@ -216,6 +217,18 @@ describe("todo backend", () => {
 			{ phases: [], sessionId: session.sessionManager.getSessionId() },
 		]);
 		expect(session.sessionManager.getSessionId()).not.toBe(firstId);
+	});
+
+	it("reports a list committed outside the todo tool as a live todo_updated event", async () => {
+		const { session } = await open([]);
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "todo_updated") events.push(event);
+		});
+
+		session.commitTodoPhases(list("a"));
+
+		expect(events).toEqual([{ type: "todo_updated", phases: list("a") }]);
 	});
 
 	it("is not called while todo.backend is native, in a subagent session, or under another id", async () => {

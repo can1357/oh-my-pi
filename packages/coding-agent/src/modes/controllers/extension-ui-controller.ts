@@ -74,7 +74,7 @@ import {
 	type SwipeCard,
 	type TextField,
 } from "../../tools/html-form/parse";
-import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
+import { extensionOutput, extensionTheme, renderExtension, singleNode } from "../../ui/extensions/render-output";
 import {
 	formMedia,
 	type HtmlFormAction,
@@ -156,6 +156,12 @@ function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectIt
 				? { label: option.label, description: option.description }
 				: { label: option.label },
 	);
+}
+
+/** `node`, an extension's view that takes the keys itself: a text field inside it shows no caret until it is focused. */
+function ownKeys(node: UiNode): UiNode {
+	node.ownsKeys = true;
+	return node;
 }
 
 /** Overlay focus on the first node of `kinds` (in order of preference) inside the view, else its root. */
@@ -521,14 +527,27 @@ export class ExtensionUiController {
 			this.ctx.hud.widgets.set(key, content, placement, owner);
 			return;
 		}
-		const factory = content as Exclude<ExtensionWidgetContent, readonly string[] | undefined>;
+		if (typeof content !== "function") {
+			// Extensions load without type checking, so a plain-JS caller can pass a rows object.
+			this.ctx.hud.widgets.set(key, undefined, placement, owner);
+			this.#reportRenderError(
+				`widget "${key}"`,
+				new TypeError("widget content must be a string array or a render function"),
+			);
+			return;
+		}
+		let reported = false;
 		this.ctx.hud.widgets.set(
 			key,
 			() => {
 				const revision = signal(0);
-				return extensionOutput(factory(this.#uiHost(revision), extensionTheme(currentTheme())), {
+				return renderExtension(() => content(this.#uiHost(revision), extensionTheme(currentTheme())), {
 					revision,
-					onError: error => this.#reportRenderError(`widget "${key}"`, error),
+					onError: error => {
+						if (reported) return;
+						reported = true;
+						this.#reportRenderError(`widget "${key}"`, error);
+					},
 				});
 			},
 			placement,
@@ -670,6 +689,7 @@ export class ExtensionUiController {
 							pageRows: this.ctx.shell.size().rows,
 						});
 					this.ctx.closeLinkBrowser();
+					this.ctx.retireHeldAside?.();
 					// Right over the composer, which stays and takes the typing the dialog hands it.
 					const slot = this.ctx.shell.dock.slot("approval");
 					let node: UiNode | undefined;
@@ -914,6 +934,7 @@ export class ExtensionUiController {
 		keyHints?: () => string,
 	): () => void {
 		this.ctx.closeLinkBrowser();
+		this.ctx.retireHeldAside?.();
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
@@ -1752,18 +1773,18 @@ export class ExtensionUiController {
 						}) ?? [],
 					);
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view);
+					handle = this.#showEditorAreaDialog(view, { focus: ownKeys });
 					return;
 				}
+				const fullscreen = options.fullscreen === true;
+				const native = this.ctx.shell.native();
 				let node: UiNode | undefined;
-				handle = this.ctx.shell.overlays.show(
-					() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
+				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
 					// A view that is its own sheet takes the keys on the screen inside it.
-					{
-						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
-						mouse: options.mouse,
-					},
-				);
+					focus: root => ownKeys(node && node !== root ? node : (root.children()[0] ?? root)),
+					blockUnderlyingFocus: fullscreen && !native,
+					mouse: options.mouse,
+				});
 				options.onHandle?.({
 					get closed() {
 						return handle?.closed ?? true;

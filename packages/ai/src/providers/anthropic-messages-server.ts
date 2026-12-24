@@ -619,7 +619,9 @@ function encodeContentBlocks(message: AssistantMessage): Record<string, unknown>
 }
 
 function encodeUsage(message: AssistantMessage): Record<string, unknown> {
+	const tier = message.provider === "stencil" ? message.serviceTier : undefined;
 	return {
+		...(tier === "priority" || tier === "default" ? { speed: tier === "priority" ? "fast" : "standard" } : {}),
 		input_tokens: message.usage.input,
 		output_tokens: message.usage.output,
 		cache_read_input_tokens: message.usage.cacheRead,

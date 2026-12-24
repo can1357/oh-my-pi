@@ -31,10 +31,12 @@ import type {
 } from "../session/agent-session-types";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
+import type { TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ThreadId } from "./identity";
 import { emptyMirrorState } from "./remote-agent-session";
+import { RpcClosedError } from "./rpc";
 import { findRemoteSession, rememberRemoteSession } from "./session-directory";
 import type {
 	PeerStateField,
@@ -238,6 +240,15 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	reloadContext(keepCache?: boolean): Promise<boolean> {
 		return mainBridge().remote.call("reloadContext", this, keepCache);
+	}
+
+	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {
+		try {
+			return await mainBridge().remote.call("renderTranscript", this, options);
+		} catch (error) {
+			if (error instanceof RpcClosedError) return null;
+			throw error;
+		}
 	}
 
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {

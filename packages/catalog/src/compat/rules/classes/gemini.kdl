@@ -97,6 +97,13 @@ class "gemini" {
 			thinking-upgrade-neutral #true
 			thinking-efforts "low" "medium" "high" "xhigh"
 		}
+		// Gemini Helium (temporary alias `gemini-4-helium`) reintroduces `minimal`
+		// below `low` (default `high`).
+		models "gemini-helium" "gemini-4-helium" {
+			thinking-upgrade-neutral #true
+			thinking-efforts "minimal" "low" "medium" "high" "xhigh"
+			thinking-default-level "high"
+		}
 	}
 	// Gemini 4 Neon ends about half of the requests that close on a user
 	// message directly after a function response with native finish reason
@@ -136,7 +143,7 @@ class "gemini" {
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-hydrogen#long-decodes
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-argon
 	on "google" "google-vertex" {
-		models "gemini-4-argon" "gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon" {
+		models "gemini-4-argon" "gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon" "gemini-helium" "gemini-4-helium" {
 			limits-patch {
 				max-tokens 262144
 			}

@@ -176,12 +176,12 @@ describe("ClinePass catalog", () => {
 	});
 
 	it("enriches a TEE route from the base model without borrowing its price", async () => {
-		const { options } = roster(["cline-pass/kimi-k3.1-pro:tee"]);
+		const { options } = roster(["cline-pass/claude-opus-4-5:tee"]);
 		const [model] = (await options.fetchDynamicModels?.()) ?? [];
-		// Only the base model's row is bundled: it lends limits, but its price is not the route's.
-		const base = resolveModelReference("kimi-k3.1-pro:tee", getBundledModelReferenceIndex());
+		// Closed weights never gain a bundled TEE row, so only the base model's matches: it lends limits, not its price.
+		const base = resolveModelReference("claude-opus-4-5:tee", getBundledModelReferenceIndex());
 		expect(base?.cost.input).toBeGreaterThan(0);
-		expect(model).toMatchObject({ id: "kimi-k3.1-pro:tee", contextWindow: base?.contextWindow, cost: zero });
+		expect(model).toMatchObject({ id: "claude-opus-4-5:tee", contextWindow: base?.contextWindow, cost: zero });
 	});
 
 	it.each([{ ids: [] }, { ids: ["cline-pass/", "   ", "other-provider/model"] }])(

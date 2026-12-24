@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, pathIsWithin, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -59,6 +59,7 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
@@ -68,6 +69,7 @@ import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox
 import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import { requireOnePlace } from "./payload-scope";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest } from "../lsp/batch";
 import {
@@ -425,6 +427,8 @@ interface OpenEditSession {
 	fetched: Map<string, { url: string; checksum: string }>;
 	/** Remote URLs whose previews were deferred: no mirror existed before the call ran. */
 	deferred: Set<string>;
+	/** Local files this call's internal-URL targets resolved to. */
+	urlFiles: Set<string>;
 }
 
 /** One version of an edit call's arguments, inspected and parsed. */
@@ -643,6 +647,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
 
+	/**
+	 * Sloppy payloads are steered by `@@:open`, `@@:find`, `@@:rep` … rows: the model is shown those
+	 * headers defused, and a copy it makes reaches the parser still defused, which keeps it as a
+	 * text row instead of opening the file or starting the operation it names.
+	 */
+	get editPayload(): boolean {
+		return !this.#magic && this.mode === "sloppy";
+	}
+
 	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
 	readonly effect = "write";
 
@@ -798,6 +811,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
 		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
+			requireOnePlace(magicEditPaths(params.input), this.session.cwd, "`# path` line", "put it in a code fence");
 			return runMagicEdit({
 				session: this.session,
 				input: params.input,
@@ -805,6 +819,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				apply: (path, edits, rawSnapshot) =>
 					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
 			});
+		}
+		if (this.editPayload) {
+			requireOnePlace(this.#writtenTargets(params), this.session.cwd, "`@@:open` row", "prefix that row with `\\`");
 		}
 		return this.#execute(toolCallId, params, signal, context);
 	}
@@ -885,6 +902,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		if (details) details.editedPaths = this.#editedPaths(outcome.files, current);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {
@@ -1004,14 +1022,40 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			applying: false,
 			fetched: new Map(),
 			deferred: new Set(),
+			urlFiles: new Set(),
 		};
 		const native = new EditSession(
 			getEditStore(this.session),
 			this.#policy(rawInput, resolveContext),
 			onPreview,
-			(_error, url) => this.#resolveUrl(url, call),
+			async (_error, url) => {
+				const resolution = await this.#resolveUrl(url, call);
+				if (resolution.path !== undefined) call.urlFiles.add(resolution.path);
+				return resolution;
+			},
 		);
 		return Object.assign(call, { native });
+	}
+
+	/**
+	 * The changed files among `files`, as compaction file lists name them ({@link EditToolDetails.editedPaths}): not
+	 * the ones behind internal URLs or in a sandbox, which a snapshot tag or an absolute path reaches too.
+	 */
+	#editedPaths(files: readonly EditFileOutcome[], call: EditCall): string[] {
+		// Read now: a sandbox can move between a streamed preview and execution.
+		const sandboxRoots = InternalUrlRouter.instance().sandboxRoots(call.resolveContext);
+		const listed = (file: string) =>
+			!call.urlFiles.has(file) &&
+			// A move or deletion has already removed the source; its parent may be a symlink.
+			!sandboxRoots.some(root => pathIsWithin(root, file, { throughMissing: true }));
+		const edited: string[] = [];
+		for (const file of files) {
+			// An update without a diff changed nothing: its operations were all rejected or no-ops.
+			if (!file.diff && !file.moveTo && file.op === "update") continue;
+			if (listed(file.path)) edited.push(file.displayPath);
+			if (file.moveTo && listed(file.moveTo)) edited.push(formatPathRelativeToCwd(file.moveTo, this.session.cwd));
+		}
+		return edited;
 	}
 
 	#policy(rawInput: boolean, context: ResolveContext): EditPolicy {
@@ -1375,7 +1419,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			request.content,
 			signal,
 			Bun.file(request.path),
-			request.lspBatchId ? { id: request.lspBatchId, flush: request.flushLsp } : undefined,
+			request.lspBatchId
+				? {
+						id: request.lspBatchId,
+						flush: request.flushLsp,
+						onFormatted: (formattedFrom, formatted) =>
+							journal(request.path, formatted, before && { text: formattedFrom }),
+					}
+				: undefined,
 			destination => {
 				if (destination !== request.path) return undefined;
 				began = true;

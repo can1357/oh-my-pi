@@ -5,22 +5,10 @@ import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { type BashArgs, bashPresenter, shellPresenter } from "../../../src/ui/tools/bash";
+import type { FleetView, JobRun } from "../../../src/ui/fleet/types";
+import { type BashArgs, bashPresenter } from "../../../src/ui/tools/bash";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
-import { plainToolRows, toolScreenSuite } from "./screens";
-
-/** The corpus drove a shell renderer titled "Shell" whose command is `args.cmd`. */
-
-toolScreenSuite({ dir: "tools/bash", name: "bash", presenter: bashPresenter });
-toolScreenSuite({
-	dir: "tools/shell",
-	name: "shell",
-	presenter: shellPresenter<{ cmd?: string }>({
-		title: () => "Shell",
-		command: args => args?.cmd,
-		header: true,
-	}),
-});
+import { plainToolRows } from "./screens";
 
 test("service results paint the preset's compact PID marker in the footer", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
@@ -60,6 +48,43 @@ test.each(["local://7.log", "local://7.log:raw"])("moves a persisted %s spill no
 	const rows = plainToolRows(call, env);
 	expect(rows.join("\n")).not.toContain("[raw output:");
 	expect(rows.findLast(Boolean)).toContain("local://7.log");
+});
+
+test("a run's card shows the log its job writes under the file's name, else its own output", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const log: JobRun = { status: "running", output: "tofu: rollout verified", source: "/tmp/ship.log", durationMs: 1 };
+	const card = (details: Record<string, unknown>, text: string, run: JobRun, partial: boolean): string => {
+		const fleet: FleetView = {
+			status: () => undefined,
+			thread: () => undefined,
+			mentions: () => undefined,
+			openMention() {},
+			job: id => (id === "bg_1" ? run : undefined),
+		};
+		const call = new ToolCall({ id: "ship", name: "bash", presenter: bashPresenter, args: { command: "ship.py" } });
+		call.setRenderContext({ fleet });
+		call.setExecutionStarted();
+		call.updateResult({ content: [{ type: "text", text }], details }, partial);
+		return plainToolRows(call, env).join("\n");
+	};
+	// While the call still waits on its run, and once its backgrounded job settled without printing.
+	for (const rows of [
+		card({ job: "bg_1" }, "", log, true),
+		card({ async: { state: "completed", jobId: "bg_1" } }, "(no output, exit code 0)", log, false),
+	]) {
+		expect(rows).toContain("/tmp/ship.log");
+		expect(rows).toContain("tofu: rollout verified");
+		expect(rows).not.toContain("(no output");
+	}
+	const own = card(
+		{ job: "bg_1" },
+		"retrying push",
+		{ status: "running", output: "retrying push", durationMs: 1 },
+		true,
+	);
+	expect(own).toContain("Output");
+	expect(own).toContain("retrying push");
+	expect(own).not.toContain("/tmp/ship.log");
 });
 
 /** The `cwd` the card's `shell` node hands a native host (Tern), which draws the prefix itself. */

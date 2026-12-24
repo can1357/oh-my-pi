@@ -1681,6 +1681,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// polling row reflects the resolved model, reasoning level,
 						// and running counters without reverting the "running"
 						// status back to the subagent's initial "pending" snapshot.
+						progress.description = nextProgress.description ?? progress.description;
 						progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
 						progress.resolvedModel = nextProgress.resolvedModel;
 						progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
@@ -1787,6 +1788,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;
 					progress.retryState = undefined;
+					progress.description = singleResult?.description ?? progress.description;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;
 					progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;

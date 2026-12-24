@@ -55,8 +55,9 @@ import {
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
 import { searchApprovalDetails } from "./search-approval-targets";
 import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
-import { isReadableUrlPath, splitPathAndSel } from "./details/read";
+import { isReadableUrlPath } from "./details/read";
 import { toPathList } from "../utils/render-utils";
 import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";
@@ -606,11 +607,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					{ path: target.path, raw: isRawSelector(target.sel) },
 					signal,
 				);
-				// An error page or a blocked fetch has no content to search; "no matches" would hide why.
-				const { method, notes } = materialized.details;
-				if (method === "failed" || method === "blocked") {
-					throw new ToolError(`Cannot search ${rawPath}: ${notes.join("; ") || "the fetch failed"}`);
-				}
 				materializedExternalPaths.set(rawPath, materialized.path);
 				return { sourcePath: materialized.path, immutable: true };
 			};

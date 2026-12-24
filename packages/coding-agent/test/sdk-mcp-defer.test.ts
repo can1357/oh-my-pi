@@ -7,12 +7,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPToolDefinition } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-const originalAgentDir = getAgentDir();
+let restoreDirs: () => void;
 let kit: LeanSessionKit;
 beforeEach(() => {
+	restoreDirs = __saveDirsForTests();
 	kit = new LeanSessionKit("pi-sdk-mcp-defer-");
 	// Discovery also reads user-level MCP config through the process agent dir and os.homedir(): point both at an
 	// empty home so only the fixtures are discovered.
@@ -21,11 +22,15 @@ beforeEach(() => {
 	spyOn(os, "homedir").mockReturnValue(kit.dir.join("home"));
 });
 afterEach(async () => {
-	await kit[Symbol.asyncDispose]();
-	MCPManager.resetForTests();
-	closeModelCache();
-	setAgentDir(originalAgentDir);
-	mock.restore();
+	try {
+		await kit[Symbol.asyncDispose]();
+		MCPManager.resetForTests();
+		closeModelCache();
+	} finally {
+		mock.restore();
+		// Rebuilding the resolver under the homedir spy would pin the daemon to the deleted home.
+		restoreDirs();
+	}
 });
 
 // Contract: a session whose eval tool runs JavaScript starts without connecting Codex Desktop's bundled `node_repl`

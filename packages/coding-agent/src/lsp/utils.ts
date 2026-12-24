@@ -10,11 +10,14 @@ import {
 	type DiagnosticSeverity,
 	type DocumentSymbol,
 	type Location,
+	type Position,
+	type Range,
 	type SymbolInformation,
 	type SymbolKind,
 	type WorkspaceEdit,
 } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { comparePosition, isEmptyRange, positionsEqual } from "./edits";
 import { uriToFile } from "./uri";
 
 export { detectLanguageId } from "../utils/lang-from-path";
@@ -78,6 +81,49 @@ export function uniqueSortedDiagnostics(diagnostics: readonly Diagnostic[]): Dia
 
 function diagnosticFingerprint(d: Diagnostic): string {
 	return `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.source ?? ""}:${d.message}`;
+}
+
+/**
+ * True when `position` falls inside `range`. Ranges end just before their `end`
+ * position, so a nonempty diagnostic ending where the position begins does not cover
+ * it; an empty range marks a point and covers exactly that position. Deliberately
+ * stricter than VS Code's intersection test, which keeps a diagnostic that only
+ * touches the position on its boundary: here a touching diagnostic's fix belongs to
+ * the neighbouring text, not to the symbol being requested.
+ */
+function positionInRange(position: Position, range: Range): boolean {
+	if (comparePosition(range.start, position) <= 0 && comparePosition(position, range.end) < 0) return true;
+	return isEmptyRange(range) && positionsEqual(range.start, position);
+}
+
+/** True when `range` has content on `line`; a range ending at column zero stops before it. */
+function rangeTouchesLine(range: Range, line: number): boolean {
+	if (range.start.line > line || range.end.line < line) return false;
+	// Ending at column zero means the range only holds the previous line's newline,
+	// unless the range also starts on the requested line (an empty diagnostic there).
+	return range.end.line > line || range.end.character > 0 || range.start.line === line;
+}
+
+/**
+ * Diagnostics a `code_actions` request should put in its `CodeActionContext`.
+ * Servers synthesize quick fixes for every diagnostic in the context, so the whole
+ * file's diagnostics make a same-titled fix on an earlier line win the caller's
+ * title query. A request naming neither a line nor a symbol has no target to
+ * narrow by, so it keeps the whole file's diagnostics, as before; a symbol pins
+ * the requested column, so only diagnostics covering that position apply; a
+ * line-only request has no column to narrow it, so every diagnostic with content
+ * on the requested line applies.
+ */
+export function codeActionDiagnostics(
+	diagnostics: readonly Diagnostic[],
+	target: { line: number; character?: number } | undefined,
+): Diagnostic[] {
+	if (!target) return [...diagnostics];
+	if (target.character === undefined) {
+		return diagnostics.filter(diagnostic => rangeTouchesLine(diagnostic.range, target.line));
+	}
+	const position: Position = { line: target.line, character: target.character };
+	return diagnostics.filter(diagnostic => positionInRange(position, diagnostic.range));
 }
 
 /**

@@ -94,6 +94,8 @@ export interface SetupScene {
 	readonly subtitle: string;
 	/** Short name in the step strip. */
 	readonly step: string;
+	/** The keys that move its selection, as the terminal's key hints name them (default: the Up/Down keys). */
+	readonly selectKeys?: string;
 	/** Setup version that introduced the scene (re-run when it is newer than the user's). */
 	readonly minVersion: number;
 	mount(context: SceneContext): SceneView;

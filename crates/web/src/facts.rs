@@ -293,17 +293,18 @@ static STATE_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn script(facts: &mut Facts, tag: &Element, body: &str) {
-	let kind = tag
-		.attr("type")
-		.unwrap_or_default()
-		.trim()
-		.to_ascii_lowercase();
+	let kind = tag.attr("type").unwrap_or_default().trim();
 	let id = tag.attr("id").unwrap_or_default();
-	if kind == "application/ld+json" {
+	if kind.eq_ignore_ascii_case("application/ld+json") {
 		facts.json_ld.extend(parse_json(body));
-	} else if kind == "application/json" || id == "__NEXT_DATA__" || id == "__NUXT_DATA__" {
+	} else if kind.eq_ignore_ascii_case("application/json")
+		|| id == "__NEXT_DATA__"
+		|| id == "__NUXT_DATA__"
+	{
 		facts.state_blobs.extend(parse_json(body));
-	} else if (kind.is_empty() || kind.contains("javascript") || kind == "module")
+	} else if (kind.is_empty()
+		|| crate::contains_ignore_ascii_case(kind, "javascript")
+		|| kind.eq_ignore_ascii_case("module"))
 		&& let Some(captures) = STATE_ASSIGNMENT.captures(body)
 		&& is_state_name(&captures[1])
 	{

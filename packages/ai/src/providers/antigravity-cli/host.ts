@@ -40,6 +40,7 @@ import {
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
+	isConversationAtCheckpoint,
 	locateConversation,
 	readConversationCheckpoint,
 	readLedger,
@@ -64,6 +65,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+// agy accepts a steer by settling its in-flight prompt, which waits out the whole model call.
+const STEER_TIMEOUT_MS = 120_000;
 // An idle, turn-free ACP process can always be relaunched and reload its disk history.
 const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
@@ -129,6 +132,13 @@ export interface AgyHostOptions {
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
 	cancelTimeoutMs?: number;
+	/**
+	 * How long a steering prompt may wait for agy to settle its in-flight prompt; accepting a
+	 * steer waits out the entire previous model call. Independent of the parked tool's hold
+	 * limit: the hold-limit expiry timer is cancelled before the steer is sent, so it cannot
+	 * backstop this wait.
+	 */
+	steerTimeoutMs?: number;
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
@@ -191,12 +201,24 @@ interface Turn {
 	cancellation?: Promise<void>;
 }
 
+/** The session-state map entry holding a host, so the host can drop itself when its session is released. */
+export interface AgyHostSession {
+	id: string;
+	key: string;
+	states: Map<string, ProviderSessionState>;
+	/** Explicit caller-supplied session id; omitted when `id` is a fallback like `"default"`. */
+	ownerId?: string;
+}
+
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	#geminiDir = "";
 	readonly #options: Required<AgyHostOptions>;
+	readonly #session: AgyHostSession | undefined;
 	/** Conversations this host created, by the account directory holding them. */
 	readonly #ownedConversations = new Map<string, string>();
+	/** Pre-existing stores belonging to this session that may reload in place (never deleted by dispose). */
+	readonly #resumedConversations = new Map<string, string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
@@ -225,11 +247,13 @@ export class AgyHost implements ProviderSessionState {
 	#unannounced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
-	constructor(options: AgyHostOptions = {}) {
+	constructor(options: AgyHostOptions = {}, session?: AgyHostSession) {
+		this.#session = session;
 		this.#options = {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
+			steerTimeoutMs: options.steerTimeoutMs ?? STEER_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
@@ -238,6 +262,7 @@ export class AgyHost implements ProviderSessionState {
 		if (
 			this.#options.holdLimitMs <= 0 ||
 			this.#options.cancelTimeoutMs <= 0 ||
+			this.#options.steerTimeoutMs <= 0 ||
 			this.#options.holdLimitMs + this.#options.cancelTimeoutMs >= 180_000
 		) {
 			throw new Error("Antigravity CLI cancellation must finish before its 180s MCP deadline");
@@ -247,6 +272,11 @@ export class AgyHost implements ProviderSessionState {
 	/** Stable identity for retaining a host when a caller omitted providerSessionState. */
 	get conversationId(): string | undefined {
 		return this.#conversation?.id;
+	}
+
+	/** True while this host is executing a request, rather than only holding a parked tool. */
+	get hasActiveStep(): boolean {
+		return this.#step !== undefined;
 	}
 
 	/** True while inference or an unresolved tool result still belongs to this host. */
@@ -295,13 +325,26 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
-			const reattached = !this.#ledger && this.#reattach(context.messages);
+			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
 			let plan = planTurn(context.messages, this.#ledger);
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
+				// When this session owns the store in the current account directory and no rows follow the checkpoint,
+				// resuming in place preserves the conversation id (and prompt cache) without a fork.
 				const exact = planTurn(context.messages, undefined);
 				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
-					plan = exact;
+					if (
+						reattached.ownerMatches &&
+						exact.conversationId === reattached.conversationId &&
+						isConversationAtCheckpoint(this.#geminiDir, exact.conversationId, {
+							checkpoint: exact.checkpoint,
+							digest: exact.digest,
+						})
+					) {
+						this.#resumedConversations.set(exact.conversationId, this.#geminiDir);
+					} else {
+						plan = exact;
+					}
 				}
 			}
 			const parkedTurnMoves =
@@ -389,15 +432,7 @@ export class AgyHost implements ProviderSessionState {
 						const previous = this.#turn;
 						this.#prompt(model.id, steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
-						if (previous)
-							await this.#setup(
-								withTimeout(
-									previous.response.promise,
-									this.#options.cancelTimeoutMs,
-									"Antigravity CLI did not accept steering",
-									this.#options.schedule,
-								),
-							);
+						if (previous) await this.#awaitSteerAcceptance(previous);
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (delivery) {
@@ -424,6 +459,16 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	/** A finished side request: forget its map entry, stop agy and delete the conversations this host created. */
+	releaseSession(sessionId: string): Promise<void> | undefined {
+		const session = this.#session;
+		if (session?.id !== sessionId) return;
+		session.states.delete(session.key);
+		return this.dispose().catch(error => {
+			logger.debug("Antigravity CLI released session did not dispose cleanly", { error: String(error) });
+		});
+	}
+
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
 	close(): void {
 		this.#cancelIdleStop();
@@ -443,6 +488,7 @@ export class AgyHost implements ProviderSessionState {
 		);
 		await Promise.all([...this.#ownedConversations].map(([id, dir]) => deleteConversation(dir, id)));
 		this.#ownedConversations.clear();
+		this.#resumedConversations.clear();
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
@@ -454,6 +500,24 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI setup timed out",
 			this.#options.schedule,
 		);
+	}
+
+	/**
+	 * Steer acceptance waits out the whole previous model call, so it uses its own
+	 * `steerTimeoutMs` instead of the `startupTimeoutMs` cap that #setup enforces.
+	 */
+	async #awaitSteerAcceptance(previous: Turn): Promise<void> {
+		const step = this.#step;
+		if (!step) throw new Error("Antigravity CLI request ended during setup");
+		await Promise.race([
+			withTimeout(
+				previous.response.promise,
+				this.#options.steerTimeoutMs,
+				"Antigravity CLI did not accept steering",
+				this.#options.schedule,
+			),
+			step.interrupted.promise,
+		]);
 	}
 
 	#requireProcess(): AgyProcess {
@@ -592,32 +656,36 @@ export class AgyHost implements ProviderSessionState {
 	 * The store may also hold the input of a prompt that failed after the ledger was recorded;
 	 * resuming then delivers that input again.
 	 */
-	#reattach(messages: readonly Message[]): boolean {
+	#reattach(messages: readonly Message[]): { conversationId: string; ownerMatches: boolean } | undefined {
 		const id = latestConversationId(messages);
 		// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
 		// step failed before any published step named it.
-		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return false;
+		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return undefined;
+		let from: string | undefined;
 		let ledger: Ledger | undefined;
 		try {
-			const from = locateConversation(this.#geminiDir, id);
+			from = locateConversation(this.#geminiDir, id);
 			ledger = from ? readLedger(from, id) : undefined;
 		} catch (error) {
 			logger.debug("Antigravity CLI conversation is not reattachable", { error: String(error) });
 		}
-		if (!ledger) return false;
+		if (!ledger) return undefined;
+		const ownerId = this.#session?.ownerId;
+		const ownerMatches = from === this.#geminiDir && ownerId !== undefined && ledger.ownerSessionId === ownerId;
 		if (this.#conversation?.id !== id) this.#conversation = { id, systemKey: "", loaded: false };
 		this.#ledger = ledger;
 		this.#recorded = { conversationId: id, entries: ledger.entries.length };
-		return true;
+		return { conversationId: id, ownerMatches };
 	}
 
 	/**
-	 * The conversation to load for `id`. Only a conversation this host created in the current account
-	 * directory loads in place; any other copy is forked in whole, so a rotated account or another session
-	 * sharing the transcript never writes the same store.
+	 * The conversation to load for `id`. A conversation this host created — or resumed for the same omp
+	 * session — in the current account directory loads in place, preserving its `cascade_id` and prompt
+	 * cache; a rotated account or another session sharing the transcript forks its own copy.
 	 */
 	#claim(id: string): string {
 		if (this.#ownedConversations.get(id) === this.#geminiDir) return id;
+		if (this.#resumedConversations.get(id) === this.#geminiDir) return id;
 		const from = locateConversation(this.#geminiDir, id);
 		if (!from) throw new Error("Antigravity CLI conversation store is missing");
 		return this.#own(forkConversation(from, id, this.#geminiDir));
@@ -630,7 +698,12 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Hold `transcript` as the conversation's content and record what is new in its on-disk ledger. */
 	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
-		const ledger: Ledger = { entries: ledgerEntries(transcript), pendingToolCallId };
+		const ownerId = this.#session?.ownerId;
+		const ledger: Ledger = {
+			entries: ledgerEntries(transcript),
+			pendingToolCallId,
+			...(ownerId !== undefined ? { ownerSessionId: ownerId } : {}),
+		};
 		this.#ledger = ledger;
 		const recorded = this.#recorded?.conversationId === conversationId ? this.#recorded.entries : 0;
 		try {

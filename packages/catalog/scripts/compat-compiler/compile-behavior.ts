@@ -5,7 +5,7 @@
  * model-operations, cursor-effort, cursor-model-parameter, quota-tiers,
  * hosted-default) and adds the pi-only nodes: api-routes, model-limits,
  * exclude-discovery-modes, exclude-models, plan-requirement, pricing-peer,
- * retry-reset-timezone, and role-defaults.
+ * retry-reset-timezone, spotlight-models, and role-defaults.
  * Every node kind is optional; per-node shapes are strict.
  */
 import type {
@@ -321,6 +321,7 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 		cursorParameters: [],
 		quotaTiers: [],
 		hostedDefaults: [],
+		spotlightModels: [],
 		apiRoutes: [],
 		modelLimits: [],
 		excludeDiscoveryModes: [],
@@ -391,6 +392,20 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 				const model = requiredProp(node, "model");
 				if (!provider || !model || node.args.length > 0) malformed(node);
 				behavior.hostedDefaults.push({ provider, model });
+				break;
+			}
+			case "spotlight-models": {
+				ensureLeaf(node, []);
+				const models = positionalStrings(node);
+				if (
+					behavior.spotlightModels.length > 0 ||
+					models.length === 0 ||
+					models.some(id => !id) ||
+					new Set(models).size !== models.length
+				) {
+					malformed(node);
+				}
+				behavior.spotlightModels = models;
 				break;
 			}
 			case "api-routes":

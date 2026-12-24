@@ -94,7 +94,7 @@ function pluginManagerAt(root: string): PluginManager {
 }
 
 // Imports `local-dep` the way a plugin's own extension does: from the plugin's cached directory.
-function importCachedDependency(cachePath: string): { exitCode: number; value: string } {
+function importCachedDependency(cachePath: string): { exitCode: number | null; value: string } {
 	const proc = Bun.spawnSync([process.execPath, "-e", "import { value } from 'local-dep'; console.log(value)"], {
 		cwd: cachePath,
 	});

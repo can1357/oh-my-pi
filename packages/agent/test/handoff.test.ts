@@ -155,6 +155,35 @@ describe("handoff helpers", () => {
 		expect(spy.mock.calls[1]![2]).toMatchObject({ ...routing, reasoning: Effort.Medium });
 	});
 
+	test("generateHandoffFromContext never retries with callable tools on the live session", async () => {
+		const spy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(
+				errorReply("400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice"),
+			);
+		await expect(
+			generateHandoffFromContext(handoffContext(), model, { streamOptions: routing, liveSession: true }),
+		).rejects.toThrow("tool_choice");
+		expect(spy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual(["none"]);
+	});
+
+	test("generateHandoffFromContext resends a transient failure on a fork but never on the live session", async () => {
+		const overloaded = () => ({ ...errorReply("529 overloaded_error: Overloaded"), errorStatus: 529 });
+		const spy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValueOnce(overloaded())
+			.mockResolvedValue(reply("## Goal\nGo"));
+		const run = (liveSession: boolean) =>
+			generateHandoffFromContext(handoffContext(), model, { streamOptions: routing, liveSession });
+		expect(await run(false)).toBe("## Goal\nGo");
+		expect(spy).toHaveBeenCalledTimes(2);
+
+		spy.mockClear();
+		spy.mockResolvedValueOnce(overloaded());
+		await expect(run(true)).rejects.toThrow("Overloaded");
+		expect(spy).toHaveBeenCalledTimes(1);
+	});
+
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
 		const spy = vi
 			.spyOn(ai, "completeSimple")

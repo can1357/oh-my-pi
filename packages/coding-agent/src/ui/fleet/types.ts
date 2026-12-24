@@ -25,8 +25,14 @@ export interface JobRun {
 	readonly status: JobSnapshot["status"];
 	/** The traced shell step for the wait console, never the job's clipped label. */
 	readonly step?: string;
-	/** What it printed: its output so far while it runs, then its result (a failure's error). */
+	/**
+	 * What it printed: its output so far while it runs, then its result (a failure's error); or the
+	 * tail of the pipe or redirected file it writes instead, as the jobs sheet follows it (`source`).
+	 */
 	readonly output: string;
+	/** The pipe (`producer | consumer`) or redirected file `output` comes from; absent for the job's own output. */
+	readonly source?: string;
+
 	readonly exitCode?: number;
 	readonly durationMs: number;
 }

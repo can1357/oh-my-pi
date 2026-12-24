@@ -152,7 +152,7 @@ MV lib/welcome.py
 
 ### Sloppy mode (default)
 
-`@@:find` takes literal source text. `@@:rep` replaces one unambiguous match; `@@:repn` replaces every match, matching whole words for a bare identifier. Both bodies are raw text: indentation and leading `+` or `-` are part of the source. An empty replacement deletes; one blank body row replaces with a blank line. Include surrounding text on both sides to distinguish duplicate matches. A `…` row in the anchor captures omitted text; the replacement can re-emit it with `…`.
+`@@:find` takes literal source text. `@@:rep` replaces one unambiguous match; `@@:repn` replaces every match, matching whole words for a bare identifier. Both bodies are raw text: indentation and leading `+` or `-` are part of the source. An empty replacement deletes; one blank body row replaces with a blank line. Blank rows after new text are spacing, so blank lines between operations are fine; to end a replacement with a blank line, extend both sides through the next line. Include surrounding text on both sides to distinguish duplicate matches. A `…` row in the anchor captures omitted text; the replacement can re-emit it with `…`.
 
 ```text
 @@:open jobs.ts

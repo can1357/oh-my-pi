@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import {
 	ResponsesWebSocketConnection,
 	type ResponsesWebSocketConnectionOptions,
@@ -233,6 +234,38 @@ describe("Responses physical WebSocket channel", () => {
 		expect((await pending).value).toEqual({ type: "response.completed", response: { id: "resp_1" } });
 		await owner.return(undefined);
 		expect(socket.hasActiveRequest()).toBe(false);
+	});
+
+	it("fails a request once its pings go unanswered past the pong timeout", async () => {
+		// A peer that completes the handshake and then never answers anything, pings included.
+		let upgraded = false;
+		const silent = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket, data) {
+					if (upgraded) return;
+					const key = /sec-websocket-key: *(\S+)/i.exec(data.toString("latin1"))?.[1];
+					if (!key) return;
+					upgraded = true;
+					const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+					socket.write(
+						`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+					);
+				},
+			},
+		});
+		try {
+			const socket = connection({
+				url: `ws://127.0.0.1:${silent.port}/responses`,
+				heartbeat: { intervalMs: 10, pongTimeoutMs: 40 },
+			});
+			await socket.connect();
+			const reader = socket.streamRequest({ send: { type: "response.create" } }, {});
+			await expect(reader.next()).rejects.toMatchObject({ reason: "pong-timeout" });
+		} finally {
+			silent.stop(true);
+		}
 	});
 
 	it("reports first-event deadlines without closing or replaying the request", async () => {

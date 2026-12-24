@@ -6,7 +6,7 @@
 
 provider "bifrost" {
 	// Placeholder: only ranks the id when the gateway serves it.
-	default-model "anthropic/claude-opus-5-5"
+	default-model "anthropic/claude-opus-5-6"
 	env "BIFROST_API_KEY"
 	dynamic-models-authoritative #true
 	// No unauthenticated discovery: the default port is shared with llama.cpp's

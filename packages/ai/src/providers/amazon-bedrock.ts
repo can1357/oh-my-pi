@@ -12,6 +12,7 @@
  * only AWS's own regional host is re-pointed at the resolved region. SigV4 unaffected.
  */
 
+import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -835,6 +836,19 @@ function createBedrockAnthropicCompactionClient(
 	};
 }
 
+const OPAQUE_MODEL_VALIDATION_MESSAGE = "The model returned the following errors: The provided request is not valid";
+
+function isOpaqueModelValidationError(error: unknown): boolean {
+	if (!(error instanceof AIError.BedrockApiError) || error.status !== 400) return false;
+	if (error.code !== undefined) {
+		return (
+			error.code.toLowerCase() === "validationexception" &&
+			error.message === `${error.code}: ${OPAQUE_MODEL_VALIDATION_MESSAGE}`
+		);
+	}
+	return AIError.parseJsonBody(error.message)?.message === OPAQUE_MODEL_VALIDATION_MESSAGE;
+}
+
 export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 	model: Model<"bedrock-converse-stream">,
 	context: Context,
@@ -908,6 +922,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 		const blocks = output.content as Block[];
 		const contentIndexByBlockIndex = new Map<number, number>();
 		let rawRequestDump: RawHttpRequestDump | undefined;
+		let sentMaxTokens: number | undefined;
 		const region = resolveBedrockRegion(model, options);
 
 		try {
@@ -970,6 +985,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 			// After the hook so extension-injected tags are validated too, and before the
 			// raw dump so the inspector shows exactly what was sent.
 			commandInput = { ...commandInput, requestMetadata: sanitizeRequestMetadata(commandInput.requestMetadata) };
+			sentMaxTokens = commandInput.inferenceConfig?.maxTokens;
 
 			let prefixBindingRetryAttempted = false;
 			let response: Response;
@@ -1192,6 +1208,23 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				}
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
+			const contextWindow = model.contextWindow ?? 0;
+			// Converse uses the same diagnostic for unrelated validation failures. Only
+			// turn it into a compaction signal on an opted-in model near its effective window.
+			if (
+				result.stopReason === "error" &&
+				firstTokenTime === undefined &&
+				contextWindow > 0 &&
+				options.estimatedPromptTokens !== undefined &&
+				sentMaxTokens !== undefined &&
+				isOpaqueModelValidationError(error)
+			) {
+				const headway = outputFitHeadway(model);
+				// Include requests just below the fitted cap: the same estimation error can affect them.
+				if (headway !== undefined && options.estimatedPromptTokens + sentMaxTokens >= contextWindow - headway * 2) {
+					result.id = AIError.addFlag(result.id, AIError.Flag.ContextOverflow);
+				}
+			}
 			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
 		}
 	})();
@@ -1781,6 +1814,7 @@ function buildAdditionalModelRequestFields(
 		if (model.compat.disabledThinking === "disabled") {
 			return { thinking: { type: "disabled" }, output_config: { effort: "low" } };
 		}
+		if (model.compat.disabledThinking === "low-effort") return { output_config: { effort: "low" } };
 		return undefined;
 	}
 

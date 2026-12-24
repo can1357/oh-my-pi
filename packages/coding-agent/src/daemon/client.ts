@@ -1385,7 +1385,17 @@ export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> 
 			else process.env[DAEMON_DIR_ENV] = previousDir;
 			if (previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = previousTcp;
 		}
-		await fs.rm(root, { recursive: true, force: true });
+		// Windows keeps an exited daemon's files busy a moment after its pid is gone.
+		const deadline = Date.now() + SMOKE_DAEMON_EXIT_MS;
+		for (;;) {
+			try {
+				await fs.rm(root, { recursive: true, force: true });
+				return;
+			} catch (error) {
+				if (!hasFsCode(error, "EBUSY") || Date.now() >= deadline) throw error;
+				await Bun.sleep(100);
+			}
+		}
 	};
 }
 

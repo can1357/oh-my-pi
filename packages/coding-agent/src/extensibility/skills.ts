@@ -271,7 +271,8 @@ export function resetActiveSkillsForTests(): void {
 }
 
 /**
- * Whether `name` is already claimed by an active authored (non-managed) skill.
+ * Whether `name` is already claimed by an authored (non-managed) skill of `skills`: the calling
+ * session's, or the process-wide list for a caller without one.
  *
  * Managed (auto-learn) skills resolve dead-last in discovery, so an authored
  * skill of the same name always wins (see `loadSkills`) and a managed skill
@@ -279,10 +280,8 @@ export function resetActiveSkillsForTests(): void {
  * `manage_skill` create consults this to refuse the write up front instead of
  * reporting a false "Created" for a skill that can never appear.
  */
-export function isNameClaimedByAuthoredSkill(name: string): boolean {
-	return getActiveSkills().some(
-		skill => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID,
-	);
+export function isNameClaimedByAuthoredSkill(name: string, skills: readonly Skill[] = getActiveSkills()): boolean {
+	return skills.some(skill => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID);
 }
 
 /**

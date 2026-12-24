@@ -6,7 +6,16 @@
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
-import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName, withTimeout } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	isEnoent,
+	isRecord,
+	logger,
+	MAX_TIMER_DELAY_MS,
+	postmortem,
+	setProcessName,
+	withTimeout,
+} from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
@@ -49,6 +58,8 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
 /** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
+/** Minimum idle wait for a fresh daemon before its first client connects, so the spawner still dialling can land. */
+const STARTUP_IDLE_GRACE_MS = 3_000;
 /** How long a replacement lets queued replies (the `upgrade` answer among them) reach their clients. */
 const REPLACE_DRAIN_MS = 1_000;
 /**
@@ -182,7 +193,10 @@ class Daemon {
 	readonly #store: DaemonStore;
 	readonly #units: UnitTable;
 	readonly #idleExitGraceMs: number;
+	readonly #startupIdleGraceMs: number;
 	readonly #startedAt = Date.now();
+	/** A client has connected since startup; until one does, the startup wait below applies. */
+	#servedClient = false;
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
@@ -204,6 +218,11 @@ class Daemon {
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		// A resumed daemon already served a client: its re-exec was triggered by one, so the
+		// startup wait (for the spawner still dialling) must not come back here. A fresh daemon
+		// starts with no client, so the startup wait covers the gap before the spawner connects.
+		this.#startupIdleGraceMs = Math.max(idleExitGraceMs, STARTUP_IDLE_GRACE_MS);
+		this.#servedClient = resumed;
 		this.#units = new UnitTable({
 			store,
 			modules: DAEMON_MODULES,
@@ -296,6 +315,7 @@ class Daemon {
 				if (hello.token !== this.#token) throw new Error("Daemon authentication failed");
 				if (this.#closing) throw new Error("Daemon is shutting down");
 				state.hello = hello;
+				this.#servedClient = true;
 				state.client = {
 					connectionId: state.client.connectionId,
 					pid: hello.client.pid,
@@ -520,6 +540,20 @@ class Daemon {
 		this.#scheduleIdleExit();
 	}
 
+	/** Arm (or re-arm) the idle timer for the time left on the current wait. */
+	#armIdleTimer(remainingMs: number): void {
+		if (this.#closing || this.#keepsDaemonAlive() || !Number.isFinite(remainingMs)) return;
+		if (remainingMs <= 0) {
+			if (!this.#touch || this.#touch.stopIfIdle()) void this.shutdown();
+			return;
+		}
+		const delay = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
+		this.#idleTimer = setTimeout(() => {
+			this.#idleTimer = undefined;
+			this.#armIdleTimer(remainingMs - delay);
+		}, delay);
+	}
+
 	#keepsDaemonAlive(): boolean {
 		return this.#connections.size > 0 || this.#touch?.active === true || this.#units.keepsDaemonAlive();
 	}
@@ -532,11 +566,9 @@ class Daemon {
 			return;
 		}
 		if (this.#idleTimer) return;
-		this.#idleTimer = setTimeout(() => {
-			this.#idleTimer = undefined;
-			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
-			void this.shutdown();
-		}, this.#idleExitGraceMs);
+		// setTimeout overflows delays above MAX_TIMER_DELAY_MS to ~1 ms; wait in chunks so a
+		// longer grace still waits out its full duration.
+		this.#armIdleTimer(this.#servedClient ? this.#idleExitGraceMs : this.#startupIdleGraceMs);
 	}
 }
 
@@ -588,7 +620,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 			store,
 			resumed,
 			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
-			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS, { allowInfinite: true }),
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {

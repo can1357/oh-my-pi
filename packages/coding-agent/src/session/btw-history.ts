@@ -11,6 +11,7 @@ export {
 	type BtwHistoryTurn,
 	formatBtwConversation,
 	getBtwCopyText,
+	getBtwInject,
 	getBtwLatestTurn,
 	getBtwRecordInject,
 	getBtwTurns,

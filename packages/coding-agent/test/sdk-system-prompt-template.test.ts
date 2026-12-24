@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -222,5 +223,75 @@ describe("SDK per-model system prompt templates", () => {
 			proposeSpy.mockRestore();
 		}
 		expect(session.agent.state.systemPrompt[0]).toBe("EDITED TEMPLATE");
+	});
+});
+
+describe("SDK per-model instructions", () => {
+	const mini = getBundledModel("openai", "gpt-4o-mini");
+	const full = getBundledModel("openai", "gpt-4o");
+	const writeInstruction = () =>
+		Bun.write(
+			kit.dir.join("project", CONFIG_DIR_NAME, "model-instructions", "four-o.md"),
+			'---\nmodels: "openai/gpt-4o*"\nexclude: "*-mini"\nat: general\n---\nFOUR-O NOTE\n',
+		);
+
+	it("follows model switches that leave the hidden-model prompt key otherwise unchanged", async () => {
+		// Same delegation bias and inline-descriptor decision: only the instruction can rebuild.
+		expect(resolveDelegationBias(full)).toBe(resolveDelegationBias(mini));
+		await writeInstruction();
+		const session = await start({ model: mini, settings: Settings.isolated({ includeModelInPrompt: false }) });
+		expect(session.agent.state.systemPrompt[0]).not.toContain("FOUR-O NOTE");
+		await session.setModel(full);
+		expect(session.agent.state.systemPrompt[0]).toContain("FOUR-O NOTE");
+		await session.setModel(mini);
+		expect(session.agent.state.systemPrompt[0]).not.toContain("FOUR-O NOTE");
+	});
+
+	it("keeps the primary model's instructions on a retry fallback hop", async () => {
+		await writeInstruction();
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.fallbackChains": { default: [`${mini.provider}/${mini.id}`] },
+		});
+		settings.setModelRole("default", `${full.provider}/${full.id}`);
+		const session = await start({ model: full, settings });
+		const mock = createMockModel();
+		const prompts = new Map<string, string>();
+		session.agent.streamFn = (model, context, options) => {
+			prompts.set(model.id, (context.systemPrompt ?? []).join("\n"));
+			mock.push(
+				model.id === full.id
+					? { throw: "overloaded_error: provider returned error 503" }
+					: { content: ["Recovered on the fallback"] },
+			);
+			return mock.stream(model, context, options);
+		};
+		await session.prompt("Force a fallback");
+		await session.waitForIdle();
+
+		expect(session.model?.id).toBe(mini.id);
+		expect(prompts.get(mini.id)).toContain("FOUR-O NOTE");
+	});
+
+	it("builds the first prompt with the primary's instructions when the session starts on a fallback", async () => {
+		await Bun.write(
+			kit.dir.join("project", CONFIG_DIR_NAME, "model-instructions", "sonnet.md"),
+			'---\nmodels: "anthropic/*"\nat: general\n---\nPRIMARY NOTE\n',
+		);
+		// The primary has no credentials here, so startup lands on the chain's fallback.
+		const settings = Settings.isolated({ "retry.fallbackChains": { default: [`${mini.provider}/${mini.id}`] } });
+		settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
+		const session = await start({ model: undefined, settings });
+
+		expect(session.model?.id).toBe(mini.id);
+		expect(session.retryFallbackPrimary()?.provider).toBe("anthropic");
+		expect(session.agent.state.systemPrompt[0]).toContain("PRIMARY NOTE");
+	});
+
+	it("reaches a task subagent running a matching model", async () => {
+		await writeInstruction();
+		const session = await start({ model: full, taskDepth: 1 });
+		expect(session.agent.state.systemPrompt[0]).toContain("FOUR-O NOTE");
 	});
 });

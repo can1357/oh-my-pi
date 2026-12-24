@@ -18,9 +18,8 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
-import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import { cleanTinyMessage, truncateTinyMessage } from "../tiny/message-preproc";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { previewLine } from "../utils/render-utils";
 import { isUserCompanionNotice } from "./queued-messages";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";

@@ -1,5 +1,6 @@
-// stencil.so account. Not a model provider: the credential authorizes
-// omp-hosted Stencil services such as `omp stream` (live.omp.sh).
+// stencil.so account. The credential authorizes omp-hosted Stencil services
+// such as `omp stream` (live.omp.sh) and Stencil Cloud, whose omp pass models
+// are the `stencil` model provider (`providers/stencil.kdl`).
 //
 // Two hosts: the Stencil API at api.stencil.so (`{base}`, STENCIL_BASE_URL)
 // and the OIDC issuer at auth.stencil.so (`{auth}`, STENCIL_AUTH_URL) which
@@ -7,8 +8,7 @@
 // Ed448-signed access tokens. The public client id `omp` is code-defined in the
 // issuer with a port-flexible 127.0.0.1 loopback callback.
 auth "stencil" {
-	name "Stencil (invite only)"
-	connected-name "Stencil"
+	name "Stencil"
 	env "STENCIL_API_KEY"
 	login "oauth-code" {
 		client-id "omp" env="STENCIL_CLIENT_ID"

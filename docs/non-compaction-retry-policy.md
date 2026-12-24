@@ -135,7 +135,7 @@ Delay override inputs can come from parsed retry headers (`retry-after-ms`, `ret
 
 If the delay exceeds `retry.maxDelayMs` and no switch succeeds, retry normally fails immediately. `retry.waitForUsageReset: true` permits a longer usage-limit wait only when timing is authoritative (parsed provider reset timing or a complete usage-report future reset), not a guessed exhaustion backoff. Long waits remain abortable and are chunked to avoid timer overflow; they also hold unattended/subagent runs.
 
-Usage-limit waits run to a wall-clock deadline, so time the machine spends asleep counts toward the reset; ordinary backoff stays monotonic.
+Usage-limit waits run to a wall-clock deadline, so time the machine spends asleep counts toward the reset; ordinary backoff stays monotonic. They end early when an account signed in during the wait, in this or another omp process, can serve the request.
 
 ## Abort mechanics
 
@@ -235,7 +235,8 @@ Session-level retry events:
 `from`, `to`, and `role` retain their existing selector semantics.
 The optional `reason` explains the decision using the triggering health snapshot
 or provider error. The TUI displays a sanitized, bounded preview below the
-source-to-target warning; extensions and RPC receive the complete reason.
+source-to-target warning, and collab guests get the same warning text from
+their host; extensions and RPC receive the complete reason.
 Usage preflight notices distinguish plan-ineligible accounts, exhausted or
 blocked accounts, and the configured reserve threshold. They include the time
 until the earliest reported future reset when available,
@@ -267,10 +268,10 @@ Final failure surfacing:
 
 ACP delivers retry progress through JSON-RPC extension notifications.
 
-| Method | Params |
-| --- | --- |
+| Method             | Params                                                           |
+| ------------------ | ---------------------------------------------------------------- |
 | `_omp/retry/start` | `sessionId`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
-| `_omp/retry/end` | `sessionId`, `attempt`, `success`, optional `finalError` |
+| `_omp/retry/end`   | `sessionId`, `attempt`, `success`, optional `finalError`         |
 
 `sessionId` is the ACP session handle. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
 

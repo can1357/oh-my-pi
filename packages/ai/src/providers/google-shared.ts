@@ -190,7 +190,7 @@ function sortKnownInPlace<T>(items: T[], keyOf: (item: T) => number | undefined)
  * record each call as it is emitted and each response with its call, then {@link apply} sorts
  * every turn's matched responses back into call order within the slots they already occupy.
  */
-export class FunctionCallOrder {
+class FunctionCallOrder {
 	#ordinals = new Map<string, number>();
 	#responses = new Map<Part, number>();
 	#next = 0;
@@ -477,21 +477,6 @@ export function mapStopReason(reason: FinishReason): StopReason {
 }
 
 /**
- * Map string finish reason to our StopReason (for raw API responses).
- */
-export function mapStopReasonString(reason: string): StopReason {
-	switch (reason) {
-		case "STOP":
-			return "stop";
-		case "MAX_TOKENS":
-		case "CONTINUATION":
-			return "length";
-		default:
-			return "error";
-	}
-}
-
-/**
  * Bounded retries for the well-known Gemini "empty response" failure: a benign
  * `finishReason: STOP` carrying only an empty/whitespace text part and no tool call.
  * Applied by the public/Vertex `streamGoogleGenAI` path.
@@ -720,7 +705,7 @@ export type GoogleThoughtText = "healed" | "verbatim";
  * {@link push} folds whole parts, so block and signature placement live only
  * here.
  */
-export class GoogleTextBlocks {
+class GoogleTextBlocks {
 	readonly #output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
 	readonly #thoughtText: GoogleThoughtText;
@@ -980,7 +965,7 @@ class GoogleFunctionCalls {
  * from this text, and `RESOURCE_EXHAUSTED` is the only account-exhaustion
  * signal some of these chunks carry (#13090).
  */
-export function googleStreamChunkError(error: NonNullable<GenerateContentResponse["error"]>, provider: string): Error {
+function googleStreamChunkError(error: NonNullable<GenerateContentResponse["error"]>, provider: string): Error {
 	const detail =
 		error.message && error.status
 			? `${error.message} (${error.status})`
@@ -1513,7 +1498,7 @@ function paramsToWireBody(params: GenerateContentParameters): Record<string, unk
  * a per-minute throttle (retryable), and reducing the body to `error.message`
  * hid both, so every billing 429 replayed as a transient rate limit (#13090).
  */
-export function extractGoogleErrorMessage(errorText: string, status: number, contentType?: string | null): string {
+function extractGoogleErrorMessage(errorText: string, status: number, contentType?: string | null): string {
 	if (!errorText) return "Unknown error";
 	try {
 		const parsed = JSON.parse(errorText) as {

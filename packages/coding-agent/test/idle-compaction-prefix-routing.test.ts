@@ -114,6 +114,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["soft", "spotlight"],
 				"compaction.idleThresholdTokens": 1,
@@ -321,6 +322,42 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 	});
 
+	it.each([
+		{ managed: true, source: "server", tokens: 500, pending: false },
+		{ managed: true, source: "server", tokens: 25_000, pending: true },
+		{ managed: true, source: "estimate", tokens: 500, pending: true },
+		{ managed: false, source: "server", tokens: 500, pending: true },
+	] as const)("checks idle pressure on cache expiry: %o", async ({ managed, source, tokens, pending }) => {
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		const timestamp = Date.now() - 86_400_000;
+		sessionManager.appendMessage({ ...userMessage("old task ".repeat(20_000)), timestamp });
+		const answer = assistantMessage("old reply", { timestamp: timestamp + 1_000 });
+		answer.usage.contextTokens = tokens;
+		answer.usage.contextTokensSource = source;
+		sessionManager.appendMessage(answer);
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["shake"],
+				"compaction.idleThresholdTokens": 20_000,
+				"compaction.idleTimeoutSeconds": 300,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		session.providerSessionState.set("stateful", { close() {}, managesServerContext: () => managed });
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+		});
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		expect(session.getPendingColdCompaction()?.method).toBe(pending ? "shake" : undefined);
+		await session.prompt("resume");
+		expect(shake).toHaveBeenCalledTimes(pending ? 1 : 0);
+	});
+
 	it("surfaces and cancels pending cold-resume compaction on a resumed old session without any model switch", async () => {
 		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
@@ -474,6 +511,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
+				"spotlight.experiment.enabled": true,
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 500,
@@ -610,12 +648,30 @@ describe("prefix-aware idle compaction routing", () => {
 		};
 
 		// Without Stencil auth (no env var, no stencil authStorage entry, not in Tern), Spotlight is unavailable.
-		expect(spotlightSessionAccess(session.settings, undefined, "anthropic", {})).toBe("unavailable");
+		const spotlightOn = { "spotlight.experiment.enabled": true };
+		expect(spotlightSessionAccess(Settings.isolated(spotlightOn), undefined, "anthropic", {})).toBe("unavailable");
 		expect(
-			spotlightSessionAccess(Settings.isolated({ "models.noSpotlight": true }), undefined, "anthropic", {
-				STENCIL_API_KEY: "valid-token",
-			}),
+			spotlightSessionAccess(
+				Settings.isolated({ ...spotlightOn, "models.noSpotlight": true }),
+				undefined,
+				"anthropic",
+				{ STENCIL_API_KEY: "valid-token" },
+			),
 		).toBe("unavailable");
+		// A credential alone does not turn Spotlight on: with the setting off, nothing may call it.
+		const credentialed = { "spotlight.url": "http://disabled-compaction.test/v1/spotlight" };
+		const credentialEnv = { STENCIL_API_KEY: "valid-token" };
+		expect(spotlightSessionAccess(Settings.isolated(credentialed), undefined, "anthropic", credentialEnv)).toBe(
+			"unavailable",
+		);
+		expect(
+			spotlightSessionAccess(
+				Settings.isolated({ ...credentialed, ...spotlightOn }),
+				undefined,
+				"anthropic",
+				credentialEnv,
+			),
+		).toBe("unknown");
 		vi.spyOn(session, "isSpotlightCompactionAvailable").mockReturnValue(false);
 		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
 			state: "cold",
@@ -645,7 +701,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 		// Verify 403 waitlisted denial immediately disables Spotlight availability for that Stencil account.
 		const deniedUrl = "http://waitlisted-compaction.test/v1/spotlight";
-		const waitlistedSettings = Settings.isolated({ "spotlight.url": deniedUrl });
+		const waitlistedSettings = Settings.isolated({ ...spotlightOn, "spotlight.url": deniedUrl });
 		const deniedToken = "waitlisted-compaction-token";
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", { STENCIL_API_KEY: deniedToken })).toBe(
 			"unknown",
@@ -674,11 +730,7 @@ describe("prefix-aware idle compaction routing", () => {
 			url: deniedUrl,
 			timeoutMs: 5_000,
 			credential: { resolve: async () => entitledToken, close() {} } as never,
-			fetch: (async () =>
-				Response.json({
-					answers: { q: { scores: [0.5] } },
-					usage: { input_tokens: 1 },
-				})) as unknown as typeof fetch,
+			fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
 		});
 		await entitled.probeAccess();
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("granted");

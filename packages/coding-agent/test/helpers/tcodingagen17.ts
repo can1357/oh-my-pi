@@ -1,7 +1,7 @@
 /** Shared builders for the event/btw controller tests. */
 import { afterAll, afterEach, beforeAll, beforeEach, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
@@ -11,34 +11,21 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
-import { createInMemoryAuthStorage } from "./agent-session-setup";
+import {
+	assistantMessage as baseAssistantMessage,
+	createInMemoryAuthStorage,
+	ZERO_USAGE as zeroUsage,
+} from "./agent-session-setup";
 import { createModeTerminal } from "./mode-terminal";
 
-export const zeroUsage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+export { zeroUsage };
 
 /** An Anthropic assistant message with `content`, `stopReason: "stop"` and zero usage. */
 export function assistantMessage(
 	content: AssistantMessage["content"] | string = [],
 	overrides: Partial<AssistantMessage> = {},
 ): AssistantMessage {
-	return {
-		role: "assistant",
-		content: typeof content === "string" ? [{ type: "text", text: content }] : content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: zeroUsage,
-		stopReason: "stop",
-		timestamp: Date.now(),
-		...overrides,
-	};
+	return baseAssistantMessage(content, { usage: zeroUsage, ...overrides });
 }
 
 export interface ModeFixture {

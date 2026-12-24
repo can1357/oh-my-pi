@@ -9,6 +9,7 @@
  * surface on that identity tuple.
  */
 
+import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import {
 	BillingStrategy,
 	GetUserStatusRequestSchema,
@@ -24,6 +25,7 @@ import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { DEVIN_DEFAULT_BASE_URL, devinCliMetadata } from "@oh-my-pi/pi-catalog/wire/devin";
 import { decodeDevinUnaryMessage } from "@oh-my-pi/pi-catalog/wire/devin-proto";
 import type {
+	CredentialRankingContext,
 	CredentialRankingStrategy,
 	UsageAmount,
 	UsageCredential,
@@ -172,6 +174,26 @@ function devinQuotaLimit(quota: DevinQuotaWindow, scope: UsageScope, overageFund
 	};
 }
 
+/**
+ * Plans whose Desktop and CLI seats run the `swe-free` quota tier (behavior.kdl)
+ * outside the daily and weekly quota: Pro, Max and Teams. Trial, free and
+ * enterprise tiers stay metered (https://docs.devin.ai/desktop/models, 2026-12-08).
+ */
+const SWE_FREE_TIERS: ReadonlySet<TeamsTier> = new Set([
+	TeamsTier.PRO,
+	TeamsTier.DEVIN_PRO,
+	TeamsTier.PRO_ULTIMATE,
+	TeamsTier.MAX,
+	TeamsTier.DEVIN_MAX,
+	TeamsTier.TEAMS,
+	TeamsTier.DEVIN_TEAMS,
+	TeamsTier.DEVIN_TEAMS_V2,
+	TeamsTier.TEAMS_ULTIMATE,
+]);
+const SWE_FREE_TIER = "swe-free";
+/** Report metadata flag: the plan leaves the {@link SWE_FREE_TIER} models unmetered. */
+const SWE_FREE_METADATA = "sweFree";
+
 function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	const userStatus = response.userStatus;
 	if (!userStatus) return null;
@@ -184,6 +206,8 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	const orgId = plan?.devinInfo?.orgId.trim() || userStatus.teamId.trim() || undefined;
 	const orgName = plan?.devinInfo?.accountDisplayName.trim() || undefined;
 	const planName = plan?.planName.trim() || devinTierLabel(plan?.teamsTier ?? userStatus.teamsTier);
+	const teamsTier = plan?.teamsTier || userStatus.teamsTier;
+	const trialEnd = userStatus.windsurfProTrialEndTime ? timestampMs(userStatus.windsurfProTrialEndTime) : 0;
 
 	const scope: UsageScope = {
 		provider: PROVIDER,
@@ -258,10 +282,13 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	if (planName !== undefined) metadata.planType = planName;
 	if (planEnd !== undefined && planEnd > 0) metadata.planEnd = planEnd;
 	if (overageUsd !== 0) metadata.overageBalanceUsd = overageUsd;
+	const now = Date.now();
+	// An unknown tier or a running trial leaves the free models metered.
+	if (SWE_FREE_TIERS.has(teamsTier) && trialEnd <= now) metadata[SWE_FREE_METADATA] = true;
 
 	return {
 		provider: PROVIDER,
-		fetchedAt: Date.now(),
+		fetchedAt: now,
 		limits,
 		...(overageUsd !== 0 ? { notes: [`Overage balance: $${overageUsd.toFixed(2)}`] } : {}),
 		metadata,
@@ -314,7 +341,7 @@ async function fetchDevinUsage(params: UsageFetchParams, ctx: UsageFetchContext)
 
 export const devinUsageProvider: UsageProvider = {
 	id: PROVIDER,
-	cacheVersion: 1,
+	cacheVersion: 2,
 	fetchUsage: fetchDevinUsage,
 	supports: params => params.provider === PROVIDER && devinCredential(params.credential) !== undefined,
 	validatesCredentials: true,
@@ -323,14 +350,32 @@ export const devinUsageProvider: UsageProvider = {
 const DAILY_QUOTA_LIMIT_ID = "devin:quota:daily";
 const WEEKLY_QUOTA_LIMIT_ID = "devin:quota:weekly";
 
+/** Whether the account's quota windows leave `context.modelId` unmetered (see {@link SWE_FREE_TIERS}). */
+function devinQuotaExempt(report: UsageReport, context: CredentialRankingContext | undefined): boolean {
+	return (
+		report.metadata?.[SWE_FREE_METADATA] === true &&
+		context?.modelId !== undefined &&
+		quotaTierFor(PROVIDER, context.modelId) === SWE_FREE_TIER
+	);
+}
+
 /** The renewable daily and weekly quota windows; credit buckets are plan-period balances. */
-function devinQuotaLimits(report: UsageReport): UsageLimit[] {
+function devinQuotaLimits(report: UsageReport, context?: CredentialRankingContext): UsageLimit[] {
+	if (devinQuotaExempt(report, context)) return [];
 	return report.limits.filter(limit => limit.id === DAILY_QUOTA_LIMIT_ID || limit.id === WEEKLY_QUOTA_LIMIT_ID);
 }
 
+/**
+ * Backoff scope of a spent quota on a plan that leaves the free SWE models
+ * unmetered: only the models the quota meters honour it. Any other refusal
+ * keeps the default account-wide scope.
+ */
+const METERED_BLOCK_SCOPE = "pool:metered";
+
 /** Ranks Devin logins by their daily and weekly quota windows; only those can block a login. */
 export const devinRankingStrategy: CredentialRankingStrategy = {
-	findWindowLimits(report) {
+	findWindowLimits(report, context) {
+		if (devinQuotaExempt(report, context)) return {};
 		return {
 			primary: report.limits.find(limit => limit.id === DAILY_QUOTA_LIMIT_ID),
 			secondary: report.limits.find(limit => limit.id === WEEKLY_QUOTA_LIMIT_ID),
@@ -338,10 +383,26 @@ export const devinRankingStrategy: CredentialRankingStrategy = {
 	},
 	scopeLimits: devinQuotaLimits,
 	// The quota windows are the renewable allowance; a plan without them keeps
-	// its credit buckets in the reserve check.
-	scopeLimitsForReserve(report) {
+	// its credit buckets in the reserve check. A model they leave unmetered
+	// draws on neither.
+	scopeLimitsForReserve(report, context) {
+		if (devinQuotaExempt(report, context)) return [];
 		const quotaLimits = devinQuotaLimits(report);
 		return quotaLimits.length > 0 ? quotaLimits : report.limits;
+	},
+	// Free models check only the account-wide scope; everything else also
+	// honours a spent quota confined to the metered models.
+	blockScopes(context) {
+		return context?.modelId !== undefined && quotaTierFor(PROVIDER, context.modelId) === SWE_FREE_TIER
+			? []
+			: [METERED_BLOCK_SCOPE];
+	},
+	usageLimitBlockScope(report) {
+		return report.metadata?.[SWE_FREE_METADATA] === true ? METERED_BLOCK_SCOPE : undefined;
+	},
+	// A login that serves the model for free outranks one that would spend quota on it.
+	hasPriorityBoost(_primary, _primaryUncapped, context, report) {
+		return report ? devinQuotaExempt(report, context) : false;
 	},
 	windowDefaults: { primaryMs: DAY_MS, secondaryMs: WEEK_MS },
 };

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import {
@@ -254,6 +255,53 @@ describe("wrapFetchForProxy", () => {
 		const calls: FetchCall[] = [];
 		await wrapFetchForProxy(captureFetch(calls), provider)(url);
 		expect(calls).toEqual([{ url, proxy }]);
+	});
+});
+
+describe("usage provider proxies", () => {
+	const CODEX_PROXY = "http://127.0.0.1:24561";
+	const ANTHROPIC_PROXY = "http://127.0.0.1:24562";
+	const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+	const ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
+
+	it.each([
+		["both proxies", CODEX_PROXY, ANTHROPIC_PROXY, undefined, CODEX_PROXY],
+		["only Codex proxied", CODEX_PROXY, undefined, undefined, CODEX_PROXY],
+		["Codex in NO_PROXY", CODEX_PROXY, ANTHROPIC_PROXY, "chatgpt.com", undefined],
+	] as const)("routes usage with %s", async (_label, codexProxy, anthropicProxy, noProxy, expectedCodex) => {
+		Bun.env.PI_PROXY_OPENAI_CODEX = codexProxy;
+		if (anthropicProxy) Bun.env.PI_PROXY_ANTHROPIC = anthropicProxy;
+		if (noProxy) Bun.env.NO_PROXY = noProxy;
+		const calls: FetchCall[] = [];
+		const usageFetch = Object.assign(
+			async (input: string | URL | Request, init?: RequestInit) => {
+				const url = String(input);
+				calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
+				return Response.json(
+					url === CODEX_USAGE_URL
+						? { rate_limit: { primary_window: { used_percent: 10 } } }
+						: url === ANTHROPIC_USAGE_URL
+							? { five_hour: { utilization: 10 } }
+							: {},
+				);
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const storage = await AuthStorage.create(":memory:", { usageFetch });
+		try {
+			const expires = Date.now() + 3_600_000;
+			for (const [provider, access, refresh, accountId] of [
+				["openai-codex", "codex-access", "codex-refresh", "acct-codex"],
+				["anthropic", "claude-access", "claude-refresh", undefined],
+			] as const) {
+				await storage.credentials.set(provider, { type: "oauth", access, refresh, expires, accountId });
+			}
+			await storage.usage.reports();
+		} finally {
+			storage.close();
+		}
+		expect(calls).toContainEqual({ url: CODEX_USAGE_URL, proxy: expectedCodex });
+		expect(calls).toContainEqual({ url: ANTHROPIC_USAGE_URL, proxy: anthropicProxy });
 	});
 });
 

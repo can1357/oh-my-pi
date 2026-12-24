@@ -17,6 +17,7 @@ import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
+import type { ModelSpeed } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -27,6 +28,7 @@ import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
@@ -55,6 +57,7 @@ import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { TranscriptViewOptions } from "./transcript-view";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -188,6 +191,12 @@ export interface AgentSessionHandle {
 	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
 	reloadContext(keepCache?: boolean): Promise<boolean>;
 	/**
+	 * Render this session's full branch transcript (compacted turns and
+	 * running tool calls included) on its home thread; null when the home is
+	 * gone and no mirrored entries are held.
+	 */
+	renderTranscript(options: TranscriptViewOptions): Promise<string | null>;
+	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.
 	 */
@@ -282,6 +291,11 @@ export function isLocalAgentSession(session: AgentSessionHandle): session is Age
 	return typeof key !== "string" || key.startsWith(`${currentThreadId()}:`);
 }
 
+/** The obfuscator naming the secrets `session` knows; undefined on another thread, where its secrets show unnamed. */
+export function localObfuscator(session: AgentSessionHandle): SecretObfuscator | undefined {
+	return isLocalAgentSession(session) ? session.obfuscator : undefined;
+}
+
 /**
  * Whether `session` exposes the TUI view surface. Local sessions and the main
  * thread's mirrors of worker-homed sessions (`RemoteAgentSession`) do; a
@@ -290,6 +304,12 @@ export function isLocalAgentSession(session: AgentSessionHandle): session is Age
  */
 export function isAgentViewSession(session: AgentSessionHandle): session is AgentViewSession {
 	return typeof Reflect.get(session, "activeToolExecutionUpdates") === "function";
+}
+
+/** Optional session-local settings applied with a temporary model switch. */
+export interface TemporaryModelOptions {
+	ephemeral?: boolean;
+	speed?: ModelSpeed;
 }
 
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
@@ -368,7 +388,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: TemporaryModelOptions,
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;

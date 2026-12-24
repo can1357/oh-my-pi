@@ -12,7 +12,7 @@ import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../tools/output-meta";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
@@ -196,6 +196,7 @@ export interface GenericKernel<TEnv> {
 		cancelled: boolean;
 		timedOut: boolean;
 		kernelKilled?: boolean;
+		requestWritten?: boolean;
 		stdinRequested?: boolean;
 	}>;
 }
@@ -568,7 +569,7 @@ export async function executeWithKernelBase<
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});
@@ -661,7 +662,9 @@ export async function executeWithKernelBase<
 					? undefined
 					: abortShield.abortRequested
 						? "interrupted; kernel killed, state gone"
-						: "kernel died mid-cell; completion uncertain, not replayed";
+						: result.requestWritten === false
+							? "kernel died before cell ran; state gone"
+							: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,

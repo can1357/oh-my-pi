@@ -372,27 +372,30 @@ fn universal_can(i: &mut Interp<'_>, args: Vec<Sv>, _: Cx) -> PResult<Ret> {
 	let inv = unary_arg(&args, 0);
 	let method = unary_arg(&args, 1).to_pstr();
 	// Handles (globs with an IO slot, or a bareword naming one but no package) dispatch in IO::File.
-	let io_class = || Some(Rc::<str>::from("IO::File"));
-	let class = match &inv {
-		Value::Glob(g) | Value::Ref(Ref::Glob(g)) if g.io.borrow().is_some() => inv_blessed(&inv).or_else(io_class),
-		Value::Ref(Ref::Io(_)) => inv_blessed(&inv).or_else(io_class),
-		Value::Ref(r) => r.blessed(),
+	let blessed;
+	let pstr;
+	let lossy;
+	let class: Option<&str> = match &inv {
+		Value::Glob(g) | Value::Ref(Ref::Glob(g)) if g.io.borrow().is_some() => { blessed = inv_blessed(&inv); Some(blessed.as_deref().unwrap_or("IO::File")) }
+		Value::Ref(Ref::Io(_)) => { blessed = inv_blessed(&inv); Some(blessed.as_deref().unwrap_or("IO::File")) }
+		Value::Ref(r) => { blessed = r.blessed(); blessed.as_deref() }
 		Value::Undef => None,
 		v => {
-			let name = v.to_pstr().to_string_lossy().into_owned();
-			if !i.has_package(&name) && i.find_glob(&name).is_some_and(|g| g.io.borrow().is_some()) { io_class() }
-			else { Some(Rc::from(name.as_str())) }
+			pstr = v.to_pstr();
+			lossy = pstr.to_string_lossy();
+			if !i.has_package(&lossy) && i.find_glob(&lossy).is_some_and(|g| g.io.borrow().is_some()) { Some("IO::File") }
+			else { Some(&*lossy) }
 		}
 	};
-	if class.as_deref() == Some("IO::File") { i.require_module("IO::File")?; }
+	if class == Some("IO::File") { i.require_module("IO::File")?; }
 	// gv_fetchmeth: a forward declaration (`sub foo;`) is found too, so can() reports AUTOLOADed methods.
 	// A name without a stash still inherits from UNIVERSAL (universal.c XS_UNIVERSAL_can).
-	let class = class.filter(|c| !c.is_empty()).map(|c| i.normalize_class(&c))
-		.map(|c| if i.stashes.contains_key(&c) { c } else { Rc::from("UNIVERSAL") });
+	let class = class.filter(|c| !c.is_empty()).map(|c| i.normalize_class(c));
 	let cv = match class {
 		Some(c) => {
+			let c: &str = if i.stashes.contains_key(&c) { &c } else { "UNIVERSAL" };
 			let method = method.to_string_lossy();
-			let (start, name, super_) = i.method_parts(&c, &method);
+			let (start, name, super_) = i.method_parts(c, &method);
 			i.method_search(&start, name, super_, |_| true).map_err(|msg| i.die_msg(msg))?
 		}
 		None => None,
@@ -423,9 +426,19 @@ pub(super) fn version_parts(value: &Value) -> Option<(PStr, Vec<u64>)> {
 
 fn universal_version(i: &mut Interp<'_>, args: Vec<Sv>, _: Cx) -> PResult<Ret> {
 	let inv = unary_arg(&args, 0);
-	let class = match inv {
-		Value::Ref(r) => r.blessed().ok_or_else(|| i.die_msg("Cannot determine local package"))?,
-		v => Rc::from(v.to_pstr().to_string_lossy().as_ref()),
+	let blessed;
+	let pstr;
+	let lossy;
+	let class: &str = match inv {
+		Value::Ref(r) => {
+			blessed = r.blessed().ok_or_else(|| i.die_msg("Cannot determine local package"))?;
+			&blessed
+		}
+		v => {
+			pstr = v.to_pstr();
+			lossy = pstr.to_string_lossy();
+			&lossy
+		}
 	};
 	let version = i.special_value(&format!("{class}::VERSION"));
 	if let Some(required) = args.get(1) {

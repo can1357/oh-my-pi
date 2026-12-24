@@ -3,6 +3,7 @@ import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoi
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { $env } from "@oh-my-pi/pi-utils";
 import type { Api, Model, ProviderSessionState } from "../types";
+import { isAnthropicMessagesModel } from "./transform-messages";
 import { isFoundryEnabled } from "../utils/foundry";
 
 /** Root key for Anthropic's per-session provider state. */
@@ -44,7 +45,7 @@ export function reachesOfficialEndpoint(model: Model<Api>): boolean {
 /**
  * Whether the catalog's host request budgets (inline image bytes, official image count) apply to a request to
  * `model`: it reaches the official endpoint ({@link reachesOfficialEndpoint}), or its rules set
- * `catalog-endpoint-budgets` (Factory Droid's hosted API) and it reaches the provider's own catalog endpoint
+ * `catalog-endpoint-budgets` (a provider's hosted API) and it reaches the provider's own catalog endpoint
  * (unset `baseUrl`, or an `endpoint-hosts` host). A custom gateway keeps its own limits.
  */
 export function reachesBudgetedHost(model: Model<Api>): boolean {
@@ -91,13 +92,15 @@ export function resetAnthropicAccountState(providerSessionState: Map<string, Pro
 	}
 }
 
-/** Inspect the direct model's fast-mode fallback without materializing state. */
+/** Inspect a model's fast-mode fallback without materializing state, keyed by the endpoint the encoder uses. */
 export function isAnthropicFastModeFallbackDisabled(
 	providerSessionState: Map<string, ProviderSessionState> | undefined,
 	model: Model<Api>,
 ): boolean {
-	if (!providerSessionState || model.provider !== "anthropic" || model.api !== "anthropic-messages") return false;
-	const baseUrl = resolveDirectAnthropicBaseUrl(model);
+	if (!providerSessionState || !isAnthropicMessagesModel(model)) return false;
+	const baseUrl = model.compat.firstPartyProvider
+		? resolveDirectAnthropicBaseUrl(model)
+		: (normalizeAnthropicBaseUrl(model.baseUrl) ?? "https://api.anthropic.com");
 	const key = anthropicProviderSessionStateKey(baseUrl, model.id);
 	const state = providerSessionState.get(key);
 	return state !== undefined && "fastModeDisabled" in state && state.fastModeDisabled === true;

@@ -2,6 +2,7 @@
 
 provider "openai" {
 	default-model "gpt-5.5"
+	native-tool-calls #true
 	env "OPENAI_API_KEY"
 	image-count-budget 200
 	on-api "openai-responses" {

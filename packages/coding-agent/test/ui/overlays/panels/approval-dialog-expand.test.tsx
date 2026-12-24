@@ -15,7 +15,7 @@ import { type ApprovalSubject, buildApprovalPrompt } from "../../../../src/tools
 import { singleNode } from "../../../../src/ui/extensions/render-output";
 import { expandKeyLabel } from "../../../../src/ui/keys/hints";
 import { ApprovalDialog } from "../../../../src/ui/overlays/panels/approval-dialog";
-import { keyFromRaw } from "./harness";
+import { keyFromRaw } from "../harness";
 
 const CTRL_O = "ctrl+o";
 const ELLIPSIS = PLAIN_THEME.symbols.ellipsis;

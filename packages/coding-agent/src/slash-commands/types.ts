@@ -28,6 +28,8 @@ export interface BuiltinSlashCommand {
 	icon?: SlashCommandIconName;
 	/** Whether the command consumes text after the command name; the dispatcher refuses arguments otherwise. */
 	allowArgs?: boolean;
+	/** Set false when arguments are not file paths and must not fall back to file completion. */
+	allowFileArgs?: boolean;
 	/** The argument is one model selector (`/model opus:high:fast`), completed by the model mention palette. */
 	modelArgument?: boolean;
 	/** Subcommands for dropdown completion (e.g. /mcp add, /mcp list). */
@@ -105,7 +107,20 @@ export interface SlashCommandRuntime {
 	 * push once subscribed to them, hosts without such a subscription (RPC) always push.
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
+	/** Enter or leave the host's plan mode; absent where the host has no plan mode. */
+	setPlanMode?: (enabled: boolean) => Promise<void>;
+	/** Run `/loop` with its raw arguments; absent where the host runs no loops. */
+	runLoopCommand?: (args: string) => LoopCommandResult;
+	/** Run `/goal` with its raw arguments; absent where the host has no goal controller. Refusals throw. */
+	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
+	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
+	startGuidedGoal?: (initial: string) => Promise<string>;
 }
+
+/** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
+export type LoopCommandResult = { error: string } | { message?: string; prompt?: string };
+/** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
+export type GoalCommandResult = { message?: string; prompt?: string };
 
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a
@@ -141,9 +156,17 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	acpInputHint?: string;
 	/** Text/ACP-mode handler; the TUI adapts it when no `handleTui` is provided. */
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
+	/**
+	 * Host feature `handle` needs. A host without it does not advertise the command; a direct
+	 * invocation still reaches `handle`, which reports the command unavailable.
+	 */
+	hostFeature?: SlashCommandHostFeature;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */
 	handleTui?: SlashCommandHandler<TuiSlashCommandRuntime>;
 }
+
+/** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
+export type SlashCommandHostFeature = "plan" | "loop" | "goal";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =

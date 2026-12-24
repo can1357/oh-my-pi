@@ -7,16 +7,14 @@ import modelMentionDescription from "../prompts/agents/model-mention.md" with { 
 import { MODEL_SPEED_TIERS, parseModelSpeed, supportedModelSpeeds } from "../config/service-tier";
 import { getBundledAgent } from "../task/agents";
 import type { AgentDefinition } from "../task/types";
-import { parseEffort } from "../thinking/levels";
+import { AUTO_THINKING, parseEffort } from "../thinking/levels";
 import {
 	MODEL_MENTION_TAG_RE,
 	mentionDispatchSelector,
 	type ModelMention,
-	type ModelMentionModifier,
-	type ModelMentionModifiers,
 	modelMentionDisplayName,
 	modelMentionName,
-	parseModelMentionModifier,
+	splitModelMentionModifiers,
 	withMentionModifiers,
 } from "./model-mention-syntax";
 import type { SessionEntry } from "./session-entries";
@@ -112,44 +110,30 @@ export class ModelMentionRegistry {
 		const scoped = this.#host.scopedModels();
 		const models = scoped.length > 0 ? scoped : this.#host.modelRegistry.getAvailable();
 		const named = (id: string) => models.find(model => formatModelString(model) === id);
-		const exact = named(selector);
-		if (exact) return { selector, name: modelMentionDisplayName(exact) };
-		// Peel at most one effort and one speed segment, in either order, until the rest names a model.
-		const modifiers: ModelMentionModifiers = {};
-		let base = selector;
-		let peeled: ModelMentionModifier["kind"] | undefined;
-		for (let round = 0; round < 2; round++) {
-			const colon = base.lastIndexOf(":");
-			if (colon <= 0) return undefined;
-			const modifier = parseModelMentionModifier(base.slice(colon + 1));
-			if (!modifier || modifier.kind === peeled) return undefined;
-			peeled = modifier.kind;
-			if (modifier.kind === "effort") modifiers.effort = modifier.effort;
-			else modifiers.speed = modifier.speed;
-			base = base.slice(0, colon);
-			const model = named(base);
-			if (!model) continue;
-			const { effort, speed } = modifiers;
-			if (effort && !getSupportedEfforts(model).includes(effort)) return undefined;
-			if (speed && !supportedModelSpeeds(model).includes(speed)) return undefined;
-			// A spelling whose canonical or dispatched selector is another model's id (`:ma` beside a
-			// literal `…:max`) stays unresolved: the tag would name or run that other model.
-			const canonical = withMentionModifiers(base, modifiers);
-			const dispatch = withMentionModifiers(base, { effort });
-			const isOtherModel = (id: string) =>
-				id !== base &&
-				(models.some(candidate => formatModelString(candidate) === id) ||
-					(scoped.length > 0 &&
-						this.#host.modelRegistry.getAvailable().some(candidate => formatModelString(candidate) === id)));
-			if (isOtherModel(canonical) || isOtherModel(dispatch)) return undefined;
-			return {
-				selector: canonical,
-				name: modelMentionName(modelMentionDisplayName(model), modifiers),
-				...(effort ? { thinkingLevel: effort } : {}),
-				...(speed ? { speed } : {}),
-			};
-		}
-		return undefined;
+		const { base, thinkingLevel, speed } = splitModelMentionModifiers(selector, id => named(id) !== undefined);
+		const model = named(base);
+		if (!model) return undefined;
+		if (base === selector) return { selector, name: modelMentionDisplayName(model) };
+		const effort = thinkingLevel === AUTO_THINKING ? undefined : thinkingLevel;
+		if (effort && !getSupportedEfforts(model).includes(effort)) return undefined;
+		if (speed && !supportedModelSpeeds(model).includes(speed)) return undefined;
+		// A spelling whose canonical or dispatched selector is another model's id (`:ma` beside a
+		// literal `…:max`) stays unresolved: the tag would name or run that other model.
+		const modifiers = { effort, speed };
+		const canonical = withMentionModifiers(base, modifiers);
+		const dispatch = withMentionModifiers(base, { effort });
+		const isOtherModel = (id: string) =>
+			id !== base &&
+			(named(id) !== undefined ||
+				(scoped.length > 0 &&
+					this.#host.modelRegistry.getAvailable().some(candidate => formatModelString(candidate) === id)));
+		if (isOtherModel(canonical) || isOtherModel(dispatch)) return undefined;
+		return {
+			selector: canonical,
+			name: modelMentionName(modelMentionDisplayName(model), modifiers),
+			...(effort ? { thinkingLevel: effort } : {}),
+			...(speed ? { speed } : {}),
+		};
 	}
 
 	/** Authorize a model selector explicitly introduced by the user. */

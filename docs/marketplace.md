@@ -208,6 +208,8 @@ The `source` field supports these formats. String sources must start with `./`, 
 }
 ```
 
+`sha` must be the full commit SHA (40 characters, or 64 in a SHA-256 repository). Installation fails if the repository does not contain that exact commit; abbreviated SHAs, branches, and tags are rejected. Use `ref` for a branch or tag.
+
 **npm package** (parsed but not installable yet):
 
 ```json

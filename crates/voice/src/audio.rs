@@ -14,14 +14,17 @@
 //!   and accept PCM through [`PlaybackWriter`]; [`PlaybackOptions`] picks the
 //!   device, the jitter reserve, and taps of the rendered output (dumps, the
 //!   echo canceller's reference).
+//! - [`open_capture`] starts a [`CaptureStream`] on the process-wide opener
+//!   thread, for callers that must not block on the OS.
 
 use std::sync::{
-	Arc,
+	Arc, LazyLock,
 	atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+	mpsc,
 };
 
 use flume::TryRecvError;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::{
 	VoiceResult,
@@ -153,6 +156,8 @@ impl PlaybackState {
 #[derive(Clone)]
 pub struct PlaybackWriter {
 	tx:    flume::Sender<Vec<f32>>,
+	/// The renderer's end of the queue, for [`clear`](Self::clear).
+	queue: flume::Receiver<Vec<f32>>,
 	state: Arc<PlaybackState>,
 }
 
@@ -167,11 +172,24 @@ impl PlaybackWriter {
 		}
 		let queued = self.state.queued.fetch_add(samples.len(), Ordering::AcqRel) + samples.len();
 		self.state.max_queued.fetch_max(queued, Ordering::Relaxed);
-		if self.tx.send(samples.to_vec()).is_err() {
-			self.state.queued.fetch_sub(samples.len(), Ordering::AcqRel);
-			return Err("Native audio playback is closed".to_owned());
-		}
+		// Cannot fail while `queue` is alive; a renderer that is gone marked
+		// the state stopped.
+		let _ = self.tx.send(samples.to_vec());
 		Ok(())
+	}
+
+	/// Samples written and not yet taken by the renderer.
+	pub fn queued_samples(&self) -> usize {
+		self.state.queued.load(Ordering::Acquire)
+	}
+
+	/// Drop everything the renderer has not taken yet and return how many
+	/// samples that was. The speaker finishes the chunk it is playing, then
+	/// fades out; taps see exactly that.
+	pub fn clear(&self) -> usize {
+		let dropped = self.queue.drain().map(|chunk| chunk.len()).sum();
+		self.state.queued.fetch_sub(dropped, Ordering::AcqRel);
+		dropped
 	}
 }
 
@@ -321,17 +339,9 @@ impl PlaybackStream {
 	/// optional tap of the rendered output.
 	pub fn start_with(sample_rate: u32, options: PlaybackOptions) -> VoiceResult<Self> {
 		let sample_rate = audio_sample_rate(sample_rate)?;
-		let state = Arc::new(PlaybackState::new());
-		let (tx, rx) = flume::unbounded::<Vec<f32>>();
 		let config = DeviceConfig { sample_rate, period_ms: PLAYBACK_PERIOD_MS };
-		let mut renderer = Renderer::new(
-			rx,
-			Arc::clone(&state),
-			(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS,
-			Reserve::new(options.reserve, sample_rate),
-			sample_rate as usize * PLAYBACK_FADE_MS / 1000,
-			options.taps,
-		);
+		let (writer, mut renderer) = playback_queue(config, options.reserve, options.taps);
+		let state = Arc::clone(&writer.state);
 		let device = PlaybackDevice::start(
 			config,
 			options.device.as_deref(),
@@ -344,7 +354,7 @@ impl PlaybackStream {
 
 		Ok(Self {
 			device: Some(device),
-			writer: Some(PlaybackWriter { tx, state: Arc::clone(&state) }),
+			writer: Some(writer),
 			latency_ms: playback_drain_periods(config) * PLAYBACK_PERIOD_MS,
 			state,
 		})
@@ -410,6 +420,26 @@ fn audio_sample_rate(sample_rate: u32) -> VoiceResult<u32> {
 	Ok(sample_rate)
 }
 
+/// Both ends of a playback queue, not yet attached to a device.
+pub(crate) fn playback_queue(
+	config: DeviceConfig,
+	reserve: JitterReserve,
+	taps: Vec<SampleTap>,
+) -> (PlaybackWriter, Renderer) {
+	let state = Arc::new(PlaybackState::new());
+	let (tx, rx) = flume::unbounded();
+	let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
+	let renderer = Renderer::new(
+		rx,
+		state,
+		(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS,
+		Reserve::new(reserve, config.sample_rate),
+		config.sample_rate as usize * PLAYBACK_FADE_MS / 1000,
+		taps,
+	);
+	(writer, renderer)
+}
+
 /// Render-thread side of a [`PlaybackStream`]: moves queued chunks into
 /// device buffers, holds back the jitter reserve, ramps the edges of every
 /// gap, and detects drain.
@@ -417,7 +447,7 @@ fn audio_sample_rate(sample_rate: u32) -> VoiceResult<u32> {
 /// Travels inside the device fill callback; dropping it (worker exit on
 /// device loss, stop) marks the stream stopped so `wait_for_drain` waiters
 /// wake instead of outliving the render path.
-struct Renderer {
+pub(crate) struct Renderer {
 	rx:                  flume::Receiver<Vec<f32>>,
 	state:               Arc<PlaybackState>,
 	current:             Vec<f32>,
@@ -557,7 +587,7 @@ impl Renderer {
 	}
 
 	/// Fill one device buffer, fading to silence when the queue runs dry.
-	fn fill(&mut self, output: &mut [f32]) {
+	pub(crate) fn fill(&mut self, output: &mut [f32]) {
 		output.fill(0.0);
 		if output.is_empty() || self.state.stopped.load(Ordering::Acquire) {
 			return;
@@ -790,6 +820,85 @@ impl Drop for CaptureStream {
 	}
 }
 
+type OpenJob = Box<dyn FnOnce() + Send>;
+
+/// Result of [`open_capture`]: the stream plus the value `prepare` built.
+pub type CaptureOpened<T> = VoiceResult<(CaptureStream, T)>;
+
+/// One thread opens every microphone in the process, in turn. The OS can hold
+/// a capture start indefinitely (macOS does while a microphone permission
+/// prompt is unanswered); such an open holds this thread alone, later opens
+/// queue behind it, and queued opens whose caller gave up are skipped.
+///
+/// macOS also serializes every `AudioQueue` call in the process through one
+/// dispatch queue, which a held start keeps busy. Cancelling a held open does
+/// not release it: the start returns only once the prompt is answered, and
+/// until then any other audio start or stop in the process blocks.
+static CAPTURE_OPENER: LazyLock<VoiceResult<mpsc::Sender<OpenJob>>> = LazyLock::new(|| {
+	let (jobs, queue) = mpsc::channel::<OpenJob>();
+	std::thread::Builder::new()
+		.name("omp-audio-open".to_owned())
+		.stack_size(256 * 1024)
+		.spawn(move || queue.into_iter().for_each(|job| job()))
+		.map(|_| jobs)
+		.map_err(|error| format!("Failed to start the microphone opener: {error}"))
+});
+
+/// Open a microphone on the shared opener thread; see [`CAPTURE_OPENER`].
+///
+/// `prepare` runs there just before the device starts, and only while the
+/// receiver is alive: it builds the realtime callback for
+/// [`CaptureStream::start`] plus a value delivered with the stream, so opens
+/// cancelled while queued allocate nothing. Returning `None` skips the open.
+///
+/// Drop the receiver to cancel; a stream that opens after that is stopped at
+/// once.
+pub fn open_capture<C, T>(
+	sample_rate: u32,
+	options: CaptureOptions,
+	prepare: impl FnOnce() -> Option<(C, T)> + Send + 'static,
+) -> oneshot::Receiver<CaptureOpened<T>>
+where
+	C: FnMut(&[f32]) + Send + 'static,
+	T: Send + 'static,
+{
+	let (done, opened) = oneshot::channel();
+	let job: OpenJob = Box::new(move || {
+		run_capture_open(done, prepare, |on_audio| {
+			CaptureStream::start(sample_rate, options, on_audio)
+		});
+	});
+	let queued = match &*CAPTURE_OPENER {
+		Ok(jobs) => jobs
+			.send(job)
+			.map_err(|_| "The microphone opener stopped".to_owned()),
+		Err(error) => Err(error.clone()),
+	};
+	if let Err(error) = queued {
+		let (failed_tx, failed_rx) = oneshot::channel();
+		let _ = failed_tx.send(Err(error));
+		return failed_rx;
+	}
+	opened
+}
+
+fn run_capture_open<C, T>(
+	done: oneshot::Sender<CaptureOpened<T>>,
+	prepare: impl FnOnce() -> Option<(C, T)>,
+	start: impl FnOnce(C) -> VoiceResult<CaptureStream>,
+) {
+	if done.is_closed() {
+		return;
+	}
+	let Some((on_audio, value)) = prepare() else {
+		return;
+	};
+	let opened = start(on_audio).map(|stream| (stream, value));
+	if let Err(Ok((mut stream, _))) = done.send(opened) {
+		let _ = stream.stop();
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{
@@ -802,6 +911,28 @@ mod tests {
 
 	use super::*;
 
+	/// A queued open whose caller already gave up must neither build its
+	/// callback state nor touch the audio backend.
+	#[test]
+	fn capture_open_skips_cancelled_request() {
+		let (done, opened) = oneshot::channel::<CaptureOpened<()>>();
+		drop(opened);
+		let mut prepared = false;
+		let mut started = false;
+		run_capture_open(
+			done,
+			|| {
+				prepared = true;
+				Some((|_: &[f32]| {}, ()))
+			},
+			|_| {
+				started = true;
+				Err("unexpected open".to_owned())
+			},
+		);
+		assert!(!prepared && !started, "cancelled open must be skipped");
+	}
+
 	// Base three-period assumption (`PULSE_BACKLOG_PERIODS` on Linux; fixed
 	// for other backends) plus the one callback of teardown-race margin
 	// (`PLAYBACK_DRAIN_MARGIN_CALLBACKS`) — what every backend uses for a
@@ -813,7 +944,7 @@ mod tests {
 	fn renderer(drain_callbacks: usize, reserve: usize, fade: usize) -> (PlaybackWriter, Renderer) {
 		let state = Arc::new(PlaybackState::new());
 		let (tx, rx) = flume::unbounded();
-		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
+		let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
 		(writer, Renderer::new(rx, state, drain_callbacks, Reserve::Fixed(reserve), fade, Vec::new()))
 	}
 
@@ -827,7 +958,7 @@ mod tests {
 	fn target_renderer(target_ms: usize) -> (PlaybackWriter, Renderer, DepthTarget) {
 		let state = Arc::new(PlaybackState::new());
 		let (tx, rx) = flume::unbounded();
-		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
+		let writer = PlaybackWriter { tx, queue: rx.clone(), state: Arc::clone(&state) };
 		let target = DepthTarget::new(48 * target_ms);
 		let reserve = Reserve::new(JitterReserve::Target(target.clone()), 48_000);
 		(writer, Renderer::new(rx, state, LOCAL_DRAIN_CALLBACKS, reserve, 0, Vec::new()), target)

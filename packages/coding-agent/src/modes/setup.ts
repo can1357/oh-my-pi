@@ -12,9 +12,16 @@ import { cfgDisabledProviders, cfgModelRoleStorage } from "../config/model-setti
 import type { Settings } from "../config/settings";
 import { CURRENT_SETUP_VERSION } from "../config/setup-version";
 import { presentFullscreen } from "../ui/apps/fullscreen";
+import { changedDefaultScene } from "../ui/setup/scenes/changed-default";
 import { StartupSplash } from "../ui/setup/splash";
 import type { GlyphPreset, SetupHost, SetupScene, ThemeLook } from "../ui/setup/types";
 import { ALL_SCENES, SetupWizard, wizardFocus } from "../ui/setup/wizard";
+import {
+	acknowledgeDefaultChange,
+	DEFAULT_CHANGES,
+	type DefaultChange,
+	pendingDefaultChanges,
+} from "./default-changes";
 import {
 	endThemePreview,
 	getAvailableThemesWithPaths,
@@ -37,13 +44,15 @@ import {
 } from "./settings";
 import type { InteractiveModeContext } from "./types";
 import {
+	defaultChangePromptsAllowed,
 	type RunSetupWizardOptions,
 	type SetupSceneSelectionOptions,
 	setupWizardAllowed,
 } from "./view-model/setup/wizard";
 
 export type { SetupScene } from "../ui/setup/types";
-export { ALL_SCENES, CURRENT_SETUP_VERSION, setupWizardAllowed };
+export * from "./default-changes";
+export { ALL_SCENES, CURRENT_SETUP_VERSION, defaultChangePromptsAllowed, setupWizardAllowed };
 
 /** The setup page (wizard and startup splash) as Tern draws it: a screen of its own role, all `main`. */
 const SETUP_PAGE: PageProps = { role: "omp.app.setup" };
@@ -176,6 +185,35 @@ export async function selectSetupScenes(
 	return selected;
 }
 
+/**
+ * One changed-default scene per setting whose active global value differs from the new default
+ * (respecting each change's `audience`) and has not yet acknowledged that default in
+ * `seen-defaults.json`.
+ */
+export async function selectDefaultChangeScenes(
+	settings: Settings,
+	options: SetupSceneSelectionOptions = {},
+	changes: readonly DefaultChange[] = DEFAULT_CHANGES,
+): Promise<SetupScene[]> {
+	if (!defaultChangePromptsAllowed(options)) return [];
+	const pending = await pendingDefaultChanges(settings, changes);
+	return pending.map(({ setting, current, previous, copy }) =>
+		changedDefaultScene({
+			setting,
+			current,
+			previous,
+			copy,
+			useDefault: async () => {
+				setting.unset(settings);
+				await Promise.all([acknowledgeDefaultChange(settings, setting), settings.flush()]);
+			},
+			keep: async () => {
+				await acknowledgeDefaultChange(settings, setting);
+			},
+		}),
+	);
+}
+
 /** A clock frozen at its start, for setup without animation. */
 function stillClock(): { now: () => number; stop(): void } {
 	const start = Date.now();
@@ -200,11 +238,12 @@ export async function runSetupWizard(
 	options: RunSetupWizardOptions = {},
 ): Promise<void> {
 	if (scenes.length === 0) return;
+	const chrome = options.chrome ?? "onboarding";
 	const shown = ctx.shell.native() ? scenes.filter(scene => !TERMINAL_ONLY_SCENES[scene.id]) : scenes;
 	if (shown.length > 0) {
 		const host = createSetupHost(ctx);
-		// Reduced or no motion: no splash, dissolve or outro, so nothing needs the ticking clock.
-		const animate = cfgMotionResolved.get(ctx.settings).effects;
+		// Reduced/no motion or lightweight prompts: no splash, dissolve or outro, so no ticking clock.
+		const animate = chrome === "onboarding" && cfgMotionResolved.get(ctx.settings).effects;
 		const clock = animate ? setupClock() : stillClock();
 		await presentFullscreen<void>(ctx.shell, screen => {
 			const { promise, resolve } = Promise.withResolvers<void>();
@@ -217,6 +256,7 @@ export async function runSetupWizard(
 						now: clock.now,
 						rows: screen.rows,
 						animate,
+						chrome,
 						focus: (node: UiNode) => ctx.shell.focus(node),
 						onDone: () => resolve(),
 					}),
@@ -231,8 +271,16 @@ export async function runSetupWizard(
 	}
 	ctx.statusLine.refresh();
 	ctx.updateEditorBorderColor();
-	if (options.markComplete !== false) await markSetupWizardComplete(ctx.settings);
-	if (options.playWelcomeIntro !== false) ctx.playWelcomeIntro();
+	if (options.markComplete ?? chrome === "onboarding") await markSetupWizardComplete(ctx.settings);
+	if (options.playWelcomeIntro ?? chrome === "onboarding") ctx.playWelcomeIntro();
+}
+
+/** Present changed-default prompts in a lightweight frame without onboarding splash, outro, or welcome intro. */
+export async function runDefaultChangePrompts(
+	ctx: InteractiveModeContext,
+	scenes: readonly SetupScene[],
+): Promise<void> {
+	await runSetupWizard(ctx, scenes, { chrome: "prompt", markComplete: false, playWelcomeIntro: false });
 }
 
 /** Open provider sign-in alone, without completing onboarding or replaying the welcome intro. */

@@ -18,7 +18,12 @@ import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors"
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
 import { getIdleTimeoutMs } from "./config";
-import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
+import {
+	applyWorkspaceEdit,
+	type ExecutedWorkspaceChange,
+	flattenWorkspaceTextEdits,
+	type RecordFileChange,
+} from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
@@ -1159,8 +1164,39 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 	await sendResponse(client, message.id, result, "workspace/configuration");
 }
 
+/** A `workspace/executeCommand` request awaiting its response. */
+interface RunningCommand {
+	recordFileChange: RecordFileChange | undefined;
+}
+
+const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
+
 /**
- * Handle workspace/applyEdit requests from the server.
+ * Run a server command for an agent. The server makes the command's edits by sending
+ * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
+ */
+export async function executeCommand(
+	client: LspClient,
+	params: unknown,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+): Promise<unknown> {
+	let running = runningCommands.get(client);
+	if (!running) {
+		running = new Set();
+		runningCommands.set(client, running);
+	}
+	const command: RunningCommand = { recordFileChange: options.recordFileChange };
+	running.add(command);
+	try {
+		return await sendRequest(client, "workspace/executeCommand", params, options.signal);
+	} finally {
+		running.delete(command);
+	}
+}
+
+/**
+ * Handle workspace/applyEdit requests from the server. The request does not name the command it
+ * belongs to, so its edits are journaled only while a single command runs on the client.
  */
 async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { edit?: WorkspaceEdit };
@@ -1175,7 +1211,9 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
+		const [command, ...others] = runningCommands.get(client) ?? [];
+		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
+		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1259,16 +1297,21 @@ async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
+ * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	signal?: AbortSignal,
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
 ): Promise<string[]> {
+	const { signal, recordFileChange } = options;
 	const executed: ExecutedWorkspaceChange[] = [];
 	let applied: string[];
 	try {
-		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
+		({ applied } = await applyWorkspaceEdit(edit, cwd, {
+			onExecuted: change => executed.push(change),
+			recordFileChange,
+		}));
 	} catch (err) {
 		// Best-effort: overlays for the mutated prefix must not stay stale, but
 		// reconciliation problems must not mask the original apply failure.
@@ -1970,9 +2013,12 @@ export async function getOrCreateClient(
 			throw new Error(message, { cause: err });
 		} finally {
 			clearTimeout(startupTimer);
-			if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 		}
-	})();
+	})().finally(() => {
+		// Cleared on every settlement, including failures before `initialize` (a cancelled
+		// shared-server attach), so a later call starts afresh instead of inheriting this rejection.
+		if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
+	});
 
 	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
 	return clientPromise;
@@ -2332,6 +2378,33 @@ export async function reconcileOpenFilesFromDisk(
 		if (await syncOpenFileFromDisk(client, uriToFile(uri), uri, unreadable, signal)) reconciled++;
 	}
 	return reconciled;
+}
+
+/**
+ * Opens every existing file a workspace edit changes text in that the client
+ * does not hold open; `true` when any was opened.
+ *
+ * A server answers for an unopened file from its own index, which trails an
+ * edit made outside OMP until the file watcher reports it, so its ranges can
+ * land on unrelated text (#23553). An opened document carries the disk text
+ * and {@link reconcileOpenFilesFromDisk} keeps it current: a caller that gets
+ * `true` re-issues its request to get ranges computed against disk.
+ */
+export async function openEditedDocuments(
+	client: LspClient,
+	edit: WorkspaceEdit,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	let opened = false;
+	for (const editedUri of flattenWorkspaceTextEdits(edit).keys()) {
+		if (!editedUri.startsWith("file://")) continue;
+		const filePath = uriToFile(editedUri);
+		const uri = fileToUri(filePath);
+		if (client.openFiles.has(uri)) continue;
+		await ensureFileOpen(client, filePath, signal);
+		if (client.openFiles.has(uri)) opened = true;
+	}
+	return opened;
 }
 
 /**
@@ -2816,14 +2889,14 @@ export async function sendRequest(
 	try {
 		return await sendRequestOnce(client, method, params, signal, timeoutMs);
 	} catch (err) {
-		// A server indexing a checkout added with didChangeWorkspaceFolders cancels
-		// requests with ContentModified (-32801); LSP asks clients to retry them. A
-		// command is never re-run: the server may have acted on it before cancelling.
+		// A server cancels a request with ContentModified (-32801) when its state changed
+		// under it: another document was synced, a watched file changed, or a checkout
+		// added with didChangeWorkspaceFolders is being indexed. LSP asks clients to retry
+		// them. A command is never re-run: the server may have acted on it before cancelling.
 		const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
-		if (!contentModified || method === "workspace/executeCommand" || !workspaceFolderStates.get(client)?.added.size) {
-			throw err;
-		}
-		// The retry spends what is left of the first attempt's budget, the default included.
+		if (!contentModified || method === "workspace/executeCommand") throw err;
+		// The retry waits out a project load in progress and spends what is left of the
+		// first attempt's budget, the default included.
 		const budget = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
 		const deadline = budget === undefined ? undefined : started + budget;
 		const deadlineReached = Promise.withResolvers<void>();

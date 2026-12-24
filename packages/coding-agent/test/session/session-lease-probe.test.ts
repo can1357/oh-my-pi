@@ -49,10 +49,11 @@ release?.();`,
 
 /**
  * A stand-in for a daemon on its way out on this runtime dir's endpoint, until killed: it welcomes
- * clients and refuses every request as restarting, or refuses every hello as shutting down. It runs
- * in its own process because a synchronous lease claim blocks this thread while it waits.
+ * clients and refuses every request as restarting, refuses every hello as shutting down, or drops
+ * the connection on the first request after the hello. It runs in its own process because a
+ * synchronous lease claim blocks this thread while it waits.
  */
-async function exitingDaemon(refuse: "request" | "hello") {
+async function exitingDaemon(refuse: "request" | "hello" | "drop") {
 	const welcome: DaemonWelcome = {
 		v: DAEMON_PROTOCOL_VERSION,
 		daemon: { pid: process.pid, build: daemonBuildId(), startedAt: Date.now() },
@@ -70,6 +71,8 @@ await IpcServer.listen(endpoint, { framing: "lines" }, conn => {
 	conn.start(line => {
 		if (refuse === "hello") {
 			conn.send(JSON.stringify({ error: "Daemon is shutting down" }));
+			conn.end();
+		} else if (welcomed && refuse === "drop") {
 			conn.end();
 		} else if (welcomed) {
 			conn.send(JSON.stringify({ id: JSON.parse(line).id, ok: false, error: "Daemon is restarting" }));
@@ -96,8 +99,8 @@ for await (const _ of console) {}`,
 }
 
 describe("session lease bridge", () => {
-	it.each(["request", "hello"] as const)(
-		"opens a session offline at once while its daemon refuses each %s on the way out, then enrolls it with the successor",
+	it.each(["request", "hello", "drop"] as const)(
+		"opens a session offline at once while its daemon refuses (%s) on the way out, then enrolls it with the successor",
 		async refuse => {
 			await using daemon = await IsolatedDaemon.create();
 			const id = Bun.randomUUIDv7();

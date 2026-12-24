@@ -10,10 +10,9 @@
  * of lines already seen that pay for their marker.
  */
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";
+import { countNewlines, spillUrl, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
 import { isMarkdownPath } from "../../utils/lang-from-path";
-import { splitPathAndSel } from "../../tools/details/read";
 import shapeIntentProbe from "../../prompts/spotlight/shape-intent-probe.md" with { type: "text" };
 import shapeProbe from "../../prompts/spotlight/shape-probe.md" with { type: "text" };
 import shapeRule from "../../prompts/spotlight/shape-rule.md" with { type: "text" };
@@ -47,6 +46,7 @@ import { type CallCuts, noteCall, noteShown, type ShapeState } from "./state";
 import { shapeTestRun } from "./test-runs";
 import { fileSpans, runSpan, type SourcePeak, type Span, type View } from "./view";
 import {
+	diffHeaders,
 	fillSmallGaps,
 	foldDividers,
 	keepCommitHeaders,
@@ -60,6 +60,8 @@ import {
 	isDiff,
 	isGrid,
 	keepHeadings,
+	tableOf,
+	tableStructure,
 	type Window,
 	witnessedRuns,
 } from "./window";
@@ -149,9 +151,46 @@ const SHORT_LINES = 40;
 export const MIN_SAVED_TOKENS = 100;
 /** Higher floor for `read` window/outline cuts: small read cuts trigger re-reads that outweigh minor token savings. */
 const READ_MIN_SAVED_TOKENS = 250;
-/** Lines longer than this keep their first {@link LINE_KEEP} characters. */
+/** Lines longer than this keep {@link LINE_KEEP} characters plus a marker for the omitted text. */
 const MAX_LINE = 400;
 const LINE_KEEP = 280;
+const LINE_MARKER = 36;
+
+/**
+ * Line `i` cut to {@link LINE_KEEP} characters, naming its own line `at` in the gap. A Git header keeps its filename,
+ * and a rename or copy also the directory that changed, behind a gap of its own.
+ */
+function capLine(lines: readonly string[], i: number, at: number, gitHeader: boolean): string {
+	const line = lines[i];
+	const marker = (n: number) => (n ? ` …[+${n.toLocaleString("en-US")} chars: line ${at}]` : "");
+	const gap = line.length - LINE_KEEP;
+	if (!gitHeader) return line.slice(0, LINE_KEEP) + marker(gap);
+
+	const tail = Math.max(line.length - 256, line.lastIndexOf("/"));
+	const head = tail - gap;
+	const move = /^(?:\d+\|)?(?:rename|copy) (from|to) /.exec(line);
+	const other = move && lines[i + (move[1] === "from" ? 1 : -1)];
+	if (move && other) {
+		let last = line.length - 1;
+		while (last >= head && line[last] === other.at(last - line.length)) last--;
+		const prefix = move[0].length - 1;
+		const room = head - prefix - LINE_MARKER;
+		if (last >= head && last < tail && room > 0) {
+			// The gap would swallow the last difference: spend the head on its directory, less the second marker.
+			const start = Math.min(Math.max(line.lastIndexOf("/", last), last - room + 1), tail - room);
+			const end = start + room;
+			return (
+				line.slice(0, prefix) +
+				marker(start - prefix) +
+				line.slice(start, end) +
+				marker(tail - end) +
+				line.slice(tail)
+			);
+		}
+	}
+	return line.slice(0, head) + marker(gap) + line.slice(tail);
+}
+
 /** A numpy scalar's repr (`np.float64(103.6)`), printed as its number. */
 const NP_SCALAR = /np\.(?:float|int|uint)\d*\(([-+\d.e]+|nan|inf)\)/g;
 /** The verbatim-copy pointer at the end of a compaction header, dropped when the valve cuts the result again. */
@@ -417,15 +456,16 @@ const cutFooter = (url: string) => `[cut: ${url}]`;
  * Lines the call's intent names, which a cut chooses first: those holding a word of the intent that few lines hold
  * (the agent asked for that line now, beside this result) and, for a word too common to name one, its first and last
  * lines. A seen-collapse still hides them: the agent has them in its context already, and re-showing seen lines an
- * intent named cost more than the reads it spared.
+ * intent named cost more than the reads it spared. A table's structure names none: column names say what the rows
+ * hold, and the window shows them with the rows ({@link tableOf}).
  */
-function intentLines(run: Run, lines: readonly string[]): boolean[] {
+function intentLines(run: Run, lines: readonly string[], table: readonly number[]): boolean[] {
 	const named = Array.from<boolean>({ length: lines.length }).fill(false);
 	const asked = words(run.ctx.intent);
 	if (!asked.size) return named;
 	const hits = new Map<string, number[]>();
 	lines.forEach((line, i) => {
-		if (MARKER.test(line)) return;
+		if (MARKER.test(line) || tableStructure(table, i)) return;
 		for (const w of words(line)) {
 			if (!asked.has(w)) continue;
 			const at = hits.get(w);
@@ -541,8 +581,13 @@ async function shapeSubject(
 	const keep = seenKeeps(run, lines);
 	const witnessed = payingRuns(run, view, short ? SHORT_SEEN_RUN : SEEN_RUN, keep);
 	if (short && !witnessed.includes(true)) return { view, steps };
+	// Count a previously seen file header with the new changes that still need it, before testing the exemption.
+	const raw = input.read?.lines ?? lines;
+	const diff = isDiff(raw);
+	// Renames, mode changes and binary diffs can name files without any unified hunks.
+	const headers = diffHeaders(b.steps.length ? lines : raw, witnessed);
 	const capLines = !short;
-	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
+	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + LINE_MARKER : l.length));
 	let shown = 0;
 	lines.forEach((_, i) => {
 		if (!witnessed[i]) shown += width[i] + 1;
@@ -570,7 +615,6 @@ async function shapeSubject(
 	// A diff is reviewed whole: each cut one a review needed its hidden lines (4 of 4). Searches and filtered commands
 	// get no such pass: cut, 2% of `grep` results and 11% of filtered commands were read back, costing a fraction of
 	// what showing them whole up to 12k added.
-	const diff = isDiff(input.read?.lines ?? lines);
 	const search =
 		!input.read &&
 		!program &&
@@ -600,8 +644,9 @@ async function shapeSubject(
 		const spot = b.view.scores ?? (await scoreLines(run, lines, origin));
 		const { density, order } = rankLines(lines, spot ?? headTail(lines.length));
 		uniform = input.read || source?.length ? undefined : uniformShape(lines, witnessed);
+		const table = tableOf(lines);
 		// The lines the call asks for: those its intent names and command output's last line.
-		const asked = intentLines(run, lines).map((named, i) => named || keep[i]);
+		const asked = intentLines(run, lines, table).map((named, i) => named || keep[i]);
 		const forced = lines.map(
 			(l, i) =>
 				(MARKER.test(l) && l.length < 200) ||
@@ -636,6 +681,8 @@ async function shapeSubject(
 			ctx: uniform ? 0 : 1,
 			head: 3,
 			tail: 4,
+			table,
+			diff: headers,
 			source: !uniform ? source : undefined,
 			passages: peaks?.length
 				? {
@@ -694,9 +741,8 @@ async function shapeSubject(
 			const l = lines[i];
 			if (capLines && l.length > MAX_LINE) {
 				const at = target.spans?.[i]?.[0] ?? i + 1;
-				out.push(
-					`${l.slice(0, LINE_KEEP)} …[+${(l.length - LINE_KEEP).toLocaleString("en-US")} chars: line ${at}]`,
-				);
+				const header = headers?.[i];
+				out.push(capLine(lines, i, at, !!header && i <= header.end));
 				shortened++;
 			} else out.push(l);
 			outSpans.push(spans?.[i] ?? null);
