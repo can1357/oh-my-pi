@@ -57,8 +57,8 @@ import { globSearchPath } from "./details/glob";
 import { isReadableUrlPath } from "./details/read";
 import { fileOrder } from "./earlier-calls";
 import { parseHtmlForm } from "./html-form/parse";
+import { splitTopLevelSemicolons } from "./opened-paths";
 import { expandPath, normalizePathLikeInput, resolveToCwd } from "./path-utils";
-import { splitTopLevelSemicolons } from "./read";
 import { isJsonQueryHeader, splitJsonQueryTarget } from "./read-json";
 import {
 	cfgToolGuardAllowances,

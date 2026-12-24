@@ -22,6 +22,7 @@ import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
+import { openedPaths } from "./opened-paths";
 import {
 	expandDelimitedPathEntries,
 	parseSearchPath,
@@ -126,6 +127,10 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			this.session.cwd,
 			entry => parseSearchPath(entry).basePath,
 		);
+	/** The paths the search can look at, as {@link openedPaths} names them. */
+	matcherPaths(args: unknown): readonly string[] | undefined {
+		return openedPaths(toPathList((args as { path?: string } | null | undefined)?.path), this.session);
+	}
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as { pat?: unknown; path?: string } | null | undefined;
 		return searchApprovalDetails(this.session.cwd, toPathList(a?.path), { label: "Pattern", value: a?.pat });

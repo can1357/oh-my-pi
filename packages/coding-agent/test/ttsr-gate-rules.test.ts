@@ -31,7 +31,10 @@ import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/s
 import type { GatedCall, TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolSecretBoundary } from "@oh-my-pi/pi-coding-agent/tools/context";
+import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
+import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { type GateVerdict, type GuardJudge, ToolGuard } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -1873,6 +1876,92 @@ describe("TTSR gate rules", () => {
 				expect(await guarded()).toBe(conflict);
 				expect(await Bun.file(path.join(cwd, "src/free.ts")).text()).toBe(conflict);
 			});
+		});
+	});
+
+	describe("on a local file a call opens by another spelling", () => {
+		let cwd: string;
+
+		beforeEach(async () => {
+			cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ttsr-gate-read-")));
+			await Bun.write(path.join(cwd, "src/a.ts"), "GUARDED\n");
+			await Bun.write(path.join(cwd, "README.md"), "plain\n");
+		});
+
+		afterEach(async () => {
+			await fs.rm(cwd, { recursive: true, force: true });
+		});
+
+		const gate = (tool: AgentTool, args: Record<string, unknown>, fields: Partial<Rule>) => {
+			const rule = gateRule("no-guarded", { onJudgeError: "block", ...fields });
+			const { coordinator } = setup([rule], failingJudge, Settings.isolated(), [tool], cwd);
+			return coordinator.gateToolCall({ tool, args, toolCallId: "call-1" });
+		};
+		const readTool = () => new ReadTool(toolSession(cwd, { settings: Settings.isolated() }));
+
+		it.each([
+			"src/a.ts",
+			"src/a.ts:1-2",
+			"src/a.ts:raw",
+			"src/a.ts:raw:1-2",
+			"./src//a.ts:1",
+			"file://<cwd>/src/a.ts",
+			"file://<cwd>/src/a.ts:1-2",
+			"file://<cwd>/src/a.ts:raw",
+			"file://<cwd>/src/a%2Ets%3A1-2",
+			"README.md;src/a.ts",
+			"src/a.ts;README.md",
+			"src/a.ts:1-2;README.md:1",
+			"README.md,src/a.ts:1-2",
+			"README.md src/a.ts",
+			"file://<cwd>/README.md;src/a.ts:raw",
+		])("[gate-97] judges a read of %s on src/a.ts, which it opens", async spelling => {
+			const target = spelling.replace("<cwd>", cwd);
+			const read = readTool();
+			const opened = await read.execute("call-0", { path: target });
+			expect(JSON.stringify(opened.content)).toContain("GUARDED");
+
+			const tool = read as unknown as AgentTool;
+			for (const fields of [{ scope: ["tool:read(src/*.ts)"] }, { scope: ["tool:read"], globs: ["**/a.ts"] }]) {
+				expect((await gate(tool, { path: target }, fields)).refusal).toContain("no-guarded guidance");
+			}
+			expect(await gate(tool, { path: target }, { scope: ["tool:read(src/*.py)"] })).toEqual({ covered: false });
+		});
+
+		it.skipIf(process.platform === "win32")(
+			"[gate-98] judges a read on the existing file a selector or list only seems to name",
+			async () => {
+				await Bun.write(path.join(cwd, "src/a.ts:1-2"), "literal\n");
+				await Bun.write(path.join(cwd, "src/b.ts;c.md"), "literal\n");
+				const tool = readTool() as unknown as AgentTool;
+				const scope = ["tool:read(src/*.ts)"];
+				for (const target of ["src/a.ts:1-2", "src/b.ts;c.md"]) {
+					expect(await gate(tool, { path: target }, { scope })).toEqual({ covered: false });
+				}
+			},
+		);
+
+		it.skipIf(process.platform === "win32")("[gate-99] judges a read through a link on its file", async () => {
+			await fs.symlink("src/a.ts", path.join(cwd, "link.md"));
+			const tool = readTool() as unknown as AgentTool;
+			const verdict = await gate(tool, { path: "link.md:1-2" }, { scope: ["tool:read(src/*.ts)"] });
+			expect(verdict.refusal).toContain("no-guarded guidance");
+		});
+
+		it("[gate-100] judges searches and rewrites on each file of a path list", async () => {
+			const session = toolSession(cwd, { settings: Settings.isolated() });
+			const calls: [AgentTool, Record<string, unknown>][] = [
+				[new GrepTool(session) as unknown as AgentTool, { pattern: "x", path: "src/a.ts:1-2;README.md" }],
+				[new AstGrepTool(session) as unknown as AgentTool, { pat: "x", path: "src/a.ts;README.md" }],
+				[
+					new AstEditTool(session) as unknown as AgentTool,
+					{ ops: [{ pat: "x", out: "y" }], paths: ["src/a.ts;README.md"] },
+				],
+			];
+			for (const [tool, args] of calls) {
+				const { refusal } = await gate(tool, args, { scope: [`tool:${tool.name}(src/*.ts)`] });
+				expect(refusal).toContain("no-guarded guidance");
+			}
 		});
 	});
 

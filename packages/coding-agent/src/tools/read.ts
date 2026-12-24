@@ -102,6 +102,7 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import { openedPaths, splitTopLevelSemicolons } from "./opened-paths";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
@@ -1331,29 +1332,6 @@ const kSpotlightWindow = Symbol("read.spotlightWindow");
  */
 const kSpotlightWide = Symbol("read.spotlightWide");
 
-/** Split `text` on `;` outside quotes and `()`/`[]`/`{}` nesting, where a jq filter keeps its own `;`. */
-export function splitTopLevelSemicolons(text: string): string[] {
-	const parts: string[] = [];
-	let depth = 0;
-	let quoted = false;
-	let start = 0;
-	for (let i = 0; i < text.length; i++) {
-		const ch = text[i];
-		if (quoted) {
-			if (ch === "\\") i++;
-			else if (ch === '"') quoted = false;
-		} else if (ch === '"') quoted = true;
-		else if (ch === "(" || ch === "[" || ch === "{") depth++;
-		else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
-		else if (ch === ";" && depth === 0) {
-			parts.push(text.slice(start, i).trim());
-			start = i + 1;
-		}
-	}
-	parts.push(text.slice(start).trim());
-	return parts.filter(part => part.length > 0);
-}
-
 /**
  * Split a `;` list whose parts carry `?q=` queries (`a.json?q=.x;b.json?q=.y`) before query routing claims the
  * rest of the list as one filter. Every part must name an existing file or a routed URL.
@@ -1609,6 +1587,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		return [`Path: ${rawPath.length > 0 ? truncateForPrompt(rawPath) : "(missing)"}`];
 	};
+	/** The files the read can open, so rules match them whatever selector, query or list the path carries. */
+	matcherPaths(args: unknown): readonly string[] | undefined {
+		const readPath = args && typeof args === "object" && "path" in args ? args.path : undefined;
+		return typeof readPath === "string" ? openedPaths([readPath], this.session) : undefined;
+	}
 	/**
 	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
 	 * unknown for a `;` list. A URL whose handler rewrites a local file (`conflict://N`) names that file, so reads

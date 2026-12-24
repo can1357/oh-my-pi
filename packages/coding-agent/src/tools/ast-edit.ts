@@ -28,7 +28,7 @@ import { parseReadUrlTarget } from "./fetch";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
-
+import { openedPaths } from "./opened-paths";
 import {
 	expandDelimitedPathEntries,
 	relativeSearchResultPath,
@@ -189,6 +189,15 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		}
 		return strictestApproval(decisions);
 	};
+	/** The paths the rewrite can change, as {@link openedPaths} names them. */
+	matcherPaths(args: unknown): readonly string[] | undefined {
+		const paths = isRecord(args) ? args.paths : undefined;
+		if (!Array.isArray(paths)) return undefined;
+		return openedPaths(
+			paths.filter(target => typeof target === "string"),
+			this.session,
+		);
+	}
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<AstEditSchemaInfer>;
 		const lines: string[] = [];

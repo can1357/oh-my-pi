@@ -1393,8 +1393,8 @@ export async function resolveReadPath(filePath: string, cwd: string): Promise<st
 	return resolved;
 }
 
-/** {@link resolveReadPath} for {@link probeLiteralPathExistsSync}; blocks the event loop on every probe. */
-function resolveReadPathSync(filePath: string, cwd: string): string {
+/** {@link resolveReadPath} for callers that cannot await; blocks the event loop on every probe. */
+export function resolveReadPathSync(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
 	for (const candidate of readPathCandidates(resolved)) {
 		if (fileExistsSync(candidate)) return candidate;
