@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `topic` prop: the name of the chat topic a prompt block belongs to, sent to terminals whose `hello` lists the `topics` feature.
+- Collab guests now also receive the host's `custom` session entries with `customType` `topics`, which name the topics of the chat's prompts.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

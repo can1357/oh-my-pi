@@ -100,6 +100,8 @@ export interface MessageFaceEnv {
 	readonly promptZones: Accessor<boolean>;
 	/** The enabled magic keywords a sent prompt glows. */
 	readonly magicKeywords: Accessor<readonly GlowingKeyword[]>;
+	/** Topic of the main chat's prompt sent at `timestamp`; none when absent or not grouped yet. */
+	readonly topic?: (timestamp: number) => string | undefined;
 	/** A prompt's transcript action (`copy-message`, `edit-turn`, `rewind-turn`, …). */
 	onUserAction(act: string, prompt: SentPrompt): void;
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
@@ -393,6 +395,7 @@ function promptFace(
 					synthetic,
 					liveSteered,
 					timestamp: message.timestamp,
+					topic: () => env.topic?.(message.timestamp),
 					hour12: env.hour12,
 					reaction,
 					actions: env.actions,

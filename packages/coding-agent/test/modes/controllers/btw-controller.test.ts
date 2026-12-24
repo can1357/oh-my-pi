@@ -21,6 +21,7 @@ import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TOPICS_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-topics";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
@@ -178,6 +179,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		setShowImages: showImages.set,
 		sessionManager: {
 			getLeafId: () => leafId,
+			getBranchView: () => (leafId === null ? [] : [{ type: "message", id: leafId }]),
 			getBranch: () => [],
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
@@ -888,6 +890,23 @@ describe("BtwController", () => {
 			clear(controller);
 			expect(controller.canBranch()).toBe(false);
 		}
+	});
+
+	it("still offers to branch an answer when the chat's topics are saved after it, not when the chat goes on", async () => {
+		await withManager(async manager => {
+			const ctx = makeCtx(fakeSession(answering()));
+			ctx.sessionManager = manager;
+			const controller = track(new BtwController(ctx));
+			const prompt = manager.appendMessage({ role: "user", content: "Main task", timestamp: Date.now() });
+			await controller.start("Side question");
+			await drain();
+
+			manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [{ start: prompt, name: "Main" }], through: prompt });
+			expect(controller.canBranch()).toBe(true);
+			manager.appendMessage({ role: "user", content: "More work", timestamp: Date.now() });
+			expect(controller.canBranch()).toBe(false);
+			await controller.dispose();
+		});
 	});
 
 	it("keeps closed answers across resume without changing the main journal or model context", async () => {

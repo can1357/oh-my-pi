@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Long chats are now grouped into named topics in the background with the `tiny` model role, saved in the session, for terminals that mark topics on the scroll bar. Turn it off together with automatic titles using `--no-title`.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

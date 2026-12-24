@@ -137,7 +137,7 @@ export interface CustomMessageEntry extends EntryBase {
 	display: boolean;
 }
 
-/** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
+/** Bookkeeping in raw subagent transcripts. Of the session's own, collab hosts send only the chat's `topics`. */
 export interface CustomEntry extends EntryBase {
 	type: "custom";
 	customType: string;

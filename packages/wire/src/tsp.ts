@@ -259,6 +259,12 @@ export interface TspCommonProps {
 	 * block before it: it folds into that block's work run without counting as a step.
 	 */
 	chatPart?: TspChatPart;
+	/**
+	 * On a `prompt` block of `main`, for a terminal whose `hello` lists `topics`: the name of the chat topic
+	 * the prompt belongs to. Neighbouring prompts with the same name are one topic; a later run with a name
+	 * used before returns to that subject. Absent on a prompt that is in no topic (yet).
+	 */
+	topic?: string;
 }
 
 /** A {@link TspCommonProps.mark}. */

@@ -17,7 +17,7 @@
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { For, type JSXNode, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
+import { computed, For, type JSXNode, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import type { RichTextAtom, RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import {
@@ -70,6 +70,8 @@ export interface UserMessageModel {
 	readonly magicKeywords?: Reactive<readonly GlowingKeyword[]>;
 	/** When the message was sent (ms). */
 	readonly timestamp?: number;
+	/** Name of the chat topic the prompt belongs to, for a host that marks topics. */
+	readonly topic?: Reactive<string | undefined>;
 	/** The terminal's clock (`hour12`); the locale default when undefined. */
 	readonly hour12?: Reactive<boolean | undefined>;
 	/** The agent's emoji reaction to this prompt. */
@@ -266,10 +268,13 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 		if (reaction !== undefined) out.push({ text: reaction, steered: false });
 		return out;
 	};
+	// Compared by value: a new grouping describes again only the prompts whose topic changed.
+	const topic = computed(() => (synthetic ? undefined : read(model.topic)));
 	return (
 		<card
 			role={synthetic ? "omp.user.synthetic" : "omp.user"}
 			tone={synthetic ? "muted" : "user"}
+			topic={topic}
 			actions={() =>
 				actions() && model.timestamp !== undefined
 					? {

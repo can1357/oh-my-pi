@@ -2,8 +2,9 @@
  * Contract: a joined guest's replicated model context matches the host's —
  * after a compaction (#9781), across entries guests never receive (tool start
  * records, /clear boundaries, parent cycles), and on a branch a tree move
- * created. A real host SessionManager broadcasts through CollabHost; a real
- * CollabGuestLink backed by a real AgentSession applies it.
+ * created. The guest's prompts carry the topics the host saved. A real host
+ * SessionManager broadcasts through CollabHost; a real CollabGuestLink backed
+ * by a real AgentSession applies it.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as os from "node:os";
@@ -17,6 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionTopics, TOPICS_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-topics";
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { defer, guestContext, hostContext, runDeferred, startHost, until } from "../helpers/tcodingagen21";
@@ -156,6 +158,77 @@ describe("collab host compaction → guest sync (#9781)", () => {
 		// A live message after compaction builds on the compacted base, not the stale history.
 		const afterId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 0 });
 		expect(await expectHostContext(session, hostManager, afterId)).toEqual(["compactionSummary", "user", "user"]);
+	});
+});
+
+describe("collab host → guest: chat topics", () => {
+	/** Appends eight prompts, the first at time `from`, and saves the host's topics of them as `reply` divides them. */
+	async function groupEight(manager: SessionManager, from: number, reply: string): Promise<void> {
+		for (let i = from; i < from + 8; i++) {
+			manager.appendMessage({ role: "user", content: `prompt ${i}`, timestamp: i });
+		}
+		const topics = new SessionTopics({
+			sessionManager: () => manager,
+			generate: async () => reply,
+			redact: text => text,
+		});
+		topics.setWanted(true);
+		await topics.update();
+		topics.dispose();
+	}
+
+	const named = (from: number, ...names: string[]) => new Map(names.map((name, i) => [from + i, name]));
+	const run = (count: number, name: string): string[] => Array(count).fill(name);
+
+	it("names a guest's prompts as the host does, when the host saves topics and when a guest joins later", async () => {
+		const manager = SessionManager.inMemory();
+		const live = await joinedGuest(manager);
+		const changed = Promise.withResolvers<void>();
+		live.topics.subscribe(changed.resolve);
+		await groupEight(manager, 1, "1-5 Login page\n6-8 Slow uploads");
+		await until(() => live.topics.names().size > 0, "the guest never received the host's topics");
+		await changed.promise;
+		const expected = named(1, ...run(5, "Login page"), ...run(3, "Slow uploads"));
+		expect(live.topics.names()).toEqual(expected);
+
+		const later = await joinedGuest(manager);
+		expect(later.topics.names()).toEqual(expected);
+	});
+
+	it("sends a guest no other custom entry, not even an extension's own state under the same name", async () => {
+		const { manager, ids } = seeded("seed");
+		const topic = { start: ids[0], name: "Seed" };
+		const kept = [
+			manager.appendCustomEntry("my-extension", { token: "private" }),
+			manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { token: "private" }),
+			manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [topic], through: ids[0], token: "private" }),
+			manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [{ ...topic, token: "private" }], through: ids[0] }),
+		];
+		const sent = manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { topics: [topic], through: ids[0] });
+		const session = await joinedGuest(manager);
+		await until(() => session.sessionManager.getEntry(sent) !== undefined, "guest never received the topics");
+		kept.push(manager.appendCustomEntry(TOPICS_CUSTOM_TYPE, { token: "private" }));
+		const lastId = manager.appendMessage({ role: "user", content: "after", timestamp: 9 });
+		await until(() => session.sessionManager.getEntry(lastId) !== undefined, "guest never received the last entry");
+
+		expect(kept.filter(id => session.sessionManager.getEntry(id) !== undefined)).toEqual([]);
+	});
+
+	it("names the prompts after the host's /clear, where the guest's branch begins", async () => {
+		const manager = SessionManager.inMemory();
+		const live = await joinedGuest(manager);
+		await groupEight(manager, 1, "1-8 Login page");
+		manager.appendResetBoundary();
+		// One topic across the boundary, then a topic that starts after it.
+		await groupEight(manager, 9, "1-16 Login page");
+		await groupEight(manager, 17, "1-18 Login page\n19-24 Slow uploads");
+		const lastId = manager.appendMessage({ role: "user", content: "after", timestamp: 25 });
+		await until(() => live.sessionManager.getEntry(lastId) !== undefined, "guest never received the last entry");
+
+		const expected = named(9, ...run(10, "Login page"), ...run(6, "Slow uploads"));
+		expect(live.topics.names()).toEqual(expected);
+		const later = await joinedGuest(manager);
+		expect(later.topics.names()).toEqual(expected);
 	});
 });
 

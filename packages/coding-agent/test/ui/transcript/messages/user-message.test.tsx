@@ -235,3 +235,21 @@ test("UserMessage expands temporary unwrapped pastes inline while keeping wrappe
 		surface.dispose();
 	}
 });
+
+test("UserMessage names the topic of a prompt once it has one, and never of agent-attributed input", () => {
+	const topic = signal<string | undefined>(undefined);
+	const surface = createSurface(() => ({
+		main: [
+			<UserMessage model={{ richText: ["a prompt"], topic }} />,
+			<UserMessage model={{ richText: ["a nudge"], synthetic: true, topic }} />,
+		],
+	}));
+	try {
+		const sent = () => surface.main().map(node => (node.props() as { topic?: string }).topic);
+		expect(sent()).toEqual([undefined, undefined]);
+		topic.set("Login page");
+		expect(sent()).toEqual(["Login page", undefined]);
+	} finally {
+		surface.dispose();
+	}
+});
