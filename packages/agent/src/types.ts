@@ -1285,7 +1285,9 @@ export interface AgentTool<
 	 * carries), and nothing about the payload's other files. Pre-execution
 	 * TTSR gates judge each one under that file alone. `partial` marks a file
 	 * the call also writes text to that its arguments do not hold (the rest of a
-	 * moved file, say), so no prefilter can rule it out. Returns `undefined` (or
+	 * moved file, say), so no prefilter can rule it out. `paths` are the names a
+	 * gate matches the section by instead of `path`; it does not follow a link
+	 * among them, since the call may move the link itself. Returns `undefined` (or
 	 * empty) when the whole payload is about one file and holds all it writes.
 	 */
 	matcherSections?: (

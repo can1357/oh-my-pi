@@ -16,6 +16,7 @@
 - TTSR rules now match the full text of files the edit tool creates, including `*** Add File:` in `apply_patch` mode ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - TTSR rules now match the text a `write` puts in the file, without the `[path#TAG]` headers and `N:` prefixes hashline mode strips from it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - User-level TTSR gate rules accept `command:`, a check run in your shell before each matching tool call; a nonzero exit refuses the call ([#20216](https://github.com/can1357/oh-my-pi/pull/20216) by [@Xytronix](https://github.com/Xytronix)).
+- `security_scan` now resolves a relative `output_root` in the session's working directory and expands `~` in it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.14] - 2026-12-24
 

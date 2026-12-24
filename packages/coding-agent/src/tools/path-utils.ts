@@ -442,7 +442,7 @@ async function tryRealpath(target: string): Promise<string | null> {
 export interface PathSpellings {
 	/** With the links of its directory followed, and a link it names itself not. */
 	entries: readonly string[];
-	/** {@link entries}, and where the path leads with every link followed. */
+	/** Where the path leads with every link followed, also to a file that does not exist yet, then {@link entries}. */
 	paths: readonly string[];
 	/** Where the path leads cannot be told: a link loop, or a directory that may not be searched. */
 	unresolved: boolean;
@@ -456,12 +456,21 @@ export interface PathSpellings {
 export function spellingsOf(file: string, cache: Map<string, PathSpellings>): PathSpellings {
 	const known = cache.get(file);
 	if (known) return known;
+	const normalized = path.normalize(file);
+	// A lookup of `link/` follows the link instead of finding it.
+	const slashed = normalized.endsWith(path.sep) && normalized !== path.parse(normalized).root;
+	const plain = slashed ? normalized.slice(0, -1) : normalized;
+	if (plain !== file) {
+		const spellings = parentSpellings(file, spellingsOf(plain, cache), cache);
+		cache.set(file, spellings);
+		return spellings;
+	}
 	const parent = path.dirname(file);
 	const above = parent === file ? undefined : spellingsOf(parent, cache);
-	let real: string | undefined;
+	let followed: readonly string[] = [];
 	let unresolved = above?.unresolved ?? false;
 	try {
-		real = realPath(file);
+		followed = [realPath(file)];
 	} catch (error) {
 		// A name too long or with a NUL byte names no file, like a missing one.
 		const missing =
@@ -470,14 +479,41 @@ export function spellingsOf(file: string, cache: Map<string, PathSpellings>): Pa
 			hasFsCode(error, "ENAMETOOLONG") ||
 			hasFsCode(error, "ERR_INVALID_ARG_VALUE");
 		unresolved ||= !missing;
+		// A write through a link to a missing file creates that file.
+		if (missing && typeof linkTextSync(file) === "string") {
+			const destination = writeDestinationSync(file);
+			const target = destination === undefined ? undefined : spellingsOf(destination, cache);
+			followed = target?.paths ?? [];
+			unresolved ||= target?.unresolved ?? true;
+		}
 	}
-	const name = real === undefined ? path.basename(file) : nameOnDisk(file, real);
-	const entries = new Set([file, ...(above?.paths ?? []).map(directory => path.join(directory, name))]);
-	const paths = new Set(entries);
-	if (real !== undefined) paths.add(real);
-	const spellings = { entries: Array.from(entries), paths: Array.from(paths), unresolved };
+	const name = followed.length === 0 ? path.basename(file) : nameOnDisk(file, followed[0]);
+	const linked = (above?.paths ?? []).map(directory => path.join(directory, name));
+	const spellings = {
+		entries: Array.from(new Set([file, ...linked])),
+		paths: Array.from(new Set([...followed, ...linked, file])),
+		unresolved,
+	};
 	cache.set(file, spellings);
 	return spellings;
+}
+
+/**
+ * The {@link spellingsOf} a `file` that is not normalized, `plain` being those of the normalized one: tools that open it
+ * as it is reach another file when a `..` in it comes after a link, since it then leaves the link's destination. Windows
+ * resolves each `..` before it follows links.
+ */
+function parentSpellings(file: string, plain: PathSpellings, cache: Map<string, PathSpellings>): PathSpellings {
+	if (process.platform === "win32" || !file.split("/").includes("..")) return plain;
+	const name = path.basename(file);
+	const directory = writeDestinationSync(name === ".." ? file : path.dirname(file));
+	if (directory === undefined) return { ...plain, unresolved: true };
+	const opened = spellingsOf(name === ".." ? directory : path.join(directory, name), cache);
+	return {
+		entries: Array.from(new Set([...plain.entries, ...opened.entries])),
+		paths: Array.from(new Set([...opened.paths, ...plain.paths])),
+		unresolved: plain.unresolved || opened.unresolved,
+	};
 }
 
 /** `file` with every link followed; on Windows only the native call also settles the letter case. */
@@ -509,12 +545,48 @@ function nameOnDisk(file: string, real: string): string {
 /** As many links as Linux follows in one lookup. */
 const MAX_LINKS = 40;
 
+/** What a link holds; `undefined` for an entry that is no link or does not exist, `null` when that cannot be told. */
+type LinkText = string | undefined | null;
+
+async function linkText(entry: string): Promise<LinkText> {
+	try {
+		if (!(await fs.promises.lstat(entry)).isSymbolicLink()) return undefined;
+		return await fs.promises.readlink(entry);
+	} catch (error) {
+		return isEnoent(error) ? undefined : null;
+	}
+}
+
+function linkTextSync(entry: string): LinkText {
+	try {
+		return fs.lstatSync(entry).isSymbolicLink() ? fs.readlinkSync(entry) : undefined;
+	} catch (error) {
+		return isEnoent(error) ? undefined : null;
+	}
+}
+
 /**
  * Where a write to the absolute `filePath` lands: symlinks followed as the kernel follows them (a `..` after a link
  * leaves the link's destination), also ones whose destination does not exist yet. `undefined` when it cannot be told
  * (a link loop, an unreadable entry).
  */
 export async function writeDestination(filePath: string): Promise<string | undefined> {
+	const walk = followLinks(filePath);
+	let step = walk.next();
+	while (!step.done) step = walk.next(await linkText(step.value));
+	return step.value;
+}
+
+/** {@link writeDestination} for callers that cannot await. */
+function writeDestinationSync(filePath: string): string | undefined {
+	const walk = followLinks(filePath);
+	let step = walk.next();
+	while (!step.done) step = walk.next(linkTextSync(step.value));
+	return step.value;
+}
+
+/** The walk of {@link writeDestination}: yields each entry on the way and is sent its {@link LinkText}. */
+function* followLinks(filePath: string): Generator<string, string | undefined, LinkText> {
 	const separator = process.platform === "win32" ? /[\\/]/ : "/";
 	let { root: reached } = path.parse(filePath);
 	const ahead = filePath.slice(reached.length).split(separator).reverse();
@@ -526,15 +598,9 @@ export async function writeDestination(filePath: string): Promise<string | undef
 			continue;
 		}
 		const entry = path.join(reached, name);
-		let link: string;
-		try {
-			if (!(await fs.promises.lstat(entry)).isSymbolicLink()) {
-				reached = entry;
-				continue;
-			}
-			link = await fs.promises.readlink(entry);
-		} catch (error) {
-			if (!isEnoent(error)) return undefined;
+		const link = yield entry;
+		if (link === null) return undefined;
+		if (link === undefined) {
 			reached = entry;
 			continue;
 		}
@@ -1481,7 +1547,7 @@ async function findUniqueWorkspaceSuffixWithGlob(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	globImpl: typeof glob,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	const normalized = rawPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 	if (!normalized) return null;
 
@@ -1501,7 +1567,7 @@ async function findUniqueWorkspaceSuffixWithGlob(
 		matches = result.matches.map(match => match.path);
 	} catch {
 		if (signal?.aborted) throw new ToolAbortError();
-		return null;
+		return undefined;
 	}
 
 	if (matches.length !== 1) return null;
@@ -1513,13 +1579,13 @@ async function findUniqueWorkspaceSuffixWithGlob(
 
 /**
  * Find a unique workspace entry whose trailing path matches a missing authored path.
- * Returns `null` for no match, ambiguity, timeout, or scan failure.
+ * Returns `null` for no match or ambiguity, `undefined` when the search timed out or failed.
  */
 export async function findUniqueWorkspaceSuffix(
 	rawPath: string,
 	cwd: string,
 	signal?: AbortSignal,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	return findUniqueWorkspaceSuffixWithGlob(rawPath, cwd, signal, glob);
 }
 
@@ -1529,7 +1595,7 @@ export async function findUniqueWorkspaceSuffixWithGlobForTest(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	globImpl: typeof glob,
-): Promise<{ absolutePath: string; displayPath: string } | null> {
+): Promise<{ absolutePath: string; displayPath: string } | null | undefined> {
 	return findUniqueWorkspaceSuffixWithGlob(rawPath, cwd, signal, globImpl);
 }
 

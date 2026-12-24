@@ -4640,7 +4640,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (!adapted) continue;
 				const files = tool.name === ttsTool.name ? ttsFiles : imageGenFiles;
 				const native = Object.assign(adapted, {
-					openedPaths: (args: unknown) => openedPaths(files(args), toolSession),
+					openedPaths: (args: unknown) => openedPaths(files(args, toolSession.cwd), toolSession),
 					waitsFor: () => undefined,
 				});
 				const entry = new ExtensionToolWrapper(

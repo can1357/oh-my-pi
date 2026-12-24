@@ -33,6 +33,7 @@ import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
+import type { NameLookup } from "../export/ttsr-scope";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
 import {
@@ -103,13 +104,15 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
-import { openedPaths, splitTopLevelSemicolons } from "./opened-paths";
+import { missingNames, openedPaths, splitTopLevelSemicolons } from "./opened-paths";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
+	findUniqueWorkspaceSuffix,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
 	resolveReadPath,
+	resolveReadPathSync,
 	specialFileKind,
 	splitDelimitedPathEntry,
 	splitMixedUrlPathList,
@@ -1592,6 +1595,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	openedPaths(args: unknown): readonly string[] | undefined {
 		const readPath = args && typeof args === "object" && "path" in args ? args.path : undefined;
 		return typeof readPath === "string" ? openedPaths([readPath], this.session) : undefined;
+	}
+	/** The files a read of a missing path is recovered to, for rules on them: found by a search of the workspace. */
+	readonly nameLookups = (args: unknown, signal: AbortSignal): NameLookup[] => {
+		const readPath = args && typeof args === "object" && "path" in args ? args.path : undefined;
+		if (typeof readPath !== "string") return [];
+		return missingNames([readPath], this.session).map(name => {
+			let found: Promise<string[] | undefined> | undefined;
+			return { prefix: "", load: () => (found ??= this.#recoveredNames(name, signal)) };
+		});
+	};
+	async #recoveredNames(name: string, signal: AbortSignal): Promise<string[] | undefined> {
+		const missing = resolveReadPathSync(name, this.session.cwd);
+		const match = isRemoteMountPath(missing) ? null : await findUniqueWorkspaceSuffix(name, this.session.cwd, signal);
+		// The read searches again, and may find what this search had no time for.
+		if (match === undefined) return undefined;
+		const file = match?.absolutePath ?? (await this.#approvedPlanAlias(missing, signal));
+		return file === undefined ? [] : [file];
 	}
 	/**
 	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
