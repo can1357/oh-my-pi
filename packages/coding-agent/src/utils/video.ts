@@ -17,7 +17,7 @@ import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { $which } from "@oh-my-pi/pi-utils/which";
 
-export const DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES = 20 * 1024 * 1024;
+const DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES = 20 * 1024 * 1024;
 
 export const DIRECT_NATIVE_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
 
@@ -87,16 +87,11 @@ const FRAME_SELECTOR_RE = /^(?:f|frame)?(\d+)$/i;
 const COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
 const UNIT_TIMESTAMP_RE = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i;
 const BARE_SECONDS_RE = /^\d+\.\d+$/;
-const NON_NEGATIVE_NUMBER_RE = /^\d+(?:\.\d+)?$/;
+const WHOLE_SECONDS_RE = /^\d+$/;
 
-/** Parse a timestamp or bare second count into seconds, or null if invalid. */
-export function parseMediaTimestampOrSeconds(value: string): number | null {
-	const trimmed = value.trim();
-	if (NON_NEGATIVE_NUMBER_RE.test(trimmed)) {
-		const parsed = Number.parseFloat(trimmed);
-		return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-	}
-	return parseVideoTimestamp(trimmed);
+/** Parse one end of a time range: a timestamp, or a bare integer, which here counts seconds. */
+function parseRangeBound(value: string): number | null {
+	return WHOLE_SECONDS_RE.test(value) ? Number.parseInt(value, 10) : parseVideoTimestamp(value);
 }
 
 /** Parse a `:start-end` media time range (seconds, `MM:SS`, `HH:MM:SS`, or unit durations). */
@@ -105,10 +100,8 @@ export function parseMediaTimeRange(sel: string | undefined): { startSec: number
 	const trimmed = sel.trim();
 	const dashIndex = trimmed.indexOf("-");
 	if (dashIndex <= 0 || dashIndex >= trimmed.length - 1) return null;
-	const left = trimmed.slice(0, dashIndex).trim();
-	const right = trimmed.slice(dashIndex + 1).trim();
-	const startSec = parseMediaTimestampOrSeconds(left);
-	const endSec = parseMediaTimestampOrSeconds(right);
+	const startSec = parseRangeBound(trimmed.slice(0, dashIndex).trim());
+	const endSec = parseRangeBound(trimmed.slice(dashIndex + 1).trim());
 	if (startSec === null || endSec === null || endSec <= startSec) return null;
 	return { startSec, endSec, raw: trimmed };
 }
@@ -125,9 +118,7 @@ export function parseVideoSelector(sel: string | undefined): VideoSelector | nul
 		return { kind: "grid" };
 	}
 	const range = parseMediaTimeRange(trimmed);
-	if (range) {
-		return { kind: "range", startSec: range.startSec, endSec: range.endSec, raw: range.raw };
-	}
+	if (range) return { kind: "range", ...range };
 	const frameMatch = FRAME_SELECTOR_RE.exec(trimmed);
 	// A bare integer is always a frame index — timestamps need a unit, a colon,
 	// or a fraction, so `:412` means frame 412 while `:42s` seeks to 42 seconds.
@@ -194,7 +185,7 @@ export interface VideoMetadata {
 export class VideoError extends Error {}
 
 /**
- * Raised when audio or video still exceeds the inline/upload size ceiling after remuxing or transcoding.
+ * Raised when a video still exceeds the size ceiling after re-encoding.
  * Not a {@link VideoError}: callers tell a size refusal (pick a shorter range) from a failed operation.
  */
 export class MediaSizeLimitError extends Error {}
@@ -336,17 +327,14 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 	);
 	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
 	const duration = parsed.format?.duration === undefined ? undefined : Number.parseFloat(parsed.format.duration);
-	const parsedSampleRate = audio?.sample_rate ? Number.parseInt(audio.sample_rate, 10) : undefined;
+	const sampleRate = Number.parseInt(audio?.sample_rate ?? "", 10);
 	return {
 		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
 		videoCodec: video?.codec_name,
 		audioCodec: audio?.codec_name,
 		hasAudio: audio !== undefined,
-		audioSampleRate:
-			parsedSampleRate !== undefined && Number.isFinite(parsedSampleRate) && parsedSampleRate > 0
-				? parsedSampleRate
-				: undefined,
-		audioChannels: typeof audio?.channels === "number" && audio.channels > 0 ? audio.channels : undefined,
+		audioSampleRate: sampleRate > 0 ? sampleRate : undefined,
+		audioChannels: audio?.channels || undefined,
 		width: video?.width,
 		height: video?.height,
 		fps: parseFrameRate(video?.avg_frame_rate) ?? parseFrameRate(video?.r_frame_rate),
@@ -538,12 +526,7 @@ export interface Mp4VideoPayload {
  * `-fs` stops the encoder at the byte cap but still finalizes the file, so the truncated output's
  * duration is how much of the range fits. Naming it spares the model a guess-and-retry loop.
  */
-async function fittingRangeHint(
-	truncatedPath: string,
-	range: { startSec: number; endSec: number } | undefined,
-	signal?: AbortSignal,
-): Promise<string> {
-	if (!range) return "";
+async function fittingRangeHint(truncatedPath: string, startSec: number, signal?: AbortSignal): Promise<string> {
 	let fitted: number | undefined;
 	try {
 		fitted = (await probeVideo(truncatedPath, signal)).durationSec;
@@ -555,7 +538,7 @@ async function fittingRangeHint(
 	// 90% margin: re-encoding a different span of the same length varies in size.
 	const span = Math.floor(fitted * 0.9);
 	if (span < 1) return "";
-	return ` About ${span}s fits, e.g. :${formatClock(range.startSec)}-${formatClock(range.startSec + span)}.`;
+	return ` About ${span}s fits, e.g. :${formatClock(startSec)}-${formatClock(startSec + span)}.`;
 }
 
 function formatClock(totalSec: number): string {
@@ -567,44 +550,28 @@ function formatClock(totalSec: number): string {
 }
 
 /**
- * Copy or re-encode a whole video or clip range into an MP4 payload bounded by `maxBytes`.
+ * Copy or re-encode a whole video, or `range` of it, into an MP4 payload bounded by `maxBytes`.
  * Throws {@link MediaSizeLimitError} when even the re-encode does not fit.
  */
 async function copyOrReencodeVideoToMp4(
 	absolutePath: string,
 	maxBytes: number,
-	options: { range?: { startSec: number; endSec: number }; overBudgetLabel: string; emptyLabel: string },
-	signal?: AbortSignal,
+	range: { startSec: number; endSec: number } | undefined,
+	signal: AbortSignal | undefined,
 ): Promise<Mp4VideoPayload> {
-	const rangeArgs = options.range
-		? [
-				"-ss",
-				String(options.range.startSec),
-				"-t",
-				String(Math.max(0.05, options.range.endSec - options.range.startSec)),
-			]
-		: [];
-	const tmp = await TempDir.create(options.range ? "omp-video-slice-" : "omp-video-remux-");
+	const input = [
+		...(range ? ["-ss", String(range.startSec), "-t", String(Math.max(0.05, range.endSec - range.startSec))] : []),
+		"-i",
+		absolutePath,
+		"-sn",
+		"-dn",
+	];
+	const output = ["-fs", String(maxBytes + 1), "-movflags", "+faststart"];
+	const tmp = await TempDir.create(range ? "omp-video-slice-" : "omp-video-remux-");
 	try {
 		const copyOut = tmp.join("video-copy.mp4");
 		try {
-			await runFfmpeg(
-				[
-					...rangeArgs,
-					"-i",
-					absolutePath,
-					"-sn",
-					"-dn",
-					"-c",
-					"copy",
-					"-fs",
-					String(maxBytes + 1),
-					"-movflags",
-					"+faststart",
-					copyOut,
-				],
-				signal,
-			);
+			await runFfmpeg([...input, "-c", "copy", ...output, copyOut], signal);
 			const copyFile = Bun.file(copyOut);
 			const copySize = copyFile.size;
 			if (copySize > 0 && copySize <= maxBytes) {
@@ -616,11 +583,7 @@ async function copyOrReencodeVideoToMp4(
 		const reencodeOut = tmp.join("video-reencode.mp4");
 		await runFfmpeg(
 			[
-				...rangeArgs,
-				"-i",
-				absolutePath,
-				"-sn",
-				"-dn",
+				...input,
 				"-vf",
 				"scale='min(1280,iw)':-2",
 				"-c:v",
@@ -631,20 +594,20 @@ async function copyOrReencodeVideoToMp4(
 				"28",
 				"-c:a",
 				"aac",
-				"-fs",
-				String(maxBytes + 1),
-				"-movflags",
-				"+faststart",
+				...output,
 				reencodeOut,
 			],
 			signal,
 		);
 		const outFile = Bun.file(reencodeOut);
 		const outSize = outFile.size;
-		if (outSize === 0) throw new VideoError(options.emptyLabel);
+		if (outSize === 0) {
+			throw new VideoError(range ? "Could not slice video range." : "Could not remux video to MP4.");
+		}
 		if (outSize > maxBytes) {
+			const hint = range ? await fittingRangeHint(reencodeOut, range.startSec, signal) : "";
 			throw new MediaSizeLimitError(
-				`${options.overBudgetLabel} (${formatByteSize(outSize)}) exceeds ${formatByteSize(maxBytes)} limit; select a shorter :start-end range.${await fittingRangeHint(reencodeOut, options.range, signal)}`,
+				`${range ? "Sliced" : "Remuxed"} video (${formatByteSize(outSize)}) exceeds ${formatByteSize(maxBytes)} limit; select a shorter :start-end range.${hint}`,
 			);
 		}
 		return { buffer: Buffer.from(await outFile.arrayBuffer()), mimeType: "video/mp4", reencoded: true };
@@ -659,12 +622,7 @@ export async function remuxVideoToMp4Buffer(
 	maxBytes: number,
 	signal?: AbortSignal,
 ): Promise<Mp4VideoPayload> {
-	return await copyOrReencodeVideoToMp4(
-		absolutePath,
-		maxBytes,
-		{ overBudgetLabel: "Remuxed video", emptyLabel: "Could not remux video to MP4." },
-		signal,
-	);
+	return await copyOrReencodeVideoToMp4(absolutePath, maxBytes, undefined, signal);
 }
 
 /** Extract a `[startSec, endSec]` clip bounded to `maxBytes`, re-encoding if stream-copy exceeds the budget. */
@@ -675,17 +633,9 @@ export async function sliceVideoBuffer(
 	maxBytes: number,
 	signal?: AbortSignal,
 ): Promise<Mp4VideoPayload> {
-	return await copyOrReencodeVideoToMp4(
-		absolutePath,
-		maxBytes,
-		{
-			range: { startSec, endSec },
-			overBudgetLabel: "Sliced video",
-			emptyLabel: "Could not slice video range.",
-		},
-		signal,
-	);
+	return await copyOrReencodeVideoToMp4(absolutePath, maxBytes, { startSec, endSec }, signal);
 }
+
 /** ffmpeg `-q:v` JPEG qualities for HEIF stills: near-lossless, then a pass under half that size. */
 const STILL_IMAGE_JPEG_QUALITIES = [3, 12] as const;
 

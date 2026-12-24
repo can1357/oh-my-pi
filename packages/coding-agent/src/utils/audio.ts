@@ -60,17 +60,6 @@ export class AudioError extends Error {}
 /** A recording that does not fit the receiving API's limit even after transcoding. */
 export class AudioSizeLimitError extends AudioError {}
 
-export interface AudioSelector {
-	readonly startSec: number;
-	readonly endSec: number;
-	readonly raw: string;
-}
-
-/** Parse an `:start-end` audio range selector, or return `null` when malformed. */
-export function parseAudioSelector(rawSelector: string | undefined): AudioSelector | null {
-	return parseMediaTimeRange(rawSelector);
-}
-
 const AUDIO_PATH_SELECTOR_RE = /^(.*\.[a-z0-9]+):(.+)$/is;
 
 /** Split `<audio-path>:<start>-<end>` when the base is a recognized audio path and the suffix parses as a time range. */
@@ -79,36 +68,34 @@ export function splitAudioReadTarget(rawPath: string): { path: string; sel: stri
 	if (!match) return null;
 	const base = match[1]!;
 	const sel = match[2]!;
-	if (!isAudioPath(base) || parseAudioSelector(sel) === null) return null;
+	if (!isAudioPath(base) || parseMediaTimeRange(sel) === null) return null;
 	return { path: base, sel };
 }
 
-/** Infer audio MIME type from path extension first, falling back to probed container/codec metadata. */
-export function detectAudioMimeFromMetadata(filePath: string, meta?: AudioMetadata): string | undefined {
-	const ext = path.extname(filePath).toLowerCase();
-	// `.webm` belongs to video paths in audio-preview, so check codec/format below for audio-only WebM/MP4 containers.
-	if (ext !== ".webm") {
-		const byExt = audioMimeForPath(filePath);
-		if (byExt) return byExt;
+/**
+ * Audio MIME type by extension or, for an audio-only container under a video extension (`.mp4`, `.mkv`), of the
+ * format its track can be stream-copied to.
+ */
+export function detectAudioMimeFromMetadata(filePath: string, meta: AudioMetadata): string | undefined {
+	const byExtension = audioMimeForPath(filePath);
+	if (byExtension) return byExtension;
+	const codec = meta.audioCodec;
+	if (codec?.startsWith("pcm_")) return "audio/wav";
+	switch (codec) {
+		case "mp3":
+			return "audio/mpeg";
+		case "flac":
+			return "audio/flac";
+		case "opus":
+			return "audio/opus";
+		case "aac":
+		case "alac":
+			return meta.formatName?.split(",").includes("mp4") ? "audio/mp4" : undefined;
+		default:
+			return undefined;
 	}
-	const codec = meta?.audioCodec?.toLowerCase();
-	const formats = (meta?.formatName ?? "")
-		.split(",")
-		.map(part => part.trim().toLowerCase())
-		.filter(Boolean);
-	if (ext === ".webm" || (formats.includes("webm") && !formats.includes("matroska"))) return "audio/webm";
-	if (formats.includes("mp3") || codec === "mp3") return "audio/mpeg";
-	if (formats.includes("flac") || codec === "flac") return "audio/flac";
-	if (formats.includes("wav") || codec?.startsWith("pcm_")) return "audio/wav";
-	if (formats.includes("ogg")) return codec === "opus" ? "audio/opus" : "audio/ogg";
-	if (formats.includes("opus") || codec === "opus") return "audio/opus";
-	if (formats.includes("aac") || formats.includes("adts")) return "audio/aac";
-	if (formats.includes("aiff")) return "audio/aiff";
-	if (formats.some(fmt => fmt === "mp4" || fmt === "m4a" || fmt === "mov") && (codec === "aac" || codec === "alac")) {
-		return "audio/mp4";
-	}
-	return audioMimeForPath(filePath);
 }
+
 interface FfprobeAudioStream {
 	codec_type?: string;
 	codec_name?: string;
@@ -455,24 +442,22 @@ export async function extractAudioWaveform(
 /** ffmpeg output a recording is transcoded to when the receiving API rejects its format or it exceeds the budget. */
 interface AudioEncoding {
 	readonly mimeType: string;
-	readonly ext: string;
 	readonly args: readonly string[];
 }
 
-/** Compressed targets downmix to mono 96 kbps (speech-first, like the upstream M4A path); WAV is the codec-free fallback. */
+/**
+ * Keyed by file extension. Compressed targets downmix to mono 96 kbps, enough for speech; WAV is the codec-free
+ * fallback.
+ */
 const AUDIO_ENCODINGS = {
-	m4a: {
-		mimeType: "audio/mp4",
-		ext: "m4a",
-		args: ["-ac", "1", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"],
-	},
-	aac: { mimeType: "audio/aac", ext: "aac", args: ["-ac", "1", "-c:a", "aac", "-b:a", "96k"] },
-	mp3: { mimeType: "audio/mpeg", ext: "mp3", args: ["-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k"] },
-	wav: { mimeType: "audio/wav", ext: "wav", args: ["-c:a", "pcm_s16le"] },
+	m4a: { mimeType: "audio/mp4", args: ["-ac", "1", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"] },
+	aac: { mimeType: "audio/aac", args: ["-ac", "1", "-c:a", "aac", "-b:a", "96k"] },
+	mp3: { mimeType: "audio/mpeg", args: ["-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k"] },
+	wav: { mimeType: "audio/wav", args: ["-c:a", "pcm_s16le"] },
 } as const satisfies Record<string, AudioEncoding>;
 
 /** Short format name of an {@link AUDIO_ENCODINGS} target; matches the `openaiAudioFormats` vocabulary. */
-export type AudioEncodingName = keyof typeof AUDIO_ENCODINGS;
+type AudioEncodingName = keyof typeof AUDIO_ENCODINGS;
 
 /** The audio input contract of the API a prepared recording is sent to. */
 export interface AudioInputTarget {
@@ -650,7 +635,7 @@ export async function prepareAudioContent(
 		let lastError: unknown;
 		for (const encodingName of target.encodings) {
 			const encoding = AUDIO_ENCODINGS[encodingName];
-			const outPath = tmp.join(`audio.${encoding.ext}`);
+			const outPath = tmp.join(`audio.${encodingName}`);
 			try {
 				await runFfmpeg([...rangeArgs, "-i", absolutePath, "-vn", ...encoding.args, ...sizeArgs, outPath], signal);
 			} catch (error) {
