@@ -2228,6 +2228,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// so both collect byte-bounded windows instead.
 			let collectedLines: string[];
 			let totalFileLines: number;
+			let scannedToEof = true;
 			let endsTerminated = false;
 			let prefixLines: Map<number, number> | undefined;
 			let stoppedInRange = false;
@@ -2246,6 +2247,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							displayColumns,
 						});
 				totalFileLines = window.totalFileLines;
+				scannedToEof = window.reachedEof;
 				collectedLines = window.lines;
 				prefixLines = window.prefixLines;
 				// The read budget can end a range early (a line too large for it, or one whose cut display overflows it).
@@ -2277,6 +2279,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				continue;
 			}
 			let budgetSpent = false;
+			const nextLine = range.startLine + collectedLines.length;
 			if (oversizedLine) {
 				const lineNumber = oversizedLine.index + 1;
 				notices.push(
@@ -2285,13 +2288,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					)} read budget. Use ${selectorBase}:raw:${lineNumber}-${lineNumber} to read it byte-capped]`,
 				);
 			} else if (stoppedInRange) {
-				const nextLine = range.startLine + collectedLines.length;
 				// A spill read's ranges share the budget, so the continuation carries every later range too.
 				budgetSpent = spillTarget !== undefined;
 				const rest = [rangeBound(range, nextLine)];
 				if (budgetSpent) for (const later of ranges.slice(rangeIndex + 1)) rest.push(rangeBound(later));
 				notices.push(
 					`[Range ${bound} stopped before line ${nextLine} at the ${formatBytes(readBudget)} read budget. Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rest.join(",")} to continue]`,
+				);
+			} else if (
+				(range.endLine === undefined || requestedLength > maxLines) &&
+				collectedLines.length === maxLines &&
+				(!scannedToEof || nextLine <= totalFileLines)
+			) {
+				const total = scannedToEof
+					? `${totalFileLines} lines total`
+					: `${formatBytes(fileSize)} total; not scanned to EOF`;
+				notices.push(
+					`[Range ${bound} stopped before line ${nextLine} at the ${maxLines}-line limit (${total}). Use ${selectorBase}:${rawSelector ? "raw:" : ""}${rangeBound(range, nextLine)} to continue]`,
 				);
 			}
 

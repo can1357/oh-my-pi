@@ -3610,6 +3610,8 @@ export interface GrepResult {
    * their content matches; search one as an explicit path to read it as text.
    */
   binaryMatches?: Array<string>
+  /** Why the pattern is no valid regex, when it was searched as literal text. */
+  literalFallback?: string
 }
 
 /**
