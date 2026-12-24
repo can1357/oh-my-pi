@@ -6,6 +6,12 @@
 
 - `omp update` now updates through mise under the tool name your mise config uses (such as the `oh-my-pi` shorthand) instead of overwriting the binary ([#23624](https://github.com/can1357/oh-my-pi/pull/23624) by [@a-glapinski](https://github.com/a-glapinski)).
 - On POSIX (macOS and Linux), Python eval `wait()` and `await wait()` no longer block the kernel, so other cells on the same kernel can run while a handle wait is in progress; Windows still runs requests one at a time ([#23778](https://github.com/can1357/oh-my-pi/pull/23778) by [@eggpeat](https://github.com/eggpeat)).
+## [19.8.14] - 2026-12-24
+
+### Added
+
+- Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Breaking Changes
