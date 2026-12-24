@@ -12,7 +12,7 @@ import {
 	interactionRefusal,
 	isRetryableInteractionResponse,
 } from "@oh-my-pi/pi-ai/providers/google-interactions";
-import { resolveVertexEndpointHost } from "@oh-my-pi/pi-catalog/hosts";
+import { resolveVertexApiKeyEndpoint } from "@oh-my-pi/pi-ai/providers/google-vertex";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
@@ -33,6 +33,7 @@ import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type StructuredQuery } from "../query";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
+import { geminiModelAvailable, vertexApiKey } from "./gemini-availability";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const MAX_RETRIES = 3;
@@ -41,10 +42,12 @@ const RATE_LIMIT_BUDGET_MS = 5 * 60 * 1000;
 
 interface GeminiDeveloperEndpoint {
 	url: string;
+	/** Retried once when `url` returns 404. */
+	fallbackUrl?: string;
 	isCloudflareGateway: boolean;
 }
 
-function resolveGeminiDeveloperEndpoint(baseUrl: string): GeminiDeveloperEndpoint {
+function resolveGeminiDeveloperEndpoint(baseUrl: string, model: string): GeminiDeveloperEndpoint {
 	const url = baseUrl.trim().replace(/\/+$/, "");
 	let parsed: URL;
 	try {
@@ -56,22 +59,9 @@ function resolveGeminiDeveloperEndpoint(baseUrl: string): GeminiDeveloperEndpoin
 		throw new SearchProviderError("gemini", "Gemini model base URL must use HTTP or HTTPS", 400);
 	}
 	return {
-		url,
+		url: `${url}/models/${model}:streamGenerateContent?alt=sse`,
 		isCloudflareGateway: parsed.hostname === "gateway.ai.cloudflare.com",
 	};
-}
-
-/** Vertex AI express-mode base URL: the endpoint google-vertex.ts sends a GOOGLE_CLOUD_API_KEY to. */
-const VERTEX_EXPRESS_BASE_URL = `https://${resolveVertexEndpointHost("global")}/v1beta1/publishers/google`;
-
-/**
- * The GOOGLE_CLOUD_API_KEY that stands in for a missing Developer API key on the `google` provider.
- * Vertex keys only work on the Vertex endpoint, so the search sends them there, not to generativelanguage.
- */
-function vertexApiKey(authStorage: AuthStorage, model: Model<Api>): string | undefined {
-	if (model.api !== "google-generative-ai" || model.provider !== "google") return undefined;
-	if (authStorage.keys.source("google") !== undefined) return undefined;
-	return $env.GOOGLE_CLOUD_API_KEY || undefined;
 }
 
 interface GeminiToolParams {
@@ -361,7 +351,7 @@ async function callGeminiDeveloperSearch(
 		requestBody.generationConfig = generationConfig;
 	}
 
-	const response = await fetchWithRetry(() => `${endpoint.url}/models/${model}:streamGenerateContent?alt=sse`, {
+	const requestInit = {
 		method: "POST",
 		headers: {
 			...configuredHeaders,
@@ -375,9 +365,13 @@ async function callGeminiDeveloperSearch(
 		signal: withHardTimeout(signal, timeoutMs),
 		fetch: fetchImpl,
 		maxAttempts: MAX_RETRIES + 1,
-		defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
+		defaultDelayMs: (attempt: number) => BASE_DELAY_MS * 2 ** attempt,
 		maxDelayMs: RATE_LIMIT_BUDGET_MS,
-	});
+	};
+	let response = await fetchWithRetry(endpoint.url, requestInit);
+	if (response.status === 404 && endpoint.fallbackUrl) {
+		response = await fetchWithRetry(endpoint.fallbackUrl, requestInit);
+	}
 
 	if (!response.ok) {
 		const rawErrorText = await response.text();
@@ -607,11 +601,11 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 	let result: GeminiSearchResult;
 
 	if (vertexKey) {
-		const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+		// Headers configured on the model belong to its `google` base URL, not to this Google host.
 		result = await callGeminiDeveloperSearch(
 			vertexKey,
-			{ url: VERTEX_EXPRESS_BASE_URL, isCloudflareGateway: false },
-			configuredHeaders,
+			{ ...resolveVertexApiKeyEndpoint(selectedModel), isCloudflareGateway: false },
+			undefined,
 			selectedModel,
 			searchQuery,
 			params.system_prompt,
@@ -627,7 +621,7 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 			params.timeoutMs,
 		);
 	} else if (params.model.api === "google-generative-ai") {
-		const endpoint = resolveGeminiDeveloperEndpoint(params.model.baseUrl);
+		const endpoint = resolveGeminiDeveloperEndpoint(params.model.baseUrl, selectedModel);
 		const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 		result = await withAuth(
 			keyOrResolver,
@@ -725,14 +719,7 @@ export class GeminiProvider extends SearchProvider {
 	readonly label = "Gemini";
 
 	isAvailable(authStorage: AuthStorage, model?: Model<Api>): boolean {
-		if (model) {
-			if (model.api === "google-generative-ai" || model.api === "google-interactions") {
-				return (
-					authStorage.keys.source(model.provider) !== undefined || vertexApiKey(authStorage, model) !== undefined
-				);
-			}
-			return false;
-		}
+		if (model) return geminiModelAvailable(authStorage, model);
 		return authStorage.keys.source("google") !== undefined || !!$env.GOOGLE_CLOUD_API_KEY;
 	}
 
