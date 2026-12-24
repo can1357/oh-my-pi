@@ -4,6 +4,7 @@
 
 ### Added
 
+- Connect OpenUncensored models with `/login openuncensored` or `OPENUNCENSORED_API_KEY` ([#24105](https://github.com/can1357/oh-my-pi/pull/24105) by [@PierrunoYT](https://github.com/PierrunoYT)).
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
 ## [19.8.13] - 2026-12-24
@@ -15,7 +16,6 @@
 
 ### Added
 
-- Connect OpenUncensored models with `/login openuncensored` or `OPENUNCENSORED_API_KEY` ([#24105](https://github.com/can1357/oh-my-pi/pull/24105) by [@PierrunoYT](https://github.com/PierrunoYT)).
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 - Configure Spotlight separately for file search and subagents. Set `spotlight.experiment.find` to `false` to keep judge-based file ranking in `find` while Spotlight shapes tool output, or use `task.agentSpotlightOverrides` to enable or disable Spotlight by exact subagent name ([#24102](https://github.com/can1357/oh-my-pi/pull/24102) by [@alphastorm](https://github.com/alphastorm), [#23691](https://github.com/can1357/oh-my-pi/issues/23691), [#24103](https://github.com/can1357/oh-my-pi/pull/24103) by [@alphastorm](https://github.com/alphastorm)).
 - When an update changes the default for a setting you explicitly configured, omp prompts once to keep your value or try the new default, and explains the change.

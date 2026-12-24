@@ -1,9 +1,38 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
+import {
+	applyChatCompletionsCompatPolicy,
+	type OpenAICompletionsParams,
+	resolveOpenAICompatPolicy,
+} from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { collapseBuiltVariants } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { openUncensoredModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { listFetch } from "./helpers/ucatalog2";
+import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { discoverById, jsonFetch, listFetch } from "./helpers/ucatalog2";
+
+const BASE_URL = "https://api.openuncensored.com/v1";
+
+/** The wire id and reasoning fields omp sends for `model` at `effort`, or with thinking off. */
+function request(model: Model<"openai-completions">, effort?: Effort): Record<string, unknown> {
+	const params: OpenAICompletionsParams = {
+		model: resolveWireModelId(model, effort),
+		messages: [],
+		stream: true,
+	};
+	applyChatCompletionsCompatPolicy(
+		params,
+		resolveOpenAICompatPolicy(model, {
+			endpoint: "chat-completions",
+			...(effort ? { reasoning: effort } : { disableReasoning: true }),
+		}),
+	);
+	const { messages: _messages, stream: _stream, ...fields } = params;
+	return fields;
+}
 
 /** Rows mirror public `GET https://api.openuncensored.com/v1/models` (2026-12-23). */
 const row = (id: string, input: string[], prompt: string, completion: string) => ({
@@ -47,4 +76,43 @@ test("OpenUncensored discovery maps rates and routes thinking to the `-thinking`
 		compat: { thinkingFormat: "openai", reasoningDisableMode: "omit" },
 	});
 	expect(models.get("glm-5.3-uncensored")?.input).toEqual(["text"]);
+	// The list does not say whether a model without a twin reasons, so it offers no tiers.
+	expect(models.get("glm-5.3-uncensored")?.reasoning).toBe(false);
+
+	const qwen = models.get("qwen3.8-27b-uncensored")!;
+	expect(request(qwen, Effort.High)).toEqual({ model: "qwen3.8-27b-uncensored-thinking", reasoning_effort: "high" });
+	expect(request(qwen)).toEqual({ model: "qwen3.8-27b-uncensored" });
+});
+
+test("OpenUncensored discovery drops unserved models and never estimates cached tokens as free", async () => {
+	const { fetch } = listFetch([
+		row("deepseek-v4.1-flash-1214-uncensored", ["text", "image"], "0.0000005", "0.0000015"),
+		row("mimo-v2.6-flash-abliterated", ["text"], "0.0000005", "0.0000015"),
+		{ ...row("ergo-uncensored", ["text"], "0.0000005", "0.0000015"), available: false },
+	]);
+	const specs = await discoverById(openUncensoredModelManagerOptions({ fetch }));
+	expect([...specs.keys()].sort()).toEqual(["deepseek-v4.1-flash-1214-uncensored", "mimo-v2.6-flash-abliterated"]);
+	expect(specs.get("deepseek-v4.1-flash-1214-uncensored")!.cost.cacheRead).toBeCloseTo(0.015);
+	expect(specs.get("mimo-v2.6-flash-abliterated")!.cost.cacheRead).toBeCloseTo(0.5);
+});
+
+test("OpenUncensored scopes the model cache to the endpoint, never the key", () => {
+	const canonical = resolveModelCacheProviderId("openuncensored");
+	expect(openUncensoredModelManagerOptions({ apiKey: "ou-a" }).cacheProviderId).toBe(canonical);
+	expect(openUncensoredModelManagerOptions({ baseUrl: "https://proxy.example/v1" }).cacheProviderId).not.toBe(
+		canonical,
+	);
+});
+
+test("OpenUncensored login proves the key against /credits, since /models accepts any key", async () => {
+	const login = getProviderDefinition("openuncensored")?.login;
+	if (!login) throw new Error("openuncensored login missing");
+	const callbacks = { onAuth: vi.fn(), onPrompt: async () => " Bearer ou-test " };
+
+	const accepted = jsonFetch({ remaining_usd: 5 });
+	await expect(login({ ...callbacks, fetch: accepted.fetch })).resolves.toBe("ou-test");
+	expect(accepted.calls).toMatchObject([{ url: `${BASE_URL}/credits`, authorization: "Bearer ou-test" }]);
+
+	const rejected = jsonFetch(() => Response.json({ error: { code: "invalid_api_key" } }, { status: 401 }));
+	await expect(login({ ...callbacks, fetch: rejected.fetch })).rejects.toThrow("401");
 });

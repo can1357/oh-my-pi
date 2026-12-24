@@ -14,8 +14,9 @@ provider "openuncensored" {
 	skip-cross-provider-reference-fills #true
 	discovery label="OpenUncensored" allow-unauthenticated=#true
 
-	// The default model, usable before discovery runs. `/v1/models` publishes no
-	// cache-read rate or output cap; the rate is from the docs (2026-12-23).
+	// Usable before discovery runs. `/v1/models` publishes no cache-read rate or
+	// output cap; the rates are the first-party host's from `/v1/models/{id}`
+	// (2026-12-24).
 	seed api="openai-completions" base-url="https://api.openuncensored.com/v1" bundle="fallback" {
 		model "deepseek-v4.1-flash-1214-uncensored" name="DeepSeek V4.1 Flash 1214 Uncensored" {
 			reasoning #false
@@ -29,15 +30,26 @@ provider "openuncensored" {
 			cost input=0.33 output=1.32 cache-read=0.015 cache-write=0
 			limits context=1000000
 		}
+		model "kimi-k3.1-pro-uncensored" name="Kimi K3.1 Pro Uncensored" {
+			reasoning #false
+			input "text"
+			cost input=2.25 output=4.5 cache-read=0.225 cache-write=0
+			limits context=1000000
+		}
+		model "glm-5.4-uncensored" name="GLM 5.4 Uncensored" {
+			reasoning #false
+			input "text"
+			cost input=1.4 output=4.4 cache-read=0.26 cache-write=0
+			limits context=131072
+		}
 	}
 
 	// `/v1/models` carries no reasoning metadata, but a `-thinking` id is the
-	// reasoning route of its bare twin. Declaring it lets the pair collapse into one
-	// model whose thinking toggle picks the wire id. The docs send
+	// reasoning route of its bare twin: discovery marks only those as reasoning, and
+	// the pair collapses into one model whose thinking toggle picks the wire id. The docs send
 	// `reasoning_effort` to these ids without listing its values; DeepSeek V4.1
 	// Flash takes its lineage's ladder.
 	models "*-thinking" {
-		thinking-upgrade-neutral #true
 		thinking-efforts "low" "medium" "high"
 	}
 	class "deepseek" {
