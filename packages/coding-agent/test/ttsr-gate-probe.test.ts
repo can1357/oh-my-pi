@@ -88,6 +88,22 @@ describe("TTSR gate command probes", () => {
 		expect(events).toHaveLength(0);
 	});
 
+	it("[probe-20] feeds the command a bare string argument unmasked, as it will run", async () => {
+		const { coordinator } = probeSetup([probeRule("no-rm", "cat > call.json; exit 1", { condition: ["hunter2"] })]);
+		const { refusal } = await coordinator.gateToolCall({
+			tool: bash,
+			args: "echo hunter2",
+			sanitizeText: text => text.replaceAll("hunter2", "[masked]"),
+			toolCallId: "call-1",
+		});
+		expect(refusal).toContain("no-rm guidance");
+		expect(await Bun.file(path.join(dir, "call.json")).json()).toEqual({
+			tool: "bash",
+			toolCallId: "call-1",
+			arguments: "echo hunter2",
+		});
+	});
+
 	it("[probe-02] refuses a call the command exits nonzero on, quoting the rule", async () => {
 		const { coordinator, events } = probeSetup([probeRule("no-rm", "grep -q /srv/data && exit 3; exit 0")]);
 

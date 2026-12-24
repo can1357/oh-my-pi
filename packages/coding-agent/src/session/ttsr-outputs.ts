@@ -246,10 +246,10 @@ export class TtsrToolInspector {
 	 */
 	gateOutputs(toolCall: ToolCall, tool: TtsrTool, judgmentArgs: unknown = toolCall.arguments): GateOutput[] {
 		const outputs = this.#gateOutputs(toolCall, tool);
-		if (judgmentArgs === toolCall.arguments || !isRecord(judgmentArgs)) {
+		if (judgmentArgs === toolCall.arguments || !(isRecord(judgmentArgs) || typeof judgmentArgs === "string")) {
 			return outputs.map(output => ({ output, judged: output }));
 		}
-		const masked = this.#gateOutputs({ ...toolCall, arguments: judgmentArgs }, tool);
+		const masked = this.#gateOutputs({ ...toolCall, arguments: judgmentArgs as ToolCall["arguments"] }, tool);
 		if (masked.length === outputs.length) {
 			return outputs.map((output, index) => ({ output, judged: masked[index] }));
 		}
@@ -281,7 +281,7 @@ export class TtsrToolInspector {
 		const { output, judged } = gateOutput;
 		const filePaths = output.context.filePaths ?? [];
 		/** By location, the names each changed file has besides `filePaths`, and the paths that tell its language. */
-		const changed = new Map<string, { names: Set<string>; languagePaths: string[] }>();
+		const changed = new Map<string, { names: Set<string>; spellings: string[]; languagePaths: string[] }>();
 		for (const { path: named, file, location, canonical, member } of targets) {
 			if (file === undefined || location === undefined || canonical === undefined) continue;
 			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
@@ -290,7 +290,13 @@ export class TtsrToolInspector {
 				// The content is in the language of the file written, not a link's; a member's or row's own name tells
 				// its language, never the archive or database holding it.
 				const paths = member === undefined ? [canonical, location, named] : [member];
-				entry = { names: new Set(), languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name)) };
+				// A call that removes a link changes that link, not what it leads to.
+				const followed = this.#gate && !spellingsOf(location, this.#gate.spellings).entries.includes(canonical);
+				entry = {
+					names: new Set(),
+					spellings: this.#normalizePathCandidates(location, followed),
+					languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name)),
+				};
 				changed.set(location, entry);
 			}
 			const { names } = entry;
@@ -315,12 +321,15 @@ export class TtsrToolInspector {
 		const renamed = [...changed.values()].filter(({ names }) => names.size > 0);
 		// The files that only have the names the call gives them share the output as it is.
 		const plain = renamed.length === 0 || renamed.length < changed.size ? [gateOutput] : [];
-		const resolved = renamed.map(({ names, languagePaths }) => {
+		const resolved = renamed.map(({ names, spellings, languagePaths }) => {
 			const files = [...names];
 			const shown = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
 			const written = files.flatMap(file => this.#normalizePathCandidates(file));
 			return {
-				output: { ...output, context: { ...output.context, filePaths: [...written, ...filePaths], languagePaths } },
+				output: {
+					...output,
+					context: { ...output.context, filePaths: [...written, ...spellings, ...filePaths], languagePaths },
+				},
 				judged: { ...judged, subject: `${judged.subject} (writes ${shown})` },
 				written: files,
 			};

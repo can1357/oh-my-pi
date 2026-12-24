@@ -37,9 +37,11 @@ import {
 	type SwipeCard,
 	type TextField,
 } from "./html-form/parse";
+import { pictureFiles } from "./html-form/pictures";
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
+import { literalPaths } from "./opened-paths";
 import { ASK_CONSENT_ENTRY, type AskConsent, type AskToolDetails, maskAskConsent } from "./details/ask";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
@@ -488,10 +490,16 @@ async function askFieldByField(
 export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
 	readonly approval = "read" as const;
-	/** Touches no file: later edits run while the user answers. */
+	/** Changes no file: later edits run while the user answers. */
 	touchedFiles(): readonly string[] {
 		return [];
 	}
+	/** The local pictures of the form, which are read when it opens. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const html = recoverAskHtml(args);
+		return html === undefined ? undefined : literalPaths(pictureFiles(parseHtmlForm(html), this.session.cwd));
+	}
+	readonly waitsFor = () => everyCall;
 	readonly label = "Ask";
 	readonly summary = "Ask the user to fill in a form";
 	readonly parameters = askSchema;

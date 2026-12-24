@@ -10,7 +10,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "../tools/earlier-calls";
-import { openedPaths } from "../tools/opened-paths";
+import { openedPaths, payloadPaths } from "../tools/opened-paths";
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -381,18 +381,15 @@ async function probeRustupProxy(command: string, signal: AbortSignal | undefined
 	}
 }
 
-/** The `file:` URIs among the keys and strings of the JSON `payload`; none when it is no JSON, which no server is sent. */
-function fileUris(payload: string): string[] {
-	const uris = new Set<string>();
+/** The files the JSON `payload` can name, by URI or by path; none when it is no JSON, which no server is sent. */
+function payloadFiles(payload: string, cwd: string): string[] {
+	let params: unknown;
 	try {
-		JSON.parse(payload, (key, value) => {
-			for (const text of [key, value]) if (typeof text === "string" && /^file:/i.test(text)) uris.add(text);
-			return value;
-		});
+		params = JSON.parse(payload);
 	} catch {
 		return [];
 	}
-	return [...uris];
+	return payloadPaths(params, [cwd]);
 }
 
 /** The path `rename_file` moves `source` to: a bare name renames in place, so it stays next to the source. */
@@ -432,8 +429,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		if (ends) return openedPaths(ends, this.session, { moved: true });
 		const { action, file, payload } = args as Partial<LspParams>;
 		const names = typeof file === "string" && file !== "*" ? [file] : [];
-		if (action === "request" && typeof payload === "string") names.push(...fileUris(payload));
-		return openedPaths(names, this.session);
+		const opened = openedPaths(names, this.session);
+		if (action !== "request" || typeof payload !== "string") return opened;
+		return [...(opened ?? []), ...payloadFiles(payload, this.session.cwd)];
 	}
 
 	/**

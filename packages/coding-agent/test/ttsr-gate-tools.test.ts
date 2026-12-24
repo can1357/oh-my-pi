@@ -13,6 +13,9 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { dapSessionManager } from "@oh-my-pi/pi-coding-agent/dap";
+import type { DapSessionSummary } from "@oh-my-pi/pi-coding-agent/dap/types";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -27,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { BUILTIN_TOOLS, createTools, HIDDEN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -158,6 +162,44 @@ describe("a gate on the files a built-in tool names", () => {
 			args: { action: "request", query: "x", payload: '{"uri":"file:\\/\\/CWD/src/secret/a.ts"}' },
 			other: { action: "request", query: "x", payload: '{"uri":"file:\\/\\/CWD/src/open/a.ts"}' },
 		},
+		"lsp request payload with a path": {
+			tool: lsp,
+			args: { action: "request", query: "x", payload: '{"arguments":["navtree",{"file":"DIR/src/secret/a.ts"}]}' },
+			other: { action: "request", query: "x", payload: '{"arguments":["navtree",{"file":"DIR/src/open/a.ts"}]}' },
+		},
+		"lsp request payload with a relative path of a new file": {
+			tool: lsp,
+			args: { action: "request", query: "x", payload: '{"arguments":["move",{"to":"src/secret/new.ts"}]}' },
+			other: { action: "request", query: "x", payload: '{"arguments":["move",{"to":"src/open/new.ts"}]}' },
+		},
+		"lsp request payload with a path from its own root": {
+			tool: lsp,
+			args: { action: "request", query: "x", payload: '{"rootUri":"file://CWD/src","file":"secret/a.ts"}' },
+			other: { action: "request", query: "x", payload: '{"rootUri":"file://CWD/src","file":"open/a.ts"}' },
+		},
+		"debug custom request": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: {
+				action: "custom_request",
+				command: "setBreakpoints",
+				arguments: { source: { path: "DIR/src/secret/b.ts" }, breakpoints: [{ line: 1 }] },
+			},
+			other: {
+				action: "custom_request",
+				command: "setBreakpoints",
+				arguments: { source: { path: "DIR/src/open/b.ts" }, breakpoints: [{ line: 1 }] },
+			},
+		},
+		"debug custom request with a URI": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: { action: "custom_request", command: "x", arguments: { in: ["file://CWD/src/secret/b.ts"] } },
+			other: { action: "custom_request", command: "x", arguments: { in: ["file://CWD/src/open/b.ts"] } },
+		},
+		"debug custom request with its own cwd": {
+			tool: () => new DebugTool(session()) as unknown as AgentTool,
+			args: { action: "custom_request", command: "launch", arguments: { program: "secret/b", cwd: "src" } },
+			other: { action: "custom_request", command: "launch", arguments: { program: "open/b", cwd: "src" } },
+		},
 		"debug breakpoint": {
 			tool: () => new DebugTool(session()) as unknown as AgentTool,
 			args: { action: "set_breakpoint", file: SECRET, line: 1 },
@@ -190,7 +232,11 @@ describe("a gate on the files a built-in tool names", () => {
 	it.each(Object.keys(calls))("[gate-120] covers the call of %s on a guarded file only", async row => {
 		const { tool, args, other, globs = ["src/secret/**"] } = calls[row];
 		const here = (value: Record<string, unknown>) =>
-			JSON.parse(JSON.stringify(value).replaceAll("CWD", fileToUri(cwd).slice("file://".length)));
+			JSON.parse(
+				JSON.stringify(value)
+					.replaceAll("CWD", fileToUri(cwd).slice("file://".length))
+					.replaceAll("DIR", cwd.replaceAll("\\", "/")),
+			);
 		expect(await refuses(tool(), here(args), { globs })).toBe(true);
 		expect(await refuses(tool(), here(other), { globs })).toBe(false);
 	});
@@ -214,6 +260,134 @@ describe("a gate on the files a built-in tool names", () => {
 			}
 			expect([tool.name, await refuses(tool, args("free/*.ts"))]).toEqual([tool.name, false]);
 		}
+	});
+
+	it("[gate-183] covers a file by the path each link of a chain leads to", async () => {
+		await fs.mkdir(path.join(cwd, "releases"));
+		await fs.symlink("../src/open", path.join(cwd, "releases/v2"));
+		await fs.symlink("releases/v2", path.join(cwd, "current"));
+		await fs.symlink(OPEN, path.join(cwd, `mid${EXT}`));
+		await fs.symlink(`mid${EXT}`, path.join(cwd, `top${EXT}`));
+		// The last file does not exist yet.
+		await fs.symlink("src/open/new", path.join(cwd, "mid-new"));
+		await fs.symlink("mid-new", path.join(cwd, "top-new"));
+		// A `..` in a link leaves the directory that the link before it leads to, where the next link is.
+		await fs.mkdir(path.join(cwd, "far/sub"), { recursive: true });
+		await fs.symlink("far/sub", path.join(cwd, "near"));
+		await fs.symlink("../src/open", path.join(cwd, "far/hop"));
+		await fs.symlink("near/../hop", path.join(cwd, "up"));
+		await fs.symlink("far", path.join(cwd, "side"));
+		await fs.symlink("side/sub", path.join(cwd, "beside"));
+		await fs.symlink("beside/../hop", path.join(cwd, "over"));
+		const chains: [file: string, globs: string[]][] = [
+			[`current/a${EXT}`, ["current/**", "releases/**", "src/open/**"]],
+			[`top${EXT}`, [`top${EXT}`, `mid${EXT}`, "src/open/**"]],
+			["top-new", ["top-new", "mid-new", "src/open/**"]],
+		];
+		// Windows resolves the `..` before it follows links.
+		if (process.platform !== "win32") {
+			chains.push([`up/a${EXT}`, ["up/**", "far/hop/**", "src/open/**"]]);
+			chains.push([`over/a${EXT}`, ["over/**", "side/hop/**", "far/hop/**", "src/open/**"]]);
+			chains.push([`beside/../hop/a${EXT}`, ["side/hop/**", "far/hop/**", "src/open/**"]]);
+		}
+		const tools: [AgentTool, (target: string) => Record<string, unknown>][] = [
+			[new ReadTool(session()) as unknown as AgentTool, target => ({ path: target })],
+			[new GrepTool(session()) as unknown as AgentTool, target => ({ pattern: "x", path: target })],
+			[new WriteTool(session()) as unknown as AgentTool, target => ({ path: target, content: "x" })],
+			[
+				new EditTool(session(), "replace") as unknown as AgentTool,
+				target => ({ path: target, old_string: "target", new_string: "x" }),
+			],
+		];
+		for (const [tool, args] of tools) {
+			for (const [file, globs] of chains) {
+				if (tool.name === "edit" && file === "top-new") continue;
+				for (const glob of globs) {
+					expect([tool.name, file, glob, await refuses(tool, args(file), { globs: [glob] })]).toEqual([
+						tool.name,
+						file,
+						glob,
+						true,
+					]);
+				}
+				expect([tool.name, file, await refuses(tool, args(file))]).toEqual([tool.name, file, false]);
+			}
+		}
+	});
+
+	it("[gate-184] counts a path with more spellings than can be compared as a match", async () => {
+		// Each directory is reached through a chain of links in the one before it.
+		let directory = cwd;
+		for (let depth = 0; depth < 6; depth++) {
+			await fs.mkdir(path.join(directory, "d"));
+			for (let link = 0; link < 5; link++) {
+				await fs.symlink(link === 0 ? "d" : `l${link - 1}`, path.join(directory, `l${link}`));
+			}
+			directory = path.join(directory, "d");
+		}
+		const grep = new GrepTool(session()) as unknown as AgentTool;
+		expect(await refuses(grep, { pattern: "x", path: "l4/l4" }, { globs: ["none/**"] })).toBe(false);
+		expect(await refuses(grep, { pattern: "x", path: "l4/l4/l4/l4/l4/l4" }, { globs: ["none/**"] })).toBe(true);
+		await fs.symlink("loop", path.join(cwd, "loop"));
+		for (const [file, covered] of [
+			["l4/l4", false],
+			["l4/l4/l4/l4/l4/l4", true],
+			["loop/../a", process.platform !== "win32"],
+		] as const) {
+			const args = { action: "request", query: "x", payload: JSON.stringify({ file }) };
+			expect([file, await refuses(lsp(), args, { globs: ["none/**"] })]).toEqual([file, covered]);
+		}
+	});
+
+	it("[gate-185] covers a path in a custom debug request from the directory the debugger runs in", async () => {
+		const debug = new DebugTool(session());
+		const running = { id: "s", adapter: "x", cwd: path.join(cwd, "src"), status: "running" } as DapSessionSummary;
+		vi.spyOn(dapSessionManager, "listSessions").mockReturnValue([running]);
+		await debug.execute("call-1", { action: "sessions" } as never);
+		const args = (file: string) => ({
+			action: "custom_request",
+			command: "x",
+			arguments: { source: { path: file } },
+		});
+		expect(await refuses(debug as unknown as AgentTool, args("secret/b.ts"))).toBe(true);
+		expect(await refuses(debug as unknown as AgentTool, args("open/b.ts"))).toBe(false);
+	});
+
+	it("[gate-186] covers an ask by the local pictures its form opens", async () => {
+		await fs.symlink("src/secret", path.join(cwd, "shots"));
+		const ask = new AskTool(session()) as unknown as AgentTool;
+		const form = (content: string) => `<form>${content}<input name="a"></form>`;
+		const deck = (src: string) =>
+			`<form><booldeck><card name="a"><p>?</p><img src="${src}"></card></booldeck></form>`;
+		for (const [html, covered] of [
+			[form(`<img src="shots/x.png" alt="a">`), true],
+			[form(`<fieldset><legend>b</legend><img src="src/secret/x.png"></fieldset>`), true],
+			// Windows does not open the path of a `file:` URL as the form reads it.
+			[form(`<img src="${fileToUri(cwd)}/src/secret/x.png">`), process.platform !== "win32"],
+			[deck("shots/x.png"), true],
+			[form(`<img src="src/open/x.png">`), false],
+			[form(`<img src="https://example.com/src/secret/x.png"><img src="data:image/png;base64,AAAA">`), false],
+			[form("<p>src/secret/x.png</p>"), false],
+			[form(`<img src="file://[/src/secret/x.png">`), false],
+		] as const) {
+			expect([html, await refuses(ask, { html })]).toEqual([html, covered]);
+			// An eval cell can hand over the form itself, which `ask` takes too.
+			expect([html, await refuses(ask, html as never)]).toEqual([html, covered]);
+		}
+	});
+
+	it("[gate-187] shows the judge a bare string argument with its secrets masked", async () => {
+		const { judge, requests } = fakeJudge({});
+		const args = "<form><p>hunter2</p><input name='a'></form>";
+		await guardSecret({ globs: undefined, condition: ["hunter2"] }, judge).gateToolCall({
+			tool: new AskTool(session()) as unknown as AgentTool,
+			args,
+			sanitizeText: text => text.replaceAll("hunter2", "[masked]"),
+			toolCallId: "call-1",
+		});
+		expect(requests).toHaveLength(1);
+		expect(JSON.stringify(requests[0].state)).toContain("[masked]");
+		expect(JSON.stringify(requests[0].state)).not.toContain("hunter2");
 	});
 
 	it("[gate-176] does not follow a local link for a file of a remote repository", async () => {
@@ -1090,6 +1264,16 @@ describe("a gate on the files a language server changes", () => {
 		expect(await textOf(OPEN)).toBe("target()\n");
 	});
 
+	it("[gate-188] matches a server edit by the path each link of a chain leads to", async () => {
+		await fs.symlink(OPEN, path.join(cwd, `mid${EXT}`));
+		await fs.symlink(`mid${EXT}`, path.join(cwd, `top${EXT}`));
+		const [args, responses] = cases.rename;
+		const documentChanges = [textEdit(`top${EXT}`)];
+		const call = run({ ...args, file: SECRET }, responses({ documentChanges }), { globs: [`mid${EXT}`] });
+		await expect(call).rejects.toThrow(refused);
+		expect(await textOf(OPEN)).toBe("target()\n");
+	});
+
 	it("[gate-166] matches the paths a call names by every path of the file", async () => {
 		await throughLinkedCwd(async real => {
 			const file = path.join(real, `alias/a${EXT}`);
@@ -1208,7 +1392,7 @@ describe("a gate on the files a language server changes", () => {
 		_source: { provider: "test", providerName: "test", path: "/rules/guarded.md", level: "user" },
 	});
 
-	it("[gate-183] probes the files a language server changes, before any write", async () => {
+	it("[gate-190] probes the files a language server changes, before any write", async () => {
 		const [args, responses] = cases.rename;
 		await expect(run(args, responses(edit(OPEN, SECRET)), probe(1))).rejects.toThrow(refused);
 		expect(await textOf(OPEN)).toBe("target()\n");
@@ -1227,7 +1411,7 @@ describe("a gate on the files a language server changes", () => {
 		expect(await textOf(SECRET)).toBe("renamed()\n");
 	});
 
-	it("[gate-184] starts an lsp call a command rule can probe after the earlier calls of its message", async () => {
+	it("[gate-191] starts an lsp call a command rule can probe after the earlier calls of its message", async () => {
 		const args = { action: "rename", file: OPEN, line: 1, symbol: "target", new_name: "renamed" };
 		const started = async (fields: Partial<Rule>) => {
 			const earlier = Promise.withResolvers<void>();

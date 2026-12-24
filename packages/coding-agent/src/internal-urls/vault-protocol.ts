@@ -21,6 +21,7 @@ import type {
 	ResolveContext,
 	SchemeSpec,
 } from "./types";
+import { spellingsOf } from "../tools/path-utils";
 import { cfgVaultEnabled } from "../tools/settings";
 
 const DARWIN_OBSIDIAN_BINARY = "/Applications/Obsidian.app/Contents/MacOS/obsidian";
@@ -663,9 +664,9 @@ export class VaultProtocolHandler implements ProtocolHandler {
 		if (this.#resolveObsidianBinary() !== null && !(await this.#findVaults(context))) return undefined;
 		const root = getCachedVaultRoot(makeVaultReference(url.rawHost || url.hostname));
 		if (root === undefined) return [];
-		// A link in the vault keeps its own name beside that of the file it leads to.
-		const named = path.join(resolveEquivalentPath(root), relativePath);
-		const files = new Set([named, resolveEquivalentPath(named, { throughMissing: true })]);
+		// A link in the vault keeps its own name beside those of the links and the file it leads to.
+		const { paths: files, unresolved } = spellingsOf(path.join(resolveEquivalentPath(root), relativePath), new Map());
+		if (unresolved) return undefined;
 		const vaults = [...(cachedVaultDirectory ?? [])];
 		if (cachedActiveVaultPath) vaults.push(["_", cachedActiveVaultPath]);
 		const names: string[] = [];
