@@ -865,8 +865,8 @@ describe("ExtensionUiController tool approval", () => {
 		}
 
 		/** The same with the approval shown over it and its arming delay elapsed. */
-		function queueing(...args: Parameters<typeof composing>) {
-			const { h, queued, ask } = composing(...args);
+		function queueing(draft?: (composer: InteractiveModeContext["composer"]) => void, settings?: Settings) {
+			const { h, queued, ask } = composing(draft, settings);
 			const pending = ask();
 			now = 2_000;
 			return { h, pending, queued };
@@ -1059,6 +1059,13 @@ describe("ExtensionUiController tool approval", () => {
 
 			it.each([
 				["keys", (h: Harness) => h.press("a", "backspace")],
+				[
+					"dictated text came and went",
+					(h: Harness) => {
+						h.composer.commitVolatileText("never mind");
+						h.composer.clearDraft();
+					},
+				],
 				[
 					"an edit Tern reports",
 					(h: Harness) => {

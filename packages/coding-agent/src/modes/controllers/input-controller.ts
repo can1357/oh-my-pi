@@ -1401,6 +1401,8 @@ export class InputController {
 		const wasComposing = (this.#draftText ?? "").trim() !== "";
 		const wasExcluded = excludedShellRun(this.#draftText ?? "");
 		this.#draftText = text;
+		// Also a draft no input event brought: dictation, a message taken back from the queue.
+		if (text.trim() !== "") this.ctx.composer.queueKeyRest.end();
 		// Typing signals an imminent turn; refresh the API connection now so
 		// the handshake overlaps composition instead of delaying the send.
 		if (text) this.ctx.session.prewarmModelConnection();
