@@ -662,7 +662,6 @@ interface BranchScan {
 	regions: ShakeRegion[];
 	lastTurnIndex: number;
 	lastAssistantEntryIndex: number;
-	lastUserEntryIndex: number;
 }
 
 function scanBranchRegions(
@@ -691,7 +690,6 @@ function scanBranchRegions(
 			regions: [],
 			lastTurnIndex: 0,
 			lastAssistantEntryIndex: -1,
-			lastUserEntryIndex: -1,
 		};
 	}
 
@@ -823,6 +821,7 @@ function scanBranchRegions(
 			if (thinkingSavings && entry.type === "message" && entry.message.role === "assistant") {
 				pushThinkingRegion(entry, entry.message, i, turnIndex, inProtectTail, thinkingSavings, regions);
 			}
+			if (i === lastUserEntryIndex && !config.newestUserBlocks) continue;
 			collectMessageTextRegions(
 				entry as SessionMessageEntry | CustomMessageEntry,
 				i,
@@ -842,7 +841,6 @@ function scanBranchRegions(
 		regions,
 		lastTurnIndex: currentTurn,
 		lastAssistantEntryIndex,
-		lastUserEntryIndex,
 	};
 }
 
@@ -1208,7 +1206,6 @@ export function planProgressiveShake(
 		region =>
 			region.kind !== "prose" &&
 			region.kind !== "toolExchange" &&
-			(region.entryIndex !== scan.lastUserEntryIndex || config.newestUserBlocks === true) &&
 			(!region.inProtectTail || (region.kind === "toolResult" && region.useless && !region.isError)),
 	);
 	const deadWeight = contentRegionsOutsideTail.filter(isDeadWeight).sort(byShedOrder);
@@ -1312,7 +1309,6 @@ export function planProgressiveShake(
 						region.kind !== "prose" &&
 						region.kind !== "toolExchange" &&
 						region.entryIndex !== scan.lastAssistantEntryIndex &&
-						region.entryIndex !== scan.lastUserEntryIndex &&
 						!decisions.has(region),
 				)
 				.sort(byShedOrder);
@@ -1335,8 +1331,7 @@ export function planProgressiveShake(
 					(region): region is ToolExchangeCollapseRegion =>
 						region.kind === "toolExchange" &&
 						region.inProtectTail &&
-						region.assistantEntryIndex !== scan.lastAssistantEntryIndex &&
-						region.entryIndex !== scan.lastUserEntryIndex,
+						region.assistantEntryIndex !== scan.lastAssistantEntryIndex,
 				)
 				.sort(byShedOrder);
 			for (const ex of tailExchanges) {
