@@ -121,6 +121,23 @@ describe("tab.act candidates", () => {
 - button "+" [ref=e11]`);
 		expect(shortlistCandidates(candidates, 'press the "+" button', 2)[0]?.ref).toBe("e11");
 	});
+
+	it("cuts a symbol label that is only part of the one the intent quotes, with or without its spaces", () => {
+		const candidates = snapshotCandidates(`- button "+" [ref=e1]
+- button "++" [ref=e2]
+- button "+ / −" [ref=e3]`);
+		const first = (intent: string) => shortlistCandidates(candidates, intent, 1).map(candidate => candidate.ref);
+		expect(first('press the "++" button')).toEqual(["e2"]);
+		expect(first('press the "+ / −" button')).toEqual(["e3"]);
+		expect(first('press the "+/−" button')).toEqual(["e3"]);
+	});
+
+	it("keeps the named control when more buttons than fit share a symbol the intent uses as punctuation", () => {
+		const rows = Array.from({ length: 4 }, (_, i) => `- button "-" [ref=e${i}]`).join("\n");
+		const candidates = snapshotCandidates(`${rows}
+- button "Proceed to checkout" [ref=e10]`);
+		expect(shortlistCandidates(candidates, "the checkout button - bottom right", 2)[0]?.ref).toBe("e10");
+	});
 });
 
 describe("tab.act look-alikes", () => {

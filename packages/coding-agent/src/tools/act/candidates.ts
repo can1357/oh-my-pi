@@ -565,12 +565,28 @@ function labelSymbols(label: string): string {
 }
 
 /**
+ * Which of `labels` ({@link labelSymbols}) `intent` names. Where several fit, the longest does: "++" names "++", not
+ * "+". Spaces between symbols do not matter, as in the labels.
+ */
+function namedSymbols(labels: readonly string[], intent: string): Set<string> {
+	const patterns = [...new Set(labels)]
+		.filter(label => label !== "")
+		.sort((a, b) => b.length - a.length)
+		.map(label => Array.from(label, symbol => RegExp.escape(symbol)).join("[\\s\\p{C}]*"));
+	if (patterns.length === 0) return new Set();
+	const named = new RegExp(`${WORD_START}(?:${patterns.join("|")})${WORD_END}`, "gu");
+	return new Set(fold(intent).match(named)?.map(labelSymbols));
+}
+
+/**
  * The `limit` candidates `intent` points at most, best first. Each intent word scores the heaviest candidate field
  * it appears in (label and placeholder 3, near 2, the rest 1), weighted by how rare it is among the candidates, so
  * words every element shares ("tickets" on a ticket site) rank nothing; naming the candidate's role adds one. A
- * candidate whose every label word the intent names, or whose symbols if it has no words ("+"), ranks above any
- * overlap ({@link QUOTED_LABEL}), so a long intent that quotes a short label ("Make" dropdown, while comparing used
- * cars) keeps it. Ties keep document order. Fewer candidates than `limit` come back as they are.
+ * candidate whose every label word the intent names ranks above any overlap ({@link QUOTED_LABEL}), so a long
+ * intent that quotes a short label ("Make" dropdown, while comparing used cars) keeps it. A label without words
+ * ranks by its symbols the same way ({@link namedSymbols}), but not above overlaps when `limit` or more candidates
+ * share them: those would fill the list, even when the intent only punctuates with "-". Ties keep document order.
+ * Fewer candidates than `limit` come back as they are.
  */
 export function shortlistCandidates(
 	candidates: readonly ActCandidate[],
@@ -579,7 +595,6 @@ export function shortlistCandidates(
 ): ActCandidate[] {
 	if (candidates.length <= limit) return [...candidates];
 	const intentWords = words(intent).filter(word => FILLER[word] !== true);
-	const foldedIntent = fold(intent);
 	const fields = candidates.map((candidate): [string[], number][] => [
 		[words(candidate.label), 3],
 		[words(candidate.placeholder ?? ""), 3],
@@ -594,11 +609,7 @@ export function shortlistCandidates(
 	const scores = candidates.map((candidate, index) => {
 		const roleWords = ROLE_WORDS[candidate.role];
 		const labelWords = fields[index]![0]![0].filter(word => FILLER[word] !== true);
-		const symbols = labelSymbols(candidate.label);
-		const quoted =
-			symbols === ""
-				? labelWords.length > 0 && labelWords.every(word => named.has(word))
-				: new RegExp(`${WORD_START}${RegExp.escape(symbols)}${WORD_END}`, "u").test(foldedIntent);
+		const quoted = labelWords.length > 0 && labelWords.every(word => named.has(word));
 		const namesRole = roleWords !== undefined && intentWords.some(word => roleWords.includes(word));
 		const namesImage = candidate.image === true && intentWords.some(word => IMAGE_WORDS[word] === true);
 		return (quoted ? QUOTED_LABEL : 0) + (namesRole ? 1 : 0) + (namesImage ? 1 : 0);
@@ -623,6 +634,14 @@ export function shortlistCandidates(
 		if (found === 0) continue;
 		const rarity = Math.log(1 + candidates.length / found);
 		for (let index = 0; index < candidates.length; index++) scores[index]! += weights[index]! * rarity;
+	}
+	const symbolLabels = candidates.map(candidate => labelSymbols(candidate.label));
+	for (const symbols of namedSymbols(symbolLabels, intent)) {
+		const found = symbolLabels.filter(label => label === symbols).length;
+		const score = 3 * Math.log(1 + candidates.length / found) + (found < limit ? QUOTED_LABEL : 0);
+		for (let index = 0; index < candidates.length; index++) {
+			if (symbolLabels[index] === symbols) scores[index]! += score;
+		}
 	}
 	return candidates
 		.map((candidate, index) => ({ candidate, index }))
