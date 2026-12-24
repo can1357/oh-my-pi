@@ -3,10 +3,9 @@
  * database of its own, because a slow write there must not hold the lock `models.db` needs, and the
  * main thread leaves the write to a worker (`./composed-catalog-worker`).
  */
-import { constants, Database } from "bun:sqlite";
-import * as fs from "node:fs";
+import type { Database } from "bun:sqlite";
 import * as path from "node:path";
-import { getModelDbPath, logger, openSqliteDatabase } from "@oh-my-pi/pi-utils";
+import { getModelDbPath, isEnoent, logger, openSqliteDatabase, openSqliteReader } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { COMPOSED_CATALOG_WORKER_ARG } from "../cli/worker-selectors";
@@ -21,7 +20,7 @@ export interface ComposedCatalogDescriptor {
 export interface ComposedCatalog {
 	/** Identity of everything the catalog was composed from; a reader only takes an exact match. */
 	inputs: string;
-	/** When its sources were read (ms). */
+	/** When its sources were read, or last seen unchanged since an earlier read (ms). */
 	createdAt: number;
 	expiresAt: number;
 	payload: Uint8Array;
@@ -37,6 +36,9 @@ export interface ComposedCatalogReply {
 	readonly error?: string;
 }
 
+/** A model cache at this path lives in memory, so its composed catalog is not kept either. */
+const IN_MEMORY = ":memory:";
+
 /** The catalog's database next to the model cache at `cacheDbPath` (default: the agent's `models.db`). */
 export function composedCatalogDbPath(cacheDbPath: string = getModelDbPath()): string {
 	const { dir, name } = path.parse(cacheDbPath);
@@ -45,19 +47,14 @@ export function composedCatalogDbPath(cacheDbPath: string = getModelDbPath()): s
 
 /** Runs `read` without ever waiting for a lock; undefined when there is no readable database. */
 function readCatalogDb<T>(cacheDbPath: string | undefined, read: (db: Database) => T): T | undefined {
-	const dbPath = composedCatalogDbPath(cacheDbPath);
-	if (!fs.existsSync(dbPath)) return undefined;
-	// Read-only first: closing such a connection never writes a log another process left behind. Where
-	// SQLite cannot open a cleanly closed WAL database read-only (macOS), there is no log to write.
-	for (const flags of [constants.SQLITE_OPEN_READONLY, constants.SQLITE_OPEN_READWRITE]) {
-		try {
-			using db = new Database(dbPath, flags);
-			return read(db);
-		} catch (error) {
-			logger.debug("Could not read the composed catalog", { error: String(error) });
-		}
+	if (cacheDbPath === IN_MEMORY) return undefined;
+	try {
+		using db = openSqliteReader(composedCatalogDbPath(cacheDbPath), { busyTimeoutMs: 0 });
+		return read(db);
+	} catch (error) {
+		if (!isEnoent(error)) logger.debug("Could not read the composed catalog", { error: String(error) });
+		return undefined;
 	}
-	return undefined;
 }
 
 export function readComposedCatalogDescriptor(cacheDbPath?: string): ComposedCatalogDescriptor | null {
@@ -127,6 +124,7 @@ export function composedCatalogWrites(): Promise<void> {
  * and one that is not stored, also because omp exits first, is composed again.
  */
 export function writeComposedCatalog(catalog: ComposedCatalog, cacheDbPath?: string): void {
+	if (cacheDbPath === IN_MEMORY) return;
 	const request: ComposedCatalogRequest = { dbPath: composedCatalogDbPath(cacheDbPath), catalog };
 	try {
 		// Other threads read no keys, and need no second thread.
