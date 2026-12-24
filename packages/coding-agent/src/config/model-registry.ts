@@ -704,6 +704,8 @@ export class ModelRegistry {
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
 	/** `null` means no config file; `undefined` invalidates the static snapshot. */
 	#lastStaticLoadMtime: number | null | undefined;
+	/** mtime of the models.yml this registry's config was parsed from; an earlier registry may have read it. */
+	#modelsReadMtime: number | null | undefined;
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
@@ -2404,7 +2406,10 @@ export class ModelRegistry {
 		]);
 	}
 
-	/** `readAt`: when the sources behind `inputs` were read, which orders the catalogs of several processes. */
+	/**
+	 * `readAt`: when the cache rows behind `inputs` were read, which orders the catalogs of several
+	 * processes. models.yml was read earlier, so nothing is stored once that file changed.
+	 */
 	#storeStandardBase(rows: Model<Api>[], startup: StartupCatalog, inputs: string, readAt: number): void {
 		// Never serialize transport-bearing/configured providers. An arbitrary header,
 		// request metadata field or custom base URL can contain credentials.
@@ -2439,6 +2444,7 @@ export class ModelRegistry {
 			}),
 		};
 		try {
+			if (!this.#ignoreLocalModelConfig && this.#modelsConfigFile.getMtimeMs() !== this.#modelsReadMtime) return;
 			writeComposedCatalog(
 				{
 					inputs,
@@ -2449,7 +2455,7 @@ export class ModelRegistry {
 				this.#cacheDbPath,
 			);
 		} catch {
-			// A model supplied by an embedder may not be structured-cloneable.
+			// A model supplied by an embedder may not be structured-cloneable, or models.yml not readable any more.
 		}
 	}
 
@@ -3197,6 +3203,7 @@ export class ModelRegistry {
 			};
 		}
 		const loaded = this.#modelsConfigFile.tryLoad();
+		this.#modelsReadMtime = this.#modelsConfigFile.readMtimeMs;
 		this.#publishModelsFileWarnings(loaded);
 		const { value, error, status } = loaded;
 

@@ -1,15 +1,20 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { composedCatalogWrites } from "@oh-my-pi/pi-coding-agent/config/composed-catalog";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelsConfigFile } from "@oh-my-pi/pi-coding-agent/config/models-config";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { modelHeader, testModel, useRegistryFixture } from "./helpers/t-model-3";
 
 describe("composed startup catalog", () => {
 	const fx = useRegistryFixture("composed-catalog-");
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
 	const config = () => fx.dir.join("models.yml");
 	const open = (settings = Settings.isolated()) => new ModelRegistry(fx.auth, config(), { settings });
 	const db = () => new Database(fx.dir.join("models-catalog.db"));
@@ -84,6 +89,34 @@ describe("composed startup catalog", () => {
 		expect((await catalog()).find(m => m.provider === "anthropic")?.baseUrl).toBe("https://configured.invalid/v1");
 		keys.push(stamp().inputs);
 		for (let i = 1; i < keys.length; i++) expect(keys[i]).not.toBe(keys[i - 1]);
+	});
+
+	test("a registry that read models.yml before an edit does not replace the catalog composed after it", async () => {
+		await Bun.write(config(), "providers:\n  anthropic:\n    baseUrl: https://old.invalid/v1\n");
+		// An edit within one timestamp tick of the file system would look like no edit.
+		await fs.utimes(config(), 1, 1);
+		const before = open();
+		await Bun.write(config(), "providers:\n  anthropic:\n    baseUrl: https://new.invalid/v1\n");
+		await compose();
+		const current = stamp();
+		const stale = await compose(before);
+		expect(stale.find(m => m.provider === "anthropic")?.baseUrl).toBe("https://old.invalid/v1");
+		expect(stamp()).toEqual(current);
+	});
+
+	test("a registry built after an edit from the process's earlier parse of models.yml does not replace the catalog", async () => {
+		await Bun.write(config(), "providers:\n  anthropic:\n    baseUrl: https://old.invalid/v1\n");
+		await fs.utimes(config(), 1, 1);
+		// Registries on the default path share one config file and its parse.
+		const shared = ModelsConfigFile.relocate(config());
+		shared.load();
+		await Bun.write(config(), "providers:\n  anthropic:\n    baseUrl: https://new.invalid/v1\n");
+		await compose();
+		const current = stamp();
+		vi.spyOn(ModelsConfigFile, "relocate").mockReturnValue(shared);
+		const stale = await compose();
+		expect(stale.find(m => m.provider === "anthropic")?.baseUrl).toBe("https://old.invalid/v1");
+		expect(stamp()).toEqual(current);
 	});
 
 	test("snapshots produced by a foreign app, compiled rule set or bundled catalog are not loaded", async () => {
