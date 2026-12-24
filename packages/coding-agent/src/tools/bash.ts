@@ -78,7 +78,7 @@ import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
-import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
+import type { BashInteractiveResult } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
 import { bashInterception } from "./bash-interceptor";
@@ -512,11 +512,11 @@ const SERVICE_NAME = type(/^(?:\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/).describe(
 );
 
 const SERVICE_READY = type({
-	"log?": type("string").describe("regex an output line matches once the service is ready"),
-	"port?": type("number").describe("TCP port the service accepts connections on once ready"),
+	"log?": "string",
+	"port?": "number",
 	"host?": type("string").describe("host for the port probe; default localhost (127.0.0.1 and ::1)"),
-	"timeout?": type("number").describe("seconds to wait for readiness; default 30"),
-}).describe("service readiness; needs log or port");
+	"timeout?": "number",
+});
 
 const bashSchemaBase = type({
 	command: "string",
@@ -623,7 +623,7 @@ const NO_PIDS = (): readonly number[] => [];
  */
 const FORK_STATE_LOST_NOTICE = "[shell busy; state not kept]";
 /** Shown when such a call left background jobs running: they stay in the copy. */
-const FORK_JOBS_NOTICE = "[jobs invisible to later calls]";
+const FORK_JOBS_NOTICE = "[jobs invisible to later bash calls' wait, jobs and %N]";
 /**
  * Shown when `exit` or `set -e` ended the call: names the termination path
  * only. It makes no claim about what was left, since a trailing `exit` sets
@@ -1312,6 +1312,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const board: { entry?: BoardEntry } = {};
 		try {
 			if (source !== undefined) await fs.promises.writeFile(source, script, { mode: 0o600 });
+			// Intentional latency boundary: keeps the PTY console UI overlay graph out of bash.ts & sdk.ts.
+			const { runInteractiveBashPty } = await import("./bash-interactive");
 			return await runInteractiveBashPty(ui, {
 				command: run.sanitizeOutput?.(run.command) ?? run.command,
 				...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),
@@ -1443,7 +1445,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const published = "backgroundJobs" in result ? result.backgroundJobs : undefined;
 		if (published?.length)
 			notices.push(shellJobNotice(published, this.session.backgroundLifecycle === "interactive"));
-		else if (fork?.jobs && !published) notices.push(FORK_JOBS_NOTICE);
+		if (fork?.jobs) notices.push(FORK_JOBS_NOTICE);
 		if (notices.length > 0) outputLines.push("", ...notices);
 		// Shaped output already leads with its exit status.
 		if (failedExit && !shaped?.text?.startsWith("[exit code ")) outputLines.push("", formatExitCodeNotice(exitCode));
@@ -2216,14 +2218,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
 		// A positive `tools.maxTimeout` caps it like any other value (#21164).
-		const requestedTimeoutSec = rawTimeout ?? TOOL_TIMEOUTS.bash.default;
-		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
+		const timeoutDisabled = rawTimeout === 0 && !(maxTimeout > 0);
 		const timeoutSec = timeoutDisabled
 			? undefined
-			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
+			: clampTimeout("bash", rawTimeout === 0 ? maxTimeout : rawTimeout, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
-		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
-			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
+		// Only a supplied timeout can be clamped; a capped default is not a request (#24003).
+		if (rawTimeout !== undefined && timeoutSec !== undefined && timeoutSec !== rawTimeout) {
+			pendingNotices.push(formatTimeoutClampNotice(rawTimeout, timeoutSec));
 		}
 
 		// A secret can straddle two chunks, so a redacted run shows only its sanitized result.
@@ -2245,7 +2247,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				commandCwd,
 				timeoutMs,
 				timeoutSec,
-				requestedTimeoutSec,
+				requestedTimeoutSec: rawTimeout,
 				notices: pendingNotices,
 				onUpdate,
 				notify,
@@ -2324,7 +2326,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						? "awaiting approval"
 						: undefined;
 			return this.#buildBackgroundStartResult(job.jobId, job.getLatestText(), timeoutSec, {
-				requestedTimeoutSec,
+				requestedTimeoutSec: rawTimeout,
 				// `job.notices` also carries the notices the run added so far.
 				notices: notifyNotice ? [...job.notices, notifyNotice] : job.notices,
 				reason,
@@ -2459,7 +2461,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return this.#buildCompletedResult(result, timeoutSec, {
 			command,
 			cwd: commandCwd,
-			requestedTimeoutSec,
+			requestedTimeoutSec: rawTimeout,
 			notices: pendingNotices,
 			wallTimeMs,
 			toolCommands: toolCommandRecorder.list(),

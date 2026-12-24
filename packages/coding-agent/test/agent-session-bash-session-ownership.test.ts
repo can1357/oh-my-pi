@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { LeftoverProcessTracker } from "@oh-my-pi/pi-coding-agent/session/leftover-processes";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
@@ -454,6 +455,167 @@ describe("AgentSession bash session ownership", () => {
 		expect(await session.sessionManager.getArtifactPath(artifactId!)).toBeNull();
 		expect(findBashEntry(oldSession.getBranch(), "large old-session command")).toMatchObject({
 			message: { output: expect.stringContaining(`local://${artifactId}.log`) },
+		});
+	});
+
+	it("keeps a truncated bash result and its full log in the session that started it", async () => {
+		const hook = Promise.withResolvers<undefined>();
+		const oldSessionFile = await createSeededSession(fakeRunner({ emitUserBash: () => hook.promise }));
+		const original = "head\n".repeat(5_000) + "missing middle\n" + "tail\n".repeat(7_000);
+		await Bun.write(path.join(tempDir.path(), "output.txt"), original);
+		const command = "cat output.txt";
+		const running = session.executeBash(command);
+		expect(await session.fork()).toBe(true);
+		hook.resolve(undefined);
+		const result = await running;
+
+		expect(result).toMatchObject({ exitCode: 0, truncated: true });
+		const { artifactId } = result;
+		if (!artifactId) throw new Error("Truncated bash result has no artifact ID");
+		expect(result.output).not.toContain("missing middle");
+		const oldSession = await openSession(oldSessionFile);
+		const artifactPath = await oldSession.getArtifactPath(artifactId);
+		expect(await Bun.file(artifactPath!).text()).toBe(original);
+		expect(await session.sessionManager.getArtifactPath(artifactId)).toBeNull();
+		expect(findBashEntry(oldSession.getBranch(), command)).toMatchObject({
+			message: { meta: { truncation: { artifactId } } },
+		});
+	});
+
+	/** Starts a command that has spilled and keeps writing until `finish` runs. */
+	async function startSpillingCommand() {
+		const head = "head\n".repeat(12_000);
+		await Bun.write(path.join(tempDir.path(), "output.txt"), head);
+		const spilling = Promise.withResolvers<void>();
+		let streamed = 0;
+		const running = session.executeBash(
+			"cat output.txt; while [ ! -e release ]; do sleep 0.02; done; printf tail",
+			chunk => {
+				streamed += chunk.length;
+				if (streamed >= head.length) spilling.resolve();
+			},
+		);
+		await spilling.promise;
+		return {
+			full: `${head}tail`,
+			async finish(): Promise<string> {
+				await Bun.write(path.join(tempDir.path(), "release"), "");
+				const { artifactId } = await running;
+				if (!artifactId) throw new Error("Truncated bash result has no artifact ID");
+				return artifactId;
+			},
+		};
+	}
+
+	it.each([
+		["fork", () => session.fork()],
+		[
+			"rewind",
+			async () => {
+				const seed = session.sessionManager
+					.getEntries()
+					.find(entry => entry.type === "message" && entry.message.role === "user");
+				return !(await session.branch(seed!.id)).cancelled;
+			},
+		],
+	])("keeps the spill of a command a %s interrupts out of the new session", async (_label, transition) => {
+		const oldSessionFile = await createSeededSession();
+		const command = await startSpillingCommand();
+		expect(await transition()).toBe(true);
+		const artifactId = await command.finish();
+		await session.sessionManager.flush();
+
+		const oldSession = await openSession(oldSessionFile);
+		expect(await Bun.file((await oldSession.getArtifactPath(artifactId))!).text()).toBe(command.full);
+		expect(await session.sessionManager.getArtifactPath(artifactId)).toBeNull();
+	});
+
+	it("keeps a fork's copied spill ids for spills that commands started mid-fork claim", async () => {
+		await createSeededSession();
+		const earlier = "earlier\n".repeat(8_000);
+		const later = "later\n".repeat(10_000);
+		await Bun.write(path.join(tempDir.path(), "earlier.txt"), earlier);
+		await Bun.write(path.join(tempDir.path(), "later.txt"), later);
+		const { artifactId: earlierId } = await session.executeBash("cat earlier.txt");
+		if (!earlierId) throw new Error("Truncated bash result has no artifact ID");
+
+		// Session-end reaping runs after the fork adopts the new session and before it copies the spills.
+		let laterRun: Promise<bashExecutor.BashResult> | undefined;
+		vi.spyOn(LeftoverProcessTracker.prototype, "reap").mockImplementation(async () => {
+			const spilling = Promise.withResolvers<void>();
+			let streamed = 0;
+			laterRun = session.executeBash("cat later.txt", chunk => {
+				streamed += chunk.length;
+				if (streamed >= later.length) spilling.resolve();
+			});
+			await spilling.promise;
+		});
+		expect(await session.fork()).toBe(true);
+		const { artifactId: laterId } = await laterRun!;
+		if (!laterId) throw new Error("Truncated bash result has no artifact ID");
+
+		expect(laterId).not.toBe(earlierId);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(earlierId))!).text()).toBe(earlier);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(laterId))!).text()).toBe(later);
+	});
+
+	it("lets a branch hook run a command that spills", async () => {
+		await Bun.write(path.join(tempDir.path(), "output.txt"), "row\n".repeat(20_000));
+		let hookArtifactId: string | undefined;
+		const emit = vi.fn(async (event: { type: string }) => {
+			if (event.type === "session_branch") hookArtifactId = (await session.executeBash("cat output.txt")).artifactId;
+		});
+		await createSeededSession(fakeRunner({ emit }));
+		const seed = session.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "user");
+
+		expect((await session.branch(seed!.id)).cancelled).toBe(false);
+		if (!hookArtifactId) throw new Error("Truncated bash result has no artifact ID");
+		expect(await session.sessionManager.getArtifactPath(hookArtifactId)).not.toBeNull();
+	});
+
+	it("keeps a fork's copied spill ids for minimized output saved mid-fork", async () => {
+		await createSeededSession();
+		const earlier = "earlier\n".repeat(8_000);
+		await Bun.write(path.join(tempDir.path(), "earlier.txt"), earlier);
+		const { artifactId: earlierId } = await session.executeBash("cat earlier.txt");
+		if (!earlierId) throw new Error("Truncated bash result has no artifact ID");
+
+		const raw = "minimized original";
+		let minimizedRun: Promise<bashExecutor.BashResult> | undefined;
+		// Session-end reaping runs after the fork adopts the new session and before it copies the spills.
+		vi.spyOn(LeftoverProcessTracker.prototype, "reap").mockImplementation(async () => {
+			vi.spyOn(bashExecutor, "executeBash").mockImplementationOnce(async (_command, options) => {
+				const artifactId = await options?.onMinimizedSave?.(raw, {
+					filter: "test",
+					inputBytes: raw.length,
+					outputBytes: 9,
+				});
+				return { ...bashResult, output: `[raw output: local://${artifactId}.log]` };
+			});
+			minimizedRun = session.executeBash("minimized-command");
+		});
+		expect(await session.fork()).toBe(true);
+		const minimizedId = (await minimizedRun!).output.match(/local:\/\/(\d+)\.log/)?.[1];
+		if (!minimizedId) throw new Error("Minimized output was not saved");
+
+		expect(minimizedId).not.toBe(earlierId);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(earlierId))!).text()).toBe(earlier);
+		expect(await Bun.file((await session.sessionManager.getArtifactPath(minimizedId))!).text()).toBe(raw);
+	});
+
+	it("reports a spill it could not open instead of dropping the output silently", async () => {
+		await createSeededSession();
+		vi.spyOn(session.sessionManager, "allocateArtifactPath").mockRejectedValue(new Error("EACCES"));
+		await Bun.write(path.join(tempDir.path(), "output.txt"), "row\n".repeat(20_000));
+		const command = "cat output.txt";
+		const result = await session.executeBash(command);
+
+		expect(result).toMatchObject({ truncated: true, artifactError: "open" });
+		expect(result.artifactId).toBeUndefined();
+		expect(findBashEntry(session.sessionManager.getBranch(), command)).toMatchObject({
+			message: { meta: { artifactError: "open" } },
 		});
 	});
 

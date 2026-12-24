@@ -13,7 +13,7 @@ provider "bf16" {
 	// (six GA 1M-context uncensored models and four smart routers) for use
 	// before authenticated discovery runs.
 	seed api="openai-completions" base-url="https://api.bf16.ai/v1" bundle="always" precedence="seed" {
-		model "bf16/auto" name="Smart Router (Balanced verification index & latency)" {
+		model "bf16/auto" name="Smart Router (Balanced)" {
 			reasoning #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
@@ -31,7 +31,7 @@ provider "bf16" {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1048576 max-tokens=131072
 		}
-		model "bf16/auto:reasoning" name="Smart Router (Verified reasoning-capable models)" {
+		model "bf16/auto:reasoning" name="Smart Router (Reasoning-capable models)" {
 			reasoning #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0

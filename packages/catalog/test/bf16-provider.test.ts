@@ -21,7 +21,7 @@ const SEED_IDS = [
 	"zai-org/glm-5.3-uncensored",
 ];
 
-/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-21). */
+/** Rows mirror `GET https://api.bf16.ai/v1/models` (2026-12-24). */
 const DEEPSEEK_ROW = {
 	id: "deepseek/deepseek-v4.1-flash-uncensored",
 	name: "DeepSeek V4.1 Flash 1214 (Uncensored)",
@@ -74,7 +74,7 @@ const QWEN_ROW = {
 
 const AUTO_ROUTER_ROW = {
 	id: "bf16/auto",
-	name: "Smart Router (Balanced verification index & latency)",
+	name: "Smart Router (Balanced)",
 	context_window: 1048576,
 	max_output_tokens: 131072,
 	input_modalities: ["text", "image"],
@@ -123,7 +123,7 @@ describe("BF16 provider support", () => {
 		expect(calls).toMatchObject([{ url: "https://api.bf16.ai/v1/models", authorization: "Bearer sk-bf16-v1-test" }]);
 
 		expect(models.get(AUTO_ROUTER_ROW.id)).toMatchObject({
-			name: "Smart Router (Balanced verification index & latency)",
+			name: "Smart Router (Balanced)",
 			input: ["text", "image"],
 			reasoning: true,
 			contextWindow: 1048576,

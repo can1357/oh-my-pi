@@ -158,6 +158,12 @@ function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectIt
 	);
 }
 
+/** `node`, an extension's view that takes the keys itself: a text field inside it shows no caret until it is focused. */
+function ownKeys(node: UiNode): UiNode {
+	node.ownsKeys = true;
+	return node;
+}
+
 /** Overlay focus on the first node of `kinds` (in order of preference) inside the view, else its root. */
 function focusKind(...kinds: string[]): OverlayOptions {
 	return {
@@ -1767,7 +1773,7 @@ export class ExtensionUiController {
 						}) ?? [],
 					);
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view);
+					handle = this.#showEditorAreaDialog(view, { focus: ownKeys });
 					return;
 				}
 				const fullscreen = options.fullscreen === true;
@@ -1775,7 +1781,7 @@ export class ExtensionUiController {
 				let node: UiNode | undefined;
 				handle = this.ctx.shell.overlays.show(() => extensionOverlay((node = view()), fullscreen, native), {
 					// A view that is its own sheet takes the keys on the screen inside it.
-					focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+					focus: root => ownKeys(node && node !== root ? node : (root.children()[0] ?? root)),
 					blockUnderlyingFocus: fullscreen && !native,
 					mouse: options.mouse,
 				});

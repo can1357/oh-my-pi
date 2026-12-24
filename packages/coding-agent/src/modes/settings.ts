@@ -1278,6 +1278,26 @@ export const cfgSteeringTarget = register({
 	},
 });
 
+export const cfgAsideArmDelayMs = register({
+	id: "aside.armDelayMs",
+	type: "number",
+	default: 20_000,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Aside Arming Delay (ms)",
+		description:
+			"With Steering Target: aside, how long after a run starts Enter still steers the agent, so a quick follow-up reaches it directly. Set to 0 to answer every message as an aside",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "10000", label: "10 seconds" },
+			{ value: "20000", label: "20 seconds" },
+			{ value: "30000", label: "30 seconds" },
+			{ value: "60000", label: "1 minute" },
+		],
+	},
+});
+
 export const cfgTuiVimMode = register({
 	id: "tui.vimMode",
 	prepaint: true,
