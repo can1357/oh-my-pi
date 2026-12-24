@@ -1600,7 +1600,7 @@ fn plan_operations(
 		let mut located = locate_operation(&haystack, &operation, number, path);
 		// A diff-shaped operation whose prefixed rows the file does not hold
 		// exactly may have its `-`/`+`/` ` prefixes stripped.
-		let exact = matches!(&located, Ok((_, candidates, _)) if candidates.iter().all(|c| !c.fuzzy));
+		let exact = matches!(&located, Ok((_, candidates, raw)) if *raw && candidates.iter().all(|c| !c.fuzzy));
 		if !exact {
 			match locate_diff_hunk(&haystack, &operation, number, path) {
 				Some(Ok((unprefixed, found))) => {
@@ -1797,10 +1797,21 @@ fn indented_as(
 		return false;
 	}
 	if !candidate.literal_gaps {
-		if has_indented_inline_gap_prefix(pattern_text) {
+		// A single-line inner capture is re-emitted between the same literal
+		// boundaries on both sides. Let the capture-specific check below compare
+		// their prefixes; edge and multiline captures still need this guard.
+		let inner_captures_are_single_line = !pattern.edge_gaps.leading
+			&& !pattern.edge_gaps.trailing
+			&& !candidate.captures.is_empty()
+			&& candidate
+				.captures
+				.iter()
+				.all(|capture| !capture.contains('\n'));
+		if !inner_captures_are_single_line && has_indented_inline_gap_prefix(pattern_text) {
 			return false;
 		}
-		if (pattern.edge_gaps.leading || !candidate.captures.is_empty())
+		if !inner_captures_are_single_line
+			&& (pattern.edge_gaps.leading || !candidate.captures.is_empty())
 			&& rewrite_text.contains(GAP)
 			&& has_indented_inline_gap_prefix(rewrite_text)
 		{

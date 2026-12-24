@@ -169,6 +169,12 @@ describe("sloppy edit with diff prefixes", () => {
 			" …\n-    setup()\n-    pass",
 			" …cleanup()\n+    return 2",
 		],
+		[
+			"an inline capture's replacement indentation differs from its Find",
+			"def f():\n    value = foo + bar\n    return 1\n",
+			" def f():\n-    …bar\n-    return 1",
+			" def f():\n+     …bar\n+    return 2",
+		],
 	])("leaves the file alone when %s", async (_shape, source, find, replacement) => {
 		const { result, text } = await sloppyEdit(find, replacement, source);
 		expect(result.isError).toBe(true);
@@ -199,6 +205,22 @@ describe("sloppy edit with diff prefixes", () => {
 			"-head: >\n …\n ---",
 			"+text: >\n …\n ---",
 			"text: >\n  item\n ---\n",
+		],
+		[
+			"an insertion-only hunk recovers from a normalized Find",
+			"example.py",
+			"def f():\n    pass\n",
+			"     pass",
+			"     pass\n+    cleanup()",
+			"def f():\n    pass\n    cleanup()\n",
+		],
+		[
+			"a unified diff re-emits an aligned inline capture",
+			"example.py",
+			"def f():\n    value = foo + bar\n    return 1\n",
+			" def f():\n     …bar\n-    return 1",
+			" def f():\n     …bar\n+    return 2",
+			"def f():\n    value = foo + bar\n    return 2\n",
 		],
 		[
 			"a unified diff targets a CRLF file",

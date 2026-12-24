@@ -4,12 +4,7 @@
 
 ### Fixed
 
-- Fixed `after_provider_response` omitting the signing credential ID, so extensions can attribute rate-limit headers to the correct stored account ([#23841](https://github.com/can1357/oh-my-pi/issues/23841)).
 - Fixed sloppy edits written with `-`/`+` diff markers shifting the indentation of unmarked lines; hunks whose lines do not match the file's indentation are now refused ([#24233](https://github.com/can1357/oh-my-pi/pull/24233) by [@eggpeat](https://github.com/eggpeat))
-- Fixed thinking titles appearing cut off or unmarked when secret obfuscation is enabled; each title now arrives whole with secrets masked
-- Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
-- In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
-- An overdrawn dollar balance in `/usage` and `omp usage` now reads `$1.50 debt` instead of `$-1.50 left`
 
 ## [19.8.14] - 2026-12-24
 
