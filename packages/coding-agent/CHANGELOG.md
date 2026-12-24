@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Auto thinking now falls back to the model's default level when classification fails, instead of keeping the level the previous turn picked ([#23203](https://github.com/can1357/oh-my-pi/pull/23203) by [@Mirr0ch1](https://github.com/Mirr0ch1))
+
 ### Fixed
 
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
