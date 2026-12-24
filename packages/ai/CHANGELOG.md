@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The log now warns about removed reasoning items only when the previous reply didn't already report them, instead of repeating the full list on every reply ([#24158](https://github.com/can1357/oh-my-pi/pull/24158) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
