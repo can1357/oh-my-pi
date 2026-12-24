@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `omp git`, `omp ps`, `omp predict` and `omp stream` return to the shell even when the log cannot be written. ([#24192](https://github.com/can1357/oh-my-pi/pull/24192) by [@Xytronix](https://github.com/Xytronix))
+- `omp git`, `omp ps`, `omp predict`, `omp setup` and `omp stream` return to the shell even when the log cannot be written. ([#24192](https://github.com/can1357/oh-my-pi/pull/24192) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
