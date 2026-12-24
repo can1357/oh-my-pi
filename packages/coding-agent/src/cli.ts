@@ -47,6 +47,7 @@ import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
+	HISTORY_INSERT_WORKER_ARG,
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
@@ -178,6 +179,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestMnemopiStoreWorker } = await import("./mnemopi/bank");
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
+	const { smokeTestHistoryInsertWorker } = await import("./session/history-storage");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
@@ -191,6 +193,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestSpotlightWorker();
 		await smokeTestStatsActivityWorker();
 		await smokeTestJudgmentCacheWorker();
+		await smokeTestHistoryInsertWorker();
 		await smokeTestTranscriptIndexWorker();
 
 		const statsServer = await startServer(0);
@@ -349,6 +352,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		require("./session/lease-worker");
+		return true;
+	}
+	if (arg === HISTORY_INSERT_WORKER_ARG) {
+		const parentPort = getWorkerParentPort();
+		if (parentPort) installWorkerInbox(parentPort);
+		await import("./session/history-insert-worker");
 		return true;
 	}
 	if (arg === TRANSCRIPT_INDEX_WORKER_ARG) {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Typing no longer stops on a slow disk while a sent prompt is saved to the prompt history.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

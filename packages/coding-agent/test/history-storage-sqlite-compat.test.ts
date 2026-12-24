@@ -574,7 +574,7 @@ function missingAlphas(storage: HistoryStorage): number[] {
 async function openWithDamagedLog(
 	dbPath: string,
 	damaged = ["history"],
-	change?: (storage: HistoryStorage) => void,
+	change?: (storage: HistoryStorage) => Promise<void> | void,
 ): Promise<HistoryStorage> {
 	const storage = HistoryStorage.open(dbPath);
 	await addAlphaPrompts(storage);
@@ -582,7 +582,7 @@ async function openWithDamagedLog(
 	peer.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	peer.close();
 	await storage.add("beta prompt in the log", "/project", "session-a");
-	change?.(storage);
+	await change?.(storage);
 	damageLastLeavesInWal(dbPath, damaged);
 	return storage;
 }
@@ -668,7 +668,7 @@ it.each([
 		const now = vi.spyOn(Date, "now").mockReturnValue(resubmittedAt * 1000);
 		try {
 			void store.add("alpha prompt 3", "/new", "session-b");
-			void store.flush();
+			return store.flush();
 		} finally {
 			now.mockRestore();
 		}
@@ -921,7 +921,7 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	]);
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 	expect(backups()).toHaveLength(1);
-});
+}, 20_000);
 
 it("skips a delete while a damaged store cannot be reopened, and repairs it on a later write", async () => {
 	tempDir = TempDir.createSync("omp-history-damage-unreachable-");

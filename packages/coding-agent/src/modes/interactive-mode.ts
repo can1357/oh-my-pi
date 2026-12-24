@@ -6938,6 +6938,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
+		// An exec ends the worker that saves prompts, and runs no exit cleanup.
+		HistoryStorage.close();
 		await postmortem.drainStdout();
 		try {
 			const handoff = requestSupervisedRestart(cmd, resumeToken);

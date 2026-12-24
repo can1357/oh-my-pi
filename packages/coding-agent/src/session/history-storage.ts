@@ -14,6 +14,10 @@ import {
 	type SqliteFileIdentity,
 	sqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
+import { HISTORY_INSERT_WORKER_ARG } from "../cli/worker-selectors";
+import { type InsertReply, type InsertRequest, InsertState, insertPrompts, type QueuedPrompt } from "./history-insert";
 import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
 import { inWindow, type TimeWindow } from "./time-window";
@@ -53,13 +57,11 @@ type HistoryRow = {
 	use_count: number;
 };
 
-/** A submitted prompt awaiting the deferred write, with its provenance bound at submission. */
-interface QueuedPrompt {
-	prompt: string;
-	cwd: string | undefined;
-	sessionId: string | undefined;
-	/** Unix seconds at submission, written as `created_at` so the row keeps its submission time. */
-	createdAt: number;
+/** Prompts drained together: one transaction. */
+interface PromptBatch {
+	readonly rows: QueuedPrompt[];
+	readonly state: Int32Array;
+	readonly done: PromiseWithResolvers<void>;
 }
 
 /**
@@ -67,9 +69,11 @@ interface QueuedPrompt {
  * transaction; deferring it past the submit keystroke lets the frame answering
  * Enter paint first and coalesces prompts submitted in quick succession.
  * {@link HistoryStorage.close} and the exit-only postmortem hook flush the
- * queue, so only a hard kill inside this window loses a prompt.
+ * queue, so only a hard kill before the write is done loses a prompt.
  */
 const HISTORY_FLUSH_DELAY_MS = 100;
+/** How long {@link HistoryStorage.close} waits for prompts a slow disk holds up. */
+const CLOSE_TIMEOUT_MS = 3_000;
 
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
@@ -309,7 +313,6 @@ function reindexHistory(db: Database): void {
 
 /** Statements prepared on one connection; replaced together when the store is repaired. */
 interface HistoryStatements {
-	upsertRow: Statement;
 	recent: Statement;
 	search: Statement;
 	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
@@ -324,10 +327,18 @@ export class HistoryStorage {
 	#addListener?: () => void;
 	#errorListener?: (error: unknown) => void;
 	#writeFailureReported = false;
-	/** Prompts accepted by {@link add} and not yet written, oldest first: always the drain's pending batch. */
+	/** Prompts accepted by {@link add} and not yet written, oldest first: those of `#batches`, then the drain's. */
 	#queued: QueuedPrompt[] = [];
 	/** Coalesces submitted prompts into one deferred transaction off the submit keystroke. */
 	#drain = new AsyncDrain<QueuedPrompt>(HISTORY_FLUSH_DELAY_MS, { unref: true });
+	/** Batches not written yet, oldest first. */
+	readonly #batches: PromptBatch[] = [];
+	/** The batch the worker was given: only ever the oldest, so the repair of a damaged store has it to itself. */
+	#posted: PromptBatch | undefined;
+	/** Runs while batches wait: an idle one costs tens of MB. */
+	#worker: Worker | undefined;
+	/** A blocking {@link #settle} runs, and takes new batches itself. */
+	#settling = false;
 	/** Negative stand-in ids handed out for queued prompts without a stored row, keyed by prompt. */
 	#provisionalIds = new Map<string, number>();
 
@@ -398,19 +409,10 @@ END;
 				AND typeof(h.session_id) = 'text' AND h.session_id != ''
 			ORDER BY h.created_at DESC, h.id DESC
 		`);
-		const upsertRow = this.#db.prepare(`
-INSERT INTO history (prompt, created_at, cwd, session_id)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(prompt) DO UPDATE SET
-	created_at = excluded.created_at,
-	cwd = excluded.cwd,
-	session_id = excluded.session_id,
-	use_count = history.use_count + 1
-		`);
 		const row = this.#db.prepare<HistoryRow, [number]>(
 			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE id = ?1 AND ${readableRowClause("")}`,
 		);
-		return { upsertRow, recent, search, sessionMatches, row };
+		return { recent, search, sessionMatches, row };
 	}
 
 	/**
@@ -465,12 +467,13 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	#close(): void {
-		// The drain handler runs synchronously, so queued prompts are committed
-		// before the checkpoint and before their statement is finalized, including
-		// in process.on("exit").
-		void this.#drain.flush();
+		// Blocks, for at most the time limit once the worker is writing: also process.on("exit") ends here.
+		const settled = this.#settle(performance.now() + CLOSE_TIMEOUT_MS);
+		if (!settled)
+			logger.warn("Prompt history is still being saved; closing without it", { prompts: this.#queued.length });
 		if (!this.#connected) return;
-		checkpointWal(this.#db);
+		// The disk that held the prompts up would hold the checkpoint up too.
+		if (settled) checkpointWal(this.#db);
 		this.#closeConnection();
 	}
 
@@ -480,7 +483,6 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#connected = false;
 		for (const stmt of this.#scanStmts.values()) stmt.finalize();
 		this.#scanStmts.clear();
-		this.#stmts.upsertRow.finalize();
 		this.#stmts.recent.finalize();
 		this.#stmts.search.finalize();
 		this.#stmts.sessionMatches.finalize();
@@ -488,30 +490,163 @@ ON CONFLICT(prompt) DO UPDATE SET
 		this.#db.close();
 	}
 
-	#insertBatch(rows: QueuedPrompt[]): void {
-		this.#db.transaction((rows: QueuedPrompt[]) => {
-			for (const row of rows) {
-				this.#stmts.upsertRow.run(row.prompt, row.createdAt, row.cwd ?? null, row.sessionId ?? null);
-			}
-		})(rows);
+	/** Queues one drained batch for the worker. */
+	#write(rows: QueuedPrompt[]): Promise<void> {
+		const batch: PromptBatch = {
+			rows,
+			state: new Int32Array(new SharedArrayBuffer(4)),
+			done: Promise.withResolvers<void>(),
+		};
+		this.#batches.push(batch);
+		if (!this.#posted && !this.#settling) this.#postNext();
+		return batch.done.promise;
 	}
 
-	/** Writes one drained batch in a single transaction; failures are logged and reported once per outage. */
-	#write(rows: QueuedPrompt[]): void {
-		this.#queued = [];
-		// Another process quarantined the store and recreated it at the same path (POSIX keeps this
-		// handle on the moved-aside file): writing there would lose the batch.
-		if (this.#connected) {
-			const identity = sqliteFileIdentity(this.#dbPath);
-			if (identity !== undefined && this.#identity !== undefined && identity !== this.#identity) {
-				this.#closeConnection();
-				this.#reopenUnrepaired();
-			}
+	#postNext(): void {
+		for (let batch = this.#batches[0]; batch; batch = this.#batches[0]) {
+			this.#followReplacement();
+			// A store left without a connection by a failed repair is repaired again, like a damaged one.
+			if (this.#connected && this.#post(batch)) return;
+			this.#finish(batch, () => this.#store(batch.rows));
 		}
-		// A store left without a connection by a failed repair is repaired again, like a damaged one.
-		let error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
-		if (!this.#connected || isSqliteCorruptionError(error))
-			error = this.#reopenRepaired() ?? this.#tryInsertBatch(rows);
+		this.#dropWorker();
+	}
+
+	/** False when the OS refused the thread; the batch is then written here, blocking. */
+	#post(batch: PromptBatch): boolean {
+		try {
+			this.#worker ??= this.#startWorker();
+		} catch (error) {
+			logger.warn("Could not start the history insert worker", { error: String(error) });
+			return false;
+		}
+		this.#posted = batch;
+		const request: InsertRequest = {
+			dbPath: this.#dbPath,
+			rows: batch.rows,
+			cell: batch.state.buffer as SharedArrayBuffer,
+		};
+		this.#worker.postMessage(request);
+		return true;
+	}
+
+	#startWorker(): Worker {
+		const worker = spawnHistoryInsertWorker();
+		const stopped = (message: string): void => {
+			if (this.#worker !== worker) return;
+			this.#dropWorker();
+			const batch = this.#posted;
+			if (!batch) return;
+			logger.warn("History insert worker stopped", { error: message });
+			// The transaction is stored whole or not at all, and a repeated one only counts a use twice.
+			const stored = Atomics.load(batch.state, 0) === InsertState.Stored;
+			this.#finish(batch, () => (stored ? undefined : this.#store(batch.rows)));
+			this.#postNext();
+		};
+		worker.addEventListener("message", (event: MessageEvent<InsertReply>) => {
+			const batch = this.#posted;
+			// A close gave up on it.
+			if (this.#worker !== worker || !batch) return worker.terminate();
+			const failure = event.data.error;
+			const error = failure && Object.assign(new Error(failure.message), { code: failure.code });
+			this.#finish(batch, () => (isSqliteCorruptionError(error) ? this.#store(batch.rows) : error));
+			this.#postNext();
+		});
+		worker.addEventListener("error", (event: ErrorEvent) => {
+			event.preventDefault();
+			stopped(event.message);
+		});
+		worker.addEventListener("close", () => stopped("it exited"));
+		return worker;
+	}
+
+	#dropWorker(): void {
+		const worker = this.#worker;
+		this.#worker = undefined;
+		worker?.terminate();
+	}
+
+	/** Takes `batch` off the queue and reports what `store` returned: the error, or undefined once it is stored. */
+	#finish(batch: PromptBatch, store: () => unknown): void {
+		this.#batches.shift();
+		this.#posted = undefined;
+		this.#queued.splice(0, batch.rows.length);
+		try {
+			this.#report(store());
+			batch.done.resolve();
+		} catch (error) {
+			batch.done.reject(error);
+		}
+	}
+
+	/**
+	 * Writes every queued prompt before returning; false when the worker's write was not done at `until`
+	 * (`performance.now()`), which leaves the rest unwritten. A worker that has not begun is not waited
+	 * for: the write happens here.
+	 */
+	#settle(until: number): boolean {
+		this.#settling = true;
+		try {
+			void this.#drain.flush();
+			let running = false;
+			for (let batch = this.#batches[0]; batch; batch = this.#batches[0]) {
+				const { rows, state } = batch;
+				if (running && !this.#posted) this.#post(batch);
+				const waits =
+					this.#posted === batch &&
+					(running ||
+						Atomics.compareExchange(state, 0, InsertState.Queued, InsertState.TakenBack) !== InsertState.Queued);
+				if (waits) {
+					for (let at = Atomics.load(state, 0); at <= InsertState.Running; at = Atomics.load(state, 0)) {
+						const left = until - performance.now();
+						if (left > 0) Atomics.wait(state, 0, at, left);
+						else {
+							// Its reply ends the worker; a batch it has not begun must not follow.
+							Atomics.compareExchange(state, 0, InsertState.Queued, InsertState.TakenBack);
+							this.#worker = undefined;
+							return false;
+						}
+					}
+					running = true;
+				}
+				const outcome = waits ? Atomics.load(state, 0) : InsertState.TakenBack;
+				if (outcome === InsertState.Stored) this.#finish(batch, () => undefined);
+				else if (outcome === InsertState.Failed) {
+					// Its reply, which says why, needs the event loop; writing again here could wait as long again.
+					this.#finish(batch, () => new Error("The history insert worker could not store the prompts"));
+				} else {
+					this.#followReplacement();
+					this.#finish(batch, () => this.#store(rows));
+				}
+			}
+			this.#dropWorker();
+			return true;
+		} finally {
+			this.#settling = false;
+		}
+	}
+
+	/**
+	 * Another process quarantined the store and recreated it at the same path (POSIX keeps this handle on
+	 * the moved-aside file): reading and writing there would miss the new one.
+	 */
+	#followReplacement(): void {
+		if (!this.#connected) return;
+		const identity = sqliteFileIdentity(this.#dbPath);
+		if (identity === undefined || this.#identity === undefined || identity === this.#identity) return;
+		this.#closeConnection();
+		this.#reopenUnrepaired();
+	}
+
+	/** Writes one batch here, repairing a damaged store. Returns the error, or undefined once it is stored. */
+	#store(rows: QueuedPrompt[]): unknown {
+		const error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
+		if (this.#connected && !isSqliteCorruptionError(error)) return error;
+		return this.#reopenRepaired() ?? this.#tryInsertBatch(rows);
+	}
+
+	/** Failures are logged, and reported once per outage. */
+	#report(error: unknown): void {
 		if (error !== undefined) {
 			logger.error("HistoryStorage add failed", { error: String(error) });
 			if (!this.#writeFailureReported) {
@@ -527,7 +662,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** The error writing `rows` failed with, or undefined once they are stored. */
 	#tryInsertBatch(rows: QueuedPrompt[]): unknown {
 		try {
-			this.#insertBatch(rows);
+			insertPrompts(this.#db, rows);
 			return undefined;
 		} catch (error) {
 			return error;
@@ -608,8 +743,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * bumps its use count on resubmission.
 	 * Recall and search see the prompt as soon as `add()` returns, but the write
 	 * is queued so the submit keystroke never waits on disk: queued prompts are
-	 * written in one transaction {@link HISTORY_FLUSH_DELAY_MS} later, or at once
-	 * by {@link flush}, {@link delete}, {@link HistoryStorage.close}, and the
+	 * written by a worker in one transaction {@link HISTORY_FLUSH_DELAY_MS} later, or at
+	 * once by {@link flush}, {@link delete}, {@link HistoryStorage.close}, and the
 	 * exit-only postmortem hook. Resolves once the write is done. Failures are
 	 * logged, not thrown; the error listener is notified once per outage until a
 	 * write succeeds.
@@ -640,7 +775,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * queued write created.
 	 */
 	delete(id: number): void {
-		void this.#drain.flush();
+		this.#settle(Number.POSITIVE_INFINITY);
 		// A failed repair leaves no store to delete from; the next write repairs it again.
 		if (!this.#connected) {
 			logger.warn("HistoryStorage delete skipped: the store is not open", { id });
@@ -777,7 +912,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 */
 	#queuedEntries(): HistoryEntry[] {
 		const entries = new Map<string, HistoryEntry>();
-		for (let index = this.#queued.length - 1; index >= 0; index--) {
+		// The worker may have stored its batch without having been heard yet.
+		const stored = this.#posted && Atomics.load(this.#posted.state, 0) === InsertState.Stored;
+		const first = stored ? this.#posted!.rows.length : 0;
+		for (let index = this.#queued.length - 1; index >= first; index--) {
 			const row = this.#queued[index];
 			const entry = entries.get(row.prompt);
 			if (entry) {
@@ -1128,5 +1266,30 @@ ON CONFLICT(prompt) DO UPDATE SET
 			sessionId: row.session_id ?? undefined,
 			useCount: row.use_count,
 		};
+	}
+}
+
+function spawnHistoryInsertWorker(): Worker {
+	const host = workerHostEntry();
+	return host
+		? new Worker(host, { type: "module", argv: [HISTORY_INSERT_WORKER_ARG] })
+		: new Worker(new URL("./history-insert-worker.ts", import.meta.url).href, { type: "module" });
+}
+
+/** Bundle probe: the worker answers a request for a database that does not exist, never the user's. */
+export async function smokeTestHistoryInsertWorker(): Promise<void> {
+	await using temp = await TempDir.create("omp-history-insert-");
+	const worker = spawnHistoryInsertWorker();
+	const answered = Promise.withResolvers<void>();
+	const timer = setTimeout(() => answered.reject(new Error("history insert worker did not answer")), 30_000);
+	worker.addEventListener("message", () => answered.resolve());
+	worker.addEventListener("error", (event: ErrorEvent) => answered.reject(new Error(event.message)));
+	try {
+		const request: InsertRequest = { dbPath: temp.join("history.db"), rows: [], cell: new SharedArrayBuffer(4) };
+		worker.postMessage(request);
+		await answered.promise;
+	} finally {
+		clearTimeout(timer);
+		worker.terminate();
 	}
 }
