@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `history://` and `session://` now accept a turn range written with a dash, such as `?turns=3-5`, as well as `?turns=3,5`.
+- `history://` and `session://` now accept a turn range written with a dash, such as `?turns=3-5`, as well as `?turns=3,5` ([#24187](https://github.com/can1357/oh-my-pi/pull/24187) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.14] - 2026-12-24
 
