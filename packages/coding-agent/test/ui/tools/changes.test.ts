@@ -1,11 +1,15 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { CodexSessionStore } from "../../../src/session/codex-session-store";
 import { fileChangeCalls } from "../../../src/session/transcript/file-change-calls";
 import "../../../src/ui/styles/tools/index";
 import "../../../src/ui/tools/index";
 import { printRows } from "../../../src/ui/print-rows";
 import { fileChangeToolCall, ToolBlock } from "../../../src/ui/transcript/tool-block";
+import { toolText } from "../../helpers/tool-text";
 
 const write = (file: string, lines: number) => ({
 	tool: "write",
@@ -69,6 +73,74 @@ describe("file change cards", () => {
 			],
 		});
 		expect(cards[0]?.args.path).toBeUndefined();
+	});
+});
+
+describe("cut-short patch cards", () => {
+	/** The card of a Codex `apply_patch` imported from its transcript. */
+	const importedPatchCard = async (changes: Record<string, unknown>): Promise<string> => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-codex-patch-"));
+		try {
+			const input = "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch";
+			const records = [
+				["session_meta", { id: "patch", cwd: root }],
+				["turn_context", { model: "gpt-5.3-codex" }],
+				["response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Fix" }] }],
+				["response_item", { type: "custom_tool_call", call_id: "patch", name: "apply_patch", input }],
+				["event_msg", { type: "patch_apply_end", call_id: "patch", success: true, changes }],
+				["response_item", { type: "custom_tool_call_output", call_id: "patch", output: "Success." }],
+			];
+			const file = path.join(root, "rollout-patch.jsonl");
+			await Bun.write(
+				file,
+				records
+					.map(([type, payload]) => JSON.stringify({ timestamp: new Date(0).toISOString(), type, payload }))
+					.join("\n"),
+			);
+			const manager = await new CodexSessionStore(root).load({
+				source: "codex",
+				id: "patch",
+				path: file,
+				cwd: root,
+				created: new Date(),
+				modified: new Date(),
+			});
+			const result = manager.buildSessionContext().messages.find(message => message.role === "toolResult");
+			if (result?.role !== "toolResult") throw new Error("no imported patch result");
+			return toolText({ name: "edit", args: { input }, result });
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	};
+	const update = { type: "update", unified_diff: "@@ -1 +1 @@\n-old\n+new\n", move_path: null };
+
+	it("counts the files of a many-file patch that got no card", async () => {
+		const changes = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`/w/file_${i}.ts`, update]));
+		const text = await importedPatchCard(changes);
+		expect(text).toContain("+8 more files changed");
+		expect(text).not.toContain("Diff preview omitted");
+	});
+
+	it("shows the kept file's diff beside the count of the file over the size limit", async () => {
+		const text = await importedPatchCard({
+			"/w/a.ts": update,
+			"/w/big.ts": { type: "add", content: "x\n".repeat(200_000) },
+		});
+		expect(text).toContain("new");
+		expect(text).toContain("+1 more file changed");
+	});
+
+	it("says a preview was omitted on a saved result that has a diff but no count", () => {
+		const text = toolText({
+			name: "edit",
+			args: {},
+			result: {
+				content: [],
+				details: { path: "/w/a.ts", diff: "-1|old\n+1|new", op: "update", diffOmitted: true },
+			},
+		});
+		expect(text).toContain("new");
+		expect(text).toContain("Diff preview omitted: change exceeds the preview limit.");
 	});
 });
 
