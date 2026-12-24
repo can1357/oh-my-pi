@@ -275,6 +275,61 @@ describe("omp gc subagent output", () => {
 		}
 	});
 
+	test("names the log an older transcript refers to by the file it is in", async () => {
+		// Before v19, log N was `<session>/N.<tool>.log`, read as `artifact://N`.
+		const meta = (artifactId: string): Entry => ({
+			details: { meta: { truncation: { direction: "tail", artifactId } } },
+		});
+		const old = (id: string, text: string, extra: Entry = {}) =>
+			result(id, undefined, { content: [{ type: "text", text: `${BIG}${text}` }], ...extra });
+		await writeFamily({
+			"Sub.jsonl": finished(
+				call("raw"),
+				old("raw", "[raw output: artifact://3]"),
+				call("cut"),
+				old("cut", "[Read artifact://5 for full output]", meta("5")),
+				call("meta"),
+				result("meta", undefined, meta("6")),
+				call("own"),
+				old("own", "[raw output: artifact://8]"),
+			),
+			"3.bash.log": "raw 3",
+			"5.bash.log": "cut 5",
+			"6.eval.log": "meta 6",
+			"Sub/8.bash.log": "own 8",
+			// A later resume counted from 0 again.
+			"local/3.log": "unrelated",
+			"local/5.log": "unrelated",
+		});
+		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 1, records: 4, errors: [] });
+		const messages = await readMessages("Sub.jsonl");
+		for (const [id, file] of [
+			["raw", "3.bash.log"],
+			["cut", "5.bash.log"],
+			["meta", "6.eval.log"],
+			["own", path.join("Sub", "8.bash.log")],
+		] as const) {
+			const text = JSON.stringify(toolResultOf(messages, id).content);
+			expect(text).toContain(EXPIRED);
+			expect(text).toContain(`Logs it referred to: ${file} in the root session's folder]`);
+			expect(spillUrlIds(text)).toEqual([]);
+		}
+	});
+
+	test.each<[string, Entry, Record<string, string>]>([
+		["is gone", { content: [{ type: "text", text: `${BIG}[raw output: artifact://3]` }] }, {}],
+		[
+			"could be either of two files",
+			{ details: { meta: { truncation: { direction: "tail", artifactId: "3" } } } },
+			{ "3.bash.log": "old", "local/3.log": "new" },
+		],
+	])("keeps a result whose log %s", async (_name, extra, files) => {
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a", undefined, extra)), ...files });
+		const before = await snapshot();
+		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, errors: [] });
+		expect(await snapshot()).toEqual(before);
+	});
+
 	test.each([
 		["a /tan clone", transcript([user("go"), call("a"), result("a", 1), say("ok")], [], { forkTrigger: "tan" })],
 		["an older clone", transcript([user("go"), call("a"), result("a", 1), say("ok")])],

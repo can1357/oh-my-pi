@@ -4,21 +4,32 @@
  * In a session family (a root transcript plus its artifact tree) that has been
  * idle, the successful tool results of finished Task subagents lose their text
  * to a marker. Only those transcripts are rewritten. No file is deleted: the
- * marker names every spill log (`local://<N>.log`) the result referred to, so
- * a full output saved there can still be read.
+ * marker names every spill log the result referred to (`local://<N>.log`, or
+ * the file of a log from before v19), so a full output saved there can still
+ * be read.
  */
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
-import { errorMessage, isEnoent, isRecord, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
+import {
+	errorMessage,
+	isEnoent,
+	isRecord,
+	legacySpillIdOfFileName,
+	legacySpillUrlIds,
+	spillFileName,
+	spillUrl,
+	spillUrlIds,
+} from "@oh-my-pi/pi-utils";
+import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { sessionArtifactsPath } from "../session/session-db-purge";
 import { CURRENT_SESSION_VERSION, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
 import type { FileSessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import { endsRunOnYield, yieldItem } from "../task/yield-sections";
 import { normalizeToolName } from "../tools/builtin-names";
+import { formatExpiredOutputNotice } from "../tools/output-meta-format";
 import { parseRecord, rewriteTranscript, transcriptLines } from "./gc-strip";
-
-const EXPIRED_OUTPUT = "Output expired: omp gc removed this old subagent tool output";
 
 /**
  * Built-in tools whose results are only output. Results that carry state,
@@ -177,8 +188,82 @@ function endsRun(message: JsonRecord): boolean {
 	return item !== undefined && endsRunOnYield(item, false);
 }
 
+/** Finds the logs on disk that a transcript of one session family refers to. */
+class FamilyLogs {
+	readonly #root: string;
+	readonly #listings = new Map<string, Promise<string[]>>();
+
+	/** @param root The root session's folder. */
+	constructor(root: string) {
+		this.#root = root;
+	}
+
+	#list(dir: string): Promise<string[]> {
+		let listing = this.#listings.get(dir);
+		if (!listing) {
+			listing = fs.readdir(dir).catch(error => {
+				if (isEnoent(error)) return [];
+				throw error;
+			});
+			this.#listings.set(dir, listing);
+		}
+		return listing;
+	}
+
+	/** The folders `transcript`'s logs can be in: the root's, which a Task shares, and those down to its own. */
+	#folders(transcript: string): string[] {
+		const folders = [this.#root];
+		for (let dir = sessionArtifactsPath(transcript); dir.length > this.#root.length; dir = path.dirname(dir)) {
+			folders.push(dir);
+		}
+		return folders;
+	}
+
+	/** Files that held spill `id` before v19 (`<id>.<tool>.log`), relative to the root session's folder. */
+	async #legacyFiles(transcript: string, id: number): Promise<string[]> {
+		const files: string[] = [];
+		for (const dir of this.#folders(transcript)) {
+			for (const name of await this.#list(dir)) {
+				if (legacySpillIdOfFileName(name) === id) files.push(path.relative(this.#root, path.join(dir, name)));
+			}
+		}
+		return files;
+	}
+
+	async #hasSpill(transcript: string, id: number): Promise<boolean> {
+		for (const dir of this.#folders(transcript)) {
+			if ((await this.#list(path.join(dir, LOCAL_ROOT_DIR))).includes(spillFileName(id))) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Names of the logs that `text`, a line of `transcript`, refers to. Undefined when
+	 * one cannot be told: its file is gone, or more than one file could be it.
+	 */
+	async names(transcript: string, text: string): Promise<string[] | undefined> {
+		const spills = new Set(spillUrlIds(text));
+		const legacy = new Set(legacySpillUrlIds(text));
+		for (const match of text.matchAll(ARTIFACT_ID_RE)) {
+			const id = Number(match[1]);
+			if (spills.has(id) || legacy.has(id)) continue;
+			// A bare id does not say which of the two file names it stands for.
+			const isSpill = await this.#hasSpill(transcript, id);
+			if (isSpill && (await this.#legacyFiles(transcript, id)).length > 0) return undefined;
+			(isSpill ? spills : legacy).add(id);
+		}
+		const names = [...spills].map(spillUrl);
+		for (const id of legacy) {
+			const files = await this.#legacyFiles(transcript, id);
+			if (files.length !== 1) return undefined;
+			names.push(`${files[0]} in the root session's folder`);
+		}
+		return names;
+	}
+}
+
 /** Plan expiring `file`; undefined unless it is a finished Task subagent's with output to expire. */
-async function planTranscript(file: string): Promise<SubagentOutputPlan | undefined> {
+async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<SubagentOutputPlan | undefined> {
 	const stat = await fs.lstat(file, { bigint: true });
 	// A rename would split hard links.
 	if (!stat.isFile() || stat.nlink !== 1n) return undefined;
@@ -219,10 +304,9 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 		}
 		const result = message && expirableResult(message);
 		if (!result) continue;
-		const ids = new Set(spillUrlIds(text));
-		for (const match of text.matchAll(ARTIFACT_ID_RE)) ids.add(Number(match[1]));
-		const logs = [...ids].map(spillUrl);
-		const marker = `[${EXPIRED_OUTPUT}${logs.length > 0 ? `. Logs it referred to: ${logs.join(", ")}` : ""}]`;
+		const logs = await familyLogs.names(file, text);
+		if (!logs) continue;
+		const marker = formatExpiredOutputNotice(logs);
 		expireResult(result, marker, plan.expiredAt);
 		const rewritten = JSON.stringify(record);
 		const saved = bytes.length - Buffer.byteLength(rewritten);
@@ -246,18 +330,20 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
  * is reported to `errors` and does not affect the others.
  */
 export async function planSubagentOutput(rootTranscript: string, errors: string[]): Promise<SubagentOutputPlan[]> {
+	const root = sessionArtifactsPath(rootTranscript);
 	try {
 		// Through a link, the tree could be another session's, whose root this family does not include.
-		if (!(await fs.lstat(sessionArtifactsPath(rootTranscript))).isDirectory()) return [];
+		if (!(await fs.lstat(root)).isDirectory()) return [];
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		throw error;
 	}
 	const plans: SubagentOutputPlan[] = [];
+	const familyLogs = new FamilyLogs(root);
 	for (const { file, aborted } of await listSubSessionFiles(rootTranscript, { includeCompressed: true })) {
 		if (aborted) continue;
 		try {
-			const plan = await planTranscript(file);
+			const plan = await planTranscript(file, familyLogs);
 			if (plan) plans.push(plan);
 		} catch (error) {
 			if (!isEnoent(error)) errors.push(`${file}: ${errorMessage(error)}`);
