@@ -11,8 +11,18 @@ import {
 	SvgRaster,
 } from "../../../../src/ui/transcript/figures";
 import { single } from "../messages/harness";
+import { tableChartSvg } from "../../../../src/ui/transcript/figures/table-chart";
 
 const cell = DEFAULT_FIGURE_CELL;
+
+test("a table whose chart cannot fit stays as the original table", () => {
+	const headers = ["Service", ...Array.from({ length: 24 }, (_, at) => `M${at + 1}`)];
+	const markdown = `${headers.join(" | ")}\n${headers.map(() => "---").join(" | ")}\n${Array.from(
+		{ length: 6 },
+		(_, row) => [`service ${row}`, ...Array.from({ length: 24 }, (_, at) => String(100 + at * 10 + row))].join(" | "),
+	).join("\n")}\n`;
+	expect(tableChartSvg(markdown)).toBeUndefined();
+});
 
 test("a room change redraws an SVG only when one of the rooms cuts it", async () => {
 	const room = signal<number | undefined>(40);

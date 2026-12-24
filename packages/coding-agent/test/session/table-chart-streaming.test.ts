@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as lexer from "@oh-my-pi/pi-tui/text/markdown/lexer";
-import { setTableCharts, splitTableCharts } from "../../src/session/transcript/table-chart";
+import { lookupTableChart, setTableCharts, splitTableCharts } from "../../src/session/transcript/table-chart";
 
 const TABLE = (n: number): string =>
 	`| Quarter | Revenue |\n| --- | --- |\n| Q1 | ${n} |\n| Q2 | ${n * 2} |\n| Q3 | ${n * 3} |\n| Q4 | ${n * 4} |\n`;
@@ -23,6 +23,19 @@ describe("splitTableCharts while streaming", () => {
 			expect(incremental).toEqual(whole);
 			splitTableCharts(prefix, true);
 		}
+	});
+
+	it("leaves the original table when its chart cannot fit", () => {
+		setTableCharts("always");
+		const headers = ["Service", ...Array.from({ length: 24 }, (_, at) => `M${at + 1}`)];
+		const markdown = `${headers.join(" | ")}\n${headers.map(() => "---").join(" | ")}\n${Array.from(
+			{ length: 6 },
+			(_, row) =>
+				[`service ${row}`, ...Array.from({ length: 24 }, (_, at) => String(100 + at * 10 + row))].join(" | "),
+		).join("\n")}\n`;
+		const table = lexer.lexMarkdown(markdown).find((token): token is lexer.Tokens.Table => token.type === "table")!;
+		expect(lookupTableChart(table)).toBeNull();
+		expect(splitTableCharts(markdown, false)).toEqual([{ kind: "markdown", text: markdown }]);
 	});
 
 	it("lexes only the text after the last finished table once one has finished", () => {
