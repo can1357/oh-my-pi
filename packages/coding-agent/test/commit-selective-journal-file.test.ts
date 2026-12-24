@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { type Stats, statSync } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { compressJournal, readArchiveId } from "@oh-my-pi/pi-coding-agent/commit/selective/journal-file";
@@ -46,7 +45,7 @@ describe("compressed change journal", () => {
 	it("reads the same records after each compression, with those of a resumed session last", async () => {
 		const { dir, records, plain } = await twoWrites();
 		await compressJournal(dir, 0o600, unchanged);
-		expect(await fs.exists(plain)).toBe(false);
+		expect(await fs.promises.exists(plain)).toBe(false);
 		expect(await new ChangeJournal(dir).read()).toEqual(records);
 
 		const resumed = new ChangeJournal(dir);
@@ -56,7 +55,7 @@ describe("compressed change journal", () => {
 		expect(all.slice(0, 2)).toEqual(records);
 
 		await compressJournal(dir, 0o600, unchanged);
-		expect(await fs.exists(plain)).toBe(false);
+		expect(await fs.promises.exists(plain)).toBe(false);
 		expect(await new ChangeJournal(dir).read()).toEqual(all);
 		expect(await replay(new ChangeJournal(dir))).toEqual([
 			["seed\n", "a\n"],
@@ -83,7 +82,7 @@ describe("compressed change journal", () => {
 		expect(grown.slice(0, 3)).toEqual(expected);
 
 		await compressJournal(dir, 0o600, unchanged);
-		expect(await fs.exists(plain)).toBe(false);
+		expect(await fs.promises.exists(plain)).toBe(false);
 		expect(await journal.read()).toEqual(grown);
 	});
 
@@ -93,21 +92,21 @@ describe("compressed change journal", () => {
 		expect(await new ChangeJournal(dir).read()).toEqual(records);
 
 		expect(await compressJournal(dir, 0o600, () => false)).toBeUndefined();
-		expect(await fs.exists(archive)).toBe(false);
+		expect(await fs.promises.exists(archive)).toBe(false);
 
 		let checks = 0;
 		expect(await compressJournal(dir, 0o600, () => checks++ === 0)).toBeUndefined();
-		expect(await fs.exists(plain)).toBe(true);
+		expect(await fs.promises.exists(plain)).toBe(true);
 		expect(await new ChangeJournal(dir).read()).toEqual(records);
 	});
 
 	it("makes an append that arrives during compression wait, and keeps it", async () => {
 		const { dir, records, plain } = await twoWrites();
-		const size = (await fs.stat(plain)).size;
+		const size = (await fs.promises.stat(plain)).size;
 		const journal = new ChangeJournal(dir);
 		const sizes: number[] = [];
 		const compressed = compressJournal(dir, 0o600, () => {
-			sizes.push(statSync(plain).size);
+			sizes.push(fs.statSync(plain).size);
 			// Time for an append that does not wait to land before the plain file is removed.
 			Bun.sleepSync(20);
 			return true;
@@ -131,8 +130,8 @@ describe("compressed change journal", () => {
 		} finally {
 			lock?.release();
 		}
-		expect(await fs.exists(plain)).toBe(true);
-		expect(await fs.exists(archive)).toBe(false);
+		expect(await fs.promises.exists(plain)).toBe(true);
+		expect(await fs.promises.exists(archive)).toBe(false);
 	});
 
 	it("replays a write after compression by a writer that had not seen the last archived one", async () => {
@@ -165,13 +164,13 @@ describe("compressed change journal", () => {
 		};
 
 		/** Main writes A and B, the worker B, `between` runs, then main writes A and B; returns what B replays. */
-		async function replayB(between: (dir: string, worker: ChangeJournal, seen: Stats) => Promise<void>) {
+		async function replayB(between: (dir: string, worker: ChangeJournal, seen: fs.Stats) => Promise<void>) {
 			const dir = await artifactsDir();
 			const main = new ChangeJournal(dir);
 			const worker = new ChangeJournal(dir);
 			await write(main, A, "s\n", "a\n");
 			await write(main, B, "s\n", "b\n");
-			const seen = await fs.stat(path.join(dir, CHANGE_JOURNAL_FILE));
+			const seen = await fs.promises.stat(path.join(dir, CHANGE_JOURNAL_FILE));
 			await write(worker, B, "b\n", "b\nx\n");
 			await between(dir, worker, seen);
 			await write(main, A, "a\n", "a\ny\n");
@@ -205,18 +204,18 @@ describe("compressed change journal", () => {
 					const plain = path.join(dir, CHANGE_JOURNAL_FILE);
 					// A second link keeps the inode, so the new journal can be put back into it on any filesystem.
 					const kept = path.join(dir, "kept");
-					await fs.link(plain, kept);
+					await fs.promises.link(plain, kept);
 					const probe = await artifactsDir();
 					await write(new ChangeJournal(probe), C, "s\n", "c\n");
-					const padding = seen.size - (await fs.stat(path.join(probe, CHANGE_JOURNAL_FILE))).size;
+					const padding = seen.size - (await fs.promises.stat(path.join(probe, CHANGE_JOURNAL_FILE))).size;
 					for (let round = 0; round < compressions; round++) {
 						await compressJournal(dir, 0o600, unchanged);
 						await write(worker, C + String(round).repeat(padding), "s\n", "c\n");
 					}
-					await fs.writeFile(kept, await fs.readFile(plain));
-					await fs.rename(kept, plain);
-					await fs.utimes(plain, seen.mtimeMs / 1000, seen.mtimeMs / 1000);
-					const { size, ino, mtimeMs } = await fs.stat(plain);
+					await fs.promises.writeFile(kept, await fs.promises.readFile(plain));
+					await fs.promises.rename(kept, plain);
+					await fs.promises.utimes(plain, seen.mtimeMs / 1000, seen.mtimeMs / 1000);
+					const { size, ino, mtimeMs } = await fs.promises.stat(plain);
 					expect({ size, ino, mtimeMs }).toEqual({ size: seen.size, ino: seen.ino, mtimeMs: seen.mtimeMs });
 				});
 				expect(replayed).toEqual(everyWrite);
@@ -277,12 +276,12 @@ describe("compressed change journal", () => {
 		await expect(new ChangeJournal(dir).read()).rejects.toThrow("Cannot decompress change journal");
 		await expect(compressJournal(dir, 0o600, unchanged)).rejects.toThrow("Cannot decompress change journal");
 		expect(await Bun.file(plain).text()).toBe(text);
-		expect(await fs.exists(archive)).toBe(true);
+		expect(await fs.promises.exists(archive)).toBe(true);
 	});
 
 	it("does not join a torn last line to the record after it", async () => {
 		const { dir, records, plain } = await twoWrites();
-		await fs.appendFile(plain, '{"type":"cha');
+		await fs.promises.appendFile(plain, '{"type":"cha');
 		await compressJournal(dir, 0o600, unchanged);
 		const resumed = new ChangeJournal(dir);
 		record(resumed, "a\nbé\n", "c\n");

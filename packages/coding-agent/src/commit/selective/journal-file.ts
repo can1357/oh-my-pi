@@ -7,8 +7,7 @@
  * leaves the same records in both. {@link joinJournal} recognizes that: the plain file wins, since only
  * it can have grown.
  */
-import { unlinkSync } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { CHANGE_JOURNAL_ARCHIVE_FILE, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
@@ -48,7 +47,7 @@ export async function readArchiveId(dir: string): Promise<string> {
 export async function readJournalArchive(file: string): Promise<Buffer> {
 	let packed: Buffer;
 	try {
-		packed = await fs.readFile(file);
+		packed = await fs.promises.readFile(file);
 	} catch (error) {
 		if (isEnoent(error)) return EMPTY;
 		throw error;
@@ -83,7 +82,7 @@ export async function readJournalLines(dir: string): Promise<Buffer> {
 	// The plain file first: compression finishing in between then leaves its records in both reads, not in neither.
 	let live = EMPTY;
 	try {
-		live = await fs.readFile(path.join(dir, CHANGE_JOURNAL_FILE));
+		live = await fs.promises.readFile(path.join(dir, CHANGE_JOURNAL_FILE));
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
@@ -121,7 +120,7 @@ async function archiveJournal(dir: string, mode: number, unchanged: () => boolea
 	// A fixed name, so the next run reuses what a killed one left; `.zst` keeps filesystem compression off it.
 	const staged = path.join(dir, `${CHANGE_JOURNAL_FILE}.tmp.zst`);
 	try {
-		const handle = await fs.open(staged, "w", mode);
+		const handle = await fs.promises.open(staged, "w", mode);
 		try {
 			await handle.writeFile(packed);
 			await handle.sync();
@@ -134,11 +133,12 @@ async function archiveJournal(dir: string, mode: number, unchanged: () => boolea
 		if (!unchanged()) return undefined;
 		await replaceFileAtomically(staged, archive);
 	} finally {
-		await fs.rm(staged, { force: true });
+		await fs.promises.rm(staged, { force: true });
 	}
 	// The archive's name must be durable before the plain file's removal can be.
 	await syncDirectory(dir);
 	if (!unchanged()) return undefined;
-	unlinkSync(path.join(dir, CHANGE_JOURNAL_FILE));
+	// Synchronous, so nothing in this process runs between the check and the removal.
+	fs.unlinkSync(path.join(dir, CHANGE_JOURNAL_FILE));
 	return packed.length - previousSize;
 }
