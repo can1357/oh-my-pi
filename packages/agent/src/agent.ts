@@ -13,6 +13,7 @@ import {
 	type ImageContent,
 	type Message,
 	type Model,
+	type ModelDoses,
 	type ProviderSessionState,
 	type ServiceTier,
 	type SimpleStreamOptions,
@@ -258,6 +259,8 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	minP?: number;
 	presencePenalty?: number;
 	repetitionPenalty?: number;
+	/** MLP neurons to dose, sent only while `modelId` is the current model. */
+	doses?: ModelDoses;
 	serviceTier?: ServiceTier;
 	/**
 	 * Per-call effective service-tier resolver. When set, it authoritatively
@@ -473,6 +476,7 @@ export class Agent {
 	#temperature?: number;
 	#topP?: number;
 	#topK?: number;
+	#doses?: ModelDoses;
 	#minP?: number;
 	#presencePenalty?: number;
 	#repetitionPenalty?: number;
@@ -610,6 +614,7 @@ export class Agent {
 		this.#temperature = opts.temperature;
 		this.#topP = opts.topP;
 		this.#topK = opts.topK;
+		this.#doses = opts.doses;
 		this.#minP = opts.minP;
 		this.#presencePenalty = opts.presencePenalty;
 		this.#repetitionPenalty = opts.repetitionPenalty;
@@ -709,6 +714,23 @@ export class Agent {
 		if (wire) return wire.dialect ? [] : [...wire.tools];
 		if (this.#ownedDialect(model)) return [];
 		return normalizeTools(this.#toolsForModel(model), this.#toolOptions()) ?? [];
+	}
+
+	/**
+	 * Active definitions for context accounting, including tools described in an in-band dialect.
+	 * Unlike {@link liveWireTools}, omit standby tools and reuse the current model's pinned definitions.
+	 */
+	contextTools(): readonly Tool[] | undefined {
+		const model = this.#state.model;
+		if (!model) return undefined;
+		const wire = this.#wireToolsFor(model);
+		if (wire) return wire.tools;
+		try {
+			return normalizeTools(this.#toolsForModel(model), this.#toolOptions(this.#ownedDialect(model))) ?? [];
+		} catch {
+			// Let the context viewer inspect individual tools when a schema cannot be serialized.
+			return undefined;
+		}
 	}
 
 	/** The committed tool head requests send, if one is pinned; see {@link commitWireTools}. */
@@ -958,6 +980,15 @@ export class Agent {
 		this.#topK = value;
 	}
 
+	/** The neurons to dose and the model they belong to. */
+	get doses(): ModelDoses | undefined {
+		return this.#doses;
+	}
+
+	set doses(value: ModelDoses | undefined) {
+		this.#doses = value;
+	}
+
 	get minP(): number | undefined {
 		return this.#minP;
 	}
@@ -1153,6 +1184,7 @@ export class Agent {
 			minP: this.#minP,
 			presencePenalty: this.#presencePenalty,
 			repetitionPenalty: this.#repetitionPenalty,
+			doses: this.#doses?.modelId === this.#state.model?.id ? this.#doses?.neurons : undefined,
 			hideThinkingSummary: this.#hideThinkingSummary,
 			providerSessionState: this.#providerSessionState,
 			thinkingBudgets: this.#thinkingBudgets,

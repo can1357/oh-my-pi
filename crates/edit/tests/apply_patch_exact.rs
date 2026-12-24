@@ -9,6 +9,87 @@ fn update(body: &str) -> String {
 	format!("*** Begin Patch\n*** Update File: fixture.txt\n{body}\n*** End Patch")
 }
 
+/// A row starting with `-`/`+` is content even when it reads `--- x` /
+/// `+++ x`, with or without an `@@` line and wherever the row sits in the hunk.
+#[tokio::test]
+async fn diff_header_like_rows_are_hunk_content() {
+	const SQL: &str = "SELECT 1;\n-- old comment\nSELECT 2;\n";
+	const SQL_AFTER: &str = "SELECT 1;\n-- new comment\nSELECT 2;\n";
+	for (before, body, after) in [
+		(SQL, "@@\n SELECT 1;\n--- old comment\n+-- new comment\n SELECT 2;", SQL_AFTER),
+		(SQL, " SELECT 1;\n--- old comment\n+-- new comment\n SELECT 2;", SQL_AFTER),
+		(SQL, "--- old comment\n+-- new comment\n SELECT 2;", SQL_AFTER),
+		("int i;\ni++;\n", "@@\n int i;\n+++ i;\n i++;", "int i;\n++ i;\ni++;\n"),
+		("int i;\ni++;\n", " int i;\n+++ i;\n i++;", "int i;\n++ i;\ni++;\n"),
+		(
+			"head\n-- removed\n- \nold\nend\n",
+			"@@\n head\n--- removed\n-- \n-old\n+new\n end",
+			"head\nnew\nend\n",
+		),
+		(
+			"head\n-- old\n++ old\nend\n",
+			"@@\n head\n--- old\n-++ old\n+-- new\n+++ new\n end",
+			"head\n-- new\n++ new\nend\n",
+		),
+		// A header-less first hunk before a bare or context `@@` is content, not
+		// a file header.
+		(
+			"-- drop me\nSELECT 1;\nx\nSELECT 2;\n",
+			"--- drop me\n@@\n SELECT 1;\n-x\n+y\n SELECT 2;",
+			"SELECT 1;\ny\nSELECT 2;\n",
+		),
+		(
+			"-- drop me\nSELECT 1;\nx\nSELECT 2;\n",
+			"--- drop me\n+++ added\n@@ SELECT 1;\n-x\n+y\n SELECT 2;",
+			"++ added\nSELECT 1;\ny\nSELECT 2;\n",
+		),
+		// Naming the updated file without git's prefix is still content.
+		(
+			"-- fixture.txt\nSELECT 1;\n",
+			"--- fixture.txt\n@@\n SELECT 1;\n+SELECT 2;",
+			"SELECT 1;\nSELECT 2;\n",
+		),
+	] {
+		let workspace = common::Workspace::new(EditMode::ApplyPatch);
+		workspace.write("fixture.txt", before);
+		workspace
+			.apply_raw(&update(body), &common::DiskWriter::default())
+			.await
+			.unwrap_or_else(|error| panic!("{body:?}: {error}"));
+		assert_eq!(workspace.read("fixture.txt").as_deref(), Some(after), "{body:?}");
+	}
+}
+
+/// A unified-diff file header opening the body is dropped before a unified
+/// range header, and before a bare `@@` when it names the updated file, so a
+/// `git diff`-shaped update still applies.
+#[tokio::test]
+async fn leading_unified_file_header_is_dropped() {
+	const HUNK: &str = " a\n-b\n+B\n c";
+	for header in [
+		"--- a/fixture.txt\n+++ b/fixture.txt\n",
+		"--- a/sub/fixture.txt\n+++ b/sub/fixture.txt\n",
+		"diff --git a/fixture.txt b/fixture.txt\nindex 1234567..89abcde 100644\n--- \
+		 a/fixture.txt\n+++ b/fixture.txt\n",
+		"--- a/fixture.txt\n",
+		"+++ b/fixture.txt\n",
+		"\n--- a/fixture.txt\n+++ b/fixture.txt\n",
+		"diff --git a/fixture.txt b/fixture.txt\n\nindex 1234567..89abcde 100644\n\n--- \
+		 a/fixture.txt\n+++ b/fixture.txt\n",
+	] {
+		for range in ["@@ -1,3 +1,3 @@", "@@"] {
+			let workspace = common::Workspace::new(EditMode::ApplyPatch);
+			workspace.write("fixture.txt", "a\nb\nc\n");
+			let body = format!("{header}{range}\n{HUNK}");
+			workspace
+				.apply_raw(&update(&body), &common::DiskWriter::default())
+				.await
+				.unwrap_or_else(|error| panic!("{body:?}: {error}"));
+			assert_eq!(workspace.read("fixture.txt").as_deref(), Some("a\nB\nc\n"), "{body:?}");
+		}
+	}
+}
+
 #[tokio::test]
 async fn rejects_materially_unmatched_lines_without_writes() {
 	for (before, body) in [
@@ -342,4 +423,63 @@ async fn delete_then_add_keeps_its_replacement_semantics() {
 		.await
 		.unwrap();
 	assert_eq!(workspace.read("fixture.txt").as_deref(), Some("replacement\n"));
+}
+
+async fn mismatch(before: &str, body: &str) -> String {
+	let workspace = common::Workspace::new(EditMode::ApplyPatch);
+	workspace.write("fixture.txt", before);
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_raw(&update(body), &writer)
+		.await
+		.unwrap_err()
+		.to_string();
+	assert!(writer.requests.lock().is_empty());
+	error
+}
+
+#[tokio::test]
+async fn a_near_miss_shows_only_the_rows_that_differ() {
+	let mut rows = (1..=100).map(|i| format!("record {i}")).collect::<Vec<_>>();
+	let before = format!("header\n{}\n", rows.join("\n"));
+	rows[90] = "record 9l".to_owned();
+	let one = mismatch(&before, &format!("@@\n-{}\n+replacement", rows.join("\n-"))).await;
+	assert_eq!(
+		one,
+		"Failed to find expected lines in fixture.txt:\nClosest match near line 2, 1 of 100 lines \
+		 differ:\n  line 92:\n    expected: record 9l\n    actual:   record 91"
+	);
+
+	for row in &mut rows[25..35] {
+		row.push_str(" changed");
+	}
+	let many = mismatch(&before, &format!("@@\n-{}\n+replacement", rows.join("\n-"))).await;
+	assert!(many.contains("line 27:") && many.contains("record 28 changed"), "{many}");
+	assert!(!many.contains("record 29"), "{many}");
+	assert!(many.contains("11 of 100 lines differ"), "{many}");
+	assert!(many.ends_with("… 8 more; re-read lines 2-101"), "{many}");
+}
+
+#[tokio::test]
+async fn a_long_row_is_shown_around_its_first_difference() {
+	let (prefix, suffix) = ("界".repeat(540), "語".repeat(60));
+	let before = format!("header\n{prefix};{suffix}\n");
+	let error = mismatch(&before, &format!("@@\n-{prefix}.{suffix}\n+replacement")).await;
+	assert!(error.contains("界.語") && error.contains("界;語"), "{error}");
+	assert!(error.chars().count() < 350, "{error}");
+}
+
+#[tokio::test]
+async fn a_hunk_that_matches_above_the_search_start_is_not_called_a_near_miss() {
+	let before = "header\nfirst item\nsecond item\nfirst items\n";
+	let error = mismatch(before, "@@\n-second item\n+second\n@@\n-first item\n+first").await;
+	assert!(error.contains("(hunk 2 of 2):\nThey match at line 2"), "{error}");
+	assert!(error.contains("(line 4)"), "{error}");
+	assert!(!error.contains("first items"), "{error}");
+}
+
+#[tokio::test]
+async fn an_unrelated_file_keeps_the_expected_rows_in_the_error() {
+	let error = mismatch("unrelated\n", "@@\n-const limit = 1200;\n+const limit = 800;").await;
+	assert_eq!(error, "Failed to find expected lines in fixture.txt:\nconst limit = 1200;");
 }
