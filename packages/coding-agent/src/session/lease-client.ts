@@ -19,12 +19,15 @@ export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { 
 export type LeaseWorkerInput =
 	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
 	| ({ type: "request"; posted: boolean } & LeaseRequest)
-	| { type: "ack"; id: string; error?: string };
+	| { type: "ack"; id: string; error?: string }
+	| { type: "close" };
 export type LeaseWorkerEvent =
 	| { type: "control"; id: string; control: MoveControl }
 	/** A posted request's reply is on the reply port. */
 	| { type: "replied" }
-	| { type: "lost"; error: string };
+	| { type: "lost"; error: string }
+	/** The answer to `close`: no socket is left open. */
+	| { type: "closed" };
 
 /** How long the daemon may take to answer before its endpoint counts as {@link stalled}. */
 const REPLY_TIMEOUT_MS = 10_000;
@@ -57,7 +60,10 @@ class LeaseBridge {
 		this.#replies = port1;
 		this.#worker.addEventListener("message", (event: MessageEvent<LeaseWorkerEvent>) => {
 			const message = event.data;
-			if (message.type === "lost") this.close();
+			if (message.type === "closed") this.#worker.terminate();
+			// A move control still on its way must not freeze a realm its thaw can no longer reach.
+			else if (this.#closed) return;
+			else if (message.type === "lost") this.close();
 			else if (message.type === "replied") this.#drain();
 			else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
 		});
@@ -90,7 +96,8 @@ class LeaseBridge {
 	}
 
 	/**
-	 * Shut the worker and its connection. The daemon keeps this process's claims for it a while
+	 * Shut the connection, then the worker: ending the thread alone leaves its sockets open, and the
+	 * daemon refuses the next bridge a claim this one still holds. The daemon keeps this process's claims for it a while
 	 * (`SessionLeasesModule.disconnected`, or the next daemon image), so every lease held through
 	 * this bridge goes back to the offline queue, keeps writing, and is claimed again through the
 	 * next bridge.
@@ -102,7 +109,7 @@ class LeaseBridge {
 		clearTimeout(this.#watchdog);
 		if (bridges.get(this.endpoint) === this) bridges.delete(this.endpoint);
 		this.#replies.close();
-		this.#worker.terminate();
+		this.#worker.postMessage({ type: "close" } satisfies LeaseWorkerInput);
 		for (const lease of heldKeys.values()) {
 			if (lease.client !== this) continue;
 			lease.client = undefined;

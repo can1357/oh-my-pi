@@ -45,6 +45,11 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 			// not know this connection's listener anyway.
 			awaitRestart: false,
 		});
+		// The host closed the bridge while this connected.
+		if (lost) {
+			daemon?.close();
+			throw new Error("Session lease daemon connection was lost");
+		}
 		if (!daemon) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
 			nextProbeAt = performance.now() + PROBE_RETRY_MS;
@@ -125,6 +130,11 @@ function receive(data: unknown): void {
 			return;
 		case "request":
 			queue = queue.then(() => serve(message));
+			return;
+		case "close":
+			disconnect(new Error("Session lease bridge closed"));
+			// A request still connecting closes its own socket before it settles.
+			void queue.then(() => host.postMessage({ type: "closed" } satisfies LeaseWorkerEvent));
 			return;
 		case "ack":
 			if (!lost) {

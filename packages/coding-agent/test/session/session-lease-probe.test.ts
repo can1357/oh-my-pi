@@ -385,6 +385,46 @@ describe("session lease bridge", () => {
 		next!.release();
 	}, 30_000);
 
+	// Windows has no SIGSTOP to stall a daemon with.
+	it.skipIf(process.platform === "win32")(
+		"takes a claim back from a daemon that stalled past the reply deadline and then went on",
+		async () => {
+			await using _daemon = await IsolatedDaemon.running();
+			const peer = await daemonClient();
+			const { pid } = peer.welcome.daemon;
+			const profile = getSessionsDir();
+			const held = async (id: string) =>
+				(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] }))[0];
+			const id = Bun.randomUUIDv7();
+			const lease = tryAcquireSessionLease(id);
+			expect(await held(id)).toBe(true);
+			try {
+				process.kill(pid, "SIGSTOP");
+				try {
+					// Blocks until the deadline, then gives the connection up.
+					tryAcquireSessionLease(Bun.randomUUIDv7())!.release();
+				} finally {
+					process.kill(pid, "SIGCONT");
+				}
+				// The daemon granting a new claim means the next connection already asked for the old one.
+				await waitFor(async () => {
+					const next = Bun.randomUUIDv7();
+					const nextLease = tryAcquireSessionLease(next);
+					try {
+						return await held(next);
+					} finally {
+						nextLease!.release();
+					}
+				}, "a claim on the next connection");
+				lease!.assertHeld();
+			} finally {
+				lease!.release();
+			}
+			expect(await held(id)).toBe(false);
+		},
+		40_000,
+	);
+
 	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		const id = Bun.randomUUIDv7();
