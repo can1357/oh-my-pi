@@ -3524,20 +3524,27 @@ export class TurnRecovery {
 				// sibling minimum, one short-lived sibling block escalates a
 				// recoverable situation into the provider's multi-hour wait and
 				// trips the fail-fast cap below.
-				// The deadline merges every independent provider signal by
-				// longest-wins (mirroring extractRetryHint): the error-text hint
-				// (or heuristic fallback when hintless), the credential block
-				// the mark call persisted, and — when the usage report is a
-				// complete authority — its own reset, which replaces the
-				// heuristic instead of sleeping a guess.
+				// The hint merges only with THIS response's usage-report reset,
+				// longest-wins (mirroring extractRetryHint); inherited blocks
+				// (priorBlockedUntilMs / merged blockedUntilMs) apply solely to
+				// hintless errors, where the report is a complete authority.
 				usageLimitWaitMs = recordedUsageLimitOutcome.retryAfterMs;
-				if (recordedUsageLimitOutcome.reportResetAtMs !== undefined && parsedRetryAfterMs === undefined) {
-					// A hintless error can still carry an authoritative
-					// usage-report window: it replaces THIS call's 30-minute
-					// heuristic guess in both directions — sleeping the guess
-					// past a shorter reported reset overshoots, and vice
-					// versa.
-					usageLimitWaitMs = Math.max(0, recordedUsageLimitOutcome.reportResetAtMs - Date.now());
+				if (recordedUsageLimitOutcome.reportResetAtMs !== undefined) {
+					const reportRemainingMs = Math.max(0, recordedUsageLimitOutcome.reportResetAtMs - Date.now());
+					if (parsedRetryAfterMs === undefined) {
+						// A hintless error can still carry an authoritative
+						// usage-report window: it replaces THIS call's 30-minute
+						// heuristic guess in both directions — sleeping the guess
+						// past a shorter reported reset overshoots, and vice
+						// versa.
+						usageLimitWaitMs = reportRemainingMs;
+					} else if (reportRemainingMs > usageLimitWaitMs) {
+						// With a hint, the report's own window is still THIS
+						// response's signal: waiting on a 60s hint past a
+						// 2-hour weekly reset would retry an exhausted account
+						// until the retry budget drains.
+						usageLimitWaitMs = reportRemainingMs;
+					}
 				}
 				if (
 					parsedRetryAfterMs === undefined &&

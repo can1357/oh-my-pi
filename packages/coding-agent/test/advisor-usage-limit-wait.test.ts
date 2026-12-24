@@ -34,6 +34,16 @@ describe("planAdvisorUsageLimitWait", () => {
 			20_000,
 		],
 		[
+			"keeps the response's usage-report reset authoritative over a shorter hint",
+			{
+				retryAfterMs: 60_000,
+				reportResetAtMs: NOW + 2 * 60 * 60_000,
+				blockedUntilMs: NOW + 2 * 60 * 60_000,
+				retry: { maxDelayMs: 300_000 },
+			},
+			undefined,
+		],
+		[
 			"uses a complete usage-report reset over a longer hintless heuristic block",
 			{
 				blockedUntilMs: NOW + 60_000,
