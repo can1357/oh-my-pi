@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OpenAI remote compaction rejecting short audio clips as too large by counting input audio as media instead of its base64 text ([#24055](https://github.com/can1357/oh-my-pi/issues/24055), [#24079](https://github.com/can1357/oh-my-pi/pull/24079) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
