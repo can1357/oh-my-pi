@@ -84,7 +84,6 @@
 		"check": "bun run --parallel check:ts check:rs check:defaults",
 		"check:defaults": "bun --cwd=packages/coding-agent run check:defaults",
 		"check:ts": "bun scripts/ci-check-ts.ts",
-		"check:tools": "bun run --parallel --no-exit-on-error check:tools:lint check:tools:format",
 		"check:tools:lint": "oxlint .",
 		"check:tools:format": "oxfmt --check 'packages/*/src/**/*.{ts,tsx}' 'packages/*/{test,bench,examples,scripts}/**/*.ts' 'packages/*/*.ts' 'scripts/**/*.ts'",
 		"check:rs": "bun scripts/run-rs-task.ts check:rs",

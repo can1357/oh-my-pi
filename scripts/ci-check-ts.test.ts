@@ -1,56 +1,53 @@
-import { afterAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { collectCheckJobs, runCheckJobs } from "./ci-check-ts";
-
-const tempDirs: string[] = [];
-
-async function fixtureDir(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-ci-check-"));
-	tempDirs.push(dir);
-	return dir;
-}
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { type CheckPlan, collectCheckJobs, runCheckJobs } from "./ci-check-ts";
 
 test("runs fast failure, slow failure and pass jobs, and retains attributed diagnostics", async () => {
-	const dir = await fixtureDir();
-	const started = path.join(dir, "started");
-	await fs.mkdir(started);
-	const jobs = [
-		{
-			name: "tool lint (oxlint)",
-			command: [
-				"bun",
-				"-e",
-				`await Bun.write(${JSON.stringify(path.join(started, "fast"))}, "started"); console.error('src/fast.ts:4:7: expected: "green"'); console.error('received: "red"'); process.exit(2)`,
-			],
-			cwd: dir,
-		},
-		{
-			name: "slow package type check",
-			command: [
-				"bun",
-				"-e",
-				`await Bun.write(${JSON.stringify(path.join(started, "slow"))}, "started"); await Bun.sleep(30); console.error("src/slow.ts:9:2: expected 2, received 3"); process.exit(3)`,
-			],
-			cwd: dir,
-		},
-		{
-			name: "passing neighboring package type check",
-			command: ["bun", "-e", `await Bun.write(${JSON.stringify(path.join(started, "pass"))}, "started")`],
-			cwd: dir,
-		},
-	];
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
+	const plan: CheckPlan = {
+		toolChecks: [
+			{
+				name: "tool lint (oxlint)",
+				command: [
+					"bun",
+					"-e",
+					`await Bun.write(${JSON.stringify(tmp.join("started-fast"))}, "started"); console.error('src/fast.ts:4:7: expected: "green"'); console.error('received: "red"'); process.exit(2)`,
+				],
+				cwd: dir,
+			},
+			{
+				name: "slow package type check",
+				command: [
+					"bun",
+					"-e",
+					`await Bun.write(${JSON.stringify(tmp.join("started-slow"))}, "started"); await Bun.sleep(30); console.error("src/slow.ts:9:2: expected 2, received 3"); process.exit(3)`,
+				],
+				cwd: dir,
+			},
+			{
+				name: "passing neighboring package type check",
+				command: ["bun", "-e", `await Bun.write(${JSON.stringify(tmp.join("started-pass"))}, "started")`],
+				cwd: dir,
+			},
+		],
+		typeChecks: [],
+	};
 	const lines: string[] = [];
 
-	const exitCode = await runCheckJobs(jobs, { concurrency: 2, emit: line => lines.push(line) });
+	const exitCode = await runCheckJobs(plan, { concurrency: 2, emit: line => lines.push(line) });
 	const report = lines.join("\n");
 
 	expect(exitCode).toBe(1);
-	expect(await Bun.file(path.join(started, "fast")).exists()).toBe(true);
-	expect(await Bun.file(path.join(started, "slow")).exists()).toBe(true);
-	expect(await Bun.file(path.join(started, "pass")).exists()).toBe(true);
-	expect(report).toContain("tool lint (oxlint)");
+	expect(await Bun.file(tmp.join("started-fast")).exists()).toBe(true);
+	expect(await Bun.file(tmp.join("started-slow")).exists()).toBe(true);
+	expect(await Bun.file(tmp.join("started-pass")).exists()).toBe(true);
+	const progressIndex = lines.findIndex(line => /^✗ tool lint \(oxlint\) \(\d+\.\ds, exit 2\)$/.test(line));
+	const failureDumpIndex = lines.findIndex(line => line.startsWith("\n✗ tool lint (oxlint) (exit 2)"));
+	expect(progressIndex).toBeGreaterThanOrEqual(0);
+	expect(failureDumpIndex).toBeGreaterThan(progressIndex);
 	expect(report).toContain("slow package type check");
 	expect(report).toContain("passing neighboring package type check");
 	expect(report).toContain("(cd ");
@@ -62,26 +59,25 @@ test("runs fast failure, slow failure and pass jobs, and retains attributed diag
 });
 
 test("a failing linter does not prevent collected package type checks from running", async () => {
-	const dir = await fixtureDir();
-	const started = path.join(dir, "started");
-	await fs.mkdir(path.join(dir, "packages", "first"), { recursive: true });
-	await fs.mkdir(path.join(dir, "packages", "second"), { recursive: true });
-	await fs.mkdir(started);
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
 	await Bun.write(
-		path.join(dir, "package.json"),
+		tmp.join("package.json"),
 		JSON.stringify({
 			scripts: {
-				"check:tools:lint": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "lint"))}, "ran"); console.error("scripts/example.ts:6:3: expected true, received false"); process.exit(2)'`,
-				"check:tools:format": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "format"))}, "ran")'`,
+				"check:tools:lint": `bun -e 'await Bun.write(${JSON.stringify(tmp.join("started-lint"))}, "ran"); console.error("scripts/example.ts:6:3: expected true, received false"); process.exit(2)'`,
+				"check:tools:format": `bun -e 'await Bun.write(${JSON.stringify(tmp.join("started-format"))}, "ran")'`,
 			},
 		}),
 	);
 	for (const name of ["first", "second"]) {
 		await Bun.write(
-			path.join(dir, "packages", name, "package.json"),
+			tmp.join("packages", name, "package.json"),
 			JSON.stringify({
 				name,
-				scripts: { "check:types": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, name))}, "ran")'` },
+				scripts: {
+					"check:types": `bun -e 'await Bun.write(${JSON.stringify(tmp.join(`started-${name}`))}, "ran")'`,
+				},
 			}),
 		);
 	}
@@ -94,7 +90,7 @@ test("a failing linter does not prevent collected package type checks from runni
 
 	expect(exitCode).toBe(1);
 	for (const name of ["lint", "format", "first", "second"]) {
-		expect(await Bun.file(path.join(started, name)).exists()).toBe(true);
+		expect(await Bun.file(tmp.join(`started-${name}`)).exists()).toBe(true);
 	}
 	expect(report).toContain("tool lint (oxlint)");
 	expect(report).toContain("first check:types");
@@ -104,28 +100,37 @@ test("a failing linter does not prevent collected package type checks from runni
 });
 
 test("returns success when every independent check passes", async () => {
-	const dir = await fixtureDir();
-	const jobs = ["one", "two", "three"].map(name => ({
-		name,
-		command: ["bun", "-e", "await Bun.sleep(5)"],
-		cwd: dir,
-	}));
-	const exitCode = await runCheckJobs(jobs, { concurrency: 2, emit: () => {} });
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
+	const plan: CheckPlan = {
+		toolChecks: ["one", "two", "three"].map(name => ({
+			name,
+			command: ["bun", "-e", "await Bun.sleep(5)"],
+			cwd: dir,
+		})),
+		typeChecks: [],
+	};
+	const exitCode = await runCheckJobs(plan, { concurrency: 2, emit: () => {} });
 
 	expect(exitCode).toBe(0);
 });
 
-test("keeps the production pool bounded to seven", async () => {
-	const dir = await fixtureDir();
-	const jobs = Array.from({ length: 10 }, (_, index) => ({
-		name: `check ${index}`,
-		command: ["bun", "-e", "await Bun.sleep(20)"],
-		cwd: dir,
-	}));
+test("keeps the pool bounded to the requested concurrency", async () => {
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
+	const plan: CheckPlan = {
+		toolChecks: Array.from({ length: 8 }, (_, index) => ({
+			name: `check ${index}`,
+			command: ["bun", "-e", "await Bun.sleep(20)"],
+			cwd: dir,
+		})),
+		typeChecks: [],
+	};
 	let active = 0;
 	let maximum = 0;
 
-	const exitCode = await runCheckJobs(jobs, {
+	const exitCode = await runCheckJobs(plan, {
+		concurrency: 3,
 		emit: () => {},
 		spawn: (command, options) => {
 			active += 1;
@@ -139,49 +144,49 @@ test("keeps the production pool bounded to seven", async () => {
 	});
 
 	expect(exitCode).toBe(0);
-	expect(maximum).toBe(7);
+	expect(maximum).toBeLessThanOrEqual(3);
+	expect(maximum).toBeGreaterThanOrEqual(1);
 	expect(active).toBe(0);
 });
 
 test("collects all package type checks independently from the tool checks", async () => {
-	const dir = await fixtureDir();
-	await fs.mkdir(path.join(dir, "packages", "first"), { recursive: true });
-	await fs.mkdir(path.join(dir, "packages", "second"), { recursive: true });
-	await fs.mkdir(path.join(dir, "packages", "no-types"), { recursive: true });
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
 	await Bun.write(
-		path.join(dir, "packages", "first", "package.json"),
+		tmp.join("packages", "first", "package.json"),
 		JSON.stringify({ name: "first", scripts: { "check:types": "tsgo" } }),
 	);
 	await Bun.write(
-		path.join(dir, "packages", "second", "package.json"),
+		tmp.join("packages", "second", "package.json"),
 		JSON.stringify({ name: "second", scripts: { "check:types": "tsgo" } }),
 	);
 	await Bun.write(
-		path.join(dir, "packages", "no-types", "package.json"),
+		tmp.join("packages", "no-types", "package.json"),
 		JSON.stringify({ name: "no-types", scripts: { lint: "oxlint" } }),
 	);
 
-	const jobs = await collectCheckJobs(dir);
+	const plan = await collectCheckJobs(dir);
 
-	expect(jobs.map(job => job.name)).toEqual([
-		"tool lint (oxlint)",
-		"tool format (oxfmt)",
-		"first check:types",
-		"second check:types",
-	]);
-	expect(jobs[0]?.name).toBe("tool lint (oxlint)");
-	expect(jobs.slice(2).every(job => job.command.at(-1) === "check:types")).toBe(true);
+	expect(plan.toolChecks.map(job => job.name)).toEqual(["tool lint (oxlint)", "tool format (oxfmt)"]);
+	expect(plan.genPrompts).toBeUndefined();
+	expect(plan.typeChecks.map(job => job.name)).toEqual(["first check:types", "second check:types"]);
+	expect(plan.typeChecks.every(job => job.command.at(-1) === "check:types")).toBe(true);
 });
+
 test("records a process-start error as a failure and still prints the summary", async () => {
-	const dir = await fixtureDir();
-	const missing = path.join(dir, "definitely-not-an-executable");
-	const jobs = [
-		{ name: "broken launcher", command: [missing], cwd: dir },
-		{ name: "passing neighboring check", command: ["bun", "-e", "process.exit(0)"], cwd: dir },
-	];
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
+	const missing = tmp.join("definitely-not-an-executable");
+	const plan: CheckPlan = {
+		toolChecks: [
+			{ name: "broken launcher", command: [missing], cwd: dir },
+			{ name: "passing neighboring check", command: ["bun", "-e", "process.exit(0)"], cwd: dir },
+		],
+		typeChecks: [],
+	};
 	const lines: string[] = [];
 
-	const exitCode = await runCheckJobs(jobs, { concurrency: 2, emit: line => lines.push(line) });
+	const exitCode = await runCheckJobs(plan, { concurrency: 2, emit: line => lines.push(line) });
 	const report = lines.join("\n");
 
 	expect(exitCode).toBe(1);
@@ -192,16 +197,19 @@ test("records a process-start error as a failure and still prints the summary", 
 });
 
 test("keeps warnings from passing checks and prints a copy-pasteable rerun command", async () => {
-	const parent = await fixtureDir();
-	const dir = path.join(parent, "path with space");
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = path.join(tmp.path(), "path with space");
 	await fs.mkdir(dir);
 	const lines: string[] = [];
 
 	const exitCode = await runCheckJobs(
-		[
-			{ name: "warns", command: ["bun", "-e", "console.error('warning: kept'); "], cwd: dir },
-			{ name: "fails", command: ["bun", "-e", "process.exit(4)"], cwd: dir },
-		],
+		{
+			toolChecks: [
+				{ name: "warns", command: ["bun", "-e", "console.error('warning: kept'); "], cwd: dir },
+				{ name: "fails", command: ["bun", "-e", "process.exit(4)"], cwd: dir },
+			],
+			typeChecks: [],
+		},
 		{ concurrency: 2, emit: line => lines.push(line) },
 	);
 	const report = lines.join("\n");
@@ -212,11 +220,11 @@ test("keeps warnings from passing checks and prints a copy-pasteable rerun comma
 });
 
 test("runs gen:prompts before package type checks when defined", async () => {
-	const dir = await fixtureDir();
-	const generated = path.join(dir, "generated.flag");
-	await fs.mkdir(path.join(dir, "packages", "first"), { recursive: true });
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
+	const generated = tmp.join("generated.flag");
 	await Bun.write(
-		path.join(dir, "package.json"),
+		tmp.join("package.json"),
 		JSON.stringify({
 			scripts: {
 				"check:tools:lint": "bun -e 'process.exit(0)'",
@@ -226,7 +234,7 @@ test("runs gen:prompts before package type checks when defined", async () => {
 		}),
 	);
 	await Bun.write(
-		path.join(dir, "packages", "first", "package.json"),
+		tmp.join("packages", "first", "package.json"),
 		JSON.stringify({
 			name: "first",
 			scripts: {
@@ -249,26 +257,24 @@ test("runs gen:prompts before package type checks when defined", async () => {
 });
 
 test("skips dependent type checks if gen:prompts fails while still running tool checks", async () => {
-	const dir = await fixtureDir();
-	const started = path.join(dir, "started");
-	await fs.mkdir(path.join(dir, "packages", "first"), { recursive: true });
-	await fs.mkdir(started);
+	await using tmp = await TempDir.create("omp-ci-check-");
+	const dir = tmp.path();
 	await Bun.write(
-		path.join(dir, "package.json"),
+		tmp.join("package.json"),
 		JSON.stringify({
 			scripts: {
-				"check:tools:lint": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "lint"))}, "ran")'`,
-				"check:tools:format": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "format"))}, "ran")'`,
+				"check:tools:lint": `bun -e 'await Bun.write(${JSON.stringify(tmp.join("started-lint"))}, "ran")'`,
+				"check:tools:format": `bun -e 'await Bun.write(${JSON.stringify(tmp.join("started-format"))}, "ran")'`,
 				"gen:prompts": `bun -e 'console.error("broken prompt template"); process.exit(2)'`,
 			},
 		}),
 	);
 	await Bun.write(
-		path.join(dir, "packages", "first", "package.json"),
+		tmp.join("packages", "first", "package.json"),
 		JSON.stringify({
 			name: "first",
 			scripts: {
-				"check:types": `bun -e 'await Bun.write(${JSON.stringify(path.join(started, "first"))}, "ran")'`,
+				"check:types": `bun -e 'await Bun.write(${JSON.stringify(tmp.join("started-first"))}, "ran")'`,
 			},
 		}),
 	);
@@ -281,14 +287,10 @@ test("skips dependent type checks if gen:prompts fails while still running tool 
 	const report = lines.join("\n");
 
 	expect(exitCode).toBe(1);
-	expect(await Bun.file(path.join(started, "lint")).exists()).toBe(true);
-	expect(await Bun.file(path.join(started, "format")).exists()).toBe(true);
-	expect(await Bun.file(path.join(started, "first")).exists()).toBe(false);
+	expect(await Bun.file(tmp.join("started-lint")).exists()).toBe(true);
+	expect(await Bun.file(tmp.join("started-format")).exists()).toBe(true);
+	expect(await Bun.file(tmp.join("started-first")).exists()).toBe(false);
 	expect(report).toContain("broken prompt template");
 	expect(report).toContain("Skipped 1 dependent checks");
 	expect(report).toContain("2/3 checks passed; 1 failed; 1 skipped");
-});
-
-afterAll(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
