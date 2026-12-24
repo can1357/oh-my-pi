@@ -252,16 +252,20 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT N
 		return this.#write(() => {
 			if (this.#marked(MODEL_PERF_BACKFILL_KEY)) return 0;
 			const live = byKey(this.#db.query<ModelPerfRow, []>(LIST_ROWS).all());
+			// New rows: `sums` must stay as it is for a repeat in a replaced file.
+			const merged: ModelPerfRow[] = [];
 			for (const sum of sums.values()) {
 				const row = live.get(sum.model_key);
-				if (!row) continue;
-				sum.samples += row.samples;
-				sum.output_tokens += row.output_tokens;
-				sum.gen_ms += row.gen_ms;
-				sum.ttft_samples += row.ttft_samples;
-				sum.ttft_ms += row.ttft_ms;
+				merged.push({
+					model_key: sum.model_key,
+					samples: sum.samples + (row?.samples ?? 0),
+					output_tokens: sum.output_tokens + (row?.output_tokens ?? 0),
+					gen_ms: sum.gen_ms + (row?.gen_ms ?? 0),
+					ttft_samples: sum.ttft_samples + (row?.ttft_samples ?? 0),
+					ttft_ms: sum.ttft_ms + (row?.ttft_ms ?? 0),
+				});
 			}
-			this.#put(sums.values());
+			this.#put(merged);
 			this.#mark(MODEL_PERF_BACKFILL_KEY);
 			return imported;
 		});
@@ -287,7 +291,10 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT N
 		this.#identity = sqliteFileIdentity(this.#dbPath);
 	}
 
-	/** Runs `body` in one write transaction, on a store that holds agent.db's aggregates. */
+	/**
+	 * Runs `body` in one write transaction, on a store that holds agent.db's aggregates. `body` runs
+	 * again when the file was replaced meanwhile, so it must not change anything outside the database.
+	 */
 	#write<T>(body: () => T): T {
 		for (;;) {
 			this.#followReplacement();

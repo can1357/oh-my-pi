@@ -26,6 +26,71 @@ function samplesOf(modelKey: string): unknown {
 	return db.query("SELECT samples FROM model_perf WHERE model_key = ?").get(modelKey);
 }
 
+/** An agent.db as an older version left it, with 40 samples of `modelKey`. */
+async function writeLegacyPerf(modelKey: string): Promise<void> {
+	await AgentStorage.open(dbPath());
+	AgentStorage.close();
+	using agentDb = new Database(dbPath());
+	agentDb.run(
+		"INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms) VALUES (?, 40, 4000, 40000, 40, 8000)",
+		[modelKey],
+	);
+}
+
+/** A stats.db with `count` requests of openai/gpt-5, each 100 tokens in 1000 ms with a TTFT of 200 ms. */
+function writeStats(count: number): string {
+	const statsPath = dir.join("stats.db");
+	using stats = new Database(statsPath);
+	stats.run(
+		"CREATE TABLE messages (provider TEXT, model TEXT, output_tokens INTEGER, duration INTEGER, ttft INTEGER, stop_reason TEXT, timestamp INTEGER)",
+	);
+	for (let i = 0; i < count; i++) {
+		stats.run("INSERT INTO messages VALUES ('openai', 'gpt-5', 100, 1000, 200, 'stop', ?)", [Date.now()]);
+	}
+	return statsPath;
+}
+
+/**
+ * Prepares another thread that replaces the store's file while holding its write lock. `lock()` blocks
+ * until that thread has the lock, so the caller's next write waits for it and lands in the old file.
+ */
+async function prepareReplacement(): Promise<{ lock(): void; [Symbol.dispose](): void }> {
+	const replacement = dir.join("replacement.db");
+	new ModelPerfStore(replacement, dbPath()).close();
+	const holder = ({ data }: MessageEvent<{ path: string; replacement: string; state: Int32Array }>) => {
+		// Runs from its source text in the worker, out of reach of this file's imports.
+		const { Database: Peer } = require("bun:sqlite") as { Database: typeof Database };
+		const { renameSync } = require("node:fs") as typeof fs;
+		const peer = new Peer(data.path);
+		postMessage("ready");
+		Atomics.wait(data.state, 0, 0);
+		peer.run("BEGIN IMMEDIATE");
+		Atomics.store(data.state, 0, 2);
+		Atomics.notify(data.state, 0);
+		// Late enough for the store to be waiting by then.
+		Bun.sleepSync(300);
+		for (const suffix of ["", "-wal", "-shm"]) renameSync(data.path + suffix, `${data.path}.aside${suffix}`);
+		renameSync(data.replacement, data.path);
+		peer.run("COMMIT");
+		peer.close();
+	};
+	const state = new Int32Array(new SharedArrayBuffer(4));
+	const worker = new Worker(`data:text/javascript,${encodeURIComponent(`onmessage = ${holder}`)}`);
+	const ready = Promise.withResolvers<void>();
+	worker.addEventListener("message", () => ready.resolve());
+	worker.addEventListener("error", (event: ErrorEvent) => ready.reject(new Error(event.message)));
+	worker.postMessage({ path: perfPath(), replacement, state });
+	await ready.promise;
+	return {
+		lock() {
+			Atomics.store(state, 0, 1);
+			Atomics.notify(state, 0);
+			if (Atomics.wait(state, 0, 1, 4000) === "timed-out") throw new Error("the other thread got no lock");
+		},
+		[Symbol.dispose]: () => worker.terminate(),
+	};
+}
+
 beforeEach(async () => {
 	dir = await TempDir.create("omp-model-perf-store-");
 });
@@ -48,32 +113,37 @@ it.skipIf(process.platform === "win32")(
 	async () => {
 		using store = perfStore();
 		store.apply("w", [batch(1, "openai/gpt-5")]);
-		const replacement = dir.join("replacement.db");
-		new ModelPerfStore(replacement, dbPath()).close();
-		const holder = ({ data }: MessageEvent<{ path: string; replacement: string }>) => {
-			// Runs from its source text in the worker, out of reach of this file's imports.
-			const { Database: Peer } = require("bun:sqlite") as { Database: typeof Database };
-			const { renameSync } = require("node:fs") as typeof fs;
-			const peer = new Peer(data.path);
-			peer.run("BEGIN IMMEDIATE");
-			postMessage("locked");
-			// Late enough for the store to be waiting by then.
-			Bun.sleepSync(300);
-			for (const suffix of ["", "-wal", "-shm"]) renameSync(data.path + suffix, `${data.path}.aside${suffix}`);
-			renameSync(data.replacement, data.path);
-			peer.run("COMMIT");
-			peer.close();
-		};
-		const worker = new Worker(`data:text/javascript,${encodeURIComponent(`onmessage = ${holder}`)}`);
-		const locked = Promise.withResolvers<void>();
-		worker.addEventListener("message", () => locked.resolve());
-		worker.addEventListener("error", (event: ErrorEvent) => locked.reject(new Error(event.message)));
-		worker.postMessage({ path: perfPath(), replacement });
-		await locked.promise;
+		using replacement = await prepareReplacement();
+		replacement.lock();
 		store.apply("w", [batch(2, "openai/late")]);
-		worker.terminate();
-		expect(fs.existsSync(replacement)).toBe(false);
+		expect(fs.existsSync(dir.join("replacement.db"))).toBe(false);
 		expect(samplesOf("openai/late")).toEqual({ samples: 1 });
+	},
+);
+
+it.skipIf(process.platform === "win32")(
+	"counts live samples once when the store is replaced during the stats import",
+	async () => {
+		await writeLegacyPerf("openai/gpt-5");
+		const statsPath = writeStats(10);
+		using store = perfStore();
+		using replacement = await prepareReplacement();
+		// Returns with stats.db summed up; the sums are written once this test awaits.
+		const imported = store.backfill(statsPath);
+		replacement.lock();
+		expect(await imported).toBe(10);
+		expect(fs.existsSync(dir.join("replacement.db"))).toBe(false);
+		using db = new Database(perfPath(), { readonly: true });
+		expect(db.query("SELECT * FROM model_perf").all()).toEqual([
+			{
+				model_key: "openai/gpt-5",
+				samples: 50,
+				output_tokens: 5000,
+				gen_ms: 50_000,
+				ttft_samples: 50,
+				ttft_ms: 10_000,
+			},
+		]);
 	},
 );
 
@@ -96,13 +166,7 @@ it("does not report a batch stored when the database could not be opened", async
 });
 
 it("starts an interrupted move over, losing and doubling nothing", async () => {
-	// An agent.db as an older version left it.
-	await AgentStorage.open(dbPath());
-	AgentStorage.close();
-	using agentDb = new Database(dbPath());
-	agentDb.run(
-		"INSERT INTO model_perf (model_key, samples, output_tokens, gen_ms) VALUES ('openai/old', 40, 4000, 40000)",
-	);
+	await writeLegacyPerf("openai/old");
 	using store = perfStore();
 	using db = new Database(perfPath());
 	db.run("CREATE TRIGGER fail BEFORE INSERT ON writers BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
@@ -114,12 +178,7 @@ it("starts an interrupted move over, losing and doubling nothing", async () => {
 });
 
 it("imports the stats history once", async () => {
-	const statsPath = dir.join("stats.db");
-	using stats = new Database(statsPath);
-	stats.run(
-		"CREATE TABLE messages (provider TEXT, model TEXT, output_tokens INTEGER, duration INTEGER, ttft INTEGER, stop_reason TEXT, timestamp INTEGER)",
-	);
-	stats.run("INSERT INTO messages VALUES ('openai', 'gpt-5', 100, 1000, NULL, 'stop', ?)", [Date.now()]);
+	const statsPath = writeStats(1);
 	using store = perfStore();
 	expect(await store.backfill(statsPath)).toBe(1);
 	expect(await store.backfill(statsPath)).toBe(0);
