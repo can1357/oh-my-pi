@@ -12,8 +12,6 @@ const SUFFIX = ".log";
 const LEADING_SPILL_RE = /^local:\/\/(\d+)\.log(?=$|:)/i;
 /** Every `local://N.log` in free text; the id must not run on into a longer name. */
 const EMBEDDED_SPILL_RE = /local:\/\/(\d+)\.log(?![\w.-])/gi;
-const LEGACY_SCHEME = "artifact://";
-const EMBEDDED_LEGACY_SPILL_RE = /artifact:\/\/(\d+)/g;
 
 /** The `local://` URL of spill `id`. */
 export function spillUrl(id: number | string): string {
@@ -37,17 +35,6 @@ export function spillUrlIds(text: string): number[] {
 	return [...ids].sort((a, b) => a - b);
 }
 
-/**
- * Distinct spill ids that `text` names as `artifact://N`, ascending: the URL before v19, when spill `N` was
- * the file `<N>.<tool>.log` in the session's folder. No tool reads that URL anymore.
- */
-export function legacySpillUrlIds(text: string): number[] {
-	if (!text.includes(LEGACY_SCHEME)) return [];
-	const ids = new Set<number>();
-	for (const match of text.matchAll(EMBEDDED_LEGACY_SPILL_RE)) ids.add(Number(match[1]));
-	return [...ids].sort((a, b) => a - b);
-}
-
 /** The file name spill `id` has at the `local://` root. */
 export function spillFileName(id: number | string): string {
 	return `${id}${SUFFIX}`;
@@ -56,11 +43,5 @@ export function spillFileName(id: number | string): string {
 /** The spill id a `local://` root file name carries (`7.log` → 7), if it is one. */
 export function spillIdOfFileName(name: string): number | undefined {
 	const match = /^(\d+)\.log$/.exec(name);
-	return match ? Number(match[1]) : undefined;
-}
-
-/** The spill id a file name in a session's folder carried before v19 (`7.bash.log` → 7), if it is one. */
-export function legacySpillIdOfFileName(name: string): number | undefined {
-	const match = /^(\d+)\..*\.log$/.exec(name);
 	return match ? Number(match[1]) : undefined;
 }

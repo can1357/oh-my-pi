@@ -4,7 +4,7 @@
 
 ### Added
 
-- Shrink old finished subagents' transcripts with the opt-in `omp gc --subagent-output`; saved logs stay ([#24155](https://github.com/can1357/oh-my-pi/pull/24155) by [@Xytronix](https://github.com/Xytronix)).
+- Shrink old finished subagents' transcripts with the opt-in `omp gc --subagent-output`; saved logs and transcripts from before 19.8.14 stay ([#24155](https://github.com/can1357/oh-my-pi/pull/24155) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.14] - 2026-12-24
 

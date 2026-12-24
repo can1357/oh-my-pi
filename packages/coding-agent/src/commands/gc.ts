@@ -27,7 +27,7 @@ export default class Gc extends Command {
 		}),
 		"subagent-output": Flags.boolean({
 			description:
-				"Replace tool output in finished subagents' transcripts of long-idle sessions with a marker (saved logs stay)",
+				"Replace old tool output in finished subagents' transcripts, never in ones from before omp 19.8.14 (logs stay)",
 		}),
 		"cold-archive-after-days": Flags.integer({ description: "Minimum session age before archiving" }),
 		"retain-newest-global": Flags.integer({ description: "Always keep this many newest sessions active" }),

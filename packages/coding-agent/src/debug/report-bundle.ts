@@ -14,7 +14,6 @@ import {
 	getLogsDir,
 	getReportsDir,
 	isEnoent,
-	legacySpillIdOfFileName,
 	localDay,
 	logger,
 	spillIdOfFileName,
@@ -433,6 +432,8 @@ async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
 	return dirs;
 }
 
+// ArtifactManager.allocatePath wrote <id>.<tool>.log. Match the old reader before b279532036 folded artifact:// into local://.
+const LEGACY_SPILL_NAME = /^(\d+)\..*\.log$/;
 // The suffixes are from writeArtifact and replaceAfterWindowsRenameFailure, respectively.
 const SPILL_UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+\.${SPILL_UUID}\.bak)$`);
@@ -497,10 +498,7 @@ async function* sessionSpillDirs(
 			}
 		} else if (entry.isFile()) {
 			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
-			if (
-				(isSpillRoot && legacySpillIdOfFileName(name) !== undefined) ||
-				(isSpillLocal && spillIdOfFileName(name) !== undefined)
-			) {
+			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
 				(spills ??= []).push(path.join(directory, entry.name));
 			}
 		}

@@ -4,27 +4,18 @@
  * In a session family (a root transcript plus its artifact tree) that has been
  * idle, the successful tool results of finished Task subagents lose their text
  * to a marker. Only those transcripts are rewritten. No file is deleted: the
- * marker names every spill log the result referred to (`local://<N>.log`, or
- * the file of a log from before v19), so a full output saved there can still
- * be read.
+ * marker names every spill log (`local://<N>.log`) the result referred to, so
+ * a full output saved there can still be read.
+ *
+ * What must stay is told by what the tools record about a failed or incomplete
+ * result, which older builds did not all do. A transcript is therefore left
+ * alone unless builds from {@link OLDEST_WRITER} on wrote every entry of it.
  */
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import {
-	errorMessage,
-	isEnoent,
-	isRecord,
-	legacySpillIdOfFileName,
-	legacySpillUrlIds,
-	spillFileName,
-	spillUrl,
-	spillUrlIds,
-} from "@oh-my-pi/pi-utils";
-import { JSONL_SUFFIX } from "../advisor/transcript-names";
-import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
+import { errorMessage, isEnoent, isRecord, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
 import { sessionArtifactsPath } from "../session/session-db-purge";
-import { CURRENT_SESSION_VERSION, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
+import { CURRENT_SESSION_VERSION, SESSION_TITLE_SLOT_ENTRY_TYPE } from "../session/session-entries";
 import type { FileSessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import { endsRunOnYield, yieldItem } from "../task/yield-sections";
@@ -32,20 +23,22 @@ import { normalizeToolName } from "../tools/builtin-names";
 import { formatExpiredOutputNotice } from "../tools/output-meta-format";
 import { parseRecord, rewriteTranscript, transcriptLines } from "./gc-strip";
 
+/** The oldest build whose results {@link mustStay} can judge; checked against every tool in {@link OUTPUT_TOOLS}. */
+const OLDEST_WRITER = "19.8.14";
+const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
+
 /**
  * Built-in tools whose results are only output. Results that carry state,
  * answers or change records (`yield`, `task`, `todo`, `ask`, `edit`, ...) stay,
- * as do those of tools this list does not know.
+ * as do those of tools this list does not know. So do those of `grep`, `lsp`
+ * and `ast_grep`, which can say only in their text that they are incomplete.
  */
 const OUTPUT_TOOLS: Record<string, true> = {
 	read: true,
 	bash: true,
-	grep: true,
 	glob: true,
 	find: true,
 	eval: true,
-	lsp: true,
-	ast_grep: true,
 	web_search: true,
 };
 /**
@@ -64,6 +57,8 @@ const KEPT_DETAILS: Record<string, true> = {
 };
 /** Where result metadata names the log that holds the full output. */
 const ARTIFACT_ID_RE = /"artifactId":"(\d+)"/g;
+/** The line `read` gives for a file, or one part of a list, that it could not decode. */
+const UNREAD_RE = /^\[Cannot read /m;
 const BLOB_REF_RE = /\bblob:sha256:[a-f0-9]{64}\b/gi;
 
 type JsonRecord = Record<string, unknown>;
@@ -111,6 +106,9 @@ function mustStay(details: JsonRecord): boolean {
 		details.method === "failed" ||
 		details.method === "blocked" ||
 		(details.coverage !== undefined && details.coverage !== "complete") ||
+		// Parts a read could not get or cut short, and paths a glob skipped.
+		(Array.isArray(details.notes) && details.notes.length > 0) ||
+		(Array.isArray(details.missingPaths) && details.missingPaths.length > 0) ||
 		// A `proc://` read reports jobs, whose states a resumed session reads back.
 		details.proc !== undefined ||
 		// A service outlives the call that started it; its result is a start or readiness report.
@@ -138,6 +136,9 @@ function expirableResult(message: JsonRecord): ExpirableResult | undefined {
 	if (message.prunedAt !== undefined || message.providerMetadata !== undefined) return undefined;
 	if (!Array.isArray(content) || !content.some(block => isRecord(block) && block.type === "text")) return undefined;
 	if (details !== undefined && (!isRecord(details) || mustStay(details))) return undefined;
+	if (content.some(block => isRecord(block) && typeof block.text === "string" && UNREAD_RE.test(block.text))) {
+		return undefined;
+	}
 	if (!isOutputTool(toolName, details)) return undefined;
 	return { message, content, details };
 }
@@ -189,96 +190,18 @@ function endsRun(message: JsonRecord): boolean {
 	return item !== undefined && endsRunOnYield(item, false);
 }
 
-/** Finds the logs on disk that a transcript of one session family refers to. */
-class FamilyLogs {
-	readonly #root: string;
-	readonly #listings = new Map<string, Promise<string[]>>();
-
-	/** @param root The root session's folder. */
-	constructor(root: string) {
-		this.#root = root;
-	}
-
-	#list(dir: string): Promise<string[]> {
-		let listing = this.#listings.get(dir);
-		if (!listing) {
-			listing = fs.readdir(dir).catch(error => {
-				if (isEnoent(error)) return [];
-				throw error;
-			});
-			this.#listings.set(dir, listing);
-		}
-		return listing;
-	}
-
-	/** The folders `transcript`'s logs can be in: the root's, which a Task shares, and those down to its own. */
-	#folders(transcript: string): string[] {
-		const folders = [this.#root];
-		for (let dir = sessionArtifactsPath(transcript); dir.length > this.#root.length; dir = path.dirname(dir)) {
-			folders.push(dir);
-		}
-		return folders;
-	}
-
-	/** Files that held spill `id` before v19 (`<id>.<tool>.log`), relative to the root session's folder. */
-	async #legacyFiles(transcript: string, id: number): Promise<string[]> {
-		const files: string[] = [];
-		for (const dir of this.#folders(transcript)) {
-			for (const name of await this.#list(dir)) {
-				if (legacySpillIdOfFileName(name) === id) files.push(path.relative(this.#root, path.join(dir, name)));
-			}
-		}
-		return files;
-	}
-
-	async #hasSpill(transcript: string, id: number): Promise<boolean> {
-		for (const dir of this.#folders(transcript)) {
-			if ((await this.#list(path.join(dir, LOCAL_ROOT_DIR))).includes(spillFileName(id))) return true;
-		}
-		return false;
-	}
-
-	/**
-	 * Names of the logs that `text`, a line of `transcript`, refers to. Undefined when
-	 * one cannot be told: its file is gone, or more than one file could be it.
-	 */
-	async names(transcript: string, text: string): Promise<string[] | undefined> {
-		const spills = new Set(spillUrlIds(text));
-		const legacy = new Set(legacySpillUrlIds(text));
-		for (const match of text.matchAll(ARTIFACT_ID_RE)) {
-			const id = Number(match[1]);
-			if (spills.has(id) || legacy.has(id)) continue;
-			// A bare id does not say which of the two file names it stands for.
-			const isSpill = await this.#hasSpill(transcript, id);
-			if (isSpill && (await this.#legacyFiles(transcript, id)).length > 0) return undefined;
-			(isSpill ? spills : legacy).add(id);
-		}
-		const names = [...spills].map(spillUrl);
-		for (const id of legacy) {
-			const files = await this.#legacyFiles(transcript, id);
-			if (files.length !== 1) return undefined;
-			names.push(`${files[0]} in the root session's folder`);
-		}
-		return names;
-	}
-}
-
-/**
- * Whether a header can be a Task's. One older than `forkTrigger` names its parent's transcript, the
- * one `file`'s folder belongs to, or no parent; a clone names a session id, and a branch the transcript it left.
- */
-function isTaskHeader(header: JsonRecord, file: string): boolean {
-	if (header.forkTrigger !== undefined) return header.forkTrigger === "task";
-	const { parentSession } = header;
-	if (parentSession === undefined) return true;
+/** Whether a build from {@link OLDEST_WRITER} on wrote `entry`; false when it does not say. */
+function isRecentEntry({ runtime }: JsonRecord): boolean {
 	return (
-		typeof parentSession === "string" &&
-		path.basename(parentSession) === `${path.basename(path.dirname(file))}${JSONL_SUFFIX}`
+		isRecord(runtime) &&
+		typeof runtime.version === "string" &&
+		VERSION_RE.test(runtime.version) &&
+		Bun.semver.order(runtime.version, OLDEST_WRITER) >= 0
 	);
 }
 
 /** Plan expiring `file`; undefined unless it is a finished Task subagent's with output to expire. */
-async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<SubagentOutputPlan | undefined> {
+async function planTranscript(file: string): Promise<SubagentOutputPlan | undefined> {
 	const stat = await fs.lstat(file, { bigint: true });
 	// A rename would split hard links.
 	if (!stat.isFile() || stat.nlink !== 1n) return undefined;
@@ -287,8 +210,6 @@ async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<Sub
 	const entries = new Map<string, { parent: unknown; ended?: boolean }>();
 	let leaf: unknown;
 	let sawHeader = false;
-	let sawInit = false;
-	let sawTurn = false;
 	let index = -1;
 	for await (const { bytes, text } of transcriptLines(file)) {
 		index += 1;
@@ -298,17 +219,14 @@ async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<Sub
 		if (!isRecord(record)) return undefined;
 		if (record.type === "session") {
 			if (typeof record.version === "number" && record.version > CURRENT_SESSION_VERSION) return undefined;
-			if (!isTaskHeader(record, file)) return undefined;
+			if (record.forkTrigger !== "task") return undefined;
 			sawHeader = true;
 			continue;
 		}
-		if (record.type === "session_init") sawInit = true;
-		if (record.type === "custom" && record.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE) return undefined;
+		if (record.type === SESSION_TITLE_SLOT_ENTRY_TYPE) continue;
+		if (!isRecentEntry(record)) return undefined;
 		const message = record.type === "message" && isRecord(record.message) ? record.message : undefined;
 		const isTurn = record.type === "message" || record.type === "custom_message";
-		// A Task records its contract before its first message; a clone's copied messages come first.
-		if (isTurn && !sawTurn && !sawInit) return undefined;
-		sawTurn ||= isTurn;
 		if (typeof record.id === "string") {
 			entries.set(record.id, {
 				parent: record.parentId,
@@ -318,9 +236,9 @@ async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<Sub
 		}
 		const result = message && expirableResult(message);
 		if (!result) continue;
-		const logs = await familyLogs.names(file, text);
-		if (!logs) continue;
-		const marker = formatExpiredOutputNotice(logs);
+		const ids = new Set(spillUrlIds(text));
+		for (const match of text.matchAll(ARTIFACT_ID_RE)) ids.add(Number(match[1]));
+		const marker = formatExpiredOutputNotice([...ids].map(spillUrl));
 		expireResult(result, marker, plan.expiredAt);
 		const rewritten = JSON.stringify(record);
 		const saved = bytes.length - Buffer.byteLength(rewritten);
@@ -344,20 +262,18 @@ async function planTranscript(file: string, familyLogs: FamilyLogs): Promise<Sub
  * is reported to `errors` and does not affect the others.
  */
 export async function planSubagentOutput(rootTranscript: string, errors: string[]): Promise<SubagentOutputPlan[]> {
-	const root = sessionArtifactsPath(rootTranscript);
 	try {
 		// Through a link, the tree could be another session's, whose root this family does not include.
-		if (!(await fs.lstat(root)).isDirectory()) return [];
+		if (!(await fs.lstat(sessionArtifactsPath(rootTranscript))).isDirectory()) return [];
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		throw error;
 	}
 	const plans: SubagentOutputPlan[] = [];
-	const familyLogs = new FamilyLogs(root);
 	for (const { file, aborted } of await listSubSessionFiles(rootTranscript, { includeCompressed: true })) {
 		if (aborted) continue;
 		try {
-			const plan = await planTranscript(file, familyLogs);
+			const plan = await planTranscript(file);
 			if (plan) plans.push(plan);
 		} catch (error) {
 			if (!isEnoent(error)) errors.push(`${file}: ${errorMessage(error)}`);

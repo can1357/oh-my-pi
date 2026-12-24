@@ -19,7 +19,6 @@ import {
 	getSessionsDir,
 	isEnoent,
 	isRecord,
-	legacySpillUrlIds,
 	parseSpillUrl,
 	spillFileName,
 	spillUrl,
@@ -262,14 +261,16 @@ function finite(value: unknown): number {
 }
 
 /** Legacy `artifact://N`, the spill URL before spills moved to the `local://` root. */
+const LEGACY_ARTIFACT_RE = /artifact:\/\/(\d+)/g;
 const LEGACY_ARTIFACT_URL_RE = /^artifact:\/\/(\d+)$/;
 
 /** Distinct spill ids a text names (`local://N.log`, or `artifact://N` in older transcripts), ascending. */
 export function artifactIds(text: string): number[] {
 	const spills = spillUrlIds(text);
-	const legacy = legacySpillUrlIds(text);
-	if (legacy.length === 0) return spills;
-	return [...new Set([...spills, ...legacy])].sort((a, b) => a - b);
+	if (!text.includes("artifact://")) return spills;
+	const ids = new Set<number>(spills);
+	for (const match of text.matchAll(LEGACY_ARTIFACT_RE)) ids.add(Number(match[1]));
+	return [...ids].sort((a, b) => a - b);
 }
 
 /**
