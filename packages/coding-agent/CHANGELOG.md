@@ -4,7 +4,7 @@
 
 ### Added
 
-- Set `display.showRequestWarnings` to `false` to hide retry, latency and model substitution dividers after replies. `/debug request` still shows the latest request's diagnostics ([#22759](https://github.com/can1357/oh-my-pi/issues/22759)).
+- Set `display.showRequestWarnings` to `false` to hide retry, latency and model substitution dividers after replies. `/debug request` still shows the latest request's diagnostics ([#24194](https://github.com/can1357/oh-my-pi/pull/24194) by [@Gitter09](https://github.com/Gitter09)).
 
 ## [19.8.14] - 2026-12-24
 
