@@ -31,7 +31,7 @@ export interface ToolCallLoopTurn {
 }
 
 /** The part of a tool result the loop guard reads: its id, its text, and whether its tool flagged it useless. */
-export type ToolCallResult = Pick<ToolResultMessage, "toolCallId" | "content" | "useless" | "noop">;
+export type ToolCallResult = Pick<ToolResultMessage, "toolCallId" | "content" | "useless" | "noop" | "isError">;
 
 /**
  * Details needed to steer the model away from a tool-call loop.
@@ -113,17 +113,20 @@ function summarizeText(text: string, limit: number): string {
 	return summary;
 }
 
-function summarizeToolResult(toolResults: readonly ToolCallResult[], toolCallId: string): string {
-	const result = toolResults.find(candidate => candidate.toolCallId === toolCallId);
-	if (!result) return "";
-
+function toolResultText(result: ToolCallResult): string {
 	const textParts: string[] = [];
 	for (const block of result.content) {
 		if (block.type === "text") {
 			textParts.push(block.text);
 		}
 	}
-	return summarizeText(textParts.join("\n"), RESULT_SUMMARY_LIMIT);
+	return textParts.join("\n");
+}
+
+function summarizeToolResult(toolResults: readonly ToolCallResult[], toolCallId: string): string {
+	const result = toolResults.find(candidate => candidate.toolCallId === toolCallId);
+	if (!result) return "";
+	return summarizeText(toolResultText(result), RESULT_SUMMARY_LIMIT);
 }
 
 /**
@@ -175,13 +178,23 @@ export class ToolCallLoopGuard {
 	/**
 	 * Records one call a script made inside a turn, counted as a turn of its own. `unresolved`: the call named no tool,
 	 * so nothing ran; it counts toward the unresolved streak as a model call that resolved to nothing does.
+	 * A failed call also repeats when the same tool fails with the same text, whatever its arguments.
 	 */
 	recordCall(
 		call: ToolCall,
 		toolResult: ToolCallResult | undefined,
 		unresolved: boolean,
 	): RepeatedToolCallDetection | null {
-		return this.#recordCalls([call], toolResult ? [toolResult] : [], false, unresolved ? [call.id] : undefined, "");
+		// The failure text stands in for the assistant text a script call does not have.
+		const failure = toolResult?.isError ? normalizeStringDigits(toolResultText(toolResult)).trim() : "";
+		return this.#recordCalls(
+			[call],
+			toolResult ? [toolResult] : [],
+			false,
+			unresolved ? [call.id] : undefined,
+			failure,
+			failure ? call.name : undefined,
+		);
 	}
 
 	#recordCalls(
@@ -190,6 +203,8 @@ export class ToolCallLoopGuard {
 		injectedContext: boolean,
 		unresolvedToolCallIds: readonly string[] | undefined,
 		assistantText: string,
+		/** Replaces the argument-based normalized fingerprint. */
+		normalizedFingerprint?: string,
 	): RepeatedToolCallDetection | null {
 		if (toolCalls.length === 0) {
 			this.#lastHash = undefined;
@@ -246,10 +261,11 @@ export class ToolCallLoopGuard {
 			.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]))
 			.sort();
 		const turnHash = JSON.stringify(canonicalCalls);
-		const normalizedCalls = toolCalls
-			.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)]))
-			.sort();
-		const normalizedHash = JSON.stringify(normalizedCalls);
+		const normalizedHash =
+			normalizedFingerprint ??
+			JSON.stringify(
+				toolCalls.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)])).sort(),
+			);
 		// The normalized fingerprint only continues the run when the assistant's
 		// own text repeats too, which keeps narration-varying iteration out of
 		// the detector. Argument keys that name paths, files or URLs, and keys

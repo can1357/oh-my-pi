@@ -374,8 +374,9 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
 	const request = parseMCPNamespaceCall(args);
 	const tool = resolveSessionTool(options, request.tool, request.args);
 	if (!isEvalNamespaceTool(tool)) {
-		recordRefusedCall(options, request.tool, request.args, false);
-		throw new ToolError(`${request.label} is not an MCP namespace method`);
+		const message = `${request.label} is not an MCP namespace method`;
+		recordRefusedCall(options, request.tool, request.args, message, false);
+		throw new ToolError(message);
 	}
 	const { result } = await runSessionTool(tool, request.args, options);
 	try {
@@ -434,9 +435,37 @@ function wireArguments(args: unknown): ToolCall["arguments"] {
 	}
 }
 
+/** The result the loop guard sees for a call that threw. */
+function failedCallResult(message: string): AgentToolResult {
+	return { content: [{ type: "text", text: message }], isError: true };
+}
+
+/**
+ * The returned result as the loop guard sees it: a failure only when the tool reports one and it is not a shell
+ * command's exit status, which is data (`test -f`, `grep -q`). The cell's own result is left as is.
+ */
+function loopGuardResult(result: AgentToolResult): AgentToolResult {
+	const isError =
+		toolResultHasError(result) && !(isRecord(result.details) && typeof result.details.exitCode === "number");
+	return isError === (result.isError === true) ? result : { ...result, isError };
+}
+
 /** Records a call that never reached its tool: the name resolved to nothing, or the tool refused the bridge. */
-function recordRefusedCall(options: ToolBridgeOptions, name: string, args: unknown, unresolved: boolean): void {
-	recordCellToolCall(options, `js-${name}-${crypto.randomUUID()}`, name, args, undefined, unresolved);
+function recordRefusedCall(
+	options: ToolBridgeOptions,
+	name: string,
+	args: unknown,
+	message: string,
+	unresolved: boolean,
+): void {
+	recordCellToolCall(
+		options,
+		`js-${name}-${crypto.randomUUID()}`,
+		name,
+		args,
+		failedCallResult(message),
+		unresolved,
+	);
 }
 
 /** The session tool a cell named; a name that resolves to nothing is still a call the loop guard counts. */
@@ -444,7 +473,7 @@ function resolveSessionTool(options: ToolBridgeOptions, name: string, args: unkn
 	try {
 		return getTool(options.session, name);
 	} catch (error) {
-		recordRefusedCall(options, name, args, true);
+		recordRefusedCall(options, name, args, error instanceof Error ? error.message : String(error), true);
 		throw error;
 	}
 }
@@ -462,8 +491,9 @@ async function runSessionTool(
 	// Wire aliases share every guard, status and bookkeeping path with the canonical tool.
 	const name = tool.name;
 	if (!isEvalBridgeToolCallable(tool)) {
-		recordRefusedCall(options, name, args, false);
-		throw new ToolError(`\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`);
+		const message = `\`${name}\` cannot run through the eval bridge; call the direct \`${name}\` tool.`;
+		recordRefusedCall(options, name, args, message, false);
+		throw new ToolError(message);
 	}
 	// FREEFORM tools (e.g. `edit`) take their raw text as `{ input }`, as providers deliver it.
 	if (typeof args === "string" && tool.customFormat) args = { input: args };
@@ -484,11 +514,11 @@ async function runSessionTool(
 			"payload",
 		);
 	} catch (error) {
-		recordCellToolCall(options, toolCallId, name, validationArgs, undefined);
-		options.emitStatus?.({
-			op: name,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		const message = error instanceof Error ? error.message : String(error);
+		// The echoed arguments would make every varying id a different failure.
+		const failure = failedCallResult(message.split("\n\nReceived arguments:", 1)[0]!);
+		recordCellToolCall(options, toolCallId, name, validationArgs, failure);
+		options.emitStatus?.({ op: name, error: message });
 		throw error;
 	}
 	let settled = false;
@@ -530,14 +560,12 @@ async function runSessionTool(
 			if (phases) options.session.commitTodoPhases?.(phases);
 		}
 	} catch (error) {
-		recordCellToolCall(options, toolCallId, name, validatedArgs, undefined);
-		options.emitStatus?.({
-			op: name,
-			error: error instanceof Error ? error.message : String(error),
-		});
+		const message = error instanceof Error ? error.message : String(error);
+		recordCellToolCall(options, toolCallId, name, validatedArgs, failedCallResult(message));
+		options.emitStatus?.({ op: name, error: message });
 		throw error;
 	}
 	// Recorded once, outside the try: a failure to record must not record the same call again as a failure.
-	recordCellToolCall(options, toolCallId, name, validatedArgs, result);
+	recordCellToolCall(options, toolCallId, name, validatedArgs, loopGuardResult(result));
 	return { name, args: validatedArgs, result };
 }
