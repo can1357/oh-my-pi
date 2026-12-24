@@ -254,7 +254,7 @@ describe("eval js read() URI delegation", () => {
 
 	it("rejects write() when the write tool reports a failed delivery", async () => {
 		const failed = "Failed: Lemmas is not running. ENOENT: no such file or directory";
-		const { sandbox, run } = prelude({ write: () => ({ text: failed, details: {}, hasError: true }) });
+		const { sandbox, run } = prelude({ write: () => ({ text: failed, details: {}, isError: true }) });
 		sandbox.__omp_helpers__ = { hasRoot: () => false };
 
 		await expect(run(`write("agent://Lemmas", "resume")`)).rejects.toThrow(

@@ -152,6 +152,41 @@ fn goawk_table() {
 }
 
 #[test]
+fn bracket_regex_literals_can_contain_unescaped_slashes() {
+	let input = "/\n]\nx\n7\n";
+	for (prog, expected) in [
+		("/[/]/", "/\n"),
+		("/[^/]/", "]\nx\n7\n"),
+		("/[]/]/", "/\n]\n"),
+		("/[^]/]/", "x\n7\n"),
+		("/[[:alpha:]/]/", "/\nx\n"),
+		("/[[.x.]/]/", "/\nx\n"),
+		("/[[=x=]/]/", "/\nx\n"),
+		("/[[./.]]/", "/\n"),
+		(r"/[\/]/", "/\n"),
+		(r"/[\]/]/", "/\n]\n"),
+	] {
+		assert_eq!(run(prog, input), expected, "{prog}");
+	}
+	// A nested opener without its own closing marker is still literal.
+	let prog = r#"BEGIN { print (":" ~ /[[:]/), ("." ~ /[[.]/), ("=" ~ /[[=]/) }"#;
+	assert_eq!(run(prog, ""), "1 1 1\n");
+}
+
+#[test]
+fn bracket_regex_literals_work_in_calls_matches_and_division() {
+	let prog = r#"BEGIN {
+		n = split("a/b/c", a, /[/]/); print n, a[1], a[2], a[3]
+		s = "a/b/c"; n = sub(/[/]/, ":", s); print n, s
+		s = "alpha/beta/tail"; n = gsub(/[^/]*\//, "", s); print n, s
+		print match("foo/bar", /[/]/), RSTART, RLENGTH
+		print ("a/b" ~ /[/]/), ("abc" !~ /[/]/), ("=/" ~ /=[/]/)
+	}
+	{ print /[/]//2 }"#;
+	assert_eq!(run(prog, "/\n"), "3 a b c\n1 a:b/c\n2 tail\n4 4 1\n1 1 1\n0.5\n");
+}
+
+#[test]
 fn field_separator_option_forms() {
 	assert_eq!(awk(&["-F:", "{ print $2 }"], "a:b:c\n").1, "b\n");
 	assert_eq!(awk(&["-F", ",", "{ print $3 }"], "a,b,c\n").1, "c\n");
@@ -311,6 +346,7 @@ fn errors_exit_2() {
 	let (code, _, err) = awk(&["/[/"], "");
 	assert_eq!(code, 2);
 	assert!(err.contains("unterminated ["), "{err}");
+	assert_eq!(awk(&["/[a/\n]/"], "").0, 2);
 }
 
 #[test]
