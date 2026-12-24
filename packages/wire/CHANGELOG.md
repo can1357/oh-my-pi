@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the `strike` span token: text struck through in its own color, unlike `del`, which also takes the deletion color.
+- Added the `strike` span token to apply strikethrough without changing the text color. Use `del` to apply both strikethrough and the deletion color.
 
 ## [19.8.7] - 2026-12-21
 
