@@ -10,6 +10,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 import * as discovery from "../../src/tools/browser/relay/discovery";
 import { syncRelayAfterVerifiedUpdate } from "../../src/cli/update-cli";
 import { findFreeCdpPort } from "../../src/tools/browser/attach";
@@ -57,28 +58,54 @@ async function startRelay() {
 
 describe("browser relay install registry", () => {
 	it("leaves another omp's launcher alone on a checkout's startup, until that omp is gone or asked to sync", async () => {
-		await install("extension");
+		const extension = await install("extension");
 		const dir = path.dirname(registryFile);
 		const other = home.join("other omp's", "cli.ts");
 		await Bun.write(other, "");
+		const host = { dir, home: dir, command: [process.execPath, other] };
 		const {
 			manifests: [manifest],
-		} = await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		} = await writeRelayNativeHost([], host);
 		expect(manifest).toBeDefined();
 		const launcher = path.join(dir, process.platform === "win32" ? "native-host.cmd" : "native-host");
 		const original = await Bun.file(launcher).text();
 
-		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).toEqual([]);
+		// Even a broken sync must only see disposable browser directories.
+		const browserHome = home.join("browser-home");
+		const {
+			manifests: [userManifestPath],
+		} = await writeRelayNativeHost([], { ...host, dir: browserHome, home: browserHome, configHome: browserHome });
+		const userManifest = Bun.file(userManifestPath!);
+		const userRegistration = await userManifest.text();
+		const script = `
+			import { syncRelayInstalls } from "./src/tools/browser/relay/installs.ts";
+			const [registryFile, mode] = process.argv.slice(1);
+			console.log(JSON.stringify(await syncRelayInstalls({ registryFile, mode })));
+		`;
+		const sync = async (mode: "startup" | "explicit") => {
+			const results = await $`${process.execPath} -e ${script} ${registryFile} ${mode}`
+				.cwd(path.resolve(import.meta.dir, "../.."))
+				.env({ ...process.env, HOME: browserHome, USERPROFILE: browserHome, XDG_CONFIG_HOME: browserHome })
+				.quiet()
+				.json();
+			expect(await userManifest.text()).toBe(userRegistration);
+			return results;
+		};
+
+		expect(await sync("startup")).toEqual([]);
 		expect(await Bun.file(launcher).text()).toBe(original);
 
 		await fs.rm(other);
-		expect(await syncRelayInstalls({ registryFile, mode: "startup" })).not.toEqual([]);
+		expect(await sync("startup")).not.toEqual([]);
 		expect(await Bun.file(launcher).text()).not.toBe(original);
 
 		await Bun.write(other, "");
-		await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
-		await syncRelayInstalls({ registryFile });
+		await writeRelayNativeHost([], host);
+		await sync("explicit");
 		expect(await Bun.file(launcher).text()).not.toBe(original);
+		expect((await Bun.file(manifest!).json()).allowed_origins).toEqual([
+			`chrome-extension://${extensionIdForPath(extension)}/`,
+		]);
 	});
 
 	it("discovers a relay only when changed install files need a reload", async () => {
