@@ -228,11 +228,12 @@ export function splitAnswerLines(text: string, ids: readonly string[]): Map<stri
 		const line = rawLine.replace(/^[\s\-*•]+/, "").trim();
 		let assigned = false;
 		for (const id of longestFirst) {
-			if (byId.has(id) || !line.startsWith(id)) continue;
+			if (!line.startsWith(id)) continue;
 			const rest = line.slice(id.length);
 			const separator = /^\s*[:=]\s*/.exec(rest) ?? /^\s+-\s+/.exec(rest);
 			if (!separator) continue;
-			byId.set(id, rest.slice(separator[0].length));
+			// First answer wins, but a repeated line still belongs to this id, not to a shorter prefix.
+			if (!byId.has(id)) byId.set(id, rest.slice(separator[0].length));
 			assigned = true;
 			break;
 		}
