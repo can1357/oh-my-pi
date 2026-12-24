@@ -6,9 +6,10 @@ import type { AuthGatewayEndpoint, ModelRegistry } from "../config/model-registr
 
 /**
  * Reports from every auth gateway this install's pi-native providers ride, for
- * the providers routed through it only. Saved resets are dropped: they can only
- * be spent on the gateway host. A gateway that fails is passed to `onError` and
- * contributes nothing; it never fails the read.
+ * the providers routed through it only. Each is marked for
+ * {@link isGatewayUsageReport}: its saved resets can only be spent on the gateway
+ * host. A gateway that fails is passed to `onError` and contributes nothing; it
+ * never fails the read.
  */
 export async function fetchGatewayUsageReports(
 	modelRegistry: Pick<ModelRegistry, "getAuthGatewayEndpoints">,
@@ -26,7 +27,7 @@ export async function fetchGatewayUsageReports(
 				});
 				return reports
 					.filter(report => endpoint.providers.includes(report.provider))
-					.map(report => ({ ...report, resetCredits: undefined }));
+					.map(report => ({ ...report, metadata: { ...report.metadata, authGateway: true } }));
 			} catch (error) {
 				onError(endpoint, error);
 				return [];
@@ -34,6 +35,11 @@ export async function fetchGatewayUsageReports(
 		}),
 	);
 	return results.flat();
+}
+
+/** Whether an auth gateway reported this account, so no local command can act on it. */
+export function isGatewayUsageReport(report: UsageReport): boolean {
+	return report.metadata?.authGateway === true;
 }
 
 /** One terminal-safe line saying why a gateway's usage is missing. The error text may echo the remote response. */

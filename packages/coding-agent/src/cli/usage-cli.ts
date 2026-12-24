@@ -26,7 +26,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
-import { fetchGatewayUsageReports, formatGatewayUsageFailure } from "../session/gateway-usage";
+import { fetchGatewayUsageReports, formatGatewayUsageFailure, isGatewayUsageReport } from "../session/gateway-usage";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -873,9 +873,12 @@ function formatResetExpiryBanner(
 	redaction: Map<string, string> | undefined,
 	options: UsageResetExpiryOptions,
 ): string[] {
-	const verdicts = expiring.map(({ report, warning }) => resetSpendVerdict(report, warning, options.settings, nowMs));
+	// A gateway account's auto-redeem settings and reset command live on the gateway host.
+	const verdicts = expiring.map(({ report, warning }) =>
+		isGatewayUsageReport(report) ? undefined : resetSpendVerdict(report, warning, options.settings, nowMs),
+	);
 	const count = expiring.reduce((sum, { warning }) => sum + warning.count, 0);
-	const lost = verdicts.every(verdict => verdict.kind === "off");
+	const lost = verdicts.every(verdict => verdict?.kind === "off");
 	const lines = [
 		chalk.red.bold(
 			`▲ ${count} saved reset${count === 1 ? " expires" : "s expire"} within 24h${lost ? " and will be lost" : ""}`,
@@ -890,7 +893,12 @@ function formatResetExpiryBanner(
 		lines.push(
 			`  ${providerDisplayName(warning.provider)} · ${identity} · ${formatExpiringResets(warning, nowMs)} (${expiresAt}) · ${used}`,
 		);
-		lines.push(`    ${chalk.dim(formatResetSpendVerdict(verdicts[index]!))}`);
+		const verdict = verdicts[index];
+		if (!verdict) {
+			lines.push(`    ${chalk.dim("spend it on the gateway host")}`);
+			return;
+		}
+		lines.push(`    ${chalk.dim(formatResetSpendVerdict(verdict))}`);
 		if (!warning.usableNow) return;
 		// Codex usage reports carry no credential id; the stored account with the same identity has it.
 		const stored = options
@@ -901,7 +909,7 @@ function formatResetExpiryBanner(
 		const command =
 			stored.length === 1 ? `/usage reset ${warning.provider}/${stored[0]!.credentialId}${credit}` : "/usage reset";
 		lines.push(
-			`    ${verdicts[index]!.kind === "off" ? "spend it" : "or now"}:  ${chalk.cyan(command)} ${chalk.dim("in omp")}`,
+			`    ${verdict.kind === "off" ? "spend it" : "or now"}:  ${chalk.cyan(command)} ${chalk.dim("in omp")}`,
 		);
 	});
 	return lines;

@@ -120,6 +120,7 @@ import {
 	summarizeUsageResetCredits,
 	usageUnavailable,
 } from "../../session/usage-display";
+import { isGatewayUsageReport } from "../../session/gateway-usage";
 import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -2959,6 +2960,7 @@ export function renderUsageReports(
 		}
 
 		const resetAccountLines: string[] = [];
+		let hasLocalResets = false;
 		for (const report of providerReports) {
 			const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 			if (!resets || resets.bankedCount <= 0) continue;
@@ -2991,8 +2993,10 @@ export function renderUsageReports(
 							(!!activeAccount.email && activeAccount.email === report.metadata?.email));
 			const availability =
 				resets.redeemableCount === resets.bankedCount ? "" : ` · ${resets.redeemableCount} usable now`;
+			const gateway = isGatewayUsageReport(report);
+			hasLocalResets ||= !gateway;
 			resetAccountLines.push(
-				`    • ${label}: ${resets.bankedCount} saved reset${resets.bankedCount === 1 ? "" : "s"}${availability}${isActive ? " (active)" : ""}`,
+				`    • ${label}: ${resets.bankedCount} saved reset${resets.bankedCount === 1 ? "" : "s"}${availability}${isActive ? " (active)" : ""}${gateway ? " · spend on the gateway host" : ""}`,
 			);
 			if (resets.soonestExpiry) {
 				const expiryMs = Date.parse(resets.soonestExpiry);
@@ -3010,9 +3014,8 @@ export function renderUsageReports(
 			}
 		}
 		if (resetAccountLines.length > 0) {
-			lines.push(
-				`  ${uiTheme.fg("accent", "Saved rate-limit resets")} ${uiTheme.fg("dim", "(/usage reset to spend)")}`,
-			);
+			const hint = hasLocalResets ? ` ${uiTheme.fg("dim", "(/usage reset to spend)")}` : "";
+			lines.push(`  ${uiTheme.fg("accent", "Saved rate-limit resets")}${hint}`);
 			for (const line of resetAccountLines) lines.push(uiTheme.fg("dim", line));
 		}
 

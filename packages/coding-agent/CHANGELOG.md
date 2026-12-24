@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added auth-gateway accounts to `omp usage` and `/usage` for providers using `transport: pi-native` (the gateway client needs `"usage": true`) ([#23887](https://github.com/can1357/oh-my-pi/pull/23887) by [@mora-unie-youer](https://github.com/mora-unie-youer)).
+- Added auth-gateway accounts, including their saved rate-limit resets (spent on the gateway host), to `omp usage` and `/usage` for providers using `transport: pi-native` (the gateway client needs `"usage": true`) ([#23887](https://github.com/can1357/oh-my-pi/pull/23887) by [@mora-unie-youer](https://github.com/mora-unie-youer)).
 
 ## [19.8.14] - 2026-12-24
 

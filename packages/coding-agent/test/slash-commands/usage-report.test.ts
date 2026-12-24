@@ -38,6 +38,21 @@ describe("requestUsageReports with an auth gateway", () => {
 		expect(warnings).toEqual([]);
 	});
 
+	it("shows a gateway account's saved resets without offering to spend them locally", async () => {
+		using server = Bun.serve({
+			port: 0,
+			fetch: () =>
+				Response.json({
+					generatedAt: 1,
+					reports: [{ provider: "anthropic", fetchedAt: 1, limits: [], resetCredits: { availableCount: 1 } }],
+				}),
+		});
+		const { settings, modelRegistry } = gatewaySession(server.url.href);
+		const text = await reportText([], { settings, modelRegistry: { ...modelRegistry, authStorage: undefined } });
+		expect(text).toContain("1 saved rate-limit reset — available — spend on the gateway host");
+		expect(text).not.toContain("/usage reset");
+	});
+
 	it("keeps the local reports and says why when the gateway fails, without echoing control characters", async () => {
 		using server = Bun.serve({ port: 0, fetch: () => new Response("\x1b[2Jdenied\nhere", { status: 403 }) });
 		const warnings: string[] = [];

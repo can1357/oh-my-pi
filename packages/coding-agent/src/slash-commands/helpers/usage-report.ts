@@ -20,7 +20,7 @@ import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { ModelRegistry } from "../../config/model-registry";
-import { fetchGatewayUsageReports, formatGatewayUsageFailure } from "../../session/gateway-usage";
+import { fetchGatewayUsageReports, formatGatewayUsageFailure, isGatewayUsageReport } from "../../session/gateway-usage";
 
 /** How long an interactive read waits for a gateway before showing the local accounts alone. */
 const GATEWAY_USAGE_WAIT_MS = 10_000;
@@ -117,8 +117,9 @@ function formatResetLines(report: UsageReport, peers: readonly UsageReport[], no
 	const label = accountLabel(report, peers, identity);
 	const availability =
 		resets.redeemableCount === resets.bankedCount ? "available" : `${resets.redeemableCount} usable now`;
+	const spend = isGatewayUsageReport(report) ? "spend on the gateway host" : "/usage reset to spend";
 	const lines = [
-		`- ${report.provider === "openai-codex" ? label : oneLine(label)}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — /usage reset to spend`,
+		`- ${report.provider === "openai-codex" ? label : oneLine(label)}: ${resets.bankedCount} saved rate-limit reset${resets.bankedCount === 1 ? "" : "s"} — ${availability} — ${spend}`,
 	];
 	if (resets.soonestExpiry) {
 		const remaining = Date.parse(resets.soonestExpiry) - nowMs;
