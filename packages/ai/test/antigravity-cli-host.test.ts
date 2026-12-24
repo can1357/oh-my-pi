@@ -1435,8 +1435,13 @@ describe("AgyHost on-disk conversations", () => {
 				rotated.close();
 			}
 
-			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId.
-			const dirtyMessages: Message[] = [user("clean 1")];
+			// Dirty trailing rows after a tip checkpoint still force a rewind fork for the same ownerId,
+			// even when an earlier message was locally elided before reopening.
+			const dirtyMessages: Message[] = [
+				user("clean 1"),
+				assistantMessage([{ type: "toolCall", id: "t-dirty", name: "read", arguments: { path: "note" } }]),
+				toolResultMessage("t-dirty", "original dirty tool body", { toolName: "read" }),
+			];
 			const dirtyTurn = await run(dirtyFirst, harness, dirtyMessages, accountA, "a");
 			dirtyFirst.close();
 			const dirtyId = harness.sessions[1]!;
@@ -1446,10 +1451,19 @@ describe("AgyHost on-disk conversations", () => {
 			} finally {
 				db.close();
 			}
+			dirtyMessages[2] = toolResultMessage("t-dirty", "[Uneventful result elided]", {
+				toolName: "read",
+				prunedAt: 1,
+			});
 			dirtyMessages.push(dirtyTurn.output, user("clean 2"));
-			await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
-			expect(harness.loadSessions[3]).not.toBe(dirtyId);
-			expect(storedSteps(accountA, harness.loadSessions[3]!)).toEqual(["clean 1", "clean 2"]);
+			const dirtyAnswer = await run(dirtyResumed, harness, dirtyMessages, accountA, "a");
+			expect(dirtyAnswer.output.stopReason).toBe("stop");
+			const dirtyForkId = harness.loadSessions[3]!;
+			expect(dirtyForkId).not.toBe(dirtyId);
+			const dirtySteps = storedSteps(accountA, dirtyForkId);
+			expect(dirtySteps).toHaveLength(2);
+			expect(dirtySteps[0]).toContain("original dirty tool body");
+			expect(dirtySteps[1]).toBe("clean 2");
 			expect(branched.output.stopReason).toBe("stop");
 		} finally {
 			first.close();

@@ -93,7 +93,7 @@ export function planTurn(
 	let hashed = 0;
 	let latest: AntigravityCliPayload | undefined;
 	let replayStart = 0;
-	const ledgers = new Map<string, Ledger | undefined>();
+	const ledgers = new Map<string, LedgerPrefixState>();
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
@@ -103,10 +103,12 @@ export function planTurn(
 		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
 		if (hash.copy().digest("hex") !== payload.digest) {
 			if (!ledgerForConversation) continue;
-			if (!ledgers.has(payload.conversationId)) {
-				ledgers.set(payload.conversationId, ledgerForConversation(payload.conversationId));
+			let state = ledgers.get(payload.conversationId);
+			if (!state) {
+				state = { entries: ledgerForConversation(payload.conversationId)?.entries, matched: 0, failed: false };
+				ledgers.set(payload.conversationId, state);
 			}
-			if (!holdsCheckpointPrefix(ledgers.get(payload.conversationId), messages, index, payload.digest)) continue;
+			if (!holdsCheckpointPrefix(state, messages, index, payload.digest)) continue;
 		}
 		latest = payload;
 		replayStart = hashed;
@@ -189,17 +191,30 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
 }
 
-/** Whether a conversation's recorded ledger proves it produced `digest` from this prefix modulo local elisions. */
+type LedgerPrefixState = {
+	entries: readonly LedgerEntry[] | undefined;
+	matched: number;
+	failed: boolean;
+};
+
+/**
+ * Whether a conversation's recorded ledger proves it produced `digest` from this prefix modulo local elisions.
+ * Tracks progress in `state` so later checkpoints for the same ledger inspect only newly reached messages.
+ */
 function holdsCheckpointPrefix(
-	ledger: Ledger | undefined,
+	state: LedgerPrefixState,
 	messages: readonly Message[],
 	end: number,
 	digest: string,
 ): boolean {
-	const entries = ledger?.entries;
-	if (!entries || entries.length <= end || entries[end]?.turnDigest !== digest) return false;
-	for (let index = 0; index <= end; index++) {
-		if (!holds(entries[index]!, messages[index]!)) return false;
+	const entries = state.entries;
+	if (state.failed || !entries || entries.length <= end || entries[end]?.turnDigest !== digest) return false;
+	while (state.matched <= end) {
+		if (!holds(entries[state.matched]!, messages[state.matched]!)) {
+			state.failed = true;
+			return false;
+		}
+		state.matched++;
 	}
 	return true;
 }
