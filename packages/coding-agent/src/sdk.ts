@@ -423,6 +423,7 @@ import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
 import { isIrcEnabled } from "./irc/messaging";
+import { generateSoundTool } from "./tools/generate-sound";
 import { imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
@@ -453,6 +454,7 @@ import {
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
 	cfgGenerateImageEnabled,
+	cfgGenerateSoundEnabled,
 	cfgSecurityEnabled,
 	cfgSpeechgenEnabled,
 	cfgToolsAbortOnFabricatedResult,
@@ -4652,6 +4654,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const imageGenRequested = !options.toolNames || options.toolNames.includes("generate_image");
 			if (cfgGenerateImageEnabled.get(settings) && imageGenRequested) {
 				wanted.push(imageGenTool as unknown as CustomTool);
+			}
+			const soundRequested = !options.toolNames || options.toolNames.includes("generate_sound");
+			if (cfgGenerateSoundEnabled.get(settings) && soundRequested) {
+				wanted.push(generateSoundTool as unknown as CustomTool);
 			}
 			if (cfgSpeechgenEnabled.get(settings)) wanted.push(ttsTool as unknown as CustomTool);
 			const wantedNames = new Set(wanted.map(tool => tool.name));

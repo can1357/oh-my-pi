@@ -53,6 +53,7 @@
 - Closing the terminal while a browser sign-in window is open no longer leaves that browser's temporary profile folder behind, nor does an SDK program that exits with a headless tab open ([#24506](https://github.com/can1357/oh-my-pi/pull/24506) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
+- Added a `generate_sound` tool that makes sound effects, ambience, music and speech with OpenAI Sound, using a paid ChatGPT login. It can also extend clips, reopen past ones, and find, preview or save voices; turn it on with `generate_sound.enabled`
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
 - `read`, pasted videos and `@`-mentioned videos send the video itself to models that take video input, and `read` sends audio to Gemini; `path:start-end` (`clip.mp4:1:30-2:30`) reads part of a recording ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` takes links to audio and video files, clips included, for models that take them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))

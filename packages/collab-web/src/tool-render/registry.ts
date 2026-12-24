@@ -13,6 +13,7 @@ import { editRenderer } from "./tools/edit";
 import { evalRenderer } from "./tools/eval";
 import { fetchRenderer } from "./tools/fetch";
 import { generateImageRenderer } from "./tools/generate-image";
+import { generateSoundRenderer } from "./tools/generate-sound";
 import { githubRenderer } from "./tools/github";
 import { gitlabRenderer } from "./tools/gitlab";
 import { globRenderer } from "./tools/glob";
@@ -51,6 +52,7 @@ const RENDERERS: Record<string, ToolRenderer> = {
 	glob: globRenderer,
 	find: globRenderer,
 	generate_image: generateImageRenderer,
+	generate_sound: generateSoundRenderer,
 	github: githubRenderer,
 	gitlab: gitlabRenderer,
 	goal: goalRenderer,

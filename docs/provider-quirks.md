@@ -130,7 +130,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
 ### Catalog model handling
 
 - **Provider entry (`openai-codex`)**: `packages/catalog/src/compat/rules/providers/openai-codex.kdl` declares default model `gpt-6.1-sol`. Environment keys: `OPENAI_CODEX_OAUTH_TOKEN`.
-- **Authored seeds**: `gpt-image-2`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
+- **Authored seeds**: `gpt-image-2`, `sound`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. `sound` calls `/backend-api/ps/mcp` directly through `normalizeCodexBaseUrl` (bypassing chat proxies) and refreshes auth on 401 only, so Sound usage limits never block chat credentials.
 - **Dynamic discovery**: `fetchCodexModels` in `packages/catalog/src/discovery/codex.ts` queries `/codex/models` or `/models` with `v2StreamingEnabled: true`, parsing `reasoning_presets` (`effort`, `summary`) into `ModelSpec<"openai-codex-responses">`.
 - **Pricing fallback**: `applyCodexPricingFallback` in `packages/catalog/scripts/generate-models.ts` copies billable costs from `openai` provider entries with matching model IDs when Codex discovery models lack explicit cost metadata.
 

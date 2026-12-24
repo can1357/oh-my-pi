@@ -1091,6 +1091,14 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		]);
 	});
 
+	it("registers generate_sound only when enabled and allowed by the tool list", async () => {
+		const settings = () => Settings.isolated({ "generate_sound.enabled": true });
+		expect((await open()).getAllToolNames()).not.toContain("generate_sound");
+		expect(mountedNames(await open({ settings: settings() }))).toContain("generate_sound");
+		const restricted = await open({ settings: settings(), toolNames: ["read"] });
+		expect(restricted.getAllToolNames()).not.toContain("generate_sound");
+	});
+
 	it("registers the xAI TTS tool only when enabled, as a mounted command", async () => {
 		const disabled = await open();
 		expect(disabled.getAllToolNames()).not.toContain("tts");

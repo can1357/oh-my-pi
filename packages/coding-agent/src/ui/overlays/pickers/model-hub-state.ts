@@ -176,6 +176,7 @@ export const MODEL_KIND_LABELS: Readonly<Record<"all" | ModelKind, string>> = {
 	embedding: "Embedding",
 	rerank: "Rerank",
 	video: "Video",
+	sound: "Sound",
 };
 
 /** Accepted compaction-limit input, shown beside the field. */

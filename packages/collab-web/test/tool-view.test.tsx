@@ -184,6 +184,23 @@ it("renders batch tasks and numbered steps and labels an unnamed flat spawn by i
 	expect(flat).not.toContain("Then more");
 });
 
+it("shows what was asked of the sound service and flags a malformed line", () => {
+	const html = render("generate_sound", {
+		args: {
+			op: "generate",
+			description: "quiet harbor",
+			seconds: 4,
+			extend: "sounds/harbor.wav",
+			transcript: [{ text: "Hello.", start: 0, end: 1.5 }, "broken"],
+		},
+		result: result({}, "Saved 8.0 s of audio to long.wav"),
+	});
+	for (const token of ["quiet harbor", "4 s", "harbor.wav", "Hello.", "0–1.5 s", "Saved 8.0 s"]) {
+		expect(html).toContain(token);
+	}
+	expect(html.match(/invalid/g)).toHaveLength(1);
+});
+
 it("outlines pending ask fields by legend and falls back to result text if no answers arrive", () => {
 	const html = `<form>
 <fieldset><legend>Storage</legend><input type="radio" name="db" value="sqlite"><input type="radio" name="db" value="pg"></fieldset>

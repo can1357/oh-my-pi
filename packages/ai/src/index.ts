@@ -10,6 +10,7 @@ export * from "./embeddings";
 export * from "./images";
 export * from "./judgment";
 export * from "./rerank";
+export * from "./sound";
 export * from "./speech";
 export * from "./transcription";
 export * from "./video";

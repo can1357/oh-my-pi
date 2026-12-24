@@ -318,6 +318,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 - `web_search` — 一次查询覆盖所有已配置的提供商，返回答案和引用。
 - `github` — GitHub CLI 操作——仓库、PR、issue、代码搜索、Actions 运行监视。
 - `generate_image` — 通过 Gemini、GPT 或 xAI Grok 图像模型生成或编辑位图。
+- `generate_sound` — 通过付费 ChatGPT 登录，使用 OpenAI Sound 生成音效、环境音、纯音乐或语音。
 - `tts` — 通过 xAI Grok Voice 进行文本转语音——五种内置音色，支持 WAV 或 MP3。
 
 **记忆与技能**
@@ -331,7 +332,7 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 - `learn` — 记录一条可复用的经验；可选择将其提升为托管技能。
 - `manage_skill` — 创建、更新或删除一个独立的托管技能。
 
-需在设置中开启、默认关闭的工具：`github`、`security_scan`、`generate_image`、`tts`、`checkpoint`、`rewind`，以及记忆工具（`retain`/`recall`/`reflect`/`memory_edit`，取决于 `memory.backend`）。
+需在设置中开启、默认关闭的工具：`github`、`security_scan`、`generate_image`、`generate_sound`、`tts`、`checkpoint`、`rewind`，以及记忆工具（`retain`/`recall`/`reflect`/`memory_edit`，取决于 `memory.backend`）。
 
 [完整参考 →](https://omp.sh/docs/tools)
 
