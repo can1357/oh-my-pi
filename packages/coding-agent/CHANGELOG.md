@@ -20,6 +20,7 @@
 ### Fixed
 
 - List prices that a plan covers are now struck through properly in the model picker, `/models` and model mentions; in Tern the line sat too high and ran over the text after the price.
+- In Tern, the usage line under a grouped `read` now matches the one under other answers (`18:05 · in 1.2K · out 340 · 59.8 tok/s`) instead of showing the terminal's full date and icons ([#24140](https://github.com/can1357/oh-my-pi/pull/24140) by [@deLiseLINO](https://github.com/deLiseLINO)).
 - `commit.draft()` no longer uses gigabytes of memory in sessions that edited and committed the same large file many times ([#24011](https://github.com/can1357/oh-my-pi/pull/24011) by [@rmagur1203](https://github.com/rmagur1203)).
 - Handoffs and compaction summaries now list files changed by `edit` even when the call names them only inside the patch, with both the old and new path of a moved file ([#23429](https://github.com/can1357/oh-my-pi/pull/23429) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight keeps changes under the right file in shortened Git diffs instead of showing a later file's changes under an earlier file's name ([#23432](https://github.com/can1357/oh-my-pi/pull/23432) by [@will-bogusz](https://github.com/will-bogusz))

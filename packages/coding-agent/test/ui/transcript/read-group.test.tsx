@@ -10,6 +10,8 @@ import { expect, test } from "bun:test";
 import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
+import { USAGE_ITEMS } from "../../../src/modes/view-model/overlays/usage-row";
+import { UsageRow } from "../../../src/ui/overlays/panels/usage-row";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../../src/ui/transcript/read-group";
 import { nativeShell } from "../../helpers/native-shell";
 function result(text: string, details?: Record<string, unknown>, isError = false): ReadResult {
@@ -72,5 +74,44 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		ui.send({ ev: "toggle", sf: ui.sf, id: second.id, collapsed: false });
 		expect(ui.node("card", "mb").p.collapsed).toBe(false);
 		expect(ui.node("card", "ma").p.collapsed).toBe(true);
+	});
+
+	test("natively, usage under grouped reads is the row other answers get", async () => {
+		const request = {
+			usage: { input: 1200, output: 340, cacheRead: 5000, cacheWrite: 0 },
+			durationMs: 2000,
+			ttftMs: 300,
+			timestamp: new Date(2026, 0, 2, 3, 4, 5).getTime(),
+			items: new Set(USAGE_ITEMS),
+		};
+		const read = (group: ReadGroup, id: string) => {
+			group.updateArgs({ path: `${id}.ts` }, id);
+			group.updateResult(result("x", { displayContent: { text: "x", startLine: 1 } }), false, id);
+			group.attachUsage([id], request);
+		};
+		await using ui = await nativeShell();
+		const drawn = (key: string) => {
+			const row = ui.node("row", key);
+			return { row: row.p, content: row.c.map(id => ui.get(id).p) };
+		};
+		ui.shell.transcript.append(() => (
+			<col>
+				<UsageRow {...request} nodeKey="answer" />
+			</col>
+		));
+		const answer = drawn("answer");
+
+		const group = new ReadGroup();
+		ui.shell.transcript.append(() => ReadGroupBlock({ group }));
+		read(group, "a");
+		expect(drawn("u0")).toEqual(answer);
+		read(group, "b");
+		expect(drawn("u1.0")).toEqual(answer);
+
+		const previews = new ReadGroup({ showContentPreview: true });
+		ui.shell.transcript.append(() => ReadGroupBlock({ group: previews }));
+		read(previews, "c");
+		read(previews, "d");
+		expect(drawn("ud")).toEqual(answer);
 	});
 }
