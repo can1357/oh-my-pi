@@ -40,6 +40,10 @@
 - With `steeringTarget: aside`, press Enter twice quickly to send a message directly to the running agent instead of opening an aside.
 - When server compaction is unavailable, automatic compaction now prefers a background handoff that reuses the prompt cache and falls back to the next method if the handoff fails. To restore the old priority, put `snapcompact` before `handoff` in `compaction.methodOrder`.
 
+### Added
+
+- Added the opt-in `tools.writeRoots` setting confining `write`, `edit` (including rename/delete) and `ast_edit` to the listed folders (e.g. `["."]` for the session cwd). Empty (default) leaves writes unrestricted. Confinement is physical (symlinks resolved, dangling links refused) and enforced at tool execution in every approval mode (`yolo` included) and headless runs as a tool error, never a prompt; reads stay unrestricted ([#19011](https://github.com/can1357/oh-my-pi/issues/19011), [#19024](https://github.com/can1357/oh-my-pi/pull/19024) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Compaction and stale-read cleanup now distinguish literal filenames such as `notes:-60` from line selections on `notes` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
