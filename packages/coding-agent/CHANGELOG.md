@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/session` totals now include the tokens from failed requests that a retry hid ([#24159](https://github.com/can1357/oh-my-pi/pull/24159) by [@jorgoose](https://github.com/jorgoose)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
