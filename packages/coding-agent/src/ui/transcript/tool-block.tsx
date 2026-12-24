@@ -58,7 +58,7 @@ import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState }
 import { defaultPresenter } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
-import { isExpiredOutput } from "../../tools/output-meta-format";
+import { isExpiredOutput } from "@oh-my-pi/pi-utils/expired-output";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";

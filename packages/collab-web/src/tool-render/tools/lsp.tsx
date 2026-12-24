@@ -1,4 +1,5 @@
 /** `lsp` — language-server queries: diagnostics, definitions, references, hover, rename, … */
+import { isExpiredOutput } from "@oh-my-pi/pi-utils/expired-output";
 import type { ReactNode } from "react";
 import type { Tone } from "../parts";
 import { Badge, InvalidArg, Kv, KvGrid, Output, PathText, ResultText, Row } from "../parts";
@@ -168,7 +169,8 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	const serverName = details ? str(details.serverName) : null;
 	const action = str(args.action) ?? (details ? str(details.action) : null);
 
-	const text = result && !result.isError ? resultTextOf(result) : "";
+	// What is left of an expired result is its notice and its end, not whole rows.
+	const text = result && !result.isError && !isExpiredOutput(result.content) ? resultTextOf(result) : "";
 	const diags = text ? parseDiagnostics(text) : [];
 	const locs =
 		diags.length === 0 && text && ((action != null && LOCATION_ACTIONS[action]) || /\d+\s+reference\(s\)/.test(text))

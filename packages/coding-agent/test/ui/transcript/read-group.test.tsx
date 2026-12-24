@@ -10,7 +10,7 @@ import { expect, test } from "bun:test";
 import { createRoot, isUiNode, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
-import { formatExpiredOutputNotice } from "../../../src/tools/output-meta-format";
+import { formatExpiredOutputNotice } from "@oh-my-pi/pi-utils/expired-output";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../../src/ui/transcript/read-group";
 import { nativeShell } from "../../helpers/native-shell";
 function result(text: string, details?: Record<string, unknown>, isError = false): ReadResult {

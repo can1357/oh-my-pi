@@ -28,7 +28,7 @@ import type { RequestUsage } from "../../modes/view-model/overlays/usage-row";
 import { usageMetrics } from "../overlays/panels/usage-row";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
-import { isExpiredOutput } from "../../tools/output-meta-format";
+import { isExpiredOutput } from "@oh-my-pi/pi-utils/expired-output";
 import { shortenPath } from "../../utils/render-utils";
 import { resultText } from "../tools/default";
 import { fileHref, fileNames } from "../tools/file-common";

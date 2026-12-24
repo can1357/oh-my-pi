@@ -90,6 +90,8 @@ const named = (id: string, name: string, args: Entry): Entry => ({
 
 const INIT = { type: "session_init", systemPrompt: ["sys"], task: "do it", tools: ["bash"] };
 
+const OWES_YIELD = { ...INIT, outputSchema: { type: "object" } };
+
 const toEntry = (message: Entry): Entry => ({ type: "message", message });
 
 /** A transcript: header, `before` entries, then `messages`, chained by parent id. */
@@ -271,6 +273,14 @@ describe("omp gc subagent output", () => {
 		["a newer session format", finished(call("a"), result("a", 1)).replace('"version":3', '"version":999')],
 		["an aborted run", subagent(user("go"), call("a"), result("a", 1), { ...say("x"), stopReason: "aborted" })],
 		[
+			"a transcript without a session_init",
+			transcript([user("go"), call("a"), result("a", 1), say("ok")], [], { forkTrigger: "task" }),
+		],
+		[
+			"a run that never yielded the result it owed",
+			transcript([user("go"), call("a"), result("a", 1), say("ok")], [OWES_YIELD], { forkTrigger: "task" }),
+		],
+		[
 			"a run that gave up with an error",
 			subagent(
 				user("go"),
@@ -374,6 +384,57 @@ describe("omp gc subagent output", () => {
 		await writeFamily({ "Sub.jsonl": finished(call("a", toolName), result("a", undefined, { toolName })) });
 		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0 });
 		expect(toolResultOf(await readMessages("Sub.jsonl"), "a").content).toEqual(texts(BIG));
+	});
+
+	test("expires the output of a run that yielded its result and then replied to a message", async () => {
+		const turns = [
+			user("go"),
+			call("a"),
+			result("a"),
+			call("answer", "yield"),
+			yielded("done"),
+			user("why?"),
+			say("so"),
+		];
+		await writeFamily({ "Sub.jsonl": transcript(turns, [OWES_YIELD], { forkTrigger: "task" }) });
+		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 1, errors: [] });
+	});
+
+	test("keeps only the Spotlight data that still describes a text", async () => {
+		const original = { url: spillUrl(1), lines: 3, start: 1, heat: "9", kept: [[1, 1]], map: [1, null] };
+		const spotlight = { tool: "bash", steps: ["window"], savedTokens: 5, original };
+		const heldOut = { ...spotlight, holdout: true, original: { ...original, shapedUrl: spillUrl(2) } };
+		await writeFamily({
+			"Sub.jsonl": finished(
+				call("a"),
+				result("a", undefined, { details: { spotlight } }),
+				call("b"),
+				result("b", undefined, { details: { spotlight: heldOut } }),
+			),
+		});
+		await expireGc();
+		const messages = await readMessages("Sub.jsonl");
+		const { map: _, ...rest } = original;
+		expect(toolResultOf(messages, "a").details).toEqual({ spotlight: { ...spotlight, original: rest } });
+		// A held-out result's map indexes the text in its own log.
+		expect(toolResultOf(messages, "b").details).toEqual({ spotlight: heldOut });
+	});
+
+	test("an expired read still names the files it read", async () => {
+		const suffixResolution = { from: "a.ts", to: "packages/x/a.ts" };
+		const displayReadTargets = ["packages/x/a.ts", "packages/x/b.ts"];
+		await writeFamily({
+			"Sub.jsonl": finished(
+				call("a", "read"),
+				result("a", undefined, { toolName: "read", details: { suffixResolution } }),
+				call("b", "read"),
+				result("b", undefined, { toolName: "read", details: { displayReadTargets } }),
+			),
+		});
+		expect((await expireGc()).subagentOutput).toMatchObject({ records: 2 });
+		const messages = await reopen("Sub.jsonl");
+		expect(cardOf(messages, "a", { path: "a.ts" })).toContain("packages/x/a.ts");
+		expect(toolResultOf(messages, "b").details).toEqual({ displayReadTargets });
 	});
 
 	test("expires a transcript an earlier build wrote", async () => {

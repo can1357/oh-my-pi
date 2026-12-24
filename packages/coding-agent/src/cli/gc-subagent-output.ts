@@ -13,6 +13,7 @@
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import { errorMessage, isEnoent, isRecord, spillUrl, spillUrlIds } from "@oh-my-pi/pi-utils";
+import { formatExpiredOutputNotice } from "@oh-my-pi/pi-utils/expired-output";
 import { insideSurrogatePair } from "@oh-my-pi/pi-utils/regex/alphabet";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { sessionArtifactsPath } from "../session/session-db-purge";
@@ -20,7 +21,6 @@ import { CURRENT_SESSION_VERSION } from "../session/session-entries";
 import type { FileSessionStorage } from "../session/session-storage";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import { endsRunOnYield, yieldItem } from "../task/yield-sections";
-import { formatExpiredOutputNotice } from "../tools/output-meta-format";
 import { parseRecord, rewriteTranscript, transcriptLines } from "./gc-strip";
 
 /** Characters kept from the end of a result, where errors usually are. */
@@ -43,8 +43,8 @@ const OUTPUT_TOOLS: Record<string, true> = {
 	web_search: true,
 };
 /**
- * Objects in `details` that outlive the text: pointers to saved output, change
- * records, images and state. Plain values stay too; any other object can repeat
+ * Objects in `details` that outlive the text: pointers to saved output, the
+ * paths a read resolved, change records, images and state. Plain values stay too; any other object can repeat
  * the text and goes.
  */
 const KEPT_DETAILS: Record<string, true> = {
@@ -55,6 +55,8 @@ const KEPT_DETAILS: Record<string, true> = {
 	changes: true,
 	images: true,
 	readTarget: true,
+	suffixResolution: true,
+	displayReadTargets: true,
 };
 /** Where result metadata names the log that holds the full output. */
 const ARTIFACT_ID_RE = /"artifactId":"(\d+)"/g;
@@ -160,6 +162,9 @@ function expireResult({ message, content, text, details }: ExpirableResult, mark
 	for (const [key, value] of Object.entries(details ?? {})) {
 		if (key === "displayContent" || (typeof value === "object" && KEPT_DETAILS[key] !== true)) delete details![key];
 	}
+	// Its map gives the original line of each line of the text, or of a held-out result's `shapedUrl` log.
+	const original = isRecord(details?.spotlight) ? details.spotlight.original : undefined;
+	if (isRecord(original) && original.shapedUrl === undefined) delete original.map;
 }
 
 /** Whether a run whose last message is `message` finished: a plain final answer or a terminal `yield` without an error. */
@@ -189,12 +194,16 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 	// A rename would split hard links.
 	if (!stat.isFile() || stat.nlink !== 1n) return undefined;
 	const plan: SubagentOutputPlan = { file, stat, markers: new Map(), bytes: 0, expiredAt: Date.now() };
-	/** Parent of each entry, and for a turn entry whether the run ended there. */
-	const entries = new Map<string, { parent: unknown; ended?: boolean }>();
+	/** Parent of each entry, and for a turn entry whether the run ended there, and whether by a `yield`. */
+	const entries = new Map<string, { parent: unknown; ended?: boolean; yielded?: boolean }>();
 	const expirable: { index: number; id: unknown; marker: string; saved: number }[] = [];
 	const shaken = new Set<unknown>();
 	let leaf: unknown;
 	let sawHeader = false;
+	/** Every Task records one; an agent an extension ran elsewhere (`ctx.startAgent`), whose tools are not omp's, never does. */
+	let sawInit = false;
+	/** Whether the run owes its result through `yield`: only one with an output schema has that tool. */
+	let owesYield = false;
 	let index = -1;
 	for await (const { bytes, text } of transcriptLines(file)) {
 		index += 1;
@@ -208,13 +217,15 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 			sawHeader = true;
 			continue;
 		}
+		if (record.type === "session_init") {
+			sawInit = true;
+			owesYield = record.outputSchema !== undefined;
+		}
 		const message = record.type === "message" && isRecord(record.message) ? record.message : undefined;
 		const isTurn = record.type === "message" || record.type === "custom_message";
 		if (typeof record.id === "string") {
-			entries.set(record.id, {
-				parent: record.parentId,
-				ended: isTurn ? message !== undefined && endsRun(message) : undefined,
-			});
+			const ended = isTurn ? message !== undefined && endsRun(message) : undefined;
+			entries.set(record.id, { parent: record.parentId, ended, yielded: ended && message?.role === "toolResult" });
 			leaf = record.activeLeafId !== undefined ? record.activeLeafId : record.id;
 		}
 		for (const id of shakenResults(record)) shaken.add(id);
@@ -237,12 +248,17 @@ async function planTranscript(file: string): Promise<SubagentOutputPlan | undefi
 		plan.markers.set(index, marker);
 		plan.bytes += saved;
 	}
-	// The last turn entry on the active branch says whether the subagent finished.
-	let tail = typeof leaf === "string" ? entries.get(leaf) : undefined;
-	for (let steps = entries.size; tail && tail.ended === undefined && steps > 0; steps--) {
-		tail = typeof tail.parent === "string" ? entries.get(tail.parent) : undefined;
+	// The last turn entry on the active branch says whether the subagent finished. One that owes a `yield`
+	// must also have made it, there or before a later reply.
+	let ended: boolean | undefined;
+	let entry = typeof leaf === "string" ? entries.get(leaf) : undefined;
+	for (let steps = entries.size; entry && steps > 0; steps--) {
+		ended ??= entry.ended;
+		if (entry.yielded) owesYield = false;
+		if (ended !== undefined && !owesYield) break;
+		entry = typeof entry.parent === "string" ? entries.get(entry.parent) : undefined;
 	}
-	return sawHeader && tail?.ended === true && plan.markers.size > 0 ? plan : undefined;
+	return sawHeader && sawInit && ended === true && !owesYield && plan.markers.size > 0 ? plan : undefined;
 }
 
 /**
