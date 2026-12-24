@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Frustration page merging GPT tiers into one row, DeepSeek releases into one row, and Kimi K3 splitting on provider namespaces; Muse Glimmer now shows as class meta ([#24203](https://github.com/can1357/oh-my-pi/issues/24203)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed
