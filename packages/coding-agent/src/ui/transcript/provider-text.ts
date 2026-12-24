@@ -1,4 +1,4 @@
-import type { RichText } from "@oh-my-pi/pi-wire";
+import type { RichText, TspMarkdownProps } from "@oh-my-pi/pi-wire";
 import {
 	richTextFromProviderText,
 	richTextToMarkdownView,
@@ -9,7 +9,10 @@ import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../../secrets/placeholder";
 import { buildAtomHovercard } from "./atom-hovercard";
 
-/** A verified token may name a session secret or bound session atom; unknown tokens stay literal or masked safely. */
+/** A complete `$$…$$` run at the end of streamed text: its closing `$$` is not a token's opening. */
+const CLOSED_RUN_RE = /\$\$(?:[A-Z0-9]+_)?[A-Z0-9]+(?::[ULCM])?\$\$$/;
+
+/** A verified token may name a session secret or bound session atom; unknown tokens are masked, math stays literal. */
 function displayRichText(
 	text: string,
 	obfuscator?: SecretObfuscator,
@@ -17,11 +20,13 @@ function displayRichText(
 	resolver?: WireReferenceResolver,
 ): RichText {
 	if (!text.includes("$")) return text;
-	const rich = richTextFromProviderText(text, obfuscator, resolver);
+	const rich = richTextFromProviderText(text, obfuscator, resolver, true);
 	if (!streaming) return rich;
 	// A delta can also end at the first `$` of the closing delimiter.
 	const stripPending = (value: string): string =>
-		stripPendingSecretPlaceholderSuffix(stripPendingSecretPlaceholderSuffix(value));
+		CLOSED_RUN_RE.test(value)
+			? value
+			: stripPendingSecretPlaceholderSuffix(stripPendingSecretPlaceholderSuffix(value));
 	if (typeof rich === "string") return stripPending(rich);
 	// The closing delimiter of a complete token isn't a pending opener. Only inspect the prose
 	// after the final atom, never the source which still contains the original token.
@@ -43,6 +48,16 @@ export function providerTextView(
 	return rich === text
 		? undefined
 		: richTextToMarkdownView(rich, { hovercard: atom => buildAtomHovercard(atom, { resolver }) });
+}
+
+/** `md` props of settled or `streaming` text: its secrets and session atoms as chips, the rest as written. */
+export function providerMarkdown(
+	text: string,
+	obfuscator?: SecretObfuscator,
+	streaming?: boolean,
+): Pick<TspMarkdownProps, "text" | "marks"> {
+	const view = providerTextView(text, obfuscator, streaming);
+	return view ? { text: view.text, marks: view.marks } : { text };
 }
 
 /** Plain display labels for code, summaries and copy; never decrypt a placeholder. */
