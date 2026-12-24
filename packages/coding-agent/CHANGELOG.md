@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Eval `AgentHandle` `.status`, `.done()`, and `.cancel()` keep reporting a settled subagent after its job row is cleaned up, instead of throwing "unknown agent handle" ([[#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

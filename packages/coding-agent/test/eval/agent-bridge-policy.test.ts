@@ -976,9 +976,12 @@ describe("agent() through eval runtimes", () => {
 			});
 			expect(consumedIds).toContain(output.badId);
 			expect(manager.getJob(output.badId)).toBeUndefined();
-			expect(() => runEvalStatus({ item: { kind: "agent", id: output.badId } }, { session: env.session })).toThrow(
-				"unknown agent handle",
-			);
+			// The evicted row still answers status with its terminal state, so the
+			// repeated handle.wait() calls above could only throw "boom" from the
+			// failure cached on the handle, not from a fresh result snapshot.
+			expect(runEvalStatus({ item: { kind: "agent", id: output.badId } }, { session: env.session })).toMatchObject({
+				status: "failed",
+			});
 		} finally {
 			slowGate.resolve();
 		}

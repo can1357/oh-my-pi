@@ -1294,8 +1294,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Immediately evict completed and failed jobs matching the filter instead of
 	 * waiting for retention expiry, dropping every queued delivery so a prior
-	 * session's result can never be injected into a later transcript. Returns the
-	 * number of jobs evicted.
+	 * session's result can never be injected into a later transcript. Also marks
+	 * matching records already expired into `#evicted` as `cleared`, so a handle
+	 * from before the reset cannot resolve through them afterwards. Returns the
+	 * number of live jobs evicted.
 	 *
 	 * A delivery whose sink call is already in flight (or drained onto a caller's
 	 * yield queue) is guarded by the owner's delivery generation, not the per-id
@@ -1307,6 +1309,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (job.status !== "completed" && job.status !== "failed") continue;
 			this.acknowledgeDeliveries([job.id]);
 			if (this.#evictJob(job.id, "cleared")) evicted += 1;
+		}
+		for (const [id, record] of this.#evicted) {
+			if (record.reason !== "expired" || (filter && record.ownerId !== filter.ownerId)) continue;
+			this.#evicted.set(id, { ...record, reason: "cleared" });
 		}
 		return evicted;
 	}
