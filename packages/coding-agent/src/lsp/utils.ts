@@ -697,6 +697,31 @@ export async function resolveSymbolColumn(filePath: string, line: number, symbol
 	}
 }
 
+/** Return the first non-whitespace column and UTF-16 end column of 1-indexed `line`, excluding its terminator. */
+export async function readLineBounds(filePath: string, line: number): Promise<{ start: number; end: number }> {
+	const lineNumber = Math.max(1, line);
+	let fileText: string;
+	try {
+		fileText = await readTextFromDisk(filePath);
+	} catch (error) {
+		if (isEnoent(error)) {
+			throw new Error(`File not found: ${filePath}`);
+		}
+		throw error;
+	}
+	let start = 0;
+	for (let current = 1; current < lineNumber; current++) {
+		const newline = fileText.indexOf("\n", start);
+		if (newline === -1) return { start: 0, end: 0 };
+		start = newline + 1;
+	}
+	const end = fileText.indexOf("\n", start);
+	const rawEnd = end === -1 ? fileText.length : end;
+	const lineEnd = rawEnd > start && fileText.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+	const lineText = fileText.slice(start, lineEnd);
+	return { start: firstNonWhitespaceColumn(lineText), end: lineText.length };
+}
+
 /**
  * Position of `symbolSpec` (`name` or `name#N`) when no line was given: its Nth
  * whole-word occurrence in the file, falling back to case-insensitive matches.
