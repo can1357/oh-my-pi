@@ -48,6 +48,8 @@ interface NestedServers {
 	servers: Record<string, ServerConfig>;
 	/** Every nested server, resolved per project for files outside `cwd`. */
 	candidates: Readonly<Record<string, ServerConfig>>;
+	/** Files that triggered nested activation inside `cwd`, replayed on config refresh. */
+	activationFiles: Set<string>;
 	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
 	external: Map<string, ProjectServers>;
 }
@@ -508,7 +510,7 @@ const USER_ONLY_SOURCE_POLICY: Readonly<LspSourcePolicy> = { projectConfig: fals
 
 /**
  * Lookup roots for project-local binaries (none when the policy forbids them), searching PATH
- * fresh: a config loads once per cwd, and `reload *` must see a server installed since.
+ * fresh so an explicit reload sees servers installed or removed since the last config load.
  */
 function localRootsFor(policy: LspSourcePolicy, roots: readonly string[]): ResolveCommandOptions {
 	return { localRoots: policy.localBinaries ? roots : [], cache: WhichCachePolicy.Fresh };
@@ -556,7 +558,7 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: { cwd, servers: nested, candidates: { ...nested }, external: new Map() },
+		nested: { cwd, servers: nested, candidates: { ...nested }, activationFiles: new Set(), external: new Map() },
 		unresolved,
 		policy,
 	};
@@ -596,6 +598,7 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		const markerDir = nearestRootMarkerDir(filePath, serverConfig.rootMarkers);
 		if (!markerDir) continue;
 		delete nested.servers[name];
+		nested.activationFiles.add(filePath);
 		const localRoots = isInside(markerDir, nested.cwd) ? [markerDir, nested.cwd] : [nested.cwd, markerDir];
 		const resolved = resolveCommand(
 			serverConfig.command,
@@ -621,6 +624,13 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 function projectServers(nested: NestedServers, markerDir: string, name: string): ProjectServers {
 	const cached = nested.external.get(markerDir);
 	if (cached?.considered.has(name)) return cached;
+	const project = resolveProjectServers(nested, markerDir);
+	nested.external.set(markerDir, project);
+	return project;
+}
+
+/** Resolve servers at a known project outside the session cwd, without trusting its local binaries. */
+function resolveProjectServers(nested: NestedServers, markerDir: string): ProjectServers {
 	const servers: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
 	const considered = new Set<string>();
@@ -637,9 +647,7 @@ function projectServers(nested: NestedServers, markerDir: string, name: string):
 		else unresolved[candidate] = serverConfig;
 	}
 	selectTypescriptServer(servers, markerDir);
-	const project = { servers, unresolved, considered };
-	nested.external.set(markerDir, project);
-	return project;
+	return { servers, unresolved, considered };
 }
 
 /**
@@ -699,6 +707,30 @@ export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOU
 		byPolicy.set(key, config);
 	}
 	return config;
+}
+
+/** Reread config and re-resolve previously discovered projects before reload compares client identities. */
+export function refreshConfig(cwd: string, policy: LspSourcePolicy): LspConfig {
+	const previous = configCache.get(cwd)?.get(policyKey(policy))?.nested;
+	configCache.delete(cwd);
+	const config = getConfig(cwd, policy);
+	const nested = config.nested;
+	if (previous && nested) {
+		for (const file of previous.activationFiles) activateNestedServers(config, file);
+		for (const dir of previous.external.keys()) nested.external.set(dir, resolveProjectServers(nested, dir));
+	}
+	return config;
+}
+
+/** Current client configurations, including those lazily resolved for projects outside the session cwd. */
+export function resolvedServerConfigs(config: LspConfig): ServerConfig[] {
+	const servers = Object.values(config.servers);
+	if (config.nested) {
+		for (const { servers: projectServers } of config.nested.external.values()) {
+			for (const name in projectServers) servers.push(projectServers[name]);
+		}
+	}
+	return servers;
 }
 
 /**
