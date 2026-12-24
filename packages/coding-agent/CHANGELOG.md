@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- RPC hosts with small startup read caps no longer lose the session when a large skill library overflows the single-line `available_commands_update` frame; skill command entries degrade (shorter, then missing descriptions, then missing input hints) to stay inside a conservative frame budget while typed `/skill:<name>` dispatch keeps working ([#23961](https://github.com/can1357/oh-my-pi/issues/23961)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

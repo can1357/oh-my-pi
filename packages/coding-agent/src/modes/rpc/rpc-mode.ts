@@ -81,7 +81,7 @@ import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
-import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
+import { buildAvailableSlashCommands, fitAvailableCommandsFrame } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
@@ -2315,7 +2315,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		await emitAvailableCommandsUpdate();
 	};
 	const emitAvailableCommandsUpdate = async () => {
-		output({ type: "available_commands_update", commands: await getAvailableCommands() });
+		// Hosts read stdout through fixed startup caps; keep the one-line
+		// advertisement inside a conservative budget instead of failing startup (#23961).
+		output({
+			type: "available_commands_update",
+			commands: fitAvailableCommandsFrame(await getAvailableCommands()),
+		});
 	};
 	session.subscribeCommandMetadataChanged(() => {
 		void emitAvailableCommandsUpdate();

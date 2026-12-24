@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
+import {
+	AVAILABLE_COMMANDS_FRAME_BUDGET_BYTES,
+	buildAvailableSlashCommands,
+	fitAvailableCommandsFrame,
+	type InternalAvailableSlashCommand,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 
 type FileCommand = { name: string; description: string; content: string; source: string; argumentHint?: string };
 const custom = (name: string, description: string, path?: string, source = "project") => ({
@@ -120,5 +125,45 @@ describe("buildAvailableSlashCommands", () => {
 		const { byName } = await build({}, loopFile, { plan: true, loop: false, goal: true });
 		expect(byName.loop).toBeUndefined();
 		expect(byName.plan.source).toBe("builtin");
+	});
+});
+
+describe("fitAvailableCommandsFrame", () => {
+	const longDescription = "x".repeat(400);
+	const skillCommands = (count: number): InternalAvailableSlashCommand[] =>
+		Array.from({ length: count }, (_, i) => ({
+			name: `skill:skill-${i}`,
+			description: longDescription,
+			input: { hint: "arguments" },
+			source: "skill" as const,
+		}));
+	const builtin = { name: "model", description: "Set the model", source: "builtin" as const };
+
+	test("keeps names and non-skill commands intact while trimming oversized skill descriptions", () => {
+		const commands = [builtin, ...skillCommands(20)];
+		const fitted = fitAvailableCommandsFrame(commands, 4096);
+		// Typed /skill:<name> dispatch must survive trimming: every name stays.
+		expect(fitted.map(command => command.name).sort()).toEqual(commands.map(command => command.name).sort());
+		expect(fitted.find(command => command.name === "model")).toEqual(builtin);
+		const skill = fitted.find(command => command.name === "skill:skill-0");
+		expect(skill?.description?.length).toBeLessThanOrEqual(101);
+		expect(skill?.description?.endsWith("…")).toBe(true);
+		expect(JSON.stringify(fitted).length).toBeLessThan(JSON.stringify(commands).length);
+	});
+
+	test("drops skill descriptions and then input hints as the budget tightens", () => {
+		const commands = [builtin, ...skillCommands(20)];
+		const noDescriptions = fitAvailableCommandsFrame(commands, 2048);
+		expect(noDescriptions.every(command => command.source !== "skill" || command.description === undefined)).toBe(
+			true,
+		);
+		const minimal = fitAvailableCommandsFrame(commands, 1024);
+		expect(minimal.every(command => command.source !== "skill" || command.input === undefined)).toBe(true);
+		expect(minimal.map(command => command.name).sort()).toEqual(commands.map(command => command.name).sort());
+	});
+
+	test("returns the input unchanged when the frame already fits the budget", () => {
+		const commands = [builtin, ...skillCommands(2)];
+		expect(fitAvailableCommandsFrame(commands, AVAILABLE_COMMANDS_FRAME_BUDGET_BYTES)).toBe(commands);
 	});
 });

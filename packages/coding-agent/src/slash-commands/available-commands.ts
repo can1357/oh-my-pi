@@ -12,6 +12,47 @@ import type { SlashCommandHostFeature } from "./types";
 
 export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 
+/**
+ * Budget for the serialized `available_commands_update` frame. RPC hosts read
+ * stdout through fixed startup caps (often ~256 KB) and reject the session when
+ * one line exceeds them (#23961), so the advertisement degrades before it grows
+ * past this. Skill commands are the unbounded family and their bodies are
+ * lazy-read from disk anyway, so they absorb the trimming.
+ */
+export const AVAILABLE_COMMANDS_FRAME_BUDGET_BYTES = 128 * 1024;
+
+const SKILL_DESCRIPTION_KEEP = 100;
+
+const skillFrameBytes = (commands: readonly InternalAvailableSlashCommand[]): number => JSON.stringify(commands).length;
+
+/**
+ * Degrade skill-command entries until the commands array fits `budgetBytes`.
+ * Non-skill commands are bounded by configuration, so only skill entries are
+ * trimmed: first descriptions, then the whole description, then the input hint.
+ * Command names survive every level, so typed `/skill:<name>` dispatch keeps
+ * working and clients only see shorter catalog entries.
+ */
+export function fitAvailableCommandsFrame(
+	commands: InternalAvailableSlashCommand[],
+	budgetBytes: number = AVAILABLE_COMMANDS_FRAME_BUDGET_BYTES,
+): InternalAvailableSlashCommand[] {
+	if (skillFrameBytes(commands) <= budgetBytes) return commands;
+
+	const isSkill = (command: InternalAvailableSlashCommand): boolean => command.source === "skill";
+
+	let fitted = commands.map(command =>
+		isSkill(command) && command.description && command.description.length > SKILL_DESCRIPTION_KEEP
+			? { ...command, description: `${command.description.slice(0, SKILL_DESCRIPTION_KEEP)}…` }
+			: command,
+	);
+	if (skillFrameBytes(fitted) <= budgetBytes) return fitted;
+
+	fitted = fitted.map(command => (isSkill(command) ? { ...command, description: undefined } : command));
+	if (skillFrameBytes(fitted) <= budgetBytes) return fitted;
+
+	return fitted.map(command => (isSkill(command) ? { ...command, input: undefined } : command));
+}
+
 export interface InternalAvailableSlashCommand {
 	name: string;
 	aliases?: string[];
