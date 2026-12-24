@@ -1259,11 +1259,11 @@ async function handleApplyEditRequest(
 	try {
 		const commands = running();
 		if (commands.length === 0) throw new ToolError("The call this edit belongs to has ended");
-		const judgeAll: JudgeFiles = async files => {
+		const judgeAll: JudgeFiles = async find => {
 			await Promise.all(
 				commands.map(async ({ judgeFiles, signal }) => {
 					try {
-						await judgeFiles?.(files);
+						await judgeFiles?.(find);
 					} catch (err) {
 						// A call that ended before its verdict refuses nothing for the others.
 						if (err instanceof ToolError || !signal?.aborted) throw err;

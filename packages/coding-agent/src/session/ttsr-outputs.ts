@@ -262,18 +262,19 @@ export class TtsrToolInspector {
 	): GateOutput[] {
 		const { output, judged } = gateOutput;
 		const filePaths = output.context.filePaths ?? [];
-		/** By location, the names each changed file has besides `filePaths`, and the paths that tell its language. */
+		/** By location and the file it leads to, which an edit can change between two writes, the names each changed file has besides `filePaths`, and the paths that tell its language. */
 		const changed = new Map<string, { names: Set<string>; languagePaths: string[] }>();
 		for (const { path: named, file, location, canonical, member } of targets) {
 			if (file === undefined || location === undefined || canonical === undefined) continue;
 			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
-			let entry = changed.get(location);
+			const key = `${location}\0${canonical}`;
+			let entry = changed.get(key);
 			if (!entry) {
 				// The content is in the language of the file written, not a link's; a member's or row's own name tells
 				// its language, never the archive or database holding it.
 				const paths = member === undefined ? [canonical, location, named] : [member];
 				entry = { names: new Set(), languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name)) };
-				changed.set(location, entry);
+				changed.set(key, entry);
 			}
 			const { names } = entry;
 			if (file !== named) names.add(file);

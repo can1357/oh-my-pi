@@ -313,14 +313,15 @@ export function workspaceEditOps(edit: WorkspaceEdit): WorkspaceEditOp[] {
 /**
  * Has `judgeFiles` judge every file `ops` change, and rejects when it refuses one or `signal` aborted meanwhile. Every
  * edit a language server decides on passes here before its first write, whatever applies it, with its operations in the
- * order they will run.
+ * order they will run. The files are listed at most once, and only when `judgeFiles` asks for them.
  */
 export async function judgeWorkspaceEdit(
 	ops: readonly WorkspaceEditOp[],
 	judgeFiles: JudgeFiles | undefined,
 	signal?: AbortSignal,
 ): Promise<void> {
-	if (judgeFiles) await judgeFiles(await changedFiles(ops));
+	let files: Promise<ChangedFile[]> | undefined;
+	await judgeFiles?.(() => (files ??= changedFiles(ops)));
 	throwIfAborted(signal);
 }
 

@@ -97,7 +97,7 @@ interface OutputVerdict {
 /** What a gate judges of one call: its tool, arguments and id, the name the model called it by, and its batch's earlier calls. */
 export type GatedCall = Pick<
 	ToolGuardCall,
-	"toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText" | "onTargets"
+	"toolCallId" | "tool" | "args" | "judgmentArgs" | "name" | "earlier" | "sanitizeText" | "findJudged" | "onTargets"
 >;
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
@@ -762,13 +762,19 @@ export class TtsrCoordinator {
 	 */
 	async gateToolCall(call: GatedCall, signal?: AbortSignal): Promise<GateVerdict> {
 		const manager = this.#manager;
-		const { tool } = call;
+		let { tool } = call;
 		// No name from the model: a bridged call matches scopes under its wire name too.
 		const wireName = call.name === undefined ? tool.customWireName?.toLowerCase() : undefined;
 		const toolAliases = wireName ? [wireName] : [];
 		const names = [(call.name ?? tool.name).toLowerCase(), ...toolAliases];
 		// A call no gate can cover runs as it would without gates.
 		if (!manager?.gatesTool(names)) return { covered: false };
+		if (call.findJudged) {
+			const found = await untilAborted(signal, call.findJudged);
+			if (!found) return { covered: false };
+			call = { ...call, ...found };
+			tool = call.tool;
+		}
 		let targets: FoundTarget[] = [];
 		if (isRecord(call.args) && findsTargets(tool)) {
 			const earlier = call.earlier?.(fileOrder("write", tool.touchedFiles(call.args)));

@@ -54,15 +54,17 @@ export function foundFilesJudge(
 	check: (call: ToolGuardCall) => Promise<string | undefined>,
 ): JudgeFiles {
 	const { tool, toolCallId } = call;
-	return async files => {
-		if (files.length === 0) return;
-		const changes = files.map(({ destination: _, ...shown }): ShownChange => shown);
-		const args = { ...(call.args as Record<string, unknown>), changes };
+	return async find => {
 		const refusal = await check({
 			...call,
-			tool: changedFilesTool(tool, files),
-			args,
-			judgmentArgs: context?.toolSecrets?.sanitizeArguments(args, tool.name) ?? args,
+			findJudged: async () => {
+				const files = await find();
+				if (files.length === 0) return undefined;
+				const changes = files.map(({ destination: _, ...shown }): ShownChange => shown);
+				const args = { ...(call.args as Record<string, unknown>), changes };
+				const judgmentArgs = context?.toolSecrets?.sanitizeArguments(args, tool.name) ?? args;
+				return { tool: changedFilesTool(tool, files), args, judgmentArgs };
+			},
 			batchId: call.batchId ?? toolCallId,
 			callers: nestedCallOrigin(context, toolCallId).callers,
 			// Approval and the harm guard decided on the call itself; only rule gates judge its files.

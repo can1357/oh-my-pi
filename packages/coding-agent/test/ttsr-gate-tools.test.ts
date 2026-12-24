@@ -633,11 +633,39 @@ describe("a gate on the files a language server changes", () => {
 		}
 	});
 
+	it("[gate-153] judges a path written before and after a link replaces it as each file it leads to", async () => {
+		const [args, responses] = cases.rename;
+		await Bun.write(path.join(cwd, "src/secret/a.ts"), "target()\n");
+		await Bun.write(path.join(cwd, "src/open/n.txt"), "target()\n");
+		await fs.symlink("../secret/a.ts", path.join(cwd, "src/open/link.ts"));
+		const documentChanges = [
+			textEdit("src/open/n.txt"),
+			move("src/open/link.ts", "src/open/n.txt", { overwrite: true }),
+			textEdit("src/open/n.txt"),
+		];
+		const call = run(args, responses({ documentChanges }), { astCondition: ["dropAll()"] });
+		await expect(call).rejects.toThrow(refused);
+		expect(await textOf("src/secret/a.ts")).toBe("target()\n");
+		expect(await textOf("src/open/n.txt")).toBe("target()\n");
+	});
+
+	it.each([false, true])("[gate-154] lists a moved directory only for a rule that can cover lsp: %s", async covers => {
+		// The directory cannot be listed, which a move does not need and the gate does.
+		await fs.mkdir(path.join(cwd, "src/open/locked"), { mode: 0 });
+		const [args, responses] = cases.rename;
+		const documentChanges = [move("src/open", "src/moved")];
+		const call = run(args, responses({ documentChanges }), { scope: [covers ? "tool:lsp" : "tool:bash"] });
+		await call.catch(() => {});
+		const open = covers ? "open" : "moved";
+		expect((await fs.readdir(path.join(cwd, "src"))).sort()).toEqual([open, "secret"]);
+		await fs.chmod(path.join(cwd, "src", open, "locked"), 0o755);
+	});
+
 	/** Runs `args` with a signal that aborts once the gate has allowed the files the server changes. */
 	const abortAfterJudging = (args: Record<string, unknown>, responses: FakeLspOptions["responses"]) => {
 		const controller = new AbortController();
-		const onJudged = ({ args: judged }: GatedCall) => {
-			if ("changes" in (judged as object)) controller.abort();
+		const onJudged = ({ findJudged }: GatedCall) => {
+			if (findJudged) controller.abort();
 		};
 		return run(args, responses, undefined, { signal: controller.signal, onJudged });
 	};
@@ -720,8 +748,8 @@ describe("a gate on the files a language server changes", () => {
 		ignorePayload();
 		const judging = Promise.withResolvers<void>();
 		const verdict = Promise.withResolvers<void>();
-		const onJudged = ({ args }: GatedCall) => {
-			if (!("changes" in (args as object))) return undefined;
+		const onJudged = ({ findJudged }: GatedCall) => {
+			if (!findJudged) return undefined;
 			judging.resolve();
 			return verdict.promise;
 		};

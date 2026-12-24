@@ -77,8 +77,11 @@ export interface ChangedFile {
 	destination?: string;
 }
 
-/** Has the rule gates judge the running call on `files`; rejects with the refusal when one refuses. */
-export type JudgeFiles = (files: readonly ChangedFile[]) => Promise<void>;
+/**
+ * Has the rule gates judge the running call on the files `find` returns; rejects with the refusal when one refuses.
+ * Without a gate rule that can cover the tool, `find` is not called.
+ */
+export type JudgeFiles = (find: () => Promise<readonly ChangedFile[]>) => Promise<void>;
 
 /** A tool that says which earlier calls it waits for, so that a guard judging its call waits for the same ones. */
 export interface WaitingTool {
