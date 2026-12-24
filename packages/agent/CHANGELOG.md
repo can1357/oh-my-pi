@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Background notices waiting when a continued run re-runs cut-off tool calls now reach the model in its next request instead of a step later ([#24249](https://github.com/can1357/oh-my-pi/pull/24249) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

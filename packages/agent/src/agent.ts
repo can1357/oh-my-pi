@@ -756,14 +756,24 @@ export class Agent {
 	}
 
 	/**
-	 * The tool head {@link commitWireTools} would pin now, without pinning it; pass a pinned head's
-	 * `intentTracing` to compare with it. Throws on an unserializable schema.
+	 * The tool head {@link commitWireTools} would pin now, without pinning it; pass a pinned head to
+	 * render in its intent mode and description pruning, so the two compare. Throws on an
+	 * unserializable schema.
 	 */
-	liveWireTools(intentTracing = this.#intentTracing): WireTools | undefined {
+	liveWireTools(
+		{ intentTracing, pruned }: Pick<WireTools, "intentTracing" | "pruned"> = {
+			intentTracing: this.#intentTracing,
+			pruned: this.#pruneToolDescriptions,
+		},
+	): WireTools | undefined {
 		const model = this.#state.model;
 		if (!model) return undefined;
 		const dialect = this.#ownedDialect(model);
-		const options = { ...this.#toolOptions(dialect), injectIntent: intentTracing };
+		const options: NormalizeToolsOptions = {
+			...this.#toolOptions(dialect),
+			injectIntent: intentTracing,
+			pruneDescriptions: pruned && !dialect,
+		};
 		return {
 			modelKey: wireModelKey(model),
 			tools: normalizeTools(this.#toolsForModel(model), options) ?? [],

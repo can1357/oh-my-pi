@@ -842,7 +842,7 @@ export class SessionTools {
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
 	#headSignature: string | undefined;
-	/** A tool-surface apply committed since {@link takeStepNotices} last looked. */
+	/** A tool-surface apply committed, or a turn put its notices off, since {@link takeStepNotices} last looked. */
 	#stepNoticesDue = false;
 	/** Full enabled set, including tools demoted from the model-visible surface. */
 	#enabledToolNames = new Set<string>();
@@ -2357,6 +2357,8 @@ export class SessionTools {
 	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
+		// Before pinning, which resets the description mode the live prompt was rendered in.
+		const foldedAtSeq = this.#persistedFoldedAtSeq(restored);
 		// The commands follow the prompt: those of another render count only when it has the same bytes.
 		this.#basePromptToolCommands = new Map([
 			...(samePromptBlocks(this.#baseSystemPrompt, restored.systemPrompt) ? this.#basePromptToolCommands : []),
@@ -2370,7 +2372,7 @@ export class SessionTools {
 			restored.wire?.tools.map(tool => tool.name).filter(name => !declaredAsCommand(restored, name)) ??
 				this.getActiveToolNames(),
 			true,
-			{ ...restored, foldedAtSeq: this.#persistedFoldedAtSeq(restored) },
+			{ ...restored, foldedAtSeq },
 		);
 		this.#headDrift = true;
 	}
@@ -2410,12 +2412,12 @@ export class SessionTools {
 		}
 		let live: WireTools | undefined;
 		try {
-			live = this.#host.agent.liveWireTools(wire.intentTracing);
+			live = this.#host.agent.liveWireTools(wire);
 		} catch {
 			// An unserializable schema cannot be compared; a fold reports it.
 			return false;
 		}
-		if (!live || live.pruned || live.dialect !== wire.dialect) return false;
+		if (!live || live.dialect !== wire.dialect || (!live.dialect && this.#inlinesDescriptions())) return false;
 		const liveTools = new Map(live.tools.map(tool => [tool.name, tool]));
 		// A disabled tool counts too: enabled later, a carry declares it with the saved spec.
 		return [...wire.tools, ...wire.standby].every(sent => {
@@ -2429,7 +2431,18 @@ export class SessionTools {
 		});
 	}
 
-	/** Pins a head sent earlier; live specs follow its description mode, which the model just left may not share. */
+	/**
+	 * Whether the prompt rendered last inlines tool descriptions and one for the current model would too: during
+	 * a model switch the agent still prunes as the model being left needs.
+	 */
+	#inlinesDescriptions(): boolean {
+		return (
+			this.#host.agent.pruneToolDescriptions &&
+			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), this.#host.model()?.id)
+		);
+	}
+
+	/** Pins a head sent earlier and its description mode, which the model just left may not share. */
 	#pinWireTools(wire: WireTools | undefined): void {
 		this.#host.agent.setWireTools(wire);
 		if (wire) this.#host.agent.pruneToolDescriptions = wire.pruned;
@@ -2744,18 +2757,32 @@ export class SessionTools {
 		};
 	}
 
-	/** Live tools whose description differs from the one another version's kept `head` sends, unless `messages` tell it. */
+	/**
+	 * Live tools whose description differs from the one another version's kept `head` sends, unless `messages`
+	 * tell it. A top-level one whose parameters changed since is left out: its description fits a call the head
+	 * does not declare, and the roster notice reports the change.
+	 */
 	#outdatedTools(head: CommittedHead, messages: readonly AgentMessage[]): Tool[] {
 		if (head.version === VERSION || !head.wire) return [];
 		let live: readonly Tool[];
 		try {
-			live = this.#host.agent.liveWireTools(head.wire.intentTracing)?.tools ?? [];
+			live = this.#host.agent.liveWireTools(head.wire)?.tools ?? [];
 		} catch {
 			// An unserializable schema has no spec to compare; a fold reports it.
 			return [];
 		}
 		const sent = new Map(head.wire.tools.map(tool => [tool.name, tool.description]));
-		const outdated = live.filter(tool => sent.has(tool.name) && sent.get(tool.name) !== tool.description);
+		const reshaped = new Set(
+			this.#host.agent.state.tools
+				.filter(tool => {
+					const declaredHash = head.parameterHashes.get(tool.name);
+					return declaredHash !== undefined && declaredHash !== parameterHash(tool);
+				})
+				.map(tool => tool.name),
+		);
+		const outdated = live.filter(
+			tool => sent.has(tool.name) && sent.get(tool.name) !== tool.description && !reshaped.has(tool.name),
+		);
 		if (outdated.length === 0) return outdated;
 		const told = new Set(
 			messages.flatMap(message => {
@@ -2797,8 +2824,17 @@ export class SessionTools {
 		if (!head || (this.#headDrift && this.#headFoldAllowed(false))) return undefined;
 		const tools = this.#outdatedTools(head, this.#host.agent.state.messages);
 		if (tools.length === 0) return undefined;
+		// The roster notice covers top-level tools alone: no notice can report a mounted command, declared to
+		// Cursor, whose parameters changed too.
+		const reshapedCommand = tools.some(tool => {
+			const declared = head.wire?.tools.find(({ name }) => name === tool.name);
+			return !head.parameterHashes.has(tool.name) && declared && !sameToolSchemas([declared], [tool]);
+		});
 		const tokens = this.#host.agent.tokenizer.countTokens(tools.map(tool => tool.description));
-		if (tokens > Math.min(DEFINITIONS_MAX_TOKENS, this.#host.cachedPromptTokens() * DEFINITIONS_MAX_SHARE)) {
+		if (
+			reshapedCommand ||
+			tokens > Math.min(DEFINITIONS_MAX_TOKENS, this.#host.cachedPromptTokens() * DEFINITIONS_MAX_SHARE)
+		) {
 			this.#foldAtNextCall(head);
 			return undefined;
 		}
@@ -2832,6 +2868,15 @@ export class SessionTools {
 			? [definitions]
 			: [definitions, this.takePendingToolRosterNotice(), this.takeEvalPreludeNotice()];
 		return notices.filter(notice => notice !== undefined);
+	}
+
+	/**
+	 * A turn under another version's head opens with tool calls that run again, where no notice may go:
+	 * {@link takeStepNotices} delivers all of them once the calls have their results.
+	 */
+	deferUpdateNotices(): void {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (head && head.version !== VERSION) this.#stepNoticesDue = true;
 	}
 
 	/** Lets `head` fold at the next model call, warm cache or not. */
@@ -2946,8 +2991,8 @@ export class SessionTools {
 	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
 	 * that connected mid-run) is explained before the next model call rather than with
 	 * the next user prompt. Same message types as the user-prompt path, so nothing is
-	 * announced twice. When no tool-surface apply ran since the last call, only descriptions an update
-	 * changed are left to tell.
+	 * announced twice. When no tool-surface apply ran since the last call and no turn put its notices off,
+	 * only descriptions an update changed are left to tell.
 	 */
 	takeStepNotices(): CustomMessage[] {
 		const definitions = this.takeUpdateNotices(true);

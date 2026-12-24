@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -9,7 +10,10 @@ import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { persistedHeadOf } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { cfgInlineToolDescriptors } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTaskSteps } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { BUILTIN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
+import { assistantMessage } from "./helpers/agent-session-9";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 afterEach(() => {
@@ -229,6 +233,77 @@ it("keeps a warm saved head and spells out the change to the turn a restart cut 
 	expect(customMessages(resumed, "tool-definitions-notice")).toMatchObject([{ details: { tools: ["eval"] } }]);
 });
 
+it("names a tool an update removed right after the cut-off calls a restored turn runs again", async () => {
+	await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["openai"] });
+	const { sentPrompts, sentTools, start } = sessionStarter(kit);
+	const sessionManager = SessionManager.inMemory(kit.dir.path());
+	const live = await start(true, { sessionManager, toolNames: ["read", "bash", "ast_grep"] });
+	await live.prompt("first");
+	// The process died before the call it had just saved started.
+	sessionManager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+	sessionManager.appendMessage(
+		assistantMessage(live.model!, [
+			{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "echo ran again" } },
+		]),
+	);
+	markSavedByOtherVersion(sessionManager, "\nold wording");
+
+	const resumed = await start(false, { sessionManager, toolNames: ["read", "bash"] });
+	expect(await resumed.restoreInterruptedTurn()).toBe(true);
+	await resumed.waitForIdle();
+
+	expect(sentPrompts).toHaveLength(2);
+	expect(sentPrompts[1]).toContain("old wording");
+	expect(sentTools[1]).toBe(sentTools[0]!);
+	expect(rosterNotices(resumed)).toMatchObject([{ details: { removed: ["ast_grep"] } }]);
+	// The notice precedes the first reply and never splits the call from its result.
+	expect(resumed.agent.state.messages.slice(-4)).toMatchObject([
+		{ role: "assistant", content: [{ type: "toolCall", id: "call_1" }] },
+		{ role: "toolResult", toolCallId: "call_1", isError: false },
+		{ role: "custom", customType: "tool-roster-notice" },
+		{ role: "assistant" },
+	]);
+});
+
+it("spells out only what the update changed after descriptions are set to be inlined under a kept head", async () => {
+	await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["openai"] });
+	const { sentPrompts, sentTools, start } = sessionStarter(kit);
+	const sessionManager = SessionManager.inMemory(kit.dir.path());
+	const live = await start(true, { sessionManager });
+	await live.prompt("first");
+	markSavedByOtherVersion(sessionManager, "\nold wording");
+	redescribe("eval", "sh(command, timeout?) takes no cwd.");
+
+	const resumed = await start(true, { sessionManager });
+	cfgInlineToolDescriptors.set(resumed.settings, "on");
+	await resumed.proposeHeadRefresh();
+	await resumed.prompt("second");
+
+	expect(sentPrompts[1]).toContain("old wording");
+	expect(sentTools[1]).toBe(sentTools[0]!);
+	const updates = customMessages(resumed, "tool-definitions-notice");
+	expect(updates).toMatchObject([{ details: { tools: ["eval"] } }]);
+	expect(updates[0]!.content).toContain("sh(command, timeout?) takes no cwd.");
+});
+
+it("never calls the parameters of a tool unchanged once a setting reshaped it under a kept head", async () => {
+	await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["openai"] });
+	const { sentTools, start } = sessionStarter(kit);
+	const sessionManager = SessionManager.inMemory(kit.dir.path());
+	const live = await start(true, { sessionManager });
+	await live.prompt("first");
+	markSavedByOtherVersion(sessionManager);
+
+	const resumed = await start(true, { sessionManager });
+	cfgTaskSteps.set(resumed.settings, true);
+	await resumed.proposeHeadRefresh();
+	await resumed.prompt("second");
+
+	expect(sentTools[1]).toBe(sentTools[0]!);
+	expect(rosterNotices(resumed)).toMatchObject([{ details: { changed: ["task"] } }]);
+	expect(customMessages(resumed, "tool-definitions-notice")).toHaveLength(0);
+});
+
 it("folds a warm saved head whose system prompt inlines the tool descriptions an update changed", async () => {
 	await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["openai"] });
 	const { sentPrompts, start } = sessionStarter(kit);
@@ -245,6 +320,26 @@ it("folds a warm saved head whose system prompt inlines the tool descriptions an
 
 	expect(sentPrompts[1]).not.toContain("old wording");
 	expect(sentPrompts[1]).toContain("sh(command, timeout?) takes no cwd.");
+});
+
+it("folds a warm saved head when descriptions were set to be inlined while the session was closed", async () => {
+	await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["openai"] });
+	const { sentPrompts, start } = sessionStarter(kit);
+	const sessionManager = SessionManager.inMemory(kit.dir.path());
+	const live = await start(true, { sessionManager });
+	await live.prompt("first");
+	markSavedByOtherVersion(sessionManager, "\nold wording");
+
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"astGrep.enabled": true,
+		inlineToolDescriptors: "on",
+	});
+	const resumed = await start(true, { sessionManager, settings });
+	await resumed.prompt("second");
+
+	expect(sentPrompts[1]).not.toContain("old wording");
+	expect(resumed.committedHead?.wire?.pruned).toBe(true);
 });
 
 it("folds a warm saved head once an update rewords the help it inlines for a built-in command", async () => {
@@ -358,14 +453,21 @@ describe("when the model changes after an update", () => {
 	/** Its system prompt inlines the tool descriptions, so its requests declare tools without them. */
 	const INLINING = getBundledModel("google", "gemini-2.5-flash");
 
-	/** A warm session another version saved, resumed under one that rewords `eval`; `fail` refuses a model's requests. */
-	async function resumeUpdated(kit: LeanSessionKit, settings: Record<string, unknown> = {}, fail?: string) {
+	/**
+	 * A warm session another version saved, resumed under one that rewords `eval`; `fail` refuses a model's
+	 * requests, and `last` is a model the session moved to for a second turn before it closed.
+	 */
+	async function resumeUpdated(
+		kit: LeanSessionKit,
+		settings: Record<string, unknown> = {},
+		{ fail, last }: { fail?: string; last?: Model } = {},
+	) {
 		const sent: { model: string; prompt: string; tools: string; messages: string }[] = [];
 		const sessionManager = SessionManager.inMemory(kit.dir.path());
-		const start = async (failing?: string) => {
+		const start = async (model: Model, failing?: string) => {
 			const session = await kit.start({
 				sessionManager,
-				model: FIRST,
+				model,
 				settings: Settings.isolated({ "compaction.enabled": false, ...settings }),
 			});
 			session.agent.streamFn = (model, context, options) => {
@@ -384,10 +486,15 @@ describe("when the model changes after an update", () => {
 			};
 			return session;
 		};
-		await (await start()).prompt("first");
+		const live = await start(FIRST);
+		await live.prompt("first");
+		if (last) {
+			await live.setModel(last);
+			await live.prompt("on the last model");
+		}
 		markSavedByOtherVersion(sessionManager, "\nold wording");
 		redescribe("eval", NEW_TEXT);
-		return { session: await start(fail), sent };
+		return { session: await start(last ?? FIRST, fail), sent };
 	}
 
 	it("sends a fallback model the live definitions and no notice written for the first model", async () => {
@@ -400,7 +507,7 @@ describe("when the model changes after an update", () => {
 				"retry.fallbackChains": { default: [`${SECOND.provider}/${SECOND.id}`] },
 				modelRoles: { default: `${FIRST.provider}/${FIRST.id}` },
 			},
-			FIRST.id,
+			{ fail: FIRST.id },
 		);
 		await session.prompt("second");
 		await session.waitForIdle();
@@ -439,6 +546,18 @@ describe("when the model changes after an update", () => {
 		expect(sent[1]!.prompt).toContain("old wording");
 		expect(sent[1]!.tools).toBe(sent[0]!.tools);
 		expect(sent[1]!.messages).toContain(NEW_TEXT);
+	});
+
+	it("keeps the warm head of a model left for one that inlines descriptions before the update", async () => {
+		await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["openai", "google"] });
+		const { session, sent } = await resumeUpdated(kit, {}, { last: INLINING });
+		await session.setModel(FIRST);
+		await session.prompt("third");
+
+		expect(sent.map(({ model }) => model)).toEqual([FIRST.id, INLINING.id, FIRST.id]);
+		expect(sent[2]!.prompt).toBe(`${sent[0]!.prompt}\nold wording`);
+		expect(sent[2]!.tools).toBe(sent[0]!.tools);
+		expect(sent[2]!.messages).toContain(NEW_TEXT);
 	});
 
 	it("sends no notice of an earlier version", async () => {
@@ -512,6 +631,26 @@ describe("on a Cursor model", () => {
 
 		expect(sentPrompts[1]).not.toContain("old wording");
 		expect(sentTools[1]).toContain("renamed_pattern");
+	});
+
+	it("folds a kept head once a mounted command it declares is reshaped, which no notice reports", async () => {
+		await using kit = new LeanSessionKit("pi-saved-head-", { keys: ["cursor"] });
+		const { sentPrompts, sentTools, start } = sessionStarter(kit);
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const live = await start(true, { sessionManager, model });
+		await live.prompt("first");
+		markSavedByOtherVersion(sessionManager, "\nold wording");
+
+		const resumed = await start(true, { sessionManager, model });
+		Object.defineProperties(resumed.getToolByName("ast_grep")!, {
+			parameters: { value: type({ renamed_pattern: "string" }), configurable: true },
+			description: { value: "takes renamed_pattern", configurable: true },
+		});
+		await resumed.prompt("second");
+
+		expect(sentPrompts[1]).not.toContain("old wording");
+		expect(sentTools[1]).toContain("renamed_pattern");
+		expect(customMessages(resumed, "tool-definitions-notice")).toHaveLength(0);
 	});
 
 	it.each([

@@ -47,6 +47,7 @@ import {
 	type ToolCallContext,
 	type ToolChoiceDirective,
 	systemPromptHash,
+	unpairedToolCallTail,
 	wireModelKey,
 	wireToolsHash,
 } from "@oh-my-pi/pi-agent-core";
@@ -7095,8 +7096,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!this.agent.state.isStreaming) {
 						onStart?.();
 						// A turn restored after an update has no prompt to bring its notices. Nothing may come
-						// between calls about to run again and their results.
-						if (!queuedOnly && this.agent.state.messages.at(-1)?.role !== "assistant") {
+						// between calls about to run again and their results: the notices follow the batch.
+						const { messages } = this.agent.state;
+						if (unpairedToolCallTail(messages)) {
+							this.#tools.deferUpdateNotices();
+						} else if (!queuedOnly && messages.at(-1)?.role !== "assistant") {
 							for (const notice of this.#tools.takeUpdateNotices()) this.#appendCustomMessage(notice);
 						}
 					}
