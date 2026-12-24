@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Saving measured model speeds no longer stops typing on a slow disk. They now live in `model-perf.db` instead of `agent.db`.
+- Saving measured model speeds no longer stops typing on a slow disk. They now live in `model-perf.db` instead of `agent.db`. ([#24216](https://github.com/can1357/oh-my-pi/pull/24216) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
