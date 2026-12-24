@@ -976,6 +976,19 @@ export const cfgGenerateImageEnabled = register({
 	},
 });
 
+export const cfgGenerateSoundEnabled = register({
+	id: "generate_sound.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Generate Sound",
+		description:
+			"Enable the generate_sound tool (sound effects, ambience, music and speech through OpenAI Sound). Needs a ChatGPT login on a paid plan.",
+	},
+});
+
 export const cfgComputerEnabled = register({
 	id: "computer.enabled",
 	type: "boolean",
@@ -1598,6 +1611,7 @@ export const cfgBuiltinToolGates = combine({
 export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
 	generateImage: cfgGenerateImageEnabled,
+	generateSound: cfgGenerateSoundEnabled,
 	speechgen: cfgSpeechgenEnabled,
 	toolCommands: cfgToolsCommands,
 });

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `generate_sound` tool that makes sound effects, ambience, music and speech with OpenAI Sound, using a paid ChatGPT login. It can also extend clips, reopen past ones, and find, preview or save voices; turn it on with `generate_sound.enabled`
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

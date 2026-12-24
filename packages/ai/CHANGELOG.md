@@ -6,6 +6,10 @@
 
 - Fixed Devin usage reporting for ACU-billed enterprise accounts showing no limits and missing the organization name ([#22677](https://github.com/can1357/oh-my-pi/pull/22677) by [@DusKing1](https://github.com/DusKing1)).
 
+### Added
+
+- Added `createSoundClient` for generating, extending and re-fetching clips with OpenAI Sound through a ChatGPT login
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

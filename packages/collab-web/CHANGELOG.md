@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Web guests and session exports now show `generate_sound` calls as a readable card with the request, timed lines and result
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
