@@ -229,6 +229,14 @@ function isUnfinishedJob(job: GhRunJobSnapshot): boolean {
 }
 
 /** GitHub serves runs and jobs separately, so a run can read as passed while its job list still shows work. */
+/** Whether every run has passed and at least one of them still lists unfinished jobs. */
+function hasOnlyUnfinishedJobsLeft(runs: GhRunSnapshot[]): boolean {
+	return (
+		runs.some(isPassedRunWithUnfinishedJobs) &&
+		runs.every(run => getRunSnapshotOutcome(run) === "success" || isPassedRunWithUnfinishedJobs(run))
+	);
+}
+
 function isPassedRunWithUnfinishedJobs(run: GhRunSnapshot): boolean {
 	return run.status === "completed" && getRunOutcome(run.conclusion) === "success" && run.jobs.some(isUnfinishedJob);
 }
@@ -811,9 +819,12 @@ export async function executeRunWatch(
 		Date.now() - watchStartMs < RUN_WATCH_FAST_WINDOW_MS ? RUN_WATCH_INTERVAL_DEFAULT : RUN_WATCH_INTERVAL_SLOW;
 	const pollFailures = new PollFailureBackoff(signal);
 	let unfinishedJobsSinceMs: number | undefined;
-	/** Whether to keep polling for the jobs of passed runs. Every poll must ask, or the give-up clock never resets. */
+	/**
+	 * Whether to keep polling for the jobs of passed runs. Every poll must ask, or the give-up clock never resets.
+	 * The clock runs only once every run has settled, so a run that passes late still gets the full limit.
+	 */
 	const awaitsUnfinishedJobs = (runs: GhRunSnapshot[]): boolean => {
-		if (!runs.some(isPassedRunWithUnfinishedJobs)) {
+		if (!hasOnlyUnfinishedJobsLeft(runs)) {
 			unfinishedJobsSinceMs = undefined;
 			return false;
 		}
@@ -1038,10 +1049,7 @@ export async function executeRunWatch(
 		}
 
 		settledSuccessSignature = undefined;
-		const onlyUnfinishedJobsLeft =
-			runs.length > 0 &&
-			runs.every(run => getRunSnapshotOutcome(run) === "success" || isPassedRunWithUnfinishedJobs(run));
-		if (onlyUnfinishedJobsLeft && !awaitingJobs) {
+		if (hasOnlyUnfinishedJobsLeft(runs) && !awaitingJobs) {
 			return buildTextResult(
 				formatCommitRunWatchResult(repo, headSha, branch, runs, [], tail),
 				undefined,

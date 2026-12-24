@@ -1236,6 +1236,7 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			jobLists: object[][],
 			otherRuns: object[] = [],
 			runPolls = [runSnapshot("owner/repo", 77)],
+			otherJobs: object[] = [],
 		) {
 			mockSchedulerWaitWithClock();
 			let jobsPoll = 0;
@@ -1254,7 +1255,7 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 				else if (endpoint === "/repos/owner/repo/actions/runs/77/jobs") {
 					const jobs = jobLists[Math.min(jobsPoll++, jobLists.length - 1)]!;
 					response = { total_count: jobs.length, jobs };
-				} else if (endpoint?.endsWith("/jobs")) response = { total_count: 0, jobs: [] };
+				} else if (endpoint?.endsWith("/jobs")) response = { total_count: otherJobs.length, jobs: otherJobs };
 				else throw new Error(`Unexpected gh command: ${args.join(" ")}`);
 				return { exitCode: 0, stdout: JSON.stringify(response), stderr: "" };
 			});
@@ -1315,6 +1316,21 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 				);
 				expect(text).toContain("did not complete successfully");
 				expect(text).not.toContain("GitHub reports success");
+			});
+
+			it("gives a run that passes late the full limit while another run is stuck", async () => {
+				// Run 78 is stuck from the first poll; run 77 outlasts the limit, then lags for two polls.
+				const running = Array.from({ length: 40 }, () =>
+					runSnapshot("owner/repo", 77, { status: "in_progress", conclusion: null }),
+				);
+				const lagging = [build, smoke("in_progress")];
+				const { text } = await watchJobs(
+					[...Array.from({ length: 42 }, () => lagging), [build, smoke("completed", "failure")]],
+					[runSnapshot("owner/repo", 78)],
+					[...running, runSnapshot("owner/repo", 77)],
+					[{ id: 301, name: "deploy", status: "in_progress" }],
+				);
+				expect(text).toContain("smoke exploded");
 			});
 		}
 	});
