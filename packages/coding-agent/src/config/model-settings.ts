@@ -53,8 +53,6 @@ const DEFAULT_CYCLE_ORDER: string[] = ["smol", "default", "slow"];
 const EMPTY_MODEL_TAGS_RECORD: ModelTagsSettings = {};
 const EMPTY_MODEL_PRESETS_RECORD: Record<string, ModelPreset> = {};
 const EMPTY_AUTH_ACCOUNT_POLICIES: AuthAccountPolicies = [];
-/** Role → model selector or ordered selectors; `null` unsets the role. */
-const MODEL_ROLES_SCHEMA = { "[string]": "string | string[] | null" };
 
 // Auth broker — credentials proxied through a remote `omp auth-broker serve`
 // host. Hidden from the UI; populate via env vars or hand-edited config.yml. Env takes
@@ -240,7 +238,7 @@ export const cfgModelRoles = register({
 	id: "modelRoles",
 	type: "record",
 	default: EMPTY_STRING_RECORD,
-	schema: MODEL_ROLES_SCHEMA,
+	schema: { "[string]": "string | string[] | null" },
 });
 
 /** Total provider budget for one native judge candidate, including setup and retries. */
@@ -265,7 +263,8 @@ export const cfgModelPresets = register({
 		"[string]": [
 			{
 				"+": "reject",
-				modelRoles: MODEL_ROLES_SCHEMA,
+				// Unlike the top-level `modelRoles`, a preset role takes one selector, not a list.
+				modelRoles: { "[string]": "/\\S/ | null" },
 				"defaultThinkingLevel?": [
 					"string",
 					"@",

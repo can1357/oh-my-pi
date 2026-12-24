@@ -1763,22 +1763,90 @@
               {
                 "required": [
                   "path"
-                ]
+                ],
+                "properties": {
+                  "path": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               },
               {
                 "required": [
                   "paths"
-                ]
+                ],
+                "properties": {
+                  "paths": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               },
               {
                 "required": [
                   "pathPrefix"
-                ]
+                ],
+                "properties": {
+                  "pathPrefix": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               },
               {
                 "required": [
                   "pathPrefixes"
-                ]
+                ],
+                "properties": {
+                  "pathPrefixes": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               }
             ]
           }
@@ -2250,22 +2318,90 @@
               {
                 "required": [
                   "path"
-                ]
+                ],
+                "properties": {
+                  "path": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               },
               {
                 "required": [
                   "paths"
-                ]
+                ],
+                "properties": {
+                  "paths": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               },
               {
                 "required": [
                   "pathPrefix"
-                ]
+                ],
+                "properties": {
+                  "pathPrefix": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               },
               {
                 "required": [
                   "pathPrefixes"
-                ]
+                ],
+                "properties": {
+                  "pathPrefixes": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
               }
             ]
           }
@@ -4637,13 +4773,8 @@
                 "additionalProperties": {
                   "anyOf": [
                     {
-                      "type": "string"
-                    },
-                    {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
+                      "type": "string",
+                      "pattern": "\\S"
                     },
                     {
                       "type": "null"
@@ -9198,55 +9329,163 @@
         }
       },
       "additionalProperties": false,
-      "if": {
-        "anyOf": [
-          {
-            "required": [
-              "patterns"
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "patterns"
+                ]
+              },
+              {
+                "required": [
+                  "values"
+                ]
+              },
+              {
+                "required": [
+                  "items"
+                ]
+              }
             ]
           },
-          {
-            "required": [
-              "values"
-            ]
-          },
-          {
-            "required": [
-              "items"
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "path": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "paths"
+                ],
+                "properties": {
+                  "paths": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "pathPrefix"
+                ],
+                "properties": {
+                  "pathPrefix": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "pathPrefixes"
+                ],
+                "properties": {
+                  "pathPrefixes": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
             ]
           }
-        ]
-      },
-      "then": {
-        "anyOf": [
-          {
-            "required": [
-              "path"
-            ]
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "patterns"
+                ]
+              },
+              {
+                "required": [
+                  "values"
+                ]
+              },
+              {
+                "required": [
+                  "items"
+                ]
+              }
+            ],
+            "propertyNames": {
+              "enum": [
+                "path",
+                "paths",
+                "pathPrefix",
+                "pathPrefixes",
+                "patterns",
+                "values",
+                "items"
+              ]
+            }
           },
-          {
-            "required": [
-              "paths"
-            ]
-          },
-          {
-            "required": [
-              "pathPrefix"
-            ]
-          },
-          {
-            "required": [
-              "pathPrefixes"
+          "else": {
+            "anyOf": [
+              {
+                "required": [
+                  "match",
+                  "approval"
+                ]
+              }
             ]
           }
-        ]
-      },
-      "else": {
-        "required": [
-          "match",
-          "approval"
-        ]
-      }
+        }
+      ]
     },
     "bashInterceptor.patterns": {
       "type": "object",
@@ -9331,76 +9570,189 @@
         }
       },
       "additionalProperties": false,
-      "if": {
-        "anyOf": [
-          {
-            "required": [
-              "patterns"
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "patterns"
+                ]
+              },
+              {
+                "required": [
+                  "values"
+                ]
+              },
+              {
+                "required": [
+                  "items"
+                ]
+              }
             ]
           },
-          {
-            "required": [
-              "values"
-            ]
-          },
-          {
-            "required": [
-              "items"
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "path": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "paths"
+                ],
+                "properties": {
+                  "paths": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "pathPrefix"
+                ],
+                "properties": {
+                  "pathPrefix": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "pathPrefixes"
+                ],
+                "properties": {
+                  "pathPrefixes": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
             ]
           }
-        ]
-      },
-      "then": {
-        "anyOf": [
-          {
-            "required": [
-              "path"
-            ]
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "patterns"
+                ]
+              },
+              {
+                "required": [
+                  "values"
+                ]
+              },
+              {
+                "required": [
+                  "items"
+                ]
+              }
+            ],
+            "propertyNames": {
+              "enum": [
+                "path",
+                "paths",
+                "pathPrefix",
+                "pathPrefixes",
+                "patterns",
+                "values",
+                "items"
+              ]
+            }
           },
-          {
-            "required": [
-              "paths"
-            ]
-          },
-          {
-            "required": [
-              "pathPrefix"
-            ]
-          },
-          {
-            "required": [
-              "pathPrefixes"
+          "else": {
+            "anyOf": [
+              {
+                "required": [
+                  "pattern",
+                  "tool",
+                  "message"
+                ]
+              }
             ]
           }
-        ]
-      },
-      "else": {
-        "required": [
-          "pattern",
-          "tool",
-          "message"
-        ]
-      }
+        }
+      ]
     },
     "toolInterceptor.rules": {
       "type": "object",
       "properties": {
-        "message": {
+        "pattern": {
           "type": "string",
           "minLength": 1,
+          "description": "JavaScript regex; a rule needs `pattern`, `question` or both."
+        },
+        "message": {
+          "type": "string",
+          "pattern": "\\S",
           "description": "Guidance returned to the agent when the call is blocked."
         },
         "tools": {
           "anyOf": [
             {
               "type": "string",
-              "minLength": 1
+              "pattern": "\\S"
             },
             {
               "type": "array",
               "items": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "\\S"
               },
               "minItems": 1
             }
@@ -9409,7 +9761,7 @@
         },
         "suggestedTool": {
           "type": "string",
-          "minLength": 1,
+          "pattern": "\\S",
           "description": "Tool that must be active for the rule to apply."
         },
         "whenPolicy": {
@@ -9419,18 +9771,23 @@
           ],
           "type": "string"
         },
-        "pattern": {
-          "type": "string",
-          "minLength": 1,
-          "description": "JavaScript regex; a rule needs `pattern`, `question` or both."
-        },
         "flags": {
           "type": "string"
         },
         "question": {
           "type": "string",
-          "minLength": 1,
-          "description": "Yes/no question for the judge model, asked only if `pattern` matches."
+          "pattern": "\\S",
+          "description": "Yes/no question for the judge model, asked only if `pattern` matches.",
+          "allOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "string",
+              "pattern": "\\S",
+              "description": "Yes/no question for the judge model, asked only if `pattern` matches."
+            }
+          ]
         },
         "threshold": {
           "type": "number",
@@ -9498,54 +9855,169 @@
         }
       },
       "additionalProperties": false,
-      "if": {
-        "anyOf": [
-          {
-            "required": [
-              "rules"
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "rules"
+                ]
+              },
+              {
+                "required": [
+                  "values"
+                ]
+              },
+              {
+                "required": [
+                  "items"
+                ]
+              }
             ]
           },
-          {
-            "required": [
-              "values"
-            ]
-          },
-          {
-            "required": [
-              "items"
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "path": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "paths"
+                ],
+                "properties": {
+                  "paths": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "pathPrefix"
+                ],
+                "properties": {
+                  "pathPrefix": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "pathPrefixes"
+                ],
+                "properties": {
+                  "pathPrefixes": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      {
+                        "type": "array",
+                        "contains": {
+                          "type": "string",
+                          "pattern": "\\S"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
             ]
           }
-        ]
-      },
-      "then": {
-        "anyOf": [
-          {
-            "required": [
-              "path"
-            ]
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "rules"
+                ]
+              },
+              {
+                "required": [
+                  "values"
+                ]
+              },
+              {
+                "required": [
+                  "items"
+                ]
+              }
+            ],
+            "propertyNames": {
+              "enum": [
+                "path",
+                "paths",
+                "pathPrefix",
+                "pathPrefixes",
+                "rules",
+                "values",
+                "items"
+              ]
+            }
           },
-          {
-            "required": [
-              "paths"
-            ]
-          },
-          {
-            "required": [
-              "pathPrefix"
-            ]
-          },
-          {
-            "required": [
-              "pathPrefixes"
+          "else": {
+            "anyOf": [
+              {
+                "required": [
+                  "pattern",
+                  "message"
+                ]
+              },
+              {
+                "required": [
+                  "question",
+                  "message"
+                ]
+              }
             ]
           }
-        ]
-      },
-      "else": {
-        "required": [
-          "message"
-        ]
-      }
+        }
+      ]
     }
   }
 }

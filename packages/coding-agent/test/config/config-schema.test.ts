@@ -4,6 +4,7 @@ import { CONFIG_SCHEMA_PATH, generateConfigSchema } from "../../scripts/gen-conf
 import configSchema from "../../src/config/config-schema.json" with { type: "json" };
 import { all } from "../../src/config/registry";
 import { reconcileYamlConfig } from "../../src/config/yaml-reconcile";
+import { cfgToolInterceptorRules } from "../../src/tools/settings";
 
 const accepts = (config: unknown): boolean => validateJsonSchemaValue(configSchema, config).success;
 
@@ -33,6 +34,35 @@ it.each([
 	["an unknown key", { match: "x", approval: "allow", aproval: "deny" }, false],
 ])("bash.patterns: %s", (_name, rule, accepted) => {
 	expect(accepts({ bash: { patterns: [rule] } })).toBe(accepted);
+});
+
+const RULE = { pattern: "x", message: "m" };
+
+it.each([
+	["a pattern rule", RULE, true],
+	["a question rule", { question: "q?", message: "m" }, true],
+	["neither pattern nor question", { message: "m" }, false],
+	["neither, inside a scope", { path: "~/a", rules: [{ message: "m" }] }, false],
+	["a blank message", { pattern: "x", message: " " }, false],
+	["a null scope on a plain rule", { path: null, ...RULE }, true],
+	["nested rules under a path", { path: "~/a", rules: [RULE] }, true],
+	["nested rules under a list with one usable path", { paths: ["", "~/a"], rules: [RULE] }, true],
+	["nested rules under a null path", { path: null, rules: [] }, false],
+	["nested rules under an empty path list", { paths: [], rules: [] }, false],
+	["nested rules under a blank path", { path: " ", rules: [RULE] }, false],
+	["nested rules beside a complete rule", { path: "~/a", ...RULE, rules: [RULE] }, true],
+	["nested rules beside an incomplete rule", { path: "~/a", pattern: "x", rules: [] }, false],
+])("toolInterceptor.rules: the schema and settings load agree on %s", (_name, rule, accepted) => {
+	const load = () => cfgToolInterceptorRules.definition.validateRaw?.([rule]);
+	if (accepted) expect(load).not.toThrow();
+	else expect(load).toThrow("toolInterceptor.rules");
+	expect(accepts({ toolInterceptor: { rules: [rule] } })).toBe(accepted);
+});
+
+test("only the top-level modelRoles takes a list of selectors", () => {
+	expect(accepts({ modelRoles: { default: ["a/b", "c/d"] } })).toBe(true);
+	const preset = (role: unknown) => ({ modelPresets: { demo: { modelRoles: { default: role } } } });
+	expect(["a/b", null, ["a/b"], " "].map(role => accepts(preset(role)))).toEqual([true, true, false, false]);
 });
 
 test("the schema accepts a file that holds only comments", () => {
