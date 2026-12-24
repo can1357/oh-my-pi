@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Shell } from "@oh-my-pi/pi-natives";
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, stripNodeIpcChannelEnv } from "@oh-my-pi/pi-utils";
 import { cfgBashDirenvLoadTimeoutMs } from "./settings";
 
 const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -158,6 +158,9 @@ function cleanEnv(): Record<string, string> {
 		const value = Bun.env[name];
 		if (value !== undefined && !STATE_VARS.includes(name)) env[name] = value;
 	}
+	// .envrc commands run before the final shell env is built; they must not
+	// inherit the host worker's stale IPC descriptor either.
+	stripNodeIpcChannelEnv(env);
 	return env;
 }
 

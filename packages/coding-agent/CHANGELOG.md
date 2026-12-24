@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Bun commands in allowed `.envrc` files inheriting stale IPC channels during bash preflight ([#15632](https://github.com/can1357/oh-my-pi/pull/15632) by [@Komzpa](https://github.com/Komzpa))
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
