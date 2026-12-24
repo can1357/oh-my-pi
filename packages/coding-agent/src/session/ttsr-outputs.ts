@@ -484,8 +484,9 @@ export class TtsrToolInspector {
 	}
 
 	/**
-	 * Whether a gate cannot tell where one of `named` leads: a link loop, a directory that may not be searched, or a
-	 * Windows network path outside the working directory, since a share can be a local directory under another name.
+	 * Whether a gate cannot tell where one of `named` leads: a link loop, a directory that may not be searched, or on
+	 * Windows a path outside the working directory when either is on a network share, since a share can be a local
+	 * directory under another name.
 	 */
 	#unresolved(named: readonly string[]): boolean | undefined {
 		if (!this.#gate) return undefined;
@@ -495,9 +496,9 @@ export class TtsrToolInspector {
 			const file = this.#absolutePath(name);
 			if (file === undefined) return false;
 			const { paths, unresolved } = spellingsOf(file, spellings);
-			if (unresolved || process.platform !== "win32" || !paths.some(name => name.startsWith("\\\\")))
-				return unresolved;
+			if (unresolved || process.platform !== "win32") return unresolved;
 			const roots = spellingsOf(this.#cwd(), spellings).paths;
+			if (![...paths, ...roots].some(name => name.startsWith("\\\\"))) return false;
 			return !paths.some(name => roots.some(root => pathIsWithinLexical(root, name)));
 		});
 	}

@@ -921,6 +921,18 @@ describe("a gate on the files a language server changes", () => {
 			expect(await refuses(grep, { pattern: "x", path: file })).toBe(true);
 		}
 		expect(await refuses(grep, { pattern: "x", path: path.join(cwd, OPEN) })).toBe(false);
+		// The other way round: the working directory is on the share, and the call names the local path.
+		const local = cwd;
+		cwd = share;
+		try {
+			const shared = new GrepTool(session()) as unknown as AgentTool;
+			expect(await refuses(shared, { pattern: "x", path: path.join(local, SECRET) })).toBe(true);
+			expect(await refuses(shared, { pattern: "x", path: SECRET })).toBe(true);
+			expect(await refuses(shared, { pattern: "x", path: OPEN })).toBe(false);
+			expect(await refuses(shared, { pattern: "x", path: path.join(share, OPEN) })).toBe(false);
+		} finally {
+			cwd = local;
+		}
 	});
 
 	/** A judge that refuses what holds the text a server writes. */
