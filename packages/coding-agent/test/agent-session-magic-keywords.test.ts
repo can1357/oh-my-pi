@@ -138,29 +138,35 @@ describe("AgentSession magic keyword settings", () => {
 	});
 
 	it("queues the magic-keyword notice ahead of a mid-run btw-inject delivered as a steer", async () => {
-		const { session } = create();
-		const steered: AgentMessage[] = [];
-		const steerSpy = vi.spyOn(session.agent, "steer").mockImplementation((m: AgentMessage) => {
-			steered.push(m);
+		const { session, mock } = harness.create({
+			mock: { responses: [{ content: ["working"] }, { content: ["steered"] }] },
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			agent: { convertToLlm },
 		});
-		// Pretend the session is mid-run so promptCustomMessage takes the queue path.
-		vi.spyOn(session, "isStreaming", "get").mockReturnValue(true);
+		const steerSpy = vi.spyOn(session.agent, "steer");
+		let injected = false;
+		session.agent.setOnBeforeYield(async () => {
+			if (injected) return;
+			injected = true;
+			await session.promptCustomMessage(
+				{
+					customType: BTW_INJECT_MESSAGE_TYPE,
+					content: "<inject>also handle the empty input case</inject>",
+					display: true,
+					attribution: "user",
+				},
+				{ streamingBehavior: "steer", magicKeywordSource: "ultrathink about the failure modes" },
+			);
+		});
 
-		await session.promptCustomMessage(
-			{
-				customType: BTW_INJECT_MESSAGE_TYPE,
-				content: "<inject>also handle the empty input case</inject>",
-				display: true,
-				attribution: "user",
-			},
-			{ streamingBehavior: "steer", magicKeywordSource: "ultrathink about the failure modes" },
-		);
+		await session.prompt("refactor the parser");
 
-		expect(steerSpy).toHaveBeenCalled();
+		const steered = steerSpy.mock.calls.map(call => call[0]!);
 		const noticeIdx = steered.findIndex(m => m.role === "custom" && m.customType === "ultrathink-notice");
 		const injectIdx = steered.findIndex(m => m.role === "custom" && m.customType === BTW_INJECT_MESSAGE_TYPE);
 		expect(noticeIdx).toBeGreaterThanOrEqual(0);
 		expect(noticeIdx).toBeLessThan(injectIdx);
+		expect(mock.calls.length).toBe(2);
 	});
 
 	it.each([
