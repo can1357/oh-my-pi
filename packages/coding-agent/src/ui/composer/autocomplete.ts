@@ -6,6 +6,7 @@
  * or model lookup. The provider owns ranking, lookup and application.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
 	AutocompleteItem as LiveItem,
 	AutocompleteProvider as LiveProvider,
@@ -43,7 +44,7 @@ export interface AutocompleteItem extends Pick<LiveItem, "inlineAction"> {
 	/** Tern's detail when it differs from `description` (a command's static text, a file's parent directory). */
 	readonly nativeDetail?: string;
 	/** Live state Tern draws right-aligned (`parity/alpha`, `off`). */
-	readonly state?: string;
+	readonly state?: TspText;
 	/** Matched only by its description (the typed name matches no part of it). */
 	readonly descriptionMatch?: boolean;
 	/** Dim ghost text at the line end while the item is selected (a command's argument hint). */
