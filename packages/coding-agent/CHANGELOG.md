@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Open sessions no longer freeze when the omp daemon restarts or upgrades: idle sessions reconnect to it in the background.
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

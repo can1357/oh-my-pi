@@ -49,11 +49,11 @@ release?.();`,
 
 /**
  * A stand-in for a daemon on its way out on this runtime dir's endpoint, until killed: it welcomes
- * clients and refuses every request as restarting, refuses every hello as shutting down, or drops
- * the connection on the first request after the hello. It runs in its own process because a
- * synchronous lease claim blocks this thread while it waits.
+ * clients and refuses every request as restarting, refuses every hello as shutting down, drops
+ * the connection on the first request after the hello, or prints "asked" and never answers. It runs
+ * in its own process because a synchronous lease claim blocks this thread while it waits.
  */
-async function exitingDaemon(refuse: "request" | "hello" | "drop") {
+async function exitingDaemon(refuse: "request" | "hello" | "drop" | "silent") {
 	const welcome: DaemonWelcome = {
 		v: DAEMON_PROTOCOL_VERSION,
 		daemon: { pid: process.pid, build: daemonBuildId(), startedAt: Date.now() },
@@ -74,6 +74,8 @@ await IpcServer.listen(endpoint, { framing: "lines" }, conn => {
 			conn.end();
 		} else if (welcomed && refuse === "drop") {
 			conn.end();
+		} else if (welcomed && refuse === "silent") {
+			process.stdout.write("asked");
 		} else if (welcomed) {
 			conn.send(JSON.stringify({ id: JSON.parse(line).id, ok: false, error: "Daemon is restarting" }));
 		} else {
@@ -90,7 +92,9 @@ for await (const _ of console) {}`,
 		],
 		{ stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
-	const { value } = await child.stdout.getReader().read();
+	const reader = child.stdout.getReader();
+	const { value } = await reader.read();
+	reader.releaseLock();
 	if (new TextDecoder().decode(value) !== "ready") {
 		child.kill();
 		throw new Error(`Stand-in daemon did not start: ${await new Response(child.stderr).text()}`);
@@ -128,6 +132,36 @@ describe("session lease bridge", () => {
 		},
 		30_000,
 	);
+
+	it("keeps the event loop running while a daemon leaves an idle session's enrollment unanswered", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		const id = Bun.randomUUIDv7();
+		const lease = tryAcquireSessionLease(id);
+		expect(lease).not.toBeNull();
+		try {
+			const silent = await exitingDaemon("silent");
+			try {
+				const started = performance.now();
+				const { value } = await silent.stdout.getReader().read();
+				expect(new TextDecoder().decode(value)).toStartWith("asked");
+				// A blocked thread sees this only after the host's synchronous lease timeout (10s).
+				expect(performance.now() - started).toBeLessThan(5_000);
+			} finally {
+				silent.kill("SIGKILL");
+				await silent.exited;
+			}
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"enrollment with the daemon that answers",
+			);
+			lease!.assertHeld();
+		} finally {
+			lease!.release();
+		}
+	}, 30_000);
 
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
 		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
