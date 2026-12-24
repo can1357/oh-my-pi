@@ -113,6 +113,10 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(extractFileMentions("Read @a.ts,@b.ts")).toContain("a.ts");
 	});
 
+	test("reads a path joined to more text by an @ as one path", () => {
+		expect(extractFileMentions("Read @a.ts@b.ts")).toEqual(["a.ts@b.ts"]);
+	});
+
 	test("resolves quoted paths containing spaces", async () => {
 		const cwd = await createTempDir();
 		await fs.mkdir(path.join(cwd, "My Folder"), { recursive: true });
