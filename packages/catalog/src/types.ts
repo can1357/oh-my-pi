@@ -41,6 +41,9 @@ export const MODEL_KINDS = [
 ] as const;
 /** Technical capability of a catalog model; absent model kinds mean chat. */
 export type ModelKind = (typeof MODEL_KINDS)[number];
+/** What a chat model takes as input. */
+export const INPUT_MODALITIES = ["text", "image", "audio", "video"] as const;
+export type InputModality = (typeof INPUT_MODALITIES)[number];
 /** Kinds a provider maps to a runner transport through `kind-apis` in its KDL; discovery drops rows of these kinds when the provider declares no API. */
 export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
 export type KindApiKind = (typeof KIND_API_KINDS)[number];
@@ -1800,6 +1803,8 @@ export interface Model<TApi extends Api = Api> {
 	 * rebuild, so a configured runner keeps its role.
 	 */
 	kindConfig?: ModelKind;
+	/** Input modalities the user configured; they outrank catalog `input-modalities` rules in every rebuild. */
+	inputConfig?: InputModality[];
 	/** Grounding transport supported by this chat model. */
 	webSearch?: WebSearchGrounding;
 	/** Cheaper same-provider model to run hosted web search in this model's place (model id or provider/id). */
@@ -1875,7 +1880,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image" | "audio")[];
+	input: InputModality[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
