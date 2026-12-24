@@ -176,10 +176,16 @@
         return path;
       }
 
+      /** Whether `entry` holds chat topics or the usage of a request for them. */
+      function isTopicsRecord(entry) {
+        return entry.type === 'topics' || (entry.type === 'model_usage' && entry.purpose === 'topics');
+      }
+
       /**
        * Flatten tree into list with indentation and connector info.
        * Returns array of { node, indent, showConnector, isLast, gutters, isVirtualRootChild, multipleRoots }.
-       * Matches tree-selector.ts logic exactly.
+       * Chat topics and the usage of their requests lie beside the conversation and are no branch: they nest
+       * under their entry, and the line they hang on goes on at its depth.
        */
       function flattenTree(roots, activePathIds) {
         const result = [];
@@ -189,6 +195,8 @@
         // traversal so valid, deep conversation chains do not exhaust the
         // browser call stack.
         const containsActive = new Map();
+        // Subtrees of nothing but such records.
+        const besideLine = new Set();
         const allNodes = [];
         const activeStack = [...roots];
         while (activeStack.length > 0) {
@@ -205,6 +213,9 @@
             if (containsActive.get(child)) has = true;
           }
           containsActive.set(node, has);
+          if (isTopicsRecord(node.entry) && node.children.every(child => besideLine.has(child))) {
+            besideLine.add(node);
+          }
         }
 
         // Stack: [node, indent, showConnector, isLast, gutters, isVirtualRootChild]
@@ -224,11 +235,12 @@
 
           result.push({ node, indent, showConnector, isLast, gutters, isVirtualRootChild, multipleRoots });
 
-          const children = node.children;
+          const records = node.children.filter(child => besideLine.has(child));
+          const children = node.children.filter(child => !besideLine.has(child));
           const multipleChildren = children.length > 1;
 
           // Order children (active branch first)
-          const orderedChildren = [...children].sort((a, b) => 
+          const orderedChildren = children.sort((a, b) => 
             Number(containsActive.get(b)) - Number(containsActive.get(a))
           );
 
@@ -249,6 +261,10 @@
           for (let i = orderedChildren.length - 1; i >= 0; i--) {
             const childIsLast = i === orderedChildren.length - 1;
             stack.push([orderedChildren[i], childIndent, multipleChildren, childIsLast, childGutters, false]);
+          }
+          for (let i = records.length - 1; i >= 0; i--) {
+            const recordIsLast = i === records.length - 1 && !multipleChildren;
+            stack.push([records[i], indent + 1, true, recordIsLast, childGutters, false]);
           }
         }
 
@@ -382,7 +398,7 @@
           }
 
           // Apply filter mode
-          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin'].includes(entry.type) && !(entry.type === 'custom' && compactionEntryLabel(entry));
+          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin'].includes(entry.type) && !(entry.type === 'custom' && compactionEntryLabel(entry)) || isTopicsRecord(entry);
           let passesFilter = true;
 
           switch (filterMode) {
