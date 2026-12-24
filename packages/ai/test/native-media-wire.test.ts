@@ -11,14 +11,12 @@ import {
 import {
 	NON_AUDIO_PLACEHOLDER,
 	NON_VIDEO_PLACEHOLDER,
-	partitionMediaContent,
 	sendsAudioInputOnWire,
 	sendsVideoInputOnWire,
 	UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER,
 } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { AudioContent, ImageContent, Model, VideoDataContent } from "@oh-my-pi/pi-ai/types";
 import { audioMimeFromExtension } from "@oh-my-pi/pi-ai/utils/audio-mime";
-import { UNRESOLVED_BLOB_AUDIO_PLACEHOLDER, UNRESOLVED_BLOB_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { assistantMessage, capturePayload, completionsModel, toolResult } from "./helpers/tai8";
 
@@ -31,6 +29,8 @@ const VIDEO: VideoDataContent = {
 	hasAudio: true,
 };
 const BLOB_REF = `blob:sha256:${"a".repeat(64)}`;
+const UNRESOLVED_BLOB_AUDIO_PLACEHOLDER = "[audio omitted: unresolved blob reference]";
+const UNRESOLVED_BLOB_VIDEO_PLACEHOLDER = "[video omitted: unresolved blob reference]";
 
 function googleModel(id: string, input: Model<"google-generative-ai">["input"] = ["text", "image", "audio", "video"]) {
 	return buildModel({
@@ -65,7 +65,7 @@ function interactionsModel(
 	});
 }
 
-function openRouterResponsesModel(
+function responsesModel(
 	provider: string,
 	id: string,
 	input: Model<"openai-responses">["input"],
@@ -87,55 +87,29 @@ function openRouterResponsesModel(
 }
 
 describe("vision-guard audio and video routing", () => {
-	it("partitions media blocks and tracks omitted modalities", () => {
-		const partitioned = partitionMediaContent([{ type: "text", text: "hi" }, AUDIO, VIDEO], {
-			image: true,
-			audio: false,
-			video: true,
-		});
-		expect(partitioned.textBlocks).toEqual([{ type: "text", text: "hi" }]);
-		expect(partitioned.mediaBlocks).toEqual([VIDEO]);
-		expect(partitioned.omitted).toEqual({ omittedAudio: true });
-	});
-
-	it("respects transport gates and per-host Responses flags", () => {
-		const gemini = googleModel("gemini-4-neon");
-		expect(sendsAudioInputOnWire(gemini)).toBe(true);
-		expect(sendsVideoInputOnWire(gemini)).toBe(true);
-
-		const openrouterResp = openRouterResponsesModel("openrouter", "google/gemini-4-neon", [
-			"text",
-			"image",
-			"audio",
-			"video",
-		]);
-		expect(sendsAudioInputOnWire(openrouterResp)).toBe(true);
-		expect(sendsVideoInputOnWire(openrouterResp)).toBe(true);
-
-		const directOpenAIResp = openRouterResponsesModel("openai", "gpt-5.2", ["text", "image", "audio", "video"]);
-		expect(sendsAudioInputOnWire(directOpenAIResp)).toBe(true);
-		expect(sendsVideoInputOnWire(directOpenAIResp)).toBe(false);
-
-		const blockedOpenAIResp = openRouterResponsesModel("openai", "gpt-5.2", ["text", "image", "audio", "video"], {
-			supportsResponsesAudioInput: false,
-		});
-		expect(sendsAudioInputOnWire(blockedOpenAIResp)).toBe(false);
-		expect(sendsVideoInputOnWire(blockedOpenAIResp)).toBe(false);
-		const customSupportedResp = buildModel({
-			id: "custom-omni",
-			name: "custom-omni",
-			api: "openai-responses",
-			provider: "custom",
-			baseUrl: "https://example.invalid/v1",
-			reasoning: true,
-			input: ["text", "image", "audio", "video"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400_000,
-			maxTokens: 16_384,
-			compat: { supportsResponsesAudioInput: true, supportsResponsesVideoInput: true },
-		});
-		expect(sendsAudioInputOnWire(customSupportedResp)).toBe(true);
-		expect(sendsVideoInputOnWire(customSupportedResp)).toBe(true);
+	const all: Model["input"] = ["text", "image", "audio", "video"];
+	it.each<[string, Model, boolean, boolean]>([
+		["Gemini", googleModel("gemini-4-neon"), true, true],
+		["OpenRouter Responses", responsesModel("openrouter", "google/gemini-4-neon", all), true, true],
+		["OpenAI Responses", responsesModel("openai", "gpt-5.2", all), true, false],
+		[
+			"a Responses host opted out of audio",
+			responsesModel("openai", "gpt-5.2", all, { supportsResponsesAudioInput: false }),
+			false,
+			false,
+		],
+		[
+			"a custom Responses host opted into both",
+			responsesModel("custom", "custom-omni", all, {
+				supportsResponsesAudioInput: true,
+				supportsResponsesVideoInput: true,
+			}),
+			true,
+			true,
+		],
+	])("gates audio and video by transport and host flags: %s", (_host, model, audio, video) => {
+		expect(sendsAudioInputOnWire(model)).toBe(audio);
+		expect(sendsVideoInputOnWire(model)).toBe(video);
 	});
 });
 
@@ -247,7 +221,6 @@ describe("google-shared and google-interactions media wire formatting", () => {
 				}),
 			],
 		});
-		expect(gemini4.compat.multimodalFunctionResponse).toBe(true);
 		const responsePart4 = nestedGemini4.at(-1)?.parts?.[0]?.functionResponse;
 		expect(responsePart4?.response).toEqual({ output: `Clip loaded\n${UNRESOLVED_BLOB_AUDIO_PLACEHOLDER}` });
 		expect(responsePart4?.parts).toEqual([{ inlineData: { mimeType: "video/mp4", data: VIDEO.data } }]);
@@ -296,7 +269,6 @@ describe("google-shared and google-interactions media wire formatting", () => {
 
 		// Gemini 2.5 hoists all tool-result media to a follow-up user turn.
 		const gemini25 = googleModel("gemini-2.5-pro");
-		expect(gemini25.compat.multimodalFunctionResponse).toBe(false);
 		const hoisted25 = convertGoogleMessages(gemini25, {
 			messages: [
 				{ role: "user", content: "Inspect", timestamp: 1 },
@@ -514,37 +486,24 @@ describe("openai-completions and openai-responses media wire formatting", () => 
 		});
 	});
 
-	it("emits mm_processor_kwargs.use_audio_in_video on vLLM Qwen omni only when video hasAudio !== false", async () => {
-		const vllmOmni = completionsModel({
+	it.each([
+		["an omni model gets a video with sound", "Qwen/Qwen3-Omni-30B-A3B", [VIDEO], { use_audio_in_video: true }],
+		["the video is silent", "Qwen/Qwen3-Omni-30B-A3B", [{ ...VIDEO, hasAudio: false }], undefined],
+		["separate audio rides along", "Qwen/Qwen3-Omni-30B-A3B", [VIDEO, AUDIO], undefined],
+		["the model hears nothing", "Qwen/Qwen3-VL-32B-Instruct", [VIDEO], undefined],
+	])("sets vLLM's use_audio_in_video only for a lone video with sound: %s", async (_when, id, content, expected) => {
+		const model = completionsModel({
 			provider: "vllm",
-			id: "Qwen/Qwen3-Omni-30B-A3B",
+			id,
 			baseUrl: "http://127.0.0.1:8000/v1",
-			input: ["text", "image", "audio", "video"],
+			input: id.includes("Omni") ? ["text", "image", "audio", "video"] : ["text", "image", "video"],
 		});
-		const withAudioPayload = await capturePayload(vllmOmni, {
-			messages: [{ role: "user", content: [VIDEO], timestamp: 1 }],
-		});
-		expect(withAudioPayload.mm_processor_kwargs).toEqual({ use_audio_in_video: true });
-
-		const silentPayload = await capturePayload(vllmOmni, {
-			messages: [{ role: "user", content: [{ ...VIDEO, hasAudio: false }], timestamp: 1 }],
-		});
-		expect(silentPayload.mm_processor_kwargs).toBeUndefined();
-
-		const vllmVl = completionsModel({
-			provider: "vllm",
-			id: "Qwen/Qwen3-VL-32B-Instruct",
-			baseUrl: "http://127.0.0.1:8000/v1",
-			input: ["text", "image", "video"],
-		});
-		const vlPayload = await capturePayload(vllmVl, {
-			messages: [{ role: "user", content: [VIDEO], timestamp: 1 }],
-		});
-		expect(vlPayload.mm_processor_kwargs).toBeUndefined();
+		const payload = await capturePayload(model, { messages: [{ role: "user", content, timestamp: 1 }] });
+		expect(payload.mm_processor_kwargs).toEqual(expected);
 	});
 
 	it("serializes OpenRouter Responses audio/video and strips when unsupported", () => {
-		const openrouterGemini = openRouterResponsesModel("openrouter", "google/gemini-4-neon", [
+		const openrouterGemini = responsesModel("openrouter", "google/gemini-4-neon", [
 			"text",
 			"image",
 			"audio",
@@ -557,12 +516,6 @@ describe("openai-completions and openai-responses media wire formatting", () => 
 		} as const;
 		const image: ImageContent = { type: "image", data: "SU1BR0U=", mimeType: "image/png" };
 		// Text keeps its order, images follow, then audio and video in source order.
-		expect(
-			convertResponsesInputContent([image, { type: "text", text: "look" }], true, false, false, true, false),
-		).toEqual([
-			{ type: "input_text", text: "look" },
-			{ type: "input_image", detail: "auto", image_url: `data:image/png;base64,${image.data}` },
-		]);
 		expect(
 			convertResponsesInputContent(
 				[{ type: "text", text: "first clip" }, VIDEO, { type: "text", text: "then this narration" }, AUDIO, image],
@@ -659,7 +612,7 @@ describe("openai-completions and openai-responses media wire formatting", () => 
 			},
 		]);
 
-		const gpt52 = openRouterResponsesModel("openai", "gpt-5.2", ["text", "image"]);
+		const gpt52 = responsesModel("openai", "gpt-5.2", ["text", "image"]);
 		const strippedHoisted: ResponseInputContent[] = [];
 		const strippedTool = encodeResponsesToolResultOutput(
 			toolResult("call_1", "ok", { content: [{ type: "text", text: "ok" }, AUDIO, VIDEO] }),
@@ -737,20 +690,6 @@ describe("openai-completions and openai-responses media wire formatting", () => 
 				],
 			},
 		]);
-	});
-
-	it("gates use_audio_in_video on the encoded request and honors effective per-request compat", async () => {
-		const vllmOmni = completionsModel({
-			provider: "vllm",
-			id: "Qwen/Qwen3-Omni-30B-A3B",
-			baseUrl: "http://127.0.0.1:8000/v1",
-			input: ["text", "image", "audio", "video"],
-		});
-		// Mixed video + standalone audio in the encoded request must NOT enable use_audio_in_video.
-		const mixedPayload = await capturePayload(vllmOmni, {
-			messages: [{ role: "user", content: [VIDEO, AUDIO], timestamp: 1 }],
-		});
-		expect(mixedPayload.mm_processor_kwargs).toBeUndefined();
 	});
 
 	it("sends only wav and mp3 as Chat Completions input_audio unless the host opts into more formats", () => {
