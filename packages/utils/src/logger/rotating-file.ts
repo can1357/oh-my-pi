@@ -264,9 +264,9 @@ export class RotatingFileSink {
 		for (;;) {
 			const writing = this.#writing;
 			if (writing) {
-				writing.deadline ??= deadline;
-				deadline = Math.min(deadline, writing.deadline);
+				writing.deadline = Math.min(deadline, writing.deadline ?? deadline);
 				if (!this.#awaitBackgroundWrite()) return false;
+				deadline = writing.deadline;
 			}
 			if (this.#queue.length === 0) return true;
 			this.#writeInBackground();
@@ -421,22 +421,32 @@ export class RotatingFileSink {
 		return false;
 	}
 
-	/** Block until no background write is running; false when it is still not done at its deadline. */
+	/**
+	 * Block until no background write is running; false when it is still not done at its deadline. Time slept counts
+	 * even when the clock does not show it: fake timers stop the clock, and nothing could interrupt an endless wait.
+	 */
 	#awaitBackgroundWrite(): boolean {
 		const writing = this.#writing;
 		if (!writing) return true;
 		const waitingSince = performance.now();
 		writing.deadline ??= waitingSince + BACKGROUND_WAIT_MS;
-		let nextLookAt = waitingSince;
+		const limitMs = Math.min(BACKGROUND_WAIT_MS, writing.deadline - waitingSince);
+		let sleptMs = 0;
+		let waitedMs = 0;
+		let nextLookMs = 0;
 		while (!this.#hasLanded(writing)) {
-			const now = performance.now();
-			if (now >= writing.deadline) return false;
-			if (!writing.window || now >= nextLookAt) {
+			if (waitedMs >= limitMs) return false;
+			if (!writing.window || waitedMs >= nextLookMs) {
 				this.#look(writing);
 				// Ever less often: on a stuck disk each look may hold a pool thread.
-				nextLookAt = now + Math.min(MAX_LOOK_INTERVAL_MS, 1 + (now - waitingSince) / 2);
+				nextLookMs = waitedMs + Math.min(MAX_LOOK_INTERVAL_MS, 1 + waitedMs / 2);
 			}
 			Bun.sleepSync(1);
+			sleptMs++;
+			const now = performance.now();
+			waitedMs = Math.max(sleptMs, now - waitingSince);
+			// Unchanged while the clock runs; on a stopped one, later waits must not start over.
+			writing.deadline = now + limitMs - waitedMs;
 		}
 		this.#writing = undefined;
 		return true;

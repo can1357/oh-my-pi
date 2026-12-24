@@ -416,6 +416,48 @@ describe("background log writes", () => {
 		expect(lines()).toEqual(["running", "fatal"]);
 	});
 
+	describe("while the clock stands still, as under fake timers", () => {
+		/** Run `body` on a clock that never moves; `onSleep` gets the number of sleeps so far. */
+		function withFrozenClock(body: () => void, onSleep?: (sleeps: number) => void): void {
+			let sleeps = 0;
+			withClock(body, clock => {
+				clock.ms = 0;
+				// The wait blocks the thread, so the runner's timeout could not end it.
+				if (++sleeps > 10_000) throw new Error("the flush never ends");
+				onSleep?.(sleeps);
+			});
+		}
+
+		test("a warning still finds a running write that lands after the first look", () => {
+			sink.write("running", true, DAY);
+			sink.background = false;
+			withFrozenClock(
+				() => sink.write("after", true, DAY),
+				sleeps => {
+					if (sleeps === 5) stuck.shift()!.land();
+				},
+			);
+			expect(lines()).toEqual(["running", "after"]);
+		});
+
+		test("flushes still give up on a stuck write after 2 s of sleeping in total", () => {
+			let slept = 0;
+			sink.write("running", true, DAY);
+			withFrozenClock(
+				() => {
+					expect(sink.flush()).toBe(false);
+					expect(sink.flush()).toBe(false);
+				},
+				sleeps => {
+					slept = sleeps;
+				},
+			);
+			expect(slept).toBeWithin(1_990, 2_010);
+			takeStuck().finish();
+			expect(lines()).toEqual(["running"]);
+		});
+	});
+
 	test("a full file rotates although records keep arriving during every write", () => {
 		const records = Array.from({ length: 40 }, (_, index) => `${index}`.padEnd(300, "x"));
 		const writeAll = (name: string, background: boolean) => {
