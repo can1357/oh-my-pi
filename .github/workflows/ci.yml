@@ -1327,6 +1327,31 @@ jobs:
               body_path: release-notes.md
               generate_release_notes: true
 
+   # Publish independently so a branch permission failure cannot block npm or
+   # build.stencil.so. Serialize publishers and never move the branch backwards.
+   release_nix:
+      name: Update prebuilt Nix flake
+      if: ${{ needs.release_metadata.outputs.is-release == 'true' && !cancelled() &&
+         needs.release_github.result == 'success' &&
+         needs.release_metadata.outputs.channel == 'stable' }}
+      needs: [release_metadata, release_github]
+      runs-on: ubuntu-22.04
+      timeout-minutes: 10
+      concurrency:
+         group: nix-release
+         cancel-in-progress: false
+      permissions:
+         contents: write
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         - name: Publish nix-release from release checksums
+           env:
+              GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              RELEASE_TAG: ${{ needs.release_metadata.outputs.release-tag }}
+           run: |
+              gh release download "$RELEASE_TAG" --pattern SHA256SUMS.txt
+              bash nix/release.sh "$RELEASE_TAG" SHA256SUMS.txt
+
    # Publishes the release binaries to build.stencil.so, which serves them
    # (with binary patches between releases) to `omp update`, the install
    # scripts' binary mode, and the Homebrew formula. Canary tags upload to the
