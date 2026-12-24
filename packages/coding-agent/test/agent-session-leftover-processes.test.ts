@@ -296,11 +296,20 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(alive(daemon)).toBe(true);
 	});
 
-	// `sh -c '… &'` is the `plain` leftover above; a builtin starts its own children apart from the shell's.
-	it("still reports and reaps what a builtin's own child left behind after exiting", async () => {
+	// The same shape as a double fork, from a session this process started. `/bin/sh` by path: a bare `sh`
+	// is the shell's own. A builtin such as `sort` starts its children apart from the shell's externals.
+	it.each([
+		["an external", () => `/bin/sh -c "'${process.execPath}' sleeper.ts orphan >/dev/null 2>&1 &"`],
+		[
+			"a builtin's own child",
+			() => "chmod +x compress.sh; sort -S 32k --compress-program=./compress.sh lines.txt >/dev/null",
+		],
+	])("still reports and reaps what %s left behind after exiting", async (_, command) => {
 		const session = createSession();
-		await runTagged("chmod +x compress.sh; sort -S 32k --compress-program=./compress.sh lines.txt >/dev/null");
+		await runTagged(command());
 		const orphan = await pidOf("sleeper.ts orphan");
+		const [proc] = natives.processInfo([orphan]);
+		expect(proc.sid).not.toBe(orphan);
 
 		const [reminder] = await stopTurn(session);
 		expect(reminder).toContain(`pid ${orphan} (&,`);
