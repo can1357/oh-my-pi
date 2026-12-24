@@ -833,6 +833,17 @@ describe("kernel restart notice claim", () => {
 		expect(fake.kernels[0]?.shutdowns).toBe(1);
 	});
 
+	it("keeps a kernel unexpired when a ttl 0 caller joins a pending startup", async () => {
+		await using fake = gatedRegistry(kernelIndex, [], [0]);
+		const first = fake.run("first", { sessionId: "joined-off", kernelIdleTtlMs: 30 });
+		await fake.started(0);
+		const joiner = fake.run("joiner", { sessionId: "joined-off", kernelIdleTtlMs: 0 });
+		fake.release(0);
+		await Promise.all([first, joiner]);
+		await Bun.sleep(90);
+		expect(fake.kernels[0]?.shutdowns).toBe(0);
+	});
+
 	it("gives no notice after disposeAll or an explicit reset", async () => {
 		await using fake = claimingRegistry();
 		expect(await fake.cell("first")).toBe("none");
