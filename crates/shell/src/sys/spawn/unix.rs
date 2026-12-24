@@ -49,7 +49,7 @@ use std::{
 		fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
 		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _},
 	},
-	path::{Path, PathBuf},
+	path::Path,
 	sync::{
 		Arc, LazyLock,
 		atomic::{AtomicU64, Ordering},
@@ -561,23 +561,6 @@ fn host_ignores(sig: Signal) -> bool {
 	host_ignored().get(n).copied().unwrap_or(false)
 }
 
-/// The directory children start in: the session cwd while it still exists.
-/// A cwd deleted mid-session (`cd $d && rmdir $d`) makes every spawn's
-/// `chdir` fail with `ENOENT`, which the engine reports as a missing
-/// interpreter or file instead of the real cause. Fall back the way
-/// `initial_cwd` does for a new shell: the host's working directory, then
-/// `HOME`, then `/`.
-fn effective_cwd(cwd: &[u8]) -> Cow<'_, [u8]> {
-	if Path::new(OsStr::from_bytes(cwd)).is_dir() {
-		return Cow::Borrowed(cwd);
-	}
-	let host = std::env::current_dir().ok().filter(|dir| dir.is_dir());
-	let home = std::env::var_os("HOME")
-		.map(PathBuf::from)
-		.filter(|home| home.is_dir());
-	let dir = host.or(home).unwrap_or_else(|| PathBuf::from("/"));
-	Cow::Owned(dir.as_os_str().as_bytes().to_vec())
-}
 
 /// Everything `launch` needs besides the fds.
 struct Program<'a> {
@@ -656,8 +639,15 @@ pub(super) fn spawn(
 		ctty,
 		..
 	} = spec;
-	let cwd = effective_cwd(spec_cwd);
-	let cwd: &[u8] = &cwd;
+	// A session cwd deleted mid-session (`cd $d && rmdir $d`) makes every spawn's `chdir` fail with
+	// `ENOENT`, which the engine reports as a missing interpreter or file instead of the real cause.
+	// Fail with an explicit cwd error instead of silently starting the child in the host's working
+	// directory, where an absolute command could write relative paths (#24127, #24133).
+	if !Path::new(OsStr::from_bytes(spec_cwd)).is_dir() {
+		return Err(io::Error::other(
+			"the session's working directory no longer exists; `cd` to a valid directory first",
+		));
+	}
 	if redirs.is_some() && may_need_script_fallback(path, spec_cwd) {
 		// The engine retries with its own asynchronous redirection opens.
 		return Err(io::Error::other("script requires engine redirection"));
