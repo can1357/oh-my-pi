@@ -143,7 +143,10 @@ export interface IdleTimeoutIteratorOptions {
 	 * deadline after semantic progress; they never satisfy or extend first progress.
 	 */
 	isIdleActivityItem?: (item: unknown) => boolean;
-	/** Maximum semantic-progress gap while idle activity extends the idle deadline. */
+	/**
+	 * Maximum semantic-progress gap while idle activity extends the idle deadline.
+	 * Floored at `idleTimeoutMs` so it never shortens a plain silent idle timeout.
+	 */
 	idleActivityMaxGapMs?: number;
 	/**
 	 * Consumer-side local work in flight for the stream: the provider transport
@@ -282,10 +285,8 @@ export async function* iterateWithIdleTimeout<T>(
 		if (options.idleTimeoutMs !== undefined && options.idleTimeoutMs > 0) {
 			const idleDeadlineMs = Math.max(lastProgressAt, localWorkSettledAt()) + options.idleTimeoutMs;
 			if (options.idleActivityMaxGapMs !== undefined && options.idleActivityMaxGapMs > 0) {
-				return Math.min(
-					idleDeadlineMs,
-					Math.max(lastSemanticProgressAt, localWorkSettledAt()) + options.idleActivityMaxGapMs,
-				);
+				const maxGapMs = Math.max(options.idleTimeoutMs, options.idleActivityMaxGapMs);
+				return Math.min(idleDeadlineMs, Math.max(lastSemanticProgressAt, localWorkSettledAt()) + maxGapMs);
 			}
 			return idleDeadlineMs;
 		}
