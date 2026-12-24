@@ -10,7 +10,7 @@ import { createStatusLine, shapePlacement, type StatusChrome, type StatusLinePro
 import { composerShape } from "../styles/composer/shapes";
 
 /** Stand-in session title a preview shows while the session is unnamed. */
-export const PREVIEW_TITLE = "omp";
+const PREVIEW_TITLE = "omp";
 
 /** The prompt the preview shows. */
 export const PREVIEW_PROMPT = "Ask anything, edit files, run tools";
