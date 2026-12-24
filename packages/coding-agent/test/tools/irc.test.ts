@@ -16,6 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -77,11 +78,13 @@ function makeFakeSession(options: { collabReplica?: boolean } = {}): FakeSession
 	};
 }
 
-function createRealSession(overrides: Record<string, unknown> = {}): {
+function createRealSession(
+	overrides: Record<string, unknown> = {},
+	sessionManager: SessionManager = SessionManager.inMemory("/tmp"),
+): {
 	session: AgentSession;
 	sessionManager: SessionManager;
 } {
-	const sessionManager = SessionManager.inMemory("/tmp");
 	const session = new AgentSession({
 		agent: new Agent({
 			initialState: {
@@ -625,8 +628,8 @@ describe("IRC", () => {
 	});
 
 	describe("AgentSession.deliverIrcMessage", () => {
-		function realSession(streaming = false) {
-			const { session } = createRealSession();
+		function realSession(streaming = false, sessionManager?: SessionManager) {
+			const { session } = createRealSession({}, sessionManager);
 			sessions.push(session);
 			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 			if (streaming) Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
@@ -699,6 +702,40 @@ describe("IRC", () => {
 			await session.setWorkPoolYieldItems([]);
 			await until(() => promptSpy.mock.calls.length > 0, "the parked wake to resume");
 		});
+		it("drops a wake waiting on a yield change when the session becomes a collab replica meanwhile", async () => {
+			// A file-backed manager: the join below loads a replica file from disk.
+			using dir = TempDir.createSync("@irc-replica-");
+			const { session, promptSpy } = realSession(false, SessionManager.create(dir.path(), dir.path()));
+			const refresh = vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			const gate = Promise.withResolvers<void>();
+			refresh.mockReturnValueOnce(gate.promise);
+			const cleared = session.setWorkPoolYieldItems([]);
+			const waiting = vi.spyOn(session, "whenWorkPoolYieldSettled");
+			await session.deliverIrcMessage(inbound("msg-join", "status?"));
+			await until(() => waiting.mock.calls.length > 0, "the wake to wait on the yield change");
+
+			const replicaPath = dir.join("replica.jsonl");
+			const header = {
+				type: "session",
+				version: 3,
+				id: "replica",
+				timestamp: new Date().toISOString(),
+				cwd: "/tmp",
+				forkTrigger: "collab",
+			};
+			await Bun.write(replicaPath, `${JSON.stringify(header)}\n`);
+			session.setCollabReplica(true);
+			expect(await session.switchSession(replicaPath, { preserveLocalCwd: true, keepModel: true })).toBe(true);
+			expect(session.sessionManager.getHeader()?.forkTrigger).toBe("collab");
+
+			gate.resolve();
+			await cleared;
+			await until(() => !session.isStreaming, "the wake to settle");
+			expect(promptSpy).not.toHaveBeenCalled();
+			expect(session.ircWakesPending).toBe(false);
+		});
+
 		it("starts one turn for IRC messages and background notices that land within the delivery window", async () => {
 			const { session, promptSpy } = realSession();
 			await session.deliverIrcMessage(inbound("msg-a", "first"));
