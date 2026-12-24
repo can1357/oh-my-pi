@@ -225,6 +225,12 @@
 - Enabling an MCP server now respects disabled project MCP configuration: it neither loads project server definitions nor sends the project’s Exa key ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat)).
 - Configured Exa MCP servers now stay connected when native Exa is disabled or when `web_search` cannot use Exa because `providers.webKeyless` is off and no Exa key is configured ([#23768](https://github.com/can1357/oh-my-pi/pull/23768) by [@eggpeat](https://github.com/eggpeat)).
 - Resuming an idle chat no longer incurs duplicate prompt-cache charges when an MCP server connects during the first request.
+- Fixed `after_provider_response` omitting the signing credential ID, so extensions can attribute rate-limit headers to the correct stored account ([#23841](https://github.com/can1357/oh-my-pi/issues/23841)).
+- Fixed sloppy edits written with `-`/`+` diff markers shifting the indentation of unmarked lines; hunks whose lines do not match the file's indentation are now refused ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Fixed thinking titles appearing cut off or unmarked when secret obfuscation is enabled; each title now arrives whole with secrets masked
+- Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
+- In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
+- An overdrawn dollar balance in `/usage` and `omp usage` now reads `$1.50 debt` instead of `$-1.50 left`
 
 ## [19.8.8] - 2026-12-21
 
