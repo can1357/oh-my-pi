@@ -7371,6 +7371,7 @@ export class SessionMaintenance {
 				// warning the user should see.
 				let frameRescueResult: snapcompact.CompactionResult | undefined;
 				let frameRescueCreatedHeadroom = false;
+				let retryFits = false;
 				if (reason !== "idle") {
 					const pendingTokens = this.#archiveTextPendingTokens(options.pendingContextTokens);
 					frameRescueResult = await this.#rescueSnapcompactFrameOverflow(
@@ -7399,13 +7400,18 @@ export class SessionMaintenance {
 									this.#model,
 									this.#tokenizer,
 								);
-								return preparation !== undefined;
+								if (preparation) return true;
+								if (!willRetry) return false;
+								// Nothing is left to summarize, but the retry may fit without what the rescue freed.
+								if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
+								retryFits = this.#compactionCreatedRetryFit();
+								return retryFits;
 							},
 						});
 					}
 				}
 				if (!preparation) {
-					const noProgressDeadEnd = reason !== "idle" && !frameRescueCreatedHeadroom;
+					const noProgressDeadEnd = reason !== "idle" && !frameRescueCreatedHeadroom && !retryFits;
 					const implicatedFrames =
 						frameRescueResult && !frameRescueCreatedHeadroom
 							? (snapcompact.getPreservedArchive(frameRescueResult.preserveData)?.frames.length ?? 0)
@@ -7446,13 +7452,16 @@ export class SessionMaintenance {
 								preserveData: stripSnapcompactState(frameRescueResult.preserveData),
 							},
 							aborted: false,
-							willRetry: false,
+							willRetry: retryFits,
 							skipped: frameRescueResult === undefined,
 						},
 						options.detachPostCommit === true,
 					);
 					let continuationScheduled = false;
-					if (frameRescueCreatedHeadroom) {
+					if (retryFits) {
+						this.#host.scheduleAgentContinue({ source: "compaction-retry", delayMs: 100, generation });
+						continuationScheduled = true;
+					} else if (frameRescueCreatedHeadroom) {
 						continuationScheduled = this.#host.scheduleCompactionContinuation({
 							generation,
 							autoContinue: shouldAutoContinue,
