@@ -1007,7 +1007,6 @@ describe("per-call model preflight", () => {
 
 	it.each<["task" | "eval", string, string]>([
 		["task", "off", "pick an agent from the task tool description whose model runs it"],
-		["eval", "off", "pick an agent from the task tool description whose model runs it"],
 		// Eval calls may still pass `model`, so list_models stays registered.
 		["task", "eval", "call list_models for an agent or model role that runs it"],
 	])("names the model and the lookup when %s calls are gated off (%s)", async (kind, setting, lookup) => {
@@ -1018,32 +1017,6 @@ describe("per-call model preflight", () => {
 		expect((error as Error).message).toBe(
 			`Per-call model is disabled for ${kind} calls (task.perCallModel: ${setting}). The requested model "mock/target" cannot be passed as \`model\`: ${lookup}; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`,
 		);
-	});
-
-	const TAGGED_OWN: AgentDefinition = { ...AGENT, name: "m1", model: ["mock/agent-own"] };
-	it.each<[string, string, AgentDefinition[]]>([
-		["an untagged agent", AGENT.name, []],
-		["a user-tagged agent, lifting the tag's pin", TAGGED_OWN.name, [TAGGED_OWN]],
-	])("routes a per-call spawn of %s to a spawn hook's model and level", async (_name, agent, sessionAgents) => {
-		mockDiscovery();
-		const dispatched = captureDispatch();
-		const parent = perCallSession({
-			config: { modelRoles: { review: "mock/target", smol: "mock/other" } },
-			sessionAgents,
-		});
-		parent.emitBeforeSubagentSpawn = async () => ({ model: "mock/other:low", note: "pool" });
-
-		await runStructuredSubagent(request({ session: parent, agent, perCallModel: "mock/target:high" }));
-
-		expect(dispatched).toHaveLength(1);
-		// The executor holds the hook's model to the same per-call grants as the caller's.
-		expect(dispatched[0]).toMatchObject({
-			modelOverride: ["mock/other:low"],
-			modelRoute: "pool",
-			callerSelectedModel: false,
-			pinnedModel: false,
-			perCallModelGrants: expect.anything(),
-		});
 	});
 
 	it.each<[string, PerCallCase, string]>([

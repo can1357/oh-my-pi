@@ -6,8 +6,6 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { kNoAuth, type ModelRegistry } from "../config/model-registry";
 import {
-	findOpenRouterRouteVariant,
-	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ModelLookupRegistry,
@@ -24,10 +22,10 @@ import { configuredAgentModels, isUserTagPinned, listSpawnableAgents } from "../
 import {
 	getAgentModelGrants,
 	getPerCallModelAdvertisement,
-	isPerCallModelApproved,
 	offlinePerCallModelReason,
 	type PerCallModelGrants,
 	parentModelGrantPattern,
+	perCallModelDecision,
 	perCallModelUnavailableReason,
 	unapprovedPerCallModelReason,
 	unmatchedPerCallModelReason,
@@ -147,18 +145,11 @@ function perCallSelectorStatus(
 	if (!model) {
 		return { reason: unmatchedPerCallModelReason(selector, available, registry.getAll(), settings) };
 	}
-	const chat = registry.getAvailable("chat");
-	if (
-		modelKind(model) !== "chat" ||
-		(!chat.some(candidate => candidate.provider === model.provider && candidate.id === model.id) &&
-			!findOpenRouterRouteVariant(formatModelString(model), chat))
-	) {
-		return { reason: perCallModelUnavailableReason(model, settings) };
-	}
+	const target = formatModelStringWithRouting(model);
+	const decision = modelKind(model) === "chat" ? perCallModelDecision(model, target, grants, registry) : "unavailable";
+	if (decision === "unavailable") return { reason: perCallModelUnavailableReason(model, settings) };
 	// A selector is approved as the model it resolves to: a literal `mock/fast:low` id is not `mock/fast`.
-	if (!isPerCallModelApproved(model, grants, registry)) {
-		return { reason: unapprovedPerCallModelReason(formatModelStringWithRouting(model), settings) };
-	}
+	if (decision === "denied") return { reason: unapprovedPerCallModelReason(target, settings) };
 	if (allowedProvider !== undefined && model.provider !== allowedProvider) {
 		return { reason: offlinePerCallModelReason(allowedProvider) };
 	}

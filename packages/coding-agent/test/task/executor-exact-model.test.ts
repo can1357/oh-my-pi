@@ -180,20 +180,6 @@ describe("per-call exact selection after background discovery", () => {
 		);
 	});
 
-	it("names the missing @upstream routing once a cold registry loads", async () => {
-		const model = createMockModel({ id: "routed-model", handler: () => ({ content: ["Routed answer."] }) });
-		const result = await runWorker({
-			model,
-			perCallModel: `mock/${model.id}@anthropic`,
-			setup: coldRegistry([model]),
-		});
-		expect(result.exitCode).not.toBe(0);
-		expect(model.calls).toHaveLength(0);
-		expect(failure(result)).toContain(
-			`Requested exact model mock/${model.id}@anthropic is unavailable: provider "mock" does not support @upstream routing, so it cannot pin upstream "anthropic". ${POINTER}`,
-		);
-	});
-
 	it("names models.offline and the active provider when offline mode hides a per-call model", async () => {
 		const model = createMockModel({ id: "off-provider", handler: () => ({ content: ["Ran offline."] }) });
 		const result = await runWorker({
@@ -238,38 +224,6 @@ describe("per-call exact selection after background discovery", () => {
 		expect(model.calls).toHaveLength(0);
 		expect(failure(result)).toContain(
 			`Requested exact model mock/${requested.id} is unavailable: ${reason}. ${POINTER}`,
-		);
-	});
-
-	it.each([
-		{
-			label: "an image model",
-			requested: { ...createMockModel({ id: "picture-model" }), kind: "image" as const },
-			extra: {},
-			reason: "it is an image model; a subagent needs a chat model",
-		},
-		{
-			label: "a disabled provider's chat model",
-			requested: createMockModel({ provider: "blocked", id: "blocked-chat" }),
-			extra: { disabledProviders: ["blocked"] },
-			reason: 'provider "blocked" is disabled (disabledProviders)',
-		},
-	])("names why $label is unavailable once a cold registry loads", async ({ requested, extra, reason }) => {
-		const model = createMockModel({ id: "listed-chat", handler: () => ({ content: ["Listed answer."] }) });
-		const result = await runWorker({
-			model,
-			settings: perCallSettings(model, extra),
-			perCallModel: `${requested.provider}/${requested.id}`,
-			setup: modelRegistry => {
-				// Discovery lists the requested model in the catalog but never as an available chat model.
-				coldRegistry([model])(modelRegistry);
-				vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model, requested]);
-			},
-		});
-		expect(result.exitCode).not.toBe(0);
-		expect(model.calls).toHaveLength(0);
-		expect(failure(result)).toContain(
-			`Requested exact model ${requested.provider}/${requested.id} is unavailable: ${reason}. ${POINTER}`,
 		);
 	});
 

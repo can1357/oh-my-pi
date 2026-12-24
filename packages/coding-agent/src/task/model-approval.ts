@@ -424,7 +424,7 @@ export function unapprovedPerCallModelReason(target: string, settings: Settings)
  * Whether `model` is an available chat model the configuration grants, judged on its canonical
  * identity: `unavailable` when it is not an available chat model, else `approved` or `denied`.
  */
-function perCallModelDecision(
+export function perCallModelDecision(
 	model: Model<Api>,
 	target: string,
 	grants: PerCallModelGrants,
@@ -454,18 +454,6 @@ function perCallModelDecision(
 		cache.decisions.set(target, granted);
 	}
 	return granted ? "approved" : "denied";
-}
-
-/**
- * Whether {@link assertPerCallModelApproved} accepts `model`: an available chat model whose canonical
- * identity (not the selector that named it) the configuration grants. Never throws.
- */
-export function isPerCallModelApproved(
-	model: Model<Api>,
-	grants: PerCallModelGrants,
-	registry: ApprovalRegistry,
-): boolean {
-	return perCallModelDecision(model, formatModelStringWithRouting(model), grants, registry) === "approved";
 }
 
 /** Throw {@link PerCallModelError} unless `model` is an available chat model the configuration approves. */
