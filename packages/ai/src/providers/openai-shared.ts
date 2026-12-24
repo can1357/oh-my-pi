@@ -4072,15 +4072,11 @@ export function recordResponsesInputTransformations(
 	// The server repeats its removals on every replay; warn only about those the
 	// previous finished reply from this model did not already report.
 	const previous = history?.findLast(
-		message => message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error",
+		(message): message is AssistantMessage =>
+			message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error",
 	);
 	const reported = new Set<unknown>();
-	if (
-		previous?.role === "assistant" &&
-		previous.api === output.api &&
-		previous.provider === output.provider &&
-		previous.model === output.model
-	) {
+	if (previous?.api === output.api && previous.provider === output.provider && previous.model === output.model) {
 		for (const old of previous.inputTransformations ?? []) {
 			if (old.reason === "prefix_mismatch" && typeof old.id === "string" && old.id) reported.add(old.id);
 		}
