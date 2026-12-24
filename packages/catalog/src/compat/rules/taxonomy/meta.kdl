@@ -2,6 +2,10 @@ class "meta" {
 	bounded "muse-spark"
 	bounded "muse-wonder"
 	bounded "muse-ember"
+	// Local quant builds (EXL3 etc.) frequently drop the `muse-` prefix; the
+	// bare `glimmer` token still names the Muse Glimmer lineage.
+	bounded "muse-glimmer"
+	bounded "glimmer"
 	bounded "llama"
 	// SambaNova serves the bare `Meta-Llama-*` spelling with no namespace
 	// segment, which `bounded "llama"` never sees (prefix-anchored) and
@@ -13,8 +17,13 @@ class "meta" {
 	family "muse-spark" glob="*muse-spark*"
 	family "muse-wonder" glob="*muse-wonder*"
 	family "muse-ember" glob="*muse-ember*"
+	family "muse-glimmer" glob="*muse-glimmer*"
+	family "muse-glimmer" glob="glimmer-*"
 
 	revision prefix="muse-spark-"
 	revision prefix="muse-wonder-"
 	revision prefix="muse-ember-"
+	// No `muse-glimmer-` revision prefix: quant (`3.0bpw`) and size (`30b`)
+	// suffixes are not versions, and local builds carry no version at all, so
+	// Glimmer ids stay revision-less on purpose.
 }
