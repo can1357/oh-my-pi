@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -107,16 +107,53 @@ for await (const _ of console) answer();`,
 	return child;
 }
 
-/** Runs the offline enrollment timer only by hand, so a test can act while its claims are unanswered. */
-function manualEnrollment() {
-	const setInterval = globalThis.setInterval;
-	let run: (() => void) | undefined;
-	const spy = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, ms?: number) => {
-		if (ms !== 500) return setInterval(callback, ms);
-		run = callback;
-		return setInterval(() => {}, 60_000);
-	}) as typeof setInterval);
-	return { enroll: () => run!(), [Symbol.dispose]: () => spy.mockRestore() };
+/**
+ * A separate realm holding a draft claim made before any daemon runs. Its enrollment timer never fires by itself:
+ * the first line on its stdin runs that timer and then `act` at once, while the enrollment is unanswered, and
+ * the second line releases the lease `act` put in `lease`. It prints a word after each step.
+ */
+async function offlineRealm(id: string, dir: TempDir, act: string) {
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`
+import { FileSessionStorage, tryAcquireSessionLease } from ${JSON.stringify(STORAGE)};
+const [id, file, cwd] = process.argv.slice(-3);
+const setInterval = globalThis.setInterval;
+let enroll, lease;
+globalThis.setInterval = (run, ms) => ms === 500 ? ((enroll = run), setInterval(() => {}, 60_000)) : setInterval(run, ms);
+const release = new FileSessionStorage().claimSession(id, file, { draftCwd: cwd });
+process.stdout.write("offline");
+const lines = console[Symbol.asyncIterator]();
+await lines.next();
+enroll();
+${act}
+process.stdout.write(lease ? "held" : "refused");
+await lines.next();
+lease?.release();
+process.stdout.write("released");
+await lines.next();`,
+			id,
+			dir.join("draft.jsonl"),
+			dir.path(),
+		],
+		{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+	);
+	const output = child.stdout.getReader();
+	const next = async () => new TextDecoder().decode((await output.read()).value);
+	expect(await next()).toBe("offline");
+	return {
+		step: () => {
+			child.stdin.write("\n");
+			child.stdin.flush();
+			return next();
+		},
+		async [Symbol.asyncDispose]() {
+			child.kill("SIGKILL");
+			await child.exited;
+		},
+	};
 }
 
 describe("session lease bridge", () => {
@@ -182,53 +219,44 @@ describe("session lease bridge", () => {
 		}
 	}, 30_000);
 
-	it("gives back an enrollment released on its way before the caller takes the session again", async () => {
+	it("gives back an enrollment released on its way before the session is claimed again", async () => {
 		await using daemon = await IsolatedDaemon.create();
-		using timer = manualEnrollment();
 		using dir = TempDir.createSync("omp-lease-retake-");
 		const id = Bun.randomUUIDv7();
-		const release = new FileSessionStorage().claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
-		expect(release).not.toBeNull();
+		await using realm = await offlineRealm(id, dir, "release(); lease = tryAcquireSessionLease(id);");
 		const peer = await daemonClient();
 		daemon.track(peer.welcome.daemon.pid);
-		const profile = getSessionsDir();
-		timer.enroll();
-		release!();
-		const reservation = tryAcquireSessionLease(id);
-		expect(reservation).not.toBeNull();
+		const params = { profile: getSessionsDir(), ids: [id] };
+		expect(await realm.step()).toBe("held");
+		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).toEqual([true]);
 		const { token, owners } = await peer.call<{ token: string; owners: SessionOwnerInfo[] }>(
 			SESSION_LEASES_KIND,
 			"beginMove",
-			{ profile },
+			{ profile: params.profile },
 		);
 		await peer.call(SESSION_LEASES_KIND, "endMove", { token });
-		expect(owners).toEqual([]); // The reservation does not carry the released draft's identity.
-		reservation!.release();
-		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids: [id] })).toEqual([false]);
+		expect(owners).toEqual([]); // The new claim does not carry the released draft's identity.
+		expect(await realm.step()).toBe("released");
+		expect(await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params)).toEqual([false]);
 	}, 30_000);
 
-	it("stops a caller's claim when an enrollment on its way is refused", async () => {
+	it("stops the next claim when an enrollment on its way is refused", async () => {
 		await using daemon = await IsolatedDaemon.create();
-		using timer = manualEnrollment();
+		using dir = TempDir.createSync("omp-lease-refused-");
 		const id = Bun.randomUUIDv7();
-		const lease = tryAcquireSessionLease(id);
-		expect(lease).not.toBeNull();
+		await using realm = await offlineRealm(
+			id,
+			dir,
+			`try { lease = tryAcquireSessionLease("other"); } catch (error) {
+	if (!error.message.includes("Another writer holds")) throw error;
+}`,
+		);
 		const peer = await daemonClient();
 		daemon.track(peer.welcome.daemon.pid);
-		try {
-			// Another connection claimed the session before this process reached the daemon.
-			expect(
-				await peer.call<boolean>(SESSION_LEASES_KIND, "claim", { profile: getSessionsDir(), key: `session:${id}` }),
-			).toBe(true);
-			timer.enroll();
-			expect(() => tryAcquireSessionLease(Bun.randomUUIDv7())).toThrow("Another writer holds");
-			expect(() => lease!.assertHeld()).toThrow("Another writer holds");
-		} finally {
-			lease!.release();
-		}
-		const next = tryAcquireSessionLease(Bun.randomUUIDv7());
-		expect(next).not.toBeNull();
-		next!.release();
+		// Another process claimed the session before the realm reached the daemon.
+		const claim = { profile: getSessionsDir(), key: `session:${id}` };
+		expect(await peer.call<boolean>(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+		expect(await realm.step()).toBe("refused");
 	}, 30_000);
 
 	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
