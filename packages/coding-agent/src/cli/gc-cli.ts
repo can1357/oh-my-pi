@@ -68,7 +68,12 @@ import {
 	cfgGcWal,
 } from "./gc-settings";
 import { applyStrip, planStrip, type StripPlan } from "./gc-strip";
-import { applySubagentOutput, planSubagentOutput, type SubagentOutputPlan } from "./gc-subagent-output";
+import {
+	deleteExpiredLogs,
+	planSubagentOutput,
+	publishExpiredTranscript,
+	type SubagentOutputPlan,
+} from "./gc-subagent-output";
 import { createProgressTracker, type ProgressOutput, type ProgressTracker } from "./progress-reporter";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
@@ -2270,6 +2275,10 @@ async function isIdleFamily(files: readonly string[], idleBeforeMs: number): Pro
 	return true;
 }
 
+/**
+ * Publish all of one family's rewrites, then delete its expired logs. If a
+ * rewrite fails or is skipped, no log is deleted: the old text can name them.
+ */
 async function applySubagentOutputPlans(
 	plans: readonly SubagentOutputPlan[],
 	options: ResolvedGcOptions,
@@ -2282,12 +2291,21 @@ async function applySubagentOutputPlans(
 		result.recordBytes += plan.bytes;
 		result.wouldDeleteLogs += plan.logs.length;
 		for (const log of plan.logs) result.logBytes += Number(log.stat.size);
-		if (!options.apply) continue;
+	}
+	if (!options.apply) return;
+	let published = 0;
+	for (const plan of plans) {
 		try {
-			const applied = await applySubagentOutput(plan, storage);
-			if (!applied) continue;
-			result.expired += 1;
-			result.deletedLogs += applied.deletedLogs;
+			if (await publishExpiredTranscript(plan, storage)) published += 1;
+		} catch (error) {
+			result.errors.push(`${plan.file}: ${errorMessage(error)}`);
+		}
+	}
+	result.expired += published;
+	if (published < plans.length) return;
+	for (const plan of plans) {
+		try {
+			result.deletedLogs += deleteExpiredLogs(plan);
 		} catch (error) {
 			result.errors.push(`${plan.file}: ${errorMessage(error)}`);
 		}

@@ -14,9 +14,10 @@
  * - that record is in a Task transcript ({@link TranscriptScan.eligible}), not
  *   a `/tan` clone, which starts with a copy of the root's own records;
  * - the family has a single spill id space; and
- * - nothing that stays names it: no other transcript, no message or answer of
- *   its owner, and no other file in the tree (such as `<id>.md`). Only the
- *   text of logs claimed by an expirable result is not searched.
+ * - nothing that stays names it: no record as it reads after the expiry, no
+ *   tool call, no other file in the tree (such as `<id>.md`), no backup of the
+ *   root, and no log that itself stays. A reference that cannot be read, such
+ *   as a glob or a URL that does not decode, counts as naming every log.
  *
  * Any other log stays, and so does the result that claims it, so a later run
  * can still tell whose it is. The highest-numbered log always stays: a resumed
@@ -26,7 +27,7 @@ import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord, parseSpillUrl, spillIdOfFileName } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, parseSpillUrl, spillIdOfFileName } from "@oh-my-pi/pi-utils";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { sessionArtifactsPath } from "../session/session-db-purge";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
@@ -55,22 +56,52 @@ const OUTPUT_TOOLS: Record<string, true> = {
 	ast_grep: true,
 	web_search: true,
 };
-/** `details` fields that repeat or describe a result's text. */
-const OUTPUT_DETAIL_KEYS = ["meta", "truncation", "displayContent", "rawContent", "structuredContent"] as const;
+/** `details` fields that repeat or describe a result's text; a shell trace records the output it saw. */
+const OUTPUT_DETAIL_KEYS = [
+	"meta",
+	"trace",
+	"truncation",
+	"displayContent",
+	"rawContent",
+	"structuredContent",
+] as const;
 /** Spill file names before they moved to the `local://` root: `<N>.<tool>.log` in the session's folder. */
 const LEGACY_SPILL_RE = /^(\d+)\..+\.log$/;
-/**
- * Anything that could name a spill: its URL, its file name, or an `artifactId`.
- * Broader than `spillUrlIds` on purpose, since a false match only keeps a log.
- */
-const SPILL_REFERENCE_RE =
-	/(?:\blocal:?[\\/]+|\bartifact:\/\/|\bartifactId\W{1,8})(\d+)|\b(\d+)\.(?:[^\s"'\\/]+\.)?log\b/gi;
+/** Any `<N>.log` or legacy `<N>.<tool>.log` name, wherever it appears. */
+const LOG_NAME_RE = /(?<!\d)(\d+)(?=\.(?:[^\s"'\\/]{1,200}\.)?log\b)/gi;
+/** Ids that may lack `.log`: `local://<N>`, a legacy `artifact://<N>`, or an `artifactId` field. */
+const BARE_ID_RE = /(?:\blocal:?[\\/]+|\bartifact(?::\/\/|Id\W{1,8}))(\d+)/gi;
+/** The rest of a `local://` URL (`local:/` once a path function collapsed it), or of a path below a `local` folder. */
+const LOCAL_NAME_RE = /(?:\b(local):[\\/]*|(?<!\/usr)[\\/]local[\\/]+)([^\s"'`<>\\]*)/gi;
+/** A `local://` prefix joined to a computed name: `"local://" + name`. */
+const JOINED_URL_RE = /\blocal:\/+[^\s"'`]*\\?["'`]\s*\+/i;
+/** A command that enters the spill root, after which a bare glob can name any log. */
+const ENTERS_LOCAL_RE = /(?:[\\/]local[\\/]?|\blocal:\/+)\\?["']?\s*(?:&&|;|\\n)/i;
+const LOG_PATTERN_RE = /(?:[*?\]}]|\$\w+)\.log\b/i;
+
+/** First bytes of gzip, zstd, xz, bzip2, 7z and zip data. */
+const COMPRESSED_RE = /^(?:\x1f\x8b|\x28\xb5\x2f\xfd|\xfd7zXZ|BZh|7z\xbc\xaf|PK\x03\x04)/;
+const JOURNAL_RE = /\.jsonl(?:\.gz|\..*\.bak)?$/;
 
 type JsonRecord = Record<string, unknown>;
 
 interface SpillLog {
 	file: string;
 	stat: BigIntStats;
+}
+
+/** Spill ids that something names. */
+interface SpillReferences {
+	ids: Set<number>;
+	/** Something names a log this pass cannot identify, so it could be any. */
+	any: boolean;
+}
+
+/** A successful tool result whose text is only output. */
+interface ExpirableResult {
+	message: JsonRecord;
+	content: readonly unknown[];
+	details?: JsonRecord;
 }
 
 /** A tool result that can expire. */
@@ -80,20 +111,17 @@ interface ExpiryCandidate {
 	bytes: number;
 	/** Spill ids its metadata says the call allocated. */
 	claims: ReadonlySet<number>;
-	/** Every spill id the record names, claims included. */
-	references: ReadonlySet<number>;
+	/** What the record names while it is kept. */
+	references: SpillReferences;
 }
 
 interface TranscriptScan {
 	file: string;
 	stat: BigIntStats;
-	/** The transcript is a finished Task subagent's, and this file is its only link. */
-	eligible: boolean;
+	/** The file has a session header, so this build reads its format and its lease can be probed. */
+	readable: boolean;
+	/** Empty unless the transcript is a finished Task subagent's and this file is its only link. */
 	candidates: Set<ExpiryCandidate>;
-	/** Spill ids named by the records that stay. */
-	references: Set<number>;
-	/** {@link references} without the arguments of the transcript's own tool calls. */
-	ownReferences: Set<number>;
 }
 
 /** What expiring one subagent transcript removes, planned against its files as they were at each `stat`. */
@@ -110,8 +138,60 @@ export interface SubagentOutputPlan {
 	expiredAt: number;
 }
 
-function addReferences(target: Set<number>, text: string): void {
-	for (const match of text.matchAll(SPILL_REFERENCE_RE)) target.add(Number(match[1] ?? match[2]));
+function newReferences(): SpillReferences {
+	return { ids: new Set(), any: false };
+}
+
+/**
+ * Add every spill `text` could name, as `local://` resolves it: percent-escapes
+ * are decoded once. Matches too much on purpose, since that only keeps a log.
+ */
+function addReferences(target: SpillReferences, text: string): void {
+	for (const match of text.matchAll(LOG_NAME_RE)) target.ids.add(Number(match[1]));
+	for (const match of text.matchAll(BARE_ID_RE)) target.ids.add(Number(match[1]));
+	for (const [, scheme, rest = ""] of text.matchAll(LOCAL_NAME_RE)) {
+		let name = rest;
+		if (scheme && rest.includes("%")) {
+			try {
+				name = decodeURIComponent(rest);
+			} catch {
+				target.any = true;
+				return;
+			}
+			for (const match of name.matchAll(LOG_NAME_RE)) target.ids.add(Number(match[1]));
+		}
+		// A glob, brace list or variable names any log, unless it ends in another extension.
+		if (/^\d+\.log\b/i.test(name) || !/[*?[{$]/.test(name) || (!scheme && name.includes("/"))) continue;
+		if (!/\.(?!log\b)[a-z]\w*\W*$/i.test(name)) target.any = true;
+	}
+	if (JOINED_URL_RE.test(text) || (ENTERS_LOCAL_RE.test(text) && LOG_PATTERN_RE.test(text))) target.any = true;
+	// The loader restores these records from the blob store; what they name is not in this line.
+	if (text.includes('"cursorHistory"') && text.includes("blob:sha256:")) target.any = true;
+}
+
+function mergeReferences(target: SpillReferences, source: SpillReferences): void {
+	for (const id of source.ids) target.ids.add(id);
+	target.any ||= source.any;
+}
+
+/**
+ * Whether a journal line is JSON text, even if cut short. Any other content was
+ * written in a format this build does not read, so what it names is unknown.
+ */
+function isJournalLine(text: string): boolean {
+	const line = text.trimStart();
+	return line === "" || line.startsWith("{");
+}
+
+async function addFileReferences(target: SpillReferences, file: string): Promise<void> {
+	const isJournal = JOURNAL_RE.test(file);
+	let first = true;
+	for await (const { bytes, text } of transcriptLines(file)) {
+		if (first && COMPRESSED_RE.test(Buffer.from(bytes.subarray(0, 8)).toString("latin1"))) target.any = true;
+		first = false;
+		if (isJournal && !isJournalLine(text)) target.any = true;
+		addReferences(target, text);
+	}
 }
 
 /** Spill ids the tool layer recorded when the call behind `details` allocated them. */
@@ -128,9 +208,11 @@ function claimedSpills(details: unknown, claims = new Set<number>()): Set<number
 		claim(meta.minimized);
 		if (isRecord(meta.limits)) claim(meta.limits.columnTruncated);
 	}
-	if (isRecord(spotlight) && isRecord(spotlight.original) && typeof spotlight.original.url === "string") {
-		const id = parseSpillUrl(spotlight.original.url);
-		if (id !== undefined) claims.add(id);
+	if (isRecord(spotlight) && isRecord(spotlight.original)) {
+		for (const url of [spotlight.original.url, spotlight.original.shapedUrl]) {
+			const id = typeof url === "string" ? parseSpillUrl(url) : undefined;
+			if (id !== undefined) claims.add(id);
+		}
 	}
 	if (Array.isArray(details.toolCommands)) {
 		for (const command of details.toolCommands) {
@@ -149,30 +231,46 @@ function failedOrUnfinished(details: JsonRecord): boolean {
 		details.outputIncomplete === true ||
 		(typeof details.error === "string" && details.error !== "") ||
 		(typeof details.exitCode === "number" && details.exitCode !== 0) ||
+		// A fetch that got no page, and a search its deadline or its judge cut short.
+		details.method === "failed" ||
+		details.method === "blocked" ||
+		(details.coverage !== undefined && details.coverage !== "complete") ||
+		// A service outlives the call that started it; its result is a start or readiness report.
+		details.service !== undefined ||
+		(isRecord(details.meta) && details.meta.artifactError !== undefined) ||
 		(isRecord(details.async) && details.async.state !== "completed") ||
 		(Array.isArray(details.backgroundJobs) && details.backgroundJobs.length > 0) ||
 		(Array.isArray(details.cells) &&
 			details.cells.some(cell => !isRecord(cell) || cell.status !== "complete" || (cell.exitCode ?? 0) !== 0)) ||
 		(Array.isArray(details.toolCommands) &&
-			details.toolCommands.some(command => !isRecord(command) || command.exitCode !== 0))
+			details.toolCommands.some(
+				command =>
+					!isRecord(command) ||
+					command.exitCode !== 0 ||
+					(isRecord(command.inner) && failedOrUnfinished(command.inner)),
+			))
 	);
 }
 
-function isExpirable(message: JsonRecord): boolean {
-	const { toolName, details } = message;
-	if (message.role !== "toolResult" || message.isError !== false || typeof toolName !== "string") return false;
+function expirableResult(message: JsonRecord): ExpirableResult | undefined {
+	const { toolName, content, details } = message;
+	if (message.role !== "toolResult" || message.isError !== false || typeof toolName !== "string") return undefined;
 	// Already pruned to a notice (by compaction or an earlier run), or needed verbatim by its provider.
-	if (message.prunedAt !== undefined || message.providerMetadata !== undefined) return false;
-	if (!Array.isArray(message.content) || !message.content.some(block => isRecord(block) && block.type === "text")) {
-		return false;
-	}
-	const isMcp = isRecord(details) && typeof details.serverName === "string" && typeof details.mcpToolName === "string";
-	if (!isMcp && OUTPUT_TOOLS[normalizeToolName(toolName)] !== true) return false;
-	return details === undefined || (isRecord(details) && !failedOrUnfinished(details));
+	if (message.prunedAt !== undefined || message.providerMetadata !== undefined) return undefined;
+	if (!Array.isArray(content) || !content.some(block => isRecord(block) && block.type === "text")) return undefined;
+	if (details !== undefined && (!isRecord(details) || failedOrUnfinished(details))) return undefined;
+	const isMcp = typeof details?.serverName === "string" && typeof details.mcpToolName === "string";
+	if (!isMcp && OUTPUT_TOOLS[normalizeToolName(toolName)] !== true) return undefined;
+	return { message, content, details };
 }
 
 function expireDetails(details: JsonRecord): void {
 	for (const key of OUTPUT_DETAIL_KEYS) delete details[key];
+	if (isRecord(details.spotlight)) {
+		// The original's text went with its log, and the line map means nothing without it.
+		delete details.spotlight.original;
+		delete details.spotlight.request;
+	}
 	if (Array.isArray(details.cells)) {
 		for (const cell of details.cells) {
 			if (!isRecord(cell)) continue;
@@ -192,14 +290,17 @@ function expireDetails(details: JsonRecord): void {
  * Images stay. `prunedAt` tells providers that bind signed thinking to the
  * history before it that this history was rewritten.
  */
-function expireMessage(message: JsonRecord, expiredAt: number): void {
-	const content = message.content as unknown[];
+function expireResult({ message, content, details }: ExpirableResult, expiredAt: number): void {
 	message.content = [
 		{ type: "text", text: EXPIRED_OUTPUT_MARKER },
 		...content.filter(block => !isRecord(block) || block.type !== "text"),
 	];
 	message.prunedAt = expiredAt;
-	if (isRecord(message.details)) expireDetails(message.details);
+	if (!details) return;
+	expireDetails(details);
+	// An eval card shows its cells' output instead of the content.
+	const lastCell: unknown = Array.isArray(details.cells) ? details.cells.at(-1) : undefined;
+	if (isRecord(lastCell)) lastCell.output = EXPIRED_OUTPUT_MARKER;
 }
 
 /** Whether a run whose last message is `message` ended by itself: a plain final answer or a terminal `yield`. */
@@ -216,26 +317,18 @@ function endsRun(message: JsonRecord): boolean {
 	return item !== undefined && endsRunOnYield(item, false);
 }
 
-/** An assistant message without its thinking and its tool calls, except `yield`, which carries the answer. */
-function answerText(message: JsonRecord): string {
-	if (!Array.isArray(message.content)) return JSON.stringify(message.content) ?? "";
-	return JSON.stringify(
-		message.content.filter(
-			block => !isRecord(block) || (block.type === "toolCall" ? block.name === "yield" : !("thinking" in block)),
-		),
-	);
-}
-
-async function scanTranscript(file: string, killed: boolean, expiredAt: number): Promise<TranscriptScan> {
+/**
+ * Find the results of `file` that can expire, adding to `retained` what every
+ * record names as it reads after the expiry.
+ */
+async function scanTranscript(
+	file: string,
+	killed: boolean,
+	expiredAt: number,
+	retained: SpillReferences,
+): Promise<TranscriptScan> {
 	const stat = await fs.lstat(file, { bigint: true });
-	const scan: TranscriptScan = {
-		file,
-		stat,
-		eligible: false,
-		candidates: new Set(),
-		references: new Set(),
-		ownReferences: new Set(),
-	};
+	const scan: TranscriptScan = { file, stat, readable: false, candidates: new Set() };
 	/** Parent of each entry, and for a turn entry whether the run ended there. */
 	const entries = new Map<string, { parent: unknown; ended?: boolean }>();
 	let leaf: unknown;
@@ -247,11 +340,12 @@ async function scanTranscript(file: string, killed: boolean, expiredAt: number):
 		index += 1;
 		const record = parseRecord(text);
 		if (!isRecord(record)) {
-			addReferences(scan.references, text);
-			addReferences(scan.ownReferences, text);
+			if (!isJournalLine(text)) retained.any = true;
+			addReferences(retained, text);
 			continue;
 		}
 		if (record.type === "session") {
+			scan.readable = true;
 			// Headers older than `forkTrigger` have none; the entry order below still tells a clone apart.
 			isTask = record.forkTrigger === undefined || record.forkTrigger === "task";
 		} else if (record.type === "session_init") {
@@ -273,38 +367,33 @@ async function scanTranscript(file: string, killed: boolean, expiredAt: number):
 			});
 			leaf = record.activeLeafId !== undefined ? record.activeLeafId : record.id;
 		}
-		if (message && isExpirable(message)) {
-			const claims = claimedSpills(message.details);
-			const references = new Set(claims);
+		const result = message && expirableResult(message);
+		if (result) {
+			const claims = claimedSpills(result.details);
+			const references = newReferences();
+			for (const id of claims) references.ids.add(id);
 			addReferences(references, text);
-			expireMessage(message, expiredAt);
-			const saved = bytes.length - Buffer.byteLength(JSON.stringify(record));
+			expireResult(result, expiredAt);
+			const rewritten = JSON.stringify(record);
+			const saved = bytes.length - Buffer.byteLength(rewritten);
 			if (saved > 0) {
 				scan.candidates.add({ index, bytes: saved, claims, references });
+				addReferences(retained, rewritten);
 				continue;
 			}
 		}
-		addReferences(scan.references, text);
-		addReferences(scan.ownReferences, message?.role === "assistant" ? answerText(message) : text);
+		addReferences(retained, text);
 	}
 	// The last turn entry on the active branch says whether the subagent finished.
 	let tail = typeof leaf === "string" ? entries.get(leaf) : undefined;
 	for (let steps = entries.size; tail && tail.ended === undefined && steps > 0; steps--) {
 		tail = typeof tail.parent === "string" ? entries.get(tail.parent) : undefined;
 	}
-	scan.eligible = isTask && !killed && tail?.ended === true && stat.isFile() && stat.nlink === 1n;
-	if (!scan.eligible) {
-		for (const candidate of scan.candidates) keepCandidate(scan, candidate);
+	if (!isTask || killed || tail?.ended !== true || !stat.isFile() || stat.nlink !== 1n) {
+		for (const { references } of scan.candidates) mergeReferences(retained, references);
+		scan.candidates.clear();
 	}
 	return scan;
-}
-
-function keepCandidate(scan: TranscriptScan, candidate: ExpiryCandidate): void {
-	scan.candidates.delete(candidate);
-	for (const id of candidate.references) {
-		scan.references.add(id);
-		scan.ownReferences.add(id);
-	}
 }
 
 /**
@@ -348,6 +437,53 @@ async function collectSpillLogs(
 	return logs;
 }
 
+async function hasSessionHeader(file: string): Promise<boolean> {
+	for await (const { text } of transcriptLines(file)) {
+		const record = parseRecord(text);
+		if (!isRecord(record)) return false;
+		if (record.type === "session") return true;
+	}
+	return false;
+}
+
+/**
+ * Files outside the family's listing that can lead to its logs: rewrite backups
+ * beside the root, and targets of links in its tree. A link to a log adds the
+ * log to `retained`.
+ */
+async function collectLinkedFiles(
+	rootTranscript: string,
+	artifactsDir: string,
+	logs: ReadonlyMap<number, SpillLog | undefined>,
+	retained: SpillReferences,
+): Promise<string[]> {
+	const backupPrefix = `${path.basename(artifactsDir)}.jsonl.`;
+	const dir = path.dirname(rootTranscript);
+	const found = (await fs.readdir(dir))
+		.filter(name => name.startsWith(backupPrefix) && name.endsWith(".bak"))
+		.map(name => path.join(dir, name));
+	const realRoot = await fs.realpath(artifactsDir);
+	const idByPath = new Map<string, number>();
+	for (const [id, log] of logs) {
+		if (log) idByPath.set(path.join(realRoot, path.relative(artifactsDir, log.file)), id);
+	}
+	for (const entry of await fs.readdir(artifactsDir, { recursive: true, withFileTypes: true })) {
+		if (!entry.isSymbolicLink()) continue;
+		let target: string;
+		try {
+			target = await fs.realpath(path.join(entry.parentPath, entry.name));
+			if (!(await fs.stat(target)).isFile()) continue;
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		const id = idByPath.get(target);
+		if (id !== undefined) retained.ids.add(id);
+		else if (!target.startsWith(realRoot + path.sep)) found.push(target);
+	}
+	return found;
+}
+
 /**
  * Plan expiring the output of every finished subagent in the family of
  * `rootTranscript`. `files` are all of the family's files, the root transcript
@@ -361,13 +497,16 @@ export async function planSubagentOutput(
 	const artifactsDir = sessionArtifactsPath(rootTranscript);
 	// Through a link, the tree could be another session's, whose root this family does not include.
 	if (files.length === 1 || !(await fs.lstat(artifactsDir)).isDirectory()) return [];
+	if (!(await hasSessionHeader(rootTranscript))) return [];
 	const present = new Set(files);
 	const expiredAt = Date.now();
+	/** What the family names once every candidate has expired and its logs are gone. */
+	const retained = newReferences();
 	const scans: TranscriptScan[] = [];
 	for (const { file, aborted } of await listSubSessionFiles(rootTranscript, { includeCompressed: true })) {
-		if (present.delete(file)) scans.push(await scanTranscript(file, aborted, expiredAt));
+		if (present.delete(file)) scans.push(await scanTranscript(file, aborted, expiredAt, retained));
 	}
-	if (scans.every(scan => scan.candidates.size === 0)) return [];
+	if (scans.some(scan => !scan.readable) || scans.every(scan => scan.candidates.size === 0)) return [];
 	present.delete(rootTranscript);
 	const logs = await collectSpillLogs(artifactsDir, [...present]);
 
@@ -377,30 +516,29 @@ export async function planSubagentOutput(
 			for (const id of claims) claimCounts.set(id, (claimCounts.get(id) ?? 0) + 1);
 		}
 	}
-	/** Spill ids named outside the subagent transcripts: the root, advisors, answers, notes. */
-	const outside = new Set<number>();
 	if ([...claimCounts.keys()].some(id => logs.get(id))) {
+		// Searched below if they turn out to stay.
 		for (const id of claimCounts.keys()) {
 			const log = logs.get(id);
 			if (log) present.delete(log.file);
 		}
-		for (const file of [rootTranscript, ...present]) {
-			for await (const { text } of transcriptLines(file)) addReferences(outside, text);
-		}
+		const linked = await collectLinkedFiles(rootTranscript, artifactsDir, logs, retained);
+		for (const file of new Set([rootTranscript, ...present, ...linked])) await addFileReferences(retained, file);
 	}
-	const mustStay = (id: number, owner: TranscriptScan): boolean =>
-		logs.has(id) &&
-		(logs.get(id) === undefined ||
-			claimCounts.get(id) !== 1 ||
-			outside.has(id) ||
-			scans.some(scan => (scan === owner ? scan.ownReferences : scan.references).has(id)));
-	// Keeping a result keeps what it names, which can hold back another result's log.
+	const mustStay = (id: number): boolean =>
+		logs.has(id) && (logs.get(id) === undefined || claimCounts.get(id) !== 1 || retained.any || retained.ids.has(id));
+	// Keeping a result keeps what it names, and what its logs name in turn.
 	for (let settled = false; !settled;) {
 		settled = true;
 		for (const scan of scans) {
 			for (const candidate of scan.candidates) {
-				if (![...candidate.claims].some(id => mustStay(id, scan))) continue;
-				keepCandidate(scan, candidate);
+				if (![...candidate.claims].some(mustStay)) continue;
+				scan.candidates.delete(candidate);
+				mergeReferences(retained, candidate.references);
+				for (const id of candidate.claims) {
+					const log = logs.get(id);
+					if (log) await addFileReferences(retained, log.file);
+				}
 				settled = false;
 			}
 		}
@@ -409,9 +547,10 @@ export async function planSubagentOutput(
 	const plans: SubagentOutputPlan[] = [];
 	for (const { file, stat, candidates } of scans) {
 		if (candidates.size === 0) continue;
-		const plan = { file, stat, expire: new Set<number>(), bytes: 0, logs: [] as SpillLog[], expiredAt };
+		const expire = new Set<number>();
+		const plan: SubagentOutputPlan = { file, stat, expire, bytes: 0, logs: [], expiredAt };
 		for (const candidate of candidates) {
-			plan.expire.add(candidate.index);
+			expire.add(candidate.index);
 			plan.bytes += candidate.bytes;
 			for (const id of candidate.claims) {
 				const log = logs.get(id);
@@ -424,31 +563,35 @@ export async function planSubagentOutput(
 }
 
 /**
- * Publish the planned transcript ({@link rewriteTranscript}), then delete the
- * logs its expired results owned. Undefined, changing nothing, when the
- * transcript changed since it was planned; a log that changed since stays.
+ * Publish the planned transcript ({@link rewriteTranscript}). False, changing
+ * nothing, when it changed since it was planned.
  */
-export async function applySubagentOutput(
-	plan: SubagentOutputPlan,
-	storage: FileSessionStorage,
-): Promise<{ deletedLogs: number } | undefined> {
-	const published = await rewriteTranscript(
+export function publishExpiredTranscript(plan: SubagentOutputPlan, storage: FileSessionStorage): Promise<boolean> {
+	return rewriteTranscript(
 		plan,
 		(text, index) => {
 			if (!plan.expire.has(index)) return undefined;
 			const record = parseRecord(text);
-			if (!isRecord(record) || !isRecord(record.message)) return undefined;
-			expireMessage(record.message, plan.expiredAt);
+			const result = isRecord(record) && isRecord(record.message) ? expirableResult(record.message) : undefined;
+			if (!result) return undefined;
+			expireResult(result, plan.expiredAt);
 			return JSON.stringify(record);
 		},
 		storage,
 	);
-	if (!published) return undefined;
-	let deletedLogs = 0;
+}
+
+/**
+ * Delete the logs the planned results owned; returns how many. Any transcript
+ * of the family can name them until its own rewrite is published, so call this
+ * only after every plan of the family was. A log that changed since stays.
+ */
+export function deleteExpiredLogs(plan: SubagentOutputPlan): number {
+	let deleted = 0;
 	for (const log of plan.logs) {
 		if (!unchangedSincePlan(log)) continue;
 		fsSync.unlinkSync(log.file);
-		deletedLogs += 1;
+		deleted += 1;
 	}
-	return { deletedLogs };
+	return deleted;
 }

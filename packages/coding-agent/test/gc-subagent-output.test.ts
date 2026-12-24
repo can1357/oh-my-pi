@@ -5,13 +5,22 @@ import * as path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { type GcCommandFlags, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import {
-	applySubagentOutput,
+	deleteExpiredLogs,
 	EXPIRED_OUTPUT_MARKER,
 	planSubagentOutput,
+	publishExpiredTranscript,
 } from "@oh-my-pi/pi-coding-agent/cli/gc-subagent-output";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, spillUrl } from "@oh-my-pi/pi-utils";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { evalPresenter } from "../src/ui/tools/eval";
+import { ToolCall } from "../src/ui/transcript/tool-block";
+import { plainToolRows } from "./ui/tools/screens";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 const TS = "2026-01-01T00:00:00.000Z";
@@ -72,6 +81,11 @@ const yielded = (data: string): Entry =>
 		details: { data, status: "success" },
 	});
 
+const named = (id: string, name: string, args: Entry): Entry => ({
+	...call(id, name),
+	content: [{ type: "toolCall", id, name, arguments: args }],
+});
+
 const INIT = { type: "session_init", systemPrompt: ["sys"], task: "do it", tools: ["bash"] };
 
 /** A transcript: header, `before` entries, then `messages`, chained by parent id. */
@@ -112,13 +126,14 @@ async function snapshot(): Promise<Record<string, string>> {
 }
 
 const has = (name: string) => Bun.file(path.join(family(), name)).exists();
-function messagesOf(text: string): any[] {
-	return text
-		.trim()
-		.split("\n")
-		.map(line => JSON.parse(line))
-		.flatMap(record => (record.type === "message" ? [record.message] : []));
+function messagesOf(text: string): AgentMessage[] {
+	return parseSessionContent(text).entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
+function toolResultOf(messages: readonly AgentMessage[], id: string): ToolResultMessage {
+	for (const message of messages) if (message.role === "toolResult" && message.toolCallId === id) return message;
+	throw new Error(`No tool result ${id}`);
+}
+const expiredText = [{ type: "text", text: EXPIRED_OUTPUT_MARKER }];
 const readMessages = async (name: string) => messagesOf(await Bun.file(path.join(family(), name)).text());
 
 describe("omp gc subagent output", () => {
@@ -204,12 +219,12 @@ describe("omp gc subagent output", () => {
 		]);
 		expect(await Bun.file(path.join(family(), "Sub.md")).text()).toBe("done");
 		const after = await readMessages("Sub.jsonl");
-		const expired = after.findIndex(message => message.toolCallId === "ok");
+		const expired = after.indexOf(toolResultOf(after, "ok"));
 		expect(after[expired]).toMatchObject({
 			role: "toolResult",
 			toolCallId: "ok",
 			isError: false,
-			content: [{ type: "text", text: EXPIRED_OUTPUT_MARKER }],
+			content: expiredText,
 		});
 		expect(after.toSpliced(expired, 1)).toEqual(original.toSpliced(expired, 1));
 		const stat = await fs.stat(path.join(family(), "Sub.jsonl"));
@@ -267,12 +282,61 @@ describe("omp gc subagent output", () => {
 		["a second claim", { "B.jsonl": finished(call("b"), result("b", 1)) }],
 		["its own message", { "Sub.jsonl": finished(call("a"), result("a", 1), say(`see ${spillUrl(1)}`)) }],
 		["an unlisted transcript", { "__advisor.jsonl": transcript([user(spillUrl(1)), say("ok")]) }],
+		[
+			"its own later call",
+			{
+				"Sub.jsonl": finished(
+					call("a"),
+					result("a", 1),
+					named("b", "read", { path: spillUrl(1) }),
+					result("b", undefined, { toolName: "read", isError: true }),
+				),
+			},
+		],
+		["an encoded URL", { "": transcript([user("see local://%31.log"), say("ok")]) }],
+		["an encoded URL with a dot segment", { "": transcript([user("see local://%2e/1%2Elog:raw"), say("ok")]) }],
+		["a URL that does not parse", { "": transcript([user("see local://%zz.log"), say("ok")]) }],
+		[
+			"a URL built from parts",
+			{ "B.jsonl": finished(named("b", "eval", { code: 'read("local://" + n + ".log")' })) },
+		],
+		[
+			"a glob inside the folder",
+			{ "B.jsonl": finished(named("b", "bash", { command: "cd /x/local && cat *.log" })) },
+		],
+		["a URL glob", { "": transcript([user("see local://*.log"), say("ok")]) }],
+		["a path glob in a call", { "B.jsonl": finished(named("b", "bash", { command: "cat /x/local/{1,2}.log" })) }],
+		[
+			"a loop variable in a call",
+			{ "B.jsonl": finished(named("b", "bash", { command: "for i in 1; do cat local://$i.log; done" })) },
+		],
+		["a line of its own", { "": transcript([user("files:\n1.log"), say("ok")]) }],
+		["a list after another log", { "": transcript([user("see 7.log,1.log"), say("ok")]) }],
+		["a backup of the root", { "../root.jsonl.123.bak": spillUrl(1) }],
+		[
+			"a history kept in blobs",
+			{
+				"": transcript([
+					user("x"),
+					{ ...say("ok"), providerPayload: { type: "cursorHistory", records: [`blob:sha256:${"a".repeat(64)}`] } },
+				]),
+			},
+		],
+		["an unclaimed log", { "local/5.log": `see ${spillUrl(1)}` }],
+		["a URL without its extension", { "": transcript([user("see local://1"), say("ok")]) }],
+		[
+			"a subagent transcript this build cannot read",
+			{ "B.jsonl": Bun.zstdCompressSync(finished(call("b"), result("b"), say(`see ${spillUrl(1)}`))) },
+		],
+		["a root backup this build cannot read", { "../root.jsonl.123.bak": "KLUv/QRYsealed" }],
+		["a damaged line", { "B.jsonl": `${finished(say("ok"))}KLUv/QRYsealed\n` }],
+		["a compressed note", { "local/notes": gzipSync(spillUrl(1)) }],
 		["a second spill folder", { "Old/local/7.log": "other" }],
 	])("keeps a log, and the result that claims it, when named by %s", async (_name, files) => {
 		await writeFamily({
 			"Sub.jsonl": finished(call("a"), result("a", 1)),
 			"local/1.log": "full",
-			...(files as Record<string, string>),
+			...files,
 		});
 		const before = await snapshot();
 		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 0, deletedLogs: 0, errors: [] });
@@ -289,6 +353,139 @@ describe("omp gc subagent output", () => {
 		const before = await snapshot();
 		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0 });
 		expect(await snapshot()).toEqual(before);
+	});
+
+	test.each(["", "B.jsonl"])("expires nothing in a family whose transcript %p it cannot read", async name => {
+		await writeFamily({
+			"Sub.jsonl": finished(call("a"), result("a")),
+			[name]: Bun.zstdCompressSync(finished(call("b"), result("b"))),
+		});
+		const before = await snapshot();
+		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0, errors: [] });
+		expect(await snapshot()).toEqual(before);
+	});
+
+	test("a glob that cannot reach the spill folder keeps nothing", async () => {
+		await writeFamily({
+			"": transcript([user("ls /usr/local/* and local://*.md"), say("ok")]),
+			"Sub.jsonl": finished(call("a"), result("a", 1)),
+			"local/1.log": "full",
+		});
+		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 1, deletedLogs: 1 });
+	});
+
+	test("keeps a log named only by the contents of a log that stays, through any number of logs", async () => {
+		await writeFamily({
+			"": transcript([user(`see ${spillUrl(1)}`), say("ok")]),
+			"Sub.jsonl": finished(...[1, 2, 3, 4].flatMap(id => [call(`c${id}`), result(`c${id}`, id)])),
+			"local/1.log": `next ${spillUrl(2)}`,
+			"local/2.log": `next ${spillUrl(3)}`,
+			"local/3.log": "end",
+			"local/4.log": `points at ${spillUrl(1)}`,
+		});
+		expect((await expireGc()).subagentOutput).toMatchObject({ records: 1, deletedLogs: 1 });
+		expect(await Promise.all([1, 2, 3, 4].map(id => has(`local/${id}.log`)))).toEqual([true, true, true, false]);
+	});
+
+	test("keeps a log that a link in the family reaches", async () => {
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a", 1)), "local/1.log": "full" });
+		await fs.symlink("1.log", path.join(family(), "local", "notes"));
+		expect((await expireGc()).subagentOutput).toMatchObject({ expired: 0, deletedLogs: 0, errors: [] });
+		expect(await has("local/notes")).toBe(true);
+	});
+
+	test("an expired Spotlight result drops its originals, and what it still names stays", async () => {
+		const spotlight = (id: number, shaped: number, extra: Entry = {}) => ({
+			details: {
+				spotlight: {
+					tool: "bash",
+					savedTokens: 5,
+					original: { url: spillUrl(id), shapedUrl: spillUrl(shaped) },
+					request: {},
+				},
+				...extra,
+			},
+		});
+		await writeFamily({
+			"Sub.jsonl": finished(
+				call("a"),
+				result("a", undefined, spotlight(1, 2)),
+				call("b"),
+				result("b", undefined, spotlight(3, 4, { statusEvents: [{ op: "read", path: spillUrl(3) }] })),
+			),
+			...Object.fromEntries([1, 2, 3, 4].map(id => [`local/${id}.log`, "text"])),
+		});
+		expect((await expireGc()).subagentOutput).toMatchObject({ records: 1, deletedLogs: 2, errors: [] });
+		expect(await Promise.all([1, 2, 3, 4].map(id => has(`local/${id}.log`)))).toEqual([false, false, true, true]);
+		const messages = await readMessages("Sub.jsonl");
+		expect(toolResultOf(messages, "a").details).toEqual({ spotlight: { tool: "bash", savedTokens: 5 } });
+		expect(toolResultOf(messages, "b").content).toMatchObject([{ text: BIG }]);
+	});
+
+	test.each([
+		["a service start", { service: { name: "web", state: "running", ready: true, timedOut: false } }],
+		[
+			"a service that was not ready in time",
+			{ service: { name: "web", state: "running", ready: true, timedOut: true } },
+		],
+		[
+			"a tool command that timed out",
+			{ toolCommands: [{ tool: "bash", mode: "execute", exitCode: 0, inner: { timedOut: true } }] },
+		],
+		["a fetch that failed", { kind: "url", method: "failed" }],
+		["an incomplete search", { coverage: "partial" }],
+	])("keeps the text of %s", async (_name, details) => {
+		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a", undefined, { details })) });
+		expect((await expireGc()).subagentOutput).toMatchObject({ wouldExpire: 0 });
+		expect(toolResultOf(await readMessages("Sub.jsonl"), "a").content).toMatchObject([{ text: BIG }]);
+	});
+
+	test("a reopened eval card says once that its output expired", async () => {
+		const cells = ["one", "two"].map((code, index) => ({
+			index,
+			code,
+			language: "js",
+			output: BIG,
+			status: "complete",
+		}));
+		await writeFamily({
+			"Sub.jsonl": finished(call("a", "eval"), result("a", undefined, { toolName: "eval", details: { cells } })),
+		});
+		await expireGc();
+		const manager = await SessionManager.open(path.join(family(), "Sub.jsonl"), undefined, undefined, {
+			suppressBreadcrumb: true,
+		});
+		const { content, details, isError } = toolResultOf(manager.buildSessionContext().messages, "a");
+		await manager.close();
+		const card = new ToolCall({ id: "a", name: "eval", presenter: evalPresenter, args: {} });
+		card.updateResult({ content, details, isError }, false);
+		const rows = plainToolRows(card, staticEnvironment(loadThemeSync("dark"))).join("\n");
+		expect(rows.split("[Output expired").length - 1).toBe(1);
+		expect(rows).not.toContain("subagent output line");
+	});
+
+	test.each(["fails", "is skipped"])("deletes no log when a later rewrite of the family %s", async outcome => {
+		await writeFamily({
+			"A.jsonl": finished(call("a"), result("a", 1)),
+			"B.jsonl": finished(
+				call("b"),
+				result("b", undefined, { content: [{ type: "text", text: `${BIG}${spillUrl(1)}` }] }),
+			),
+			"local/1.log": "full",
+		});
+		const replace = FileSessionStorage.prototype.replaceSessionFileSync;
+		spyOn(FileSessionStorage.prototype, "replaceSessionFileSync").mockImplementation(function (
+			this: FileSessionStorage,
+			...args
+		) {
+			if (path.basename(args[0]) !== "B.jsonl") return replace.apply(this, args);
+			if (outcome === "fails") throw new Error("disk full");
+			return false;
+		});
+		const { subagentOutput } = await expireGc();
+		expect(subagentOutput).toMatchObject({ wouldExpire: 2, expired: 1, wouldDeleteLogs: 1, deletedLogs: 0 });
+		expect(subagentOutput?.errors).toHaveLength(outcome === "fails" ? 1 : 0);
+		expect(await has("local/1.log")).toBe(true);
 	});
 
 	test("keeps the highest-numbered log, so its number is not reused", async () => {
@@ -343,12 +540,13 @@ describe("omp gc subagent output", () => {
 
 		const [plan] = await planSubagentOutput(`${family()}.jsonl`, files);
 		await fs.appendFile(sub, "\n");
-		expect(await applySubagentOutput(plan!, storage)).toBeUndefined();
+		expect(await publishExpiredTranscript(plan!, storage)).toBe(false);
 		expect(await Bun.file(log).text()).toBe("full");
 
 		const [replanned] = await planSubagentOutput(`${family()}.jsonl`, files);
 		await Bun.write(log, "rewritten");
-		expect(await applySubagentOutput(replanned!, storage)).toEqual({ deletedLogs: 0 });
+		expect(await publishExpiredTranscript(replanned!, storage)).toBe(true);
+		expect(deleteExpiredLogs(replanned!)).toBe(0);
 		expect(await Bun.file(log).text()).toBe("rewritten");
 
 		await writeFamily({ "Sub.jsonl": finished(call("a"), result("a", 1)) });
@@ -375,6 +573,6 @@ describe("omp gc subagent output", () => {
 
 		expect((await expireGc()).subagentOutput).toMatchObject({ scanned: 1, expired: 2, deletedLogs: 2, errors: [] });
 		const text = gunzipSync(await Bun.file(path.join(archived, "Zipped.jsonl.gz")).bytes()).toString();
-		expect(messagesOf(text).find(message => message.toolCallId === "a").content[0].text).toBe(EXPIRED_OUTPUT_MARKER);
+		expect(toolResultOf(messagesOf(text), "a").content).toMatchObject(expiredText);
 	});
 });
