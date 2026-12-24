@@ -425,6 +425,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			anthropicAuthOnly: true,
 			model: SONNET,
 		},
+		{
+			name: "keeps the requested explicit pattern without auth fallback when parent fallback is omitted",
+			keyed: ["anthropic"],
+			pattern: RUNTIME,
+			anthropicAuthOnly: true,
+			model: RUNTIME,
+		},
 	])("$name", async row => {
 		const { pattern, parent, keyed = [], roles = {}, values, saved, smol, modelsYml, model, message } = row;
 		if (modelsYml) await Bun.write(modelsPath(), modelsYml);

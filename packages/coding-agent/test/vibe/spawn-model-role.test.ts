@@ -5,6 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as agentsModule from "@oh-my-pi/pi-coding-agent/task/agents";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
@@ -53,9 +54,32 @@ describe("vibe worker spawn options", () => {
 				}),
 			);
 			expect(options.modelOverride).toEqual([override ?? model]);
+			expect(options.modelExplicit).toBe(true);
 			expect(options.modelRole).toBe(override ? undefined : role);
 		},
 	);
+
+	it("marks inherited parent model selections as not explicit", async () => {
+		const bundled = agentsModule.getBundledAgent("task")!;
+		vi.spyOn(agentsModule, "getBundledAgent").mockReturnValue({ ...bundled, model: undefined });
+		const captured = Promise.withResolvers<ExecutorOptions>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			captured.resolve(options);
+			return finishedVibeRun(options);
+		});
+		const settings = Settings.isolated({ modelRoles: { default: "anthropic/opus" } });
+		await VibeSessionRegistry.global().spawn(
+			vibeParent(new AsyncJobManager({ onJobComplete: () => {} }), {
+				settings,
+				getActiveModelString: () => "openai/gpt-5.5",
+			}),
+			{ cli: "good", prompt: "work" },
+		);
+		const options = await captured.promise;
+		expect(options.modelOverride).toEqual(["openai/gpt-5.5"]);
+		expect(options.modelExplicit).toBe(false);
+		expect(options.modelRole).toBeUndefined();
+	});
 
 	it("restricts the first spawn to the worker agent's account pool, as revival does", async () => {
 		// Without it a worker runs unrestricted until it is parked and revived.

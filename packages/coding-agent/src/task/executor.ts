@@ -361,6 +361,33 @@ export function subagentRetryFallbackRole(id: string): string {
 	return `subagent:${id}`;
 }
 
+/**
+ * Build per-pattern diagnostic reasons for explicit model patterns that failed
+ * deferred resolution inside `createAgentSession`.
+ */
+function describeUnresolvedModelPatterns(
+	modelPatterns: string[],
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+): string {
+	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+	// Resolve against the full catalog: getAvailable() already drops disabled and unauthenticated
+	// providers, which would make every such request look absent from the catalog.
+	const catalog = { getAvailable: () => modelRegistry.getAll() };
+	const available = new Set(modelRegistry.getAvailable().map(candidate => `${candidate.provider}/${candidate.id}`));
+	return modelPatterns
+		.map(pattern => {
+			const match = resolveModelOverride([pattern], catalog, settings).model;
+			if (!match) return `${pattern} (absent from catalog)`;
+			if (disabledProviders.has(match.provider)) return `${pattern} (provider disabled)`;
+			if (!available.has(`${match.provider}/${match.id}`) && !modelRegistry.hasConfiguredAuth(match)) {
+				return `${pattern} (no auth)`;
+			}
+			return `${pattern} (unavailable)`;
+		})
+		.join("; ");
+}
+
 interface SubagentRetryFallbackCandidate {
 	model: Model<Api>;
 	selector: string;
@@ -556,6 +583,12 @@ export interface ExecutorOptions {
 	 */
 	detached?: boolean;
 	modelOverride?: string | string[];
+	/**
+	 * True when `modelOverride` was explicitly named for this spawn (per-call `model`, settings
+	 * override, agent profile model, or spawn hook replacement). Explicit patterns that fail to
+	 * resolve fail the spawn instead of falling back to the parent model. Defaults to false.
+	 */
+	modelExplicit?: boolean;
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
@@ -5554,6 +5587,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		id,
 		worktree,
 		modelOverride,
+		modelExplicit,
 		modelRole,
 		thinkingLevel,
 		outputSchema,
@@ -5777,6 +5811,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		let aborted = false;
 		let abortReasonText: string | undefined;
 		let refused = false;
+		let modelUnavailable = false;
 		let handedOffJobs: HandedOffJob[] | undefined;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
@@ -6165,7 +6200,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
-						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
+						model || modelOverride === undefined || modelExplicit === true
+							? undefined
+							: options.parentActiveModelPattern,
 					modelPatternFallbackRole:
 						model || modelOverride === undefined ? undefined : subagentRetryFallbackRole(id),
 					modelPatternDefaultFallbackChain:
@@ -6342,13 +6379,19 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// says why): name the agent and the setting to fix instead of letting the
 			// first prompt fail with the generic `/login` error.
 			if (!session.model && modelFallbackMessage) {
+				modelUnavailable = true;
 				const role = modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings);
 				const configure = [
 					...(role ? [`\`modelRoles.${role}\``] : []),
 					`\`task.agentModelOverrides.${agent.name}\``,
 				].join(" or ");
+				const details =
+					modelExplicit === true && modelPatterns.length > 0
+						? describeUnresolvedModelPatterns(modelPatterns, modelRegistry, settings)
+						: undefined;
+				const reason = details ? `${modelFallbackMessage}: ${details}` : modelFallbackMessage;
 				throw new Error(
-					`Agent \`${agent.name}\` has no usable model: ${modelFallbackMessage}. Configure ${configure}, or spawn another agent.`,
+					`Agent \`${agent.name}\` has no usable model: ${reason}. Configure ${configure}, or spawn another agent.`,
 				);
 			}
 			// Run-state notifications precede deferrable wire-level `agent_end`,
@@ -6646,7 +6689,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const session = monitor.takeActiveSession();
 			if (session) {
 				monitor.captureSalvage(session);
-				if (options.keepAlive !== false) {
+				const keepAlive = options.keepAlive !== false && !modelUnavailable;
+				if (keepAlive) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
 				await finalizeSubagentLifecycle({
@@ -6654,7 +6698,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					session,
 					aborted,
 					abortKind: monitor.abortKind(),
-					keepAlive: options.keepAlive !== false,
+					keepAlive,
 					isolated: worktree !== undefined,
 					agentIdleTtlMs,
 					maxIdleAgents,

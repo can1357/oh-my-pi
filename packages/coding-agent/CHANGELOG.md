@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed subagent spawns with an explicit model that cannot be resolved silently running on the parent model; the spawn now fails and names the requested models ([#16528](https://github.com/can1357/oh-my-pi/pull/16528) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
