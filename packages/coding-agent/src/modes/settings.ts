@@ -1254,13 +1254,13 @@ export const cfgInterruptMode = register({
 export const cfgBtwInject = register({
 	id: "btw.inject",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "interaction",
 		group: "Input",
 		label: "/btw Steering Inject",
 		description:
-			"When you ask /btw for a steering prompt, it drafts one in <inject> tags, highlighted in the answer; Alt+I (app.btw.inject) sends it to the main session",
+			"When /btw gets an actionable request, correction, or preference for the main session, offer a drafted steer in <inject> tags to send with a click or Alt+I (app.btw.inject)",
 	},
 });
 
@@ -1275,6 +1275,26 @@ export const cfgSteeringTarget = register({
 		label: "Steering Target",
 		description:
 			"What Enter does while the agent works: steer sends the message to the agent; aside answers it right away in the agent's voice, from one side conversation per run, and steers the agent only with requests it must act on",
+	},
+});
+
+export const cfgAsideArmDelayMs = register({
+	id: "aside.armDelayMs",
+	type: "number",
+	default: 20_000,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Aside Arming Delay (ms)",
+		description:
+			"With Steering Target: aside, how long after a run starts Enter still steers the agent, so a quick follow-up reaches it directly. Set to 0 to answer every message as an aside",
+		options: [
+			{ value: "0", label: "Off" },
+			{ value: "10000", label: "10 seconds" },
+			{ value: "20000", label: "20 seconds" },
+			{ value: "30000", label: "30 seconds" },
+			{ value: "60000", label: "1 minute" },
+		],
 	},
 });
 

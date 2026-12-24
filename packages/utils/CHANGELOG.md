@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported read-selector and URL-scheme helpers (`splitPathAndSel`, `splitInternalUrlSel`, `isAlternateFormReadSelector`, `LINE_RANGE_CHUNK_SOURCE`, `splitUrlScheme`, and `InternalUrlSelectorSpec`) from `@oh-my-pi/pi-utils` ([#23843](https://github.com/can1357/oh-my-pi/pull/23843) by [@eggpeat](https://github.com/eggpeat)).
+
+### Fixed
+
+- `withTimeout` called with an already-aborted signal no longer leaves a later rejection of the wrapped promise unhandled ([#23355](https://github.com/can1357/oh-my-pi/pull/23355) by [@brixtonpham](https://github.com/brixtonpham)).
+
+## [19.8.12] - 2026-12-23
+
+### Fixed
+
+- `materializeString` now keeps ASCII and Latin-1 text 8-bit instead of copying it to UTF-16, halving memory for retained truncated tool output and raw SSE debug lines ([#23526](https://github.com/can1357/oh-my-pi/pull/23526) by [@Samyazz](https://github.com/Samyazz)).
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

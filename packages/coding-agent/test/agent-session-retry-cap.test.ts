@@ -830,6 +830,71 @@ describe("AgentSession retry delay cap", () => {
 		expect(session.isRetrying).toBe(false);
 	});
 
+	it.each([
+		{ name: "resumes an hours-long usage wait on", exhausted: false },
+		{ name: "keeps waiting out a usage limit past an already exhausted", exhausted: true },
+	])("$name account another process signs in", async ({ exhausted }) => {
+		const provider = "openai-codex";
+		const sessionId = "codex-cross-process-login";
+		const resetInMs = 4 * 3_600_000;
+		const dbPath = path.join(tempDir.path(), `cross-process-login-${exhausted}.db`);
+		const oauth = (name: string) => ({
+			type: "oauth" as const,
+			access: `access-${name}`,
+			refresh: `refresh-${name}`,
+			expires: Date.now() + 30 * DAY,
+			accountId: name,
+		});
+		const options: AuthStorageOptions = { usageProviderResolver: () => undefined };
+		const storage = await isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
+		await storage.credentials.set(provider, [oauth("spent")]);
+		// A second connection to the same database, as another omp process holds.
+		const otherProcess = await isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
+
+		const keys: string[] = [];
+		const { session, times, events } = retrySession({
+			model: CODEX,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: WAIT_FOR_RESET,
+			clock: false,
+			replies: ({ options: request }) => {
+				keys.push(keyOf(request));
+				return keys.at(-1) === "access-spent"
+					? { throw: `429 Usage limit reached. retry-after-ms=${resetInMs}` }
+					: { content: ["continued"] };
+			},
+		});
+		const waitSpy = mockSchedulerWaitWithClock();
+		const advanceClock = waitSpy.getMockImplementation()!;
+		let loginAtMs: number | undefined;
+		const waitStartMs = Date.now();
+		waitSpy.mockImplementation(async (delayMs, waitOptions) => {
+			await advanceClock(delayMs, waitOptions);
+			if (loginAtMs === undefined && session.isRetrying && Date.now() - waitStartMs > 60_000) {
+				loginAtMs = Date.now();
+				await otherProcess.credentials.set(provider, [oauth("spent"), oauth("fresh")]);
+				if (exhausted) {
+					await otherProcess.limits.markReached(provider, undefined, {
+						apiKey: "access-fresh",
+						retryAfterMs: 2 * resetInMs,
+						providerTimed: true,
+					});
+				}
+			}
+		});
+
+		await turn(session, "Go");
+		if (exhausted) {
+			expect(times[1] - times[0]).toBeGreaterThanOrEqual(resetInMs);
+			return;
+		}
+		expect(events("auto_retry_start")).toHaveLength(1);
+		expect(keys).toEqual(["access-spent", "access-fresh"]);
+		expect(times[1] - loginAtMs!).toBeLessThan(60_000);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "continued" }]);
+	});
+
 	it("keeps a fallback chain off its primary until the reported usage reset", async () => {
 		// Returning on the 30-minute heuristic would hit a still-exhausted primary and switch models twice.
 		const startMs = Date.now();

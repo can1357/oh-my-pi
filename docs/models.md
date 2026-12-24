@@ -139,7 +139,9 @@ An unscoped OpenRouter `baseUrl` names the `/api/v1` chat root, so OpenRouter De
 models use its `/api/alpha` sibling on the same host, e.g. a `.../api/v1` relay serves judges at
 `.../api/alpha/decisions`.
 
-`omitMaxOutputTokens` omits the model-derived output cap.
+`omitMaxOutputTokens` omits the model-derived output cap. `sideTurnCache` (`always`, `turn-end`, or
+`never`) states when forked side turns share the model's prompt cache; automatic ones that would miss it
+are skipped.
 
 Speech (`openai-speech`/`xai-tts`/`xiaomi-tts`) models take `voice`, sent when the `tts` tool or the vocalizer names none (some OpenAI-compatible gateways, such as Bifrost, answer a voiceless speech request with 400 `voice is required`), and `speechFormats`, the only containers the endpoint returns (`mp3`, `wav`, `pcm`, `opus`, `aac`, `flac`; absent means any). A WAV-only model asked for MP3 is asked for WAV instead and the `tts` tool writes the sibling `.wav`:
 
@@ -169,7 +171,7 @@ providers:
               base64SkipThoughtSignature: true
 ```
 
-Text becomes a tool call only while `tools.textToolCalls` is on (the default); with it off, a call written as text is shown as a failed tool call. This recovery is not sound: see the warning below.
+Text never becomes a tool call on hosts known to support native ones: OpenAI, Anthropic, Google, DeepSeek, Moonshot, Kimi Code and xAI on their own APIs (not behind a custom `baseUrl`). There an in-band `tools.format` is ignored too. On any other host it does only where you allow it: per model in `tools.textToolCallModels` (`provider/model-id: true`), or for all models with `tools.textToolCalls`. By default a call written as text is shown as a failed tool call, and the first time omp shows what the model tried to do and asks whether to dangerously enable them for that model for good. `/text-tools on`, `off`, `reset` and `status` manage that for the current model. With intent tracing on, a text call without the intent its tool asks for is refused even when enabled. A model that can call tools only through text has no tools until you do, so omp asks before its first turn. If a model makes a regular tool call before you allow its text calls, omp remembers that too and refuses them without asking. See the warning below.
 
 `compat.streamMarkupHealingPattern` (OpenAI-compatible APIs, default `thinking`): which markup omp recovers from a model's plain text. `thinking` recovers leaked reasoning only. `dsml` (DeepSeek), `kimi` (Kimi K2) and `qwen` (Qwen) also turn tool calls the model writes as text into real tool calls, and let an edit written as text be applied. DeepSeek and Kimi K2 models get theirs on any provider, and Qwen on Ollama's API; set one yourself only for a model omp does not recognize on a server that has no working tool-call parser, or set `thinking` to turn a model's off. Warning: once text can become a tool call, markup the model merely repeats from a file or web page is all that stands between that file and your shell; omp sends that model tool-call and edit syntax from files, pages and messages in a spelling that cannot run (a zero-width space in each opener, taken back out of the arguments of the calls it makes), so a copy that keeps that spelling does nothing; a model that retypes the syntax without it, or reads it from an image, still gets its call run.
 
@@ -388,14 +390,22 @@ Behavior:
   (`STENCIL_CLOUD_URL`, default `https://cloud.stencil.so`) and authenticates with
   the same bearer: the `/login stencil` access token or `STENCIL_API_KEY`. A
   refreshed token opens a new socket.
-- One socket per session id, one request at a time. A request made while the
-  session's previous response is still ending waits for it, for up to 3 seconds. A
-  request without a session id, one whose session is still streaming after that
-  wait, and a body over the server's limit go over HTTP as before.
-- Credentials, and a pi-native client's `x-omp-*` usage attribution, travel on
-  the upgrade only. Of the request headers, `content-type`,
-  `accept`, `anthropic-version`, `anthropic-beta`, `x-session-id` and
-  `idempotency-key` are sent with each turn; others are dropped.
+- One socket per session id, one request at a time — except that multiple
+  `transport: pi-native` providers sharing one gateway URL each keep their own
+  socket and anchor per provider so switching providers within a session does
+  not tear down the other's anchor. A request made while the socket's previous
+  response is still ending waits for it, for up to 3 seconds. A request without
+  a session id, one whose socket is still streaming after that wait, and a body
+  over the server's limit go over HTTP as before.
+- Credentials and a pi-native client's `x-omp-*` usage attribution travel on
+  the upgrade only; for `transport: pi-native`, any additional custom `headers`
+  configured on the provider also travel on the upgrade only (excluding
+  hop-by-hop headers, including fields named by `Connection`, and WebSocket
+  handshake headers). Any change to those upgrade headers replaces the socket
+  and its anchor. Per turn, only `content-type`, `accept`, `anthropic-version`,
+  `anthropic-beta`, `x-session-id` and `idempotency-key` are sent (except any
+  named by `Connection` on `pi-native`); other request headers are not sent on
+  turns (and on non-`pi-native` routes are dropped altogether).
 - If the upgrade fails, the request goes over HTTP; a refused upgrade keeps that
   origin on HTTP for 5 minutes, and two failed connections keep the session there.
 - Both ends hold the previous request body and the end of its response in memory
@@ -664,7 +674,7 @@ Provider defaults vs per-model overrides:
 - Model `headers` override provider header keys.
 - `modelOverrides` can override model metadata (`name`, `api`, `kind`, `reasoning`, `thinking`, `input`,
   `imageInputDecoder`, `imageCountBudget`, `snapcompactShape`, `tokenizer`, `supportsTools`, `cost`, `promptCache`, `premiumMultiplier`, `voice`, `speechFormats`, `contextWindow`,
-  `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `preferWebsockets`, `headers`, `compat`,
+  `maxContextWindow`, `maxTokens`, `omitMaxOutputTokens`, `sideTurnCache`, `preferWebsockets`, `headers`, `compat`,
   `contextPromotionTarget`, `compactionModel`, and `remoteCompaction`).
 - `compat` is deep-merged for nested routing blocks (`openRouterRouting`, `vercelGatewayRouting`,
   `extraBody`, and `whenThinking`).
