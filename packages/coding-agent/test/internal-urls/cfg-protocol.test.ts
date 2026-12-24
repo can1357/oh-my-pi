@@ -3,6 +3,8 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { readSeenDefaults } from "@oh-my-pi/pi-coding-agent/modes/default-changes";
+import { cfgSteeringTarget } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	type CfgAppliedChange,
 	type CfgChangeRequest,
@@ -283,6 +285,18 @@ describe("CfgProtocolHandler", () => {
 		expect(applied).toHaveLength(2);
 		expect(applied[0]).toBe(persistent);
 		expect(applied[1]).toBe(settings);
+	});
+
+	it("marks tracked changed defaults as seen on /save writes, not session-only overrides", async () => {
+		const settings = Settings.isolated();
+		captureApproval(settings);
+
+		await write("cfg://steeringTarget", "steer", settings);
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBeUndefined();
+
+		await write("cfg://steeringTarget/save", "steer", settings);
+		expect(cfgSteeringTarget.get(settings)).toBe("steer");
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe(cfgSteeringTarget.default);
 	});
 
 	it("rejects namespace targets and values outside the schema before asking", async () => {

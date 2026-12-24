@@ -48,7 +48,7 @@ export type HashlineParams = typeof hashlineEditParamsSchema.infer;
 
 export const sloppyEditSchema = type({
 	input: type("string").describe(
-		"Under `@@:open path`, put literal old lines under `@@:find`, then literal new lines under `@@:rep` (one match) or `@@:repn` (all matches; whole words for a bare identifier). No diff prefixes. No new rows deletes; one blank row replaces with a blank line. To insert beside the Find text, use `@@:before` or `@@:after` instead.",
+		"Edit script starting with `@@:open <path>` (`@@:find` / `@@:rep` / `@@:repn` / `@@:before` / `@@:after`).",
 	),
 });
 
