@@ -46,7 +46,7 @@ import { handleMcpAcp } from "./helpers/mcp";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { openLocalFileInEditor } from "../modes/local-file-editor";
 import { sessionModeRows } from "./helpers/session-modes";
-import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
+import { commandConsumed, parseSubcommand, parseTerminalPlacement, usage } from "./helpers/parse";
 import {
 	describeRedeemOutcome,
 	formatResetUsageAccountLine,
@@ -812,9 +812,9 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommandOptional: true,
 		allowArgs: true,
 		handleTui: clearThen(async (ctx, command) => {
-			const args = command.args.trim().toLowerCase();
+			const args = command.args.trim();
 			if (!args) return ctx.handleForkCommand();
-			const placement = args === "pane" ? "pane" : args === "window" || args === "tab" ? "window" : undefined;
+			const placement = parseTerminalPlacement(args);
 			if (placement) await ctx.handleForkCommand(placement);
 			else ctx.showError("Usage: /fork [pane|window|tab]");
 		}),

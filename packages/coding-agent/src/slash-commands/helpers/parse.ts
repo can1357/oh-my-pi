@@ -72,6 +72,12 @@ export function parseSubcommand(input: string): ParsedSubcommand {
 	return { verb: trimmed.slice(0, spaceIdx).toLowerCase(), rest: trimmed.slice(spaceIdx + 1).trim() };
 }
 
+/** Map `pane` / `window` / `tab` (alias for window) to a launch placement; any other input is `undefined`. */
+export function parseTerminalPlacement(args: string): "pane" | "window" | undefined {
+	const value = args.trim().toLowerCase();
+	return value === "pane" ? "pane" : value === "window" || value === "tab" ? "window" : undefined;
+}
+
 /**
  * Parse the `<name?> [--scope project|user]` tokens of remove/rm-style
  * subcommands; callers tokenize the way their command line does. `name` is
