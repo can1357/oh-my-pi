@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { AgentToolCall, SpeculativeLaunchAuthorizer } from "@oh-my-pi/pi-agent-core";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import * as evalToolsModule from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -75,6 +76,7 @@ describe("BatchArgsScanner", () => {
 });
 
 describe("task speculative launch", () => {
+	let runSpy: Mock<typeof executorModule.runSubprocess>;
 	const spawns = new Map<string, SpawnEvents>();
 	const startedIds = new Set<string>();
 	const spawn = (id: string): SpawnEvents => {
@@ -90,11 +92,13 @@ describe("task speculative launch", () => {
 		return events;
 	};
 
-	async function openSession(): Promise<{ tool: TaskTool; manager: AsyncJobManager; session: TaskLaunchSession }> {
+	async function openSession(
+		settings: Record<string, unknown> = {},
+	): Promise<{ tool: TaskTool; manager: AsyncJobManager; session: TaskLaunchSession }> {
 		const manager = createManager();
 		const tool = await TaskTool.create(
 			taskSession(
-				{ "task.batch": true },
+				{ "task.batch": true, ...settings },
 				{
 					asyncJobManager: manager,
 					getAgentId: () => null,
@@ -108,7 +112,7 @@ describe("task speculative launch", () => {
 
 	beforeEach(() => {
 		mockDiscovery([testAgent()]);
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+		runSpy = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			const id = options.id ?? "?";
 			const events = spawn(id);
 			startedIds.add(id);
@@ -155,6 +159,21 @@ describe("task speculative launch", () => {
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
 		expect(manager.getJob("Beta")!.status).toBe("completed");
 	});
+	it("does not start an unavailable built-in when eval.tools.enabled is on and no eval tool matches", async () => {
+		mockDiscovery([{ ...testAgent(), tools: ["read"] }]);
+		const { session } = await openSession({ "eval.tools.enabled": true });
+		const unavailableBuiltin = {
+			context: "ctx",
+			tasks: [{ name: "Write", agent: "task", task: "Write the assigned file.", tools: ["write"] }],
+		};
+
+		session.update(toolCall, JSON.stringify(unavailableBuiltin));
+		const adopted = await session.adopt([
+			{ agent: "task", name: "Write", task: "Write the assigned file.", context: "ctx", tools: ["write"] },
+		]);
+
+		expect(adopted.size).toBe(0);
+	});
 
 	it("adopts an empty model placeholder without changing the submitted arguments", async () => {
 		const { tool, manager, session } = await openSession();
@@ -169,6 +188,58 @@ describe("task speculative launch", () => {
 		const result = await tool.execute(toolCall.id, submitted);
 		expect(executorModule.runSubprocess).toHaveBeenCalledTimes(1);
 		expect(submitted).toEqual(original);
+		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha"]);
+		spawn("Alpha").release.resolve();
+		await manager.getJob("Alpha")!.promise;
+		expect(manager.getJob("Alpha")!.status).toBe("completed");
+	});
+
+	it("omits tools when eval.tools.enabled is false so built-in args reconcile with schema-validated args", async () => {
+		mockDiscovery([{ ...testAgent(), tools: ["read"] }]);
+		const { tool, manager, session } = await openSession({ "eval.tools.enabled": false });
+		const streamed = {
+			context: "ctx",
+			tasks: [{ name: "Alpha", agent: "task", task: "Read the file.", tools: ["read"] }],
+		};
+		// `createTaskSchema` deletes `tools` when `eval.tools.enabled=false`.
+		const validated = {
+			context: "ctx",
+			tasks: [{ name: "Alpha", agent: "task", task: "Read the file." }],
+		};
+
+		session.update(toolCall, JSON.stringify(streamed));
+		await spawn("Alpha").started.promise;
+		expect(session.matchesFinalArgs(validated)).toBe(true);
+		session.finalize({ toolCall, args: validated });
+
+		const result = await tool.execute(toolCall.id, validated);
+		expect(executorModule.runSubprocess).toHaveBeenCalledTimes(1);
+		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha"]);
+		spawn("Alpha").release.resolve();
+		await manager.getJob("Alpha")!.promise;
+		expect(manager.getJob("Alpha")!.status).toBe("completed");
+	});
+
+	it("adopts a speculative launch when eval.tools.enabled is true and an unavailable built-in matches an eval tool", async () => {
+		mockDiscovery([{ ...testAgent(), tools: ["read"] }]);
+		vi.spyOn(evalToolsModule, "describeEvalTools").mockResolvedValue([
+			{ name: "write", description: "Write.", parameters: { type: "object", properties: {} }, language: "js" },
+		]);
+		const { tool, manager, session } = await openSession({ "eval.tools.enabled": true });
+		const withFallbackEval = {
+			context: "ctx",
+			tasks: [{ name: "Alpha", agent: "task", task: "Write the file.", tools: ["write"] }],
+		};
+
+		session.update(toolCall, JSON.stringify(withFallbackEval));
+		await spawn("Alpha").started.promise;
+		expect(session.matchesFinalArgs(withFallbackEval)).toBe(true);
+		session.finalize({ toolCall, args: withFallbackEval });
+
+		const result = await tool.execute(toolCall.id, withFallbackEval);
+		expect(runSpy).toHaveBeenCalledTimes(1);
+		const runOptions = runSpy.mock.calls[0]?.[0];
+		expect(runOptions?.customTools?.map(customTool => customTool.name)).toEqual(["write"]);
 		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha"]);
 		spawn("Alpha").release.resolve();
 		await manager.getJob("Alpha")!.promise;

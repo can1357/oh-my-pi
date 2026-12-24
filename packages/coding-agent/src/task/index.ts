@@ -36,6 +36,7 @@ import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" 
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
+import { normalizeToolName } from "../tools/builtin-names";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -49,7 +50,14 @@ import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
-import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
+import {
+	createEvalCustomTools,
+	describeEvalTools,
+	evalToolsEnabled,
+	listEvalTools,
+	resolveChildBuiltinToolNames,
+	splitRequestedTools,
+} from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
@@ -68,7 +76,7 @@ import {
 import { type SpawnPermit, SpawnRun } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
-import type { SubagentToolResult, WakeJobUpdate } from "./executor";
+import { MEMORY_OFF_SETTINGS, type SubagentToolResult, type WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import {
 	cfgTaskAgentModelOverrides,
@@ -97,6 +105,24 @@ function createUsageTotals(): Usage {
 		totalTokens: 0,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
+}
+
+function appendTaskNotices(
+	result: AgentToolResult<TaskToolDetails>,
+	notices: readonly string[],
+): AgentToolResult<TaskToolDetails> {
+	if (notices.length === 0) return result;
+	const noticeText = notices.join("\n");
+	let appended = false;
+	const content = result.content.map(part => {
+		if (!appended && part.type === "text" && typeof part.text === "string") {
+			appended = true;
+			return { ...part, text: `${part.text}\n\n${noticeText}` };
+		}
+		return part;
+	});
+	if (!appended) content.push({ type: "text", text: noticeText });
+	return { ...result, content };
 }
 
 function addUsageTotals(target: Usage, usage: Partial<Usage>): void {
@@ -325,6 +351,13 @@ function validateWake(wake: TaskParams["wake"], label: string): string | undefin
 	return `${label} has an invalid \`wake\` value ${JSON.stringify(wake)}. Use "each" or "all".`;
 }
 
+/** Reject a non-array `tools`, or non-string entries, on calls that bypass the wire schema (lenient validation). */
+function validateTools(tools: unknown, label: string): string | undefined {
+	if (tools === undefined) return undefined;
+	if (Array.isArray(tools) && tools.every(name => typeof name === "string")) return undefined;
+	return `${label} has an invalid \`tools\` value. Use an array of tool-name strings.`;
+}
+
 /**
  * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
  * advertises only the one `task.steps` selects, which names the missing field;
@@ -383,6 +416,8 @@ function validateSpawnParams(
 			if (modelError) return modelError;
 			const wakeError = validateWake(item.wake, label);
 			if (wakeError) return wakeError;
+			const toolsError = validateTools(item.tools, label);
+			if (toolsError) return toolsError;
 		}
 		const seen = new Map<string, string>();
 		for (const item of tasks) {
@@ -406,6 +441,7 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
+		validateTools(params.tools, "The call") ??
 		validateModel(params, "The call", settings)
 	);
 }
@@ -427,7 +463,7 @@ function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "
  */
 function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if (Array.isArray(params.tasks) && params.tasks.length > 0) {
-		return params.tasks;
+		return params.tasks.map(source => ({ ...source }));
 	}
 	const item: TaskItem = { name: params.name, agent: params.agent, task: params.task };
 	if (params.steps !== undefined) item.steps = params.steps;
@@ -879,7 +915,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				this.#defaultAgent(),
 				this.session.settings,
 			);
-			return typeof plan === "string" ? undefined : plan.spawns;
+			if (typeof plan === "string") return undefined;
+			if (evalToolsEnabled(this.session)) return plan.spawns;
+			// With `eval.tools.enabled=false`, the wire schema deletes `tools` from
+			// batch items before dispatch. Omit it here too so streamed launches
+			// reconcile identically with `matchesFinalArgs` and `adopt`.
+			return plan.spawns.map(spawn => {
+				if (!("tools" in spawn)) return spawn;
+				const { tools: _tools, ...rest } = spawn;
+				return rest;
+			});
 		},
 		start: (toolCallId, spawn, index, signal) => this.#startSpeculative(toolCallId, spawn, index, signal),
 	};
@@ -1102,17 +1147,55 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number,
 		signal: AbortSignal,
 	): Promise<SpawnRun | undefined> {
-		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
-		let blocking: boolean;
+		let policy;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			policy = await this.#resolveSpawnPreflight(spawn);
 		} catch {
 			return undefined;
 		}
+		let launchParams = spawn;
+		if (spawn.tools?.length) {
+			const planModeEnabled = this.session.getPlanModeState?.()?.enabled === true;
+			let evalNames: string[];
+			try {
+				const childSettings = this.#childSettingsFor(policy.effectiveAgent);
+				const childBuiltins = await resolveChildBuiltinToolNames(this.session, {
+					agent: policy.effectiveAgent,
+					structured: policy.structured,
+					settings: childSettings,
+				});
+				const needsKernelCheck =
+					evalToolsEnabled(this.session) &&
+					!planModeEnabled &&
+					spawn.tools.some(name => {
+						const canonical = normalizeToolName(name);
+						return name !== canonical && childBuiltins.has(canonical);
+					});
+				const registeredEvalNames = needsKernelCheck
+					? new Set((await listEvalTools(this.session, signal)).map(tool => tool.name))
+					: undefined;
+				evalNames = splitRequestedTools(spawn.tools, childBuiltins, registeredEvalNames).evalNames;
+				if (evalNames.length > 0) {
+					if (planModeEnabled) return undefined;
+					await describeEvalTools(this.session, evalNames, signal);
+				}
+			} catch {
+				return undefined;
+			}
+			const { tools: _tools, ...rest } = spawn;
+			launchParams = evalNames.length > 0 ? { ...rest, tools: evalNames } : rest;
+		}
+		const blocking = policy.effectiveAgent.blocking === true;
 		const detached = this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+		return this.#launch({ toolCallId, params: launchParams, index, agentId, detached });
+	}
+
+	#childSettingsFor(agent: AgentDefinition): Settings {
+		return agent.memory === false
+			? this.session.settings.overlay(MEMORY_OFF_SETTINGS, { derived: true })
+			: this.session.settings;
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1209,19 +1292,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const { params } = plan;
 		const spawnItems = plan.items;
 		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
-		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
-		if (evalToolNames.length > 0) {
-			if (this.session.getPlanModeState?.()?.enabled === true) {
-				return createTaskModeError("Task execution failed: Eval-defined tools are unavailable in plan mode.");
-			}
-			try {
-				await describeEvalTools(this.session, evalToolNames, signal);
-			} catch (error) {
-				return createTaskModeError(
-					`Task execution failed: ${error instanceof Error ? error.message : String(error)}`,
-				);
-			}
-		}
 		const resolvedAgents = normalizedSpawnParams.map(spawn => spawn.agent ?? defaultAgent);
 		// Resolve every item before choosing an execution path. No executor or
 		// job manager may observe a batch unless every effective policy is valid.
@@ -1252,6 +1322,74 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		}
 		const policies = preflights.map(preflight => preflight.policy!);
 		const itemBlocking = policies.map(policy => policy.effectiveAgent.blocking === true);
+		const toolNotices: string[] = [];
+		const evalToolNames: string[] = [];
+		const planModeEnabled = this.session.getPlanModeState?.()?.enabled === true;
+		const itemToolPlans = await Promise.all(
+			spawnItems.map(async (item, index) => {
+				if (!item.tools?.length) return undefined;
+				const policy = policies[index]!;
+				const childBuiltins = await resolveChildBuiltinToolNames(this.session, {
+					agent: policy.effectiveAgent,
+					structured: policy.structured,
+					settings: this.#childSettingsFor(policy.effectiveAgent),
+				});
+				return { names: item.tools, childBuiltins, agentName: policy.agentName };
+			}),
+		);
+		const needsKernelCheck =
+			evalToolsEnabled(this.session) &&
+			!planModeEnabled &&
+			itemToolPlans.some(toolPlan =>
+				toolPlan?.names.some(name => {
+					const canonical = normalizeToolName(name);
+					return name !== canonical && toolPlan.childBuiltins.has(canonical);
+				}),
+			);
+		let registeredEvalNames: ReadonlySet<string> | undefined;
+		if (needsKernelCheck) {
+			try {
+				registeredEvalNames = new Set((await listEvalTools(this.session, signal)).map(tool => tool.name));
+			} catch (error) {
+				return createTaskModeError(
+					`Task execution failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+		spawnItems.forEach((item, index) => {
+			const toolPlan = itemToolPlans[index];
+			if (!toolPlan) return;
+			const { builtinNames, evalNames } = splitRequestedTools(
+				toolPlan.names,
+				toolPlan.childBuiltins,
+				registeredEvalNames,
+			);
+			for (const name of new Set(builtinNames)) {
+				toolNotices.push(
+					`Note: \`${name}\` is a built-in tool provided by agent \`${toolPlan.agentName}\`; it was removed from \`tools\`, which accepts eval-defined tools only.`,
+				);
+			}
+			// Omit `tools` completely when no eval tools remain (never leave `tools: []`).
+			if (evalNames.length > 0) item.tools = evalNames;
+			else delete item.tools;
+			evalToolNames.push(...evalNames);
+		});
+		if (evalToolNames.length > 0) {
+			if (planModeEnabled) {
+				return appendTaskNotices(
+					createTaskModeError("Task execution failed: Eval-defined tools are unavailable in plan mode."),
+					toolNotices,
+				);
+			}
+			try {
+				await describeEvalTools(this.session, evalToolNames, signal);
+			} catch (error) {
+				return appendTaskNotices(
+					createTaskModeError(`Task execution failed: ${error instanceof Error ? error.message : String(error)}`),
+					toolNotices,
+				);
+			}
+		}
 
 		// Execution mode is per item: an item whose agent type declares
 		// `blocking: true` runs inline on this turn (the parent waits on its
@@ -1297,7 +1435,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				signal,
 				onUpdate,
 			);
-			return appendAdvisory(result, advisory);
+			return appendTaskNotices(appendAdvisory(result, advisory), toolNotices);
 		}
 
 		// Coordination only makes sense for spawns that keep running after this
@@ -1485,7 +1623,28 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
 					details: buildAsyncDetails(),
 				});
-				return appendAdvisory(
+				return appendTaskNotices(
+					appendAdvisory(
+						{
+							content: [
+								{
+									type: "text",
+									text: renderSpawnFeedback(false),
+								},
+							],
+							details: buildAsyncDetails(),
+						},
+						advisory,
+					),
+					toolNotices,
+				);
+			}
+			onUpdate?.({
+				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
+				details: buildAsyncDetails(),
+			});
+			return appendTaskNotices(
+				appendAdvisory(
 					{
 						content: [
 							{
@@ -1496,23 +1655,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						details: buildAsyncDetails(),
 					},
 					advisory,
-				);
-			}
-			onUpdate?.({
-				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
-				details: buildAsyncDetails(),
-			});
-			return appendAdvisory(
-				{
-					content: [
-						{
-							type: "text",
-							text: renderSpawnFeedback(false),
-						},
-					],
-					details: buildAsyncDetails(),
-				},
-				advisory,
+				),
+				toolNotices,
 			);
 		}
 
@@ -1580,13 +1724,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const text = [merged.contentParts.join("\n\n"), spawnedSummary]
 			.filter(section => section.trim().length > 0)
 			.join("\n\n");
-		return appendAdvisory(
-			{
-				content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
-				...(merged.isError ? { isError: true } : {}),
-				details: buildAsyncDetails(),
-			},
-			advisory,
+		return appendTaskNotices(
+			appendAdvisory(
+				{
+					content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
+					...(merged.isError ? { isError: true } : {}),
+					details: buildAsyncDetails(),
+				},
+				advisory,
+			),
+			toolNotices,
 		);
 	}
 

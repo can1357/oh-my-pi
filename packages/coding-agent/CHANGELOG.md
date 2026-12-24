@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Ignored built-in tool names already provided by the selected agent in task `tools` with a correction notice, while preserving default-off and eval-shadowed tool names for eval lookup ([#16530](https://github.com/can1357/oh-my-pi/pull/16530) by [@Komzpa](https://github.com/Komzpa)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added
