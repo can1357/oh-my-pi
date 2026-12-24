@@ -2,7 +2,6 @@
  * Run onboarding setup or install dependencies for optional features.
  */
 
-import { postmortem } from "@oh-my-pi/pi-utils";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { parseArgs } from "../cli/args";
 import { setupHelp as commandHelp } from "../cli/command-help";
@@ -67,7 +66,5 @@ export default class Setup extends Command {
 		};
 		initTheme();
 		await runSetupCommand(cmd);
-		// A log write that a stuck disk holds up would keep the process alive.
-		await postmortem.quit(Number(process.exitCode ?? 0));
 	}
 }

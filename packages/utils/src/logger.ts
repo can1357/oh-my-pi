@@ -470,8 +470,10 @@ let backgroundWritesUsed = false;
  * stop its event loop; for a process that reads keys. Once it was on, {@link flush}
  * and the flush at process exit wait at most 2 s for their writes, also after it is
  * turned off. A write that fails can look the same to them, because they block the
- * thread that would hear of it. Buffered records also stay off this thread from then on. Opening a log file is not covered by the limit, nor
- * is a `warn` or `error` record logged while this is off: both still block.
+ * thread that would hear of it. Buffered records also stay off this thread from then
+ * on. Opening a log file is not covered by the limit, nor is a `warn` or `error` record
+ * logged while this is off: both still block. A write still running keeps the event loop
+ * alive, so a process that ends without calling `process.exit()` waits for it without a limit.
  */
 export function setBackgroundWrites(on: boolean): void {
 	backgroundWrites = on;
