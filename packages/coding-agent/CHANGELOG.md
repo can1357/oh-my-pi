@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The `todo` tool takes `quiet: true` on mutations to return only the changed tasks and an `Overall` counter instead of the full list; errors and `view` still print the full list ([#21246](https://github.com/can1357/oh-my-pi/issues/21246), [#21561](https://github.com/can1357/oh-my-pi/pull/21561) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

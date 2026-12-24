@@ -67,6 +67,7 @@ const todoSchema = type({
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
 	"items?": type("string").array(),
+	"quiet?": type("boolean"),
 });
 
 type TodoParams = TodoSchema;
@@ -387,7 +388,7 @@ function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean
 const INIT_SHAPE_HINT =
 	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
 
-const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
+const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items", "quiet"]);
 
 /** Default phase name for flat `init` and `append` to an empty list; imported foreign plans land in it too. */
 export const DEFAULT_INIT_PHASE = "Tasks";
@@ -801,6 +802,55 @@ export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnl
 	return lines.join("\n");
 }
 
+/**
+ * Quiet mutation result: the tasks whose phase or status changed (or that were removed), then the same
+ * `Overall` counter as `formatTodoSummary`. The full list is still available through `view`.
+ */
+function formatQuietSummary(previous: TodoPhase[], updated: TodoPhase[]): string {
+	const key = (phase: string, content: string) => `${phase}\u0000${content}`;
+	// Statuses of every not-yet-matched previous copy: identical tasks in one phase share a key.
+	const before = new Map<string, TodoStatus[]>();
+	for (const phase of previous) {
+		for (const task of phase.tasks) {
+			const taskKey = key(phase.name, task.content);
+			const statuses = before.get(taskKey);
+			if (statuses) statuses.push(task.status);
+			else before.set(taskKey, [task.status]);
+		}
+	}
+	const consume = (taskKey: string, status: TodoStatus): boolean => {
+		const statuses = before.get(taskKey);
+		const index = statuses?.indexOf(status) ?? -1;
+		if (index !== -1) statuses?.splice(index, 1);
+		return index !== -1;
+	};
+	// Unchanged copies claim their previous status first, so a changed copy cannot take it.
+	const changed: [taskKey: string, line: string][] = [];
+	for (const phase of updated) {
+		for (const task of phase.tasks) {
+			const taskKey = key(phase.name, task.content);
+			if (!consume(taskKey, task.status))
+				changed.push([taskKey, `  - ${task.content} [${task.status}] (${phase.name})`]);
+		}
+	}
+	const lines: string[] = [];
+	for (const [taskKey, line] of changed) {
+		lines.push(line);
+		before.get(taskKey)?.shift();
+	}
+	for (const phase of previous) {
+		for (const task of phase.tasks) {
+			if (consume(key(phase.name, task.content), task.status)) {
+				lines.push(`  - removed: ${task.content} (${phase.name})`);
+			}
+		}
+	}
+	const tasks = updated.flatMap(phase => phase.tasks);
+	const closed = tasks.filter(task => task.status === "completed" || task.status === "abandoned").length;
+	lines.push(`Overall: ${closed}/${tasks.length} done, ${tasks.length - closed} open.`);
+	return lines.join("\n");
+}
+
 // =============================================================================
 // Tool Class
 // =============================================================================
@@ -882,8 +932,12 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, 
 		if (uncommitted) details.uncommitted = uncommitted;
 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
 
+		const summary =
+			entry.quiet && !failed && !readOnly
+				? formatQuietSummary(previousPhases, effective)
+				: formatTodoSummary(effective, errors, readOnly);
 		return {
-			content: [{ type: "text", text: formatTodoSummary(effective, errors, readOnly) }],
+			content: [{ type: "text", text: summary }],
 			details,
 			isError: errors.length > 0 ? true : undefined,
 		};
