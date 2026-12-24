@@ -25,6 +25,7 @@ import findDescription from "../../prompts/tools/find.md" with { type: "text" };
 import { SPOTLIGHT_ENTRY } from "../../spotlight/types";
 import type { ToolSession } from "..";
 import { resolveToolTier } from "../approval";
+import { openedPaths } from "../opened-paths";
 import {
 	formatPathRelativeToCwd,
 	normalizePathLikeInput,
@@ -91,6 +92,12 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const root = (args as { path?: string } | null | undefined)?.path;
 		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
 	};
+	/** The paths the search can look at, as {@link openedPaths} names them. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const root = (args as { path?: unknown } | null | undefined)?.path;
+		return typeof root === "string" ? openedPaths([root], this.session) : undefined;
+	}
+	readonly waitsFor = () => OBSERVED_BY.read;
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const a = args as { query?: unknown; path?: unknown } | null | undefined;
 		const root = typeof a?.path === "string" ? [a.path] : [];
@@ -112,7 +119,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<FindToolDetails>> {
-		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		const earlier = earlierCalls(context, signal, this.waitsFor());
 		if (earlier) await earlier;
 		const query = params.query.trim();
 		if (query.length === 0) throw new ToolError("`query` must be a non-empty description");

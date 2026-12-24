@@ -68,6 +68,15 @@ export function findsTargets(tool: unknown): tool is TargetFindingTool {
 	return typeof (tool as Partial<TargetFindingTool> | undefined)?.findTargets === "function";
 }
 
+/** A file a running call is about to change, and the text it writes there. */
+export interface ChangedFile {
+	path: string;
+	text?: readonly string[];
+}
+
+/** Has the rule gates judge the running call on `files`; rejects with the refusal when one refuses. */
+export type JudgeFiles = (files: readonly ChangedFile[]) => Promise<void>;
+
 /** A tool that says which earlier calls it waits for, so that a guard judging its call waits for the same ones. */
 export interface WaitingTool {
 	/** The earlier calls a call with `args` waits for; undefined when it waits for none. */

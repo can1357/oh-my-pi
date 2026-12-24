@@ -27,7 +27,15 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { earlierCalls, earlierCallsOfMessage } from "../../tools/earlier-calls";
+import { nestedCallOrigin } from "../../tools/context";
+import { writeDestination } from "../../tools/path-utils";
+import {
+	type ChangedFile,
+	earlierCalls,
+	earlierCallsOfMessage,
+	type JudgeFiles,
+	type TargetFindingTool,
+} from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -223,6 +231,28 @@ function safetyCheckLines(checks: readonly ComputerSafetyCheck[], redact?: (text
 		const value = check.message || check.code || check.id;
 		return `${index + 1}. ${approvalData(redact?.(value) ?? value)}`;
 	});
+}
+
+/** Describes `files`, which a running call of `tool` is about to change, to the rule gates; it never executes. */
+function changedFilesTool(tool: AgentTool<any, any>, files: readonly ChangedFile[]): AgentTool & TargetFindingTool {
+	const paths = files.map(file => file.path);
+	return {
+		name: tool.name,
+		customWireName: tool.customWireName,
+		label: tool.label,
+		description: tool.description,
+		parameters: tool.parameters,
+		touchedFiles: () => paths,
+		// The arguments hold no text an edit removes or a move carries, so no prefilter can rule a file out.
+		matcherSections: args => [{ path: paths[0], paths, text: JSON.stringify(args), partial: true }],
+		findTargets: () =>
+			Promise.all(
+				paths.map(async file => ({ path: file, file, location: file, canonical: await writeDestination(file) })),
+			),
+		execute: async () => {
+			throw new Error(`The changes of "${tool.name}" are applied by the call that found them.`);
+		},
+	};
 }
 
 /**
@@ -719,9 +749,31 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				},
 			};
 			// An advisor or side loop brings its own guard: its refusals neither count for nor stop this session's agent.
-			refusal = context?.toolGuard
-				? await context.toolGuard.check(guarded, signal)
-				: await this.runner.runToolGuard?.(guarded, signal);
+			const check = async (call: ToolGuardCall) =>
+				context?.toolGuard
+					? await context.toolGuard.check(call, signal)
+					: await this.runner.runToolGuard?.(call, signal);
+			refusal = await check(guarded);
+			if (refusal === undefined && "judgesFoundFiles" in this.tool) {
+				const judgeFiles: JudgeFiles = async files => {
+					if (files.length === 0) return;
+					const args = { ...(resolvedArgs as Record<string, unknown>), changes: files };
+					const found = await check({
+						...guarded,
+						tool: changedFilesTool(this.tool, files),
+						args,
+						judgmentArgs: secrets?.sanitizeArguments(args, toolName) ?? args,
+						batchId: guarded.batchId ?? toolCallId,
+						callers: nestedCallOrigin(context, toolCallId).callers,
+						// Approval and the harm guard decided on the call itself; only rule gates judge its files.
+						prompted: true,
+						earlier: undefined,
+						onTargets: undefined,
+					});
+					if (found !== undefined) throw new Error(found);
+				};
+				runContext = { ...runContext, judgeFiles } as AgentToolContext;
+			}
 		} catch (err) {
 			cancelPreflight();
 			throw err;

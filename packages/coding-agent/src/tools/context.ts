@@ -4,6 +4,7 @@ import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ToolCallGuard } from "../extensibility/extensions/runner";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import type { ApprovalBroker } from "./approval";
+import type { JudgeFiles } from "./earlier-calls";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
 
@@ -94,6 +95,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 		toolGuard?: ToolCallGuard;
 		/** The files a rule gate judged this very call on: it writes to no other, and searches for none. */
 		judgedTargets?: EditTarget[];
+		/** Set for a tool that finds the files it changes while it runs; it changes none this rejects. */
+		judgeFiles?: JudgeFiles;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
 		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
 		/** Set only after an interactive prompt approves provider computer safety checks. */

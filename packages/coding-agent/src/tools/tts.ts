@@ -50,6 +50,12 @@ const ttsSchema = type({
 	bit_rate: "number.integer?",
 });
 
+/** The file a call writes. */
+export function ttsFiles(args: unknown): string[] {
+	const { output_path: file } = args as Partial<typeof ttsSchema.infer>;
+	return file ? [file] : [];
+}
+
 type TtsResult = AgentToolResult<TtsToolDetails, typeof ttsSchema.infer>;
 
 interface TtsToolDetails {

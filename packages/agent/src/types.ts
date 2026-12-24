@@ -1288,7 +1288,9 @@ export interface AgentTool<
 	 * moved file, say), so no prefilter can rule it out. Returns `undefined` (or
 	 * empty) when the whole payload is about one file and holds all it writes.
 	 */
-	matcherSections?: (args: unknown) => readonly { path: string; text: string; partial?: boolean }[] | undefined;
+	matcherSections?: (
+		args: unknown,
+	) => readonly { path: string; text: string; partial?: boolean; paths?: readonly string[] }[] | undefined;
 
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;

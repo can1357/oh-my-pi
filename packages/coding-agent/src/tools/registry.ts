@@ -75,6 +75,7 @@ import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
 import { MemoryRetainTool } from "./memory-retain";
+import { assertNamesFiles } from "./opened-paths";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
@@ -639,11 +640,24 @@ export interface ToolSession {
 
 export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool | null>;
 
+/** `factories` with each tool checked by {@link assertNamesFiles} as it is made. */
+function namingFiles<K extends string>(factories: Record<K, ToolFactory>): Record<K, ToolFactory> {
+	const check = (tool: Tool | null) => tool && assertNamesFiles(tool);
+	const checked = Object.entries<ToolFactory>(factories).map(([name, create]) => {
+		const factory: ToolFactory = session => {
+			const tool = create(session);
+			return tool instanceof Promise ? tool.then(check) : check(tool);
+		};
+		return [name, factory];
+	});
+	return Object.fromEntries(checked);
+}
+
 /**
  * Public callable factory map. External callers may invoke `BUILTIN_TOOLS.read(session)` or
  * `BUILTIN_TOOLS[name](session)` to construct a tool directly.
  */
-export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
+export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = namingFiles({
 	read: s => new ReadTool(s),
 	security_scan: s => new SecurityScanTool(s),
 	bash: s => new BashTool(s),
@@ -674,14 +688,14 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	reflect: MemoryReflectTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
-};
+});
 
-export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
+export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = namingFiles({
 	think: () => new ThinkTool(),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
 	video_read: s => new VideoReadTool(s),
-};
+});
 
 export type ToolName = BuiltinToolName;
 
@@ -1031,7 +1045,7 @@ export async function createTools(
 		// host-native, so they share the built-in provenance of the factory tools.
 		const planModeEnabled = session.getPlanModeState?.()?.enabled === true;
 		for (const special of specialToolCommands(session)) {
-			const wrapped = wrapToolWithMetaNotice(special);
+			const wrapped = wrapToolWithMetaNotice(assertNamesFiles(special));
 			toolRegistry.set(wrapped.name, wrapped);
 			builtInNames.add(wrapped.name);
 			if (toolCommandsEnabled || !specialToolApplies(wrapped.name, { tools, planModeEnabled })) continue;

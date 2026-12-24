@@ -14,6 +14,7 @@ import type { SecurityTargetRequest } from "../security/preflight";
 import { SecurityStore } from "../security/store";
 import { spawnRootSessionId } from "../task/root-session";
 import type { ToolSession } from "./index";
+import { openedPaths } from "./opened-paths";
 import { cfgSecurityEnabled } from "./settings";
 import { ToolError } from "./tool-errors";
 
@@ -95,6 +96,16 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 	readonly strict = true;
 
 	constructor(readonly session: ToolSession) {}
+
+	/** The files a scan reads and the directory it writes; not the ones it leaves out. */
+	openedPaths(args: unknown): readonly string[] | undefined {
+		const { include_paths = [], knowledge_base_paths = [], output_root } = args as Partial<SecurityScanParams>;
+		const names = [...include_paths, ...knowledge_base_paths, ...(output_root ? [output_root] : [])];
+		return openedPaths(names, this.session);
+	}
+
+	/** The scan starts without waiting. */
+	readonly waitsFor = () => undefined;
 
 	async execute(
 		_toolCallId: string,

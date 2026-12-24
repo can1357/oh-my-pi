@@ -462,7 +462,8 @@ export class InternalUrlRouter {
 				const [name = named] = handler.openedNames?.(url, context) ?? [];
 				if (seen.has(name)) continue;
 				seen.add(name);
-				lookups.push({ prefix: `${scheme}://`, load: async () => handler.otherNames?.(url, context) });
+				const end = handler.otherNamesEnd?.(url);
+				lookups.push({ prefix: `${scheme}://`, end, load: async () => handler.otherNames?.(url, context) });
 			} catch {
 				// The tool refuses the URL with this error: no file is opened.
 			}

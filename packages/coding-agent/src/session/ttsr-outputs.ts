@@ -46,7 +46,7 @@ interface MatcherHookResults {
 	matcherPaths: readonly string[] | undefined;
 	matcherDigest: string | undefined;
 	matcherEntries: MatcherEntries | undefined;
-	matcherSections: readonly { path: string; text: string; partial?: boolean }[] | undefined;
+	matcherSections: readonly { path: string; text: string; partial?: boolean; paths?: readonly string[] }[] | undefined;
 }
 type MatcherHookResult<H extends TtsrMatcherHook> = MatcherHookResults[H];
 
@@ -328,7 +328,11 @@ export class TtsrToolInspector {
 				}
 				outputs.push({
 					content: section.text,
-					context: { ...this.perFileContext(context, section.path), partial: section.partial },
+					context: {
+						...this.perFileContext(context, section.path),
+						...(section.paths && this.#namedPaths(section.paths)),
+						partial: section.partial,
+					},
 					subject: `\`${toolCall.name}\` call on \`${section.path}\``,
 				});
 			}
@@ -406,16 +410,22 @@ export class TtsrToolInspector {
 	/** The files a call names, and the paths telling its text's language when they are not those. */
 	#callPaths(toolCall: ToolCall, tool: TtsrTool | undefined): Pick<TtsrMatchContext, "filePaths" | "languagePaths"> {
 		const args = toolCall.arguments ?? {};
-		const paths = (named: readonly string[] = []) => {
-			const filePaths = new Set(named.flatMap(filePath => this.#normalizePathCandidates(filePath)));
-			if (filePaths.size === 0) return undefined;
-			return {
-				filePaths: Array.from(filePaths),
-				languagePaths: this.#gate && named.flatMap(filePath => this.#openedNames(filePath)),
-			};
+		const opened = this.#gate && this.#namedPaths(this.#callHook(tool, "openedPaths", args));
+		return (
+			opened ??
+			this.#namedPaths(this.#callHook(tool, "matcherPaths", args)) ??
+			this.#namedPaths(this.#pathsFromArgs(args)) ??
+			{}
+		);
+	}
+
+	#namedPaths(named: readonly string[] = []): Pick<TtsrMatchContext, "filePaths" | "languagePaths"> | undefined {
+		const filePaths = new Set(named.flatMap(filePath => this.#normalizePathCandidates(filePath)));
+		if (filePaths.size === 0) return undefined;
+		return {
+			filePaths: Array.from(filePaths),
+			languagePaths: this.#gate && named.flatMap(filePath => this.#openedNames(filePath)),
 		};
-		const opened = this.#gate && paths(this.#callHook(tool, "openedPaths", args));
-		return opened ?? paths(this.#callHook(tool, "matcherPaths", args)) ?? paths(this.#pathsFromArgs(args)) ?? {};
 	}
 
 	#pathsFromArgs(args: unknown): string[] {
