@@ -6,6 +6,8 @@ import * as logger from "../src/logger";
 import { RotatingFileSink } from "../src/logger/rotating-file";
 
 const FLUSH_BYTES = 64 * 1024;
+/** The real calls, for the simulated disk; the tests spy on the ones in `fs`. */
+const { writeSync, readSync, fstatSync } = fs;
 
 let dir: string;
 let writeSpy: Mock<typeof fs.writeSync>;
@@ -106,18 +108,45 @@ describe("logger file batching", () => {
 });
 
 describe("background log writes", () => {
-	type WriteDone = (error: Error | null, written: number) => void;
+	type Done = (error: Error | null, result: number) => void;
 	/** Background writes the disk has not finished: `land` puts one in the file, `report` tells the sink, `finish` does both, `fail` reports an error. */
-	let stuck: { land(): number; report(written: number): void; finish(): void; fail(): void }[];
-	let asyncSpy: Mock<typeof fs.write>;
+	let stuck: { fd: number; land(): number; report(written: number): void; finish(): void; fail(): void }[];
+	/** Finished background reads whose callbacks wait until the thread is idle. */
+	let reads: (() => void)[];
+	/** Blocking calls that can wait for the disk without writing a record. */
+	let blockingLooks: Mock<(...args: never[]) => unknown>[];
+	let sink: RotatingFileSink;
+
+	const DAY = "2026-01-01";
+	const log = (day = DAY, directory = dir) => path.join(directory, `omp.${day}.1234.log`);
+	const lines = (file = log()) => fs.readFileSync(file, "utf8").split(os.EOL).slice(0, -1);
+
+	function openSink(directory = dir, maxBytes = 100 * 1024 * 1024, batchBytes = FLUSH_BYTES): RotatingFileSink {
+		const opened = new RotatingFileSink({
+			directory,
+			filenamePrefix: "omp",
+			filenameSuffix: "1234",
+			maxBytes,
+			maxFiles: 20,
+			batch: { intervalMs: 60_000, maxBytes: batchBytes },
+		});
+		opened.background = true;
+		return opened;
+	}
+
+	/** The oldest background write; fails the test when records were written some other way. */
+	function takeStuck() {
+		expect(stuck.length, "background writes running").toBeGreaterThan(0);
+		return stuck.shift()!;
+	}
 
 	/** Run `body` on a clock that only `sleepSync` and `body` itself advance; `onSleep` runs in each sleep. */
-	function withClock(body: (clock: { ms: number }) => void, onSleep?: () => void): void {
+	function withClock(body: (clock: { ms: number }) => void, onSleep?: (clock: { ms: number }) => void): void {
 		const clock = { ms: 0 };
 		const now = spyOn(performance, "now").mockImplementation(() => clock.ms);
 		const sleep = spyOn(Bun, "sleepSync").mockImplementation(ms => {
 			clock.ms += Number(ms);
-			onSleep?.();
+			onSleep?.(clock);
 		});
 		try {
 			body(clock);
@@ -129,139 +158,179 @@ describe("background log writes", () => {
 
 	beforeEach(() => {
 		stuck = [];
-		asyncSpy = spyOn(fs, "write").mockImplementation(((
+		reads = [];
+		const idle = () => {
+			for (const report of reads.splice(0)) report();
+		};
+		spyOn(fs, "write").mockImplementation(((
 			fd: number,
 			data: Uint8Array,
 			offset: number,
 			length: number,
 			_position: null,
-			done: WriteDone,
+			done: Done,
 		) => {
-			const land = () => fs.writeSync(fd, data, offset, length);
+			const land = () => writeSync(fd, data, offset, length);
+			const report = (written: number) => {
+				idle();
+				done(null, written);
+			};
 			stuck.push({
+				fd,
 				land,
-				report: written => done(null, written),
-				finish: () => done(null, land()),
-				fail: () => done(new Error("ENOSPC: no space left on device"), 0),
+				report,
+				finish: () => report(land()),
+				fail: () => {
+					idle();
+					done(new Error("ENOSPC: no space left on device"), 0);
+				},
 			});
 		}) as unknown as typeof fs.write);
-		logger.setTransports({ console: false, file: dir });
-		logger.setBackgroundWrites(true);
+		// A pool thread fills the buffer at once, but its callback needs this thread.
+		spyOn(fs, "read").mockImplementation(((
+			fd: number,
+			data: Uint8Array,
+			offset: number,
+			length: number,
+			position: number,
+			done: Done,
+		) => {
+			const read = readSync(fd, data, offset, length, position);
+			reads.push(() => done(null, read));
+		}) as unknown as typeof fs.read);
+		spyOn(fs, "fstat").mockImplementation(((fd: number, done: (error: null, stats: fs.Stats) => void) =>
+			done(null, fstatSync(fd))) as unknown as typeof fs.fstat);
+		blockingLooks = [spyOn(fs, "fstatSync"), spyOn(fs, "readSync")];
+		sink = openSink();
 	});
 
 	afterEach(() => {
-		logger.setBackgroundWrites(false);
-		asyncSpy.mockRestore();
+		vi.restoreAllMocks();
+		sink.background = false;
+		sink.close();
 	});
 
 	test("a warning does not block on the disk, and later records follow it in order", () => {
-		logger.debug("first");
-		logger.warn("second");
-		logger.error("third");
+		sink.write("first", false, DAY);
+		sink.write("second", true, DAY);
+		sink.write("third", true, DAY);
 		expect(writeSpy).not.toHaveBeenCalled();
 		expect(stuck).toHaveLength(1);
-		stuck.shift()!.finish();
-		stuck.shift()!.finish();
-		expect(messages(dir)).toEqual(["first", "second", "third"]);
+		takeStuck().finish();
+		takeStuck().finish();
+		expect(lines()).toEqual(["first", "second", "third"]);
+	});
+
+	test("no log call asks the disk anything on the calling thread, not even with too much waiting", () => {
+		const padding = "p".repeat(1024 * 1024);
+		withClock(clock => {
+			for (const record of ["one", "two", "three"]) {
+				sink.write(record, true, DAY);
+				takeStuck().finish();
+			}
+			sink.write("running", true, DAY);
+			clock.ms += 1_000;
+			for (let index = 0; index < 6; index++) {
+				sink.write(padding, true, DAY);
+				clock.ms += 100;
+			}
+			sink.flush();
+		});
+		expect(writeSpy).not.toHaveBeenCalled();
+		for (const look of blockingLooks) expect(look).not.toHaveBeenCalled();
 	});
 
 	test("flush waits for the running write and puts the newest record after it", () => {
-		logger.warn("running");
-		logger.error("fatal");
+		sink.write("running", true, DAY);
+		sink.write("fatal", true, DAY);
 		// The write lands while flush blocks this thread, so its callback cannot run.
-		const sleep = spyOn(Bun, "sleepSync").mockImplementation(() => {
-			stuck.shift()?.land();
-		});
-		try {
-			logger.flush();
-		} finally {
-			sleep.mockRestore();
-		}
-		expect(messages(dir)).toEqual(["running", "fatal"]);
+		withClock(
+			() => sink.flush(),
+			() => stuck.shift()?.land(),
+		);
+		expect(lines()).toEqual(["running", "fatal"]);
 	});
 
 	test.each([
 		["closing during a stuck write keeps its batch out of the next opened file", ""],
 		["closing does so too when redirected output has grown the log past the batch", "o".repeat(4096)],
 	])("%s", (_name, redirected) => {
-		logger.warn("late");
-		logger.warn("behind it");
-		const log = logger.currentLogFile()!;
-		const fd = asyncSpy.mock.calls[0]![0];
-		fs.appendFileSync(log, redirected);
-		let clock = 0;
-		const now = spyOn(performance, "now").mockImplementation(() => (clock += 1_500));
-		try {
-			logger.setTransports({ console: false, file: false });
-		} finally {
-			now.mockRestore();
-		}
+		sink.write("late", true, DAY);
+		sink.write("behind it", true, DAY);
+		fs.appendFileSync(log(), redirected);
+		withClock(() => sink.close());
 		const other = fs.openSync(path.join(dir, "other"), "w");
-		stuck.shift()!.finish();
-		stuck.shift()!.finish();
+		const first = takeStuck();
+		first.finish();
+		takeStuck().finish();
 		fs.closeSync(other);
 		expect(fs.readFileSync(path.join(dir, "other"), "utf8")).toBe("");
-		expect(fs.readFileSync(log, "utf8")).toMatch(/"message":"late".*\n.*"message":"behind it"/);
-		expect(() => fs.fstatSync(fd)).toThrow("EBADF");
+		expect(fs.readFileSync(log(), "utf8")).toBe(`${redirected}late${os.EOL}behind it${os.EOL}`);
+		expect(() => fs.fstatSync(first.fd)).toThrow("EBADF");
 	});
 
-	test("flush does not mistake redirected output for its running write", () => {
-		logger.warn("running");
-		logger.error("fatal");
-		fs.appendFileSync(logger.currentLogFile()!, `${JSON.stringify({ message: "x".repeat(4096) })}${os.EOL}`);
-		const sleep = spyOn(Bun, "sleepSync").mockImplementation(() => {
-			stuck.shift()?.land();
-		});
-		try {
-			logger.flush();
-		} finally {
-			sleep.mockRestore();
-		}
-		expect(messages(dir).slice(1)).toEqual(["running", "fatal"]);
+	test("flush finds its running write behind any amount of redirected output", () => {
+		sink.write("running", true, DAY);
+		sink.write("fatal", true, DAY);
+		fs.appendFileSync(log(), `${"x".repeat(1024 * 1024)}${os.EOL}`);
+		withClock(
+			() => sink.flush(),
+			clock => {
+				if (clock.ms >= 50) stuck.shift()?.land();
+			},
+		);
+		expect(lines().slice(1)).toEqual(["running", "fatal"]);
+	});
+
+	test("flush does not mistake an earlier equal record for its running write", () => {
+		sink.write("same", true, DAY);
+		fs.appendFileSync(log(), `redirected${os.EOL}`);
+		takeStuck().finish();
+		sink.write("same", true, DAY);
+		sink.write("fatal", true, DAY);
+		withClock(() => sink.flush());
+		expect(writeSpy).not.toHaveBeenCalled();
+		takeStuck().finish();
+		takeStuck().finish();
+		expect(lines()).toEqual(["redirected", "same", "same", "fatal"]);
 	});
 
 	test("after background mode ends, a warning is on disk when the call returns, behind the write still running", () => {
-		logger.warn("running");
-		logger.setBackgroundWrites(false);
+		sink.write("running", true, DAY);
+		sink.background = false;
 		withClock(
-			() => logger.warn("after"),
+			() => sink.write("after", true, DAY),
 			() => stuck.shift()?.land(),
 		);
-		expect(messages(dir)).toEqual(["running", "after"]);
+		expect(lines()).toEqual(["running", "after"]);
 	});
 
 	test("after a failed write, flush still waits for a slow one, so the fatal record is saved", () => {
-		withClock(clock => {
-			logger.warn("lost");
-			stuck.shift()!.fail();
-			logger.error("slow");
-			logger.error("fatal");
-			clock.ms = 0;
-			const sleep = spyOn(Bun, "sleepSync").mockImplementation(ms => {
-				clock.ms += Number(ms);
+		sink.write("lost", true, DAY);
+		takeStuck().fail();
+		sink.write("slow", true, DAY);
+		sink.write("fatal", true, DAY);
+		withClock(
+			() => sink.flush(),
+			clock => {
 				if (clock.ms >= 150) stuck.shift()?.land();
-			});
-			try {
-				logger.flush();
-			} finally {
-				sleep.mockRestore();
-			}
-		});
-		expect(messages(dir)).toEqual(["slow", "fatal"]);
+			},
+		);
+		expect(lines()).toEqual(["slow", "fatal"]);
 	});
 
 	test("flushes behind a stuck write give up after 2 s in total, without a blocking write to the same file", () => {
-		logger.warn("running");
-		logger.error("fatal");
+		sink.write("running", true, DAY);
+		sink.write("fatal", true, DAY);
 		withClock(clock => {
-			logger.flush();
-			logger.flush();
+			sink.flush();
+			sink.flush();
 			expect(clock.ms).toBeLessThanOrEqual(2_000);
 		});
 		expect(writeSpy).not.toHaveBeenCalled();
-		stuck.shift()!.finish();
-		stuck.shift()!.finish();
-		expect(messages(dir)).toEqual(["running", "fatal"]);
+		takeStuck().finish();
+		takeStuck().finish();
+		expect(lines()).toEqual(["running", "fatal"]);
 	});
 
 	test("a full file rotates although records keep arriving during every write", () => {
@@ -269,21 +338,14 @@ describe("background log writes", () => {
 		const writeAll = (name: string, background: boolean) => {
 			const directory = path.join(dir, name);
 			fs.mkdirSync(directory);
-			const sink = new RotatingFileSink({
-				directory,
-				filenamePrefix: "omp",
-				filenameSuffix: "1234",
-				maxBytes: 1_000,
-				maxFiles: 20,
-				batch: { intervalMs: 60_000, maxBytes: 500 },
-			});
-			sink.background = background;
+			const rotating = openSink(directory, 1_000, 500);
+			rotating.background = background;
 			records.forEach((record, index) => {
-				sink.write(record);
+				rotating.write(record);
 				if (index % 3 === 2) stuck.shift()?.finish();
 			});
 			withClock(
-				() => sink.close(),
+				() => rotating.close(),
 				() => stuck.shift()?.land(),
 			);
 			return fs
@@ -295,118 +357,110 @@ describe("background log writes", () => {
 	});
 
 	test("at a day change each record goes to the file of its own day", () => {
-		const sink = new RotatingFileSink({
-			directory: dir,
-			filenamePrefix: "omp",
-			filenameSuffix: "1234",
-			maxBytes: 1_000,
-			maxFiles: 5,
-			batch: { intervalMs: 60_000, maxBytes: FLUSH_BYTES },
-		});
-		sink.background = true;
-		sink.write("old", false, "2026-01-01");
+		sink.write("old", false, DAY);
 		sink.write("new", true, "2026-01-02");
-		while (stuck.length > 0) stuck.shift()!.finish();
-		sink.close();
-		expect(fs.readFileSync(path.join(dir, "omp.2026-01-01.1234.log"), "utf8")).toBe(`old${os.EOL}`);
-		expect(fs.readFileSync(path.join(dir, "omp.2026-01-02.1234.log"), "utf8")).toBe(`new${os.EOL}`);
+		while (stuck.length > 0) takeStuck().finish();
+		expect(lines()).toEqual(["old"]);
+		expect(lines(log("2026-01-02"))).toEqual(["new"]);
 	});
 
 	test("a day change behind a stuck write keeps the order and never writes to a closed descriptor", () => {
-		const sink = new RotatingFileSink({
-			directory: dir,
-			filenamePrefix: "omp",
-			filenameSuffix: "1234",
-			maxBytes: 1_000,
-			maxFiles: 5,
-			batch: { intervalMs: 60_000, maxBytes: FLUSH_BYTES },
-		});
-		sink.background = true;
-		sink.write("old 1", true, "2026-01-01");
-		sink.write("old 2", false, "2026-01-01");
+		sink.write("old 1", true, DAY);
+		sink.write("old 2", false, DAY);
 		sink.write("new", true, "2026-01-02");
-		const oldFd = asyncSpy.mock.calls[0]![0];
 		withClock(() => sink.flush());
 		expect(writeSpy).not.toHaveBeenCalled();
 		// The first write reaches the file, but its callback is still due when flush moves on to the next day.
-		const first = stuck.shift()!;
+		const first = takeStuck();
 		const landed = first.land();
-		sink.flush();
+		withClock(() => sink.flush());
+		expect(lines(log("2026-01-02"))).toEqual(["new"]);
 		const other = fs.openSync(path.join(dir, "other"), "w");
-		expect(other).not.toBe(oldFd);
+		expect(other).not.toBe(first.fd);
 		first.report(landed);
-		expect(() => fs.fstatSync(oldFd)).toThrow("EBADF");
+		expect(() => fs.fstatSync(first.fd)).toThrow("EBADF");
 		sink.write("newer", true, "2026-01-02");
-		stuck.shift()!.finish();
-		sink.close();
+		takeStuck().finish();
 		fs.closeSync(other);
 		expect(fs.readFileSync(path.join(dir, "other"), "utf8")).toBe("");
-		expect(fs.readFileSync(path.join(dir, "omp.2026-01-01.1234.log"), "utf8")).toBe(`old 1${os.EOL}old 2${os.EOL}`);
-		expect(fs.readFileSync(path.join(dir, "omp.2026-01-02.1234.log"), "utf8")).toBe(`new${os.EOL}newer${os.EOL}`);
+		expect(lines()).toEqual(["old 1", "old 2"]);
+		expect(lines(log("2026-01-02"))).toEqual(["new", "newer"]);
 	});
 
 	test("a burst in one turn loses nothing on a healthy disk", () => {
-		asyncSpy.mockRestore();
-		const sink = new RotatingFileSink({
-			directory: dir,
-			filenamePrefix: "omp",
-			filenameSuffix: "1234",
-			maxBytes: 10 * 1024 * 1024,
-			maxFiles: 5,
-			batch: { intervalMs: 60_000, maxBytes: FLUSH_BYTES },
-		});
-		sink.background = true;
+		vi.restoreAllMocks();
 		const records = Array.from({ length: 6_000 }, (_, index) => `${index}`.padEnd(1_000, "x"));
-		for (const record of records) sink.write(record, false, "2026-01-01");
+		for (const record of records) sink.write(record, false, DAY);
 		sink.close();
-		const written = fs.readFileSync(path.join(dir, "omp.2026-01-01.1234.log"), "utf8").split(os.EOL);
-		expect(written.length - 1).toBe(records.length);
-		expect(written.slice(0, -1)).toEqual(records);
+		expect(lines()).toEqual(records);
+	});
+
+	test("a burst after a long turn loses nothing when its write landed, although a pool thread needs time to see it", () => {
+		const records = Array.from({ length: 8 }, (_, index) => `${index}`.padEnd(1024 * 1024, "x"));
+		const readNow = (fs.read as unknown as Mock<(...args: unknown[]) => void>).getMockImplementation()!;
+		const waiting: { due: number; args: unknown[] }[] = [];
+		withClock(
+			clock => {
+				const settle = () => {
+					while (waiting[0] && waiting[0].due <= clock.ms) readNow(...waiting.shift()!.args);
+				};
+				spyOn(fs, "read").mockImplementation(((...args: unknown[]) => {
+					waiting.push({ due: clock.ms + 20, args });
+				}) as unknown as typeof fs.read);
+				sink.write("running", true, DAY);
+				takeStuck().land();
+				clock.ms += 1_000;
+				for (const record of records) {
+					sink.write(record, false, DAY);
+					stuck.shift()?.land();
+					clock.ms += 5;
+					settle();
+				}
+				spyOn(fs, "read").mockImplementation(readNow as unknown as typeof fs.read);
+				for (const { args } of waiting.splice(0)) readNow(...args);
+				sink.close();
+			},
+			() => stuck.shift()?.land(),
+		);
+		expect(lines()).toEqual(["running", ...records]);
 	});
 
 	test("a stuck disk drops waiting records but keeps the newest one", () => {
 		const padding = "p".repeat(1024 * 1024);
 		withClock(clock => {
-			logger.warn("running");
+			sink.write("running", true, DAY);
 			clock.ms += 1_000;
-			for (let index = 0; index < 4; index++) logger.debug("waiting", { index, padding });
-			logger.error("fatal");
+			for (let index = 0; index < 4; index++) {
+				sink.write(padding, false, DAY);
+				clock.ms += 100;
+			}
+			sink.write("fatal", true, DAY);
 		});
-		stuck.shift()!.finish();
-		stuck.shift()!.finish();
-		const text = fs
-			.readdirSync(dir)
-			.map(name => fs.readFileSync(path.join(dir, name), "utf8"))
-			.join("");
+		takeStuck().finish();
+		takeStuck().finish();
+		const text = fs.readFileSync(log(), "utf8");
 		expect(text).toContain("[log] dropped ");
-		expect(text).toContain('"message":"fatal"');
+		expect(lines().at(-1)).toBe("fatal");
 		expect(text.length).toBeLessThan(padding.length * 2);
 	});
 
 	test("the notice counts every byte dropped behind one stuck write, and the next one starts at zero", () => {
-		const sink = new RotatingFileSink({
-			directory: dir,
-			filenamePrefix: "omp",
-			filenameSuffix: "1234",
-			maxBytes: 100 * 1024 * 1024,
-			maxFiles: 5,
-			batch: { intervalMs: 60_000, maxBytes: FLUSH_BYTES },
-		});
-		sink.background = true;
-		const file = path.join(dir, "omp.2026-01-01.1234.log");
 		const record = "x".repeat(1024 * 1024);
 		const notices = () =>
-			[...fs.readFileSync(file, "utf8").matchAll(/dropped (\d+) bytes/g)].map(match => Number(match[1]));
+			[...fs.readFileSync(log(), "utf8").matchAll(/dropped (\d+) bytes/g)].map(match => Number(match[1]));
 		/** Bytes logged behind one stuck write that are not in the file after it. */
 		const missingBehindStuckWrite = (count: number): number => {
-			const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(record).length : 1;
+			const before = fs.existsSync(log()) ? fs.readFileSync(log(), "utf8").split(record).length : 1;
 			withClock(clock => {
-				sink.write("running", true, "2026-01-01");
+				sink.write("running", true, DAY);
 				clock.ms += 1_000;
-				for (let index = 0; index < count; index++) sink.write(record, false, "2026-01-01");
+				for (let index = 0; index < count; index++) {
+					sink.write(record, false, DAY);
+					clock.ms += 100;
+				}
 			});
-			while (stuck.length > 0) stuck.shift()!.finish();
-			const kept = fs.readFileSync(file, "utf8").split(record).length - before;
+			while (stuck.length > 0) takeStuck().finish();
+			const kept = fs.readFileSync(log(), "utf8").split(record).length - before;
 			return (count - kept) * (record.length + os.EOL.length);
 		};
 		// Four records exceed the limit; after a drop one is kept, so 14 records drop four times.
@@ -415,7 +469,6 @@ describe("background log writes", () => {
 		expect(notices()).toEqual([first]);
 		const second = missingBehindStuckWrite(5);
 		expect(notices()).toEqual([first, second]);
-		sink.close();
 	});
 });
 

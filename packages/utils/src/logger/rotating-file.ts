@@ -14,24 +14,37 @@ const BACKGROUND_WAIT_MS = 2_000;
 const MAX_WAITING_BYTES = 4 * 1024 * 1024;
 /** How long a background write runs before it counts as stuck: a fast burst outruns a healthy disk for a moment. */
 const STUCK_AFTER_MS = 250;
+/** Bytes a look reads beyond the records it looks for, so a little redirected output before them costs no second look. */
+const LOOK_AHEAD_BYTES = 256 * 1024;
+/** How long a look gets before records are dropped because it found nothing; a healthy disk answers far sooner. */
+const LOOK_GRACE_MS = 50;
+/** Longest a blocking flush waits before it looks again. */
+const MAX_LOOK_INTERVAL_MS = 100;
+/** Fills a look's window; never part of a record, because UTF-8 has no such byte. */
+const UNREAD = 0xff;
 
 /** The active file's descriptor. */
 interface OpenLogFile {
 	readonly fd: number;
-	/** Background writes that have not reported back. */
-	writes: number;
-	/** The sink is done with it; the last background write closes it. */
+	/** Background operations that have not reported back. */
+	pending: number;
+	/** The sink is done with it; the last background operation closes it. */
 	closing: boolean;
 }
 
-/** A background write that is not known to have finished. */
+/** A background write that has not made way for the next one. */
 interface BackgroundWrite {
 	readonly records: Buffer;
-	/** The file's size before the write. */
-	readonly startSize: number;
+	readonly file: OpenLogFile;
 	readonly startedAt: number;
-	/** File size at which `records` were last looked for, in vain. */
-	checkedSize: number;
+	/** Its callback has run; only the file's new size is still being asked for. */
+	reported: boolean;
+	/** `records` do not start before this file offset. */
+	lookFrom: number;
+	/** What looks read from `lookFrom` on; a pool thread fills it even while this thread is blocked. */
+	window: Buffer | undefined;
+	/** When the last look into `window` started. */
+	lookedAt: number;
 	/** When flushes stop waiting for it; set by the first one that waits. */
 	deadline: number | undefined;
 }
@@ -116,6 +129,11 @@ export class RotatingFileSink {
 	#activePath: string | undefined;
 	/** Size of the active file including the batch being written. */
 	#activeBytes = 0;
+	/**
+	 * Size the active file is known to have reached, so the next batch starts
+	 * there or later. Unlike `#activeBytes` it leaves out batches that failed.
+	 */
+	#landedBytes = 0;
 	#closed = false;
 	// Held append fd: one descriptor per active file instead of
 	// open+write+close per line. It is reopened on rotation and closed on
@@ -148,7 +166,7 @@ export class RotatingFileSink {
 	#openFd(filePath: string): void {
 		this.#closeFd();
 		const fd = fs.openSync(filePath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND);
-		this.#file = { fd, writes: 0, closing: false };
+		this.#file = { fd, pending: 0, closing: false };
 		// A closed sink may still write out what waited for a stuck write, but its successor has the active log.
 		if (this.#closed) return;
 		try {
@@ -158,13 +176,18 @@ export class RotatingFileSink {
 		}
 	}
 
-	/** Close the active file, or leave that to its last background write: a closed number is soon another file's. */
+	/** Close the active file, or leave that to its last background operation: a closed number is soon another file's. */
 	#closeFd(): void {
 		const file = this.#file;
 		if (!file) return;
 		this.#file = undefined;
 		file.closing = true;
-		if (file.writes === 0) closeQuietly(file.fd);
+		if (file.pending === 0) closeQuietly(file.fd);
+	}
+
+	/** A background operation on `file` reported back. */
+	#release(file: OpenLogFile): void {
+		if (--file.pending === 0 && file.closing) closeQuietly(file.fd);
 	}
 
 	/**
@@ -187,7 +210,8 @@ export class RotatingFileSink {
 			this.#flushTimer = setTimeout(this.#flushFromTimer, batch.intervalMs);
 			this.#flushTimer.unref();
 		}
-		if (this.#writing && this.#queuedBytes > MAX_WAITING_BYTES) this.#relieve(this.#writing);
+		// Halfway to the limit, so a look has had time to run before anything is dropped.
+		if (this.#writing && this.#queuedBytes > MAX_WAITING_BYTES / 2) this.#relieve(this.#writing);
 	}
 
 	/** Start writing the queued records, or do it before returning unless in {@link background} mode. */
@@ -216,6 +240,7 @@ export class RotatingFileSink {
 				const written = fs.writeSync(this.#file!.fd, buf, off);
 				if (written <= 0) break;
 				off += written;
+				this.#landedBytes += written;
 			}
 		} finally {
 			// What is left belongs to the next file.
@@ -267,47 +292,91 @@ export class RotatingFileSink {
 		const file = this.#file!;
 		const writing: BackgroundWrite = {
 			records: buf,
-			startSize: fs.fstatSync(file.fd).size,
+			file,
 			startedAt: performance.now(),
-			checkedSize: 0,
+			reported: false,
+			lookFrom: this.#landedBytes,
+			window: undefined,
+			lookedAt: 0,
 			deadline: undefined,
 		};
 		this.#writing = writing;
-		file.writes++;
+		file.pending++;
 		const writeFrom = (off: number): void => {
 			fs.write(file.fd, buf, off, buf.length - off, null, (error, written) => {
 				// Once the records were seen in the file, only the descriptor is left to settle.
-				const current = this.#writing === writing;
-				if (current && !error && written > 0 && off + written < buf.length) return writeFrom(off + written);
-				if (--file.writes === 0 && file.closing) closeQuietly(file.fd);
-				if (!current) return;
-				this.#writing = undefined;
-				this.#flushFromTimer();
-				if (this.#closed && !this.#writing) this.#closeFd();
+				if (this.#writing !== writing) return this.#release(file);
+				if (!error) {
+					this.#landedBytes += written;
+					if (written > 0 && off + written < buf.length) return writeFrom(off + written);
+				}
+				writing.reported = true;
+				// Redirected output may have moved the end of the file. The next batch must
+				// not be looked for before it, where an equal batch may already be.
+				fs.fstat(file.fd, (statError, stats) => {
+					this.#release(file);
+					if (this.#writing !== writing) return;
+					if (!statError) this.#landedBytes = stats.size;
+					this.#writing = undefined;
+					this.#flushFromTimer();
+					if (this.#closed && !this.#writing) this.#closeFd();
+				});
 			});
 		};
 		writeFrom(0);
 	}
 
-	/** Whether the background write's records are in the file; its callback cannot say so before this thread is idle. */
+	/**
+	 * Read the part of the file where the background write's records belong, on a
+	 * pool thread: on a slow disk even asking for the file's size can block.
+	 */
+	#look(writing: BackgroundWrite): void {
+		const { file, records } = writing;
+		const window = (writing.window ??= Buffer.alloc(records.length + LOOK_AHEAD_BYTES, UNREAD));
+		writing.lookedAt = performance.now();
+		file.pending++;
+		fs.read(file.fd, window, 0, window.length, writing.lookFrom, () => this.#release(file));
+	}
+
+	/**
+	 * Whether the background write is done, as far as its callback or a {@link #look}
+	 * shows; the callback cannot run before this thread is idle. Never touches the disk.
+	 */
 	#hasLanded(writing: BackgroundWrite): boolean {
-		const { startSize, records } = writing;
-		const fd = this.#file!.fd;
-		const { size } = fs.fstatSync(fd);
+		if (writing.reported) return true;
+		const { records, window } = writing;
+		if (!window || window[records.length - 1] === UNREAD) return false;
+		// Read before the search: a look may fill the rest of the window meanwhile.
+		const full = window[window.length - 1] !== UNREAD;
 		// Redirected terminal output is appended to the same file, so its size alone proves nothing.
-		if (size === writing.checkedSize || size < startSize + records.length) return false;
-		writing.checkedSize = size;
-		const added = Buffer.allocUnsafe(size - startSize);
-		return added.subarray(0, fs.readSync(fd, added, 0, added.length, startSize)).includes(records);
+		const at = window.indexOf(records);
+		if (at >= 0) {
+			this.#landedBytes = writing.lookFrom + at + records.length;
+			return true;
+		}
+		if (full) {
+			// All of it is other output: look further on, from where the records could still start.
+			writing.lookFrom += window.length - records.length + 1;
+			writing.window = undefined;
+		}
+		return false;
 	}
 
 	/** Block until no background write is running; false when it is still not done at its deadline. */
 	#awaitBackgroundWrite(): boolean {
 		const writing = this.#writing;
 		if (!writing) return true;
-		writing.deadline ??= performance.now() + BACKGROUND_WAIT_MS;
+		const waitingSince = performance.now();
+		writing.deadline ??= waitingSince + BACKGROUND_WAIT_MS;
+		let nextLookAt = waitingSince;
 		while (!this.#hasLanded(writing)) {
-			if (performance.now() >= writing.deadline) return false;
+			const now = performance.now();
+			if (now >= writing.deadline) return false;
+			if (!writing.window || now >= nextLookAt) {
+				this.#look(writing);
+				// Ever less often: on a stuck disk each look may hold a pool thread.
+				nextLookAt = now + Math.min(MAX_LOOK_INTERVAL_MS, 1 + (now - waitingSince) / 2);
+			}
 			Bun.sleepSync(1);
 		}
 		this.#writing = undefined;
@@ -315,8 +384,9 @@ export class RotatingFileSink {
 	}
 
 	/**
-	 * Too much waits for the background write. If it is done, go on with the next
-	 * batch; if it is stuck, keep only the newest record, which says why a process ended.
+	 * Much waits for the background write. If it is done, go on with the next
+	 * batch; if it is stuck and too much waits, keep only the newest record, which
+	 * says why a process ended.
 	 */
 	#relieve(writing: BackgroundWrite): void {
 		if (this.#hasLanded(writing)) {
@@ -324,8 +394,14 @@ export class RotatingFileSink {
 			this.#flushFromTimer();
 			return;
 		}
+		const now = performance.now();
+		const stuckAt = writing.startedAt + STUCK_AFTER_MS;
+		// One look now and one once the write counts as stuck, not one per record: on
+		// a stuck disk each may hold a pool thread.
+		if (!writing.window || (now >= stuckAt && writing.lookedAt < stuckAt)) this.#look(writing);
+		if (now < stuckAt || now - writing.lookedAt < LOOK_GRACE_MS || this.#queuedBytes <= MAX_WAITING_BYTES) return;
 		const newest = this.#queue.at(-1);
-		if (!newest || this.#queue.length === 1 || performance.now() - writing.startedAt < STUCK_AFTER_MS) return;
+		if (!newest || this.#queue.length === 1) return;
 		this.#droppedBytes += this.#queuedBytes - newest.bytes;
 		this.#queue = [newest];
 		this.#queuedBytes = newest.bytes;
@@ -385,6 +461,7 @@ export class RotatingFileSink {
 		} catch {
 			this.#activeBytes = 0;
 		}
+		this.#landedBytes = this.#activeBytes;
 	}
 
 	#registerFile(filePath: string): void {
