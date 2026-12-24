@@ -576,6 +576,11 @@ export class TurnRecovery {
 	#takenSagasEnded: PromiseWithResolvers<void> | undefined;
 	/** Stops the extension wait of each retry end being delivered ({@link #deliverRetryEnd}); a session abort calls them. */
 	readonly #endDeliveryReleases = new Set<() => void>();
+	/**
+	 * Failures whose policy call ended in a cancel of their retry saga. The session can ask the policy again for the same
+	 * failure on another route, and that call must not retry what the user cancelled.
+	 */
+	readonly #cancelEndingFailures = new WeakSet<AssistantMessage>();
 	#retrySagaCount = 0;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
@@ -3539,7 +3544,9 @@ export class TurnRecovery {
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		const joined: { saga?: RetrySaga } = {};
 		try {
-			return await this.#applyRetryPolicy(message, joined, options);
+			const retried = await this.#applyRetryPolicy(message, joined, options);
+			if (!retried && joined.saga?.cancelRequested) this.#cancelEndingFailures.add(message);
+			return retried;
 		} catch (error) {
 			// The policy's dead ends close their own saga through
 			// #closeRetrySaga, so a write that throws there has already closed
@@ -3574,6 +3581,7 @@ export class TurnRecovery {
 	): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (this.#cancelEndingFailures.has(message)) return false;
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
 		// not a retry loop, so it runs even when the user disabled retries: it switches
 		// the model once and lets the base turn proceed.
@@ -3583,6 +3591,7 @@ export class TurnRecovery {
 		const generation = this.#host.promptGeneration();
 		const cancelled = this.#saga?.cancelRequested ? this.#takeRetrySaga(this.#saga) : undefined;
 		if (cancelled) {
+			this.#cancelEndingFailures.add(message);
 			// The user cancelled this saga while its retried request was in flight: end it with that failure.
 			await this.#closeRetrySaga(
 				cancelled,

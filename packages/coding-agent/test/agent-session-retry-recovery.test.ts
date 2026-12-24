@@ -1821,6 +1821,68 @@ describe("AgentSession retry recovery", () => {
 		]);
 	});
 
+	/** Where `session.abortRetry()` lands among the retry policy's own awaits, and so which check ends the retry. */
+	const policyCancels = [
+		{ seam: "start", where: "as its start is announced" },
+		{ seam: "key", where: "while the Fast degrade looks up the Standard tier's key" },
+		{ seam: "backoff", where: "during its backoff" },
+	] as const;
+
+	// Failure mode: a cancel that lands while the retry policy awaits ends the retry, and the policy reports no retry. A
+	// failed Fireworks Fast turn asks the policy twice, for the Fast degrade and then for the retryable error, so the
+	// second call opens a new retry of the failure the user cancelled and sends it again.
+	it.each(policyCancels)("retries no Fast-tier failure whose retry was cancelled $where", async ({ seam }) => {
+		const fast = getBundledModel("fireworks", "kimi-k3-fast")!;
+		const standard = getBundledModel("fireworks", "kimi-k3")!;
+		harness.auth.keys.setRuntime(fast.provider, "fireworks-test-key");
+		const lookingUp = Promise.withResolvers<void>();
+		const lookedUp = Promise.withResolvers<void>();
+		const getApiKey = harness.registry.getApiKey.bind(harness.registry);
+		// The Standard tier finds no key, so the degrade switches nothing and the failure waits out a same-model backoff.
+		vi.spyOn(harness.registry, "getApiKey").mockImplementation(async (model, ...rest) => {
+			if (model.id !== standard.id) return getApiKey(model, ...rest);
+			lookingUp.resolve();
+			await lookedUp.promise;
+			return undefined;
+		});
+		const { session, mock, retryEndEvents, holdBackoffs } = start({
+			model: fast,
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }] },
+		});
+		const sagas = trackRetrySagas(session);
+		const backoff = holdBackoffs(5);
+		if (seam === "start") {
+			let starts = 0;
+			session.subscribe(event => {
+				if (event.type === "auto_retry_start" && ++starts === 1) session.abortRetry();
+			});
+		}
+		const prompting = session.prompt("Fail on the Fast tier");
+		await lookingUp.promise;
+		if (seam === "key") session.abortRetry();
+		lookedUp.resolve();
+		if (seam === "backoff") {
+			await backoff.held;
+			session.abortRetry();
+		}
+		backoff.release();
+		await prompting;
+		await session.waitForIdle();
+
+		expect({
+			calls: mock.calls.length,
+			sagas: sagas.map(({ type, saga }) => ({ type, saga })),
+			ends: sagaOutcomes(retryEndEvents),
+		}).toEqual({
+			calls: 1,
+			sagas: [
+				{ type: "auto_retry_start", saga: 1 },
+				{ type: "auto_retry_end", saga: 1 },
+			],
+			ends: [{ saga: 1, success: false, attempt: 1, finalError: "Retry cancelled" }],
+		});
+	});
+
 	it("one cancel stops a retried request in flight and ends the retry", async () => {
 		const inFlight = Promise.withResolvers<void>();
 		const { session, agent, mock, retryEndEvents, prompt } = start({

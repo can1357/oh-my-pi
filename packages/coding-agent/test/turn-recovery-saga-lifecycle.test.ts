@@ -637,4 +637,44 @@ describe("TurnRecovery retry saga lifecycle", () => {
 			retryPromise: undefined,
 		});
 	});
+
+	// Failure mode: the session asks the policy again for a failure on another route (a Fireworks Fast turn asks for its
+	// degrade, then for its retryable error). Each failure of a cancelled saga, the one that closed it and the one whose
+	// call that close stopped, then opens a new saga and retries what the user cancelled.
+	it("retries neither failure of a cancelled saga when the session asks the policy again", async () => {
+		const run = createRecovery();
+		run.gates.start.release();
+		run.gates.wait.release();
+		let saves = 0;
+		// Only the first failure's attempt save waits, so the second failure's call saves its turn without waiting for it.
+		run.host.waitForSessionMessagePersistence = () => (++saves === 1 ? run.gates.save.pass() : Promise.resolve());
+		const first = overloaded();
+		const second = assistant(sonnet, {
+			stopReason: "error",
+			errorMessage: "503 service unavailable: upstream reset",
+		});
+		const firstCall = run.recovery.handleRetryableError(first);
+		await run.gates.save.entered;
+		run.recovery.abortRetry();
+		// The cancelled saga is still open, so the second failure's call closes it with that failure.
+		const secondOutcomes = [
+			await run.recovery.handleRetryableError(second),
+			await run.recovery.handleRetryableError(second),
+		];
+		run.gates.save.release();
+		const firstOutcomes = [await firstCall, await run.recovery.handleRetryableError(first)];
+		await Promise.all(run.ends);
+
+		expect({
+			outcomes: { first: firstOutcomes, second: secondOutcomes },
+			events: sagaEvents(run.events).map(({ type, saga }) => ({ type, saga })),
+			closedWith: run.events.flatMap(event => (event.type === "auto_retry_end" ? [event.finalError] : [])),
+			retryPromise: run.recovery.retryPromise,
+		}).toEqual({
+			outcomes: { first: [false, false], second: [false, false] },
+			events: [{ type: "auto_retry_end", saga: 1 }],
+			closedWith: ["503 service unavailable: upstream reset"],
+			retryPromise: undefined,
+		});
+	});
 });
