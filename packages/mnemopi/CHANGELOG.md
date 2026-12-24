@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Memory recall now finds names containing a tab or line break when the query uses the same spacing.
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed

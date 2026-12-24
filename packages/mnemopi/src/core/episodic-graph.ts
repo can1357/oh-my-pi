@@ -546,7 +546,7 @@ export class EpisodicGraph {
 	findGistsByParticipant(participant: string): Gist[] {
 		const rows = this.db
 			.query("SELECT * FROM gists WHERE participants_json LIKE ? ORDER BY timestamp DESC")
-			.all(`%"${participant}"%`) as GistRow[];
+			.all(`%${JSON.stringify(participant)}%`) as GistRow[];
 		return rows.map(rowToGist);
 	}
 	ingestMemory(content: string, memoryId: string, options: IngestOptions = {}): IngestResult {
