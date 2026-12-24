@@ -60,18 +60,24 @@ bun install -g @oh-my-pi/pi-coding-agent
 **Nix**
 
 ```sh
-# Run without installing
-nix run github:can1357/oh-my-pi
+# 直接运行预编译版本，支持 Linux 和 macOS（x86_64 和 ARM64）
+nix run github:can1357/oh-my-pi/nix-release
 
-# Or install into the active profile (Nix < 2.30: `nix profile install`)
-nix profile add github:can1357/oh-my-pi
+# 或安装到当前配置（Nix < 2.30 使用 `nix profile install`）
+nix profile add github:can1357/oh-my-pi/nix-release
+
+# 从源码编译。可将 main 替换为测试版标签或提交哈希。
+nix run github:can1357/oh-my-pi/main
 ```
 
-Flake 使用者可以使用 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 或 `homeManagerModules.default`。Home Manager 配置可以安装 OMP 并以声明式方式管理其设置：
+`nix-release` 分支跟踪稳定版。将 `flake.lock` 提交到版本库，即可在不同机器上使用相同版本。升级时运行 `nix flake update omp`，无需修改 URL。
+
+预编译版和源码版 flake 都提供 `packages.<system>.omp`、`overlays.default`、`nixosModules.default` 和 `homeManagerModules.default`（Linux 上同样支持 `cudaSupport` 和 `withWaylandScreencast` 覆盖项）。以 Home Manager 为例：
 
 ```nix
 {
-  inputs.omp.url = "github:can1357/oh-my-pi";
+  inputs.omp.url = "github:can1357/oh-my-pi/nix-release";
+  # 如需从源码编译，将 URL 改为 "github:can1357/oh-my-pi/main"。
 
   # In your Home Manager module:
   imports = [ inputs.omp.homeManagerModules.default ];
