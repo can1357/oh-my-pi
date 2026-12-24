@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Approving a plan form left open after stopping its turn in an ACP client no longer turns plan mode off ([#NNNN](https://github.com/can1357/oh-my-pi/pull/NNNN) by [@jorgoose](https://github.com/jorgoose)).
+- Approving a plan form left open after stopping its turn in an ACP client no longer turns plan mode off ([#24161](https://github.com/can1357/oh-my-pi/pull/24161) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.14] - 2026-12-24
 
