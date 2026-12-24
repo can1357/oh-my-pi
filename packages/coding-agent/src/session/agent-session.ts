@@ -46,7 +46,6 @@ import {
 	type ThinkingLevel,
 	type ToolCallContext,
 	type ToolChoiceDirective,
-	type WireTools,
 	systemPromptHash,
 	wireModelKey,
 	wireToolsHash,
@@ -140,7 +139,6 @@ import {
 	stringProperty,
 	toError,
 	untilAborted,
-	VERSION,
 	withTimeout,
 	spillUrl,
 	withFileLock,
@@ -2540,9 +2538,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
 				delivery = this.yieldQueue.takeIdle();
 				const delivered = delivery.messages;
-				return this.agent.prompt(
-					delivered.length > 0 ? [...records, ...this.#withPreludeGuide(delivered)] : records,
-				);
+				return this.agent.prompt([
+					...this.#tools.takeUpdateNotices(),
+					...records,
+					...(delivered.length > 0 ? this.#withPreludeGuide(delivered) : []),
+				]);
 			})
 			.catch(error => {
 				// The loop commits its prompt messages as it starts: deliveries of a turn that never
@@ -3344,7 +3344,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let turnError: unknown;
 				const inFlightEpoch = this.#beginInFlight();
 				try {
-					await this.agent.prompt(messages.length === 1 ? first : messages);
+					await this.agent.prompt([...this.#tools.takeUpdateNotices(), ...messages]);
 				} catch (error) {
 					turnError = error;
 					throw error;
@@ -3483,6 +3483,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptCachePersistentFor(modelKey) ||
 				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
 			onHeadFolded: fold => this.#onHeadFolded(fold),
+			cachedPromptTokens: () => {
+				const observed = this.#branchPromptCacheObservation();
+				return observed ? promptTokensOf(observed.reply.usage) : 0;
+			},
 			persistedHead: model => this.#persistedHeadFor(model),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
@@ -3985,7 +3989,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		// Every model call folds held head drift when that has become free (cold cache, forced event, model switch).
-		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook((_signal, context) => this.#tools.reconcileHead(context.messages)),
+		);
 		// Model and thinking changes are committed by the call that sends them, not when they are picked.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#commitRequestShape()));
 		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
@@ -7086,7 +7092,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					if (!this.agent.state.isStreaming) onStart?.();
+					if (!this.agent.state.isStreaming) {
+						onStart?.();
+						// A turn restored after an update has no prompt to bring its notices. Nothing may come
+						// between calls about to run again and their results.
+						if (!queuedOnly && this.agent.state.messages.at(-1)?.role !== "assistant") {
+							for (const notice of this.#tools.takeUpdateNotices()) this.#appendCustomMessage(notice);
+						}
+					}
 					await this.agent.continue(signal, request.options);
 					return { status: "completed" };
 				} catch (error) {
@@ -8078,7 +8091,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
 		// A fold that reproduced the branch's persisted head changes nothing on the wire, and on disk only
-		// the security settings and command schemas a resume compares.
+		// the security settings, command help and preludes a resume compares.
 		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
 		const sameBytes =
 			persisted?.modelKey === fold.modelKey &&
@@ -8087,7 +8100,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			sameBytes &&
 			persisted.security === fold.security &&
-			Bun.deepEquals(persisted.toolCommands, fold.toolCommands)
+			Bun.deepEquals(persisted.toolCommands, fold.toolCommands) &&
+			Bun.deepEquals(persisted.evalPreludes, fold.evalPreludes)
 		) {
 			return;
 		}
@@ -8212,13 +8226,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightFold = undefined;
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
 		const data: PersistedHeadData = {
-			version: VERSION,
+			version: fold.version,
 			modelKey: fold.modelKey,
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
 			security: fold.security,
 			toolCommands: fold.toolCommands,
+			evalPreludes: fold.evalPreludes,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -9691,6 +9706,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.systemPromptSources;
 	}
 
+	/** See `SessionTools.withoutForeignDefinitions`. */
+	withoutForeignDefinitions(messages: AgentMessage[]): AgentMessage[] {
+		return this.#tools.withoutForeignDefinitions(messages);
+	}
+
+	/** The current model's committed request head, as persisted. */
+	get committedHead(): PersistedHead | undefined {
+		return this.#tools.committedHead;
+	}
+
 	/** Tool commands the base system prompt lists. */
 	get promptToolCommands(): PromptToolCommands {
 		return this.#tools.promptToolCommands;
@@ -9953,7 +9978,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Opens this fork's head with `owner`'s tool wording where the schemas match (see `SessionTools.adoptWireTools`). */
-	adoptWireTools(owner: WireTools): void {
+	adoptWireTools(owner: PersistedHead): void {
 		this.#tools.adoptWireTools(owner);
 	}
 
@@ -12626,6 +12651,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						expectedContentKey: previewToolCommandMountNotice.contentKey,
 					})
 				: undefined;
+			const updateNotices = this.#tools.takeUpdateNotices(isUserQueuedMessage(message));
 			const toolRosterNotice = isUserQueuedMessage(message) ? this.#tools.takePendingToolRosterNotice() : undefined;
 			const evalPreludeNotice = isUserQueuedMessage(message) ? this.#tools.takeEvalPreludeNotice() : undefined;
 			const mcpInstructionsNotice = isUserQueuedMessage(message)
@@ -12637,6 +12663,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				toolCommandMountNotice ||
 				toolRosterNotice ||
+				updateNotices.length > 0 ||
 				evalPreludeNotice ||
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
@@ -12648,6 +12675,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					0,
 					...(toolCommandMountNotice ? [toolCommandMountNotice] : []),
 					...(toolRosterNotice ? [toolRosterNotice] : []),
+					...updateNotices,
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
@@ -13794,7 +13822,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
-			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
+			const run = this.agent.prompt([...this.#tools.takeUpdateNotices(), ...prepared]);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim

@@ -299,6 +299,7 @@ describe("per-call model advertisement", () => {
 			memoryBackendSession: () => ({}) as never,
 			forcedSeq: () => 0,
 			headFoldAllowed: () => true,
+			cachedPromptTokens: () => 0,
 			onHeadFolded: () => {},
 			persistedHead: () => undefined,
 			clearMemoryPromotionSnapshot: () => {},

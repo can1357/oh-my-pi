@@ -428,7 +428,7 @@ export interface AgentSessionConfig {
 	systemPromptSources?: SystemPromptSources;
 	/** Tool commands the initial base prompt lists, as returned by `buildSystemPrompt`. */
 	toolCommandCatalogNames?: readonly string[];
-	/** Schemas behind the help the initial base prompt inlines for those commands. */
+	/** Hashes of the help the initial base prompt inlines for those commands. */
 	toolCommandHashes?: PromptToolCommands;
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;

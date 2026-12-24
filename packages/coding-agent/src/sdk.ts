@@ -315,7 +315,6 @@ import {
 import {
 	cfgSecuritySettings,
 	collectMountedMCPToolRoutes,
-	parameterHash,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
 	type SkillVisibilitySnapshot,
@@ -407,6 +406,7 @@ import {
 	resolveMountedToolCommandExecutable,
 	toolCommandEntries,
 	toolCommandHostAvailable,
+	toolHelpHash,
 } from "./tools/tool-commands";
 import { ToolConversationState } from "./tools/tool-state";
 import { WriteTool } from "./tools/write";
@@ -5080,7 +5080,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const toolCommandHashes = new Map(
 				ungroupedCommands
 					.filter(tool => !toolCommandPromptDocs?.catalog.has(tool.name))
-					.map(tool => [tool.name, parameterHash(tool)]),
+					.map(tool => [tool.name, toolHelpHash(tool)]),
 			);
 			const projection = projectMountedMCPToolCommandGuidance(collectMountedMCPToolRoutes(ungroupedCommands));
 			const routedCatalogNames = new Set(
@@ -5504,7 +5504,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal, extensions =>
+			const applicable = session?.withoutForeignDefinitions(current) ?? current;
+			const withContext = await extensionRunner.emitContext(applicable, signal, extensions =>
 				session?.noteExtensionPrefixRewrite("context", extensions),
 			);
 			return wrapSteeringForModel(withContext);

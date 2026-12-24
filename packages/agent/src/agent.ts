@@ -755,18 +755,21 @@ export class Agent {
 		return this.#wireTools;
 	}
 
-	/** The tool head {@link commitWireTools} would pin now, without pinning it. Throws on an unserializable schema. */
-	liveWireTools(): WireTools | undefined {
+	/**
+	 * The tool head {@link commitWireTools} would pin now, without pinning it; pass a pinned head's
+	 * `intentTracing` to compare with it. Throws on an unserializable schema.
+	 */
+	liveWireTools(intentTracing = this.#intentTracing): WireTools | undefined {
 		const model = this.#state.model;
 		if (!model) return undefined;
 		const dialect = this.#ownedDialect(model);
-		const options = this.#toolOptions(dialect);
+		const options = { ...this.#toolOptions(dialect), injectIntent: intentTracing };
 		return {
 			modelKey: wireModelKey(model),
 			tools: normalizeTools(this.#toolsForModel(model), options) ?? [],
 			standby: normalizeTools(this.#standbyTools, options) ?? [],
 			dialect,
-			intentTracing: this.#intentTracing,
+			intentTracing,
 			pruned: options.pruneDescriptions === true,
 		};
 	}

@@ -178,6 +178,11 @@ function renderHelp(tool: Tool, descriptionCap?: number): string {
 	return renderToolHelp({ name: tool.name, description, schema: toolWireSchema(tool) });
 }
 
+/** Content hash of the help a system prompt inlines for a built-in command. */
+export function toolHelpHash(tool: Tool): string {
+	return Bun.hash(renderHelp(tool)).toString(36);
+}
+
 /** Prompt section for one mounted tool: a heading over exactly what `--help` prints. */
 function renderHelpSection(tool: Tool, descriptionCap?: number): string {
 	return `## ${tool.name}\n\n${renderHelp(tool, descriptionCap).trimEnd()}`;

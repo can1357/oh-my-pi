@@ -184,7 +184,7 @@ export class TanCommandController {
 		const mountedToolNames = session.getMountedToolCommandNames();
 		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
-		const ownerWire = session.agent.wireTools;
+		const ownerHead = session.committedHead;
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -345,7 +345,7 @@ export class TanCommandController {
 							throw error;
 						}
 						mcpFollower?.bind(clone);
-						if (ownerWire) clone.adoptWireTools(ownerWire);
+						if (ownerHead) clone.adoptWireTools(ownerHead);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
 							task: trimmedWork,

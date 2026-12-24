@@ -58,6 +58,7 @@ const host: SessionToolsHost = {
 	memoryBackendSession: () => ({}) as never,
 	forcedSeq: () => 0,
 	headFoldAllowed: () => true,
+	cachedPromptTokens: () => 0,
 	onHeadFolded: () => {},
 	persistedHead: () => undefined,
 	clearMemoryPromotionSnapshot: () => {},

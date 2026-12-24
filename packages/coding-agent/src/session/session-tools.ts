@@ -4,6 +4,7 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
+	sameToolSchemas,
 	systemPromptHash,
 	type WireTools,
 	wireModelKey,
@@ -64,6 +65,7 @@ import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-noti
 import sessionAgentNoticePrompt from "../prompts/system/session-agent-notice.md" with { type: "text" };
 import skillNoticePrompt from "../prompts/system/skill-notice.md" with { type: "text" };
 import toolCommandMountNoticePrompt from "../prompts/system/tool-command-mount-notice.md" with { type: "text" };
+import toolDefinitionsNoticePrompt from "../prompts/system/tool-definitions-notice.md" with { type: "text" };
 import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" with { type: "text" };
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
 import { type BuildSystemPromptResult, type PromptToolCommands, toolReadsSkillUris } from "../system-prompt";
@@ -92,6 +94,7 @@ import {
 	toolCommandDocsFor,
 	toolCommandEntries,
 	toolCommandHostAvailable,
+	toolHelpHash,
 } from "../tools/tool-commands";
 import type { EditModeSetting } from "../edit/settings";
 import { resolveEditMode } from "../utils/edit-mode";
@@ -181,6 +184,8 @@ export interface SessionToolsHost {
 	 * happened since that fold.
 	 */
 	headFoldAllowed(modelKey: string, foldedAtSeq: number): boolean;
+	/** Prompt tokens of the branch's newest reply that used the prompt cache; 0 without one. */
+	cachedPromptTokens(): number;
 	/** Called after every fold; persists the head and clears an inherited cache key when its bytes changed. */
 	onHeadFolded(fold: HeadFold): void;
 	/** The newest head the branch persisted for `model` (see {@link PersistedHead}), if any. */
@@ -374,6 +379,7 @@ export function projectMountedMCPToolCommandGuidance(
 }
 
 const TOOL_ROSTER_NOTICE_MESSAGE_TYPE = "tool-roster-notice";
+const TOOL_DEFINITIONS_NOTICE_MESSAGE_TYPE = "tool-definitions-notice";
 const TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE = "tool-command-mount-notice";
 const EVAL_PRELUDE_NOTICE_MESSAGE_TYPE = "eval-prelude-notice";
 const MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE = "mcp-instructions-notice";
@@ -418,6 +424,16 @@ interface ToolRosterNoticeDetails {
 	restored?: string[];
 }
 
+/** What one hidden {@link TOOL_DEFINITIONS_NOTICE_MESSAGE_TYPE} message describes. */
+interface ToolDefinitionsNoticeDetails {
+	/** The model whose kept head the notice updates, and the omp version that rendered that head. */
+	modelKey: string;
+	headVersion: string | undefined;
+	/** The omp version the descriptions are from. */
+	version: string;
+	tools: string[];
+}
+
 const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
 
 /**
@@ -432,7 +448,7 @@ export const cfgSecuritySettings = combine({
 const parameterHashes = new WeakMap<object, string>();
 
 /** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
-export function parameterHash(tool: AgentTool): string {
+function parameterHash(tool: AgentTool): string {
 	const parameters = tool.parameters as object;
 	let hash = parameterHashes.get(parameters);
 	if (hash === undefined) {
@@ -552,6 +568,10 @@ interface CommittedHead {
 	readonly security: string | undefined;
 	/** See {@link PersistedHeadData.toolCommands}. */
 	readonly toolCommands: PersistedHeadData["toolCommands"];
+	/** See {@link PersistedHeadData.evalPreludes}. */
+	readonly evalPreludes: readonly string[] | undefined;
+	/** See {@link PersistedHeadData.version}. */
+	readonly version: string | undefined;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -566,6 +586,28 @@ export function headHashes(
 	wire: WireTools | undefined,
 ): { promptHash: string; toolsHash: string } {
 	return { promptHash: systemPromptHash(systemPrompt), toolsHash: wire ? wireToolsHash(wire) : "" };
+}
+
+/**
+ * Most tokens the descriptions an update changed may take in a notice, and their largest share of the
+ * cached prompt; past either, writing the prompt again is the better deal.
+ */
+const DEFINITIONS_MAX_TOKENS = 6000;
+const DEFINITIONS_MAX_SHARE = 0.25;
+
+/**
+ * Whether `head` declares `name` for a mounted bash command, which Cursor requests carry beside the
+ * top-level tools: only the latter have a schema hash on record.
+ */
+function declaredAsCommand({ parameterHashes }: PersistedHead, name: string): boolean {
+	return parameterHashes?.[name] === undefined;
+}
+
+/** The details of a definitions notice; undefined for any other message. */
+function toolDefinitionsOf(message: AgentMessage): ToolDefinitionsNoticeDetails | undefined {
+	return message.role === "custom" && message.customType === TOOL_DEFINITIONS_NOTICE_MESSAGE_TYPE
+		? (message.details as ToolDefinitionsNoticeDetails)
+		: undefined;
 }
 
 /** How the model writes a call to `tool`, beyond the parameters {@link parameterHash} covers. */
@@ -599,10 +641,12 @@ export interface PersistedHeadData {
 	/** The security settings the head was rendered under, serialized. Absent in older entries. */
 	readonly security?: string;
 	/**
-	 * Built-in tool commands the system prompt lists: the schema hash of one whose `--help` it inlines,
-	 * null for one with a catalog line alone. Absent in older entries.
+	 * Built-in tool commands the system prompt lists: the hash of the `--help` it inlines for one, null for
+	 * one with a catalog line alone. Absent in older entries.
 	 */
 	readonly toolCommands?: Readonly<Record<string, string | null>>;
+	/** Names of the eval preludes the head advertises. Absent in older entries. */
+	readonly evalPreludes?: readonly string[];
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -634,6 +678,9 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			toolCommands[name] = hash;
 		}
 	}
+	const evalPreludes = Array.isArray(data.evalPreludes)
+		? data.evalPreludes.filter((name): name is string => typeof name === "string")
+		: undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -644,6 +691,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			parameterHashes,
 			security,
 			toolCommands,
+			evalPreludes,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -667,6 +715,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		parameterHashes,
 		security,
 		toolCommands,
+		evalPreludes,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -680,6 +729,8 @@ export interface HeadsSnapshot {
 
 /** What a fold reports to the host. */
 export interface HeadFold {
+	/** See {@link PersistedHeadData.version}. */
+	readonly version?: string;
 	readonly modelKey: string;
 	readonly systemPrompt: readonly string[];
 	readonly wire: WireTools | undefined;
@@ -691,6 +742,8 @@ export interface HeadFold {
 	readonly security?: string;
 	/** See {@link PersistedHeadData.toolCommands}. */
 	readonly toolCommands?: PersistedHeadData["toolCommands"];
+	/** See {@link PersistedHeadData.evalPreludes}. */
+	readonly evalPreludes?: readonly string[];
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -2232,8 +2285,10 @@ export class SessionTools {
 
 	/** `head` as persisted. */
 	#foldOf(head: CommittedHead): PersistedHead {
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, security, toolCommands } = head;
+		const { version, modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+		const { security, toolCommands, evalPreludes } = head;
 		return {
+			version,
 			modelKey,
 			systemPrompt,
 			wire,
@@ -2242,6 +2297,7 @@ export class SessionTools {
 			parameterHashes: Object.fromEntries(parameterHashes),
 			security,
 			toolCommands,
+			evalPreludes,
 		};
 	}
 
@@ -2258,7 +2314,7 @@ export class SessionTools {
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: Pick<PersistedHead, "parameterHashes" | "security" | "toolCommands"> & { foldedAtSeq: number },
+		restored?: PersistedHead & { foldedAtSeq: number },
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2283,6 +2339,8 @@ export class SessionTools {
 				: Object.fromEntries(
 						[...this.#basePromptToolCommands].filter(([name]) => this.#toolCommands?.builtInNames.has(name)),
 					),
+			evalPreludes: restored ? restored.evalPreludes : this.#promptSurface.evalPreludes.map(({ name }) => name),
+			version: restored ? restored.version : VERSION,
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2306,17 +2364,13 @@ export class SessionTools {
 		]);
 		this.#baseSystemPrompt = restored.systemPrompt;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
-		this.#host.agent.setWireTools(restored.wire);
+		this.#pinWireTools(restored.wire);
 		this.#recordCommittedHead(
 			restored.wire,
-			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
+			restored.wire?.tools.map(tool => tool.name).filter(name => !declaredAsCommand(restored, name)) ??
+				this.getActiveToolNames(),
 			true,
-			{
-				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
-				parameterHashes: restored.parameterHashes,
-				security: restored.security,
-				toolCommands: restored.toolCommands,
-			},
+			{ ...restored, foldedAtSeq: this.#persistedFoldedAtSeq(restored) },
 		);
 		this.#headDrift = true;
 	}
@@ -2336,36 +2390,49 @@ export class SessionTools {
 	}
 
 	/**
-	 * Whether a head another omp version rendered can stay in use under this one. Added, removed and
-	 * reshaped tools ride the roster notice, which needs the declared schemas on record. Not carried: an
-	 * entry without the security settings, commands or schemas it was rendered from, a listed built-in
-	 * command that is gone or whose inlined help has another schema, another tool-call dialect, a declared
-	 * tool that is now a bash command, and a tool the head holds a spec for, withdrawn ones included, that
-	 * is called in another form (grammar, wire name, provider-native), which the notice cannot describe.
+	 * Whether a head another omp version rendered can stay in use under this one. Added and removed tools,
+	 * changed descriptions and eval preludes ride notices. Not carried: an entry that does not record what
+	 * it was rendered from, descriptions inlined into the system prompt (the head keeps no copy to compare),
+	 * a listed built-in command that is gone or whose inlined help changed, another tool-call dialect, a declared tool that is now a bash command, and a tool the head holds a spec for,
+	 * withdrawn ones included, whose parameters or call form (grammar, wire name, provider-native) changed:
+	 * a provider that decodes strictly lets the model write only the declared call.
+	 * A mounted command the head declares as a tool must still be mounted: the notice names no command as
+	 * gone. An MCP one may be missing, since its server can connect later.
 	 */
 	#carriesUpgrade(persisted: PersistedHead): boolean {
-		const { version, wire, parameterHashes, security, toolCommands } = persisted;
-		if (version === undefined || !wire || !parameterHashes || security === undefined || !toolCommands) return false;
+		const { version, wire, parameterHashes, security, toolCommands, evalPreludes } = persisted;
+		if (version === undefined || security === undefined) return false;
+		if (!wire || wire.pruned || !parameterHashes || !toolCommands || !evalPreludes) return false;
 		const mounted = this.#toolCommands?.mountedNames;
 		for (const [name, hash] of Object.entries(toolCommands)) {
 			const tool = mounted?.has(name) ? this.#toolRegistry.get(name) : undefined;
-			if (!tool || (hash !== null && hash !== parameterHash(tool))) return false;
+			if (!tool || (hash !== null && hash !== toolHelpHash(tool))) return false;
 		}
-		if (wire.tools.some(tool => mounted?.has(tool.name))) return false;
 		let live: WireTools | undefined;
 		try {
-			live = this.#host.agent.liveWireTools();
+			live = this.#host.agent.liveWireTools(wire.intentTracing);
 		} catch {
 			// An unserializable schema cannot be compared; a fold reports it.
 			return false;
 		}
-		if (!live || live.dialect !== wire.dialect) return false;
+		if (!live || live.pruned || live.dialect !== wire.dialect) return false;
+		const liveTools = new Map(live.tools.map(tool => [tool.name, tool]));
 		// A disabled tool counts too: enabled later, a carry declares it with the saved spec.
 		return [...wire.tools, ...wire.standby].every(sent => {
-			if (parameterHashes[sent.name] === undefined) return false;
+			if (declaredAsCommand(persisted, sent.name)) {
+				const command = liveTools.get(sent.name);
+				return command ? sameToolSchemas([sent], [command]) : isMCPToolName(sent.name);
+			}
+			if (mounted?.has(sent.name)) return false;
 			const tool = this.#toolRegistry.get(sent.name);
-			return !tool || callForm(sent) === callForm(tool);
+			return !tool || (parameterHashes[sent.name] === parameterHash(tool) && callForm(sent) === callForm(tool));
 		});
+	}
+
+	/** Pins a head sent earlier; live specs follow its description mode, which the model just left may not share. */
+	#pinWireTools(wire: WireTools | undefined): void {
+		this.#host.agent.setWireTools(wire);
+		if (wire) this.#host.agent.pruneToolDescriptions = wire.pruned;
 	}
 
 	/** Makes `head` (folded earlier for the now-current model) the committed head again, bytes unchanged. */
@@ -2379,7 +2446,7 @@ export class SessionTools {
 		this.#basePromptRoutedToolCommandNames = head.routedToolCommandNames;
 		this.#headModelKey = head.modelKey;
 		this.#applyAgentSystemPrompt(head.systemPrompt);
-		this.#host.agent.setWireTools(head.wire);
+		this.#pinWireTools(head.wire);
 		this.#headDrift = true;
 		this.#rosterAdvertised = NO_ROSTER_DIFFERENCE;
 	}
@@ -2387,8 +2454,10 @@ export class SessionTools {
 	/**
 	 * Folds held drift when that has become allowed: called before each model call, after a model
 	 * change and after a forced event. A no-op while the head is current or the change must stay held.
+	 * `messages` are those of a request about to go out: one that would send another version's tool
+	 * descriptions without the notice that replaces them folds instead.
 	 */
-	reconcileHead(): Promise<void> {
+	reconcileHead(messages?: readonly AgentMessage[]): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (this.#host.isDisposed()) return;
 			const model = this.#host.model();
@@ -2401,6 +2470,9 @@ export class SessionTools {
 			// A head no request has sent re-pins the live tool specs for free (the startup head is
 			// pinned before session wiring finishes).
 			const current = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+			if (messages && current && this.#outdatedTools(current, messages).length > 0) {
+				this.#foldAtNextCall(current);
+			}
 			if (!this.#headDrift && current && !this.#headSent(current)) {
 				this.#commitHead(undefined, "start");
 				return;
@@ -2414,12 +2486,19 @@ export class SessionTools {
 	 * Pins the live tools with `owner`'s spec for every tool whose schema matches, so a fork opens
 	 * with its owner's cached prefix, and records that as the committed head.
 	 */
-	adoptWireTools(owner: WireTools): void {
-		this.#host.agent.adoptWireTools(owner);
+	adoptWireTools(owner: PersistedHead): void {
+		if (owner.wire) this.#host.agent.adoptWireTools(owner.wire);
 		// The owner's wording is already in its cache: the fork's head counts as sent.
-		const head = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), true);
+		const recorded = this.#recordCommittedHead(this.#host.agent.wireTools, this.getActiveToolNames(), true);
+		if (!recorded) return;
+		// An owner that still sends another version's head passes on its wording and what it advertises.
+		const head =
+			owner.modelKey === recorded.modelKey
+				? { ...recorded, version: owner.version, evalPreludes: owner.evalPreludes }
+				: recorded;
+		this.#heads.set(head.modelKey, head);
 		// Persisted, so a revived or resumed fork keeps the owner's wording.
-		if (head) this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "fork" });
+		this.#host.onHeadFolded({ ...this.#foldOf(head), changed: false, cause: "fork" });
 	}
 
 	/** Every model's head and the current one, for a caller that may roll a transcript change back. */
@@ -2665,20 +2744,120 @@ export class SessionTools {
 		};
 	}
 
+	/** Live tools whose description differs from the one another version's kept `head` sends, unless `messages` tell it. */
+	#outdatedTools(head: CommittedHead, messages: readonly AgentMessage[]): Tool[] {
+		if (head.version === VERSION || !head.wire) return [];
+		let live: readonly Tool[];
+		try {
+			live = this.#host.agent.liveWireTools(head.wire.intentTracing)?.tools ?? [];
+		} catch {
+			// An unserializable schema has no spec to compare; a fold reports it.
+			return [];
+		}
+		const sent = new Map(head.wire.tools.map(tool => [tool.name, tool.description]));
+		const outdated = live.filter(tool => sent.has(tool.name) && sent.get(tool.name) !== tool.description);
+		if (outdated.length === 0) return outdated;
+		const told = new Set(
+			messages.flatMap(message => {
+				const details = toolDefinitionsOf(message);
+				return details && this.#describesHead(details) ? details.tools : [];
+			}),
+		);
+		return outdated.filter(tool => !told.has(tool.name));
+	}
+
+	/** Whether a definitions notice updates the committed head: that model's, still another version's, told by this one. */
+	#describesHead({ modelKey, headVersion, version }: ToolDefinitionsNoticeDetails): boolean {
+		return (
+			modelKey === this.#headModelKey &&
+			version === VERSION &&
+			headVersion !== VERSION &&
+			headVersion === this.#heads.get(modelKey)?.version
+		);
+	}
+
+	/**
+	 * `messages` as a request with the committed head sends them: without the definitions notices written
+	 * for another head, whose descriptions would contradict the ones this head declares.
+	 */
+	withoutForeignDefinitions(messages: AgentMessage[]): AgentMessage[] {
+		const foreign = (message: AgentMessage): boolean => {
+			const details = toolDefinitionsOf(message);
+			return details !== undefined && !this.#describesHead(details);
+		};
+		return messages.some(foreign) ? messages.filter(message => !foreign(message)) : messages;
+	}
+
+	/**
+	 * The hidden notice with the current description of each tool that another omp version's kept head
+	 * describes differently, told once per tool.
+	 */
+	#takeToolDefinitionsNotice(): CustomMessage<ToolDefinitionsNoticeDetails> | undefined {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head || (this.#headDrift && this.#headFoldAllowed(false))) return undefined;
+		const tools = this.#outdatedTools(head, this.#host.agent.state.messages);
+		if (tools.length === 0) return undefined;
+		const tokens = this.#host.agent.tokenizer.countTokens(tools.map(tool => tool.description));
+		if (tokens > Math.min(DEFINITIONS_MAX_TOKENS, this.#host.cachedPromptTokens() * DEFINITIONS_MAX_SHARE)) {
+			this.#foldAtNextCall(head);
+			return undefined;
+		}
+		return {
+			role: "custom",
+			customType: TOOL_DEFINITIONS_NOTICE_MESSAGE_TYPE,
+			content: prompt.render(toolDefinitionsNoticePrompt, { tools }),
+			details: {
+				modelKey: head.modelKey,
+				headVersion: head.version,
+				version: VERSION,
+				tools: tools.map(tool => tool.name),
+			},
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * The notices a turn owes the model while another omp version's head is kept. User prompts and step
+	 * boundaries take the roster and prelude notices themselves, so they ask for `definitionsOnly`; a turn
+	 * the agent starts (a job finished) has no other delivery point.
+	 */
+	takeUpdateNotices(definitionsOnly = false): CustomMessage[] {
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		if (!head || head.version === VERSION) return [];
+		// First: too large a notice folds the head, which leaves the others nothing to tell.
+		const definitions = this.#takeToolDefinitionsNotice();
+		const notices = definitionsOnly
+			? [definitions]
+			: [definitions, this.takePendingToolRosterNotice(), this.takeEvalPreludeNotice()];
+		return notices.filter(notice => notice !== undefined);
+	}
+
+	/** Lets `head` fold at the next model call, warm cache or not. */
+	#foldAtNextCall(head: CommittedHead): void {
+		this.#heads.set(head.modelKey, { ...head, foldedAtSeq: this.#restartSeq - 1 });
+		this.#headDrift = true;
+	}
+
 	/**
 	 * Builds the hidden notice reconciling the eval preludes the model knows with
 	 * the live set. Delivered with the next user prompt instead of rebuilding the
 	 * system prompt, so toggling `/computer` mid-session keeps the provider
 	 * cache prefix intact.
 	 *
-	 * Known preludes are the committed base snapshot, then every prelude notice
+	 * Known preludes are those the committed head advertises, then every prelude notice
 	 * still in context, applied in order. Deriving this from the transcript
 	 * rather than tracked state stays truthful across base rebuilds (which absorb
 	 * the live set), compaction (which drops old notices), and resume.
 	 */
 	takeEvalPreludeNotice(): CustomMessage<EvalPreludeNoticeDetails> | undefined {
 		const base = this.#baseSystemPrompt.join("\n\n");
-		const known = new Map(this.#promptSurface.evalPreludes.map(definition => [definition.name, base]));
+		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+		// A restored head about to fold lists the live preludes itself.
+		const advertised = this.#headDrift && this.#headFoldAllowed(false) ? undefined : head?.evalPreludes;
+		const names = advertised ?? this.#promptSurface.evalPreludes.map(({ name }) => name);
+		const known = new Map(names.map(name => [name, base]));
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== EVAL_PRELUDE_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2767,16 +2946,19 @@ export class SessionTools {
 	 * for the run's step boundary: a tool call that mounted an MCP server (or a server
 	 * that connected mid-run) is explained before the next model call rather than with
 	 * the next user prompt. Same message types as the user-prompt path, so nothing is
-	 * announced twice. Empty when no tool-surface apply ran since the last call.
+	 * announced twice. When no tool-surface apply ran since the last call, only descriptions an update
+	 * changed are left to tell.
 	 */
 	takeStepNotices(): CustomMessage[] {
-		if (!this.#stepNoticesDue) return [];
+		const definitions = this.takeUpdateNotices(true);
+		if (!this.#stepNoticesDue) return definitions;
 		this.#stepNoticesDue = false;
 		const baseDelivered = this.#turnSystemPromptOverride === undefined;
 		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);
 		if (mount) this.#consumeToolCommandMountProjection(mount);
 		const notices: Array<CustomMessage | undefined> = [
 			mount?.notice,
+			...definitions,
 			this.takePendingToolRosterNotice(),
 			this.takeEvalPreludeNotice(),
 			this.takeMcpInstructionsNotice(),

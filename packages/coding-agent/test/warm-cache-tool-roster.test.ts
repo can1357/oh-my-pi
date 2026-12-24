@@ -109,7 +109,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 		[bash.name, bash],
 		...(options.extraTools ?? []).map((tool): [string, AgentTool] => [tool.name, tool]),
 	]);
-	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 100 };
+	const usage = options.cached === false ? undefined : { input: 10, cacheWrite: 4000 };
 	// Replies name the model they were sent to, so they count as its cache observations.
 	const mocks = new Map(
 		MODELS.map(candidate => [
@@ -241,6 +241,12 @@ describe("tool roster changes against a warm prompt cache", () => {
 	function notices(harness: TestSession) {
 		return harness.session.agent.state.messages.filter(
 			message => message.role === "custom" && message.customType === "tool-roster-notice",
+		);
+	}
+
+	function definitions(harness: TestSession) {
+		return harness.session.agent.state.messages.filter(
+			message => message.role === "custom" && message.customType === "tool-definitions-notice",
 		);
 	}
 
@@ -378,7 +384,91 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
 			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
-			expect(notices(resumed)).toHaveLength(0);
+			expect(definitions(resumed)).toMatchObject([{ details: { tools: ["read"] } }]);
+			expect(requestText(resumed, 0)).toContain("reworded by the new version");
+			expect(requestText(resumed, 0)).not.toContain(NOTICE_HEADER);
+		});
+
+		it("spells a changed tool definition out once, however its description varies between later resumes", async () => {
+			const transcript = await upgradedTranscript();
+			await upgrade(transcript.sessionManager, REWORDED);
+			const resumed = await upgrade(transcript.sessionManager, { readSpec: { description: "follows a setting" } });
+
+			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
+			expect(definitions(resumed)).toHaveLength(1);
+			expect(requestText(resumed, 0)).not.toContain("follows a setting");
+		});
+
+		it("spells out nothing when an upgrade changed no definition", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await upgrade(transcript.sessionManager);
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+			expect([...notices(resumed), ...definitions(resumed)]).toHaveLength(0);
+		});
+
+		it("folds the saved head when the changed definitions take a large share of the prompt", async () => {
+			const transcript = await upgradedTranscript();
+			const description = "a rewritten manual ".repeat(1000);
+			const resumed = await upgrade(transcript.sessionManager, { readSpec: { description } });
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+			expect(resumed.wireSpecs[0]).toContain("a rewritten manual");
+			expect(definitions(resumed)).toHaveLength(0);
+		});
+
+		it("folds the saved head at a model call that would go out without the changed definitions", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = fixture({ ...REWORDED, sessionManager: transcript.sessionManager });
+			await roster(resumed, READ);
+			await resumed.session.agent.prompt("straight to the agent");
+
+			expect(resumed.wireSpecs[0]).toContain("reworded by the new version");
+		});
+
+		it("spells out once a tool enabled only after the resume", async () => {
+			const transcript = await upgradedTranscript(BOTH);
+			const resumed = await upgrade(transcript.sessionManager, REWORDED, ["bash"]);
+			expect(definitions(resumed)).toHaveLength(0);
+			await roster(resumed, BOTH);
+			await resumed.session.prompt("third");
+			await resumed.session.prompt("fourth");
+
+			expect(resumed.wireSpecs).toEqual([transcript.wireSpecs, transcript.wireSpecs, transcript.wireSpecs]);
+			expect(definitions(resumed)).toMatchObject([{ details: { tools: ["read"] } }]);
+		});
+
+		it("spells out a description that changes between two steps of a run", async () => {
+			const glob = createTool("glob");
+			const options = { extraTools: [glob] };
+			const transcript = await upgradedTranscript(["read", "glob"], {}, options);
+			let calls = 0;
+			glob.execute = async () => {
+				// The first step still delivers what the resume changed.
+				if (++calls === 2) glob.description = "changed during the run";
+				return { content: [{ type: "text", text: "done" }] };
+			};
+			const call: MockResponse = {
+				content: [{ type: "toolCall", name: "glob", arguments: { value: "x" } }],
+				stopReason: "toolUse",
+			};
+			const resumed = await upgrade(transcript.sessionManager, { ...options, replies: [call, call] }, [
+				"read",
+				"glob",
+			]);
+
+			expect(resumed.wireSpecs).toEqual(Array(3).fill(transcript.wireSpecs));
+			expect(requestText(resumed, 2)).toContain("changed during the run");
+		});
+
+		it("spells a definition out again when a rewind dropped its notice", async () => {
+			const transcript = await upgradedTranscript();
+			const resumed = await upgrade(transcript.sessionManager, REWORDED);
+			await resumed.session.navigateTree(transcript.replyEntryId);
+			await resumed.session.prompt("third");
+
+			expect(resumed.wireSpecs.at(-1)).toBe(transcript.wireSpecs);
+			expect(providerText(resumed.contexts.at(-1)!)).toContain("reworded by the new version");
 		});
 
 		it("folds the saved head after an upgrade once its cache is cold", async () => {
@@ -388,14 +478,6 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
 			expect(resumed.wireSpecs[0]).toContain("reworded by the new version");
-		});
-
-		it("tells the model about a tool the new version reshaped", async () => {
-			const transcript = await upgradedTranscript();
-			const resumed = await upgrade(transcript.sessionManager, { readParameters: type({ path: "string" }) });
-
-			expect(resumed.wireSpecs[0]).toBe(transcript.wireSpecs);
-			expect(notices(resumed)).toMatchObject([{ details: { added: [], removed: [], changed: ["read"] } }]);
 		});
 
 		it("tells the model about a tool the new version removed", async () => {
@@ -423,11 +505,17 @@ describe("tool roster changes against a warm prompt cache", () => {
 				{ readSpec: { customFormat: { syntax: "lark", definition: "start: /x/" } } },
 				{},
 			],
+			[
+				"a strict tool requires another parameter",
+				{ readParameters: type({ value: "string", path: "string" }) },
+				{},
+			],
 			["a listed built-in command is gone", {}, { toolCommands: { retired: null } }],
 			["the head records no version", {}, { version: undefined }],
 			["the head records no built-in commands", {}, { toolCommands: undefined }],
 			["the head records no security settings", {}, { security: undefined }],
 			["the head records no declared schemas", {}, { parameterHashes: undefined }],
+			["the head records no eval preludes", {}, { evalPreludes: undefined }],
 		])("folds the saved head after an upgrade despite a warm cache when %s", async (_, options, head) => {
 			const transcript = await upgradedTranscript(READ, head);
 			const resumed = await upgrade(transcript.sessionManager, options);
@@ -461,32 +549,22 @@ describe("tool roster changes against a warm prompt cache", () => {
 				if (entry.type !== "custom" || entry.customType !== "committed-head") continue;
 				Object.assign(entry.data as object, { version: "0.0.1" });
 			}
-			return { sessionManager, systemPrompt: live.systemPrompts[1]!, readSchema: live.wireSchemas[0]!.read };
+			return sessionManager;
 		}
 
-		it("folds the saved head after an upgrade when a withdrawn tool enabled again takes another call grammar", async () => {
-			const { sessionManager } = await withdrawnTranscript();
-			const readSpec = { customFormat: { syntax: "lark", definition: "start: /x/" } } as const;
-			const resumed = await upgrade(sessionManager, { model: CARRYING_MODEL, readSpec }, BOTH);
+		it.each<[string, SessionOptions, string]>([
+			["call grammar", { readSpec: { customFormat: { syntax: "lark", definition: "start: /x/" } } }, "start: /x/"],
+			["parameter", { readParameters: type({ value: "string", path: "string" }) }, '"path"'],
+		])(
+			"folds the saved head after an upgrade when a withdrawn tool enabled again takes another %s",
+			async (_, read, spec) => {
+				const sessionManager = await withdrawnTranscript();
+				const resumed = await upgrade(sessionManager, { model: CARRYING_MODEL, ...read }, BOTH);
 
-			expect(resumed.systemPrompts[0]).toEqual(["tools:read,bash;changed"]);
-			expect(resumed.wireSpecs[0]).toContain("start: /x/");
-		});
-
-		it("tells the model about a withdrawn tool the new version reshaped once a carry declares it again", async () => {
-			const { sessionManager, systemPrompt, readSchema } = await withdrawnTranscript();
-			const resumed = await upgrade(
-				sessionManager,
-				{ model: CARRYING_MODEL, readParameters: type({ path: "string" }), extraTools: [createTool("glob")] },
-				BOTH,
-			);
-			await roster(resumed, [...BOTH, "glob"]);
-			await resumed.session.prompt("third");
-
-			expect(resumed.systemPrompts.at(-1)).toEqual(systemPrompt);
-			expect(resumed.wireSchemas.at(-1)!.read).toEqual(readSchema);
-			expect(notices(resumed).at(-1)).toMatchObject({ details: { changed: ["read"] } });
-		});
+				expect(resumed.systemPrompts[0]).toEqual(["tools:read,bash;changed"]);
+				expect(resumed.wireSpecs[0]).toContain(spec);
+			},
+		);
 
 		it("records a security change that renders the same head, so a later resume keeps it", async () => {
 			const settings = { "secrets.enabled": "on" };
