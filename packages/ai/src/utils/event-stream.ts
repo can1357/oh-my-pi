@@ -33,8 +33,12 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	resultSettled = false;
 	#failed = false;
 	#error: unknown = undefined;
-	/** Pending {@link delivered} wait. */
-	#delivered: PromiseWithResolvers<void> | undefined;
+	/** Events pushed so far. */
+	#pushed = 0;
+	/** Events the consumer has handled: it asked for the next one. */
+	#handled = 0;
+	/** Pending {@link delivered} waits, by the count of handled events that ends each, oldest first. */
+	#deliveries: { boundary: number; done: PromiseWithResolvers<void> }[] = [];
 	/** The consumer stopped reading. */
 	#abandoned = false;
 	/**
@@ -80,16 +84,12 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 			this.resolveFinalResult(this.extractResult(event));
 		}
 
-		// Deliver to waiting consumer or queue it
-		const waiter = this.waiting.shift();
-		if (waiter) {
-			waiter.resolve({ value: event, done: false });
-		} else {
-			this.queue.push(event);
-		}
+		this.deliver(event);
 	}
 
+	/** Hand the event to a waiting consumer or queue it. */
 	deliver(event: T): void {
+		this.#pushed++;
 		const waiter = this.waiting.shift();
 		if (waiter) {
 			waiter.resolve({ value: event, done: false });
@@ -163,18 +163,24 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	}
 
 	/**
-	 * Resolves once the consumer has handled every event pushed so far, or stopped reading;
-	 * `undefined` when it already has. A stream nobody iterates never resolves it.
+	 * Resolves once the consumer has handled every event pushed before this call, or stopped reading;
+	 * `undefined` when it already has. Later events do not extend the wait. Never resolves for events
+	 * of a stream nobody iterates.
 	 */
 	delivered(): Promise<void> | undefined {
-		if (this.waiting.length > 0 || this.#abandoned) return undefined;
-		this.#delivered ??= Promise.withResolvers<void>();
-		return this.#delivered.promise;
+		if (this.#handled === this.#pushed || this.#abandoned) return undefined;
+		const newest = this.#deliveries.at(-1);
+		if (newest?.boundary === this.#pushed) return newest.done.promise;
+		const done = Promise.withResolvers<void>();
+		this.#deliveries.push({ boundary: this.#pushed, done });
+		return done.promise;
 	}
 
-	#settleDelivered(): void {
-		this.#delivered?.resolve();
-		this.#delivered = undefined;
+	#eventHandled(): void {
+		this.#handled++;
+		while (this.#deliveries.length > 0 && this.#deliveries[0]!.boundary <= this.#handled) {
+			this.#deliveries.shift()!.done.resolve();
+		}
 	}
 
 	async *[Symbol.asyncIterator](): AsyncIterator<T> {
@@ -182,6 +188,7 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 			while (true) {
 				if (this.#queueHead < this.queue.length) {
 					yield this.#dequeue();
+					this.#eventHandled();
 				} else if (this.#failed) {
 					throw this.#error;
 				} else if (this.done) {
@@ -189,15 +196,15 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 				} else {
 					const next = Promise.withResolvers<IteratorResult<T>>();
 					this.waiting.push(next);
-					this.#settleDelivered();
 					const result = await next.promise;
 					if (result.done) return;
 					yield result.value;
+					this.#eventHandled();
 				}
 			}
 		} finally {
 			this.#abandoned = true;
-			this.#settleDelivered();
+			for (const { done } of this.#deliveries.splice(0)) done.resolve();
 		}
 	}
 
