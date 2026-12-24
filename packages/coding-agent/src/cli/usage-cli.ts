@@ -26,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
+import { fetchGatewayUsageReports, formatGatewayUsageFailure } from "../session/gateway-usage";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -1197,6 +1198,13 @@ export function formatUsageHistory(
 	return lines.join("\n");
 }
 
+/** Reports from the auth gateways this install's pi-native providers ride; a failing gateway costs one stderr warning. */
+function fetchGatewayUsageReportsWithWarnings(modelRegistry: ModelRegistry): Promise<UsageReport[]> {
+	return fetchGatewayUsageReports(modelRegistry, (endpoint, error) => {
+		process.stderr.write(chalk.yellow(`${formatGatewayUsageFailure(endpoint, error)}\n`));
+	});
+}
+
 /**
  * Load extension usage providers and refresh broker credentials, so usage
  * lookups see every provider and account the live session would.
@@ -1847,13 +1855,15 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		};
 		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
 		let brokerFailed = false;
-		const reports =
-			(await authStorage.usage.reports({
+		const [localReports, gatewayReports] = await Promise.all([
+			authStorage.usage.reports({
 				baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
 				onStoreFetchFailed: () => {
 					brokerFailed = true;
 				},
-			})) ?? [];
+			}),
+			fetchGatewayUsageReportsWithWarnings(modelRegistry),
+		]);
 		if (brokerFailed) {
 			// The store's aggregate fetch (the auth broker) failed. A report without
 			// its accounts would say they have no usage; a poller keeps its last good
@@ -1862,6 +1872,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			process.exitCode = 1;
 			return;
 		}
+		const reports = [...(localReports ?? []), ...gatewayReports];
 		const storedAccounts = collectStoredAccounts(authStorage);
 		let accounts = selectReportableAccounts(
 			storedAccounts,

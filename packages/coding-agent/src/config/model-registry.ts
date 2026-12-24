@@ -540,6 +540,16 @@ function contextWindowKey(model: { provider: string; id: string }): string {
 	return `${model.provider}\u0000${model.id}`;
 }
 
+/** One auth gateway that `transport: pi-native` providers ride, with the bearer their streams send. */
+export interface AuthGatewayEndpoint {
+	/** Gateway root without trailing slashes. */
+	baseUrl: string;
+	/** Resolved bearer; undefined when the provider resolves no authenticated key. */
+	token?: string;
+	/** Enabled provider ids riding this gateway with this bearer. */
+	providers: string[];
+}
+
 /** The context window a model runs with by default, and the larger one extended context opts it into. */
 export interface ContextWindowTiers {
 	standard: number;
@@ -2742,6 +2752,24 @@ export class ModelRegistry {
 		return baseUrl
 			? { baseUrl, apiKey: this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ?? config?.apiKey }
 			: undefined;
+	}
+
+	/** Each distinct (gateway root, bearer) the enabled pi-native providers use, in provider order. */
+	async getAuthGatewayEndpoints(): Promise<AuthGatewayEndpoint[]> {
+		const endpoints = new Map<string, AuthGatewayEndpoint>();
+		for (const providerId of new Set([...this.#providerOverrides.keys(), ...this.#runtimeProviderOverrides.keys()])) {
+			if (this.#isProviderDisabled(providerId)) continue;
+			const gateway = this.#piNativeGateway(providerId);
+			if (!gateway) continue;
+			const apiKey = await this.getApiKeyForProvider(providerId);
+			const token = isAuthenticated(apiKey) ? apiKey : undefined;
+			const baseUrl = gateway.baseUrl.replace(/\/+$/, "");
+			const key = `${baseUrl}\0${token ?? ""}`;
+			const existing = endpoints.get(key);
+			if (existing) existing.providers.push(providerId);
+			else endpoints.set(key, { baseUrl, token, providers: [providerId] });
+		}
+		return [...endpoints.values()];
 	}
 
 	/** Only probe auth when it contributes to a startup discovery state, not for every cache hit. */

@@ -10,7 +10,7 @@
  *
  * Endpoints:
  *   GET  /healthz                          → unauth; ok + version
- *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage)
+ *   GET  /v1/usage                         → aggregated provider usage (5-min per-credential cache via AuthStorage); client tokens with `usage` see their own accounts only
  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
  *   GET  /v1/models                        → list known models from the registry
  *   GET  /v1/pi/models                     → the same catalog as pi-native model specs (pi-native clients' rosters)
@@ -795,7 +795,7 @@ async function handleUsage(opts: AuthGatewayRouteOptions, signal: AbortSignal): 
 	// `limits` + `metadata`. Match the broker's `/v1/usage` shape so a single
 	// client struct (Swift widget, llm-git, ...) works against either endpoint.
 	const trimmed = reports
-		.filter(report => !opts.excludeProviders?.has(report.provider))
+		.filter(report => !opts.excludeProviders?.has(report.provider) && (opts.client?.seesUsageReport(report) ?? true))
 		.map(({ raw: _raw, ...rest }) => rest);
 	return json(200, { generatedAt: Date.now(), reports: trimmed });
 }
@@ -935,8 +935,11 @@ export interface AuthGatewayRouter {
 	close(): void;
 }
 
-/** Why a scoped client cannot read `/v1/usage` or `/v1/credentials/check`: both cover every account the gateway holds. */
+/** Why a scoped client cannot read `/v1/credentials/check`: it covers every account the gateway holds. */
 const GATEWAY_WIDE_ROUTE = "client tokens cannot read gateway-wide usage or credential health";
+/** Why a scoped client without `usage` cannot read `/v1/usage`. */
+const CLIENT_USAGE_FORBIDDEN =
+	'client token cannot read usage; set "usage": true on its entry in the gateway\'s clients file';
 
 /**
  * Route options for a request from scoped `client`. Its models narrow
@@ -974,7 +977,7 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// Same shape as the broker's `/v1/usage`, so widget/llm-git speak to either with the
 			// same client struct.
 			if (req.method === "GET" && pathname === "/v1/usage") {
-				if (client) return json(403, { error: GATEWAY_WIDE_ROUTE });
+				if (client && !client.readsUsage) return json(403, { error: CLIENT_USAGE_FORBIDDEN });
 				return await handleUsage(opts, req.signal);
 			}
 

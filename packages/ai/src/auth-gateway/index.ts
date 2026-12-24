@@ -6,3 +6,4 @@ export * from "./stdio";
 export * from "./tunnel";
 export * from "./server";
 export * from "./types";
+export * from "./usage-client";

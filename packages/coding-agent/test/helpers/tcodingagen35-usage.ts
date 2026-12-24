@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { vi } from "bun:test";
 import { AuthStorage, type AuthStorageOptions, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { runUsageCommand, type UsageCommandArgs } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 
@@ -25,8 +26,16 @@ export function captureOutput(): CapturedOutput {
 	return out;
 }
 
-/** Routes `omp usage` to the given auth storage and settings instead of the user's. */
-export function useUsageEnv(authStorage: AuthStorage, settings: Settings = Settings.isolated()): void {
+/**
+ * Routes `omp usage` to the given auth storage and settings instead of the user's. The user's own
+ * `models.yml` may ride an auth gateway, so gateways are stubbed out unless `gateways` is set.
+ */
+export function useUsageEnv(
+	authStorage: AuthStorage,
+	settings: Settings = Settings.isolated(),
+	{ gateways = false }: { gateways?: boolean } = {},
+): void {
+	if (!gateways) vi.spyOn(ModelRegistry.prototype, "getAuthGatewayEndpoints").mockResolvedValue([]);
 	vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(settings);
 	vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
 }
