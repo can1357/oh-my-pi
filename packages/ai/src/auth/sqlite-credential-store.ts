@@ -2054,20 +2054,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// Sealed rows differ byte-wise on every write, so the compare-and-set runs on
 		// opened `data` under the write lock instead of in the UPDATE's WHERE clause.
 		let rewrittenProvider: string | undefined;
-		const matched = this.#db
-			.transaction((): boolean => {
-				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
-				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
-				const serialized = serializeCredential(row.provider, credential);
-				if (!serialized) return false;
-				// Rewriting identical bytes would only churn the revision.
-				if (storesSerializedCredential(row, serialized)) return true;
-				this.#updateRow(id, serialized);
-				rewrittenProvider = row.provider;
-				return true;
-			})
-			.immediate();
+		const update = (locked: boolean): boolean | undefined => {
+			const row = this.#credentialState(id);
+			if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
+			if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
+			const serialized = serializeCredential(row.provider, credential);
+			if (!serialized) return false;
+			// Rewriting identical bytes would only churn the revision.
+			if (storesSerializedCredential(row, serialized)) return true;
+			if (!locked) return undefined;
+			this.#updateRow(id, serialized);
+			rewrittenProvider = row.provider;
+			return true;
+		};
+		// Requests save the credential they selected, which is usually already stored. Settle
+		// that by reading, so a peer holding the write lock cannot fail a request with nothing to write.
+		const matched = update(false) ?? this.#db.transaction(() => update(true) === true).immediate();
 		if (rewrittenProvider) {
 			this.#purgeSupersededDisabledRows(rewrittenProvider, this.listAuthCredentials(rewrittenProvider));
 		}
