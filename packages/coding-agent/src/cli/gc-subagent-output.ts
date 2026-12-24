@@ -58,6 +58,7 @@ const KEPT_DETAILS: Record<string, true> = {
 	readTarget: true,
 	suffixResolution: true,
 	displayReadTargets: true,
+	displayReadTargetLinks: true,
 };
 /** Where result metadata names the log that holds the full output. */
 const ARTIFACT_ID_RE = /"artifactId":"(\d+)"/g;

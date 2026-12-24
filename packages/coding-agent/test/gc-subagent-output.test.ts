@@ -434,18 +434,20 @@ describe("omp gc subagent output", () => {
 	test("an expired read still names the files it read", async () => {
 		const suffixResolution = { from: "a.ts", to: "packages/x/a.ts" };
 		const displayReadTargets = ["packages/x/a.ts", "packages/x/b.ts"];
+		const displayReadTargetLinks = ["/work/packages/x/a.ts", "/work/packages/x/b.ts"];
 		await writeFamily({
 			"Sub.jsonl": finished(
 				call("a", "read"),
 				result("a", undefined, { toolName: "read", details: { suffixResolution } }),
 				call("b", "read"),
-				result("b", undefined, { toolName: "read", details: { displayReadTargets } }),
+				result("b", undefined, { toolName: "read", details: { displayReadTargets, displayReadTargetLinks } }),
 			),
 		});
 		expect((await expireGc()).subagentOutput).toMatchObject({ records: 2 });
 		const messages = await reopen("Sub.jsonl");
 		expect(cardOf(messages, "a", { path: "a.ts" })).toContain("packages/x/a.ts");
-		expect(toolResultOf(messages, "b").details).toEqual({ displayReadTargets });
+		// The transcript links each file by the path at its index.
+		expect(toolResultOf(messages, "b").details).toEqual({ displayReadTargets, displayReadTargetLinks });
 	});
 
 	test("expires a transcript an earlier build wrote", async () => {
