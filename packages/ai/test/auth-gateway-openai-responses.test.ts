@@ -239,6 +239,35 @@ describe("openai-responses parseRequest", () => {
 		]);
 	});
 
+	it("preserves encrypted reasoning when replaying a completed tool turn", () => {
+		const reasoning = { type: "reasoning", id: "rs_tool", encrypted_content: "opaque-test-data", summary: [] };
+		const { context } = parseRequest({
+			model: "gpt-5.6-sol",
+			input: [
+				{ role: "user", content: "Check the result" },
+				reasoning,
+				{ type: "function_call", id: "fc_check", call_id: "call_check", name: "check", arguments: "{}" },
+				{ type: "function_call_output", call_id: "call_check", output: "42" },
+				{ role: "assistant", content: "The result is 42." },
+				{ role: "user", content: "Continue" },
+			],
+		});
+		const replay = replayInput(context);
+		expect(replay.filter(item => item.type === "reasoning")).toMatchObject([reasoning]);
+		expect(replay.find(item => item.type === "function_call")).toMatchObject({ call_id: "call_check" });
+	});
+
+	it("does not mark an unanswered call as executed for an unrelated result", () => {
+		const { context } = parseRequest({
+			model: "gpt-5.6-sol",
+			input: [
+				{ type: "function_call", call_id: "call_check", name: "check", arguments: "{}" },
+				{ type: "function_call_output", call_id: "other", output: "42" },
+			],
+		});
+		expect(context.messages[0]).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+
 	it("creates a synthetic assistant when reasoning comes before any assistant message", () => {
 		const reasoningItem = { type: "reasoning", id: "rs_x", content: [{ type: "reasoning_text", text: "hmm" }] };
 		expect(parseRequest({ model: "m", input: [reasoningItem] }).context.messages).toMatchObject([
@@ -433,6 +462,7 @@ describe("openai-responses parseRequest", () => {
 				},
 			],
 		});
+		expect(parsed.context.messages[0]).toMatchObject({ role: "assistant", stopReason: "toolUse" });
 		expect(parsed.context.messages[1]).toMatchObject({ role: "toolResult", toolName: "apply_patch" });
 
 		const replay = replayInput(parsed.context, responsesModel("gpt-5.6-sol", { applyPatchToolType: "freeform" }));
@@ -508,6 +538,7 @@ describe("openai-responses parseRequest", () => {
 			pairs.flatMap(({ actions, checks, screenshot, failed = false }, n) => [
 				{
 					role: "assistant",
+					stopReason: "toolUse",
 					content: [
 						{
 							type: "toolCall",
