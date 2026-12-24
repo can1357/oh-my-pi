@@ -382,4 +382,30 @@ describe("anthropic head caching (general API-key path)", () => {
 		});
 		expect(cachedSystem(body)).toContain(textSystem(body).length - 1);
 	});
+
+	it("uses the spare Turn-1 breakpoint on a trailing <project-context> block without exceeding 4 breakpoints", async () => {
+		const body = await capture({
+			systemPrompt: [
+				"Static agent prompt.",
+				'<project-context>\n<file path="/workspace/AGENTS.md">rules</file>\n</project-context>',
+			],
+			messages: [user("hello")],
+		});
+		expect(cachedSystem(body)).toEqual([0, 1]);
+		expect(cachedMessages(body)).toEqual([0]);
+		expect(countBreakpoints(body)).toBeLessThanOrEqual(4);
+	});
+
+	it("keeps both rolling message breakpoints on multi-turn requests instead of pinning <project-context>", async () => {
+		const body = await capture({
+			systemPrompt: [
+				"Static agent prompt.",
+				'<project-context>\n<file path="/workspace/AGENTS.md">rules</file>\n</project-context>',
+			],
+			messages: [user("first"), reply("answer"), user("second")],
+		});
+		expect(cachedSystem(body)).toEqual([0]);
+		expect(cachedMessages(body)).toEqual([1, 2]);
+		expect(countBreakpoints(body)).toBeLessThanOrEqual(4);
+	});
 });
