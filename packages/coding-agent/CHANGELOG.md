@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Resuming a session after an omp update no longer rewrites the whole prompt while the provider's cache is still warm.
+- Resuming a session after an omp update no longer rewrites the whole prompt while the provider's cache is still warm. ([#24249](https://github.com/can1357/oh-my-pi/pull/24249) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.14] - 2026-12-24
 
