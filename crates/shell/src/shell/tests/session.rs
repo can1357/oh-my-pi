@@ -552,13 +552,25 @@ async fn cancel_stops_a_read_whose_parts_never_wait() {
 }
 
 /// `read` does not keep what it takes from an endless NUL source: bash
-/// skips NUL bytes and the delimiter never comes. While the read runs,
-/// resident memory must not grow with the bytes read. Both counters are
-/// the process's, so the test runs in a process of its own.
+/// skips NUL bytes and the delimiter never comes. This process's sessions
+/// keep at most `KEPT_LIMIT` bytes in one read, so a `read` that kept the
+/// NULs would end with the input-limit error long before it took `TAKEN`;
+/// this one must still be reading then, and end only by the cancel. The
+/// limit and `rchar` are the process's, so the test runs in a process of
+/// its own.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn endless_nul_input_is_not_kept() {
 	const MARKER: &str = "PI_SHELL_TEST_ENDLESS_NUL_INPUT";
+	// Far below `TAKEN`: a read that kept its input ends before the cancel.
+	const KEPT_LIMIT: usize = 4 << 10;
+	// Many times `KEPT_LIMIT`, over many turns of the engine's read loop, so
+	// what the read keeps also carries across the turns it gives back.
+	const TAKEN: u64 = 256 << 10;
+	// Fails by name a read that never takes `TAKEN`, or a run the cancel
+	// does not end: nextest's default profile bounds no test. A loaded host
+	// only takes longer to take `TAKEN`.
+	const WATCHDOG: Duration = Duration::from_secs(60);
 	if std::env::var_os(MARKER).is_none() {
 		// The child reads at full speed: no timed test of this process runs
 		// beside it.
@@ -567,40 +579,45 @@ async fn endless_nul_input_is_not_kept() {
 			.await;
 		return;
 	}
-	fn proc_field(file: &str, key: &str) -> u64 {
-		let text = std::fs::read_to_string(format!("/proc/self/{file}")).expect("procfs");
-		let line = text
-			.lines()
-			.find(|l| l.starts_with(key))
-			.expect("procfs field");
-		line[key.len()..]
-			.split_whitespace()
-			.next()
-			.and_then(|v| v.parse().ok())
-			.expect("procfs value")
-	}
-	let sample = || (proc_field("io", "rchar:"), proc_field("status", "VmRSS:") * 1024);
-	let samples = async {
-		time::sleep(Duration::from_millis(300)).await;
-		let first = sample();
-		time::sleep(Duration::from_millis(1000)).await;
-		(first, sample())
+	crate::session::TEST_INPUT_LIMIT.store(KEPT_LIMIT, Ordering::Relaxed);
+	// Each reading of `/proc/self/io` adds to `rchar` too: left in, the
+	// readings alone would add up to `TAKEN` while a read that never ran
+	// waited.
+	let mut own = 0;
+	let mut taken = move || {
+		let io = std::fs::read_to_string("/proc/self/io").expect("procfs");
+		own += io.len() as u64;
+		io.lines()
+			.find_map(|line| line.strip_prefix("rchar:"))
+			.and_then(|value| value.trim().parse::<u64>().ok())
+			.expect("procfs rchar")
+			.saturating_sub(own)
 	};
-	// The samples are taken while this run holds the shell test lock.
+	let start = taken();
+	let mut cancel = CancelToken::default();
+	let abort = cancel.emplace_abort_token();
+	// `capture_unlocked` runs under the shell test lock.
 	let _guard = shell_test_lock().lock().await;
-	let (run, ((read0, rss0), (read1, rss1))) = tokio::join!(
-		time::timeout(
-			Duration::from_secs(10),
-			capture_unlocked("read x < /dev/zero", None, None, CancelToken::new(Some(1500))),
-		),
-		samples
-	);
-	let (result, _) = run.expect("the cancelled run must return");
-	assert!(result.timed_out, "{result:?}");
-	let read = read1 - read0;
-	let grew = rss1.saturating_sub(rss0);
-	assert!(read >= 1 << 20, "the read did not run: {read} bytes read in 1 s");
-	assert!(grew < read / 4, "kept {grew} bytes of {read} read");
+	let mut run = pin!(capture_unlocked("read x < /dev/zero", None, None, cancel));
+	let (result, output) = time::timeout(WATCHDOG, async {
+		tokio::select! {
+			(result, output) = &mut run => {
+				panic!("the read ended before it took {TAKEN} bytes: {result:?} output {output:?}")
+			},
+			() = async {
+				while taken().saturating_sub(start) < TAKEN {
+					time::sleep(Duration::from_millis(10)).await;
+				}
+			} => {},
+		}
+		abort.abort(AbortReason::Signal);
+		run.await
+	})
+	.await
+	.unwrap_or_else(|_| {
+		panic!("the read did not take {TAKEN} bytes and end by the cancel within {WATCHDOG:?}")
+	});
+	assert!(result.cancelled, "{result:?} output {output:?}");
 }
 
 /// Keeping a NUL run as one does not change what `read` assigns from input
