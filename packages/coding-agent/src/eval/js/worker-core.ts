@@ -269,13 +269,14 @@ export class WorkerCore {
 		if (this.#runtime) {
 			this.#runtime.setCwd(snapshot.cwd);
 			this.#runtime.setPackageRoot(snapshot.packageRoot);
-			this.#runtime.setLocalRoots(snapshot.localRoots);
+			this.#runtime.setLocalRoots(snapshot.localRoots, snapshot.pendingUrlRoots);
 			return this.#runtime;
 		}
 		this.#runtime = new JsRuntime({
 			initialCwd: snapshot.cwd,
 			sessionId: snapshot.sessionId,
 			localRoots: snapshot.localRoots,
+			pendingUrlRoots: snapshot.pendingUrlRoots,
 			packageRoot: snapshot.packageRoot,
 		});
 		return this.#runtime;
@@ -346,6 +347,7 @@ export class WorkerCore {
 				runId,
 				cwd: snapshot.cwd,
 				localRoots: snapshot.localRoots ?? {},
+				pendingUrlRoots: snapshot.pendingUrlRoots,
 				touchLog,
 			});
 			runtime.echo(value, hooks);

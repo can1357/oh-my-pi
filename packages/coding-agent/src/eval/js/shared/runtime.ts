@@ -78,6 +78,10 @@ export interface RunContext {
 	cwd: string;
 	/** Internal-URL roots the run started with; a later run's {@link JsRuntime.setLocalRoots} must not move them. */
 	localRoots: Record<string, string>;
+	/** Internal-URL schemes whose readiness must be awaited on first helper access in this run. */
+	pendingUrlRoots?: readonly string[];
+	/** Per-run memoized `__url_root__` waits so repeated `local://` I/O inside one cell waits once. */
+	readyUrlRoots?: Map<string, Promise<string>>;
 	filename?: string;
 	/** Where the run logs what it changes (`file-tracking.ts`). */
 	touchLog?: RunTouchLog;
@@ -101,6 +105,8 @@ export interface RuntimeOptions {
 	 * `{ local: "/…/artifacts/local" }`). Stable for the worker's lifetime.
 	 */
 	localRoots?: Record<string, string>;
+	/** Internal-URL schemes whose readiness must be awaited through `__url_root__` before I/O. */
+	pendingUrlRoots?: readonly string[];
 	/** Selected package directory consulted after the importing file's project. */
 	packageRoot?: string;
 }
@@ -252,6 +258,7 @@ export class JsRuntime {
 	#als = new AsyncLocalStorage<RunContext>();
 	#moduleLoader: LocalModuleLoader;
 	#localRoots: Record<string, string>;
+	#pendingUrlRoots: readonly string[] | undefined;
 
 	constructor(opts: RuntimeOptions) {
 		this.#cwd = opts.initialCwd;
@@ -261,10 +268,45 @@ export class JsRuntime {
 		this.#moduleLoader = new LocalModuleLoader(this.sessionId);
 		this.#moduleLoader.setPackageRoot(opts.packageRoot);
 		this.#localRoots = opts.localRoots ?? {};
+		this.#pendingUrlRoots = opts.pendingUrlRoots;
 		this.helpers = createHelpers({
 			cwd: () => this.#activeCwd(),
 			env: this.#env,
 			localRoots: () => this.#als.getStore()?.localRoots ?? this.#localRoots,
+			hasUrlRoot: scheme => {
+				const store = this.#als.getStore();
+				const roots = store?.localRoots ?? this.#localRoots;
+				const pending = store?.pendingUrlRoots ?? this.#pendingUrlRoots;
+				return Object.hasOwn(roots, scheme) || (pending !== undefined && pending.includes(scheme));
+			},
+			resolveUrlRoot: async (scheme, op) => {
+				const store = this.#als.getStore();
+				const roots = store?.localRoots ?? this.#localRoots;
+				const pending = store?.pendingUrlRoots ?? this.#pendingUrlRoots;
+				if (!pending?.includes(scheme)) return roots[scheme];
+				const hooks = this.#activeHooks(op);
+				if (!hooks) return roots[scheme];
+				let cached = store?.readyUrlRoots?.get(scheme);
+				if (!cached) {
+					const request = hooks.callTool("__url_root__", { scheme, op }).then(value => {
+						if (typeof value !== "string" || !value) {
+							throw new Error(`Invalid internal-URL root for ${scheme}://`);
+						}
+						return value;
+					});
+					if (store) {
+						store.readyUrlRoots ??= new Map();
+						store.readyUrlRoots.set(scheme, request);
+						request.catch(() => {
+							if (store.readyUrlRoots?.get(scheme) === request) {
+								store.readyUrlRoots.delete(scheme);
+							}
+						});
+					}
+					cached = request;
+				}
+				return await cached;
+			},
 			writeText: async (filePath, text) => {
 				const hooks = this.#activeHooks("write");
 				// Outside a run there is no host session to journal it under; write in place.
@@ -308,8 +350,9 @@ export class JsRuntime {
 	}
 
 	/** The session's internal-URL roots move with it (a re-adopted session has a new artifacts dir). */
-	setLocalRoots(localRoots: Record<string, string> | undefined): void {
+	setLocalRoots(localRoots: Record<string, string> | undefined, pendingUrlRoots?: readonly string[]): void {
 		this.#localRoots = localRoots ?? {};
+		this.#pendingUrlRoots = pendingUrlRoots;
 	}
 
 	/**
@@ -380,6 +423,7 @@ export class JsRuntime {
 				hooks,
 				cwd: this.#cwd,
 				localRoots: this.#localRoots,
+				pendingUrlRoots: this.#pendingUrlRoots,
 				finalExpressionSet: false,
 				finalExpressionValue: undefined,
 				active: true,
@@ -392,13 +436,20 @@ export class JsRuntime {
 		code: string,
 		filename: string | undefined,
 		hooks: RuntimeHooks,
-		options: { runId?: string; cwd?: string; localRoots?: Record<string, string>; touchLog?: RunTouchLog } = {},
+		options: {
+			runId?: string;
+			cwd?: string;
+			localRoots?: Record<string, string>;
+			pendingUrlRoots?: readonly string[];
+			touchLog?: RunTouchLog;
+		} = {},
 	): Promise<unknown> {
 		const context: RunContext = {
 			runId: options.runId ?? crypto.randomUUID(),
 			hooks,
 			cwd: options.cwd ?? this.#cwd,
 			localRoots: options.localRoots ?? this.#localRoots,
+			pendingUrlRoots: options.pendingUrlRoots ?? this.#pendingUrlRoots,
 			filename,
 			touchLog: options.touchLog,
 			finalExpressionSet: false,

@@ -1,6 +1,8 @@
-import { LocalProtocolHandler, readyLocalRoot } from "../internal-urls";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { captureLocalRoot, LocalProtocolHandler, readyLocalRoot, resolveLocalRoot } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
 import type { ToolSession } from "../tools";
+import { ToolError } from "../tools/tool-errors";
 import type { BackendProbeOptions } from "./probe";
 import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
 import type { EvalCellResult } from "./executor-base";
@@ -81,4 +83,90 @@ export interface ExecutorBackend {
 export async function resolveEvalUrlRoots(session: ToolSession): Promise<Record<string, string>> {
 	const options = LocalProtocolHandler.resolveOptions({ localProtocolOptions: contextLocalProtocolOptions(session) });
 	return options ? { local: await readyLocalRoot(options) } : {};
+}
+
+/** Synthetic bridge name that awaits readiness for an internal-URL root only when a cell reads or writes it. */
+export const EVAL_URL_ROOT_BRIDGE_NAME = "__url_root__";
+
+export type EvalUrlRootWaiter = (scheme: string, signal?: AbortSignal) => Promise<string>;
+
+export interface PreparedEvalUrlRoots {
+	/** Immediately resolved on-disk roots, keyed by scheme. */
+	localRoots: Record<string, string>;
+	/** Schemes whose helper `read()`/`write()` must await {@link awaitUrlRoot} before touching disk. */
+	pendingUrlRoots?: readonly string[];
+	/** Settles with the ready root captured when the cell started, observing `signal` while waiting. */
+	awaitUrlRoot?: EvalUrlRootWaiter;
+}
+
+async function raceAbort(promise: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+	if (!signal) {
+		await promise;
+		return;
+	}
+	signal.throwIfAborted();
+	const { promise: aborted, reject } = Promise.withResolvers<never>();
+	const onAbort = () => reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		await Promise.race([promise, aborted]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
+/**
+ * Capture the session's internal-URL roots synchronously at cell start without waiting on a pending
+ * artifact copy, so unrelated cells (`1 + 1`, plain file I/O) run immediately and never fail on a
+ * broken `local://` hook while helper `local://` I/O awaits the captured copy inside the cell's abort scope.
+ */
+export function prepareEvalUrlRoots(session: ToolSession): PreparedEvalUrlRoots {
+	const options = LocalProtocolHandler.resolveOptions({ localProtocolOptions: contextLocalProtocolOptions(session) });
+	if (!options) return { localRoots: {} };
+	if (!options.ready && !options.capture) {
+		try {
+			return { localRoots: { local: resolveLocalRoot(options) } };
+		} catch (error) {
+			return {
+				localRoots: {},
+				pendingUrlRoots: ["local"],
+				awaitUrlRoot: () => Promise.reject(error),
+			};
+		}
+	}
+	try {
+		const captured = captureLocalRoot(options);
+		return {
+			localRoots: { local: captured.root },
+			pendingUrlRoots: ["local"],
+			awaitUrlRoot: async (scheme, signal) => {
+				if (scheme !== "local") throw new ToolError(`Unsupported internal-URL root scheme: ${scheme}`);
+				await raceAbort(captured.done, signal);
+				return captured.root;
+			},
+		};
+	} catch (error) {
+		return {
+			localRoots: {},
+			pendingUrlRoots: ["local"],
+			awaitUrlRoot: () => Promise.reject(error),
+		};
+	}
+}
+
+/** Host bridge handler for {@link EVAL_URL_ROOT_BRIDGE_NAME}. */
+export async function runEvalUrlRoot(
+	args: unknown,
+	options: { session: ToolSession; signal?: AbortSignal; awaitUrlRoot?: EvalUrlRootWaiter },
+): Promise<string> {
+	if (!isRecord(args) || typeof args.scheme !== "string" || !args.scheme) {
+		throw new ToolError("Invalid internal-URL root request");
+	}
+	const scheme = args.scheme.toLowerCase();
+	const waiter = options.awaitUrlRoot ?? prepareEvalUrlRoots(options.session).awaitUrlRoot;
+	if (waiter) return await waiter(scheme, options.signal);
+	const roots = await resolveEvalUrlRoots(options.session);
+	const root = roots[scheme];
+	if (!root) throw new ToolError(`No session - ${scheme}:// unavailable`);
+	return root;
 }

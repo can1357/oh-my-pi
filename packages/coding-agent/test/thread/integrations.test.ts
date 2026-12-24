@@ -378,7 +378,7 @@ describe("integrations thread service", () => {
 			expect(start).toEqual({ settled: 0, total: 4 });
 
 			const leafB = branch.manager.getLeafId() ?? branch.leafId;
-			const fileB = branch.manager.createBranchedSession(leafB, { copyArtifacts: true });
+			const fileB = branch.manager.createBranchedSession(leafB, { copyArtifacts: false });
 			if (!fileB) throw new Error("branch B was not persisted");
 			await branch.manager.waitForArtifactCopy();
 			const rootB = resolveLocalRoot(sessionLocalProtocolOptions(branch.manager));
@@ -420,10 +420,11 @@ describe("integrations thread service", () => {
 			const execRoundTrip = await probe.echoExecutorLocalOptions(bridgeIntegrationOptions(execOptions));
 
 			const leafB = branch.manager.getLeafId() ?? branch.leafId;
-			const fileB = branch.manager.createBranchedSession(leafB, { copyArtifacts: true });
+			const fileB = branch.manager.createBranchedSession(leafB, { copyArtifacts: false });
 			if (!fileB) throw new Error("branch B was not persisted");
 			await branch.manager.waitForArtifactCopy();
 			const rootB = resolveLocalRoot(sessionLocalProtocolOptions(branch.manager));
+			expect(rootB).not.toBe(branch.localRootA);
 			await Bun.write(path.join(rootB, "owner-only.log"), "session B decoy");
 
 			let settledDirect = 0;
@@ -515,6 +516,10 @@ describe("integrations thread service", () => {
 		const first = seen[0];
 		const second = seen[1];
 		if (!first || !second) throw new Error("main tool did not receive both contexts");
+		expect(
+			handler.locateSync(parseInternalUrl("local://missing.log"), { localProtocolOptions: first }),
+		).toBeUndefined();
+		expect(() => resolveLocalRoot(first)).toThrow("worker getter boom");
 		await expect(
 			handler.resolve(parseInternalUrl("local://missing.log"), { localProtocolOptions: first }),
 		).rejects.toThrow("worker getter boom");

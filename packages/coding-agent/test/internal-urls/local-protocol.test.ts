@@ -16,10 +16,16 @@ import {
 	UrlContainmentError,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/filesystem-resource";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../src/config/settings";
 import { resolveEvalUrlRoots } from "../../src/eval/backend";
+import { resetVmContext } from "../../src/eval/js/context-manager";
+import jsBackend, { namespaceSessionId as namespaceJsSessionId } from "../../src/eval/js/index";
 import { createHelpers } from "../../src/eval/js/shared/helpers";
+import { disposeKernelSessionsByOwner } from "../../src/eval/py/executor";
+import pyBackend from "../../src/eval/py/index";
 import { SessionManager } from "../../src/session/session-manager";
 import type { ToolSession } from "../../src/tools";
+import { toolSession } from "../helpers/ucodingagen7";
 
 describe("LocalProtocolHandler", () => {
 	let tmp: TempDir;
@@ -441,4 +447,349 @@ describe("LocalProtocolHandler", () => {
 			await fs.rm(childFallbackRoot, { recursive: true, force: true });
 		}
 	});
+
+	it("waits for an adopted parent's pending artifact copy when a persisted child session reads local://", async () => {
+		const parent = SessionManager.create(tmp.path(), path.join(tmp.path(), "parent-sessions"));
+		const leafId = parent.appendMessage({ role: "user", content: "parent before branch", timestamp: Date.now() });
+		await parent.ensureOnDisk();
+		const spillId = await parent.saveArtifact("parent spill body");
+		if (!spillId) throw new Error("expected persisted parent spill");
+		const sourceArtifactsDir = parent.getArtifactsDir();
+		if (!sourceArtifactsDir) throw new Error("expected persisted parent artifacts dir");
+		await Bun.write(path.join(sourceArtifactsDir, "local", "owner-only.log"), "parent note");
+
+		const child = SessionManager.create(tmp.path(), path.join(tmp.path(), "child-sessions"));
+		child.appendMessage({ role: "user", content: "persisted subagent", timestamp: Date.now() });
+		await child.ensureOnDisk();
+
+		const copyGate = Promise.withResolvers<void>();
+		const copyStarted = Promise.withResolvers<void>();
+		const inFlightCp: Promise<void>[] = [];
+		let firstCopy = true;
+		const realCp = nodeFs.promises.cp.bind(nodeFs.promises);
+		const cpSpy = spyOn(nodeFs.promises, "cp").mockImplementation((src, dest, opts) => {
+			const run = (async () => {
+				if (firstCopy) {
+					firstCopy = false;
+					copyStarted.resolve();
+					await copyGate.promise;
+				}
+				await realCp(src, dest, opts);
+			})();
+			inFlightCp.push(
+				run.then(
+					() => undefined,
+					() => undefined,
+				),
+			);
+			return run;
+		});
+
+		try {
+			const branchFile = parent.createBranchedSession(leafId, { copyArtifacts: true });
+			if (!branchFile) throw new Error("parent branch was not persisted");
+			await copyStarted.promise;
+
+			// Revived persisted subagents adopt the parent's ArtifactManager and inherit SDK default options.
+			child.adoptArtifactManager(parent.getArtifactManager());
+			const childOpts = child.getLocalProtocolOptions();
+			const ctx = { localProtocolOptions: childOpts };
+			const handler = new LocalProtocolHandler();
+
+			let settled = 0;
+			const tasks: Promise<string>[] = [
+				router.resolve("local://owner-only.log", ctx).then(resource => String(resource.content)),
+				router.resolve(`local://${spillId}.log`, ctx).then(resource => String(resource.content)),
+				router
+					.locate("local://owner-only.log", ctx)
+					.then(async located => (located ? Bun.file(located).text() : "<null>")),
+				listLocalFiles(childOpts).then(entries =>
+					entries
+						.map(entry => entry.name)
+						.sort()
+						.join(","),
+				),
+				handler.complete(undefined, ctx).then(items =>
+					items
+						.map(item => item.value)
+						.sort()
+						.join(","),
+				),
+			];
+			const tracked = tasks.map(task =>
+				task.then(
+					value => {
+						settled++;
+						return value;
+					},
+					(error: unknown) => `ERROR: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
+			for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			expect(settled).toBe(0);
+
+			copyGate.resolve();
+			const names = [`${spillId}.log`, "owner-only.log"].sort().join(",");
+			expect(await Promise.all(tracked)).toEqual(["parent note", "parent spill body", "parent note", names, names]);
+		} finally {
+			copyGate.resolve();
+			await Promise.all(inFlightCp);
+			cpSpy.mockRestore();
+		}
+	});
+
+	it("chains consecutive branched artifact copies so a second rapid fork inherits files from the first", async () => {
+		const manager = SessionManager.create(tmp.path(), path.join(tmp.path(), "chained-sessions"));
+		const leaf0 = manager.appendMessage({ role: "user", content: "turn before rapid forks", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		const spillId = await manager.saveArtifact("chained spill body");
+		if (!spillId) throw new Error("expected persisted spill");
+		const sourceArtifactsDir = manager.getArtifactsDir();
+		if (!sourceArtifactsDir) throw new Error("expected persisted artifacts dir");
+		await Bun.write(path.join(sourceArtifactsDir, "local", "owner-only.log"), "chained local note");
+
+		const copyAGate = Promise.withResolvers<void>();
+		const copyAStarted = Promise.withResolvers<void>();
+		const inFlightCp: Promise<void>[] = [];
+		let firstCopy = true;
+		const realCp = nodeFs.promises.cp.bind(nodeFs.promises);
+		const cpSpy = spyOn(nodeFs.promises, "cp").mockImplementation((src, dest, opts) => {
+			const run = (async () => {
+				if (firstCopy) {
+					firstCopy = false;
+					copyAStarted.resolve();
+					await copyAGate.promise;
+				}
+				await realCp(src, dest, opts);
+			})();
+			inFlightCp.push(
+				run.then(
+					() => undefined,
+					() => undefined,
+				),
+			);
+			return run;
+		});
+
+		try {
+			const fileA = manager.createBranchedSession(leaf0, { copyArtifacts: true });
+			if (!fileA) throw new Error("branch A was not persisted");
+			await copyAStarted.promise;
+
+			// Fork again to B while A's copy from the original session is still gated.
+			const leafA = manager.getLeafId() ?? leaf0;
+			const fileB = manager.createBranchedSession(leafA, { copyArtifacts: true });
+			if (!fileB) throw new Error("branch B was not persisted");
+			expect(fileB).not.toBe(fileA);
+
+			const optsB = sessionLocalProtocolOptions(manager);
+			const ctxB = { localProtocolOptions: optsB };
+			const handler = new LocalProtocolHandler();
+
+			let settled = 0;
+			const tasks: Promise<string>[] = [
+				router.resolve("local://owner-only.log", ctxB).then(resource => String(resource.content)),
+				router.resolve(`local://${spillId}.log`, ctxB).then(resource => String(resource.content)),
+				listLocalFiles(optsB).then(entries =>
+					entries
+						.map(entry => entry.name)
+						.sort()
+						.join(","),
+				),
+				handler.complete(undefined, ctxB).then(items =>
+					items
+						.map(item => item.value)
+						.sort()
+						.join(","),
+				),
+			];
+			const tracked = tasks.map(task =>
+				task.then(
+					value => {
+						settled++;
+						return value;
+					},
+					(error: unknown) => `ERROR: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
+			for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			expect(settled).toBe(0);
+
+			copyAGate.resolve();
+			const names = [`${spillId}.log`, "owner-only.log"].sort().join(",");
+			expect(await Promise.all(tracked)).toEqual(["chained local note", "chained spill body", names, names]);
+		} finally {
+			copyAGate.resolve();
+			await Promise.all(inFlightCp);
+			cpSpy.mockRestore();
+		}
+	});
+
+	it("runs non-local eval cells without waiting on or failing from local:// readiness, gating only local:// I/O", async () => {
+		const artifactsDir = path.join(tmp.path(), "eval-artifacts");
+		const copyGate = Promise.withResolvers<void>();
+		const pyCopyGate = Promise.withResolvers<void>();
+		const evalId = `eval-local-gate-${crypto.randomUUID()}`;
+		const ownerId = `owner-${evalId}`;
+		const settings = Settings.isolated({ "eval.autoProvision": false });
+
+		const makeSession = (ready: () => Promise<void>): ToolSession =>
+			toolSession(tmp.path(), {
+				settings,
+				getSessionId: () => evalId,
+				getEvalSessionId: () => evalId,
+				getEvalKernelOwnerId: () => ownerId,
+				getArtifactsDir: () => artifactsDir,
+				localProtocolOptions: {
+					getArtifactsDir: () => artifactsDir,
+					getSessionId: () => evalId,
+					ready,
+				},
+			});
+
+		const gatedSession = makeSession(() => copyGate.promise);
+		const failingSession = makeSession(() => Promise.reject(new Error("copy readiness boom")));
+		const throwingGetterSession = toolSession(tmp.path(), {
+			settings,
+			getSessionId: () => evalId,
+			getEvalSessionId: () => evalId,
+			getEvalKernelOwnerId: () => ownerId,
+			getArtifactsDir: () => artifactsDir,
+			localProtocolOptions: {
+				getArtifactsDir: () => {
+					throw new Error("eval getter boom");
+				},
+			},
+		});
+
+		const runCell = (
+			backend: typeof jsBackend | typeof pyBackend,
+			session: ToolSession,
+			code: string,
+			opts: { signal?: AbortSignal; onChunk?: (chunk: string) => void } = {},
+		) =>
+			backend.execute(code, {
+				cwd: tmp.path(),
+				sessionId: evalId,
+				sessionFile: undefined,
+				kernelOwnerId: ownerId,
+				signal: opts.signal,
+				session,
+				reset: false,
+				onChunk: chunk => opts.onChunk?.(chunk),
+			});
+
+		try {
+			// Plain non-local cells do not wait for the pending artifact copy and do not fail on broken hooks.
+			const nonLocalGated = await runCell(jsBackend, gatedSession, "1 + 1");
+			expect(nonLocalGated.exitCode).toBe(0);
+			expect(nonLocalGated.output).toContain("2");
+
+			const nonLocalFailing = await runCell(jsBackend, failingSession, "1 + 1");
+			expect(nonLocalFailing.exitCode).toBe(0);
+			expect(nonLocalFailing.output).toContain("2");
+
+			const nonLocalThrowing = await runCell(jsBackend, throwingGetterSession, "1 + 1");
+			expect(nonLocalThrowing.exitCode).toBe(0);
+			expect(nonLocalThrowing.output).toContain("2");
+
+			const pyAvailable = (await pyBackend.checkAvailability(gatedSession)).ok;
+			if (pyAvailable) {
+				const pyNonLocalGated = await runCell(pyBackend, gatedSession, "print(1 + 1)");
+				expect(pyNonLocalGated.exitCode).toBe(0);
+				expect(pyNonLocalGated.output.trim()).toBe("2");
+
+				const pyNonLocalFailing = await runCell(pyBackend, failingSession, "print(1 + 1)");
+				expect(pyNonLocalFailing.exitCode).toBe(0);
+				expect(pyNonLocalFailing.output.trim()).toBe("2");
+			}
+
+			// A cell that reads local:// surfaces a rejected ready() hook or throwing getter.
+			const localFailing = await runCell(jsBackend, failingSession, 'await read("local://copied.txt")');
+			expect(localFailing.exitCode).toBe(1);
+			expect(localFailing.output).toContain("copy readiness boom");
+
+			const localThrowing = await runCell(jsBackend, throwingGetterSession, 'await read("local://copied.txt")');
+			expect(localThrowing.exitCode).toBe(1);
+			expect(localThrowing.output).toContain("eval getter boom");
+
+			// A cell waiting inside read("local://...") observes its abort signal before the copy settles.
+			const abortController = new AbortController();
+			const abortingEntered = Promise.withResolvers<void>();
+			const abortingRead = runCell(
+				jsBackend,
+				gatedSession,
+				'console.log("entered-abort-read"); await read("local://copied.txt")',
+				{
+					signal: abortController.signal,
+					onChunk: chunk => {
+						if (chunk.includes("entered-abort-read")) abortingEntered.resolve();
+					},
+				},
+			);
+			await abortingEntered.promise;
+			abortController.abort();
+			const abortedResult = await abortingRead;
+			expect(abortedResult.cancelled).toBe(true);
+
+			// A cell reading local:// waits until the gated copy populates the file, then reads it.
+			let readSettled = false;
+			const gatedEntered = Promise.withResolvers<void>();
+			const gatedRead = runCell(
+				jsBackend,
+				gatedSession,
+				'console.log("entered-gated-read"); await read("local://copied.txt")',
+				{
+					onChunk: chunk => {
+						if (chunk.includes("entered-gated-read")) gatedEntered.resolve();
+					},
+				},
+			).then(res => {
+				readSettled = true;
+				return res;
+			});
+			await gatedEntered.promise;
+			for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+			expect(readSettled).toBe(false);
+
+			await Bun.write(path.join(artifactsDir, "local", "copied.txt"), "copied for eval");
+			copyGate.resolve();
+			const readResult = await gatedRead;
+			expect(readResult.exitCode).toBe(0);
+			expect(readResult.output).toContain("copied for eval");
+
+			if (pyAvailable) {
+				const pyGatedSession = makeSession(() => pyCopyGate.promise);
+				let pyReadSettled = false;
+				const pyEntered = Promise.withResolvers<void>();
+				const pyRead = runCell(
+					pyBackend,
+					pyGatedSession,
+					'print("entered-py-read", flush=True)\nprint(read("local://py-copied.txt"))',
+					{
+						onChunk: chunk => {
+							if (chunk.includes("entered-py-read")) pyEntered.resolve();
+						},
+					},
+				).then(res => {
+					pyReadSettled = true;
+					return res;
+				});
+				await pyEntered.promise;
+				for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+				expect(pyReadSettled).toBe(false);
+
+				await Bun.write(path.join(artifactsDir, "local", "py-copied.txt"), "copied for py eval");
+				pyCopyGate.resolve();
+				const pyReadResult = await pyRead;
+				expect(pyReadResult.exitCode).toBe(0);
+				expect(pyReadResult.output).toContain("copied for py eval");
+			}
+		} finally {
+			copyGate.resolve();
+			pyCopyGate.resolve();
+			await resetVmContext(namespaceJsSessionId(evalId));
+			await disposeKernelSessionsByOwner(ownerId);
+		}
+	}, 30_000);
 });

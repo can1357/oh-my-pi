@@ -4,7 +4,7 @@ import {
 	type ExecutorBackend,
 	type ExecutorBackendExecOptions,
 	type ExecutorBackendResult,
-	resolveEvalUrlRoots,
+	prepareEvalUrlRoots,
 } from "../backend";
 import { namespaceSessionId as sharedNamespace, toExecutorBackendResult } from "../backend-helpers";
 import type { BackendProbeOptions } from "../probe";
@@ -53,6 +53,7 @@ export default {
 	async execute(code: string, opts: ExecutorBackendExecOptions): Promise<ExecutorBackendResult> {
 		const kernelMode = cfgPythonKernelMode.get(opts.session);
 		const identity = resolvePythonKernelIdentity(opts.session);
+		const urlRoots = prepareEvalUrlRoots(opts.session);
 		const executorOptions: PythonExecutorOptions = {
 			cwd: identity.cwd,
 			filename: opts.filename,
@@ -64,7 +65,9 @@ export default {
 			settings: opts.session.settings,
 			sessionFile: opts.sessionFile,
 			artifactsDir: opts.session.getArtifactsDir?.() ?? undefined,
-			localRoots: await resolveEvalUrlRoots(opts.session),
+			localRoots: urlRoots.localRoots,
+			pendingUrlRoots: urlRoots.pendingUrlRoots,
+			awaitUrlRoot: urlRoots.awaitUrlRoot,
 			kernelOwnerId: identity.kernelOwnerId,
 			reset: opts.reset,
 			onChunk: opts.onChunk,
