@@ -2021,7 +2021,7 @@ export function validateToolArguments(
 		const parseError = originalArgs.__parseError;
 		const truncatedRawJson = boundRawToolArguments(String(originalArgs.__rawJson ?? ""));
 		const truncationHint = isTruncatedToolCallArguments(originalArgs)
-			? "\nHint: The JSON appears truncated (cut off mid-payload, likely by an output token limit). Retry with a smaller payload or split the operation into smaller calls."
+			? "\nHint: The JSON payload ended before completion. Retry with a smaller payload or split the operation into smaller calls."
 			: "";
 		throw new AIError.ValidationError(
 			`Validation failed for tool "${toolCall.name}": Tool call arguments are not valid JSON.${truncationHint}\nParse Error: ${parseError}\nRaw JSON:\n${truncatedRawJson}`,

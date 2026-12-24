@@ -11,6 +11,10 @@
 
 - Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
 
+### Fixed
+
+- Preserved incomplete tool-call JSON retry guidance through agent-loop snapshots, intent stripping, and proxy streams.
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

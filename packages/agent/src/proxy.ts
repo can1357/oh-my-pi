@@ -20,7 +20,7 @@ import {
 	type StreamingPartialJsonCarrier,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
+import { copyTruncatedToolCallArguments, parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
 
 // Event stream adapter for proxy SSE events
@@ -396,8 +396,11 @@ function processProxyEvent(
 		case "done":
 			partial.stopReason = proxyEvent.reason;
 			partial.usage = proxyEvent.usage;
-			if (proxyEvent.content !== undefined) partial.content = proxyEvent.content;
-			else finalizeBufferedArguments(partial, partialJsonByIndex);
+			finalizeBufferedArguments(partial, partialJsonByIndex);
+			if (proxyEvent.content !== undefined) {
+				preserveTruncatedToolCallClassification(proxyEvent.content, partial.content);
+				partial.content = proxyEvent.content;
+			}
 			scrubPartialJson(partial);
 			partialJsonByIndex.clear();
 			parsedLenByIndex.clear();
@@ -407,8 +410,11 @@ function processProxyEvent(
 			partial.stopReason = proxyEvent.reason;
 			partial.errorMessage = proxyEvent.errorMessage;
 			partial.usage = proxyEvent.usage;
-			if (proxyEvent.content !== undefined) partial.content = proxyEvent.content;
-			else finalizeBufferedArguments(partial, partialJsonByIndex);
+			finalizeBufferedArguments(partial, partialJsonByIndex);
+			if (proxyEvent.content !== undefined) {
+				preserveTruncatedToolCallClassification(proxyEvent.content, partial.content);
+				partial.content = proxyEvent.content;
+			}
 			scrubPartialJson(partial);
 			partialJsonByIndex.clear();
 			parsedLenByIndex.clear();
@@ -423,6 +429,26 @@ function processProxyEvent(
  *-is; without this, trailing deltas below the throttle gate never reach
  * `content.arguments` and the finalized call carries stale arguments.
  */
+function preserveTruncatedToolCallClassification(
+	incoming: AssistantMessage["content"],
+	streamed: AssistantMessage["content"],
+): void {
+	const byId = new Map<string, ToolCall>();
+	for (const block of streamed) {
+		if (block.type === "toolCall" && block.id) byId.set(block.id, block);
+	}
+	for (let i = 0; i < incoming.length; i++) {
+		const block = incoming[i];
+		if (block?.type !== "toolCall") continue;
+		if (!block.arguments || typeof block.arguments !== "object" || !("__parseError" in block.arguments)) continue;
+		const positional = streamed[i];
+		const candidate =
+			(block.id ? byId.get(block.id) : undefined) ??
+			(positional?.type === "toolCall" && positional.name === block.name ? positional : undefined);
+		if (candidate) copyTruncatedToolCallArguments(block.arguments, candidate.arguments);
+	}
+}
+
 function finalizeBufferedArguments(partial: AssistantMessage, partialJsonByIndex: Map<number, string>): void {
 	if (partialJsonByIndex.size === 0) return;
 	for (const [index, acc] of partialJsonByIndex) {

@@ -32,7 +32,7 @@ export function replayableToolCallArguments(raw: string, executed: ToolCall["arg
 /** Longest raw argument text kept in the parse-error diagnostic. */
 export const INVALID_ARGUMENTS_RAW_LIMIT = 512;
 const TRUNCATED_SUFFIX = /… \[truncated \d+ chars\]$/;
-const truncatedArgumentDiagnostics = new WeakSet<object>();
+const truncatedArgumentDiagnostics = new WeakMap<object, boolean>();
 
 /** Bound raw argument text for a diagnostic. Text this function already bounded is returned unchanged. */
 export function boundRawToolArguments(raw: string): string {
@@ -43,29 +43,21 @@ export function boundRawToolArguments(raw: string): string {
 
 /** Copy the truncated-argument marker onto a cloned or shallow-copied arguments object. */
 export function copyTruncatedToolCallArguments(target: unknown, source: unknown): void {
-	if (
-		target !== null &&
-		typeof target === "object" &&
-		source !== null &&
-		typeof source === "object" &&
-		truncatedArgumentDiagnostics.has(source)
-	) {
-		truncatedArgumentDiagnostics.add(target);
+	if (target === null || typeof target !== "object" || source === null || typeof source !== "object") return;
+	const classified = truncatedArgumentDiagnostics.get(source);
+	if (classified !== undefined) {
+		truncatedArgumentDiagnostics.set(target, classified);
 	}
 }
 
 /** True when a parse-error diagnostic came from incomplete (prefix-state) JSON rather than malformed syntax. */
-export function isTruncatedToolCallArguments(args: unknown): boolean {
+export function isTruncatedToolCallArguments(args: ToolCall["arguments"]): boolean {
 	if (args === null || typeof args !== "object") return false;
-	if (truncatedArgumentDiagnostics.has(args)) return true;
-	const rawJson = String((args as Record<string, unknown>).__rawJson ?? "");
+	const classified = truncatedArgumentDiagnostics.get(args);
+	if (classified !== undefined) return classified;
+	const rawJson = String(args.__rawJson ?? "");
 	if (rawJson.trim().length === 0) return false;
-	if (
-		rawJson.length > INVALID_ARGUMENTS_RAW_LIMIT &&
-		TRUNCATED_SUFFIX.exec(rawJson)?.index === INVALID_ARGUMENTS_RAW_LIMIT
-	) {
-		return false;
-	}
+	if (TRUNCATED_SUFFIX.test(rawJson)) return false;
 	return classifyJsonPrefix(rawJson) === "prefix";
 }
 
@@ -75,8 +67,6 @@ export function invalidToolCallArguments(raw: string, error: unknown): ToolCall[
 		__parseError: error instanceof Error ? error.message : String(error),
 		__rawJson: boundRawToolArguments(raw),
 	};
-	if (raw.trim().length > 0 && classifyJsonPrefix(raw) === "prefix") {
-		truncatedArgumentDiagnostics.add(diagnostic);
-	}
+	truncatedArgumentDiagnostics.set(diagnostic, raw.trim().length > 0 && classifyJsonPrefix(raw) === "prefix");
 	return diagnostic;
 }

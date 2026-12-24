@@ -40,6 +40,7 @@ import type {
 import { AssistantMessageEventStream } from "./event-stream";
 import { transformValue } from "./glyph-codec";
 import { replyCallGrammar, type StreamMarkupHealingPattern } from "./stream-markup-healing";
+import { copyTruncatedToolCallArguments } from "./tool-call-arguments";
 
 const ZWSP = "\u200b";
 
@@ -450,7 +451,10 @@ export function withDefusedToolMarkup(
 		if (restored.has(block)) return;
 		restored.add(block);
 		const restore = editTools.has(block.name) ? editCalls.restore : content.restore;
-		block.arguments = transformValue(block.arguments, restore) as ToolCall["arguments"];
+		const previousArgs = block.arguments;
+		const restoredArgs = transformValue(previousArgs, restore) as ToolCall["arguments"];
+		copyTruncatedToolCallArguments(restoredArgs, previousArgs);
+		block.arguments = restoredArgs;
 	};
 	const restoreCalls = (message: AssistantMessage): void => {
 		for (const block of message.content) {
