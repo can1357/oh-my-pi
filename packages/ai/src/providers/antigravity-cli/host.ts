@@ -236,6 +236,8 @@ export class AgyHost implements ProviderSessionState {
 	readonly #turns = new Set<Turn>();
 	/** The in-flight loadSession RPC: updates are its history replay while set, and an abort drains it. */
 	#loading: Promise<unknown> | undefined;
+	/** The in-flight closeSession RPC: an abort drains it. */
+	#closing: Promise<unknown> | undefined;
 	/** The in-flight #configure operation, tracked apart from the #setup race so an abort can drain it. */
 	#configuring: Promise<void> | undefined;
 	#idleStop: AgyTimer | undefined;
@@ -344,7 +346,7 @@ export class AgyHost implements ProviderSessionState {
 					// A rejected drain keeps cache and native in agreement (writes follow a successful
 					// RPC only), and the retry re-attempts the operation, so it is not a host failure.
 					// One that never replies is: the process cannot be trusted.
-					const inFlight: Promise<unknown> | undefined = this.#configuring ?? this.#loading;
+					const inFlight: Promise<unknown> | undefined = this.#configuring ?? this.#loading ?? this.#closing;
 					if (inFlight) {
 						await withTimeout(
 							inFlight.catch(() => undefined),
@@ -767,6 +769,7 @@ export class AgyHost implements ProviderSessionState {
 		// Operations on a stopped process may never settle; no later abort should drain them.
 		this.#configuring = undefined;
 		this.#loading = undefined;
+		this.#closing = undefined;
 		if (this.#conversation) this.#conversation.loaded = false;
 		if (agy) {
 			agy.connection.signal.removeEventListener("abort", agy.onClosed);
@@ -777,8 +780,14 @@ export class AgyHost implements ProviderSessionState {
 	async #unloadConversation(): Promise<void> {
 		const conversation = this.#conversation;
 		if (conversation?.loaded) {
-			await this.#requireProcess().connection.closeSession({ sessionId: conversation.id });
-			conversation.loaded = false;
+			const closing = this.#requireProcess().connection.closeSession({ sessionId: conversation.id });
+			this.#closing = closing;
+			try {
+				await closing;
+				conversation.loaded = false;
+			} finally {
+				if (this.#closing === closing) this.#closing = undefined;
+			}
 		}
 	}
 
@@ -850,8 +859,11 @@ export class AgyHost implements ProviderSessionState {
 	async #loadConversation(id: string, system: string, systemKey: string, cwd: string): Promise<void> {
 		conversationStorePath(this.#geminiDir, id);
 		const agy = this.#requireProcess();
-		await this.#unloadConversation();
+		// Captured before the close: a retry may own #step by the time it replies.
 		const step = this.#step;
+		const interrupted = () => this.#process !== agy || step !== this.#step || step?.controller.signal.aborted;
+		await this.#unloadConversation();
+		if (interrupted()) throw new Error("Antigravity CLI load was interrupted");
 		const loading = agy.connection.loadSession({
 			sessionId: id,
 			cwd,
@@ -861,8 +873,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#loading = loading;
 		try {
 			const loaded = await loading;
-			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
-				throw new Error("Antigravity CLI load was interrupted");
+			if (interrupted()) throw new Error("Antigravity CLI load was interrupted");
 			this.#conversation = {
 				id,
 				systemKey,

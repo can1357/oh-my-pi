@@ -1355,6 +1355,72 @@ describe("AgyHost abort during a conversation reload", () => {
 		}
 	});
 
+	it("keeps the retry's text when the reload's session close replies after the abort", async () => {
+		const harness = new Harness();
+		const closing = Promise.withResolvers<void>();
+		const closed = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		let closes = 0;
+		const host = new AgyHost({
+			cancelTimeoutMs: 200,
+			startTransport: async options => {
+				const transport = await harness.startTransport(options);
+				const connection = transport.connection;
+				const prompt = connection.prompt;
+				connection.closeSession = async () => {
+					if (++closes === 1) {
+						closing.resolve();
+						await closed.promise;
+					}
+					return {};
+				};
+				// Only the retry's load replies; an abandoned one would still be replaying history.
+				connection.loadSession = params => {
+					harness.loadSessions.push(params.sessionId);
+					if (harness.loadSessions.length > 1) return Promise.withResolvers<never>().promise;
+					return Promise.resolve({ configOptions: [] });
+				};
+				connection.prompt = async params => {
+					if (closes > 0) await answer.promise;
+					return prompt(params);
+				};
+				return transport;
+			},
+		});
+		try {
+			const first = await harness.step([user("first request")], host);
+			const messages = [user("first request"), first.output, user("second request")];
+			const context = { messages, systemPrompt: ["changed"] } as Context;
+			const controller = new AbortController();
+			const stepping = host.step(
+				harness.model,
+				context,
+				{ geminiDir: harness.geminiDir, signal: controller.signal },
+				harness.writer(),
+			);
+			await closing.promise;
+			controller.abort();
+			await expect(stepping).rejects.toThrow("Request was aborted");
+			const writer = harness.writer();
+			const retry = host.step(harness.model, context, { geminiDir: harness.geminiDir }, writer);
+			await Bun.sleep(20);
+			closed.resolve();
+			await Bun.sleep(20);
+			answer.resolve();
+			await retry;
+			expect(writer.output.content).toEqual([{ type: "text", text: "ok" }]);
+			expect(harness.loadSessions).toHaveLength(1);
+			// The close replied, so the process survives the abort.
+			expect(harness.transports).toHaveLength(1);
+			expect(harness.transports[0]!.closed).toBe(false);
+		} finally {
+			closed.resolve();
+			answer.resolve();
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
 	it("delivers a new conversation's text while the old reload never replies", async () => {
 		const { harness, host, dispose } = await parkedReload();
 		try {
