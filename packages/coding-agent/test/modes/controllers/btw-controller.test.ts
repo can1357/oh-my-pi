@@ -43,7 +43,7 @@ import {
 	notesIn,
 	setNative,
 } from "../../helpers/btw-ui";
-import { nativeShell } from "../../helpers/native-shell";
+import { nativeShell, type NativeNode } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
 interface TurnArgs {
@@ -78,7 +78,8 @@ const failing = (): Turn =>
 /** A turn held open until the test resolves `pending`. */
 function held() {
 	const pending = Promise.withResolvers<TurnResult>();
-	return { pending, turn: vi.fn((_args: TurnArgs) => pending.promise) as Turn };
+	const turn: Turn = vi.fn((_args: TurnArgs) => pending.promise);
+	return { pending, turn };
 }
 
 type FakeSession = Session & {
@@ -294,6 +295,32 @@ describe("BtwController under Tern", () => {
 		expect(ctx.shell.overlays.open()).toBe(false);
 		expect(ctx.shell.focused()).toBe(before);
 	});
+
+	/** Tern's description of the top-level transcript block holding `text`. */
+	const blockWith = (ui: { surface(): { main: readonly NativeNode[] }; tree(id: string): unknown }, text: string) =>
+		ui.surface().main.find(node => JSON.stringify(ui.tree(node.id)).includes(text));
+
+	for (const ending of ["complete", "error", "cancelled"] as const) {
+		it(`settles a /btw card once its answer is ${ending}, so Tern can trim it from a long transcript`, async () => {
+			const { pending, turn } = held();
+			const ctx = makeCtx(fakeSession(turn), { "aside.holdLatest": false });
+			await using ui = await nativeShell(ctx.shell);
+			const controller = track(new BtwController(ctx));
+			await controller.start("Why?");
+			await drain();
+			turn.mock.calls[0]?.[0].onTextDelta?.("Because");
+			const { id } = blockWith(ui, "Because")!;
+			const { settled } = ui.tern.doc(ui.sf!);
+			expect(settled.has(id)).toBe(false);
+
+			if (ending === "complete") pending.resolve(reply("Because."));
+			else if (ending === "error") pending.reject(new Error("boom"));
+			else controller.handleCancel();
+			await drain();
+			ui.surface();
+			expect(settled.has(id)).toBe(true);
+		});
+	}
 });
 
 describe("BtwController", () => {

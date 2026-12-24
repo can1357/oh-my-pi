@@ -923,10 +923,12 @@ export class BtwController {
 	}
 
 	#cardView(card: SideCardView): JSXNode {
-		// In a plain terminal, keep the block live only while streaming or sending a steer so settled cards retire into scrollback.
 		holdSettle(() => {
-			if (this.ctx.shell.native()) return true;
+			// Keep the card live while its answer streams, while a steer is in
+			// flight, or while the user has focus in it; a finished, unfocused
+			// card settles so Tern can trim it from a long transcript (#24083).
 			if (isRunning(card.record())) return true;
+			if (this.#focus() === card.id) return true;
 			for (const meta of card.turnMeta().values()) {
 				if (meta.delivery === "sending" || meta.staging) return true;
 			}
@@ -1993,6 +1995,8 @@ export class BtwController {
 		if (card) {
 			card.record.set(request.record);
 			card.revision.set(card.revision.peek() + 1);
+			// A finished card settles once nothing holds it live, so Tern may trim it from a long transcript (#24083).
+			if (card.block && !isRunning(card.record.peek())) this.ctx.shell.transcript.settle(card.block);
 		}
 	}
 
