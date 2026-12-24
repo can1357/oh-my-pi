@@ -1299,7 +1299,8 @@ describe("handshake-era Streamable HTTP resumption", () => {
 		caller.abort(reason);
 
 		expect(await withTimeout(outcome, SETTLE_MS, "the resume outlived its caller")).toBe(reason);
-		expect(seen.filter(entry => entry.body.method === "tools/call")).toHaveLength(1);
+		const replays = seen.filter(entry => entry.body.method !== "notifications/cancelled");
+		expect(methodsOf(replays)).toEqual(["POST", "GET"]);
 	});
 
 	it("fails an accepted stream that ends with neither an answer nor an event id as not replayable", async () => {

@@ -241,7 +241,7 @@ export class SseUpstream implements MCPTransport {
 			if (!this.#pending.delete(id)) return;
 			deferred.reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
 			// The answer travels on the GET stream, so ending the POST tells the server nothing.
-			if (method === "initialize" || !this.#connected) return;
+			if (method === "initialize") return;
 			void this.notify("notifications/cancelled", cancelledParams(id)).catch(() => {});
 		};
 		signal.addEventListener("abort", onAbort, { once: true });

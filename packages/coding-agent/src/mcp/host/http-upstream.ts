@@ -493,7 +493,7 @@ export class HttpUpstream implements MCPTransport {
 			const forwardAbort = (): void => {
 				controller.abort(source.reason);
 				// A handshake-era server must not read the closed response as a cancellation.
-				if (method === "initialize" || !this.#connected) return;
+				if (method === "initialize") return;
 				void this.notify("notifications/cancelled", cancelledParams(id)).catch(() => {});
 			};
 			source.addEventListener("abort", forwardAbort, { once: true });
