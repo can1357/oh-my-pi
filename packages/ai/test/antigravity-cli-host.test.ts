@@ -1216,6 +1216,157 @@ it("abort during configure: a retry for A reconfigures to A before prompting", a
 	}
 });
 
+/** Resolves to "hung" when `step` has not settled within a second. */
+function orHung<T>(step: Promise<T>): Promise<T | "hung"> {
+	return Promise.race([step, Bun.sleep(1_000).then(() => "hung" as const)]);
+}
+
+it("lets a retry proceed after an abort when a configure call never replies", async () => {
+	const harness = new Harness();
+	const configuring = Promise.withResolvers<void>();
+	const host = new AgyHost({
+		cancelTimeoutMs: 50,
+		startTransport: async options => {
+			const transport = await harness.startTransport(options);
+			if (harness.transports.length === 1) {
+				transport.connection.setSessionConfigOption = () => {
+					configuring.resolve();
+					return Promise.withResolvers<never>().promise;
+				};
+			}
+			return transport;
+		},
+	});
+	try {
+		const controller = new AbortController();
+		const stepping = host.step(
+			harness.model,
+			{ messages: [user("first request")] } as Context,
+			{ geminiDir: harness.geminiDir, signal: controller.signal },
+			harness.writer(),
+		);
+		await configuring.promise;
+		controller.abort();
+		await expect(stepping).rejects.toThrow("Request was aborted");
+		const retried = await orHung(harness.step([user("retry request")], host));
+		if (retried === "hung") throw new Error("retry hung behind the unanswered configure call");
+		expect(retried.output.content).toEqual([{ type: "text", text: "ok" }]);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("stops the process of a timed-out load when the fallback replay is oversized", async () => {
+	const harness = new Harness();
+	const host = new AgyHost({
+		startupTimeoutMs: 30,
+		startTransport: async options => {
+			const transport = await harness.startTransport(options);
+			transport.connection.loadSession = () => Promise.withResolvers<never>().promise;
+			return transport;
+		},
+	});
+	try {
+		const first = await harness.step([user("first request")], host);
+		const messages = [user("first request"), first.output, user("\u00e9".repeat(75_000))];
+		// A changed system prompt reloads the live conversation.
+		const reloading = host.step(
+			harness.model,
+			{ messages, systemPrompt: ["changed"] } as Context,
+			{ geminiDir: harness.geminiDir },
+			harness.writer(),
+		);
+		await expect(reloading).rejects.toThrow(/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/);
+		expect(harness.transports[0]!.closed).toBe(true);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+describe("AgyHost abort during a conversation reload", () => {
+	/** A host whose first reload parks until `release`, which replays old history and then replies. */
+	async function parkedReload() {
+		const harness = new Harness();
+		const parked = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		let release = () => {};
+		let loads = 0;
+		const host = new AgyHost({
+			cancelTimeoutMs: 200,
+			startTransport: async options => {
+				const transport = await harness.startTransport(options);
+				const connection = transport.connection;
+				const prompt = connection.prompt;
+				connection.loadSession = async params => {
+					if (++loads > 1) return { configOptions: [] };
+					release = () => {
+						harness.emitText(options, params.sessionId, "old history");
+						released.resolve();
+					};
+					parked.resolve();
+					await released.promise;
+					return { configOptions: [] };
+				};
+				// After the parked reload, a prompt answers once `released` settles.
+				connection.prompt = async params => {
+					if (loads > 1) await released.promise;
+					return prompt(params);
+				};
+				return transport;
+			},
+		});
+		const first = await harness.step([user("first request")], host);
+		const messages = [user("first request"), first.output, user("second request")];
+		const context = { messages, systemPrompt: ["changed"] } as Context;
+		const controller = new AbortController();
+		const stepping = host.step(
+			harness.model,
+			context,
+			{ geminiDir: harness.geminiDir, signal: controller.signal },
+			harness.writer(),
+		);
+		await parked.promise;
+		controller.abort();
+		await expect(stepping).rejects.toThrow("Request was aborted");
+		const dispose = () => {
+			release();
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		};
+		return { harness, host, context, release: () => release(), dispose };
+	}
+
+	it("keeps a late reply's replayed history out of the retry", async () => {
+		const { harness, host, context, release, dispose } = await parkedReload();
+		try {
+			const writer = harness.writer();
+			const retry = host.step(harness.model, context, { geminiDir: harness.geminiDir }, writer);
+			await Bun.sleep(20);
+			release();
+			await retry;
+			expect(writer.output.content).toEqual([{ type: "text", text: "ok" }]);
+			// The reload replied, so the process survives the abort.
+			expect(harness.transports).toHaveLength(1);
+			expect(harness.transports[0]!.closed).toBe(false);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("delivers a new conversation's text while the old reload never replies", async () => {
+		const { harness, host, dispose } = await parkedReload();
+		try {
+			const retried = await orHung(harness.step([user("unrelated request")], host));
+			if (retried === "hung") throw new Error("retry hung behind the unanswered reload");
+			expect(retried.output.content).toEqual([{ type: "text", text: "ok" }]);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 describe("AgyHost sibling tool calls", () => {
 	it("hands parallel MCP calls to omp one step at a time on the same live conversation", async () => {
 		const harness = new Harness();
