@@ -3,6 +3,8 @@
  * text, so the text and the icons share one element here, and one band crosses it. Band, colors and pace copy Tern's
  * `.sf-fx-shimmer`, so the label moves like the row's other labels. The band lights text only: icons keep the
  * resting color.
+ * Unlike a browser, Tern paints clipped text with the gradient alone, whatever its `color`: it needs no
+ * `text-fill-color`, and reports that property as an error.
  */
 .omp-working-label {
 	--wl-lo: var(--sf-c-dim);
@@ -37,8 +39,6 @@
 	);
 	background-size: calc(200% + 2 * var(--wl-pad)) 100%;
 	background-clip: text;
-	/* The glyphs show the gradient under them; `color` stays the icons' resting color. */
-	-webkit-text-fill-color: transparent;
 	animation: omp-working-sweep 2s linear infinite;
 }
 .omp-working-label.kitt > .line {

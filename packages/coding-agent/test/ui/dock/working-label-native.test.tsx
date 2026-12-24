@@ -29,44 +29,6 @@ interface Drawn {
 
 const flat = (node: Drawn): Drawn[] => [node, ...(node.c ?? []).flatMap(flat)];
 
-/** What `css` paints each of `flat(root)` in: icons in their `color`, text in its fill if it has one. Both inherit. */
-function inks(root: Drawn, css: string): (string | undefined)[] {
-	const nodes = flat(root);
-	const html = (node: Drawn): string => {
-		const look = node.k === "icon" ? "sf-icon" : (node.p?.class ?? "");
-		return `<i id="${nodes.indexOf(node)}" class="${look}">${(node.c ?? []).map(html).join("")}</i>`;
-	};
-	const page = html(root);
-	const own = nodes.map(() => new Map<string, string>());
-	const rules = css
-		.replace(/\/\*[\s\S]*?\*\//g, "")
-		.replace(/@keyframes[^{]*\{(?:[^{}]*\{[^{}]*\})*\s*\}/g, "")
-		.matchAll(/([^{}]+)\{([^{}]*)\}/g);
-	for (const [, selector = "", body = ""] of rules) {
-		// `:empty` styles an icon Tern does not know.
-		if (selector.includes(":")) continue;
-		new HTMLRewriter()
-			.on(selector.trim(), {
-				element(element) {
-					const styles = own[Number(element.getAttribute("id"))];
-					for (const line of body.split(";")) {
-						const colon = line.indexOf(":");
-						if (colon > 0) styles?.set(line.slice(0, colon).trim(), line.slice(colon + 1).trim());
-					}
-				},
-			})
-			.transform(page);
-	}
-	const paint = (node: Drawn, color?: string, fill?: string): (string | undefined)[] => {
-		const styles = own[nodes.indexOf(node)];
-		const ownColor = styles?.get("color") ?? color;
-		const ownFill = styles?.get("-webkit-text-fill-color") ?? fill;
-		const ink = node.k === "icon" ? ownColor : (ownFill ?? ownColor);
-		return [ink, ...(node.c ?? []).flatMap(child => paint(child, ownColor, ownFill))];
-	};
-	return paint(root);
-}
-
 /** Mount the row in a Tern peer; `label()` is what it shows, icons as `<name>`. */
 async function mounted(text: () => WorkText, shimmer: WorkingShimmer, options: NativeShellOptions) {
 	const ui = await nativeShell(new Shell(), options);
@@ -120,26 +82,6 @@ describe("the waiting line in Tern", () => {
 		expect(drawn()?.c).toHaveLength(1);
 		expect(flat(row()).some(node => node.k === "shimmer")).toBe(false);
 		expect([...ui.stylesheets().keys()]).toContain("omp-working-label");
-	});
-
-	test.each([
-		["classic", true],
-		["kitt", true],
-		["disabled", false],
-	] as const)("the band shows through the text, not the icons: %s", async (shimmer, sweeps) => {
-		const { ui, drawn } = await mounted(() => waiting(3, 6), shimmer, STYLES);
-		await using _ = ui;
-		const root = drawn();
-		if (!root) throw new Error("the label is not drawn");
-		const nodes = flat(root);
-		const painted = inks(root, ui.stylesheets().get("omp-working-label") ?? "");
-		const resting = painted[0];
-		expect(resting).toBeDefined();
-		expect(resting).not.toBe("transparent");
-		// The gradient lies under the glyphs: an opaque one hides the band, a clear one without a band is invisible.
-		const text = sweeps ? "transparent" : resting;
-		expect(painted.filter((_ink, i) => nodes[i]?.p?.text !== undefined)).toEqual([text, text]);
-		expect(painted.filter((_ink, i) => nodes[i]?.k === "icon")).toEqual([resting, resting]);
 	});
 
 	test("the label holds still when Tern reduces motion", async () => {
