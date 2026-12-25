@@ -278,6 +278,8 @@ The Wayland PipeWire backend refreshes portal stream geometry before coordinate 
 
 The portal decides which monitors omp sees: each one you select in its dialog is a display, `wayland-portal-0`, `wayland-portal-1` and so on from left to right. The choice is remembered. To choose again, delete `~/.local/state/omp/screencast-token` (under `$XDG_STATE_HOME` if set); the next capture shows the dialog. Portals that share one source per session, such as those of Hyprland and wlroots compositors, offer one display.
 
+On KDE Plasma windows come from KWin, whether or not their application has accessibility on, with their real position on the desktop. AX still needs the application's accessibility. A screen share shows what is on top, so capturing a window that another one covers there fails with `CaptureFailed`. Other Wayland compositors list the windows of applications that expose them over AT-SPI, which mostly cannot report a position.
+
 On Wayland and X11 a window partly outside the captured monitor (on X11, the screen) is captured as its visible part, and the frame's coordinates are that part's. On Wayland that monitor is the shared one showing most of the window. A Wayland window with no part on a shared monitor, or whose toolkit reports no screen position, fails with `CaptureFailed`.
 
 X11 background input uses an independent XI2 pointer/keyboard and requires writable `/dev/uinput`, working udev/libinput hotplug, and a compatible toolkit/window manager. Core-only clients and popup grabs may require AX or takeover. Windows uses physical screen coordinates throughout capture, AX and input, converting only at the target window's DPI-aware message boundary; mixed-DPI monitor origins are never divided by individual display scales.

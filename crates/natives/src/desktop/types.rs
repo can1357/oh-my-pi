@@ -25,9 +25,9 @@ pub struct DesktopDisplay {
 #[derive(Debug, Clone)]
 pub struct DesktopWindow {
 	/// Backend-defined opaque window id, valid as a capture target while the
-	/// window lives. Numeric on X11/Win32/macOS; a composite AT-SPI string on
-	/// Wayland (e.g. `atspi::1.31:/org/a11y/atspi/accessible/1`). Never parse
-	/// it.
+	/// window lives. Numeric on X11/Win32/macOS; on Wayland the compositor's id
+	/// (e.g. `kwin:{uuid}`) or a composite AT-SPI string (e.g.
+	/// `atspi::1.31:/org/a11y/atspi/accessible/1`). Never parse it.
 	pub id:      String,
 	/// Window title; may be empty for untitled windows.
 	pub title:   String,

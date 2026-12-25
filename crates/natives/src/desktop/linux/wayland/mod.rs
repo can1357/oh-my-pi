@@ -2,6 +2,7 @@ mod capture;
 mod libei;
 mod pipewire;
 mod portal;
+mod window_source;
 mod xkb;
 
 use std::{
@@ -179,6 +180,9 @@ pub struct WaylandBackend {
 	/// Bus names of the applications that did not answer the last window
 	/// listing, whose windows it therefore left out.
 	unanswered:        Vec<String>,
+	/// The compositor's own window list, where omp can read it; AT-SPI lists
+	/// the windows otherwise.
+	window_source:     Option<Box<dyn window_source::WindowSource>>,
 }
 
 /// Reads the compositor's PID from the peer credentials of its Wayland socket.
@@ -222,12 +226,11 @@ impl WaylandBackend {
 			Err(err) => (None, Some(err)),
 		};
 		let compositor_pid = compositor_pid();
+		let compositor = compositor_pid.and_then(process_name);
 		Self {
 			display,
 			pipewire: pipewire::library(),
-			shares: capture::share::Shares::for_compositor(
-				compositor_pid.and_then(process_name).as_deref(),
-			),
+			shares: capture::share::Shares::for_compositor(compositor.as_deref()),
 			ax,
 			ax_error,
 			input: None,
@@ -235,6 +238,7 @@ impl WaylandBackend {
 			displays: Vec::new(),
 			compositor_pid,
 			unanswered: Vec::new(),
+			window_source: window_source::for_compositor(compositor.as_deref()),
 		}
 	}
 
@@ -296,9 +300,21 @@ impl WaylandBackend {
 		Ok(listed.windows)
 	}
 
+	/// Every window: front to back and placed on the desktop where the
+	/// compositor lists them, and as far as AT-SPI knows them elsewhere.
+	fn listed_windows(&mut self) -> CoreResult<Vec<AtSpiWindow>> {
+		let Some(source) = &self.window_source else {
+			return self.atspi_windows();
+		};
+		Ok(window_source::listed(source.as_ref())?
+			.into_iter()
+			.map(|listed| AtSpiWindow { window: listed.window, position_known: true })
+			.collect())
+	}
+
 	/// The listed windows, with at most one of them focused.
 	fn resolved_windows(&mut self) -> CoreResult<Vec<AtSpiWindow>> {
-		let mut windows = self.atspi_windows()?;
+		let mut windows = self.listed_windows()?;
 		if let Some(ax) = self.ax.as_ref() {
 			resolve_focus(&mut windows, self.compositor_pid, !self.unanswered.is_empty(), |window| {
 				ax.holds_focus(window)
@@ -320,16 +336,30 @@ impl WaylandBackend {
 			.map(|entry| entry.window))
 	}
 
+	/// The window `target` names, refused when the share would show another
+	/// one in its place. Only a compositor's list tells which is in front.
 	fn window_to_capture(&mut self, target: &Target, id: &str) -> CoreResult<AtSpiWindow> {
-		self
-			.atspi_windows()?
-			.into_iter()
-			.find(|entry| entry.window.id == id)
-			.ok_or_else(|| {
-				self.missing_window(target).unwrap_or_else(|| {
-					DesktopError::window_not_found(format!("Wayland window {id} not found"))
-				})
-			})
+		let not_found = || DesktopError::window_not_found(format!("Wayland window {id} not found"));
+		let Some(source) = &self.window_source else {
+			return self
+				.atspi_windows()?
+				.into_iter()
+				.find(|entry| entry.window.id == id)
+				.ok_or_else(|| self.missing_window(target).unwrap_or_else(not_found));
+		};
+		let mut windows = window_source::listed(source.as_ref())?;
+		let index = windows
+			.iter()
+			.position(|listed| listed.window.id == id)
+			.ok_or_else(not_found)?;
+		if let Some(above) = window_source::covering(&windows, index) {
+			return Err(DesktopError::capture_failed(format!(
+				"Wayland window {id} is covered by {} \"{}\", which a screen share would show in its \
+				 place; bring the window to the front or capture the desktop instead",
+				above.app, above.title
+			)));
+		}
+		Ok(AtSpiWindow { window: windows.swap_remove(index).window, position_known: true })
 	}
 }
 
@@ -504,7 +534,7 @@ impl Backend for WaylandBackend {
 	/// monitor the agent cannot see.
 	fn focused_keyboard_window(&mut self) -> CoreResult<DesktopWindow> {
 		let entry = self
-			.atspi_windows()?
+			.listed_windows()?
 			.into_iter()
 			.find(|entry| entry.window.focused)
 			.ok_or_else(|| {
@@ -739,6 +769,7 @@ mod tests {
 			displays:          Vec::new(),
 			compositor_pid:    None,
 			unanswered:        Vec::new(),
+			window_source:     None,
 		}
 	}
 	/// Holds `LIBEI_ENV_LOCK` with `LIBEI_SOCKET` set to a test's value (removed
@@ -779,6 +810,65 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	struct Listed(Vec<DesktopWindow>);
+
+	impl window_source::WindowSource for Listed {
+		fn windows(&self) -> CoreResult<Vec<window_source::ListedWindow>> {
+			Ok(self
+				.0
+				.iter()
+				.cloned()
+				.map(|window| window_source::ListedWindow { window, covers: true })
+				.collect())
+		}
+	}
+
+	/// A compositor that lists its windows needs no accessibility for them to
+	/// be found, placed and captured; only one that nothing covers can be, as
+	/// the share shows what is on top.
+	#[test]
+	fn a_compositor_window_list_replaces_accessibility() {
+		let window = |id: &str, x, focused| DesktopWindow {
+			id: id.into(),
+			title: format!("{id} title"),
+			focused,
+			..portal_window(x, 0, 1000, 800, true).window
+		};
+		let mut backend = backend_without_services();
+		backend.window_source = Some(Box::new(Listed(vec![
+			window("front", 0, false),
+			window("behind", 900, false),
+			window("beside", 1900, true),
+		])));
+		let ids: Vec<_> = backend
+			.windows()
+			.expect("the compositor lists its windows")
+			.into_iter()
+			.map(|window| window.id)
+			.collect();
+		assert_eq!(ids, ["front", "behind", "beside"]);
+		let focused = backend
+			.focused_window()
+			.expect("not cancelled")
+			.expect("one window is active");
+		assert_eq!(focused.id, "beside");
+
+		let mut capture = |id: &str| backend.window_to_capture(&Target::Window(id.into()), id);
+		for uncovered in ["front", "beside"] {
+			let entry = capture(uncovered).unwrap_or_else(|error| panic!("{uncovered}: {error}"));
+			assert_eq!(entry.window.id, uncovered);
+		}
+		let Err(covered) = capture("behind") else {
+			panic!("a covered window would show the window above it");
+		};
+		assert_eq!(covered.code.as_str(), "CaptureFailed");
+		assert!(covered.message.contains("covered by A \"front title\""), "{covered}");
+		let Err(gone) = capture("closed") else {
+			panic!("an unlisted window was found");
+		};
+		assert_eq!(gone.code.as_str(), "WindowNotFound");
 	}
 
 	#[test]
