@@ -22,19 +22,22 @@ function balanceEndpoint(baseUrl: string | undefined): string {
 
 interface BalanceInfo {
 	currency: string;
-	unit: "cny" | "usd";
+	unit: "unknown" | "usd";
 	remaining: number;
 	granted?: number;
 	toppedUp?: number;
 }
 
+const ISO_4217_CURRENCY = /^[A-Z]{3}$/;
+
 function parseBalance(entry: unknown): BalanceInfo | undefined {
 	if (!isRecord(entry)) return undefined;
 	if (typeof entry.currency !== "string") return undefined;
 	const currency = entry.currency.trim().toUpperCase();
-	// DeepSeek only reports USD and CNY balances; other currencies are left out rather than mislabeled.
-	const unit = currency === "CNY" ? "cny" : currency === "USD" ? "usd" : undefined;
-	if (!unit) return undefined;
+	if (!ISO_4217_CURRENCY.test(currency)) return undefined;
+	// Keep `usd` for backward compatibility; other currencies use the optional
+	// ISO 4217 `currency` field instead of widening the UsageUnit enum.
+	const unit = currency === "USD" ? "usd" : "unknown";
 	const remaining = toNumber(entry.total_balance);
 	if (remaining === undefined) return undefined;
 	return {
@@ -87,16 +90,20 @@ async function fetchDeepSeekUsage(params: UsageFetchParams, ctx: UsageFetchConte
 	const seen = new Set<string>();
 	for (const entry of payload.balance_infos) {
 		const balance = parseBalance(entry);
-		if (!balance || seen.has(balance.unit)) continue;
-		seen.add(balance.unit);
+		if (!balance || seen.has(balance.currency)) continue;
+		seen.add(balance.currency);
 		const notes = balanceNotes(balance);
+		const amount: UsageLimit["amount"] =
+			balance.unit === "usd"
+				? { remaining: balance.remaining, unit: "usd" }
+				: { remaining: balance.remaining, unit: "unknown", currency: balance.currency };
 		limits.push({
-			id: `${PROVIDER}:${balance.unit}`,
+			id: `${PROVIDER}:${balance.currency.toLowerCase()}`,
 			label: `${balance.currency} balance`,
 			// The balance is an account-level prepaid pool: keys issued by the
 			// same account see the same amount, so consumers collapse rather than sum it.
 			scope: { provider: PROVIDER, windowId: "balance", shared: true },
-			amount: { remaining: balance.remaining, unit: balance.unit },
+			amount,
 			status,
 			...(notes ? { notes } : {}),
 		});

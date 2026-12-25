@@ -34,7 +34,7 @@ function makeParams(
 }
 
 describe("deepseek usage provider", () => {
-	it("reads the account balance from /user/balance and labels CNY with its own unit", async () => {
+	it("reads the account balance from /user/balance and labels CNY via the optional currency field", async () => {
 		const { fetch, requests } = captureFetch(() => Response.json(BALANCE_FIXTURE));
 		const report = await deepseekUsageProvider.fetchUsage(makeParams(), { fetch });
 		expectBearerProbe(requests, "https://api.deepseek.com/user/balance", "sk_test");
@@ -43,7 +43,7 @@ describe("deepseek usage provider", () => {
 				id: "deepseek:cny",
 				label: "CNY balance",
 				scope: { provider: "deepseek", windowId: "balance", shared: true },
-				amount: { remaining: 110, unit: "cny" },
+				amount: { remaining: 110, unit: "unknown", currency: "CNY" },
 				status: "ok",
 				notes: ["Granted 10.00 CNY · topped up 100.00 CNY"],
 			},
@@ -68,7 +68,7 @@ describe("deepseek usage provider", () => {
 			{
 				id: "deepseek:cny",
 				label: "CNY balance",
-				amount: { remaining: 0, unit: "cny" },
+				amount: { remaining: 0, unit: "unknown", currency: "CNY" },
 				status: "ok",
 			},
 			{
@@ -93,27 +93,32 @@ describe("deepseek usage provider", () => {
 		expect(exhausted?.limits).toMatchObject([{ status: "exhausted" }, { status: "exhausted" }]);
 	});
 
-	it("skips currencies the usage schema cannot label instead of misreporting them", async () => {
+	it("reports each valid ISO 4217 currency once and skips malformed codes", async () => {
 		const { fetch, requests } = captureFetch(() =>
 			Response.json({
 				is_available: true,
 				balance_infos: [
 					{ currency: "EUR", total_balance: "7.00" },
 					{ currency: "CNY", total_balance: "12.50" },
+					{ currency: "cny", total_balance: "1.00" },
+					{ currency: "EURO", total_balance: "3.00" },
 				],
 			}),
 		);
 		const report = await deepseekUsageProvider.fetchUsage(makeParams(), { fetch });
 		expect(requests).toHaveLength(1);
-		expect(report?.limits).toMatchObject([{ id: "deepseek:cny", amount: { remaining: 12.5, unit: "cny" } }]);
+		expect(report?.limits.map(limit => [limit.id, limit.amount])).toEqual([
+			["deepseek:eur", { remaining: 7, unit: "unknown", currency: "EUR" }],
+			["deepseek:cny", { remaining: 12.5, unit: "unknown", currency: "CNY" }],
+		]);
 
-		const foreignOnly = captureFetch(() =>
+		const malformedOnly = captureFetch(() =>
 			Response.json({
 				is_available: true,
-				balance_infos: [{ currency: "EUR", total_balance: "7.00" }],
+				balance_infos: [{ currency: "EURO", total_balance: "7.00" }],
 			}),
 		);
-		expect(await deepseekUsageProvider.fetchUsage(makeParams(), { fetch: foreignOnly.fetch })).toBeNull();
+		expect(await deepseekUsageProvider.fetchUsage(makeParams(), { fetch: malformedOnly.fetch })).toBeNull();
 	});
 
 	it.each([
@@ -210,7 +215,7 @@ describe("deepseek usage provider", () => {
 			expectBearerProbe(requests, "https://api.deepseek.com/user/balance", "sk_test");
 			expect(reports?.map(report => report.limits[0]?.id)).toEqual(["deepseek:cny"]);
 			expect(reports?.[0].limits[0]).toMatchObject({
-				amount: { remaining: 110, unit: "cny" },
+				amount: { remaining: 110, unit: "unknown", currency: "CNY" },
 				status: "ok",
 			});
 		} finally {

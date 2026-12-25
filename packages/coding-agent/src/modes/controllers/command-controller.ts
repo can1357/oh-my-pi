@@ -121,7 +121,12 @@ import {
 	usageUnavailable,
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
-import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
+import {
+	currencyCode,
+	formatCurrencyValue,
+	formatRemainingOnlyTotal,
+	isUsedOnlyAbsoluteAmount,
+} from "../../slash-commands/helpers/usage-amounts";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
@@ -2791,12 +2796,10 @@ function resolveStatusColor(status: UsageLimit["status"]): "success" | "warning"
 function renderUsageBar(limit: UsageLimit, uiTheme: Theme, barWidth: number): string {
 	const usedAmount = limit.amount.used;
 	if (usedAmount !== undefined && isUsedOnlyAbsoluteAmount(limit)) {
-		const used =
-			limit.amount.unit === "usd"
-				? `$${usedAmount.toFixed(2)}`
-				: limit.amount.unit === "cny"
-					? `¥${usedAmount.toFixed(2)}`
-					: `${formatNumber(usedAmount, 2)} ${limit.amount.unit}`;
+		const currency = currencyCode(limit.amount);
+		const used = currency
+			? formatCurrencyValue(usedAmount, currency)
+			: `${formatNumber(usedAmount, 2)} ${limit.amount.unit}`;
 		return uiTheme.fg("dim", truncateJobLabel(`${used} used`, barWidth));
 	}
 	const fraction = resolveUsedFraction(limit);

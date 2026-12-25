@@ -237,6 +237,7 @@ const usageAmountSchema = type({
 	"usedFraction?": "number",
 	"remainingFraction?": "number",
 	unit: readEnumOrUnknown(usageUnitSchema),
+	"currency?": "string",
 });
 
 const usageScopeSchema = type({

@@ -6,17 +6,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider, ServiceTier } from "./types";
-export type UsageUnit =
-	| "percent"
-	| "tokens"
-	| "requests"
-	| "credits"
-	| "usd"
-	| "cny"
-	| "kwh"
-	| "minutes"
-	| "bytes"
-	| "unknown";
+export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "kwh" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
 
@@ -59,6 +49,12 @@ export interface UsageAmount {
 	remainingFraction?: number;
 	/** Unit for the amounts (percent, tokens, etc.). */
 	unit: UsageUnit;
+	/**
+	 * ISO 4217 currency code for monetary amounts whose unit does not name one
+	 * (for example `unit: "unknown", currency: "CNY"`). Existing `usd` limits
+	 * may omit it; consumers should preserve it as optional.
+	 */
+	currency?: string;
 }
 
 /** Scope metadata describing what the limit applies to. */
@@ -351,7 +347,7 @@ export interface ClientUsageSummary {
 // ─── Zod schemas (wire-shape validation for the broker `/v1/usage` endpoint) ─
 
 export const usageUnitSchema = type(
-	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'cny' | 'kwh' | 'minutes' | 'bytes' | 'unknown'",
+	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'kwh' | 'minutes' | 'bytes' | 'unknown'",
 );
 export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
 
@@ -370,6 +366,7 @@ export const usageAmountSchema = type({
 	"usedFraction?": "number",
 	"remainingFraction?": "number",
 	unit: usageUnitSchema,
+	"currency?": "string",
 });
 
 export const usageScopeSchema = type({
