@@ -121,6 +121,13 @@ const projectToolTestCommand: TestCommand = {
 	parallel: 1,
 };
 
+const ciCheckRunnerTestCommand: TestCommand = {
+	label: "scripts/ci-check-ts.test.ts",
+	cwd: ".",
+	command: ["bun", "test", ...onlyFailuresArgs, "./scripts/ci-check-ts.test.ts"],
+	parallel: 1,
+};
+
 const codingAgentNativePathPatterns = [
 	/(^|\/)[^/]*(bash|native|browser|cmux|mnemopi|hindsight|memory)[^/]*\.test\.ts$/i,
 	/^test\/[^/]*(ask|gh|irc|task|eval|search|read|write|edit|ast|resolve|sqlite|web-search|fetch|image|ssh|tool)[^/]*\.test\.ts$/,
@@ -555,7 +562,7 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 	switch (mode) {
 		case "workspace":
-			return fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8));
+			return [...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8)), ciCheckRunnerTestCommand];
 		case "native":
 			return [...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4)), projectToolTestCommand];
 		case "coding-agent-singleton":
@@ -588,6 +595,7 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 			return [
 				...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8, { extraArgs: onlyFailuresArgs })),
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
+				ciCheckRunnerTestCommand,
 				projectToolTestCommand,
 				...(await commandsForMode("coding-agent-heavy")),
 			];
