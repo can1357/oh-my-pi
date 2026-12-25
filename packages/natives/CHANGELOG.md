@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `Shell.runStreams()` to read stdout and stderr as separate byte streams while retaining shell session state ([#24340](https://github.com/can1357/oh-my-pi/pull/24340) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

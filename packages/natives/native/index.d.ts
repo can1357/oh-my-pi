@@ -1097,6 +1097,12 @@ export declare class Shell {
    */
   run(options: ShellRunOptions, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
   /**
+   * Run in this session with separate raw stdout and stderr buffers.
+   * Callbacks consume bytes synchronously, in order within each stream.
+   * Shell redirections apply before capture. Bypasses text minimization.
+   */
+  runStreams(options: ShellRunOptions, onStdout: (error: Error | null, chunk: Buffer) => void, onStderr: (error: Error | null, chunk: Buffer) => void): Promise<ShellRunResult>
+  /**
    * Abort all running commands for this shell session.
    *
    * Returns `Ok(())` even when no commands are running.

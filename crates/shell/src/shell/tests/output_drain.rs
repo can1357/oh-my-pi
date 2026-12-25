@@ -67,9 +67,34 @@ async fn a_cancelled_byte_reader_keeps_what_the_pipe_holds() {
 	let (reader, _writer, cancel) = written_and_cancelled();
 	let (tx, rx) = flume::unbounded::<Bytes>();
 	let (activity, _seen) = flume::bounded::<()>(1);
-	read_output_bytes(reader, Some(tx), cancel, activity).await;
+	assert!(read_output_bytes(reader, Some(tx), cancel, activity).await);
 	let read: Vec<u8> = rx.drain().flat_map(|chunk| chunk.to_vec()).collect();
 	assert_eq!(read, WRITTEN.as_bytes());
+}
+
+/// A failed read must flag lost output even if the writer exited successfully.
+#[tokio::test(flavor = "current_thread")]
+async fn byte_reader_marks_eio_incomplete() {
+	let (reader, mut writer) = pipe_to_files("output").expect("pipe");
+	writer.write_all(WRITTEN.as_bytes()).expect("write");
+	drop(writer);
+	assert_incomplete_on_eio(reader, CancellationToken::new()).await;
+}
+
+/// Cancellation must not mask an error reading bytes already in the pipe.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_byte_reader_marks_drain_eio_incomplete() {
+	let (reader, _writer, cancel) = written_and_cancelled();
+	assert_incomplete_on_eio(reader, cancel).await;
+}
+
+async fn assert_incomplete_on_eio(reader: fs::File, cancel: CancellationToken) {
+	let (tx, _rx) = flume::unbounded();
+	let (activity, _seen) = flume::bounded(1);
+	let complete = INJECT_PIPE_EIO
+		.scope((), read_output_bytes(reader, Some(tx), cancel, activity))
+		.await;
+	assert!(!complete, "EIO was reported as a clean end of output");
 }
 
 /// A cancelled reader stops at what the pipe held at the cancel: a writer
