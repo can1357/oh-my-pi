@@ -2601,16 +2601,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					const literalEntry = await fetchReadUrl(this.session, { path: readPath, raw: false }, signal);
 					if (isFailedReadUrlMethod(literalEntry.details.method)) throw new ToolError("literal URL fetch failed");
 					const note = `Read the literal URL ${readPath} (selector included) because ${parsedUrlTarget.path} ${reason}`;
-					return readUrlEntryResult(this.session, {
-						...literalEntry,
-						details: { ...literalEntry.details, notes: [note, ...literalEntry.details.notes] },
-						output: `[${note}]\n${literalEntry.output}`,
-					});
+					return readUrlEntryResult(
+						this.session,
+						{
+							...literalEntry,
+							details: { ...literalEntry.details, notes: [note, ...literalEntry.details.notes] },
+							output: `[${note}]\n${literalEntry.output}`,
+						},
+						programmatic,
+					);
 				};
 				let entry: ReadUrlEntry;
 				try {
 					entry = await fetchReadUrl(this.session, { path: parsedUrlTarget.path, raw: urlRaw }, signal, {
-						ensureArtifact: true,
+						ensureArtifact: !programmatic,
 						media: this.#fetchableMedia(),
 					});
 				} catch (error) {
@@ -2631,13 +2635,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					const reason = isFailedReadUrlMethod(entry.details.method)
 						? "could not be fetched"
 						: "returned no content";
-					return await literal(reason).catch(() => readUrlEntryResult(this.session, entry));
+					return await literal(reason).catch(() => readUrlEntryResult(this.session, entry, programmatic));
 				}
 				const selected = () =>
 					buildInMemorySelectorResult(this.session, entry.content, urlSel, {
 						details: { ...entry.details },
 						sourceUrl: entry.details.finalUrl,
 						entityLabel: "URL output",
+						ignoreResultLimits: programmatic,
 						programmatic,
 						immutable: true,
 					});
@@ -2651,7 +2656,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				media: this.#fetchableMedia(),
 			});
 			if (entry.media) return this.#readFetchedMedia(entry, entry.media, mediaTarget?.sel, signal);
-			return readUrlEntryResult(this.session, entry);
+			return readUrlEntryResult(this.session, entry, programmatic);
 		}
 
 		// Handle native OMP URLs and custom-scheme resources advertised by MCP servers.

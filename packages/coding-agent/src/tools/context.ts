@@ -51,7 +51,7 @@ declare module "@oh-my-pi/pi-agent-core" {
 		providerSafetyApproved?: boolean;
 		/** Cursor exec bridge: `:raw` reads still return images as images, not decoded bytes Cursor rejects (#15630). */
 		rawImages?: boolean;
-		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` reads whole. */
+		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` and web URLs read whole. */
 		programmatic?: boolean;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;

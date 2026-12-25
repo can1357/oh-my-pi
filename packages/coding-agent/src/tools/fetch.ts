@@ -22,7 +22,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
-import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
+import { DEFAULT_MAX_BYTES, noTruncResult, truncateHead, truncateHeadBytes } from "./streaming-output";
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { resolveGitlabApiToken } from "../utils/gitlab";
@@ -740,12 +740,15 @@ export function isFailedReadUrlMethod(method: string): boolean {
 	return method === "failed" || method === "blocked";
 }
 
-/** Render a fetched URL entry as a whole-document read result. */
+/** Render a fetched URL entry as a whole-document read result; a program gets all of it, the model a preview. */
 export async function readUrlEntryResult(
 	session: ToolSession,
 	entry: ReadUrlEntry,
+	programmatic: boolean,
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
-	let truncation = truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
+	let truncation = programmatic
+		? noTruncResult(entry.output)
+		: truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
 	if (truncation.firstLineExceedsLimit) {
 		// `truncateHead` keeps whole lines only, so a minified page's first line left the body empty.
 		// Show that line's head instead, as file reads do; the budget's bytes all lie inside it.

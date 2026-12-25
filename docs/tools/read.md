@@ -372,7 +372,7 @@ Notes: ...
    - table list cap `500`
    - render width `120`, column width `40`
    - busy timeout `3000` ms
-- URL read result shown to the model is truncated to `300` lines and `50 KiB` in `executeReadUrl()`; full cached output can be attached as an artifact.
+- URL read result shown to the model is truncated to `300` lines and `50 KiB` in `readUrlEntryResult()`; full cached output can be attached as an artifact. A program's read (eval's `read()` and `tool.read()`) gets the whole document or range.
 - Inline fetched URL images:
    - source bytes cap `20 MiB`
    - post-resize inline output cap `300 KiB`
