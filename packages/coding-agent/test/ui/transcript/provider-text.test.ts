@@ -6,7 +6,17 @@ const secrets = new SecretObfuscator([], "K".repeat(43));
 const KNOWN = secrets.registerNamedSecret("staging", "invented-value-57");
 /** Written by another session, in each shape a session can write. */
 const UNKNOWN = ["$$Q7KQ4M2XZ9AB$$", "$$Q7KQ4M2XZ9AB:M$$", "$$BILLING_Q7KQ4M2XZ9AB$$", "$$BILLING_Q7KQ4M2XZ9AB:U$$"];
-const MATH = ["$$2026$$", "$$NASA$$", "$$ABCDE$$", "$$X_1234$$", "$$ABCD:U$$", "$$ABCDEFGHIJKLM$$"];
+const MATH = [
+	"$$2026$$",
+	"$$NASA$$",
+	"$$ABCDE$$",
+	"$$X_1234$$",
+	"$$ABCD:U$$",
+	"$$ABCDEFGHIJKLM$$",
+	"$$X_SEC123456789$$",
+	"$$2026$$INTRODUCTION$$2027$$",
+	"$$2026$$$INTRODUCTION$$$2027$$",
+];
 
 describe("provider text on screen", () => {
 	it("keeps math that only resembles a secret", () => {
@@ -33,8 +43,12 @@ describe("provider text on screen", () => {
 		expect(text).not.toMatch(/BILLING|Q7KQ/);
 	});
 
-	it("masks a secret opened by the closing delimiter of math", () => {
-		expect(providerDisplayText(`$$2026${UNKNOWN[3]}`, secrets)).not.toMatch(/BILLING|Q7KQ/);
+	it("masks a secret opened by the closing delimiter of another run", () => {
+		for (const opening of ["$$2026", "$$IMG99", "$$ABCDEFGHIJKL"]) {
+			for (const token of [KNOWN, UNKNOWN[3]]) {
+				expect(providerDisplayText(`${opening}${token}`, secrets)).not.toMatch(/STAGING|BILLING|Q7KQ/);
+			}
+		}
 	});
 
 	it("never shows part of a secret while it streams in after math", () => {

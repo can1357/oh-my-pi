@@ -352,5 +352,10 @@ describe("parser and secret projections", () => {
 		expect(view.marks[3]?.hovercard).toMatchObject({ k: "col", c: [{ k: "text" }, { k: "text" }] });
 		expect(JSON.stringify(view.marks[2]?.hovercard)).not.toContain("sk_live");
 		expect(view.marks[2]?.expansion).toBe("hello @s:deploy");
+		// The closing delimiter of math can open a bound reference.
+		expect(richTextFromProviderText("$$2026$$IMG1$$", undefined, resolver)).toMatchObject([
+			"$$2026",
+			{ type: "image", ref: 1 },
+		]);
 	});
 });

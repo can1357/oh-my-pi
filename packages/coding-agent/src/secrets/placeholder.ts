@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import { isReservedWireReferenceBase } from "../atoms/wire-reference";
 import type { SecretEntry } from "./obfuscator";
 import type { RegistryRevision } from "./registry-revision";
 import { ensureDistinctReplacement, generateDeterministicReplacement, REPLACEMENT_CHARS } from "./replacement";
@@ -385,15 +386,17 @@ export function buildPlaceholder(hint: PlaceholderCaseHint | undefined, base: st
 export const PLACEHOLDER_RE = /\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/g;
 
 const MINTED_PLACEHOLDER_RE = new RegExp(
-	`^\\$\\$(?:[A-Z0-9]{1,${MAX_FRIENDLY_NAME_LEN}}_)?[A-Z0-9]{${HASH_LEN}}(?::[ULCM])?\\$\\$$`,
+	`^\\$\\$(?:[A-Z0-9]{1,${MAX_FRIENDLY_NAME_LEN}}_)?([A-Z0-9]{${HASH_LEN}})(?::[ULCM])?\\$\\$$`,
 );
 
 /**
  * Whether {@link buildPlaceholder} can have written `token`, in this session or an older one: every release
- * that used `$$` delimiters used this base length. {@link PLACEHOLDER_RE} also matches math such as `$$2026$$`.
+ * that used `$$` delimiters used this base length, and a base reserved for references such as `$$SEC1$$` is never
+ * minted. {@link PLACEHOLDER_RE} also matches math such as `$$2026$$`.
  */
 export function isMintedPlaceholderShape(token: string): boolean {
-	return MINTED_PLACEHOLDER_RE.test(token);
+	const base = MINTED_PLACEHOLDER_RE.exec(token)?.[1];
+	return base !== undefined && !isReservedWireReferenceBase(base);
 }
 
 export function resumePlaceholderScanAfterRejectedCandidate(match: RegExpExecArray): void {

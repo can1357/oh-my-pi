@@ -20,7 +20,7 @@ function displayRichText(
 	resolver?: WireReferenceResolver,
 ): RichText {
 	if (!text.includes("$")) return text;
-	const rich = richTextFromProviderText(text, obfuscator, resolver, true);
+	const rich = richTextFromProviderText(text, obfuscator, resolver);
 	if (!streaming) return rich;
 	// A delta can also end at the first `$` of the closing delimiter.
 	const stripPending = (value: string): string =>

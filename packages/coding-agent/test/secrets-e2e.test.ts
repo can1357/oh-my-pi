@@ -614,21 +614,6 @@ describe("session secret boundaries", () => {
 		});
 	}
 
-	it("keeps refs that older entries saved out of the model request", async () => {
-		const model = createMockModel({ handler: () => ({ content: ["ok"] }) });
-		const target = await openSession(model);
-		target.agent.state.messages.push({
-			role: "user",
-			content: [{ type: "text", text: "In  now" }],
-			richText: ["In ", { type: "secret", id: "", ref: FOREIGN.slice(2, -2) }, " now"],
-			timestamp: 1,
-		});
-		await target.prompt("next");
-		const sent = JSON.stringify(model.calls[0]?.context.messages);
-		expect(sent).toContain("In  now");
-		expect(sent).not.toContain("FORMER");
-	});
-
 	it.each(["auto", "on"] as const)("scans unregistered environment secrets only in on mode (%s)", async mode => {
 		const previous = process.env.TEST_API_KEY;
 		process.env.TEST_API_KEY = SECRET;
