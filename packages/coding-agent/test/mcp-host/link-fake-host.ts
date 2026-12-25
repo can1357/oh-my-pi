@@ -138,6 +138,8 @@ export class FakeHost implements McpHostAccess {
 	resolveGate: Promise<void> | undefined;
 	/** While set, every attach waits for it after its era probe: the test decides when the unit exists. */
 	attachGate: Promise<void> | undefined;
+	/** While set, every release waits for it before completing: the test decides when the unit has stopped. */
+	releaseGate: Promise<void> | undefined;
 	/** Called for every message a session writes, to answer it inline. */
 	answer: ((message: Message, tunnel: FakeTunnel) => void) | undefined;
 	#reconnectSinks = new Set<() => void>();
@@ -160,6 +162,7 @@ export class FakeHost implements McpHostAccess {
 			tunnel,
 			release: () => {
 				tunnel.released = true;
+				return this.releaseGate;
 			},
 		};
 	}

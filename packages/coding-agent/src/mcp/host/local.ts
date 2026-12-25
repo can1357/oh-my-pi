@@ -159,13 +159,18 @@ export class LocalMcpHost implements McpHostAccess {
 		unit.endpoint.attach(unitEnd);
 		const held = unit;
 		let released = false;
+		let stopping: Promise<void> | undefined;
 		return {
 			tunnel: sessionEnd,
 			release: () => {
-				if (released) return;
+				if (released) return stopping;
 				released = true;
 				held.leases--;
-				this.#collect(key, held);
+				if (held.leases > 0) return;
+				// The pipe delivers close on a microtask. Collect after detachment so
+				// cancelled requests on this link do not defer an otherwise idle stop.
+				stopping = Promise.resolve().then(() => this.#collect(key, held));
+				return stopping;
 			},
 		};
 	}
@@ -190,11 +195,16 @@ export class LocalMcpHost implements McpHostAccess {
 	}
 
 	/** Stop an unleased unit, once the work its last session left behind has wound down. */
-	#collect(key: string, unit: LocalUnit): void {
-		if (unit.leases > 0 || this.#units.get(key) !== unit) return;
+	#collect(key: string, unit: LocalUnit): Promise<void> {
+		if (unit.leases > 0 || this.#units.get(key) !== unit) return Promise.resolve();
 		if (unit.endpoint.busy()) {
-			setTimeout(() => this.#collect(key, unit), RELEASE_POLL_MS).unref();
-			return;
+			// The release promise must not settle until the retried collect stops
+			// the process; otherwise disconnect reports success while it runs.
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(() => {
+				void this.#collect(key, unit).then(resolve);
+			}, RELEASE_POLL_MS).unref();
+			return promise;
 		}
 		this.#units.delete(key);
 		const stopping = unit.endpoint
@@ -204,6 +214,7 @@ export class LocalMcpHost implements McpHostAccess {
 			})
 			.finally(() => this.#stopping.delete(stopping));
 		this.#stopping.add(stopping);
+		return stopping;
 	}
 }
 
