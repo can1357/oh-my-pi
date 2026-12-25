@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `find` now skips Spotlight filename ranking when session access is unavailable, so the judge ranks filenames without repeated access errors ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- `find` now skips Spotlight filename ranking when session access is unavailable, so the judge ranks filenames without repeated access errors ([#24354](https://github.com/can1357/oh-my-pi/pull/24354) by [@eggpeat](https://github.com/eggpeat))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
