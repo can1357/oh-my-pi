@@ -5,6 +5,7 @@ import { isSettled, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { routedLinkSchemes, setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
@@ -120,6 +121,288 @@ function mountSixel(factory: () => JSXNode) {
 }
 
 const img = (alt: string, data = PNG_1X1) => `<img src="data:image/png;base64,${data}" alt="${alt}">`;
+
+function drawEmbeds(text: string) {
+	const message = assistant([{ type: "text", text }], 2);
+	return mountSixel(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />).draw();
+}
+
+for (const name of ["details", "note", "tip", "important", "warning", "caution", "insight", "HTML details"]) {
+	test(`a picture stays between its paragraphs inside ${name} on SIXEL`, async () => {
+		const [open, close] =
+			name === "HTML details"
+				? ["<details><summary>Evidence</summary>", "</details>"]
+				: [`:::${name} Evidence`, ":::"];
+		const text = ["Before", "", open, "", "Above", "", img("Sample"), "", "Below", "", close, "", "After"].join("\n");
+		const rows = await drawEmbeds(text);
+		expect(rows.match(/\x1bP[\d;]*q/g)).toHaveLength(1);
+		expect(rows).toMatch(/Before[\s\S]*Evidence[\s\S]*Above[\s\S]*\x1bP[\d;]*q[\s\S]*Below[\s\S]*After/);
+		expect(rows).not.toContain("<img");
+	});
+}
+
+for (const [group, member] of [
+	["tabs", "tab"],
+	["columns", "column"],
+	["cards", "card"],
+] as const) {
+	for (const explicit of [true, false]) {
+		test(`${explicit ? "explicit" : "implicit"} ${group} keep each SIXEL picture with its label`, async () => {
+			const png = Buffer.from(PNG_1X1, "base64");
+			// Heights divisible by both the 16px cell and SIXEL's six-pixel bands.
+			const short = await new Bun.Image(png).resize(16, 48).png().toBase64();
+			const tall = await new Bun.Image(png).resize(16, 96).png().toBase64();
+			const panels = [
+				`:::${member} First`,
+				img("one", short),
+				":::",
+				"",
+				`:::${member} Second`,
+				img("two", tall),
+				":::",
+			];
+			const text = (explicit ? [`::::${group}`, ...panels, "::::"] : panels).join("\n");
+			const rows = await drawEmbeds(text);
+			expect(rows.match(/\x1bP[\d;]*q/g)).toHaveLength(2);
+			// Read the SIXEL raster attributes, not the number of reserved terminal rows.
+			const labeledRasters = [...rows.matchAll(/(First|Second)|\x1bP[\d;]*q[^\x1b\n]*?"\d+;\d+;(\d+;\d+)/g)];
+			expect(labeledRasters.map(([, label, size]) => label ?? size)).toEqual(["First", "16;48", "Second", "16;96"]);
+			expect(rows).not.toContain("<img");
+		});
+	}
+}
+
+for (const [name, open, close] of [
+	["details → note → tabs", [":::::details Outer", "::::note Inner", ":::tab Panel"], [":::", "::::", ":::::"]],
+	["column → details", [":::::columns", "::::column Outer", ":::details Inner"], [":::", "::::", ":::::"]],
+] as const) {
+	test(`${name} keeps the picture in its nested body on SIXEL`, async () => {
+		const text = [...open, "", "Above", "", img("Nested"), "", "Below", "", ...close, "", "After"].join("\n");
+		const rows = await drawEmbeds(text);
+		expect(rows.match(/\x1bP[\d;]*q/g)).toHaveLength(1);
+		expect(rows).toMatch(/Outer[\s\S]*Inner[\s\S]*Above[\s\S]*\x1bP[\d;]*q[\s\S]*Below[\s\S]*After/);
+		expect(rows.match(/Outer|Inner/g)).toEqual(["Outer", "Inner"]);
+		expect(rows).not.toContain("<img");
+	});
+}
+
+for (const member of ["column", "card"]) {
+	test(`${member} images share only wide Kitty placeholder rows`, async () => {
+		const text = [`:::${member} Left`, img("one"), ":::", "", `:::${member} Right`, img("two"), ":::"].join("\n");
+		const message = assistant([{ type: "text", text }], 2);
+		const caps = signal(KITTY);
+		const placeholders = signal(true);
+		const images = new TerminalImages({ capabilities: caps, placeholders });
+		const env = staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps) });
+		const shell = new Transcript();
+		transcript = shell;
+		const block = shell.append(() => (
+			<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />
+		));
+		const draw = (width: number) => paintNode(env, block.node, width).rows;
+		draw(80);
+		shell.settle(block);
+		await figureWorkSettled();
+		for (const width of [62, 61, 63]) {
+			const rows = draw(width + 2); // One cell of reply padding on either side.
+			const pictures = rows.filter(row => row.includes("\u{10eeee}"));
+			expect(pictures).toHaveLength(width < 62 ? 2 : 1);
+			expect(pictures.join("").match(/\u{10eeee}/gu)).toHaveLength(2);
+			expect(rows.some(row => row.includes("Left") && row.includes("Right"))).toBe(width >= 62);
+		}
+		placeholders.set(false);
+		expect(draw(80).filter(row => row.includes("\x1b_Ga=p"))).toHaveLength(2);
+	});
+}
+
+test("Tern keeps the fold open and its images inside as the reply settles", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const finalized = signal(false);
+	const start = `:::details Screenshots\n${img("First")}\n\n`;
+	const message = signal(assistant([{ type: "text", text: start }], 2));
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, renderEmbeds: true, now: () => 0 }} />
+	));
+	const fold = ui.node("section");
+	expect(fold.p.collapsed).toBe(true);
+	expect(ui.children(fold).some(n => n.k === "image")).toBe(false);
+	ui.send({ ev: "toggle", sf: ui.sf, id: fold.id, collapsed: false });
+	expect(ui.children(ui.get(fold.id)).map(n => n.p.alt)).toContain("First");
+	message.set(assistant([{ type: "text", text: `${start}${img("Second")}\n:::\n\nAfter` }], 2));
+	finalized.set(true);
+	expect(ui.get(fold.id).p.collapsed).toBe(false);
+	expect(ui.children(ui.get(fold.id)).map(n => n.p.alt)).toEqual(["First", "Second"]);
+});
+
+test("Tern selects one image panel at a time", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const first = `:::tab A\n${img("First")}\n:::`;
+	const text = `${first}\n\n:::tab B\n${img("Second")}\n:::`;
+	const message = signal(assistant([{ type: "text", text }], 2));
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized: false, renderEmbeds: true, now: () => 0 }} />
+	));
+	const tabs = ui.node("tabs");
+	const pictures = () =>
+		ui
+			.children(ui.get(tabs.parent!))
+			.filter(n => n.k === "col" && !n.p.hidden)
+			.flatMap(n => ui.children(n).map(child => child.p.alt));
+	expect(pictures()).toEqual(["First"]);
+	ui.send({ ev: "select", sf: ui.sf, id: tabs.id, item: "1" });
+	expect(pictures()).toEqual(["Second"]);
+	message.set(assistant([{ type: "text", text: first }], 2));
+	expect(ui.get(tabs.id).p.active).toBe("0");
+	expect(pictures()).toEqual(["First"]);
+	message.set(assistant([{ type: "text", text }], 2));
+	expect(pictures()).toEqual(["First"]);
+});
+
+test("captured page stills stack with their visit links inside cards on SIXEL", async () => {
+	const text = [
+		":::card First",
+		'<iframe src="a.html" title="Alpha"></iframe>',
+		":::",
+		"",
+		":::card Second",
+		'<iframe src="b.html" title="Beta"></iframe>',
+		":::",
+	].join("\n");
+	const message = assistant([{ type: "text", text }], 2);
+	const calls: string[] = [];
+	const embedHost = {
+		cwd: () => import.meta.dir,
+		capturePage: async (url: string) => {
+			calls.push(url);
+			return Buffer.from(PNG_1X1, "base64");
+		},
+	};
+	const view = mountSixel(() => (
+		<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true, embedHost }} />
+	));
+	const rows = await view.draw();
+	expect(rows).toMatch(
+		/First[\s\S]*\x1bP[\d;]*q[\s\S]*Alpha[\s\S]*\[Visit\][\s\S]*Second[\s\S]*\x1bP[\d;]*q[\s\S]*Beta/,
+	);
+	expect(calls).toEqual(["a.html", "b.html"].map(name => new URL(name, import.meta.url).href));
+});
+
+test("a fold preserves resolved links and routes clicks at the indented label", async () => {
+	const previous = routedLinkSchemes();
+	setLinkSchemes(["demo"]);
+	try {
+		const text = `Before\n\n:::details Links\n${img("Picture")}\n\n[Go](demo:target) [Site](alias)\n:::`;
+		const message = assistant([{ type: "text", text }], 2);
+		const linkTargets = new Map([["alias", "https://example.test/destination"]]);
+		const view = mountSixel(() => (
+			<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true, linkTargets }} />
+		));
+		const rows = await view.draw();
+		expect(rows).toContain("https://example.test/destination");
+		const lines = rows.split("\n").map(stripEscapes);
+		const row = lines.findIndex(line => line.includes("Go"));
+		expect(view.frame().hits).toContainEqual(
+			expect.objectContaining({ item: "demo:target", row, col: lines[row]!.indexOf("Go"), width: 2 }),
+		);
+	} finally {
+		setLinkSchemes(previous);
+	}
+});
+
+test("a quoted embed stays hidden until the streaming alert closes the tag", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const text = `> [!NOTE]\n> Example\n>\n> <img src="data:image/png`;
+	const message = assistant([{ type: "text", text }], 2);
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized: false, renderEmbeds: true, now: () => 0 }} />
+	));
+	expect(ui.node("md").p.text).not.toContain("<img");
+});
+
+test("text-only terminals point to the source of a nested SVG", () => {
+	const text = ":::note Plot\n```svg\n<svg viewBox='0 0 80 32' />\n```\n:::";
+	const message = assistant([{ type: "text", text }], 2);
+	const node = single(
+		<AssistantMessageBlock model={{ message, finalized: true, renderSvg: true, figureCell: () => undefined }} />,
+	);
+	const rows = paintNode(staticEnvironment(loadThemeSync("dark")), node, 80).rows.join("\n");
+	expect(rows).toContain("/copy");
+	expect(rows).not.toContain("viewBox");
+});
+
+test("a nested picture draws without promoting code samples or losing an outside link definition", async () => {
+	const text = [
+		":::details Examples",
+		"```html",
+		'<img src="fenced.png">',
+		"```",
+		"",
+		'Inline `<img src="inline.png">`.',
+		"",
+		'<img alt="Missing source">',
+		"",
+		img("Actual picture"),
+		"",
+		"[Reference][ref]",
+		":::",
+		"",
+		"[ref]: https://example.test/reference",
+	].join("\n");
+	const rows = await drawEmbeds(text);
+	expect(rows.match(/\x1bP[\d;]*q/g)).toHaveLength(1);
+	const plain = stripEscapes(rows);
+	expect(plain).toContain('<img src="fenced.png">');
+	expect(plain).toContain('<img src="inline.png">');
+	expect(plain).not.toContain("data:image/png");
+	expect(plain).toContain("Reference");
+	expect(rows).toContain("https://example.test/reference");
+});
+
+test("a GitHub alert keeps its quoted picture between its paragraphs on SIXEL", async () => {
+	const text = ["> [!NOTE]", "> Above", ">", `> ${img("Quoted picture")}`, ">", "> Below"].join("\n");
+	const rows = await drawEmbeds(text);
+	expect(rows.match(/\x1bP[\d;]*q/g)).toHaveLength(1);
+	expect(rows).toMatch(/Above[\s\S]*\x1bP[\d;]*q[\s\S]*Below/);
+	expect(rows).not.toContain("<img");
+});
+
+for (const renderEmbeds of [false, true]) {
+	test(`nested embeds do not load with ${renderEmbeds ? "images" : "embed rendering"} disabled`, async () => {
+		const showImages = signal(!renderEmbeds);
+		const captures: string[] = [];
+		const embedHost = {
+			cwd: () => import.meta.dir,
+			capturePage: async (url: string) => {
+				captures.push(url);
+				return Buffer.from(PNG_1X1, "base64");
+			},
+		};
+		const text = [
+			":::details Evidence",
+			"Above",
+			"",
+			'<img src="sample.png" alt="Image fixture">',
+			"",
+			'<iframe src="page.html" title="Page fixture"></iframe>',
+			"",
+			"Below",
+			":::",
+		].join("\n");
+		const message = assistant([{ type: "text", text }], 2);
+		const view = mountSixel(() => (
+			<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds, showImages, embedHost }} />
+		));
+		const rows = await view.draw();
+		expect(rows).toMatch(/Evidence[\s\S]*Above[\s\S]*Image fixture[\s\S]*Page fixture[\s\S]*Below/);
+		expect(rows).not.toMatch(/\x1bP[\d;]*q/);
+		expect(captures).toEqual([]);
+		if (renderEmbeds) expect(rows).not.toContain("<img");
+		else expect(rows).toContain("<img");
+	});
+}
 
 test("a text-only terminal keeps the prose around an SVG and points to its source instead of printing XML", () => {
 	const text = "Before\n\n```svg\n<svg viewBox='0 0 180 48'>\n<rect width='178' height='46'/>\n</svg>\n```\n\nAfter";
