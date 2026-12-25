@@ -569,6 +569,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"image-model": { key: "imageModel", set: "catalog", shape: "scalar" },
 	/** Longest image edge the host passes to the model: it downscales larger images to fit first. */
 	"image-max-edge": { key: "imageMaxEdge", set: "catalog", shape: "scalar" },
+	/**
+	 * Longest image edge the model accepts at any image count, where it allows
+	 * more in a request of few images. The Messages wire fits images to it from
+	 * the first one on, so a growing count never changes an image already sent.
+	 */
+	"many-image-max-edge": { key: "manyImageMaxEdge", set: "catalog", shape: "scalar" },
 	"inline-image-byte-budget": { key: "inlineImageByteBudget", set: "catalog", shape: "scalar" },
 	/** Most base64 characters of inline audio and video one request may carry, under the same host gate. */
 	"inline-media-byte-budget": { key: "inlineMediaByteBudget", set: "catalog", shape: "scalar" },
