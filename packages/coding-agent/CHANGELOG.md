@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Standalone AGENTS.md discovery now prefers a nonempty `AGENTS.override.md` in the same directory: while the override is enabled it takes that directory's slot, disabling it restores the base `AGENTS.md`, and task subagents still exclude both ([#24214](https://github.com/can1357/oh-my-pi/issues/24214), [#24253](https://github.com/can1357/oh-my-pi/pull/24253) by [@koeria](https://github.com/koeria)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

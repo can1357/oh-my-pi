@@ -782,29 +782,36 @@ export async function loadStandaloneContextFiles(
 		const atHome = excludeHome && samePath(current, home);
 		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
 		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
-			let candidate = path.join(current, fileName);
-			let content: string | null = null;
+			const baseCandidate = path.join(current, fileName);
+			const baseContent = await readFile(baseCandidate);
 			if (options.overrideFileName !== undefined) {
 				const overrideContent = await readFile(path.join(current, options.overrideFileName));
 				if (overrideContent !== null && overrideContent !== "") {
-					candidate = path.join(current, options.overrideFileName);
-					content = overrideContent;
+					// The override is emitted before the base file so, at the same
+					// depth, it claims the directory's scope key first: while the
+					// override's extension is enabled the base is shadowed, but the
+					// base stays discoverable and survives when the override is
+					// disabled (a disabled row never claims its key).
+					items.push({
+						path: path.join(current, options.overrideFileName),
+						content: overrideContent,
+						level: "project",
+						depth: calculateDepth(cwd, current, path.sep),
+						_source: createSourceMeta(providerId, path.join(current, options.overrideFileName), "project"),
+					});
 				}
-			}
-			if (content === null) {
-				content = await readFile(candidate);
 			}
 
 			// Empty files contribute nothing and must not claim the depth scope:
 			// at a priority tie, an empty first-registered file would shadow a
 			// non-empty sibling (e.g. an empty AGENTS.md shadowing CLAUDE.md).
-			if (content !== null && content !== "") {
+			if (baseContent !== null && baseContent !== "") {
 				items.push({
-					path: candidate,
-					content,
+					path: baseCandidate,
+					content: baseContent,
 					level: "project",
 					depth: calculateDepth(cwd, current, path.sep),
-					_source: createSourceMeta(providerId, candidate, "project"),
+					_source: createSourceMeta(providerId, baseCandidate, "project"),
 				});
 			}
 		}
