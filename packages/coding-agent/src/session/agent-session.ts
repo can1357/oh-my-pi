@@ -19624,10 +19624,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * prompt (no extension UI, or one whose prompts cannot reach a human) spends
 	 * nothing and gets a one-shot notice instead. Declining or dismissing the
 	 * prompt quiets the expiring resets it listed for the provider's
-	 * `askAgainMinutes`; a block always asks.
+	 * `askAgainMinutes`. A block on the active account always asks, also when it
+	 * clears too soon to restore and is planned as an expiring reset.
 	 */
 	async #confirmAutoRedeem(
 		provider: "openai-codex" | "anthropic",
+		trigger: CodexResetTrigger,
 		eligible: (CodexResetAction | ClaudeResetAction)[],
 		coordinator: CodexAutoRedeemCoordinator,
 	): Promise<readonly (CodexResetAction | ClaudeResetAction)[]> {
@@ -19636,6 +19638,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const now = Date.now();
 		const actions = eligible.filter(action => {
 			if (action.reason !== "expiring-credit" || action.expiresInMs === undefined) return true;
+			if (trigger === "blocked" && action.active) return true;
 			const declinedAt = coordinator.declinedAtByKey.get(action.attemptKey);
 			return declinedAt === undefined || mayAskAgain(now, declinedAt, now + action.expiresInMs, askAgainMs);
 		});
@@ -19723,7 +19726,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const approved = actions.filter(action => resetWindowMode(modes, action.window) === "yes");
 		const spent = await this.#executeResetActions(provider, trigger, approved, coordinator);
 		const unset = actions.filter(action => resetWindowMode(modes, action.window) === "unset");
-		const confirmed = await this.#confirmAutoRedeem(provider, unset, coordinator);
+		const confirmed = await this.#confirmAutoRedeem(provider, trigger, unset, coordinator);
 		if (confirmed.length === 0) return spent;
 		const consented = await this.#executeResetActions(provider, trigger, confirmed, coordinator);
 		return {

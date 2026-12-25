@@ -825,9 +825,13 @@ describe("Claude saved-reset trigger integration", () => {
 			},
 		);
 
-		it("still asks about a blocked account whose expiring reset was declined", async () => {
+		// A block clearing within minBlockedMinutes is planned as an expiring reset, not as a blocked account.
+		it.each([
+			["days", 72 * HOUR],
+			["40 minutes", 40 * 60_000],
+		])("still asks on a limit that clears in %s after its expiring reset was declined", async (_, clearsInMs) => {
 			const status = claudeStatus(true);
-			const report = withInventory(claudeReport(1), status);
+			const report = withInventory(claudeReport(1, clearsInMs), status);
 			status.report = report;
 			const answers = ["Not now", "Redeem once"];
 			const { session, targets, run, sweep } = heartbeat(status, {
