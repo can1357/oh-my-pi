@@ -906,9 +906,14 @@ export interface InteractiveModeContext {
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void;
 	/** Take the working row down; with `kind`, only when that kind holds it. Returns whether one was removed. */
 	clearWorking(kind?: WorkingKind): boolean;
-	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
+	/**
+	 * Take a viewed subagent's turn row down once that agent is idle: a prompt that ended before its run
+	 * started emits no `agent_end` to do it. The main session's view is left alone.
+	 */
+	clearIdleAgentRow(): void;
+	/** Interrupt key id a working row's stop control names; undefined while Esc would not cancel the run. */
 	maintenanceInterruptKey(): KeyId | undefined;
-	/** A click on a working row's stop control: the interrupt key's handler. */
+	/** A click on a working row's stop control: stops the viewed session's run. */
 	interruptFromPointer(): void;
 	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */
 	syncRetryHintRow(): void;

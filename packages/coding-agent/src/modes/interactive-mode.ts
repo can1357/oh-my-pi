@@ -997,13 +997,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (rate && title) return `${rate}  ${title}`;
 		return rate ?? title;
 	}
-	/** The interrupt key id, or undefined while Esc would not cancel a maintenance run (a focused subagent). */
+	/** The interrupt key id, or undefined while Esc would not cancel the run shown (a focused subagent's: Esc leaves the view). */
 	maintenanceInterruptKey(): KeyId | undefined {
 		if (this.focusedAgentId) return undefined;
 		return appInterruptKeys(this.keybindings)[0] ?? "escape";
 	}
 	interruptFromPointer(): void {
-		this.#inputController.handleInterrupt({ confirmed: true });
+		this.#inputController.handleStop();
 	}
 
 	/** Feed the native HUD pills: running agents and background jobs (the jobs a running agent owns count as its). */
@@ -1253,15 +1253,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		const ref = AgentRegistry.global().get(id);
-		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends it: a kill.
+		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends the agent. omp
+		// offers only Kill for it; a host that still draws Stop turn must not end the agent with it.
 		if (ref?.runsElsewhere) {
-			this.#killTrayAgent(id);
+			this.showWarning(`Agent ${id} runs outside this session, so its turn cannot be stopped. Use Kill to end it.`);
 			return;
 		}
 		const handle = ref?.session;
 		if (!handle) return;
 		handle
 			.abort({ reason: USER_INTERRUPT_LABEL })
+			.then(() => this.clearIdleAgentRow())
 			.catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
 	}
 
@@ -1862,7 +1864,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#working = new WorkingRows({
 			status: this.hud.status,
-			interruptKey: () => appInterruptKeys(this.keybindings)[0] ?? "escape",
+			interruptKey: () => this.maintenanceInterruptKey(),
 			// Read through the status facts so a rename or accent toggle recolors a running row.
 			accentTitle: () => {
 				this.statusLine.facts();
@@ -2075,6 +2077,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			openableMentions: (refs, canOpenThread) => this.#tray.openableMentions(refs, canOpenThread),
 			act: (act, ref) => this.#tray.act(act, ref),
 			isTangent: id => this.#tangents.knows(id),
+			runsElsewhere: id => AgentRegistry.global().get(id)?.runsElsewhere === true,
 			now: () => Date.now(),
 		});
 		this.#eventBusUnsubscribers.push(() => this.#fleet.dispose());
@@ -3612,7 +3615,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.optimisticSkillMessagePending = true;
 		// Held live so it stays removable until reconcile instead of retiring mid-preflight (#11217).
 		this.#optimisticSkillMessageBlocks = this.#uiHelpers.addMessageToChat(message, { ...options, live: true });
-		this.ensureWorkingRow();
+		this.#showSubmissionRow();
 	}
 
 	/**
@@ -3647,6 +3650,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#optimisticSkillMessageBlocks.length === 0) return;
 		for (const block of this.#optimisticSkillMessageBlocks) this.shell.transcript.remove(block);
 		this.#optimisticSkillMessageBlocks = [];
+	}
+
+	/** Show main's submission row, in main's own view only: over a subagent the row and its Stop are that agent's. */
+	#showSubmissionRow(): void {
+		if (!this.focusedAgentId) this.ensureWorkingRow();
+	}
+
+	/** Take main's submission row down; a viewed subagent's row stays while that agent works: its `agent_end` clears it. */
+	#clearSubmissionRow(): void {
+		if (this.focusedAgentId && (this.viewSession.isStreaming || this.viewSession.runStartedAt !== undefined)) return;
+		this.#working.setMessage(undefined);
+		this.clearWorking("turn");
+	}
+
+	clearIdleAgentRow(): void {
+		if (this.focusedAgentId) this.#clearSubmissionRow();
 	}
 
 	startPendingSubmission(
@@ -3697,7 +3716,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.clearOptimisticUserMessage();
 		}
 		if (!options?.preserveDraft && options?.clearEditor !== false) this.composer.setDraft("");
-		this.ensureWorkingRow();
+		this.#showSubmissionRow();
 		return submission;
 	}
 
@@ -3709,9 +3728,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		submission.cancelled = true;
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage(undefined);
 		if (submission.customType === "goal-continuation") this.#releaseGoalContinuationTurn();
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 		if (!submission.customType && !preserveDraft) {
 			// Keep anything typed or attached since Enter cleared the draft, after the recovered input.
 			const composer = this.composer;
@@ -3782,8 +3800,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void {
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage(undefined);
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 		this.rebuildChatFromMessages();
 		// A /btw inject keeps its own retry.
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
@@ -3820,8 +3837,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage(undefined);
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 	}
 
 	#releaseGoalContinuationTurn(): void {
@@ -4219,6 +4235,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const draft = untrack(this.composer.text).trimStart();
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
+		const working = this.#working.kind;
 		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
 		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
 		const probe = this.viewSession.spotlightAccessProbe?.();
@@ -4227,7 +4244,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			void probe.then(() => this.syncComposerState());
 		}
 		this.composer.setState({
-			running: this.#working.kind !== undefined || this.session.isStreaming,
+			// Stop acts on the viewed session, so main's work shows none over an idle subagent: neither its
+			// turn nor a maintenance row, which is always main's.
+			running:
+				this.focusedAgentId === undefined
+					? working !== undefined || this.session.isStreaming
+					: working === "maintenance"
+						? this.viewSession.isStreaming || this.viewSession.runStartedAt !== undefined
+						: working !== undefined,
 			...(this.isBashMode
 				? { shell: { kind: "bash", excluded: draft.startsWith("!!") } }
 				: this.isPythonMode
@@ -7467,8 +7491,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	showError(message: string): void {
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
-		this.#working.setMessage();
-		this.clearWorking("turn");
+		this.#clearSubmissionRow();
 		this.#uiHelpers.showError(message);
 	}
 

@@ -40,6 +40,7 @@ import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import type { BtwSpanMessage } from "./btw-controller";
+import { PromptDroppedError } from "../../session/agent-session";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -59,7 +60,7 @@ import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachmen
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/address";
-import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
+import { BACK_ACTION, CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -932,7 +933,10 @@ export class InputController {
 	/** Editor actions outside the status bar. */
 	#onComposerAction(act: string): boolean {
 		if (act === "interrupt") {
-			// The stop control is an explicit stop: it skips `input.confirmInterrupt`.
+			this.handleStop();
+			return true;
+		}
+		if (act === BACK_ACTION) {
 			this.handleInterrupt({ confirmed: true });
 			return true;
 		}
@@ -1190,7 +1194,23 @@ export class InputController {
 		}
 	}
 
-	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
+	/**
+	 * The Stop control (the composer's, the working row's). Viewing a subagent, it stops that agent's
+	 * turn and nothing else: the draft and the main session stay as they are. On the main session it is
+	 * the interrupt; an explicit stop skips `input.confirmInterrupt`.
+	 */
+	handleStop(): void {
+		if (!this.ctx.focusedAgentId) {
+			this.handleInterrupt({ confirmed: true });
+			return;
+		}
+		this.ctx.viewSession
+			.abort({ reason: USER_INTERRUPT_LABEL })
+			.then(() => this.ctx.clearIdleAgentRow())
+			.catch((error: unknown) => this.ctx.showError(error instanceof Error ? error.message : String(error)));
+	}
+
+	/** The interrupt (Esc in the composer, Stop on the main session): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
 	handleInterrupt(options?: { readonly confirmed?: boolean }): void {
 		const confirmed = options?.confirmed === true;
 		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
@@ -1285,8 +1305,8 @@ export class InputController {
 		}
 		if (this.ctx.focusedAgentId) {
 			// Esc never interrupts the focused agent's turn: clear typed text,
-			// else return the view to the main session. Interrupt via empty
-			// steer-flush submit if needed.
+			// else return the view to the main session. The Stop control
+			// (handleStop) or an empty steer-flush submit interrupts it.
 			if (this.ctx.composer.text().trim()) {
 				this.ctx.composer.setText("");
 			} else {
@@ -2379,7 +2399,7 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText }),
+					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -2387,7 +2407,14 @@ export class InputController {
 				);
 			}
 		} catch (error) {
-			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			if (error instanceof PromptDroppedError) {
+				// Stopped before its run started: the unsent message comes back, as main's does. That is no failure
+				// to report, and a cost-cap refusal has already shown its own notice.
+				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+				this.ctx.clearIdleAgentRow();
+			} else {
+				this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			}
 		}
 		this.ctx.updatePendingMessagesDisplay();
 	}

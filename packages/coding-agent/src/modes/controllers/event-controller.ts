@@ -3529,7 +3529,7 @@ export class EventController {
 
 	#showAutoCompactionRow(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): void {
 		// Replaces the turn's row; while a subagent is focused Esc returns to main
-		// instead of cancelling (#2819), so the row offers no cancel then.
+		// instead of cancelling (#2819), so the row names no cancel key then.
 		if (this.ctx.viewSession === this.ctx.session) {
 			const tracked = this.#compactionWorkingSpecs.get(this.ctx.session);
 			if (tracked?.kind === "maintenance") return;

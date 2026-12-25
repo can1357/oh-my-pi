@@ -200,6 +200,7 @@ export function createInputContext<C extends object = object, S extends object =
 		ensureWorkingRow: vi.fn(() => {
 			fn.working = "turn";
 		}),
+		clearIdleAgentRow: vi.fn(),
 		cancelPendingSubmission: vi.fn(() => false),
 		restoreUnstartedTurn: vi.fn(() => false),
 		finishPendingSubmission: vi.fn(),

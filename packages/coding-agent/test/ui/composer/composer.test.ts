@@ -598,7 +598,7 @@ describe("btw mode chip", () => {
 			role: "omp.composer.mode",
 			tone: "accent",
 			title: "Asking the side question · back to the chat  esc",
-			actions: { click: "interrupt" },
+			actions: { click: "composer.back" },
 		});
 		expect(chip?.children()).toHaveLength(1);
 		expect(chip?.children()[0]?.kind).toBe("icon");
@@ -607,6 +607,21 @@ describe("btw mode chip", () => {
 		composer.setState({});
 		expect(composer.node.props()).toMatchObject({ role: "omp.editor" });
 		expect(line?.children()).toHaveLength(1);
+	});
+
+	test("Stop names esc on the main session and the agent it stops while a subagent is viewed", () => {
+		const { composer } = make();
+		const title = () => {
+			const bar = composer.node.children().find(node => node.key() === "bar");
+			return bar
+				?.children()
+				.find(node => node.key() === "stop")
+				?.props().title;
+		};
+		composer.setState({ running: true });
+		expect(title()).toBe("Stop  esc");
+		composer.setState({ running: true, viewing: ["Planner", "Scout"] });
+		expect(title()).toBe("Stop Scout");
 	});
 
 	test("a `?` draft is a btw question: the chip stands in for the sigil, the text stays prose", () => {
