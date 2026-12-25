@@ -2203,7 +2203,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (log) lines.push(log);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
-				isError: daemon.state === "failed" && daemon.readyAt === undefined,
+				isError: ready !== undefined && daemon.state === "failed" && daemon.readyAt === undefined,
 				details: {
 					service: {
 						name,

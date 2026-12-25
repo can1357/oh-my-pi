@@ -601,14 +601,31 @@ describe("bash services via proc://", () => {
 	});
 
 	it.each([
-		{ when: "failed before readiness", state: "failed", readyAt: undefined, exitCode: 7, isError: true },
-		{ when: "failed after readiness", state: "failed", readyAt: 1, exitCode: 7, isError: false },
-		{ when: "exited cleanly before readiness", state: "exited", readyAt: undefined, exitCode: 0, isError: false },
-	] as const)("reports a service that $when with isError $isError", async ({ state, readyAt, exitCode, isError }) => {
-		const unit = serviceUnit("brief", { state, readyAt, exitCode });
+		{ when: "failed before readiness", unit: { state: "failed", exitCode: 7 }, log: "missing config", isError: true },
+		{
+			when: "failed after readiness",
+			unit: { state: "failed", exitCode: 7, readyAt: 1 },
+			log: "READY",
+			isError: false,
+		},
+		{
+			when: "exited cleanly before readiness",
+			unit: { state: "exited", exitCode: 0 },
+			log: "forked",
+			isError: false,
+		},
+		{
+			when: "failed with no ready check",
+			unit: { state: "failed" },
+			log: "spawn failed",
+			isError: false,
+			probe: false,
+		},
+	] as const)("reports a service that $when with isError $isError", async row => {
+		const unit = serviceUnit("brief", row.unit);
 		const client = stubClient(async operation => {
 			if (operation.op === "open") return { unit, lease: "lease-1", created: true };
-			if (operation.op === "logs") return { text: "READY\n", terminalOutput: "", cursor: 6, unit };
+			if (operation.op === "logs") return { text: `${row.log}\n`, terminalOutput: "", cursor: 6, unit };
 			throw new Error(`Unexpected daemon op ${operation.op}`);
 		});
 		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
@@ -616,9 +633,10 @@ describe("bash services via proc://", () => {
 			const result = await new BashTool(toolSession()).execute("brief", {
 				name: "brief",
 				command: "./serve",
-				ready: { log: "READY" },
+				ready: "probe" in row ? undefined : { log: "READY" },
 			});
-			expect(result.isError === true).toBe(isError);
+			expect(result.isError === true).toBe(row.isError);
+			expect(result.content[0]?.type === "text" ? result.content[0].text : "").toContain(row.log);
 		} finally {
 			spy.mockRestore();
 		}
