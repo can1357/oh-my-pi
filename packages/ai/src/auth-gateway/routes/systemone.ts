@@ -11,6 +11,7 @@
  * APIs report tokens only, so the cost is priced from the catalog model for the
  * response header and the broker's observed-usage ledger.
  */
+import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
@@ -90,7 +91,10 @@ export async function handleSystemOne(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
-	// A judgment split into chunks reports one total, credited to the last credential it moved to.
+	// A judgment split into chunks reports one total. Once a chunk moves to another credential,
+	// that total may span both, so it names neither.
+	const questionsMax = resolveJudgmentQuestionsMax(model);
+	const split = questionsMax !== undefined && Object.keys(parsed.request.questions).length > questionsMax;
 	let servedBy = apiKey.credentialId;
 	try {
 		// Registered models carry their configured headers (Copilot API identity, models.yml
@@ -106,7 +110,7 @@ export async function handleSystemOne(
 				"systemone",
 				peer,
 				resolved => {
-					servedBy = resolved.credentialId;
+					if (resolved.credentialId !== servedBy) servedBy = split ? undefined : resolved.credentialId;
 				},
 			),
 			headers,

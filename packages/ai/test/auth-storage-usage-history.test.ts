@@ -85,6 +85,35 @@ describe("SqliteAuthCredentialStore client usage", () => {
 		expect(db.query("SELECT COUNT(*) AS n FROM client_usage").get()).toEqual({ n: sources.length });
 	});
 
+	it("credits no client or account with what an older omp merges after a rollback", () => {
+		const sam = { client: "sam", account: "account:a" };
+		recordRequestAt(0, sam);
+		// v19.8.14's merge: it picks the newest row without looking at the client or account.
+		const mergeAsOlderOmp = (minute: number): void => {
+			const { id } = db.query("SELECT id FROM client_usage ORDER BY recorded_at DESC LIMIT 1").get() as {
+				id: number;
+			};
+			db.query(
+				`UPDATE client_usage SET recorded_at = ?, requests = requests + ?, input_tokens = input_tokens + ?,
+				output_tokens = output_tokens + ?, cache_read_tokens = cache_read_tokens + ?,
+				cache_write_tokens = cache_write_tokens + ?, cost_usd = cost_usd + ? WHERE id = ?`,
+			).run(T0 + minute * 60_000, 1, 99, 0, 0, 0, 0, id);
+		};
+		mergeAsOlderOmp(1);
+		mergeAsOlderOmp(2);
+		recordRequestAt(3, sam);
+
+		const usage = store.getClientUsageSummary(0).clients[0]?.providers[0];
+		expect(usage).toMatchObject({ requests: 4, inputTokens: 218 });
+		expect(usage?.sources).toHaveLength(2);
+		expect(usage?.sources).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ ...sam, requests: 2, inputTokens: 20 }),
+				expect.objectContaining({ client: undefined, account: undefined, requests: 2, inputTokens: 198 }),
+			]),
+		);
+	});
+
 	it("keeps a provider total equal to its sources when a report lands during the read", () => {
 		recordRequestAt(0, { account: "account:a" });
 		const query = db.query.bind(db);

@@ -435,6 +435,27 @@ describe("auth-gateway POST /v1/systemone", () => {
 		expect(recorded).toMatchObject([{ credentialId: 2 }]);
 	});
 
+	it("names no credential for a split judgment that spanned two", async () => {
+		const harness = await boot(call => {
+			if (!questionIds(call).includes("q32")) return splitAnswer(call);
+			return new Response("refused", { status: call.auth === "Bearer key-a" ? 403 : 400 });
+		});
+		const recorded = recordUsage(harness);
+		vi.spyOn(harness.storage.limits, "rotate").mockResolvedValue({ switched: true });
+		vi.spyOn(harness.storage.keys, "getWithCredential")
+			.mockResolvedValueOnce({ apiKey: "key-a", credentialId: 1 })
+			.mockResolvedValue({ apiKey: "key-b", credentialId: 2 });
+		const response = await harness.post("/v1/systemone", {
+			model: "openjev-4b",
+			state: "s",
+			questions: manyQuestions(40),
+		});
+		expect(response.status).toBe(400);
+		// key-a answered two chunks; the third moved to key-b and failed there.
+		expect(recorded).toMatchObject([{ usage: { input: 20, output: 2 } }]);
+		expect(recorded[0]?.credentialId).toBeUndefined();
+	});
+
 	it("rotates away from the bearer each chunk sent, not the one a sibling rotated to", async () => {
 		const { storage } = await boot();
 		const rotatedFrom: (string | undefined)[] = [];

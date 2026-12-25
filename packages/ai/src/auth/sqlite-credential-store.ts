@@ -1247,7 +1247,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				output_tokens INTEGER NOT NULL,
 				cache_read_tokens INTEGER NOT NULL,
 				cache_write_tokens INTEGER NOT NULL,
-				cost_usd REAL NOT NULL DEFAULT 0
+				cost_usd REAL NOT NULL DEFAULT 0,
+				merges INTEGER NOT NULL DEFAULT 0
 			);
 			CREATE INDEX IF NOT EXISTS idx_client_usage_series ON client_usage(install_id, provider, model, recorded_at);
 			CREATE INDEX IF NOT EXISTS idx_client_usage_recorded ON client_usage(recorded_at);
@@ -1255,6 +1256,22 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#ensureColumn("client_usage", "app", "TEXT NOT NULL DEFAULT ''");
 		this.#ensureColumn("client_usage", "client", "TEXT NOT NULL DEFAULT ''");
 		this.#ensureColumn("client_usage", "account", "TEXT NOT NULL DEFAULT ''");
+		this.#ensureColumn("client_usage", "merges", "INTEGER NOT NULL DEFAULT 0");
+		// An older omp on this database merges into the newest row whatever its client and account.
+		// Its UPDATE leaves `merges` alone, which marks it: store what it adds as unattributed.
+		this.#db.run(`
+			CREATE TRIGGER IF NOT EXISTS client_usage_unattributed_merge
+			BEFORE UPDATE OF requests ON client_usage
+			WHEN (OLD.client <> '' OR OLD.account <> '') AND NEW.merges = OLD.merges
+			BEGIN
+				INSERT INTO client_usage (recorded_at, install_id, app, provider, model, requests, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd)
+				VALUES (NEW.recorded_at, OLD.install_id, OLD.app, OLD.provider, OLD.model,
+					NEW.requests - OLD.requests, NEW.input_tokens - OLD.input_tokens, NEW.output_tokens - OLD.output_tokens,
+					NEW.cache_read_tokens - OLD.cache_read_tokens, NEW.cache_write_tokens - OLD.cache_write_tokens,
+					NEW.cost_usd - OLD.cost_usd);
+				SELECT RAISE(IGNORE);
+			END;
+		`);
 		this.#ensureColumn("clients", "version", "TEXT");
 
 		if (!this.#authCredentialsTableExists()) {
@@ -2527,7 +2544,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			 ORDER BY recorded_at DESC LIMIT 1`,
 		);
 		const merge = this.#db.query(
-			`UPDATE client_usage SET recorded_at = MAX(recorded_at, ?), requests = requests + ?, input_tokens = input_tokens + ?,
+			`UPDATE client_usage SET merges = merges + 1, recorded_at = MAX(recorded_at, ?), requests = requests + ?, input_tokens = input_tokens + ?,
 				output_tokens = output_tokens + ?, cache_read_tokens = cache_read_tokens + ?,
 				cache_write_tokens = cache_write_tokens + ?, cost_usd = cost_usd + ? WHERE id = ?`,
 		);
