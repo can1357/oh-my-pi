@@ -2582,15 +2582,20 @@ export class SessionTools {
 		const liveSet = new Set(live);
 		const added = live.filter(name => !declared.has(name));
 		// Calls are checked against the live schema while the model still sees the declared one.
-		const changed = liveTools.filter(tool => this.#parametersChanged(head, tool)).map(tool => tool.name);
+		const changed = liveTools
+			.filter(tool => declared.has(tool.name) && this.#parametersChanged(head, tool))
+			.map(tool => tool.name);
+		const changedSet = new Set(changed);
 		const advertised = this.#rosterAdvertised;
 		// A tool announced as enabled and disabled again before a fold is withdrawn like a declared one.
 		const removed = [
 			...head.activeToolNames.filter(name => !liveSet.has(name)),
 			...advertised.added.filter(name => !liveSet.has(name) && !declared.has(name)),
 		];
-		// A changed tool a carry withdrew keeps its notice in mind, so its return as declared supersedes it.
-		const told = [...changed, ...advertised.changed.filter(name => !liveSet.has(name) && !declared.has(name))];
+		// A changed tool a carry withdrew keeps its notice in mind, so its return as declared supersedes it. Names
+		// already told keep their order: a withdrawal or a return alone is no new difference.
+		const told = advertised.changed.filter(name => changedSet.has(name) || !declared.has(name));
+		for (const name of changed) if (!told.includes(name)) told.push(name);
 		if (
 			samePromptBlocks(added, advertised.added) &&
 			samePromptBlocks(removed, advertised.removed) &&
@@ -2598,7 +2603,6 @@ export class SessionTools {
 		) {
 			return undefined;
 		}
-		const changedSet = new Set(changed);
 		const restored = [...advertised.removed, ...advertised.changed].filter(
 			(name, index, names) =>
 				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),

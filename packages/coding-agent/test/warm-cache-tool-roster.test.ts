@@ -758,6 +758,27 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(notices(resumed)).toHaveLength(0);
 		});
 
+		it("tells changed parameters of two tools once while one of them is removed and returns", async () => {
+			const harness = fixture({ model: CARRYING_MODEL });
+			await roster(harness);
+			await harness.session.prompt("first");
+			for (const name of BOTH) {
+				harness.session.getToolByName(name)!.parameters = parameters({ url: { type: "string" } });
+			}
+			await roster(harness);
+			await harness.session.prompt("changed");
+			expect(notices(harness)).toMatchObject([{ details: { changed: BOTH } }]);
+
+			await roster(harness, ["bash"]);
+			await harness.session.prompt("removed");
+			expect(notices(harness)).toHaveLength(1);
+			await roster(harness);
+			await harness.session.prompt("returned");
+
+			expect(harness.wireTools.slice(2)).toEqual([["bash"], BOTH]);
+			expect(notices(harness)).toHaveLength(1);
+		});
+
 		it("takes back a changed-parameters notice when the tool returns as declared after a carried removal", async () => {
 			const harness = fixture({ model: CARRYING_MODEL });
 			const bash = harness.session.getToolByName("bash")!;
