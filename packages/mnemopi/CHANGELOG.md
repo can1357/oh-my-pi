@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Memory recall now finds names containing a tab or line break when the query uses the same spacing.
+- Memory recall now finds names containing a tab or line break when the query uses the same spacing ([#24298](https://github.com/can1357/oh-my-pi/pull/24298) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.8.12] - 2026-12-23
 
