@@ -478,8 +478,16 @@ impl Canvas {
 	/// Overlay canvases at `offset`, growing to fit them. Spaces are
 	/// transparent; overlapping Unicode junction characters merge (unless
 	/// `use_ascii`); label content never overwrites existing label content
-	/// (first label wins); wide glyphs land or yield as a whole pair.
-	pub fn merge(&mut self, offset: DrawingCoord, use_ascii: bool, overlays: &[&Self]) {
+	/// (first label wins); wide glyphs land or yield as a whole pair. Every
+	/// glyph that lands takes the role in `roles`, but text that joins a line
+	/// into another junction leaves the line's.
+	pub fn merge(
+		&mut self,
+		offset: DrawingCoord,
+		use_ascii: bool,
+		overlays: &[&Self],
+		mut roles: Option<(&mut RoleCanvas, CharRole)>,
+	) {
 		self.grow_for_overlays(offset, overlays);
 		for overlay in overlays {
 			for x in 0..overlay.width {
@@ -489,7 +497,7 @@ impl Canvas {
 						continue;
 					}
 					let is_wide = overlay.get(x + 1, y).is_some_and(Cell::is_wide_pad);
-					self.overlay_cell(x + offset.x, y + offset.y, cell, is_wide, use_ascii);
+					self.overlay_cell(x + offset.x, y + offset.y, cell, is_wide, use_ascii, &mut roles);
 				}
 			}
 		}
@@ -497,7 +505,12 @@ impl Canvas {
 
 	/// Overlay `layers` in order at the origin, under the rules of
 	/// [`Canvas::merge`].
-	pub fn overlay_layers(&mut self, use_ascii: bool, layers: &[Layer]) {
+	pub fn overlay_layers(
+		&mut self,
+		use_ascii: bool,
+		layers: &[Layer],
+		mut roles: Option<(&mut RoleCanvas, CharRole)>,
+	) {
 		let width = layers
 			.iter()
 			.fold(self.width, |width, layer| width.max(layer.width));
@@ -511,14 +524,22 @@ impl Canvas {
 					continue;
 				}
 				let is_wide = layer.cells.get(&(x + 1, y)).is_some_and(Cell::is_wide_pad);
-				self.overlay_cell(x, y, cell, is_wide, use_ascii);
+				self.overlay_cell(x, y, cell, is_wide, use_ascii, &mut roles);
 			}
 		}
 	}
 
 	/// Apply one non-space overlay cell at `(x, y)`; `is_wide` says the
 	/// overlay holds its wide-glyph pad next.
-	fn overlay_cell(&mut self, x: i32, y: i32, cell: &Cell, is_wide: bool, use_ascii: bool) {
+	fn overlay_cell(
+		&mut self,
+		x: i32,
+		y: i32,
+		cell: &Cell,
+		is_wide: bool,
+		use_ascii: bool,
+		roles: &mut Option<(&mut RoleCanvas, CharRole)>,
+	) {
 		let Some(current) = self.get(x, y) else {
 			return;
 		};
@@ -537,15 +558,22 @@ impl Canvas {
 		if let Some(junction) = junction {
 			self.set(x, y, Cell::from(junction));
 		} else if is_wide {
-			let next_is_label = self.get(x + 1, y).is_some_and(Cell::is_label);
-			if !current.is_label() && !next_is_label {
-				self.write_cell(x, y, cell.clone());
-				self.write_cell(x + 1, y, Cell::WIDE_PAD);
+			if current.is_label() || self.get(x + 1, y).is_some_and(Cell::is_label) {
+				return;
 			}
+			self.write_cell(x, y, cell.clone());
+			self.write_cell(x + 1, y, Cell::WIDE_PAD);
 		} else if current.is_label() && cell.is_label() {
 			// First label wins.
+			return;
 		} else {
 			self.write_cell(x, y, cell.clone());
+		}
+		let joined = junction.is_some_and(|junction| cell.as_char() != Some(junction));
+		if let Some((roles, role)) = roles
+			&& !(joined && *role == CharRole::Text)
+		{
+			roles.set_role(x, y, *role);
 		}
 	}
 
@@ -575,10 +603,10 @@ impl Canvas {
 	}
 
 	/// Flip vertically and remap direction-bearing glyphs (arrows, corners,
-	/// T-junctions) so a TD layout reads as BT.
-	pub fn flip_vertical_remapped(&mut self) {
-		self.flip_vertical();
-		for cell in &mut self.cells {
+	/// T-junctions) so a TD layout reads as BT. Cells that are text in
+	/// `roles`, which must not be flipped yet, keep their characters.
+	pub fn flip_vertical_remapped(&mut self, roles: &RoleCanvas) {
+		for (i, cell) in (0..).zip(&mut self.cells) {
 			let Some(c) = cell.as_char() else { continue };
 			let flipped = match c {
 				'▲' => '▼',
@@ -603,8 +631,11 @@ impl Canvas {
 				'╷' => '╵',
 				_ => continue,
 			};
-			*cell = Cell::from(flipped);
+			if roles.get(i / self.height, i % self.height) != Some(&Some(CharRole::Text)) {
+				*cell = Cell::from(flipped);
+			}
 		}
+		self.flip_vertical();
 	}
 
 	/// Serialize row by row. Wide-glyph pads are dropped and label spaces
@@ -669,7 +700,7 @@ mod tests {
 			base.draw_text(DrawingCoord::new(0, 0), base_line, true);
 			let mut overlay = Canvas::new(3, 1);
 			overlay.set(1, 0, Cell::from(crossing));
-			base.merge(DrawingCoord::new(0, 0), false, &[&overlay]);
+			base.merge(DrawingCoord::new(0, 0), false, &[&overlay], None);
 			let expected: String = base_line
 				.chars()
 				.take(1)
@@ -687,10 +718,10 @@ mod tests {
 		let mut overlay = Canvas::new(3, 1);
 		overlay.draw_text(DrawingCoord::new(0, 0), "│B ", true);
 		let mut merged = base.clone();
-		merged.merge(DrawingCoord::new(0, 0), false, &[&overlay]);
+		merged.merge(DrawingCoord::new(0, 0), false, &[&overlay], None);
 		// draw_text grows one column past the text, as the reference does.
 		assert_eq!(merged.to_plain_string(), "┼A─ ");
-		base.merge(DrawingCoord::new(0, 0), true, &[&overlay]);
+		base.merge(DrawingCoord::new(0, 0), true, &[&overlay], None);
 		assert_eq!(base.to_plain_string(), "│A─ ");
 	}
 
@@ -711,7 +742,7 @@ mod tests {
 		canvas.set(0, 0, Cell::from('▼'));
 		canvas.set(0, 1, Cell::from('│'));
 		canvas.set(0, 2, Cell::from('┘'));
-		canvas.flip_vertical_remapped();
+		canvas.flip_vertical_remapped(&RoleCanvas::new(1, 3));
 		assert_eq!(canvas.to_plain_string(), "┐\n│\n▲");
 	}
 

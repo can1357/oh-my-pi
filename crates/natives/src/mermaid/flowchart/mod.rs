@@ -15,6 +15,7 @@ use super::{
 	ParseError,
 	ansi::{ColorMode, Theme},
 	canvas::{Canvas, DrawingCoord, RoleCanvas},
+	text::split_lines,
 };
 
 pub mod bundling;
@@ -360,11 +361,36 @@ pub fn render(
 	}
 	let config = AsciiConfig { direction: parsed.direction.layout(), ..config };
 	let mut graph = converter::convert(&parsed, config);
-	grid::create_mapping(&mut graph);
-	draw::draw_graph(&mut graph);
 	// BT lays out as TD; flipping the finished canvas runs the flow upward.
-	if parsed.direction == Direction::BT {
-		graph.canvas.flip_vertical_remapped();
+	// Labels go in last line first, so they come out in order.
+	let flip = parsed.direction == Direction::BT;
+	let reverse = |label: &mut String, rows: usize| {
+		if label.contains('\n') {
+			let mut lines: Vec<_> = split_lines(label).take(rows).collect();
+			lines.reverse();
+			*label = lines.join("\n");
+		}
+	};
+	if flip {
+		let nodes = graph.nodes.iter_mut().map(|node| &mut node.label);
+		let edges = graph.edges.iter_mut().map(|edge| &mut edge.text);
+		for label in nodes.chain(edges) {
+			reverse(label, usize::MAX);
+		}
+	}
+	grid::create_mapping(&mut graph);
+	if flip {
+		// Cut a title to its frame before reversing it.
+		for sg in &mut graph.subgraphs {
+			reverse(&mut sg.name, (sg.max_y - sg.min_y - 1).max(0) as usize);
+		}
+	}
+	draw::draw_graph(&mut graph);
+	if flip {
+		graph
+			.role_canvas
+			.ensure_size(graph.canvas.width(), graph.canvas.height());
+		graph.canvas.flip_vertical_remapped(&graph.role_canvas);
 		graph.role_canvas.flip_vertical();
 	}
 	Ok(graph.canvas.render(Some(&graph.role_canvas), mode, theme))
