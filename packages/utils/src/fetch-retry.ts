@@ -23,7 +23,7 @@ const WILL_RESET_IN_PATTERN =
 // two or more units: OpenAI and Groq "try again in 6m50.832s", Gemini "Please retry in
 // 1h28m19s", OpenCode Go "resets in 9d 7h".
 const COMPOUND_WAIT_PATTERN =
-	/(?:resets?|try again|please retry)\s+in\s+~?\s*(?=[\d.]+\s*[a-z]+[,\s]*\d)(?:(\d+(?:\.\d+)?)\s*(?:days?|d)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s))?(?![a-z])/gi;
+	/(?:(resets?)|try again|please retry)\s+in\s+~?\s*(?=[\d.]+\s*[a-z]+[,\s]*\d)(?:(\d+(?:\.\d+)?)\s*(?:days?|d)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)[,\s]*)?(?:(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s))?(?![a-z])/gi;
 // "Your limit will reset at 2026-09-01 09:44:51" / "reset at 2026-09-01T09:44:51Z" / "rests until 2026-11-25T14:30:00Z"
 const WILL_RESET_AT_PATTERN =
 	/\b(?:(?:will\s+)?reset at|rests until)\s+([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)/i;
@@ -214,10 +214,11 @@ export function extractRetryHint(
 	}
 	// Compound remainder ("Resets in 2hr 15min", "try again in 6m50.832s"): the
 	// single-unit patterns read at most the leading unit, so add up every part.
-	if (!hasStructuredQuotaDelay) {
-		for (const [, days = 0, hours = 0, minutes = 0, seconds = 0] of body.matchAll(COMPOUND_WAIT_PATTERN)) {
-			consider(((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60_000 + Number(seconds) * 1000);
-		}
+	// Only a reset yields to structured quota timing; retry advice still competes.
+	for (const [, reset, days = 0, hours = 0, minutes = 0, seconds = 0] of body.matchAll(COMPOUND_WAIT_PATTERN)) {
+		if (reset && hasStructuredQuotaDelay) continue;
+		const totalMs = ((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60_000 + Number(seconds) * 1000;
+		if (Number.isFinite(totalMs)) consider(totalMs);
 	}
 	const accountResetMatch = hasStructuredQuotaDelay ? null : WILL_RESET_IN_PATTERN.exec(body);
 	if (accountResetMatch?.[1]) {
