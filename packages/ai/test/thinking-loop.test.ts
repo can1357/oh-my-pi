@@ -13,6 +13,7 @@ import type {
 	ModelSpec,
 	ThinkingContent,
 } from "@oh-my-pi/pi-ai/types";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import {
@@ -763,6 +764,69 @@ describe("withThinkingLoopGuard event sequences", () => {
 		const result = await guarded.result();
 		if (trips) expectLoopError(result);
 		else expect(result.stopReason).toBe("stop");
+	});
+});
+
+describe("repeated tool calls in one reply", () => {
+	const model = identityModel("openai-completions", "deepseek", "deepseek-reasoner");
+	/** Streams `calls` as chat completions does. Every call stays open until the reply ends. */
+	const reply = (calls: readonly (readonly [name: string, args: string])[], ran = false) => {
+		const partial = {
+			role: "assistant",
+			content: [],
+			stopReason: "length",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		} as unknown as AssistantMessage;
+		const inner = new AssistantMessageEventStream();
+		inner.push({ type: "start", partial });
+		calls.forEach(([name, args], contentIndex) => {
+			partial.content.push({
+				type: "toolCall",
+				id: `call-${contentIndex}`,
+				name,
+				arguments: {},
+				...(ran && { [kCursorExecResolved]: true }),
+			});
+			inner.push({ type: "toolcall_start", contentIndex, partial });
+			if (args) inner.push({ type: "toolcall_delta", contentIndex, delta: args, partial });
+		});
+		inner.push({ type: "done", reason: "length", message: partial });
+		inner.end(partial);
+		return inner;
+	};
+	const run = async (calls: readonly (readonly [string, string])[], ran = false) => {
+		let requests = 0;
+		const guarded = withThinkingLoopGuard(model, context(), undefined, () =>
+			requests++ === 0 ? reply(calls, ran) : reply([["wait", "{}"]]),
+		);
+		const result = await guarded.result();
+		return { calls: result.content.length, requests };
+	};
+
+	test("cuts a flood of identical calls and continues with one request", async () => {
+		const flood = Array.from({ length: 3261 }, () => ["wait", "{}"] as const);
+		expect(await run(flood)).toEqual({ calls: 1, requests: 2 });
+	});
+
+	test("keeps parallel calls whose arguments differ", async () => {
+		const reads = Array.from({ length: 40 }, (_, i) => ["read", `{"path":"${i}.ts"}`] as const);
+		expect(await run(reads)).toEqual({ calls: 40, requests: 1 });
+	});
+
+	test("keeps calls that have not streamed their arguments yet", async () => {
+		const open = Array.from({ length: 40 }, () => ["read", ""] as const);
+		expect(await run(open)).toEqual({ calls: 40, requests: 1 });
+	});
+	test("keeps calls Cursor already ran", async () => {
+		const flood = Array.from({ length: 40 }, () => ["wait", "{}"] as const);
+		expect(await run(flood, true)).toEqual({ calls: 40, requests: 1 });
 	});
 });
 

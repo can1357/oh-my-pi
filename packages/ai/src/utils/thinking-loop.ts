@@ -44,6 +44,8 @@
  *    only, on the first attempt of a request; `loopGuard.toolCallReminder:
  *    false` turns it off.
  *
+ * A reply can also repeat one tool call. {@link RepeatedToolCallDetector} cuts it. The check runs at every level except `off`.
+ *
  * The semantic heuristics (2, 3) judge prose only: code-shaped lines are dropped
  * before analysis because legitimate code repeats one keyword skeleton with
  * different literals, and numeric tokens are stripped during normalization.
@@ -81,6 +83,7 @@ import type {
 	ThinkingContent,
 	Usage,
 } from "../types";
+import { isCursorExecResolved } from "./block-symbols";
 import { AssistantMessageEventStream } from "./event-stream";
 
 /** Stable lead phrase of the guard's error message; exported for tests. The
@@ -497,6 +500,41 @@ export class GeminiHeaderRunDetector {
 	}
 }
 
+/** Identical consecutive tool calls in one reply that count as a loop. */
+const TOOL_CALL_REPEAT_LIMIT = 16;
+
+/**
+ * Counts identical tool calls that follow each other inside one reply. A call is judged when the
+ * next one starts. Chat-completions streams finish each call only at the end of the reply.
+ */
+class RepeatedToolCallDetector {
+	#index: number | undefined;
+	#args = "";
+	#last = "";
+	#run = 0;
+	/** Turns off when arguments arrive for an earlier call. Interleaved calls are incomplete when judged. */
+	#armed = true;
+
+	push(event: AssistantMessageEvent): string | null {
+		if (!this.#armed) return null;
+		if (event.type === "toolcall_delta") {
+			if (event.contentIndex === this.#index) this.#args += event.delta;
+			else this.#armed = false;
+			return null;
+		}
+		if (event.type !== "toolcall_start") return null;
+		const block = this.#index === undefined ? undefined : event.partial.content[this.#index];
+		// Calls still streaming arguments are not counted. Calls Cursor already ran are not cut, because cutting one strands its result.
+		const key =
+			block?.type === "toolCall" && this.#args && !isCursorExecResolved(block) ? `${block.name}\0${this.#args}` : "";
+		this.#run = key !== "" && key === this.#last ? this.#run + 1 : 1;
+		this.#last = key;
+		this.#index = event.contentIndex;
+		this.#args = "";
+		return this.#run >= TOOL_CALL_REPEAT_LIMIT ? `${this.#run} identical tool calls in a row` : null;
+	}
+}
+
 /** Loop-guard settings for one request. */
 interface GuardConfig {
 	/** Run the near-duplicate and progress-lexicon heuristics, not only exact cycles. */
@@ -573,7 +611,7 @@ export function withThinkingLoopGuard<
 				outer.push({ type: "error", reason: "error", error: prior.failed });
 				return;
 			}
-			logger.warn("Loop guard cut the reasoning; continuing from the progress before it.", {
+			logger.warn("Loop guard cut the reply; continuing from the progress before it.", {
 				model: model.id,
 				provider: model.provider,
 				detail: cut.detail,
@@ -581,7 +619,7 @@ export function withThinkingLoopGuard<
 			const next = launch(continuationContext(model, context, cut), options);
 			const again = await pumpAttempt(next.events, outer, config, prior);
 			if (!again) return;
-			logger.warn("Thinking loop detected again after continuing; failing the stream for retry.", {
+			logger.warn("Loop detected again after continuing; failing the stream for retry.", {
 				model: model.id,
 				provider: model.provider,
 				detail: again.detail,
@@ -613,6 +651,7 @@ async function pumpAttempt(
 	const textDetector = new ThinkingLoopDetector(config.semantic);
 	// A continuation is already the reminder: tripping again would only restart a long reasoning pass.
 	const headerDetector = config.headerRunaway && !prior ? new GeminiHeaderRunDetector() : undefined;
+	const toolCallDetector = new RepeatedToolCallDetector();
 	let thinkingArmed = true;
 	let textArmed = config.checkText;
 	let textStarted = false;
@@ -696,6 +735,8 @@ async function pumpAttempt(
 			}
 		} else if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
 			textArmed = false;
+			detail = toolCallDetector.push(event);
+			inThinking = false;
 		} else if (event.type === "done") {
 			if (thinkingArmed) {
 				detail = thinkingDetector.flush();
