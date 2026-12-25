@@ -1751,7 +1751,7 @@ async function snapshotFrames(
 
 async function snapshotFrame(
 	frame: Frame,
-	options: { interestingOnly: boolean; root: ElementHandle | null },
+	options: { interestingOnly: boolean; root: ElementHandle | null; signal?: AbortSignal },
 ): Promise<SerializedAXNode | null> {
 	if (options.root) {
 		const owner = await frame.frameElement();
@@ -1764,7 +1764,146 @@ async function snapshotFrame(
 			await scoped.dispose().catch(() => undefined);
 		}
 	}
-	return await frame.accessibility.snapshot({ interestingOnly: options.interestingOnly });
+	const snapshot = await frame.accessibility.snapshot({ interestingOnly: options.interestingOnly });
+	if (snapshot && options.interestingOnly) await addListboxOptions(frame, snapshot, options.signal);
+	return snapshot;
+}
+
+/**
+ * Give each listbox in `node` the options Puppeteer pruned from it. An "interesting" tree keeps an option only when
+ * the option can take focus itself; in a list that keeps focus on its combobox or listbox (`aria-activedescendant`)
+ * none can. A list whose options the page does not draw stays as pruned: a closed one can remain in the accessibility
+ * tree while transparent or collapsed.
+ */
+async function addListboxOptions(frame: Frame, node: SerializedAXNode, signal?: AbortSignal): Promise<void> {
+	if (node.role !== "listbox" || node.backendNodeId === undefined) {
+		await Promise.all((node.children ?? []).map(child => addListboxOptions(frame, child, signal)));
+		return;
+	}
+	const listbox: ObservedElement = { frame, backendNodeId: node.backendNodeId, loaderId: node.loaderId };
+	const options = await readListboxOptions(listbox, signal);
+	const listed = new Map(listboxContents(node).map(child => [child.backendNodeId, child]));
+	const pruned = options.find(option => !listed.has(option.backendNodeId))?.backendNodeId;
+	if (pruned === undefined || !(await isCustomOptionDrawn({ ...listbox, backendNodeId: pruned }, signal))) return;
+	const children = options.map(option => {
+		const kept = listed.get(option.backendNodeId);
+		listed.delete(option.backendNodeId);
+		return kept ?? option;
+	});
+	node.children = [...children, ...listed.values()];
+}
+
+/** The nodes below `node` in document order: each option whole, everything around the options flat. */
+function listboxContents(node: SerializedAXNode): SerializedAXNode[] {
+	return (node.children ?? []).flatMap(child =>
+		child.role === "option" ? [child] : [{ ...child, children: undefined }, ...listboxContents(child)],
+	);
+}
+
+/**
+ * The options below `container` in Chrome's accessibility tree, in document order. One read returns the container's
+ * children, looking through ignored wrappers; a group or other exposed element in between takes a read of its own.
+ */
+async function readListboxOptions(container: ObservedElement, signal?: AbortSignal): Promise<SerializedAXNode[]> {
+	let nodes: Protocol.Accessibility.AXNode[];
+	try {
+		({ nodes } = await untilAborted(signal, () =>
+			container.frame.client.send("Accessibility.getPartialAXTree", {
+				backendNodeId: container.backendNodeId,
+				fetchRelatives: true,
+			}),
+		));
+	} catch (error) {
+		// A container that left the page meanwhile holds no options.
+		const present = await resolveObservedElement(container, signal);
+		if (!present) return [];
+		await disposeActionHandle(present, signal);
+		throw error;
+	}
+	const byId = new Map(nodes.map(node => [node.nodeId, node]));
+	const optionsBelow = async (node: Protocol.Accessibility.AXNode | undefined): Promise<SerializedAXNode[]> => {
+		const found = await Promise.all(
+			(node?.childIds ?? []).map(async id => {
+				const child = byId.get(id);
+				if (!child) return [];
+				if (child.ignored) return await optionsBelow(child);
+				const backendNodeId = child.backendDOMNodeId;
+				if (backendNodeId === undefined || child.role?.value === "StaticText") return [];
+				const element: ObservedElement = { ...container, backendNodeId };
+				return child.role?.value === "option"
+					? [serializeOption(child, element)]
+					: await readListboxOptions(element, signal);
+			}),
+		);
+		return found.flat();
+	};
+	return await optionsBelow(nodes.find(node => node.backendDOMNodeId === container.backendNodeId));
+}
+
+/** An option as Puppeteer serializes it, with the properties an option can have. */
+function serializeOption(node: Protocol.Accessibility.AXNode, element: ObservedElement): SerializedAXNode {
+	const properties = new Map(node.properties?.map(({ name, value }) => [name, value.value]));
+	const checked = properties.get("checked");
+	return {
+		role: "option",
+		name: node.name?.value,
+		description: node.description?.value,
+		keyshortcuts: properties.get("keyshortcuts"),
+		disabled: properties.get("disabled") === true,
+		selected: properties.has("selected") ? properties.get("selected") === true : undefined,
+		checked: checked === undefined ? undefined : checked === "mixed" ? "mixed" : checked === "true",
+		backendNodeId: element.backendNodeId,
+		loaderId: element.loaderId,
+		elementHandle: () => resolveObservedElement(element),
+	};
+}
+
+/**
+ * Whether the page draws the custom option `option`: no box around it is transparent or clips it to nothing, unless
+ * that box is animating, as a list observed right after the click that opens it. A native `<option>` is Puppeteer's
+ * to list.
+ */
+async function isCustomOptionDrawn(option: ObservedElement, signal?: AbortSignal): Promise<boolean> {
+	const handle = await resolveObservedElement(option, signal);
+	if (!handle) return false;
+	try {
+		return await untilAborted(signal, () =>
+			handle.evaluate(node => {
+				type Box = {
+					localName: string;
+					assignedSlot: Box | null;
+					parentElement: Box | null;
+					getAnimations(): Array<{ playState: string }>;
+					getBoundingClientRect(): { width: number; height: number };
+					getRootNode(): { host?: Box };
+				};
+				const isEmpty = (box: Box): boolean => {
+					const { width, height } = box.getBoundingClientRect();
+					return width === 0 || height === 0;
+				};
+				const start = node as unknown as Box;
+				if (start.localName === "option") return false;
+				let flattened = isEmpty(start);
+				let box: Box | null | undefined = start;
+				for (; box; box = box.assignedSlot ?? box.parentElement ?? box.getRootNode().host) {
+					const style = getComputedStyle(box as unknown as Element);
+					const empty = style.display !== "contents" && isEmpty(box);
+					if (box.getAnimations().some(animation => animation.playState === "running")) {
+						// A scale the box is animating flattens what it holds too.
+						if (empty) flattened = false;
+					} else if (style.opacity === "0" || (empty && style.overflow !== "visible")) {
+						return false;
+					}
+				}
+				return !flattened;
+			}),
+		);
+	} catch {
+		throwIfAborted(signal);
+		return false;
+	} finally {
+		await disposeActionHandle(handle, signal);
+	}
 }
 
 function collectInteractiveObservationAncestors(node: SerializedAXNode, ancestors: Set<SerializedAXNode>): boolean {
@@ -4180,6 +4319,7 @@ export class WorkerCore {
 			snapshot = (await untilAborted(options.signal, () =>
 				page.accessibility.snapshot({ interestingOnly, root: root ?? undefined }),
 			)) as SerializedAXNode | null;
+			if (snapshot && interestingOnly) await addListboxOptions(page.mainFrame(), snapshot, options.signal);
 			frameSnapshots = await snapshotFrames(page.mainFrame().childFrames(), {
 				interestingOnly,
 				root,

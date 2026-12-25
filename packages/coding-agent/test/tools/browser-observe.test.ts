@@ -152,6 +152,33 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser observe", () => {
 		expect(result.outcome).toBe(`Unknown element id ${result.id}. Run tab.observe() to refresh the element list.`);
 	}, 45_000);
 
+	it("lists the options of drawn dropdowns that keep focus on their combobox", async () => {
+		const option = (name: string, attributes = "") =>
+			`<div role="option" ${attributes} onclick="document.title = 'picked ${name}'">${name}</div>`;
+		const list = (options: string, style = "") => `<div role="listbox" style="${style}">${options}</div>`;
+		const result = await runOnPage(
+			`data:text/html,${encodeURIComponent(
+				`<style>@keyframes appear { from { opacity: 0 } } @keyframes tint { to { color: red } }</style>
+				<div role="combobox" tabindex="0" aria-expanded="true">Fruit</div>
+				${list(option("Apple") + option("Pear"), "display: contents")}
+				${list(option("Small", 'tabindex="-1"') + option("Large", 'aria-disabled="true"'))}
+				${list(option("Opening"), "animation: appear 1000s steps(1)")}
+				<div style="animation: tint 1000s infinite">${list(option("Closed"), "opacity: 0")}</div>
+				<select multiple><option>Native</option><option disabled>Native disabled</option></select>
+				<iframe srcdoc='${list('<div role="option">Framed</div>')}'></iframe>`,
+			)}`,
+			`
+					const options = (await tab.observe()).elements.filter(entry => entry.role === "option");
+					await (await tab.id(options.find(entry => entry.name === "Pear").id)).click();
+					return { options: options.map(entry => entry.name), title: await tab.title() };
+				`,
+		);
+		expect(result).toEqual({
+			options: ["Apple", "Pear", "Small", "Large", "Opening", "Native", "Framed"],
+			title: "picked Pear",
+		});
+	}, 45_000);
+
 	it("resolves the document root listed by includeAll without dropping the other ids", async () => {
 		const result = await runOnPage(
 			PAGE,
