@@ -1120,6 +1120,15 @@ describe("SecretObfuscator placeholders", () => {
 			restored: "REDACTEDSECRETUVREDACTED",
 		},
 		{
+			name: "preserves the unmatched tail when a left match partially consumes a queued fixed marker",
+			entries: [plain("SECRETUV"), rx("SECRETUVM|ZZZ", { mode: "replace", replacement: "MARKMA" })],
+			key: "S".repeat(43),
+			prime: "SECRETUV",
+			input: t => `${t}MARKZZZ`,
+			exact: t => `${t}MARKMARKMA`,
+			restored: "SECRETUVMARKMARKMA",
+		},
+		{
 			name: "redacts default replace regex remainders around prior placeholders",
 			entries: [plain("abcdefgh"), rx("api_key=[A-Za-z0-9]{11}", { mode: "replace" })],
 			key: "J".repeat(43),
@@ -1197,6 +1206,37 @@ describe("SecretObfuscator placeholders", () => {
 		c.check?.(out, token, obf);
 		expect(obf.obfuscate(out)).toBe(out);
 		if (c.restart) expect(new SecretObfuscator(c.entries, c.key).obfuscate(out)).toBe(out);
+	});
+
+	it("preserves sequential right-to-left splice semantics when fixed-marker edits overlap", () => {
+		const shortValue = "SHORTVAL1";
+		const longValue = "LONGPLACEHOLDERVALUE1234567890ABCDEF";
+		const baseEntries = [plain(shortValue), plain(longValue)];
+		const primed = new SecretObfuscator(baseEntries, KEY);
+		const t1 = primed.obfuscate(shortValue);
+		const t2 = primed.obfuscate(longValue);
+		const marker = `QPREFIX${t1}${t2}qTAIL`;
+		const obf = new SecretObfuscator(
+			[...baseEntries, rx(`QPREFIX${shortValue}|TAIL\\b`, { mode: "replace", replacement: marker })],
+			KEY,
+		);
+
+		// The expanded marker match overlaps the separate `TAIL` match in source
+		// coordinates, so the left splice overwrites the first 4 chars of the right edit.
+		expect(obf.obfuscate(marker)).toBe(`${marker}${t1}${t2}${marker.slice(4)}`);
+
+		// Replacement simulation must likewise splice right-to-left instead of concatenating
+		// both full markers (which would fabricate `TAILQPREFIX` across the boundary).
+		const simObf = new SecretObfuscator(
+			[
+				...baseEntries,
+				plain("OTHERVAL", { friendlyName: "QPREFIX" }),
+				rx(`QPREFIX${shortValue}|TAIL\\b`, { mode: "replace", replacement: marker }),
+				rx("(?<=TAIL)QPREFIX"),
+			],
+			KEY,
+		);
+		expect(simObf.obfuscate(`${marker} OTHERVAL`)).toContain("$$QPREFIX_");
 	});
 
 	it("does not preserve a raw outside chunk merely because its bytes match a replacement minted elsewhere", () => {

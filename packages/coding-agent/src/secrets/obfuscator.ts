@@ -1131,6 +1131,7 @@ export class SecretObfuscator {
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(result, entry.regex, entry.mode, origin, entry.replacement);
 
+			const sequential = hasOverlappingMatches(matches);
 			let edits: TrackedEdit[] | undefined;
 			for (const match of matches) {
 				if (entry.mode === "replace") {
@@ -1171,20 +1172,31 @@ export class SecretObfuscator {
 						// placeholder as prior-call, wrongly triggering the spillover-skip
 						// above for a LATER regex entry over content this call just redacted.
 						const redacted = this.#redactAroundPreservedPlaceholders(span, spanOrigin, entry, match);
-						edits ??= [];
-						consumePendingTail(edits, consumeCount, partialTrim);
-						edits.push({ start: match.start, end: replaceEnd, text: redacted.text, origin: redacted.origin });
+						if (sequential) {
+							result = replaceRange(result, match.start, replaceEnd, redacted.text);
+							origin = replaceRange(origin, match.start, replaceEnd, redacted.origin);
+						} else {
+							edits ??= [];
+							consumePendingTail(edits, consumeCount, partialTrim);
+							edits.push({ start: match.start, end: replaceEnd, text: redacted.text, origin: redacted.origin });
+						}
 					} else {
 						const replacement = entry.replacement ?? match.defaultReplacement;
 						if (replacement === undefined) {
 							throw new Error("regex replace match missing a generated replacement");
 						}
-						(edits ??= []).push({
-							start: match.start,
-							end: match.end,
-							text: replacement,
-							origin: "I".repeat(replacement.length),
-						});
+						const replacementOrigin = "I".repeat(replacement.length);
+						if (sequential) {
+							result = replaceRange(result, match.start, match.end, replacement);
+							origin = replaceRange(origin, match.start, match.end, replacementOrigin);
+						} else {
+							(edits ??= []).push({
+								start: match.start,
+								end: match.end,
+								text: replacement,
+								origin: replacementOrigin,
+							});
+						}
 					}
 				} else {
 					if (match.scanMatchLength < MIN_OBFUSCATE_SECRET_LEN) {
@@ -1215,12 +1227,17 @@ export class SecretObfuscator {
 						const span = result.slice(match.start, match.end);
 						const spanOrigin = origin.slice(match.start, match.end);
 						const obfuscated = this.#obfuscateOutsidePlaceholdersTracked(span, spanOrigin, entry.friendlyName);
-						(edits ??= []).push({
-							start: match.start,
-							end: match.end,
-							text: obfuscated.text,
-							origin: obfuscated.origin,
-						});
+						if (sequential) {
+							result = replaceRange(result, match.start, match.end, obfuscated.text);
+							origin = replaceRange(origin, match.start, match.end, obfuscated.origin);
+						} else {
+							(edits ??= []).push({
+								start: match.start,
+								end: match.end,
+								text: obfuscated.text,
+								origin: obfuscated.origin,
+							});
+						}
 						continue;
 					}
 					const placeholder = this.#placeholderForRegexChunk(
@@ -1228,12 +1245,18 @@ export class SecretObfuscator {
 						entry.friendlyName,
 						match.recursive,
 					);
-					(edits ??= []).push({
-						start: match.start,
-						end: match.end,
-						text: placeholder,
-						origin: "F".repeat(placeholder.length),
-					});
+					const placeholderOrigin = "F".repeat(placeholder.length);
+					if (sequential) {
+						result = replaceRange(result, match.start, match.end, placeholder);
+						origin = replaceRange(origin, match.start, match.end, placeholderOrigin);
+					} else {
+						(edits ??= []).push({
+							start: match.start,
+							end: match.end,
+							text: placeholder,
+							origin: placeholderOrigin,
+						});
+					}
 				}
 			}
 			if (edits !== undefined) {
@@ -1468,6 +1491,7 @@ export class SecretObfuscator {
 			entry.regex.lastIndex = 0;
 			const matches = this.#collectRegexMatches(result, entry.regex, entry.mode, currentOrigin, entry.replacement);
 			entry.regex.lastIndex = 0;
+			const sequential = hasOverlappingMatches(matches);
 			let edits: TrackedEdit[] | undefined;
 			for (const match of matches) {
 				if (!match.preserveGeneratedPlaceholders) continue;
@@ -1480,7 +1504,17 @@ export class SecretObfuscator {
 					match,
 				);
 				if (redacted.text === span) continue;
-				(edits ??= []).push({ start: match.start, end: match.end, text: redacted.text, origin: redacted.origin });
+				if (sequential) {
+					result = replaceRange(result, match.start, match.end, redacted.text);
+					currentOrigin = replaceRange(currentOrigin, match.start, match.end, redacted.origin);
+				} else {
+					(edits ??= []).push({
+						start: match.start,
+						end: match.end,
+						text: redacted.text,
+						origin: redacted.origin,
+					});
+				}
 			}
 			if (edits !== undefined) {
 				({ text: result, origin: currentOrigin } = applyTrackedEditsReverse(result, currentOrigin, edits));
@@ -1811,6 +1845,7 @@ export class SecretObfuscator {
 			);
 			entry.regex.lastIndex = 0;
 			if (matches.length === 0) continue;
+			const sequential = hasOverlappingMatches(matches);
 			let edits: TrackedEdit[] | undefined;
 			for (const match of matches) {
 				const replacement = entry.replacement ?? match.defaultReplacement;
@@ -1818,12 +1853,18 @@ export class SecretObfuscator {
 				for (const secretValue of this.#collectRegexSecretValues(replacement)) {
 					values.add(secretValue);
 				}
-				(edits ??= []).push({
-					start: match.start,
-					end: match.end,
-					text: replacement,
-					origin: "I".repeat(replacement.length),
-				});
+				const replacementOrigin = "I".repeat(replacement.length);
+				if (sequential) {
+					simulated = replaceRange(simulated, match.start, match.end, replacement);
+					simulatedOrigin = replaceRange(simulatedOrigin, match.start, match.end, replacementOrigin);
+				} else {
+					(edits ??= []).push({
+						start: match.start,
+						end: match.end,
+						text: replacement,
+						origin: replacementOrigin,
+					});
+				}
 			}
 			if (edits !== undefined) {
 				({ text: simulated, origin: simulatedOrigin } = applyTrackedEditsReverse(
@@ -2380,6 +2421,21 @@ function consumePendingTail(edits: TrackedEdit[], consumeCount: number, partialT
 		partial.text = partial.text.slice(partialTrim);
 		partial.origin = partial.origin.slice(partialTrim);
 	}
+}
+
+/**
+ * Whether descending-by-start matches overlap (or are out of order), in which case
+ * sequential right-to-left splicing is required to preserve pre-batch semantics.
+ */
+function hasOverlappingMatches(matches: ReadonlyArray<{ start: number; end: number }>): boolean {
+	for (let i = 1; i < matches.length; i++) {
+		if (matches[i]!.end > matches[i - 1]!.start) return true;
+	}
+	return false;
+}
+
+function replaceRange(text: string, start: number, end: number, replacement: string): string {
+	return text.slice(0, start) + replacement + text.slice(end);
 }
 
 /**
