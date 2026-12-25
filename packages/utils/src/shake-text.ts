@@ -9,7 +9,7 @@ const WHOLE_PLACEHOLDER = /^\[shaken ~(\d+) tokens(?: — recover: ([^\s]+) \(re
 const COMPACT_FOOTER =
 	/\[… \d+ lines? compacted \(~\d+ tokens\)(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\](?=\r?\n|$)/;
 const WHOLE_COMPACT_FOOTER =
-	/\[… (\d+) (line|lines) compacted \(~(\d+) tokens\)(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
+	/\[… (\d+) lines? compacted \(~\d+ tokens\)(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
 const SIGNAL_LINE =
 	/(?:^|\s)(?:error|fail(?:ed|ure)?|panic|exception|traceback|assertion|warn(?:ing)?)\b|^(?:@@\s|---\s|\+\+\+\s|#{1,3}\s|(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|const|enum)\s|(?:pub\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|mod)\s|(?:async\s+)?def\s)/i;
 const DEFAULT_COMPACT_MAX_LINES = 20;
@@ -215,27 +215,16 @@ function matchesWholeProseShake(original: string, candidate: string): boolean {
 		if (claimedTokens < DEFAULT_PROSE_MIN_TOKENS || !isValidSpillUrl(placeholderMatch[2])) return false;
 		return Buffer.byteLength(original, "utf8") >= claimedTokens;
 	}
-	const footerMatch = WHOLE_COMPACT_FOOTER.exec(candidate);
-	if (!footerMatch || footerMatch.index === 0 || candidate[footerMatch.index - 1] !== "\n") return false;
-	const omittedLines = Number(footerMatch[1]);
-	if (footerMatch[2] !== (omittedLines === 1 ? "line" : "lines")) return false;
-	const originalTokens = Number(footerMatch[3]);
-	if (originalTokens < 1 || !isValidSpillUrl(footerMatch[4])) return false;
-	if (Buffer.byteLength(original, "utf8") < originalTokens) return false;
-	let expectedOmitted = -1;
-	const expected = compactShakeText(original, {
-		footer: omitted => {
-			expectedOmitted = omitted;
-			return footerMatch[0];
-		},
-	});
-	return expected === candidate && expectedOmitted === omittedLines;
+	const footer = WHOLE_COMPACT_FOOTER.exec(candidate);
+	if (!footer || !isValidSpillUrl(footer[2])) return false;
+	// Shorten the original again: every retained line and the omitted count must come out the same.
+	const omittedLines = Number(footer[1]);
+	return compactShakeText(original, { footer: omitted => (omitted === omittedLines ? footer[0] : "") }) === candidate;
 }
 
 /**
- * Match unchanged text or in-place shake replacements of whole eligible blocks or Stage 4a prose, never surrounding edits.
- * Prose compaction is verified directly against `original`, so consecutive shakes with no committed turn between them
- * (for example, compacting a block first and then compacting the whole prose block) fail closed and return `false`.
+ * Match unchanged text or in-place shake replacements of whole eligible blocks or of the whole prose, never
+ * surrounding edits. Text shaken twice does not match.
  */
 export function matchesShakenText(original: string, candidate: string): boolean {
 	if (original === candidate) return true;
