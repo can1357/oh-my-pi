@@ -58,7 +58,7 @@ const CHROME_ROWS = 2;
 
 /** The open note's key hints. */
 export function noteEditHint(): string {
-	return `enter save · ${actionKey("tui.input.newLine")} new line · blank removes · esc keep`;
+	return `enter save · ${actionKey("tui.input.newLine")} new line · blank removes · esc discard changes`;
 }
 
 /**

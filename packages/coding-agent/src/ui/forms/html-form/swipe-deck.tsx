@@ -291,8 +291,8 @@ function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: n
 				<spacer grow={1} />
 				<ActionButton
 					id="keep-note"
-					label="Keep"
-					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
+					label="Discard changes"
+					title={`Discard changes  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
 					keys={cancelKbd()}
 				/>
 				<ActionButton
