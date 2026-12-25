@@ -30,7 +30,7 @@ import { terminalPaddingX } from "../terminal-padding";
 import { tint, tintRow } from "./default";
 import { imageLink, resultPictures } from "./file-common";
 import { bodySpans, paintPresenterRows } from "../figures/presented";
-import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
+import { conciseRow, type HubRecentLine } from "../pickers/agent-hub";
 import { isActive } from "./frame";
 import { lookFor, type ToolProps, toolProps } from "./look";
 
@@ -135,7 +135,7 @@ function paintConcise(props: ToolProps, line: HubRecentLine, cx: PaintContext): 
 				? formatDuration(props.took)
 				: undefined;
 	const tail = elapsed ? cx.theme.fg("dim", ` ${elapsed}`) : "";
-	const row = recentActivityRow(cx.theme, line, Math.max(1, cx.width - visibleWidth(tail)));
+	const row = conciseRow(cx, line, Math.max(1, cx.width - visibleWidth(tail)));
 	return { rows: cx.height === 0 ? [] : [truncate(`${row}${tail}`, cx.width)] };
 }
 

@@ -17,6 +17,7 @@
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, PICKER_HOVER, sheetHit } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { pickerStep } from "@oh-my-pi/pi-tui/term/widgets/picker";
 import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import type { UiNode } from "@oh-my-pi/pi-tui";
@@ -211,9 +212,21 @@ function glyphText(theme: Theme, glyph: HubGlyph | undefined): string {
  * One recent-activity row, `21:59:20 ✓ bash Checking repo states`, cut to `width`: the hub
  * inspector's rows, and the transcript's tool calls under `display.toolActivity: concise`.
  */
-export function recentActivityRow(theme: Theme, line: HubRecentLine, width: number): string {
-	const prefix = `${theme.fg("dim", line.clock)} ${glyphText(theme, line.glyph)} ${theme.fg("muted", oneLine(line.title, width))} `;
+function recentActivityRow(
+	theme: Theme,
+	line: HubRecentLine,
+	width: number,
+	glyph = glyphText(theme, line.glyph),
+): string {
+	const prefix = `${theme.fg("dim", line.clock)} ${glyph} ${theme.fg("muted", oneLine(line.title, width))} `;
 	return `${prefix}${oneLine(line.summary, Math.max(1, width - visibleWidth(prefix)))}`;
+}
+
+/** A transcript call's concise row: {@link recentActivityRow}, its running glyph spinning unless spinners are still. */
+export function conciseRow(cx: PaintContext, line: HubRecentLine, width: number): string {
+	const spins = line.glyph?.symbol === "status.running" && cx.spinnerInterval > 0;
+	const glyph = spins ? cx.theme.fg("accent", spinnerFrame(cx)) : undefined;
+	return recentActivityRow(cx.theme, line, width, glyph);
 }
 
 /** `claude-haiku ◒ high`, a fallback led by `fallback →`, a pick yet to answer trailed by `(was <served>)`. */
