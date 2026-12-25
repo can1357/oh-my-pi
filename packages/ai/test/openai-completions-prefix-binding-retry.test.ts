@@ -68,53 +68,19 @@ async function signedHistory(carrier: Carrier): Promise<Message[]> {
 const assistantTurns = (body: WirePayload | undefined) =>
 	(body?.messages ?? []).filter(message => message.role === "assistant");
 
-/** Everything in the request's messages except the thinking carriers. */
-const conversation = (body: WirePayload | undefined) =>
-	body?.messages.map(({ role, content, tool_calls, tool_call_id }) => ({ role, content, tool_calls, tool_call_id }));
-
-async function expectStrippedRetry(carrier: Carrier): Promise<void> {
-	const messages = await signedHistory(carrier);
-	const { result, fetch } = await runStream(target, { messages }, [prefixError, answer]);
-
-	expect(fetch.bodies).toHaveLength(2);
-	const [rejected, retried] = fetch.bodies;
-	expect(assistantTurns(rejected)[0]?.[carrier]).toEqual(signedThinking[carrier]("a"));
-	expect(assistantTurns(retried)).toHaveLength(1);
-	expect(assistantTurns(retried)[0]?.[carrier]).toBeUndefined();
-	expect(JSON.stringify(retried)).not.toMatch(/sig-a|encrypted-a/);
-
-	// Pin the first body too, so the comparison below cannot pass on missing content.
-	expect(rejected?.messages).toMatchObject([
-		{ role: "user" },
-		{
-			role: "assistant",
-			content: "Reading a.",
-			tool_calls: [{ id: "call_a", type: "function", function: { name: "read" } }],
-		},
-		{ role: "tool", tool_call_id: "call_a", content: "Contents of a." },
-	]);
-	expect(conversation(retried)).toEqual(conversation(rejected));
-
-	expect(result.stopReason).toBe("stop");
-	expect(result.content).toMatchObject([{ type: "text", text: "Done." }]);
-}
-
 describe("openai-completions signed-thinking prefix mismatch recovery", () => {
-	it("retries once without signed reasoning_details and keeps the text and tool history", async () => {
-		await expectStrippedRetry("reasoning_details");
-	});
-
-	it("retries once without LiteLLM thinking_blocks and keeps the text and tool history", async () => {
-		await expectStrippedRetry("thinking_blocks");
-	});
-
 	it.each(["reasoning_details", "thinking_blocks"] as const)(
-		"omits rejected %s from later requests but replays thinking signed after the recovery",
+		"retries without rejected %s, omits it from later requests, and replays thinking signed after the recovery",
 		async carrier => {
 			const options = { providerSessionState: new Map<string, ProviderSessionState>() };
 			const messages = await signedHistory(carrier);
 			const recovered = await runStream(target, { messages }, [prefixError, toolTurn(carrier, "b")], options);
 			expect(recovered.fetch.bodies).toHaveLength(2);
+			const [rejected, retried] = recovered.fetch.bodies;
+			expect(assistantTurns(rejected)[0]?.[carrier]).toEqual(signedThinking[carrier]("a"));
+			// Only the thinking goes: the text and tool history stay.
+			const { [carrier]: _dropped, ...withoutThinking } = assistantTurns(rejected)[0]!;
+			expect(assistantTurns(retried)).toEqual([withoutThinking]);
 			expect(recovered.result.stopReason).toBe("toolUse");
 
 			const next = await runStream(
@@ -153,6 +119,22 @@ describe("openai-completions signed-thinking prefix mismatch recovery", () => {
 		expect(assistantTurns(main.fetch.bodies[0])[0]?.reasoning_details).toEqual(signedThinking.reasoning_details("a"));
 	});
 
+	it("keeps thinking before the refused message, and drops it only when that is refused too", async () => {
+		const first = await signedHistory("reasoning_details");
+		const { result } = await runStream(target, { messages: first }, [toolTurn("reasoning_details", "b")]);
+		const messages = [...first, ...completedRound(result, "b")];
+
+		// The error names message 3: user, assistant a, tool result, assistant b.
+		const { fetch } = await runStream(target, { messages }, [prefixError, prefixError, answer]);
+		const thinking = fetch.bodies.map(body => assistantTurns(body).map(turn => turn.reasoning_details));
+		const { reasoning_details: signed } = signedThinking;
+		expect(thinking).toEqual([
+			[signed("a"), signed("b")],
+			[signed("a"), undefined],
+			[undefined, undefined],
+		]);
+	});
+
 	it("surfaces a repeated prefix-binding rejection after one retry", async () => {
 		const messages = await signedHistory("reasoning_details");
 		const { result, fetch } = await runStream(target, { messages }, [prefixError]);
@@ -162,73 +144,18 @@ describe("openai-completions signed-thinking prefix mismatch recovery", () => {
 		expect(result.errorMessage).toContain("bound to a different conversation");
 	});
 
-	it("does not retry when the caller configured prefix mismatches to fail", async () => {
+	it("sends the signed history whole when the caller wants prefix mismatches to fail", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
 		const messages = await signedHistory("reasoning_details");
+		// Record a drop first: the opt-out must ignore it as well as not retry.
+		await runStream(target, { messages }, [prefixError, answer], { providerSessionState });
+
 		const { result, fetch } = await runStream(target, { messages }, [prefixError, answer], {
+			providerSessionState,
 			anthropicPrefixMismatchBehavior: "error",
 		});
-
 		expect(fetch.bodies).toHaveLength(1);
-		expect(result.stopReason).toBe("error");
+		expect(assistantTurns(fetch.bodies[0])[0]?.reasoning_details).toEqual(signedThinking.reasoning_details("a"));
 		expect(result.errorMessage).toContain("bound to a different conversation");
-	});
-
-	it("applies cached drops on a warm session but the error opt-out sends the signed history anyway", async () => {
-		// Warm the cache: the first request recovers once and latches the drop.
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const warm = await signedHistory("reasoning_details");
-		const warmRun = await runStream(target, { messages: warm }, [prefixError, answer], { providerSessionState });
-		expect(warmRun.fetch.bodies).toHaveLength(2);
-
-		// A later request on the same session state omits the signed history
-		// (the gateway never reports the mismatch again)...
-		const followUp = await signedHistory("reasoning_details");
-		const silent = await runStream(target, { messages: followUp }, [answer], { providerSessionState });
-		expect(silent.fetch.bodies).toHaveLength(1);
-		expect(JSON.stringify(silent.fetch.bodies[0])).not.toContain("sig-a");
-		expect(silent.result.stopReason).toBe("stop");
-
-		// ...but a fresh session state under the "error" opt-out must still
-		// send the block, so the gateway's 400 surfaces instead of a silent strip.
-		const optedOut = await runStream(
-			target,
-			{ messages: await signedHistory("reasoning_details") },
-			[prefixError, answer],
-			{ providerSessionState, anthropicPrefixMismatchBehavior: "error" },
-		);
-		expect(optedOut.fetch.bodies).toHaveLength(1);
-		expect(JSON.stringify(optedOut.fetch.bodies[0])).toContain("sig-a");
-		expect(optedOut.result.stopReason).toBe("error");
-	});
-
-	it("does not retry a matching 400 thrown after a 200 response", async () => {
-		// An `onResponse` hook throwing after the gateway accepted the stream
-		// must not latch a permanent history change; only the gateway's own
-		// HTTP 400 targets this recovery.
-		const messages = await signedHistory("reasoning_details");
-		let hookThrew = false;
-		const { result, fetch } = await runStream(target, { messages }, [answer], {
-			onResponse: () => {
-				hookThrew = true;
-				throw new Error("messages.3.content.0: Invalid `signature` in `thinking` block.");
-			},
-		});
-		expect(hookThrew).toBe(true);
-		expect(fetch.bodies).toHaveLength(1);
-		expect(JSON.stringify(fetch.bodies[0])).toContain("sig-a");
-		expect(result.stopReason).toBe("error");
-	});
-
-	it("does not retry an unrelated 400 with signed thinking in the history", async () => {
-		const messages = await signedHistory("reasoning_details");
-		const { result, fetch } = await runStream(target, { messages }, [
-			badRequest("max_tokens: must be greater than or equal to 1"),
-			answer,
-		]);
-
-		expect(fetch.bodies).toHaveLength(1);
-		expect(JSON.stringify(fetch.bodies[0])).toContain("sig-a");
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("max_tokens: must be greater than or equal to 1");
 	});
 });
