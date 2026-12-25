@@ -113,6 +113,10 @@
 - Turn off the new `aside.holdLatest` setting to keep every mid-turn aside in the transcript where you sent its message, rather than the latest one at the bottom.
 - When an update changes the default of a setting you set yourself, omp now asks once whether to keep your value or try the new default, and says why you might want it. The first is `steeringTarget` (`steer` → `aside`).
 
+### Fixed
+
+- Data returned by `session.compacting` handlers in `preserveData` is now kept through handoffs and no longer overwritten by stale values from an earlier compaction, and legacy hooks combine their results instead of the last one discarding the others ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
