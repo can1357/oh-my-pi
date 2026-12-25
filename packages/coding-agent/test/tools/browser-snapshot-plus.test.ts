@@ -167,6 +167,40 @@ return {
 		}
 	}, 60_000);
 
+	test("fills the field a ref names after the page renames fields or moves one in from a frame", async () => {
+		const { tab: forTab } = browserHarness();
+		const tab = forTab(`snapshot-ref-reuse-${crypto.randomUUID()}`);
+		await tab.open(
+			htmlUrl(`<input aria-label="Billing"><input aria-label="Note" id="note">
+				<iframe srcdoc='<input aria-label="Recipient">'></iframe>`),
+		);
+		try {
+			const result = browserValue<{ values: Record<string, string>; renamed: string }>(
+				await tab.run(`const ref = (snapshot, name) => snapshot.match(new RegExp(name + '".*?\\\\[ref=(e\\\\d+)\\\\]'))[1];
+const first = await tab.ariaSnapshot();
+await (await tab.frame("iframe")).ariaSnapshot();
+await tab.evaluate(() => {
+	document.body.prepend(document.querySelector("iframe").contentDocument.querySelector("input"));
+	const note = document.querySelector("#note");
+	note.setAttribute("aria-label", "Payment");
+	note.style.pointerEvents = "none";
+});
+await tab.ref(ref(first, "Billing")).fill("held ref");
+const second = await tab.ariaSnapshot();
+await tab.ref(ref(second, "Recipient")).fill("fresh ref");
+return {
+	renamed: await tab.ref(ref(first, "Note")).fill("for note").then(() => "filled", error => error.message),
+	values: await tab.evaluate(() =>
+		Object.fromEntries(Array.from(document.querySelectorAll("input"), input => [input.ariaLabel, input.value]))),
+};`),
+			);
+			expect(result.values).toEqual({ Recipient: "fresh ref", Billing: "held ref", Payment: "" });
+			expect(result.renamed).toContain("Unknown ARIA ref");
+		} finally {
+			await tab.close();
+		}
+	}, 60_000);
+
 	test("masks password field values in ARIA snapshots like observe() does", async () => {
 		const { tab: forTab } = browserHarness();
 		const name = `snapshot-password-${crypto.randomUUID()}`;

@@ -52,8 +52,8 @@ const snapshotRequest = (options: AriaSnapshotOptions) => ({ depth: options.dept
 
 /**
  * Capture a Playwright-format ARIA snapshot of `root` (or the whole document when null) in `ai`
- * mode: every node carries a `[ref=eN]` id, which later snapshots of the document keep for that
- * element while its role and name stay the same and never give to another one.
+ * mode: every node carries a `[ref=eN]` id. It names that element while it stays in the document,
+ * until a later snapshot shows it with another role or name, and is never given to another one.
  */
 export async function captureAriaSnapshot(
 	page: Page | Frame,
