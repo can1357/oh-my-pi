@@ -2568,10 +2568,12 @@ export class SessionTools {
 			...head.activeToolNames.filter(name => !liveSet.has(name)),
 			...advertised.added.filter(name => !liveSet.has(name) && !declared.has(name)),
 		];
+		// A changed tool a carry withdrew keeps its notice in mind, so its return as declared supersedes it.
+		const told = [...changed, ...advertised.changed.filter(name => !liveSet.has(name) && !declared.has(name))];
 		if (
 			samePromptBlocks(added, advertised.added) &&
 			samePromptBlocks(removed, advertised.removed) &&
-			samePromptBlocks(changed, advertised.changed)
+			samePromptBlocks(told, advertised.changed)
 		) {
 			return undefined;
 		}
@@ -2580,7 +2582,7 @@ export class SessionTools {
 			(name, index, names) =>
 				names.indexOf(name) === index && declared.has(name) && liveSet.has(name) && !changedSet.has(name),
 		);
-		this.#rosterAdvertised = { added, removed, changed };
+		this.#rosterAdvertised = { added, removed, changed: told };
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
 			return undefined;
 		}

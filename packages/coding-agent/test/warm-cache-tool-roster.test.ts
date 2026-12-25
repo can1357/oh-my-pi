@@ -723,6 +723,31 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(harness.wireSchemas[1]?.bash).toEqual(harness.wireSchemas[0]?.bash);
 			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: [], changed: ["bash"] } }]);
 		});
+
+		it("takes back a changed-parameters notice when the tool returns as declared after a carried removal", async () => {
+			const harness = fixture({ model: CARRYING_MODEL });
+			const bash = harness.session.getToolByName("bash")!;
+			const declared = bash.parameters;
+			await roster(harness);
+			await harness.session.prompt("first");
+			bash.parameters = parameters({ url: { type: "string" } });
+			await roster(harness);
+			await harness.session.prompt("changed");
+			await roster(harness, READ);
+			await harness.session.prompt("removed");
+			await harness.session.prompt("still removed");
+			expect(notices(harness)).toMatchObject([{ details: { changed: ["bash"] } }]);
+
+			bash.parameters = declared;
+			await roster(harness);
+			await harness.session.prompt("returned");
+			await harness.session.prompt("still there");
+
+			expect(notices(harness)).toHaveLength(2);
+			expect(notices(harness)[1]).toMatchObject({
+				details: { added: [], removed: [], changed: [], restored: ["bash"] },
+			});
+		});
 	});
 
 	it("stops carrying tool changes once OpenAI refuses additional_tools", async () => {
