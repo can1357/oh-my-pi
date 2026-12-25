@@ -8,6 +8,7 @@ import { shortenPath, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 
 export const EMPTY = "No courses yet. Start one with /tutor <topic>.";
 export const HINTS = "↑/↓ move · Enter resume · d delete · q close";
+export const RESUME_HINTS = "Enter continue that conversation · n start fresh · Esc back";
 export const label = (text: string): string =>
 	truncate(sanitizeDisplaySingleLine(replaceTabs(text)), TRUNCATE_LENGTHS.LINE);
 export function courseSummary(course: TutorCourse, activeId?: string): string {
@@ -35,7 +36,15 @@ export function* detailLines(course: TutorCourse): Generator<string> {
 /** One control of the dashboard's action bar, for both renderers. */
 export interface TutorDashboardButton {
 	/** The action a click sends ({@link TutorDashboardModel.action}). */
-	readonly id: "resume" | "delete" | "delete-confirm" | "delete-cancel" | "close";
+	readonly id:
+		| "resume"
+		| "resume-conversation"
+		| "resume-fresh"
+		| "resume-cancel"
+		| "delete"
+		| "delete-confirm"
+		| "delete-cancel"
+		| "close";
 	readonly label: string;
 	readonly tone?: "accent" | "error";
 	readonly keys?: readonly string[];
@@ -50,6 +59,10 @@ export class TutorDashboardModel {
 	readonly selected = signal(0);
 	readonly status = signal("");
 	readonly pendingDelete = signal<string | undefined>(undefined);
+	/** Course whose Resume is waiting on a choice: its old conversation, or a fresh start. */
+	readonly pendingResume = signal<string | undefined>(undefined);
+	/** Ids of the courses whose last conversation can still be opened. */
+	readonly #continuable = signal<ReadonlySet<string>>(new Set());
 	readonly detailOffset = signal(0);
 	readonly #host: TutorDashboardHost;
 	readonly #options: Options;
@@ -66,8 +79,11 @@ export class TutorDashboardModel {
 	}
 	async load(): Promise<void> {
 		const courses = await this.#host.list();
+		const continuable = new Set<string>();
+		for (const course of courses) if (await this.#host.hasConversation(course)) continuable.add(course.id);
 		batch(() => {
 			this.courses.set(courses);
+			this.#continuable.set(continuable);
 			this.#move(this.selected.peek());
 		});
 	}
@@ -77,8 +93,9 @@ export class TutorDashboardModel {
 		this.#disarm();
 	}
 	#disarm(): void {
-		if (this.pendingDelete.peek() !== undefined) {
+		if (this.pendingDelete.peek() !== undefined || this.pendingResume.peek() !== undefined) {
 			this.pendingDelete.set(undefined);
+			this.pendingResume.set(undefined);
 			this.status.set("");
 		}
 	}
@@ -103,6 +120,13 @@ export class TutorDashboardModel {
 				{ id: "delete-cancel", label: "Keep it" },
 			];
 		}
+		if (course && this.pendingResume() === course.id) {
+			return [
+				{ id: "resume-conversation", label: "Continue that conversation", tone: "accent", keys: ["enter"] },
+				{ id: "resume-fresh", label: "Start fresh from my progress", keys: ["n"] },
+				{ id: "resume-cancel", label: "Back", keys: ["esc"] },
+			];
+		}
 		const close: TutorDashboardButton = { id: "close", label: "Close", keys: ["esc"] };
 		if (!course) return [close];
 		return [
@@ -116,7 +140,14 @@ export class TutorDashboardModel {
 	action(act: string): void {
 		switch (act) {
 			case "resume":
+			case "resume-conversation":
 				this.key("enter");
+				return;
+			case "resume-fresh":
+				this.key("n");
+				return;
+			case "resume-cancel":
+				this.#disarm();
 				return;
 			case "delete":
 			case "delete-confirm":
@@ -140,7 +171,13 @@ export class TutorDashboardModel {
 	key(id: string): boolean {
 		const i = this.selected.peek();
 		const course = this.courses.peek()[i];
+		// Resume asked which way: Enter and n answer it, Esc goes back to the list.
+		const choosing = course !== undefined && this.pendingResume.peek() === course.id;
 		if (id !== "d") this.#disarm();
+		else if (choosing) {
+			this.pendingResume.set(undefined);
+			this.status.set("");
+		}
 		switch (id) {
 			case "up":
 			case "k":
@@ -151,9 +188,20 @@ export class TutorDashboardModel {
 				this.#move(i + 1);
 				break;
 			case "enter":
-				if (course && !this.#removing) this.#options.onClose({ action: "resume", id: course.id });
+				if (!course || this.#removing) break;
+				if (choosing) this.#options.onClose({ action: "resume", id: course.id, conversation: true });
+				else if (this.#continuable.peek().has(course.id)) {
+					this.pendingResume.set(course.id);
+					this.status.set(`${label(course.topic)} has a conversation you can pick up where it stopped.`);
+				} else this.#options.onClose({ action: "resume", id: course.id });
+				break;
+			case "n":
+				if (!choosing || !course) return false;
+				this.#options.onClose({ action: "resume", id: course.id });
 				break;
 			case "escape":
+				if (!choosing) this.#options.onClose(undefined);
+				break;
 			case "q":
 			case "ctrl+c":
 				this.#options.onClose(undefined);

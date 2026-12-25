@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as path from "node:path";
-import { courseProgress, parseCourse, serializeCourse, type TutorCourse } from "@oh-my-pi/pi-coding-agent/tutor/course";
+import {
+	courseProgress,
+	parseCourse,
+	serializeCourse,
+	type TutorCourse,
+	tutorCourseSignature,
+} from "@oh-my-pi/pi-coding-agent/tutor/course";
 import {
 	createCourse,
 	deleteCourse,
@@ -68,6 +74,14 @@ describe("course files", () => {
 		});
 	});
 
+	it("keep the session they were last taught in without it counting as a change to the course", () => {
+		const base = parseCourse("optics", "---\ntopic: Optics\n---\n");
+		if (!base) throw new Error("course did not parse");
+		const linked = parseCourse("optics", serializeCourse({ ...base, session: "/sessions/a.jsonl" }));
+		expect(linked?.session).toBe("/sessions/a.jsonl");
+		// The session re-sends the mode's context when the signature moves; a new session link must not.
+		expect(tutorCourseSignature({ ...base, session: "/sessions/a.jsonl" })).toBe(tutorCourseSignature(base));
+	});
 	it("are not courses without a topic", () => {
 		expect(parseCourse("stray", "# Just a note\n")).toBeUndefined();
 	});

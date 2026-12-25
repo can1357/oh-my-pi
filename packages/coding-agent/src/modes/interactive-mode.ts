@@ -434,7 +434,7 @@ import { renderTutorInterview, renderTutorKickoff } from "../tutor/context";
 import { TutorTerms, tutorTermGroups } from "../ui/overlays/panels/tutor-terms";
 import type { TutorCourse } from "../tutor/course";
 import { cfgTutorEnabled } from "../tutor/settings";
-import { createCourse, deleteCourse, listCourses, loadCourse } from "../tutor/store";
+import { createCourse, deleteCourse, listCourses, loadCourse, saveCourse, updateCourseInTurn } from "../tutor/store";
 import { presentTutorDashboard } from "../ui/apps/tutor";
 import {
 	formatGoalDetails,
@@ -4891,7 +4891,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				typeof courseId === "string" ? await loadCourse(courseId, this.settings.getAgentDir()) : undefined;
 			// A deleted course leaves nothing to restore.
 			if (!course) this.sessionManager.appendModeChange("none");
-			else await this.#activateTutor(course);
+			else await this.#activateTutor(await this.#rememberTutorSession(course));
 			return;
 		}
 		if (sessionContext.mode === "vibe") {
@@ -5165,6 +5165,49 @@ export class InteractiveMode implements InteractiveModeContext {
 		return undefined;
 	}
 
+	/**
+	 * Note in the course's file that this session is where it is being taught, so `/tutor` can offer
+	 * to continue this conversation later. A session that keeps no file leaves the course as it is.
+	 */
+	async #rememberTutorSession(course: TutorCourse): Promise<TutorCourse> {
+		const session = this.sessionManager.getSessionFile();
+		if (!session || course.session === session) return course;
+		const agentDir = this.settings.getAgentDir();
+		try {
+			return await updateCourseInTurn(course.id, agentDir, async () => {
+				const stored = await loadCourse(course.id, agentDir);
+				return stored ? saveCourse({ ...stored, session }, agentDir) : course;
+			});
+		} catch (error) {
+			logger.warn("Could not note the tutor course's session", { course: course.id, error: String(error) });
+			return course;
+		}
+	}
+
+	/**
+	 * Reopen the session `course` was last taught in. That session's journal turns tutor mode back on;
+	 * one that had left the mode gets it turned on here.
+	 */
+	async #continueTutorConversation(course: TutorCourse, session: string): Promise<void> {
+		let switched = false;
+		try {
+			switched = await this.#selectorController.handleResumeSession(session, { followContinuation: true });
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+		if (!switched) return;
+		if (this.session.getTutorCourse()?.id === course.id) return;
+		const refusal = this.#tutorModeRefusal();
+		if (refusal) {
+			this.showWarning(refusal);
+			return;
+		}
+		if (this.tutorModeEnabled) await this.#deactivateTutor();
+		if (!(await this.#activateTutor(await this.#rememberTutorSession(course)))) return;
+		this.sessionManager.appendModeChange("tutor", { courseId: course.id });
+		this.showStatus(`Tutor mode on: ${course.topic}`, feedback.state);
+	}
+
 	/** Give the session `course` and its `tutor` tool; false when the tool is not registered in this session. */
 	async #activateTutor(course: TutorCourse): Promise<boolean> {
 		const enabledTools = this.session.getEnabledToolNames();
@@ -5202,6 +5245,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		else if (!before || !shown) map.focus.set(course.subskills.find(skill => skill.level < course.target)?.name);
 		if (this.tutorModeEnabled) return;
 		this.tutorModeEnabled = true;
+		void this.#rememberTutorSession(course);
 		this.sessionManager.appendModeChange("tutor", { courseId: course.id });
 		this.showStatus(`Tutor mode on: ${course.topic}`, feedback.state);
 	}
@@ -5320,6 +5364,10 @@ export class InteractiveMode implements InteractiveModeContext {
 					}
 					await deleteCourse(id, agentDir);
 				},
+				hasConversation: async known =>
+					known.session !== undefined &&
+					known.session !== this.sessionManager.getSessionFile() &&
+					(await Bun.file(known.session).exists()),
 				activeId: this.session.getTutorCourse()?.id,
 			});
 			if (!choice) return undefined;
@@ -5328,7 +5376,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.showWarning("That course no longer exists.");
 				return undefined;
 			}
+			if (choice.conversation && course.session) {
+				await this.#continueTutorConversation(course, course.session);
+				return undefined;
+			}
 		}
+		course = await this.#rememberTutorSession(course);
 		if (!(await this.#activateTutor(course))) {
 			if (created) await deleteCourse(course.id, agentDir);
 			this.showWarning("Tutor mode needs a new session after tutor.enabled is turned on.");

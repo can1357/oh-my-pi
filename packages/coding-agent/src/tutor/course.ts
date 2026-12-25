@@ -43,6 +43,8 @@ export interface TutorCourse {
 	target: number;
 	/** Folder the course was started in. */
 	cwd?: string;
+	/** File of the session the course was last taught in: its conversation can be continued. */
+	session?: string;
 	/** ISO timestamps. */
 	created: string;
 	updated: string;
@@ -111,6 +113,7 @@ export function parseCourse(id: string, content: string): TutorCourse | undefine
 		goal: text(frontmatter.goal),
 		target: Math.max(1, clampLevel(frontmatter.target, TUTOR_DEFAULT_TARGET)),
 		cwd: text(frontmatter.cwd),
+		session: text(frontmatter.session),
 		created,
 		updated: text(frontmatter.updated) ?? created,
 		subskills,
@@ -128,6 +131,7 @@ export function serializeCourse(course: TutorCourse): string {
 			...(course.goal ? { goal: course.goal } : {}),
 			target: course.target,
 			...(course.cwd ? { cwd: course.cwd } : {}),
+			...(course.session ? { session: course.session } : {}),
 			created: course.created,
 			updated: course.updated,
 			subskills: course.subskills.map(skill => ({
@@ -150,9 +154,9 @@ export function serializeCourse(course: TutorCourse): string {
 	return `---\n${frontmatter}\n---\n${notes ? `\n${notes}\n` : ""}`;
 }
 
-/** Everything a course holds except when it was last stored: equal signatures mean the same state. */
+/** Everything a course teaches from, so not when or where it was last stored: equal signatures mean the same state. */
 export function tutorCourseSignature(course: TutorCourse): string {
-	return serializeCourse({ ...course, updated: "" });
+	return serializeCourse({ ...course, updated: "", session: undefined });
 }
 
 /** Share of the way to the target across all subskills, 0 to 1. A course without an outline is at 0. */

@@ -1,6 +1,14 @@
 import { defineRolePainter, type Hit } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { courseSummary, detailLines, EMPTY, HINTS, label, type TutorDashboardModel } from "../../../apps/tutor/model";
+import {
+	courseSummary,
+	detailLines,
+	EMPTY,
+	HINTS,
+	label,
+	RESUME_HINTS,
+	type TutorDashboardModel,
+} from "../../../apps/tutor/model";
 
 import { termOf } from "../../messages/fill";
 
@@ -57,7 +65,7 @@ defineRolePainter("col", "omp.app.tutor", (node, cx) => {
 		col += face.length + BUTTON_GAP;
 	}
 	rows.push(bar.trimEnd());
-	rows.push(cx.theme.fg("dim", fit(HINTS)));
+	rows.push(cx.theme.fg("dim", fit(model.pendingResume() === undefined ? HINTS : RESUME_HINTS)));
 	const shown = rows.slice(0, height);
 	return { rows: shown, hits: hits.filter(hit => hit.row < shown.length) };
 });

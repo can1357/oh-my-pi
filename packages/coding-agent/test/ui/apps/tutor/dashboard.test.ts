@@ -31,6 +31,7 @@ async function dashboard(courses = [course("Algebra", "Factoring", 2), course("G
 		{
 			activeId: "Algebra",
 			list: async () => courses,
+			hasConversation: async known => known.session !== undefined,
 			remove: async id => {
 				removed.push(id);
 				courses = courses.filter(c => c.id !== id);
@@ -64,6 +65,27 @@ test("resume returns the selected id and escape chooses nothing", async () => {
 	const other = await dashboard();
 	other.model.key("escape");
 	expect(other.results).toEqual([undefined]);
+});
+test("a course with an earlier conversation asks which way to resume; one without resumes at once", async () => {
+	const taught = { ...course("Algebra", "Factoring", 2), session: "/sessions/algebra.jsonl" };
+	const { model, results, paint } = await dashboard([taught, course("Geology", "Strata", 4)]);
+	model.key("enter");
+	expect(results).toEqual([]);
+	const asked = paint(100).join("\n");
+	expect(asked).toContain("Continue that conversation");
+	expect(asked).toContain("Start fresh from my progress");
+	// Esc goes back to the list instead of closing it.
+	model.key("escape");
+	expect(results).toEqual([]);
+	expect(paint(100).join("\n")).not.toContain("Continue that conversation");
+	model.key("enter");
+	model.key("enter");
+	expect(results).toEqual([{ action: "resume", id: "Algebra", conversation: true }]);
+
+	const fresh = await dashboard([taught]);
+	fresh.model.key("enter");
+	fresh.model.action("resume-fresh");
+	expect(fresh.results).toEqual([{ action: "resume", id: "Algebra" }]);
 });
 test("moving cancels delete; confirming removes only the selected course", async () => {
 	const { model, removed, paint } = await dashboard();
