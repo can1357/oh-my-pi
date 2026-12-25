@@ -770,13 +770,29 @@ describe("withThinkingLoopGuard event sequences", () => {
 
 describe("repeated tool calls in one reply", () => {
 	const model = identityModel("openai-completions", "deepseek", "deepseek-reasoner");
-	/** How a reply streams its tool calls. The `open` shape holds every call open until the reply
-	 *  ends, as chat completions does. The `ended` shape emits start and end per call, with the
-	 *  parsed arguments on the block, as Anthropic does. */
-	type Shape = "open" | "ended";
-	/** One call's name and arguments. Empty arguments mark an argument-less call. */
-	type Call = readonly [name: string, args: string];
-	const reply = (calls: readonly Call[], ran = false, shape: Shape = "open") => {
+	/** When a provider sends each call's arguments and end. */
+	type Shape =
+		/** Chat completions sends arguments at once and every end after the last call. */
+		| "streamed"
+		/** Chat completions may finish a call's arguments after the next call starts. */
+		| "interleaved"
+		/** Chat completions with object arguments sends arguments and ends after the last call, and no empty arguments. */
+		| "held"
+		/** Anthropic ends each call before the next one starts and sends no empty arguments. */
+		| "closed";
+	const shapes: Shape[] = ["streamed", "interleaved", "held", "closed"];
+	interface Call {
+		name: string;
+		args: string;
+		/** Cursor already executed this call server-side. */
+		ran?: boolean;
+	}
+	const wait: Call = { name: "wait", args: "{}" };
+	const read = (file: string): Call => ({ name: "read", args: JSON.stringify({ path: file }) });
+	const times = (count: number, call: Call): Call[] => Array.from({ length: count }, () => call);
+
+	/** A reply that writes `lead`, then streams `calls` in the given shape. */
+	const reply = (calls: Call[], shape: Shape, lead?: { type: "text" | "thinking"; words: string }) => {
 		const partial = {
 			role: "assistant",
 			content: [],
@@ -787,144 +803,121 @@ describe("repeated tool calls in one reply", () => {
 				cacheRead: 0,
 				cacheWrite: 0,
 				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, total: 0 },
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 		} as unknown as AssistantMessage;
 		const inner = new AssistantMessageEventStream();
 		inner.push({ type: "start", partial });
-		calls.forEach(([name, args], contentIndex) => {
-			const block = {
-				type: "toolCall",
-				id: `call-${contentIndex}`,
-				name,
-				arguments: {},
-				...(ran && { [kCursorExecResolved]: true }),
-			} as (typeof partial.content)[number];
-			partial.content.push(block);
+		if (lead?.type === "text") {
+			partial.content.push({ type: "text", text: lead.words });
+			inner.push({ type: "text_delta", contentIndex: 0, delta: lead.words, partial });
+		} else if (lead) {
+			partial.content.push({ type: "thinking", thinking: lead.words });
+			inner.push({ type: "thinking_delta", contentIndex: 0, delta: lead.words, partial });
+		}
+		let sendRest = () => {};
+		const ends = calls.map(({ name, args, ran }) => {
+			const contentIndex = partial.content.length;
+			const toolCall: ToolCall = { type: "toolCall", id: `call-${contentIndex}`, name, arguments: {} };
+			if (ran) Object.assign(toolCall, { [kCursorExecResolved]: true });
+			partial.content.push(toolCall);
 			inner.push({ type: "toolcall_start", contentIndex, partial });
-			if (shape === "ended") {
-				if (args) inner.push({ type: "toolcall_delta", contentIndex, delta: args, partial });
-				inner.push({ type: "toolcall_end", contentIndex, toolCall: block as ToolCall, partial });
-			} else if (args) {
-				inner.push({ type: "toolcall_delta", contentIndex, delta: args, partial });
+			const send = (delta: string) => inner.push({ type: "toolcall_delta", contentIndex, delta, partial });
+			const end = () => {
+				if (shape === "held" && args !== "{}") send(args);
+				toolCall.arguments = JSON.parse(args);
+				inner.push({ type: "toolcall_end", contentIndex, toolCall, partial });
+			};
+			if (shape === "streamed" || (shape === "closed" && args !== "{}")) send(args);
+			if (shape === "interleaved") {
+				send(args[0]);
+				sendRest();
+				sendRest = () => send(args.slice(1));
 			}
+			if (shape === "closed") end();
+			return end;
 		});
+		sendRest();
+		if (shape !== "closed") for (const end of ends) end();
 		inner.push({ type: "done", reason: "length", message: partial });
 		inner.end(partial);
 		return inner;
 	};
-	const run = async (calls: readonly Call[], ran = false, shape: Shape = "open") => {
-		let requests = 0;
-		const guarded = withThinkingLoopGuard(model, context(), undefined, () =>
-			requests++ === 0 ? reply(calls, ran, shape) : reply([["wait", "{}"]], false, shape),
-		);
-		const result = await guarded.result();
-		return { calls: result.content.length, requests };
+	/** Guards that reply. A follow-up request gets one `wait` call back. */
+	const run = async (
+		calls: Call[],
+		shape: Shape,
+		lead?: { type: "text" | "thinking"; words: string },
+		loopGuard?: { checkAssistantContent?: boolean },
+	) => {
+		const requests: Context[] = [];
+		const guarded = withThinkingLoopGuard(model, context(), loopGuard ? { loopGuard } : undefined, request => {
+			requests.push(request);
+			return requests.length === 1 ? reply(calls, shape, lead) : reply([wait], shape);
+		});
+		const events = await collect(guarded);
+		const starts = events.filter(event => event.type === "toolcall_start").length;
+		return { content: (await guarded.result()).content, requests, starts };
 	};
 
-	test.each<[string, Shape]>([
-		["chat-completions keeps every call open", "open"],
-		["anthropic-style ends each call", "ended"],
-	])("%s: cuts a flood of identical calls and continues with one request", async (_name, shape) => {
-		const flood = Array.from({ length: 3261 }, () => ["wait", "{}"] as const);
-		expect(await run(flood, false, shape)).toEqual({ calls: 1, requests: 2 });
+	test.each(shapes)("%s: cuts a flood of one call and continues with one request", async shape => {
+		for (const call of [wait, read("a.ts")]) {
+			const { content, requests } = await run(times(3261, call), shape);
+			expect(requests).toHaveLength(2);
+			expect(content).toHaveLength(1);
+		}
 	});
 
-	test("anthropic-style: cuts a flood of argument-less calls with no deltas", async () => {
-		const flood = Array.from({ length: 40 }, () => ["wait", ""] as const);
-		expect(await run(flood, false, "ended")).toEqual({ calls: 1, requests: 2 });
+	test.each<Shape>(["streamed", "closed"])("%s: cuts a flood after its 16th call, not at its end", async shape => {
+		const { requests, starts } = await run(times(3261, wait), shape);
+		expect(requests).toHaveLength(2);
+		// The follow-up reply makes one more call.
+		expect(starts).toBe(16 + 1);
 	});
 
-	test("keeps parallel calls whose arguments differ", async () => {
-		const reads = Array.from({ length: 40 }, (_, i) => ["read", `{"path":"${i}.ts"}`] as const);
-		expect(await run(reads)).toEqual({ calls: 40, requests: 1 });
+	test.each(shapes)("%s: keeps calls whose arguments differ", async shape => {
+		const reads = Array.from({ length: 40 }, (_, i) => read(`${i}.ts`));
+		const { content, requests } = await run(reads, shape);
+		expect(requests).toHaveLength(1);
+		expect(content).toHaveLength(40);
 	});
 
-	test("keeps calls that have not streamed their arguments yet", async () => {
-		const open = Array.from({ length: 40 }, () => ["read", ""] as const);
-		expect(await run(open)).toEqual({ calls: 40, requests: 1 });
-	});
-	test("keeps calls Cursor already ran", async () => {
-		const flood = Array.from({ length: 40 }, () => ["wait", "{}"] as const);
-		expect(await run(flood, true)).toEqual({ calls: 40, requests: 1 });
+	test.each(shapes)("%s: keeps 15 identical calls in a row, twice", async shape => {
+		const { content, requests } = await run([...times(15, wait), read("a.ts"), ...times(15, wait)], shape);
+		expect(requests).toHaveLength(1);
+		expect(content).toHaveLength(31);
 	});
 
-	/** A reply that streams `calls` behind one assistant text block, continuing the turn with
-	 *  plain text. Each dispatch's context is recorded; the first call is optionally one Cursor
-	 *  already executed, ended and marked `kCursorExecResolved`. */
-	const runWithText = async (calls: readonly Call[], text: string, cursorRanFirst = false) => {
-		let requests = 0;
-		const seen: Context[] = [];
-		const replyWithText = (): AssistantMessageEventStream => {
-			const partial = {
+	test.each(shapes)("%s: never cuts a reply that holds a call Cursor already ran", async shape => {
+		for (const calls of [times(40, { ...wait, ran: true }), [{ ...read("a.ts"), ran: true }, ...times(40, wait)]]) {
+			const { content, requests } = await run(calls, shape);
+			expect(requests).toHaveLength(1);
+			expect(content).toHaveLength(calls.length);
+		}
+	});
+
+	test.each([undefined, { checkAssistantContent: false }])(
+		"carries text written before the flood into the follow-up request (loopGuard %j)",
+		async loopGuard => {
+			const words = "Found the bug in foo.ts, waiting on the build.";
+			const { requests } = await run(times(40, wait), "streamed", { type: "text", words }, loopGuard);
+			expect(requests).toHaveLength(2);
+			expect(requests[1].messages.at(-2)).toMatchObject({
 				role: "assistant",
-				content: [],
-				stopReason: "length",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, total: 0 },
-				},
-			} as unknown as AssistantMessage;
-			const inner = new AssistantMessageEventStream();
-			inner.push({ type: "start", partial });
-			if (requests === 0) {
-				partial.content.push({ type: "text", text });
-				inner.push({ type: "text_start", contentIndex: 0, partial });
-				inner.push({ type: "text_delta", contentIndex: 0, delta: text, partial });
-				calls.forEach(([name, args], contentIndex) => {
-					const index = contentIndex + 1;
-					const block = {
-						type: "toolCall",
-						id: `call-${index}`,
-						name,
-						arguments: {},
-						...(cursorRanFirst && contentIndex === 0 && { [kCursorExecResolved]: true }),
-					} as (typeof partial.content)[number];
-					partial.content.push(block);
-					inner.push({ type: "toolcall_start", contentIndex: index, partial });
-					inner.push({ type: "toolcall_delta", contentIndex: index, delta: args, partial });
-					if (cursorRanFirst && contentIndex === 0)
-						inner.push({ type: "toolcall_end", contentIndex: index, toolCall: block as ToolCall, partial });
-				});
-			} else {
-				partial.content.push({ type: "text", text: "Recovered." });
-				inner.push({ type: "text_start", contentIndex: 0, partial });
-				inner.push({ type: "text_delta", contentIndex: 0, delta: "Recovered.", partial });
-			}
-			inner.push({ type: "done", reason: "length", message: partial });
-			inner.end(partial);
-			requests++;
-			return inner;
-		};
-		const guarded = withThinkingLoopGuard(model, context(), undefined, (attemptContext: Context) => {
-			seen.push(attemptContext);
-			return replyWithText();
-		});
-		await guarded.result();
-		return seen;
-	};
+				content: [{ type: "text", text: words }],
+			});
+		},
+	);
 
-	test("carries the text written before the flood into the follow-up request", async () => {
-		const flood = Array.from({ length: 40 }, () => ["wait", "{}"] as const);
-		const seen = await runWithText(flood, "Found the bug in foo.ts; waiting on the build.");
-		expect(seen).toHaveLength(2);
-		expect(seen[1].messages.at(-2)).toMatchObject({
+	test("keeps reasoning written before the flood in the follow-up request and the reply", async () => {
+		const words = "The build is still running.";
+		const { content, requests } = await run(times(40, wait), "streamed", { type: "thinking", words });
+		expect(requests).toHaveLength(2);
+		expect(requests[1].messages.at(-2)).toMatchObject({
 			role: "assistant",
-			content: [{ type: "text", text: "Found the bug in foo.ts; waiting on the build." }],
+			content: [{ type: "text", text: words }],
 		});
-	});
-
-	test("does not cut a flood after a call Cursor already executed", async () => {
-		const calls: readonly Call[] = [
-			["read", '{"path":"src/a.ts"}'],
-			...Array.from({ length: 40 }, () => ["wait", "{}"] as const),
-		];
-		const seen = await runWithText(calls, "Found the bug in foo.ts; waiting on the build.", true);
-		expect(seen).toHaveLength(1);
+		expect(content[0]).toMatchObject({ type: "thinking", thinking: words });
 	});
 });
 
