@@ -2,7 +2,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, normalizePathForComparison } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
@@ -25,6 +25,8 @@ export interface ListWorktreesOptions {
 }
 
 export interface ClearWorktreesOptions {
+	/** Remove only the orphaned entry at this path; throws when it names no managed entry or a live one. */
+	path?: string;
 	/** Remove all managed entries, including live Git and ovnfs worktrees. */
 	all: boolean;
 	/** Print what would be removed without touching the filesystem. */
@@ -131,7 +133,12 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
 	const entries = await managedWorktrees();
-	const targets = options.all ? entries : entries.filter(entry => entry.orphanReason !== undefined);
+	const targets =
+		options.path !== undefined
+			? [orphanedEntryAt(entries, options.path)]
+			: options.all
+				? entries
+				: entries.filter(entry => entry.orphanReason !== undefined);
 
 	if (targets.length === 0) {
 		if (options.json) {
@@ -182,6 +189,22 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 	}
 	console.log(chalk.dim(`\n${succeeded} removed${failed > 0 ? ` · ${chalk.red(`${failed} failed`)}` : ""}`));
 	return { removed: succeeded, failed };
+}
+
+function orphanedEntryAt(entries: ManagedWorktree[], target: string): ManagedWorktree {
+	const resolved = path.resolve(target);
+	const wanted = normalizePathForComparison(target);
+	// The spelled path wins: an entry that is a symlink to another entry resolves to the same directory.
+	const entry =
+		entries.find(candidate => candidate.path === resolved) ??
+		entries.find(candidate => normalizePathForComparison(candidate.path) === wanted);
+	if (!entry) {
+		throw new Error(`No agent-managed worktree at ${target}. Nothing was removed; see \`omp worktree list\`.`);
+	}
+	if (entry.orphanReason === undefined) {
+		throw new Error(`${entry.path} is live, not orphaned. Nothing was removed.`);
+	}
+	return entry;
 }
 
 function formatEntryDetail(entry: ManagedWorktree): string {
