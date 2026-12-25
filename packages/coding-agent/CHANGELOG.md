@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The Nix packages now ship libsecret, so omp reaches the desktop keyring on NixOS. Before, credentials stayed unencrypted, or a sealed login could not be read and omp asked to log in again.
+- The Nix packages now ship libsecret, so omp reaches the desktop keyring on NixOS. Before, credentials stayed unencrypted, or a sealed login could not be read and omp asked to log in again ([#24386](https://github.com/can1357/oh-my-pi/pull/24386) by [@tdortman](https://github.com/tdortman)).
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
