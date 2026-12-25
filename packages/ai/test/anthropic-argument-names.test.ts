@@ -12,6 +12,7 @@ import {
 	sayHiContext,
 	textEvents,
 	toolUseBlock,
+	wholeBlock,
 } from "./helpers/tai10-anthropic";
 
 type WireSchema = { properties: Record<string, Record<string, unknown>>; required?: string[] };
@@ -92,6 +93,50 @@ describe("Anthropic tool argument names", () => {
 		expect(schema.properties._filter).toEqual({ type: "string", description: "A value" });
 		expect(schema.properties[wireNames[7]].description).toContain("名称");
 		expect(parameters).toEqual(before);
+	});
+
+	it("shows only the tool's own names while a call streams, and restores a call sent whole", async () => {
+		const tools = [mcpTool("query", { type: "object", properties: { $filter: { type: "string" }, top: {} } })];
+		const input = (call: CreateCall) => {
+			const [filter, top] = Object.keys(wireTools(call)[0].input_schema.properties);
+			return { [filter]: "a eq 1 ".repeat(200), [top]: 5 };
+		};
+		const start = { type: "tool_use", id: "toolu_1", name: "query" };
+		const fragmented = fakeClient((_attempt, call) => [
+			messageStart(),
+			{ type: "content_block_start", index: 0, content_block: { ...start, input: {} } },
+			...(JSON.stringify(input(call)).match(/.{1,50}/g) ?? []).map(partial_json => ({
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "input_json_delta", partial_json },
+			})),
+			{ type: "content_block_stop", index: 0 },
+			...messageEnd("tool_use"),
+		]);
+		const stream = streamAnthropic(anthropicSonnet, { ...sayHiContext, tools }, { client: fragmented.client });
+		const shown = new Set<string>();
+		for await (const event of stream) {
+			if (event.type !== "toolcall_delta") continue;
+			const [block] = event.partial.content;
+			if (block?.type === "toolCall") for (const name in block.arguments) shown.add(name);
+		}
+		// Previews are throttled, so a late argument may never show; a stand-in name never may.
+		expect(shown).toContain("$filter");
+		expect(shown).not.toContain("_filter");
+
+		const whole = fakeClient((_attempt, call) => [
+			messageStart(),
+			...wholeBlock(0, { ...start, input: input(call) }),
+			...messageEnd("tool_use"),
+		]);
+		const result = await streamAnthropic(
+			anthropicSonnet,
+			{ ...sayHiContext, tools },
+			{ client: whole.client },
+		).result();
+		const expected = [{ arguments: { $filter: "a eq 1 ".repeat(200), top: 5 } }];
+		expect(contentOf(result)).toMatchObject(expected);
+		expect(contentOf(await stream.result())).toMatchObject(expected);
 	});
 
 	it("leaves nested names and nested argument data alone", async () => {
