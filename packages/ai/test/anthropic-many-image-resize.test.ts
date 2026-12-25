@@ -7,8 +7,8 @@ const RED_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8A
 const MB = 1024 * 1024;
 
 const makeModel = (compat?: { maxImageDimension?: number }) =>
-	testModel("anthropic-messages", "anthropic", "claude-sonnet-4-5", {
-		baseUrl: "https://api.anthropic.com",
+	testModel("anthropic-messages", "minimax", "MiniMax-M3", {
+		baseUrl: "https://api.minimax.io/anthropic",
 		reasoning: false,
 		input: ["text", "image"],
 		compat,
@@ -99,6 +99,22 @@ describe("Anthropic many-image payload resizing", () => {
 		const [dropped] = await sentImages([large, ...smalls.slice(1)], makeModel(), options);
 		expect(base64(dropped)).toBe(base64(crossed));
 		expect(latches).toEqual(["image-cap"]);
+	});
+
+	it("sends Claude's earlier images unchanged when the 21st arrives", async () => {
+		const smalls = Array.from({ length: 20 }, () => png(RED_1X1));
+		const images = [png(await redPng(2400, 1200)), png(await redPng(3600, 40)), ...smalls];
+		const claude = testModel("anthropic-messages", "anthropic", "claude-opus-5-6", {
+			baseUrl: "https://api.anthropic.com",
+			input: ["text", "image"],
+		});
+		const options = { providerSessionState: new Map<string, ProviderSessionState>() };
+		const twenty = await sentImages(images.slice(0, 20), claude, options);
+		const twentyOne = await sentImages(images.slice(0, 21), claude, options);
+		expect(twentyOne.slice(0, 20)).toEqual(twenty);
+		expect((await dims(base64(twentyOne[0]))).width).toBe(2400);
+		// Claude rejects an edge over 3,000 px in a request of more than 20 images.
+		expect((await dims(base64(twentyOne[1]))).width).toBe(3000);
 	});
 
 	// Reproduces the 400 "At least one of the image dimensions exceed max allowed size: 8000 pixels"
