@@ -8,6 +8,8 @@ import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplet
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { setTerminalSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
@@ -75,6 +77,23 @@ describe("InteractiveMode prompt-template autocomplete (#2462)", () => {
 		// `/exit` is builtin and `/models` an alias of `/model`: one row each.
 		expect((await values(slot.current, "/exit")).filter(name => name === "exit")).toHaveLength(1);
 		expect((await values(slot.current, "/models")).filter(name => name === "models")).toHaveLength(1);
+	});
+
+	it("keeps bundled seppuku selectable without its glyph in ASCII mode", async () => {
+		const { mode, dir, slot } = await setup();
+		try {
+			await setTerminalSymbolPreset("ascii");
+			expect(currentTheme().symbols.preset).toBe("ascii");
+			await mode.refreshSlashCommandState(dir);
+
+			const query = "/sepp";
+			const item = (await items(slot.current, query)).find(candidate => candidate.value === "seppuku");
+			expect(item?.icon).toBeUndefined();
+			expect(item?.iconName).toBeUndefined();
+			expect(slot.current!.applyCompletion([query], 0, query.length, item!, query).lines).toEqual(["/seppuku "]);
+		} finally {
+			await setTerminalSymbolPreset(undefined);
+		}
 	});
 
 	it("shows session-backed builtin status descriptions", async () => {
