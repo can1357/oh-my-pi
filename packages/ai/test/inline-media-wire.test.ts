@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { convertInteractionSteps } from "@oh-my-pi/pi-ai/providers/google-interactions";
 import { convertMessages as convertGoogle } from "@oh-my-pi/pi-ai/providers/google-shared";
 import { convertMessages as convertCompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { NON_AUDIO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, Context, Model, UserContentBlock } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
@@ -77,6 +78,24 @@ describe("inline audio and video on the wire", () => {
 			{ type: "text", text: "Attached media from tool result:" },
 			...clips,
 		] as never);
+	});
+
+	it("OpenRouter's Responses API gets input_video and input_audio, those of tool results after the whole batch", () => {
+		const target = model("openrouter", ["text", "image", "audio", "video"]);
+		const input = buildResponsesInput({
+			model: target,
+			context: context(target, [AUDIO, VIDEO]),
+			strictResponsesPairing: true,
+			supportsImageDetailOriginal: false,
+		});
+		const audio = { type: "input_audio", audio_url: "data:audio/mpeg;base64,QVVESU8=" };
+		const video = { type: "input_video", video_url: "data:video/mp4;base64,VklERU8=" };
+		expect(input[0]).toMatchObject({ role: "user", content: [{ type: "input_text", text: "look" }, audio, video] });
+		expect(input.slice(-3)).toMatchObject([
+			{ type: "function_call_output" },
+			{ type: "function_call_output" },
+			{ role: "user", content: [{ type: "input_text" }, audio, { type: "input_text" }, video] },
+		]);
 	});
 
 	it("a model without audio or video gets the contact sheet and a note, never the bytes", () => {

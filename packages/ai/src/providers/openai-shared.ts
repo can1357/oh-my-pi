@@ -142,6 +142,7 @@ import type {
 	ResponseInput,
 	ResponseInputAudioFormat,
 	ResponseInputAudioURL,
+	ResponseInputVideo,
 	ResponseInputContent,
 	ResponseInputImage,
 	ResponseInputItem,
@@ -165,6 +166,7 @@ import { isMalformedToolCallName, isValidToolCallId, transformMessages } from ".
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import {
 	joinTextWithImagePlaceholder,
+	type InlineVideo,
 	NON_AUDIO_PLACEHOLDER,
 	NON_VIDEO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
@@ -2150,6 +2152,15 @@ export function convertResponsesInputVideoReference(item: VideoReferenceContent)
 	};
 }
 
+/** Encode a video whose bytes were loaded for this request as an OpenRouter Responses `input_video`. */
+function convertResponsesInputVideo(item: InlineVideo): ResponseInputVideo {
+	return { type: "input_video", video_url: `data:${item.mimeType};base64,${item.data}` };
+}
+
+function isInlineVideo(item: VideoReferenceContent): item is InlineVideo {
+	return Boolean(item.data);
+}
+
 export function convertResponsesInputContent(
 	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
@@ -2197,6 +2208,8 @@ export function convertResponsesInputContent(
 		} else if (item.type === "video") {
 			if (supportsVideoRead) {
 				mediaBlocks.push(convertResponsesInputVideoReference(item));
+			} else if (isInlineVideo(item)) {
+				mediaBlocks.push(convertResponsesInputVideo(item));
 			} else if (item.preview) {
 				if (supportsImages) imageBlocks.push(item.preview);
 				else omittedImages = true;
@@ -3334,6 +3347,12 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 					type: "text",
 					text: `(video attached in following user message; inspect via video_read with video_id="${block.videoId}")`,
 				});
+			} else if (isInlineVideo(block) && hoistedUserMedia) {
+				hoistedUserMedia.push(
+					{ type: "input_text", text: `Attached video from ${toolResult.toolName || "tool"}:` },
+					convertResponsesInputVideo(block),
+				);
+				effectiveBlocks.push({ type: "text", text: "(video attached in following user message)" });
 			} else if (block.preview) {
 				effectiveBlocks.push(block.preview);
 			} else {

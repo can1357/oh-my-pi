@@ -1051,13 +1051,20 @@ export interface VideoReadTool {
 	execution: "client" | "server";
 }
 
+/** Inline video, an OpenRouter extension of the Responses API. */
+export interface ResponseInputVideo {
+	type: "input_video";
+	video_url: string;
+}
+
 export type ResponseInputContent =
 	| ResponseInputText
 	| ResponseInputImage
 	| ResponseInputFile
 	| ResponseInputAudioURL
 	| ResponseInputAudioFile
-	| ResponseInputVideoReference;
+	| ResponseInputVideoReference
+	| ResponseInputVideo;
 
 export interface ResponseInputFile {
 	type: "input_file";
