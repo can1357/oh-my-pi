@@ -1156,6 +1156,8 @@ A different model or thinking level receives redacted excerpts from up to three 
 
 If the model is unavailable, omp tries configured fallbacks within the same timeout, then skips the suggestion. Each fallback provider also receives the excerpt. Use an explicitly assigned role and check its `retry.fallbackChains` before enabling this. Omp never switches the conversation model or silently retries on it.
 
+A local model may need several seconds to load before its first suggestion. If suggestions from a slow model don't appear, raise `composer.predictionTimeoutMs`.
+
 ### Providers and services
 
 Model/backend ordering for image generation, web search, speech, dictation, and judgments is configured through the corresponding `modelRoles` and `retry.fallbackChains` entries in [Models](#models). This section contains transport and service behavior that remains independent of model selection.
