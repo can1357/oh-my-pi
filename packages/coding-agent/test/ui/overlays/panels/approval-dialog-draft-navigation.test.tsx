@@ -45,6 +45,7 @@ describe("approval navigation with a draft", () => {
 			now: () => now,
 			draft: {
 				hasDraft,
+				hasMessage: hasDraft,
 				handleInput: key => void forwarded.push(key),
 				queue: () => {},
 				resting: () => undefined,
@@ -75,6 +76,7 @@ describe("approval navigation with a draft", () => {
 			now: () => now,
 			draft: {
 				hasDraft,
+				hasMessage: hasDraft,
 				handleInput: key => void forwarded.push(key),
 				queue: () => {},
 				resting: () => undefined,
@@ -106,6 +108,7 @@ describe("approval navigation with a draft", () => {
 			draft: {
 				// Like the composer: the draft flag derives from text that changes on every keystroke.
 				hasDraft: () => text().length > 0,
+				hasMessage: () => text().length > 0,
 				handleInput: key => text.set(`${text.peek()}${key.id}`),
 				queue: () => {},
 				resting: () => undefined,
@@ -135,6 +138,7 @@ describe("approval navigation with a draft", () => {
 			now: () => now,
 			draft: {
 				hasDraft,
+				hasMessage: hasDraft,
 				handleInput: key => void forwarded.push(key),
 				queue: () => {},
 				resting: () => undefined,
@@ -163,6 +167,7 @@ describe("approval navigation with a draft", () => {
 			now: () => now,
 			draft: {
 				hasDraft,
+				hasMessage: hasDraft,
 				handleInput: key => void forwarded.push(key),
 				queue: () => {},
 				resting: () => undefined,
@@ -192,6 +197,7 @@ describe("approval navigation with a draft", () => {
 			now: () => now,
 			draft: {
 				hasDraft,
+				hasMessage: hasDraft,
 				handleInput: () => {},
 				queue: () => {},
 				resting: () => undefined,

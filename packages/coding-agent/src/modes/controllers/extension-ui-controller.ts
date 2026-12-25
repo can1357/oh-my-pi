@@ -711,8 +711,9 @@ export class ExtensionUiController {
 										...(sessionLabel ? { session: { label: sessionLabel } } : {}),
 										...(grants.length > 0 ? { grants } : {}),
 										draft: {
+											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
 											// Every attachment has a chip in the text; an image slot without one is a removed image kept for undo.
-											hasDraft: () => composer.text().trim() !== "",
+											hasMessage: () => composer.text().trim() !== "",
 											queue: key => void this.ctx.handleFollowUp(key),
 											resting: composer.queueKeyRest.key,
 											endRest: () => composer.queueKeyRest.end(),

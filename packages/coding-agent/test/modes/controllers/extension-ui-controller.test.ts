@@ -1201,6 +1201,21 @@ describe("ExtensionUiController tool approval", () => {
 			expect(queued).not.toHaveBeenCalled();
 		});
 
+		it("does not approve on Enter or deny on Ctrl+C with only whitespace in the composer", async () => {
+			const { h, pending, queued } = queueing(composer => composer.setText("  "));
+			h.press("enter");
+			await flushMicrotasks();
+			expect(h.approvalSlot()).toBe(true);
+			h.composer.setText("  ");
+			h.press("ctrl+c");
+			await flushMicrotasks();
+			expect(h.approvalSlot()).toBe(true);
+			expect(h.composer.text()).toBe("");
+			expect(queued).not.toHaveBeenCalled();
+			h.press("escape");
+			expect(await pending).toBe("deny");
+		});
+
 		it("approves with an empty composer once armed, also after an attached image was removed", async () => {
 			const h = makeHarness();
 			const first = h.controller.showCollabAwareApproval(prompt);

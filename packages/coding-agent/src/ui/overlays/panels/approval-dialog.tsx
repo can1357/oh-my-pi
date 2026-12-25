@@ -73,7 +73,10 @@ export interface ApprovalDialogOptions {
 	readonly session?: { readonly label: string };
 	/** The composer draft typing goes to (deny and steer). */
 	readonly draft?: {
+		/** Anything in the composer, spaces included: Enter, the arrows and `app.clear` act on it. */
 		readonly hasDraft: Accessor<boolean>;
+		/** The draft holds a message to queue, not only spaces or line breaks. */
+		readonly hasMessage: Accessor<boolean>;
 		/** Queue the draft as a follow-up, as the composer does for `key`; the call stays pending. */
 		queue(key: string): void;
 		/** The key that just queued a message, here or before the prompt opened: it does not approve yet. */
@@ -288,6 +291,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			term={() => ({
 				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
 				drafting: drafting(),
+				queueable: options.draft?.hasMessage() ?? false,
 				resting: resting(),
 				draftHost: options.draft !== undefined,
 				strict,
@@ -300,7 +304,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				resetCountdown();
 				if (matchesAnyKey(key, appApproveKeys())) {
 					const queues = !matchesAnyKey(key, approveKeysFor(true).approve);
-					if (queues && options.draft?.hasDraft()) options.draft.queue(key.id);
+					if (queues && options.draft?.hasMessage()) options.draft.queue(key.id);
 					else if (key.id !== untrack(resting) && armed()) props.onApprove({ kind: "once" });
 					return true;
 				}
@@ -578,7 +582,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 
 	/** Approve, with the key that approves now: none while every approve key queues the draft or rests. */
 	function approveButton(tone: ActionButtonProps["tone"]): JSXNode {
-		const key = approveKeysFor(drafting(), resting()).approve[0];
+		const key = approveKeysFor(options.draft?.hasMessage() ?? false, resting()).approve[0];
 		return (
 			<ActionButton
 				id="approve"

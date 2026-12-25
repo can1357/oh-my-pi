@@ -19,6 +19,8 @@ const DETAIL_ROWS = 8;
 interface ApprovalTerm {
 	readonly title: string;
 	readonly drafting: boolean;
+	/** The draft holds a message the queue keys send, not only whitespace. */
+	readonly queueable: boolean;
 	/** The approve key that just queued a draft and does not approve yet. */
 	readonly resting?: string;
 	readonly draftHost: boolean;
@@ -73,7 +75,7 @@ defineRolePainter("col", "omp.approval", (node, cx): Block => {
 			);
 		else content.push(`  ${label}`);
 	}
-	const keys = approveKeysFor(term.drafting === true, term.resting);
+	const keys = approveKeysFor(term.queueable === true, term.resting);
 	const answers = [
 		...(keys.queue.length > 0 ? [`${keyLabels(theme, keys.queue)} queue`] : []),
 		...(keys.approve.length > 0 ? [`${keyLabels(theme, keys.approve)} approve`] : []),

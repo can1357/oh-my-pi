@@ -63,6 +63,7 @@ describe("strict approval keys", () => {
 			now: () => now,
 			draft: {
 				hasDraft,
+				hasMessage: hasDraft,
 				handleInput: key => void forwarded.push(key),
 				queue: () => {},
 				resting: () => undefined,
