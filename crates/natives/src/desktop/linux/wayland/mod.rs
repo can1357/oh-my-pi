@@ -17,7 +17,7 @@ use crate::desktop::{
 	backend::{AxBackend, Backend, DeliveryMode, ElementDelivery, ElementInput, PointerEvent},
 	control::{self, OperationToken},
 	error::{CoreResult, DesktopError},
-	frame::FrameGeometry,
+	frame::{CapturedDisplay, DesktopImage, FrameGeometry, compose_displays},
 	keys::KeyName,
 	linux::ax::{self, AtSpiAx, AtSpiWindow, TextRoute, resolve_focus},
 	types::{
@@ -25,7 +25,26 @@ use crate::desktop::{
 	},
 };
 
+/// The display id of a share's first, and usually only, monitor.
 const PORTAL_MONITOR: &str = "wayland-portal-0";
+
+fn portal_monitor_id(index: usize) -> String {
+	format!("wayland-portal-{index}")
+}
+
+/// The displays of a share's monitors, in order. The portal does not say which
+/// monitor is primary, so only a lone one counts as such.
+fn portal_displays(geometries: &[PortalGeometry]) -> Vec<DesktopDisplay> {
+	geometries
+		.iter()
+		.enumerate()
+		.map(|(index, geometry)| DesktopDisplay {
+			id: portal_monitor_id(index),
+			is_primary: geometries.len() == 1,
+			..geometry.display()
+		})
+		.collect()
+}
 
 /// Logical monitor geometry from the portal `ScreenCast` stream, paired with
 /// the physical `PipeWire` buffer size.
@@ -276,6 +295,42 @@ impl WaylandBackend {
 		self.unanswered = listed.unanswered;
 		Ok(listed.windows)
 	}
+
+	/// The listed windows, with at most one of them focused.
+	fn resolved_windows(&mut self) -> CoreResult<Vec<AtSpiWindow>> {
+		let mut windows = self.atspi_windows()?;
+		if let Some(ax) = self.ax.as_ref() {
+			resolve_focus(&mut windows, self.compositor_pid, !self.unanswered.is_empty(), |window| {
+				ax.holds_focus(window)
+			});
+		}
+		Ok(windows)
+	}
+
+	/// The focused window, when both it and its position are known. A desktop
+	/// capture works without a window list, so one that cannot be read only
+	/// leaves the choice of monitor to the default.
+	fn focused_window(&mut self) -> CoreResult<Option<DesktopWindow>> {
+		let listed = self.resolved_windows();
+		control::check()?;
+		Ok(listed
+			.unwrap_or_default()
+			.into_iter()
+			.find(|entry| entry.window.focused && entry.position_known)
+			.map(|entry| entry.window))
+	}
+
+	fn window_to_capture(&mut self, target: &Target, id: &str) -> CoreResult<AtSpiWindow> {
+		self
+			.atspi_windows()?
+			.into_iter()
+			.find(|entry| entry.window.id == id)
+			.ok_or_else(|| {
+				self.missing_window(target).unwrap_or_else(|| {
+					DesktopError::window_not_found(format!("Wayland window {id} not found"))
+				})
+			})
+	}
 }
 
 impl Backend for WaylandBackend {
@@ -411,25 +466,23 @@ impl Backend for WaylandBackend {
 		control::check()?;
 		// ScreenCast exposes geometry only when opening a stream. Enumeration can
 		// use the last snapshot, but coordinate delivery needs fresh bounds.
-		let geometry = self.shares.geometry(self.pipewire);
+		let geometries = self.shares.geometry(self.pipewire);
 		control::check()?;
-		let geometry = geometry.map_err(|error| {
+		let geometries = geometries.map_err(|error| {
 			DesktopError::invalid_coordinate_frame(format!(
 				"could not refresh Wayland display geometry: {error}"
 			))
 		})?;
-		self.displays = vec![geometry.display()];
+		self.displays = portal_displays(&geometries);
 		frame.validate_layout(&self.displays)
 	}
 
 	fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>> {
-		let mut windows = self.atspi_windows()?;
-		if let Some(ax) = self.ax.as_ref() {
-			resolve_focus(&mut windows, self.compositor_pid, !self.unanswered.is_empty(), |window| {
-				ax.holds_focus(window)
-			});
-		}
-		Ok(windows.into_iter().map(|entry| entry.window).collect())
+		Ok(self
+			.resolved_windows()?
+			.into_iter()
+			.map(|entry| entry.window)
+			.collect())
 	}
 
 	fn missing_window(&self, target: &Target) -> Option<DesktopError> {
@@ -481,36 +534,56 @@ impl Backend for WaylandBackend {
 		{
 			self.shares.geometry(self.pipewire)?;
 		}
-		let (image, geometry, received) = self.shares.capture(self.pipewire)?;
-		self.displays = vec![geometry.display()];
-		let explicit = target.display_selector();
-		let selected = selector
-			.or(explicit.as_ref())
-			.unwrap_or(&self.display)
-			.select(self.displays.clone(), None)?;
-		match target {
+		let share = self.shares.open(self.pipewire)?;
+		let layout = portal_displays(&share.geometries());
+		let (selected, window) = match target {
 			Target::Desktop | Target::Display(_) => {
-				let mut frame = FrameGeometry::for_displays(&selected);
-				frame.source_local_only = true;
-				frame.source_generation = self.shares.generation();
-				frame.source_acquired = received.map(crate::desktop::observation::Acquisition::at);
-				Ok((image, frame))
+				let explicit = target.display_selector();
+				let selector = selector
+					.or(explicit.as_ref())
+					.unwrap_or(&self.display)
+					.clone();
+				let focused = if layout.len() > 1 && matches!(selector, DisplaySelector::Active) {
+					self.focused_window()?
+				} else {
+					None
+				};
+				(selector.select(layout, focused.as_ref())?, None)
 			},
 			Target::Window(id) => {
-				let entry = self
-					.atspi_windows()?
-					.into_iter()
-					.find(|entry| &entry.window.id == id)
-					.ok_or_else(|| {
-						self.missing_window(target).unwrap_or_else(|| {
-							DesktopError::window_not_found(format!("Wayland window {id} not found"))
-						})
-					})?;
-				let ((x, y, width, height), frame) = geometry.window_crop(&entry)?;
-				let cropped = image::imageops::crop_imm(&image, x, y, width, height).to_image();
-				Ok((cropped, frame))
+				let entry = self.window_to_capture(target, id)?;
+				(DisplaySelector::Active.select(layout, Some(&entry.window))?, Some(entry))
 			},
+		};
+		let monitors = share.read(|index| {
+			let id = portal_monitor_id(index);
+			selected.iter().any(|display| display.id == id)
+		})?;
+		let geometries: Vec<_> = monitors.iter().map(|monitor| monitor.geometry).collect();
+		self.displays = portal_displays(&geometries);
+		if let Some(entry) = window {
+			let (geometry, image) = monitors
+				.into_iter()
+				.find_map(|monitor| Some((monitor.geometry, monitor.image?)))
+				.ok_or_else(|| DesktopError::internal("the window's monitor was not read"))?;
+			let ((x, y, width, height), frame) = geometry.window_crop(&entry)?;
+			let cropped = image::imageops::crop_imm(&image, x, y, width, height).to_image();
+			return Ok((cropped, frame));
 		}
+		let received = monitors.iter().filter_map(|monitor| monitor.received).min();
+		let captured = self
+			.displays
+			.iter()
+			.zip(monitors)
+			.filter_map(|(display, monitor)| {
+				Some(CapturedDisplay { display: display.clone(), image: monitor.image? })
+			})
+			.collect();
+		let DesktopImage { image, mut frame } = compose_displays(captured)?;
+		frame.source_local_only = true;
+		frame.source_generation = self.shares.generation();
+		frame.source_acquired = received.map(crate::desktop::observation::Acquisition::at);
+		Ok((image, frame))
 	}
 
 	fn pointer(
@@ -1035,6 +1108,48 @@ mod tests {
 		// Degenerate (zero) portal dimensions take the same fallback.
 		let degenerate = PortalGeometry::new(Some((0, 0)), Some((0, 0)), 1920, 1080);
 		assert_eq!(degenerate.display().width, 1920);
+	}
+
+	/// A 4K monitor at 1.3x beside a lower 1440p one at 1x: each monitor's
+	/// pixels sit apart in the composite, and a click on them lands on that
+	/// monitor.
+	#[test]
+	fn a_click_on_a_composite_lands_on_the_monitor_it_shows() {
+		let displays = portal_displays(&[
+			PortalGeometry::new(Some((0, 0)), Some((2954, 1662)), 3840, 2160),
+			PortalGeometry::new(Some((2954, 222)), Some((2560, 1440)), 2560, 1440),
+		]);
+		assert_eq!(displays[0].id, "wayland-portal-0");
+		assert_eq!(displays[1].id, "wayland-portal-1");
+		let colors = [image::Rgba([200, 0, 0, 255]), image::Rgba([0, 0, 200, 255])];
+		let captured = displays
+			.into_iter()
+			.zip(colors)
+			.map(|(display, color)| CapturedDisplay {
+				image: RgbaImage::from_pixel(display.pixel_width, display.pixel_height, color),
+				display,
+			})
+			.collect();
+		let DesktopImage { image, frame } =
+			compose_displays(captured).expect("both monitors fit one image");
+		for ([px, py], color, [expected_x, expected_y]) in [
+			([1920u32, 1080u32], colors[0], [1477.0, 831.0]),
+			([3830, 1080], colors[0], [2946.3, 831.0]),
+			([3850, 1225], colors[1], [2961.7, 942.4]),
+			([5504, 1225], colors[1], [4234.1, 942.4]),
+		] {
+			assert_eq!(*image.get_pixel(px, py), color, "pixel {px},{py}");
+			let (x, y) = frame
+				.map_point(f64::from(px), f64::from(py), None)
+				.expect("the pixel shows a monitor");
+			assert!(
+				(x - expected_x).abs() < 1.0 && (y - expected_y).abs() < 1.0,
+				"{px},{py} mapped to {x},{y}, not {expected_x},{expected_y}"
+			);
+		}
+		frame
+			.map_point(3850.0, 100.0, None)
+			.expect_err("a pixel above the lower monitor shows no monitor");
 	}
 
 	#[test]

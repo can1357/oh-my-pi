@@ -11,8 +11,8 @@ use ashpd::desktop::{Session, screencast::Screencast};
 use image::RgbaImage;
 
 use super::{
-	CapturedFrame, Connection, FRAME_TIMEOUT, ScreenCast, StreamListener, loaded, open_screencast,
-	rgba_from_plane,
+	CapturedFrame, Connection, FRAME_TIMEOUT, Monitor, OpenShare, ScreenCast, ScreenShare,
+	StreamListener, loaded, open_screencast, rgba_from_plane,
 };
 use crate::desktop::{
 	control,
@@ -42,6 +42,34 @@ pub(in crate::desktop::linux::wayland) enum Shares {
 	Kept(KeptShare),
 }
 
+/// The monitors one capture can read.
+pub(in crate::desktop::linux::wayland) enum Opened {
+	Fresh(OpenShare),
+	/// A kept share's one monitor, already read.
+	Kept(Monitor),
+}
+
+impl Opened {
+	/// Where each monitor is, in the order `read` returns them.
+	pub(in crate::desktop::linux::wayland) fn geometries(&self) -> Vec<PortalGeometry> {
+		match self {
+			Self::Fresh(share) => share.geometries(),
+			Self::Kept(monitor) => vec![monitor.geometry],
+		}
+	}
+
+	/// Every monitor, with pixels for at least those `wanted` by index.
+	pub(in crate::desktop::linux::wayland) fn read(
+		self,
+		wanted: impl Fn(usize) -> bool,
+	) -> CoreResult<Vec<Monitor>> {
+		match self {
+			Self::Fresh(share) => share.read(wanted),
+			Self::Kept(monitor) => Ok(vec![monitor]),
+		}
+	}
+}
+
 impl Shares {
 	/// Keeps the share open on the compositors whose portal backend
 	/// (xdg-desktop-portal-hyprland, -wlr) sends a stream frames only on
@@ -67,13 +95,16 @@ impl Shares {
 		}
 	}
 
-	pub(in crate::desktop::linux::wayland) fn capture(
+	pub(in crate::desktop::linux::wayland) fn open(
 		&mut self,
 		pw: pipewire::Loaded,
-	) -> CoreResult<(RgbaImage, PortalGeometry, Option<Instant>)> {
+	) -> CoreResult<Opened> {
 		match self {
-			Self::PerCapture => super::capture(pw),
-			Self::Kept(share) => share.capture(pw),
+			Self::PerCapture => OpenShare::open(pw).map(Opened::Fresh),
+			Self::Kept(share) => {
+				let (image, geometry, received) = share.capture(pw)?;
+				Ok(Opened::Kept(Monitor { geometry, image: Some(image), received }))
+			},
 		}
 	}
 
@@ -122,13 +153,18 @@ impl Shares {
 		Ok((frame.image, geometry, frame.received))
 	}
 
+	/// Every shared monitor's geometry as it is now.
 	pub(in crate::desktop::linux::wayland) fn geometry(
 		&mut self,
 		pw: pipewire::Loaded,
-	) -> CoreResult<PortalGeometry> {
+	) -> CoreResult<Vec<PortalGeometry>> {
 		match self {
-			Self::PerCapture => super::geometry(pw),
-			Self::Kept(share) => share.geometry(pw),
+			Self::PerCapture => Ok(OpenShare::open(pw)?
+				.read(|_| false)?
+				.into_iter()
+				.map(|monitor| monitor.geometry)
+				.collect()),
+			Self::Kept(share) => Ok(vec![share.geometry(pw)?]),
 		}
 	}
 }
@@ -455,12 +491,17 @@ impl Live {
 	/// it returns.
 	fn open(pw: &'static PipeWire) -> CoreResult<Self> {
 		let runtime = portal::portal_runtime()?;
-		let ScreenCast { node, fd, position, size, session, pin } =
-			runtime.block_on(open_screencast(true))?;
+		let ScreenShare { monitors, session, pin } = runtime.block_on(open_screencast(true))?;
 		let close = move |session: &Session<Screencast>| {
 			let _ = runtime.block_on(async {
 				tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await
 			});
+		};
+		// The portals of the compositors that keep a share open
+		// (xdg-desktop-portal-hyprland, -wlr) share one source per session.
+		let Some(ScreenCast { node, fd, position, size }) = monitors.into_iter().next() else {
+			close(&session);
+			return Err(DesktopError::capture_failed("ScreenCast returned no monitor stream"));
 		};
 		let (requests, inbox) = flume::unbounded::<FrameRequest>();
 		let spawned = thread::Builder::new()

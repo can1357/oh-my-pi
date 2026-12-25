@@ -9,7 +9,7 @@ use std::{
 	sync::LazyLock,
 };
 
-use image::{Rgba, RgbaImage, imageops::FilterType};
+use image::RgbaImage;
 use objc2_core_foundation::{
 	CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType, CGPoint,
 	CGRect, CGSize,
@@ -27,7 +27,7 @@ use screen_capture_kit::{CaptureRequest, CaptureTarget};
 use super::{
 	super::{
 		error::{CoreResult, DesktopError},
-		frame::{FrameGeometry, MAX_COMPOSITE_PIXELS, compose},
+		frame::{CapturedDisplay, DesktopImage, FrameGeometry, compose_displays, scaled_edge},
 		types::{DesktopDisplay, DesktopWindow, DisplaySelector, Target},
 	},
 	ax, permission, skylight, window_order,
@@ -267,7 +267,6 @@ impl MacCapture {
 			.collect::<CoreResult<Vec<_>>>()?;
 		let captures = screen_capture_kit::capture(requests)?;
 		let mut regions = Vec::with_capacity(displays.len());
-		let mut render_scale = 1.0f64;
 		for (mut display, capture) in displays.into_iter().zip(captures) {
 			(display.x, display.y, display.width, display.height) = logical_bounds(capture.bounds)?;
 			let image = capture.image;
@@ -275,79 +274,10 @@ impl MacCapture {
 			display.pixel_height = image.height();
 			display.scale = (f64::from(image.width()) / f64::from(display.width))
 				.max(f64::from(image.height()) / f64::from(display.height));
-			render_scale = render_scale.max(display.scale);
-			regions.push((display, image));
+			regions.push(CapturedDisplay { display, image });
 		}
-		if regions.len() == 1 {
-			let (display, image) = regions.pop().ok_or_else(|| {
-				DesktopError::capture_failed("native display capture returned no image")
-			})?;
-			let geometry = FrameGeometry::for_displays(std::slice::from_ref(&display));
-			return Ok((image, geometry));
-		}
-		let min_x = regions
-			.iter()
-			.map(|(display, _)| i64::from(display.x))
-			.min()
-			.unwrap_or(0);
-		let min_y = regions
-			.iter()
-			.map(|(display, _)| i64::from(display.y))
-			.min()
-			.unwrap_or(0);
-		let max_x = regions
-			.iter()
-			.map(|(display, _)| i64::from(display.x) + i64::from(display.width))
-			.max()
-			.unwrap_or(0);
-		let max_y = regions
-			.iter()
-			.map(|(display, _)| i64::from(display.y) + i64::from(display.height))
-			.max()
-			.unwrap_or(0);
-		let logical_width = u32::try_from(max_x - min_x)
-			.map_err(|_| DesktopError::capture_failed("desktop logical width overflow"))?;
-		let logical_height = u32::try_from(max_y - min_y)
-			.map_err(|_| DesktopError::capture_failed("desktop logical height overflow"))?;
-		let target_width = scaled_edge(logical_width, render_scale).max(1);
-		let target_height = scaled_edge(logical_height, render_scale).max(1);
-		if u64::from(target_width) * u64::from(target_height) > MAX_COMPOSITE_PIXELS {
-			return Err(DesktopError::capture_failed(format!(
-				"composite {target_width}x{target_height} exceeds the native safety limit",
-			)));
-		}
-		let mut metadata = Vec::with_capacity(regions.len());
-		let composite = compose(
-			target_width,
-			target_height,
-			Rgba([0, 0, 0, 255]),
-			regions.into_iter().map(|(mut display, image)| {
-				let offset_x = u32::try_from(i64::from(display.x) - min_x)
-					.map_err(|_| DesktopError::capture_failed("display x offset overflow"))?;
-				let offset_y = u32::try_from(i64::from(display.y) - min_y)
-					.map_err(|_| DesktopError::capture_failed("display y offset overflow"))?;
-				display.pixel_x = scaled_edge(offset_x, render_scale);
-				display.pixel_y = scaled_edge(offset_y, render_scale);
-				display.pixel_width = scaled_edge(display.width, render_scale).max(1);
-				display.pixel_height = scaled_edge(display.height, render_scale).max(1);
-				let rendered =
-					if image.width() == display.pixel_width && image.height() == display.pixel_height {
-						image
-					} else {
-						image::imageops::resize(
-							&image,
-							display.pixel_width,
-							display.pixel_height,
-							FilterType::Triangle,
-						)
-					};
-				let placement = (rendered, display.pixel_x, display.pixel_y);
-				metadata.push(display);
-				Ok(placement)
-			}),
-		)?;
-		let geometry = FrameGeometry::for_displays(&metadata);
-		Ok((composite, geometry))
+		let DesktopImage { image, frame } = compose_displays(regions)?;
+		Ok((image, frame))
 	}
 }
 
@@ -790,12 +720,6 @@ fn window_metadata(dictionary: &WindowDictionary) -> Option<(u32, DesktopWindow)
 		height,
 		focused: false,
 	}))
-}
-
-fn scaled_edge(value: u32, scale: f64) -> u32 {
-	(f64::from(value) * scale)
-		.round()
-		.clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
 /// The window holding input focus among the active application's listed
