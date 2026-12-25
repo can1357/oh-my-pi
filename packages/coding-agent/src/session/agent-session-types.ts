@@ -41,6 +41,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult, MCPManagerApi } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
+import type { SentImages } from "./sent-images";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
@@ -389,9 +390,11 @@ export interface AgentSessionConfig {
 	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	/** What the main loop's {@link transformProviderContext} did with images; its evictions are saved with each reply. */
+	sentImages?: SentImages;
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
-	 * conversation, so it gets its own transform state (the date/cwd reminder).
+	 * conversation, so it gets its own transform state (the date/cwd reminder, sent images).
 	 * Without it, advisors share {@link transformProviderContext}.
 	 */
 	createAdvisorTransformProviderContext?: () => (

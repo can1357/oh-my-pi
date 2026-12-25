@@ -23,7 +23,6 @@ import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
-	ImageEvictionMemory,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 
@@ -299,45 +298,20 @@ describe("provider context image budgets", () => {
 		const kept = seq(9, i => `image-${i + 4}`);
 
 		it("never brings an evicted image back when a request carries fewer images", () => {
-			const memory = new ImageEvictionMemory();
-			expect(
-				imageData(clampProviderContextImages(images(all), UMANS_MODEL, undefined, memory.for(UMANS_MODEL, 0))),
-			).toEqual(kept);
+			const evicted = new Set<string>();
+			expect(imageData(clampProviderContextImages(images(all), UMANS_MODEL, undefined, evicted))).toEqual(kept);
 			// Image 0's result was pruned: the stateless clamp drops two steps of the rest and restores image 3.
 			const pruned = images(all.slice(1));
 			expect(imageData(clampProviderContextImages(pruned, UMANS_MODEL))).toEqual(seq(10, i => `image-${i + 3}`));
-			const clamped = clampProviderContextImages(pruned, UMANS_MODEL, undefined, memory.for(UMANS_MODEL, 0));
+			const clamped = clampProviderContextImages(pruned, UMANS_MODEL, undefined, evicted);
 			expect(imageData(clamped)).toEqual(kept);
 			expect(textData(clamped)).toEqual(
 				seq(12, i => (i < 3 ? [`text-${i + 1}`, omitted()] : [`text-${i + 1}`])).flat(),
 			);
 		});
 
-		it("forgets evictions when the epoch moves", () => {
-			const memory = new ImageEvictionMemory();
-			clampProviderContextImages(images(all), UMANS_MODEL, undefined, memory.for(UMANS_MODEL, 0));
-			const pruned = images(all.slice(1));
-			expect(
-				imageData(clampProviderContextImages(pruned, UMANS_MODEL, undefined, memory.for(UMANS_MODEL, 1))),
-			).toEqual(seq(10, i => `image-${i + 3}`));
-		});
-
-		it("keeps each model's evictions apart", () => {
-			const memory = new ImageEvictionMemory();
-			const other = testModel("anthropic-messages", "umans", "umans-other", "https://api.code.umans.ai", 128_000);
-			clampProviderContextImages(images(all), UMANS_MODEL, undefined, memory.for(UMANS_MODEL, 0));
-			const pruned = images(all.slice(1));
-			expect(imageData(clampProviderContextImages(pruned, other, undefined, memory.for(other, 0)))).toEqual(
-				seq(10, i => `image-${i + 3}`),
-			);
-			expect(
-				imageData(clampProviderContextImages(pruned, UMANS_MODEL, undefined, memory.for(UMANS_MODEL, 0))),
-			).toEqual(kept);
-		});
-
 		it("keys images by content, so a message rebuilt between the clamps keeps its other images", () => {
-			const memory = new ImageEvictionMemory();
-			const evicted = memory.for(DEEPSEEK_MODEL, 0);
+			const evicted = new Set<string>();
 			// 601 images over DeepSeek's 600: exactly the oldest, image `a` of the first message, goes.
 			const context = ctx([
 				user([text("first"), image("a"), image("b")], 0),
@@ -392,25 +366,15 @@ describe("provider context image budgets", () => {
 		});
 
 		it("keeps a byte-evicted image evicted when the context shrinks", () => {
-			const memory = new ImageEvictionMemory();
+			const evicted = new Set<string>();
 			const fourteenMegabytes = "A".repeat(14_000_000);
 			const context = ctx(seq(3, i => user([text(`image-${i}`), image(fourteenMegabytes)], i)));
-			const clamped = clampProviderContextImageBytes(
-				context,
-				DEEPSEEK_MODEL,
-				undefined,
-				memory.for(DEEPSEEK_MODEL, 0),
-			);
+			const clamped = clampProviderContextImageBytes(context, DEEPSEEK_MODEL, undefined, evicted);
 			expect(textData(clamped)).toEqual(["image-0", omitted(), "image-1", "image-2"]);
 			// Without the newest image the rest fit, and the stateless clamp resends image 0.
 			const shrunk = ctx(context.messages.slice(0, 2));
 			expect(clampProviderContextImageBytes(shrunk, DEEPSEEK_MODEL)).toBe(shrunk);
-			const sticky = clampProviderContextImageBytes(
-				shrunk,
-				DEEPSEEK_MODEL,
-				undefined,
-				memory.for(DEEPSEEK_MODEL, 0),
-			);
+			const sticky = clampProviderContextImageBytes(shrunk, DEEPSEEK_MODEL, undefined, evicted);
 			expect(imageData(sticky)).toEqual([fourteenMegabytes]);
 			expect(textData(sticky)).toEqual(["image-0", omitted(), "image-1"]);
 		});
