@@ -234,12 +234,14 @@ function dial(): Promise<IpcConnection> {
  */
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
+	const runtimeDir = path.resolve(daemonDir());
 	const [application, ...args] = spawn.cmd;
 	spawnBreakaway({
 		application,
 		args,
-		env: filterChildShellEnv(Bun.env, getDotenvProjectDir()),
-		cwd: spawn.cwd ?? daemonDir(),
+		// The child must bind the endpoint the parent is dialing, regardless of its own cwd or config root.
+		env: { ...filterChildShellEnv(Bun.env, getDotenvProjectDir()), [DAEMON_DIR_ENV]: runtimeDir },
+		cwd: spawn.cwd ?? runtimeDir,
 	});
 }
 
