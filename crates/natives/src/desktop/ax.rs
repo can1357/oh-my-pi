@@ -864,9 +864,21 @@ fn walk_raw(
 	in_web: bool,
 	state: &mut WalkState,
 ) -> CoreResult<Option<WalkNode>> {
-	walk_raw_with(backend, handle, depth, in_web, state, &mut |backend, h, bounds, limit| {
-		backend.walk_node(h, bounds, limit)
-	})
+	let mut reads = backend
+		.walk_reads(&handle, state.bounds, state.max_nodes, state.max_depth)?
+		.into_iter()
+		.peekable();
+	walk_raw_with(
+		backend,
+		handle,
+		depth,
+		in_web,
+		state,
+		&mut |backend, h, bounds, limit| match reads.next_if(|(read, _)| read == h) {
+			Some((_, read)) => read,
+			None => backend.walk_node(h, bounds, limit),
+		},
+	)
 }
 
 fn walk_raw_with(

@@ -623,6 +623,9 @@ pub trait Backend: Send {
 	}
 }
 
+/// An element's properties and children.
+pub type AxRead = (AxProps, Vec<AxHandle>);
+
 pub trait AxBackend {
 	#[cfg(target_os = "linux")]
 	fn paste_bus(&self) -> Option<(&tokio::runtime::Runtime, &atspi::zbus::Connection)> {
@@ -655,6 +658,18 @@ pub trait AxBackend {
 		_max_children: u32,
 	) -> CoreResult<(AxProps, Vec<AxHandle>)> {
 		Ok((self.props(h)?, self.children(h)?))
+	}
+	/// Reads the elements a walk of `root` will visit, in its order and within
+	/// its limits, where requests about them can overlap. The walk makes a
+	/// read missing here itself, with [`Self::walk_node`].
+	fn walk_reads(
+		&mut self,
+		_root: &AxHandle,
+		_bounds: WalkBounds,
+		_max_nodes: u32,
+		_max_depth: u32,
+	) -> CoreResult<Vec<(AxHandle, CoreResult<AxRead>)>> {
+		Ok(Vec::new())
 	}
 	fn parent(&mut self, h: &AxHandle) -> CoreResult<Option<AxHandle>>;
 	fn perform(&mut self, h: &AxHandle, action: &str) -> CoreResult<()>;

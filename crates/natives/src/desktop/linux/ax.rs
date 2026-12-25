@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{cell::RefCell, collections::HashMap, time::Duration};
 
 use atspi::{
 	CoordType, Layer, ObjectRefOwned, Role, State, StateSet,
@@ -8,14 +8,18 @@ use atspi::{
 	},
 	zbus::{self, Connection, names::UniqueName, proxy::CacheProperties},
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::{
+	runtime::{Builder, Runtime},
+	sync::{Mutex, oneshot},
+	time::Instant,
+};
 
 use crate::desktop::{
 	ax::{
 		AxBounds, AxHandle, AxProps, WalkBounds, bounded_number, masks, normalize_role_atspi,
 		text_readback,
 	},
-	backend::AxBackend,
+	backend::{AxBackend, AxRead},
 	control::cancellable,
 	error::{CoreResult, DesktopError, ErrorCode},
 	types::DesktopWindow,
@@ -214,6 +218,40 @@ async fn answered<T>(
 		.map_err(|_| unanswered(who, within))
 }
 
+/// How long a walk waits for the application, in time since the walk began.
+/// An element read alone has the reply limit for all of its answers. The
+/// answers about elements read together wait on each other's, so each gets the
+/// limit from the one before it.
+struct WalkWait {
+	limit:   Duration,
+	reading: usize,
+	until:   Duration,
+}
+
+impl WalkWait {
+	const fn new(limit: Duration) -> Self {
+		Self { limit, reading: 0, until: limit }
+	}
+
+	/// The walk asked about one more element.
+	fn asked(&mut self, now: Duration) {
+		self.reading += 1;
+		self.until = now + self.limit;
+	}
+
+	/// A request about an element being read was answered.
+	fn answered(&mut self, now: Duration) {
+		if self.reading > 1 {
+			self.until = now + self.limit;
+		}
+	}
+
+	/// An element's last request was answered.
+	const fn finished(&mut self) {
+		self.reading -= 1;
+	}
+}
+
 /// The windows of the applications that answered, and the bus names of those
 /// that did not.
 pub struct AtSpiWindows {
@@ -297,6 +335,8 @@ pub fn resolve_focus(
 const MAX_CHILDREN: u32 = 5_000;
 // Bound in-flight replies to avoid flooding the application's bus.
 const CHILD_READ_CONCURRENCY: usize = 32;
+/// Most elements a walk has unanswered questions about at once.
+const WALK_OVERLAP: usize = 4;
 
 /// Read at most `limit` children by index; a stale count never authorizes an
 /// unbounded whole-list request. Failed indices count as unread; if none
@@ -828,24 +868,27 @@ impl AtSpiAx {
 			*reply_timeout,
 			Self::read_element(
 				connection,
-				frames,
+				&Mutex::new(frames),
 				native.as_deref(),
 				Self::object(h),
 				bounds,
 				children,
+				None,
 			),
 		)))??
 	}
 
 	/// [`Self::read_node`] on `bus`: first the fields and interfaces, then
-	/// children and only the interfaces the element implements.
+	/// children and only the interfaces the element implements. `listed` gets
+	/// the children as soon as they are read.
 	async fn read_element(
 		bus: &zbus::Connection,
-		frames: &mut FrameCache,
+		frames: &Mutex<&mut FrameCache>,
 		native: Option<&dyn NativeWindows>,
 		object: &ObjectRefOwned,
 		bounds: WalkBounds,
 		children: Option<u32>,
+		listed: Option<oneshot::Sender<Vec<ObjectRefOwned>>>,
 	) -> CoreResult<(AxProps, Vec<ObjectRefOwned>)> {
 		let proxy = object
 			.as_accessible_proxy(bus)
@@ -897,7 +940,7 @@ impl AtSpiAx {
 			},
 			async {
 				if bounds == WalkBounds::Read && has(atspi::Interface::Component) {
-					frames.screen_bounds(bus, native, object).await
+					FrameCache::screen_bounds(frames, bus, native, object).await
 				} else {
 					None
 				}
@@ -913,9 +956,14 @@ impl AtSpiAx {
 			},
 			async {
 				if let Some(limit) = children {
-					children_of(&proxy, child_count.as_ref().ok().map(|n| (*n).max(0) as u32), limit)
+					let count = child_count.as_ref().ok().map(|n| (*n).max(0) as u32);
+					let read = children_of(&proxy, count, limit)
 						.await
-						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI children: {err}")))
+						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI children: {err}")))?;
+					if let Some(listed) = listed {
+						let _ = listed.send(read.0.clone());
+					}
+					Ok(read)
 				} else {
 					Ok((Vec::new(), 0))
 				}
@@ -1045,7 +1093,7 @@ impl FrameCache {
 	/// placed by its window extents and where `native` says its frame is, and
 	/// is left as reported where `native` cannot say.
 	async fn screen_bounds(
-		&mut self,
+		frames: &Mutex<&mut Self>,
 		connection: &zbus::Connection,
 		native: Option<&dyn NativeWindows>,
 		object: &ObjectRefOwned,
@@ -1057,8 +1105,10 @@ impl FrameCache {
 		}
 		if (x, y) == (0, 0)
 			&& let Some(native) = native
-			&& let Some(frame) = self.frame(connection, object).await
-			&& let Some(placement) = self.placement(connection, native, &frame).await
+			// Held across the lookup, so elements read together share one.
+			&& let mut frames = frames.lock().await
+			&& let Some(frame) = frames.frame(connection, object).await
+			&& let Some(placement) = frames.placement(connection, native, &frame).await
 			&& let Ok((window_x, window_y, ..)) = component.get_extents(CoordType::Window).await
 		{
 			x = placement.x.saturating_add(window_x);
@@ -1851,6 +1901,97 @@ impl AxBackend for AtSpiAx {
 	) -> CoreResult<(AxProps, Vec<AxHandle>)> {
 		let (props, children) = self.read_node(h, bounds, Some(max_children))?;
 		Ok((props, children.into_iter().map(AxHandle::AtSpi).collect()))
+	}
+
+	/// Asks about the next element once the one before it has listed its
+	/// children. That settles which element is next and that the walk visits
+	/// it, so nothing is asked that a walk reading one by one would not ask.
+	fn walk_reads(
+		&mut self,
+		root: &AxHandle,
+		bounds: WalkBounds,
+		max_nodes: u32,
+		max_depth: u32,
+	) -> CoreResult<Vec<(AxHandle, CoreResult<AxRead>)>> {
+		use futures::{StreamExt, stream::FuturesOrdered};
+
+		let Self { rt, connection, native, frames, reply_timeout, .. } = self;
+		let (connection, native, frames) = (&*connection, native.as_deref(), &Mutex::new(frames));
+		rt.block_on(cancellable(async {
+			let mut reads = Vec::new();
+			let mut unread = vec![(Self::object(root).clone(), 0)];
+			let started = Instant::now();
+			let wait = RefCell::new(WalkWait::new(*reply_timeout));
+			let wait = &wait;
+			let mut reading = FuturesOrdered::new();
+			let mut asked = 0;
+			// The children of the element asked about last, and their depth.
+			let mut listing = None;
+			let mut below = 0;
+			loop {
+				if listing.is_none()
+					&& asked < max_nodes
+					&& reading.len() < WALK_OVERLAP
+					&& let Some((object, depth)) = unread.pop()
+				{
+					asked += 1;
+					let children = if depth < max_depth {
+						max_nodes - asked
+					} else {
+						0
+					};
+					let (listed, list) = oneshot::channel();
+					listing = Some(list);
+					below = depth + 1;
+					wait.borrow_mut().asked(started.elapsed());
+					reading.push_back(async move {
+						let read = {
+							let mut read = std::pin::pin!(Self::read_element(
+								connection,
+								frames,
+								native,
+								&object,
+								bounds,
+								Some(children),
+								Some(listed),
+							));
+							// Only the walk's own requests wake a read, so polling it
+							// again means one of them was answered.
+							std::future::poll_fn(|cx| {
+								wait.borrow_mut().answered(started.elapsed());
+								read.as_mut().poll(cx)
+							})
+							.await
+						};
+						wait.borrow_mut().finished();
+						let read = read.map(|(props, children)| {
+							(props, children.into_iter().map(AxHandle::AtSpi).collect())
+						});
+						(AxHandle::AtSpi(object), read)
+					});
+				}
+				if listing.is_none() && reading.is_empty() {
+					return Ok(reads);
+				}
+				let until = wait.borrow().until;
+				tokio::select! {
+					biased;
+					// An element that failed lists nothing.
+					children = async { listing.as_mut().unwrap().await.unwrap_or_default() },
+						if listing.is_some() =>
+					{
+						listing = None;
+						unread.extend(children.into_iter().rev().map(|child| (child, below)));
+					},
+					Some(read) = reading.next() => reads.push(read),
+					() = tokio::time::sleep_until(started + until) => {
+						if wait.borrow().until <= started.elapsed() {
+							return Err(unanswered("the application", *reply_timeout));
+						}
+					},
+				}
+			}
+		}))?
 	}
 
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>> {
@@ -3887,12 +4028,12 @@ mod tests {
 	}
 
 	async fn read_bounds(
-		cache: &mut FrameCache,
+		cache: &Mutex<&mut FrameCache>,
 		client: &atspi::zbus::Connection,
 		native: Option<&dyn NativeWindows>,
 		path: &'static str,
 	) -> Option<(f64, f64, f64, f64)> {
-		let bounds = cache.screen_bounds(client, native, &object(path)).await?;
+		let bounds = FrameCache::screen_bounds(cache, client, native, &object(path)).await?;
 		Some((bounds.x, bounds.y, bounds.width, bounds.height))
 	}
 
@@ -3930,18 +4071,22 @@ mod tests {
 			.await;
 			let native = Native::new(&[("42", "Desktop", 300, 200)]);
 			let mut cache = FrameCache::default();
-			let mut bounds = Vec::new();
-			for path in ["/downloads", "/frame", "/placed", "/item"] {
-				bounds.push(read_bounds(&mut cache, &client, Some(&native), path).await);
-			}
-			// One walk reads the frame's window once, whatever it places.
+			// One walk reads the frame's window once, whatever it places and
+			// however many elements it asks about at a time.
+			let shared = Mutex::new(&mut cache);
+			let mut bounds = futures::future::join_all(
+				["/downloads", "/frame", "/placed", "/item"]
+					.map(|path| read_bounds(&shared, &client, Some(&native), path)),
+			)
+			.await;
 			let walk_reads = native.reads();
 			// The window was replaced by one elsewhere before the next operation.
 			*native.0.lock().unwrap() = vec![window("43", "Desktop", 500, 100)];
 			cache.refresh();
-			bounds.push(read_bounds(&mut cache, &client, Some(&native), "/downloads").await);
+			bounds
+				.push(read_bounds(&Mutex::new(&mut cache), &client, Some(&native), "/downloads").await);
 			// Without a display server that knows (Wayland), as reported.
-			bounds.push(read_bounds(&mut cache, &client, None, "/downloads").await);
+			bounds.push(read_bounds(&Mutex::new(&mut cache), &client, None, "/downloads").await);
 			drop(server);
 			(bounds, walk_reads)
 		});
@@ -4226,6 +4371,128 @@ mod tests {
 			let error =
 				control::with_token_for_test(&source.token(), || ax.props(&element)).unwrap_err();
 			assert_eq!(error.code, ErrorCode::Cancelled);
+		}
+
+		/// The first of two rows takes 2.85 s to count its actions, the second,
+		/// asked about meanwhile, as long to name its role: each is well within
+		/// the limit read alone.
+		#[test]
+		fn an_answer_about_either_of_two_elements_read_together_extends_the_wait() {
+			let seconds = Duration::from_secs_f64;
+			let mut wait = WalkWait::new(seconds(5.0));
+			wait.asked(seconds(0.0));
+			wait.asked(seconds(0.0));
+			wait.answered(seconds(2.85));
+			assert_eq!(wait.until, seconds(7.85));
+			wait.finished();
+			wait.answered(seconds(5.7));
+			assert_eq!(wait.until, seconds(7.85));
+		}
+
+		#[test]
+		fn an_element_read_alone_has_one_limit_for_all_its_answers() {
+			let seconds = Duration::from_secs_f64;
+			let mut wait = WalkWait::new(seconds(5.0));
+			wait.asked(seconds(1.0));
+			wait.answered(seconds(3.85));
+			assert_eq!(wait.until, seconds(6.0));
+		}
+
+		/// A window of a row with one cell, then two buttons. The cell answers
+		/// for its place only once the first button was asked about.
+		fn overlapping_window(asked: &Arc<tokio::sync::Semaphore>) -> (AtSpiAx, Connection) {
+			struct Node {
+				role:     &'static str,
+				children: &'static [&'static str],
+				asked:    Option<Arc<tokio::sync::Semaphore>>,
+			}
+
+			#[interface(name = "org.a11y.atspi.Accessible")]
+			impl Node {
+				#[zbus(property)]
+				fn child_count(&self) -> i32 {
+					self.children.len() as i32
+				}
+
+				fn get_role_name(&self) -> &str {
+					if let Some(asked) = &self.asked {
+						asked.add_permits(1);
+					}
+					self.role
+				}
+
+				fn get_child_at_index(&self, index: i32) -> (String, OwnedObjectPath) {
+					(PEER.to_owned(), path(self.children[index as usize]))
+				}
+			}
+
+			struct Place(Arc<tokio::sync::Semaphore>);
+
+			#[interface(name = "org.a11y.atspi.Component")]
+			impl Place {
+				async fn get_extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
+					assert_eq!(coord_type, CoordType::Screen as u32);
+					self.0.acquire().await.unwrap().forget();
+					(10, 20, 30, 40)
+				}
+			}
+
+			backend(HUNG_CALL_TIMEOUT, |mut server| {
+				for (at, role, children) in [
+					("/window", "frame", &["/row", "/save", "/quit"][..]),
+					("/row", "table row", &["/cell"]),
+					("/cell", "table cell", &[]),
+					("/save", "push button", &[]),
+					("/quit", "push button", &[]),
+				] {
+					let asked = (role == "push button").then(|| asked.clone());
+					server = server.serve_at(at, Node { role, children, asked }).unwrap();
+				}
+				server.serve_at("/cell", Place(asked.clone())).unwrap()
+			})
+		}
+
+		fn overlapping_root() -> crate::desktop::ax::WindowRoot {
+			crate::desktop::ax::WindowRoot {
+				id:      "7".to_owned(),
+				app:     "Shop".to_owned(),
+				state:   crate::desktop::ax::RootState::Visible { focused: true },
+				element: AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/window")),
+			}
+		}
+
+		#[test]
+		fn a_walk_asks_about_the_next_element_while_one_still_answers() {
+			let asked = Arc::new(tokio::sync::Semaphore::new(0));
+			let (mut ax, _server) = overlapping_window(&asked);
+			let found = crate::desktop::ax::query(
+				&mut ax,
+				&mut Default::default(),
+				&overlapping_root(),
+				&Default::default(),
+			)
+			.unwrap();
+			let places: Vec<_> = found.nodes.iter().map(|node| node.x).collect();
+			assert_eq!(places, [None, None, Some(10.0), None, None]);
+		}
+
+		/// Asking about an element can hang an application, so a walk asks
+		/// only about those its budget reaches.
+		#[test]
+		fn a_walk_never_asks_about_an_element_past_its_budget() {
+			let asked = Arc::new(tokio::sync::Semaphore::new(0));
+			let (mut ax, _server) = overlapping_window(&asked);
+			let options =
+				crate::desktop::types::AxSnapshotOptions { max_nodes: Some(4), ..Default::default() };
+			let read = crate::desktop::ax::snapshot(
+				&mut ax,
+				&mut Default::default(),
+				&overlapping_root(),
+				&options,
+			)
+			.unwrap();
+			assert!(read.truncated);
+			assert_eq!(asked.available_permits(), 1);
 		}
 
 		#[test]
@@ -5497,11 +5764,12 @@ mod tests {
 				] {
 					let (props, _) = AtSpiAx::read_element(
 						&client,
-						&mut frames,
+						&tokio::sync::Mutex::new(&mut frames),
 						None,
 						&object(path),
 						WalkBounds::Read,
 						children.then_some(1),
+						None,
 					)
 					.await
 					.unwrap();
