@@ -1003,6 +1003,7 @@ describe("spotlight shaping", () => {
 	it("keeps shortened bash lines under the label printed above their section", async () => {
 		const lines = ["cache", "queue", "worker"].flatMap(name => [
 			`--- config/${name}.yaml`,
+			"", // `npm run` starts its output with one.
 			"== limits",
 			...Array.from({ length: 90 }, (_, i) => `${name}: ${"x".repeat(i + 1)}`),
 		]);
@@ -1018,6 +1019,25 @@ describe("spotlight shaping", () => {
 			const row = /^(\w+): /.exec(line);
 			if (row) expect(section).toBe(`--- config/${row[1]}.yaml`);
 		}
+	});
+
+	it("does not show a git log's last commit under the label of the section before the log", async () => {
+		const words = (name: string) => Array.from({ length: 90 }, (_, i) => `${name} ${"x".repeat(i + 1)}`);
+		const commits = Array.from({ length: 8 }, (_, i) => [
+			`commit ${String(i).repeat(40)}`,
+			"Author: Ada <ada@example.com>",
+			"",
+			`    fix: change ${i}`,
+			"",
+		]).flat();
+		const lines = ["== status", ...words("status"), "== log", ...commits, "== tests", ...words("tests")];
+		const out = await shape(bash("./report", lines.join("\n")), {
+			rank: item => (/^(?:status|tests) x{40,60}$/.test(item) ? 1 : 0),
+		});
+		expect(out.text).toContain(`tests ${"x".repeat(50)}`);
+		const [status] = out.text.split(/^== (?:log|tests)$/m);
+		expect(status).toContain(`status ${"x".repeat(50)}`);
+		expect(status).not.toContain("commit ");
 	});
 
 	it("keeps labels above the passages of several printed source files", async () => {

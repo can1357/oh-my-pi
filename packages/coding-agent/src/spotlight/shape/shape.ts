@@ -700,10 +700,10 @@ async function shapeSubject(
 		frame = { chosen, density };
 		why = chosen.why;
 		if (!shapesItself(input.tool) || (input.tool === "read" && !input.read)) keepHeadings(lines, why);
-		if (!input.read) keepCommitHeaders(lines, why);
+		if (!input.read) keepCommitHeaders(lines, why, labels);
 		fillSmallGaps(width, why);
 		// A filled gap can show a commit's lines whose header is still hidden.
-		if (!input.read) keepCommitHeaders(lines, why);
+		if (!input.read) keepCommitHeaders(lines, why, labels);
 		if (spot && !uniform && !folded) foldDividers(chosen, lines);
 	}
 	const show = (i: number) => {

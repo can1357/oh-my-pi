@@ -264,15 +264,20 @@ export function diffHeaders(lines: readonly string[], witnessed: boolean[]): (Di
 	return headers;
 }
 
-/** A line opened by a run of `=`, `-` or `#`: `== a.ts`, `--- tests ---`, `==> a.log <==`; not an option (`--json`). */
-const LABEL = /^(={2,}>?|-{3,}|--(?= )|#{2,}) ?[^\s=#>-]/;
+/**
+ * A line opened by a run of `=`, `-` or `#`: `== a.ts`, `--- tests ---`, `==> a.log <==`; not an option (`--json`) or
+ * a table's rule (`----+----`).
+ */
+const LABEL = /^(={2,}>?|-{3,}|--(?= )|#{2,}) ?[^\s=#>+|-]/;
+/** Runs that also open lines inside printed files: Markdown headings and SQL or Lua comments. */
+const FILE_RUN = /^(?:#+|--)$/;
 
 /**
  * Per line, the label of the section it sits under (a label's own is itself); -1 for blank lines and lines under none.
  * Scripts print a label between their parts, and `head` and `tail` over each file. One run opens all of an output's
- * labels: the first used at least twice, mostly with text right under it (a Markdown heading has a blank line there).
- * A run of `#` opens them only when no other does, and its sections end at a `# Title`: printed documents use both. A
- * label an earlier result showed is far from the new lines it names here, so it no longer counts as seen.
+ * labels: the first used at least twice, a {@link FILE_RUN} only when no other is. A run of `#` needs text right under
+ * most of its lines (a Markdown heading has a blank line there), and its sections end at a `# Title`. A label an earlier
+ * result showed is far from the new lines it names here, so it no longer counts as seen.
  */
 export function labelsOf(
 	lines: readonly string[],
@@ -290,8 +295,8 @@ export function labelsOf(
 	}
 	let opener: string | undefined;
 	for (const [run, { text, blank }] of uses) {
-		if (text < 2 || text <= blank) continue;
-		if (opener === undefined || (opener[0] === "#" && run[0] !== "#")) opener = run;
+		if (run[0] === "#" ? text < 2 || text <= blank : text + blank < 2) continue;
+		if (opener === undefined || (FILE_RUN.test(opener) && !FILE_RUN.test(run))) opener = run;
 	}
 	if (opener === undefined) return undefined;
 	let label = -1;
@@ -741,9 +746,14 @@ const STAT_TOTAL = /^ \d+ files? changed\b/;
  * Shows, as structure (`s`), the record of the commit every shown line of `git log` output sits under: its header
  * (`commit`, `Merge:`, `Author:`, `Date:` lines), subject, and `--stat` total. A stat line, message or lone `Date:`
  * shown without them names no commit. Lines hidden by rank or budget (`b`) and as already seen (`r`) are shown: a
- * header an earlier result showed is far from the lines it names here. Output without commit lines is left as it is.
+ * header an earlier result showed is far from the lines it names here. A section label ({@link labelsOf}) ends the
+ * commit above it. Output without commit lines is left as it is.
  */
-export function keepCommitHeaders(lines: readonly string[], why: (SpotlightReason | undefined)[]): void {
+export function keepCommitHeaders(
+	lines: readonly string[],
+	why: (SpotlightReason | undefined)[],
+	labels?: readonly number[],
+): void {
 	const shows = (i: number) => {
 		const reason = why[i];
 		return reason === undefined || reasonShows(reason);
@@ -754,6 +764,10 @@ export function keepCommitHeaders(lines: readonly string[], why: (SpotlightReaso
 	let header = -1;
 	let pulled = -1;
 	for (let i = 0; i < lines.length; i++) {
+		if (labels?.[i] === i) {
+			header = -1;
+			continue;
+		}
 		if (COMMIT.test(lines[i])) {
 			header = i;
 			continue;
@@ -763,7 +777,7 @@ export function keepCommitHeaders(lines: readonly string[], why: (SpotlightReaso
 		for (; h === header || COMMIT_HEADER.test(lines[h] ?? ""); h++) open(h);
 		while (h < lines.length && !lines[h].trim()) h++;
 		if (h < lines.length && !COMMIT.test(lines[h])) open(h);
-		for (let end = h + 1; end < lines.length && !COMMIT.test(lines[end]); end++) {
+		for (let end = h + 1; end < lines.length && !COMMIT.test(lines[end]) && labels?.[end] !== end; end++) {
 			if (!STAT_TOTAL.test(lines[end])) continue;
 			open(end);
 			break;
