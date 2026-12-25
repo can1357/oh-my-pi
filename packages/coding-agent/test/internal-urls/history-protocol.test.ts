@@ -560,6 +560,20 @@ describe("history:// protocol", () => {
 		await secondPrompt;
 	});
 
+	it("keeps later messages when the first full prompt cannot fit the history budget", async () => {
+		registerLive("Worker", [
+			userMessage("large prompt ".repeat(500)),
+			assistant([{ type: "text", text: "first result" }]),
+			userMessage("follow-up", 3),
+			assistant([{ type: "text", text: "last result" }]),
+		]);
+		const { content } = await InternalUrlRouter.instance().resolve("history://Worker?detail=full&budget=1000");
+		expect(content).toContain("1 record dropped");
+		expect(content).toContain("first result");
+		expect(content).toContain("follow-up");
+		expect(content).toContain("last result");
+	});
+
 	it("history://<id> overrides a global detail level with named kinds", async () => {
 		registerLive("Worker", [
 			userMessage("Implement the overlay engine"),

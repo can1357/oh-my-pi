@@ -12,9 +12,10 @@
  * `grep`, `find`) group per tool, their paths merged into one tree of shared
  * prefixes. Kinds left to `auto` walk
  * {@link AUTO_LADDER} from whole text toward one-line summaries until the
- * rendering fits; when the tersest rung still overflows, blocks drop from the
- * middle of the conversation outward, agent work before user prompts, and
- * each dropped run leaves a marker counting what it held.
+ * rendering fits; when the tersest rung still overflows, blocks too large for
+ * the budget drop first, then from the middle of the conversation outward,
+ * agent work before user prompts, and each dropped run leaves a marker
+ * counting what it held.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-natives";
@@ -67,7 +68,7 @@ export interface TranscriptView {
 	turns: number;
 	/** Records of the rendered turns. */
 	records: number;
-	/** Records dropped from the middle to fit the budget. */
+	/** Records dropped to fit the budget. */
 	omitted: number;
 	/** Detail each kind rendered at. */
 	detail: TranscriptDetails;
@@ -352,7 +353,7 @@ class TurnBuilder {
 	}
 }
 
-/** `all` rendered per `options`: the most detailed rung that fits, else the tersest with the middle dropped. */
+/** `all` rendered per `options`: the most detailed rung that fits, else the tersest with blocks dropped. */
 function renderTurns(all: readonly Turn[], options: TranscriptViewOptions): TranscriptView {
 	const prompts = all.at(-1)?.number ?? 0;
 	const turns = selectTurns(all, prompts, options);
@@ -647,8 +648,9 @@ function indent(text: string): string {
 
 /**
  * The lines of `blocks` within `room` characters, with how many records were
- * dropped: blocks nearest the middle go first, prompts after agent work, and
- * each dropped run becomes one marker of at most `markerChars`.
+ * dropped: blocks too large for `room` alone go first, then those nearest the
+ * middle, prompts after agent work, and each dropped run becomes one marker of
+ * at most `markerChars`.
  */
 function dropToFit(blocks: readonly Block[], room: number, markerChars: number): { lines: string[]; omitted: number } {
 	const count = blocks.length;
@@ -658,8 +660,12 @@ function dropToFit(blocks: readonly Block[], room: number, markerChars: number):
 	let omitted = 0;
 	if (size > room) {
 		const middle = (count - 1) / 2;
-		const distance = (index: number) =>
-			Math.abs(index - middle) / count + (blocks[index].prompt === undefined ? 0 : PROMPT_KEEP_BIAS);
+		const distance = (index: number) => {
+			// A block too large to show even alone, between markers for the rest, goes before any that fits.
+			const gapsBeside = Number(index > 0) + Number(index < count - 1);
+			if (blocks[index].text.length + 1 + gapsBeside * markerChars > room) return -1;
+			return Math.abs(index - middle) / count + (blocks[index].prompt === undefined ? 0 : PROMPT_KEEP_BIAS);
+		};
 		const order = Array.from(blocks.keys()).sort((a, b) => distance(a) - distance(b));
 		let gaps = 0;
 		for (const index of order) {
@@ -728,7 +734,7 @@ function headingOf(
 function captionOf(detail: TranscriptDetails, omitted: number, budget: number): string {
 	const levels = TRANSCRIPT_KINDS.map(kind => `${kind} ${detail[kind]}`).join(", ");
 	if (omitted === 0) return `Detail: ${levels}`;
-	return `Detail: ${levels} · ${formatCount("record", omitted)} dropped from the middle to fit ${budget} chars`;
+	return `Detail: ${levels} · ${formatCount("record", omitted)} dropped to fit ${budget} chars`;
 }
 
 /** First and last record times of `turns`; `undefined` when none is dated. */
