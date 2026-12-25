@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
+import Worktree from "@oh-my-pi/pi-coding-agent/commands/worktree";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ISOLATION_OWNER_FILE,
 	RETAINED_BACKEND_FILE,
@@ -127,6 +129,81 @@ describe("worktree clear task-isolation ownership", () => {
 		if (stop === "fail") expect(failed).toBe(1);
 		expect(await Bun.file(path.join(retained, "m", "work.txt")).exists()).toBe(kept);
 		expect(await exists(retained)).toBe(kept);
+	});
+
+	// The path used to be parsed and dropped, so naming one sandbox deleted every orphan.
+	describe("with a path", () => {
+		let errors: string[];
+
+		beforeEach(() => {
+			errors = [];
+			vi.spyOn(console, "error").mockImplementation((...args) => void errors.push(args.join(" ")));
+			vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
+		});
+
+		afterEach(() => {
+			process.exitCode = 0;
+		});
+
+		const run = (...argv: string[]) =>
+			new Worktree(["clear", ...argv], { bin: "omp", version: "0.0.0", commands: new Map() }).run();
+
+		it("removes only the named orphan", async () => {
+			const named = await deadOwnedSandbox("tnamed08");
+			const other = await deadOwnedSandbox("tother09");
+
+			await run(`${named}${path.sep}`);
+
+			expect(await exists(named)).toBe(false);
+			expect(await exists(other)).toBe(true);
+			expect(process.exitCode ?? 0).toBe(0);
+		});
+
+		it("previews only the named orphan and removes nothing on a dry run", async () => {
+			const named = await deadOwnedSandbox("tnamed08");
+			const other = await deadOwnedSandbox("tother09");
+			const log = vi.spyOn(console, "log");
+
+			await run(named, "--dry-run", "--json");
+
+			expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual({ wouldRemove: [named] });
+			expect(await Promise.all([named, other].map(exists))).toEqual([true, true]);
+		});
+
+		it("fails without removing anything when the path is unmanaged, inside an entry, or live", async () => {
+			const orphan = await deadOwnedSandbox("torphan10");
+			const live = await makeSandbox("tlive0011");
+			await writeIsolationOwner(live, "live0011");
+
+			for (const target of [path.join(base, "missing"), path.join(orphan, "m"), base, live]) {
+				process.exitCode = 0;
+				await run(target);
+				expect(process.exitCode).toBe(1);
+				expect(errors.at(-1)).toContain(target);
+			}
+			expect(await Promise.all([orphan, live].map(exists))).toEqual([true, true]);
+		});
+
+		it("rejects a path with --all, a second path, or an empty path before removing anything", async () => {
+			const orphan = await deadOwnedSandbox("torphan10");
+			const other = await deadOwnedSandbox("tother09");
+
+			await expect(run(orphan, "--all")).rejects.toThrow("--all");
+			await expect(run(orphan, other)).rejects.toThrow(other);
+			await expect(run("")).rejects.toThrow("empty");
+			expect(await Promise.all([orphan, other].map(exists))).toEqual([true, true]);
+		});
+
+		it.skipIf(process.platform === "win32")("removes a symlinked entry, not the entry it points to", async () => {
+			const target = await deadOwnedSandbox("ttarget12");
+			const link = path.join(base, "alink0013");
+			await fs.symlink(target, link);
+
+			await run(link);
+
+			expect(await fs.lstat(link).catch(() => null)).toBeNull();
+			expect(await Bun.file(path.join(target, "m", "work.txt")).exists()).toBe(true);
+		});
 	});
 });
 
