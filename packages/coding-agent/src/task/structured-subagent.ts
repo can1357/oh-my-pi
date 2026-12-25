@@ -92,15 +92,17 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
-	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
+	perCallModelSetting,
 } from "./settings";
 import {
 	assertPerCallModelApproved,
+	LIST_MODELS_POINTER,
 	parentModelGrantPattern,
 	PerCallModelError,
 	type PerCallModelGrants,
+	unmatchedPerCallModelReason,
 } from "./model-approval";
 
 /** A selected schema paired with its source and enforcement mode. */
@@ -357,14 +359,23 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 	}
 }
 
-/** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
-function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
+/**
+ * The per-call gate's refusal of `selector` for `invocationKind` calls, or `undefined` when
+ * `task.perCallModel` allows them. Dropping `model` would run another model, so the refusal never
+ * suggests it. `list_models` is registered only while the gate is open for task or eval calls, so the
+ * refusal points to it only then and otherwise to the agents listed in the task tool description.
+ */
+function perCallModelDisabledReason(
+	settings: Settings,
+	invocationKind: "task" | "eval",
+	selector: unknown,
+): string | undefined {
 	if (perCallModelEnabled(settings, invocationKind)) return undefined;
-	const mode = cfgTaskPerCallModel.get(settings);
-	const operatorMode = cfgTaskPerCallModel.get(settings.grantAuthority());
-	// Project settings can turn the gate off but never on, so name both values when they differ.
-	const setting = mode === operatorMode ? mode : `${operatorMode}, project: ${mode}`;
-	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${setting}). Omit model to use the agent's configured model.`;
+	const lookup =
+		perCallModelEnabled(settings, "task") || perCallModelEnabled(settings, "eval")
+			? "call list_models for an agent or model role that runs it"
+			: "pick an agent from the task tool description whose model runs it";
+	return `Per-call model is disabled for ${invocationKind} calls (task.perCallModel: ${perCallModelSetting(settings)}). The requested model ${JSON.stringify(selector)} cannot be passed as \`model\`: ${lookup}; if none fits, stop and tell the user instead of dropping \`model\` or substituting another model.`;
 }
 
 /**
@@ -387,7 +398,7 @@ export function invalidModelSelectorReason(
 	gate: { settings: Settings; invocationKind: "task" | "eval" },
 ): string | undefined {
 	if (normalizeModelSelector(model) === undefined) return undefined;
-	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
+	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind, model);
 	if (disabled) return disabled;
 	if (
 		typeof model !== "string" ||
@@ -395,9 +406,19 @@ export function invalidModelSelectorReason(
 		// Settings make a legacy `pi/<custom role>` alias read as the role it names.
 		resolveExplicitModelRole(model.trim(), gate.settings) !== undefined
 	) {
-		return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use one exact provider/model-id selector, optionally followed by a supported :level. Role aliases, patterns, and candidate arrays are not accepted.`;
+		return `${label} has an invalid \`model\` value ${JSON.stringify(model)}. Use one exact provider/model-id selector, optionally followed by a supported :level. Role aliases, patterns, and candidate arrays are not accepted. ${LIST_MODELS_POINTER}`;
 	}
 	return undefined;
+}
+
+/** Whether `agent` is a session agent whose `^model:level` tag pins its effort, so it takes no per-call `model`. */
+export function hasUserTaggedEffort(agent: AgentDefinition, sessionAgents: readonly AgentDefinition[]): boolean {
+	return (
+		sessionAgents.includes(agent) &&
+		agent.thinkingLevel !== undefined &&
+		agent.thinkingLevel !== AUTO_THINKING &&
+		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true
+	);
 }
 
 /** Gate, validate and approve a per-call `model`; returns the grants the running child stays held to. */
@@ -414,16 +435,17 @@ function preflightPerCallModel(
 		throw new StructuredSubagentError("preflight", message);
 	};
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
-	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
+	const disabled = perCallModelDisabledReason(settings, request.invocationKind, selector);
 	if (disabled) fail(disabled);
+	const requested = JSON.stringify(selector);
 	if (hasModelOverride) {
 		fail(
-			`Per-call model conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override.`,
+			`Per-call model ${requested} conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override.`,
 		);
 	}
 	if (userTaggedEffort) {
 		fail(
-			`Per-call model conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
+			`Per-call model ${requested} conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
 	const selectorProblem = invalidModelSelectorReason(selector, "The call", {
@@ -448,12 +470,17 @@ function preflightPerCallModel(
 	}).model;
 	// Discovery still running may add it; the executor checks again once the refresh settles.
 	if (!model && modelRegistry.isBackgroundRefreshPending()) return grants;
-	if (!model || modelKind(model) !== "chat") {
+	if (!model) {
+		const reason = unmatchedPerCallModelReason(perCallModel, available, modelRegistry.getAll(), settings);
 		throw new StructuredSubagentError(
 			"preflight",
-			model
-				? `\`model\` ${JSON.stringify(perCallModel)} is a ${modelKind(model)} model; a subagent needs a chat model.`
-				: `No available model matches \`model\` ${JSON.stringify(perCallModel)}. Use the exact provider/model-id and a supported thinking level. Stop and report an unavailable model instead of substituting another or dropping \`model\`.`,
+			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. ${LIST_MODELS_POINTER}`,
+		);
+	}
+	if (modelKind(model) !== "chat") {
+		throw new StructuredSubagentError(
+			"preflight",
+			`\`model\` ${JSON.stringify(perCallModel)} is a ${modelKind(model)} model; a subagent needs a chat model. ${LIST_MODELS_POINTER}`,
 		);
 	}
 	try {
@@ -477,7 +504,7 @@ function preflightPerCallModel(
  */
 const inflightDiscovery = new Map<string, { fn: typeof discoverAgents; promise: Promise<DiscoveryResult> }>();
 
-function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
+export function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
 	const fn = discoverAgents;
 	const policy = [isProviderEnabled("omp-plugins"), isProviderEnabled("claude-plugins")].join(",");
 	const key = `${path.resolve(cwd)}\0${policy}\0${JSON.stringify(extensionRoots ?? null)}`;
@@ -574,11 +601,7 @@ export async function resolveEffectiveSubagentPolicy(
 	const perCallSelector: unknown = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTagged = sessionAgents.includes(agent);
-	const userTaggedEffort =
-		userTagged &&
-		agent.thinkingLevel !== undefined &&
-		agent.thinkingLevel !== AUTO_THINKING &&
-		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
+	const userTaggedEffort = hasUserTaggedEffort(agent, sessionAgents);
 	const perCallModelGrants =
 		perCallSelector === undefined
 			? undefined

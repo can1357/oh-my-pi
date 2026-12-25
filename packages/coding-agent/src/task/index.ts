@@ -164,19 +164,32 @@ interface TaskDescriptionOptions {
 	settings: Settings;
 }
 
+/**
+ * The agents a session may spawn, in advertised order: `agents` minus `task.disabledAgents`
+ * and every agent the session's spawn policy (`parentSpawns`) does not allow.
+ */
+export function listSpawnableAgents(
+	agents: readonly AgentDefinition[],
+	disabledAgents: readonly string[],
+	parentSpawns: string,
+): readonly AgentDefinition[] {
+	const spawnPolicy = resolveSpawnPolicy(parentSpawns);
+	if (!spawnPolicy.enabled) return [];
+	const enabled = disabledAgents.length > 0 ? agents.filter(agent => !disabledAgents.includes(agent.name)) : agents;
+	if (spawnPolicy.allowedAgents === null) return enabled;
+	const allowed = new Set(spawnPolicy.allowedAgents);
+	return enabled.filter(agent => allowed.has(agent.name));
+}
+
 /** Render the tool description from a cached agent list and current settings. */
 function renderDescription(options: TaskDescriptionOptions): string {
 	const spawnPolicy = resolveSpawnPolicy(options.parentSpawns);
 	const spawningDisabled = !spawnPolicy.enabled;
-	const agents = [...options.agents, ...options.sessionAgents];
-	let filteredAgents =
-		options.disabledAgents.length > 0 ? agents.filter(agent => !options.disabledAgents.includes(agent.name)) : agents;
-	if (spawningDisabled) {
-		filteredAgents = [];
-	} else if (spawnPolicy.allowedAgents !== null) {
-		const allowed = new Set(spawnPolicy.allowedAgents);
-		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
-	}
+	const filteredAgents = listSpawnableAgents(
+		[...options.agents, ...options.sessionAgents],
+		options.disabledAgents,
+		options.parentSpawns,
+	);
 	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
 	const renderedAgents = filteredAgents.map(agent => {
 		const configured = configuredAgentModels(
@@ -188,11 +201,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			name: agent.name,
 			description: agent.description,
 			...configured,
-			// A user-tagged model the spawn still dispatches: it runs or the spawn fails, never the caller's model.
-			pinned:
-				options.sessionAgents.includes(agent) &&
-				configured.models?.length === 1 &&
-				configured.models[0] === agent.model?.[0],
+			pinned: isUserTagPinned(agent, configured.models, options.sessionAgents),
 			readOnly: isReadOnlyAgent(agent),
 			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
 			// `yield` is internal plumbing, never a capability the spawner routes on.
@@ -233,7 +242,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
  * the description stays prompt-cache stable; which candidate is available is decided at spawn.
  * Empty when the agent follows the caller's model.
  */
-function configuredAgentModels(
+export function configuredAgentModels(
 	agent: AgentDefinition,
 	override: string | string[] | undefined,
 	settings: Settings,
@@ -249,6 +258,19 @@ function configuredAgentModels(
 	const isRole = selectors.length === 1 && selector.startsWith("@") && selector !== patterns[0];
 	return isRole ? { models: patterns, modelRole: selector } : { models: patterns };
 }
+
+/**
+ * Whether a spawn of `agent` without a per-call `model` dispatches the selector the user tagged it with
+ * (`configuredModels` from {@link configuredAgentModels}): that model runs or the spawn fails, never the caller's model.
+ */
+export function isUserTagPinned(
+	agent: AgentDefinition,
+	configuredModels: readonly string[] | undefined,
+	sessionAgents: readonly AgentDefinition[],
+): boolean {
+	return sessionAgents.includes(agent) && configuredModels?.length === 1 && configuredModels[0] === agent.model?.[0];
+}
+
 /**
  * Append the spawn advisory to a result's first text part (or as a new part). Returns a fresh result
  * rather than mutating the caller's: an in-place edit on a shared/cached AgentToolResult would be a hidden trap.

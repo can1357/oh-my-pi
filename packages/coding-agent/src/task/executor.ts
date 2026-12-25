@@ -20,6 +20,7 @@ import {
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
@@ -56,6 +57,7 @@ import {
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
+	subagentModelFilter,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import {
@@ -187,7 +189,14 @@ import {
 	type YieldItem,
 } from "./task-details";
 import { yieldSectionShapes } from "./yield-assembly";
-import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
+import {
+	assertPerCallModelApproved,
+	LIST_MODELS_POINTER,
+	offlinePerCallModelReason,
+	PerCallModelError,
+	type PerCallModelGrants,
+	unmatchedPerCallModelReason,
+} from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
@@ -5332,6 +5341,25 @@ interface DispatchModelGuardInputs {
 }
 
 /**
+ * True when `models.offline` alone hides a per-call selector: it resolves exactly, as the spawn does, to an
+ * otherwise available chat model on an enabled provider other than `allowedProvider`. A model missing for
+ * another reason (no credentials, not a chat model, disabled provider) keeps that reason.
+ */
+function offlineHidesPerCallModel(
+	modelPatterns: string[],
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+	allowedProvider: string | null,
+): boolean {
+	const enabled = subagentModelFilter(settings, undefined);
+	const chat = modelRegistry
+		.getAvailable("all")
+		.filter(model => modelKind(model) === "chat" && (!enabled || enabled(model)));
+	const { model } = resolveModelOverride(modelPatterns, { getAvailable: () => chat }, settings, { exactOnly: true });
+	return model !== undefined && model.provider !== allowedProvider;
+}
+
+/**
  * Dispatch-model guard for a spawn's {@link SubagentSessionSpec}. The spec outlives the run inside
  * the lifecycle reviver, so the guard is built at module scope: a closure created inside the run
  * would keep the run's scope — its monitor and the session it disposes on park — reachable.
@@ -5849,6 +5877,22 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
 				),
 			);
+			// A per-call caller learns why its exact model is missing rather than the generic offline error.
+			if (options.perCallModelGrants && !model) {
+				const reason =
+					allowedProvider !== undefined &&
+					offlineHidesPerCallModel(modelPatterns, modelRegistry, settings, allowedProvider)
+						? offlinePerCallModelReason(allowedProvider)
+						: unmatchedPerCallModelReason(
+								modelPatterns[0],
+								modelRegistry.getAvailable("all"),
+								modelRegistry.getAll(),
+								settings,
+							);
+				throw new PerCallModelError(
+					`Requested exact model ${modelPatterns.join(", ")} is unavailable: ${reason}. ${LIST_MODELS_POINTER}`,
+				);
+			}
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5871,11 +5915,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						);
 					}
 				}
-			}
-			if (options.perCallModelGrants && !model) {
-				throw new PerCallModelError(
-					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
-				);
 			}
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {

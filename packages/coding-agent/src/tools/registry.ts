@@ -70,6 +70,7 @@ import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
+import { ListModelsTool } from "./list-models";
 import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
@@ -114,7 +115,7 @@ import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { TodoApplyOutcome, TodoPhase } from "./details/todo";
@@ -664,6 +665,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	context_notes: ContextNotesTool.createIf,
 	new_context: NewContextTool.createIf,
 	task: s => TaskTool.create(s),
+	list_models: s => new ListModelsTool(s),
 	wait: s => new WaitTool(s),
 	todo: s => new TodoTool(s),
 	web_search: s => new WebSearchTool(s),
@@ -706,6 +708,14 @@ export interface BuiltinToolPlan {
 
 function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth">): boolean {
 	return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
+}
+
+/** Only a session that can spawn subagents and may pass a per-call model has use for `list_models`. */
+function canListModels(session: Pick<ToolSession, "settings" | "taskDepth">): boolean {
+	return (
+		canUseTaskTool(session) &&
+		(perCallModelEnabled(session.settings, "task") || perCallModelEnabled(session.settings, "eval"))
+	);
 }
 
 /** Whether startup can begin the agent scan for the requested built-in task tool. */
@@ -832,6 +842,14 @@ async function buildBuiltinToolPlan(
 		if (externalThinkingActive && !requestedTools.includes("think")) {
 			requestedTools.push("think");
 		}
+		// The `task` and eval `agent()` descriptions and errors point at `list_models`.
+		if (
+			canListModels(session) &&
+			!requestedTools.includes("list_models") &&
+			(requestedTools.includes("task") || (requestedTools.includes("eval") && session.getSessionSpawns() !== ""))
+		) {
+			requestedTools.push("list_models");
+		}
 		// Auto-learn tools are gated by `autolearn.enabled` but, like the memory
 		// tools above, must also be force-included into an explicit requestedTools
 		// list so a restricted top-level session whose controller/guidance is
@@ -903,6 +921,7 @@ async function buildBuiltinToolPlan(
 			);
 		}
 		if (name === "task") return canUseTaskTool(session);
+		if (name === "list_models") return canListModels(session);
 		return true;
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {

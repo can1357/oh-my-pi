@@ -64,6 +64,7 @@ BLOCKING agents return inline.
     - your own current model
 {% endif %}
     - the selected bundled/user agent's own configured model
+  - Call `list_models` for the exact models you may pass.
   - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
 {% if perCallModelAdvertisement.allowlist %}
   - Allowlist: {{ perCallModelAdvertisement.allowlist | join("`, `") | wrap("`", "`") }} (must also be approved).
