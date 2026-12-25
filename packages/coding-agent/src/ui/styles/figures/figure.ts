@@ -16,13 +16,14 @@
  *   rows, prose Markdown with the standard inset.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintImage, paintPicture, type Picture, pictureRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { stack, styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import { renderMarkdownFrame, takeExtensionLinks } from "@oh-my-pi/pi-tui/text/markdown/index";
 import type { DirectiveToken } from "@oh-my-pi/pi-tui/text/markdown/lexer";
-import { renderMountedDirective } from "@oh-my-pi/pi-tui/text/markdown/render";
+import { type MarkdownRow, renderMountedDirective, renderMountedProse } from "@oh-my-pi/pi-tui/text/markdown/render";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -131,23 +132,31 @@ defineRolePainter("web", "omp.embed", paintEmbed);
 defineRolePainter("text", "omp.embed", paintEmbed);
 
 /** A boxed ancestor requires shareable cells all the way down, including inside nested folds. */
-function directiveRows(node: UiNode, cx: PaintContext, boxed: boolean): string[] | undefined {
+function directiveRows(node: UiNode, cx: PaintContext, width: number, boxed: boolean): MarkdownRow[] | undefined {
 	const token = termOf<{ token: DirectiveToken }>(node).token!;
 	const panels = node.children();
 	let unsafe = false;
 	const schemes = routedLinkSchemes();
-	const options = { theme: cx.theme, hyperlinks: cx.hyperlinks, linkSchemes: schemes };
-	const rows = renderMountedDirective(token, cx.width, options, (index, width, cells) => {
+	const options = {
+		theme: cx.theme,
+		hyperlinks: cx.hyperlinks,
+		linkSchemes: schemes,
+		textStyle: cx.theme.has("assistantMessageText") ? "assistantMessageText" : undefined,
+	};
+	const rows = renderMountedDirective(token, width, options, (index, width, cells) => {
 		if (unsafe) return [];
-		const out: string[] = [];
+		const out: MarkdownRow[] = [];
 		for (const child of panels[index]!.children()) {
 			const role = propsOf<{ role?: string }>(child).role;
-			let body: readonly string[] | undefined;
+			let body: readonly MarkdownRow[] | undefined;
 			if (role === "omp.directive") {
-				body = directiveRows(child, narrowed(cx, width), boxed || cells);
+				body = directiveRows(child, cx, width, boxed || cells);
 			} else if (child.kind === "md" && !role) {
 				// Keep link markers until wrapping, borders and columns have placed the labels.
-				body = renderMarkdownFrame(propsOf<{ text: string }>(child).text ?? "", width, options).rows;
+				body = renderMountedProse(propsOf<{ text: string }>(child).text ?? "", width, cx.width, {
+					...options,
+					codeIndent: boxed || cells ? 2 : 0,
+				});
 			} else if ((boxed || cells) && role === "omp.embed") {
 				body = drawEmbed(child, narrowed(cx, width), true)?.rows;
 			} else if ((boxed || cells) && child.kind === "image") {
@@ -157,7 +166,12 @@ function directiveRows(node: UiNode, cx: PaintContext, boxed: boolean): string[]
 				});
 				if (image?.state === "image") body = image.rows;
 			} else {
-				body = cx.paint(child, width).rows;
+				const rows = cx.paint(child, width).rows;
+				// A callout bar hides reserved rows from the history writer's image boundary check.
+				body =
+					child.kind === "image" || role === "omp.embed"
+						? rows.map(row => (holdsImage(row) ? { literal: row } : row))
+						: rows;
 			}
 			if (!body) {
 				if (!boxed) return undefined;
@@ -174,9 +188,10 @@ function directiveRows(node: UiNode, cx: PaintContext, boxed: boolean): string[]
 
 defineRolePainter("col", "omp.directive", (node, cx) => {
 	const pad = " ".repeat(terminalPaddingX());
-	const rows = directiveRows(node, narrowed(cx, cx.width - 2 * pad.length), false) ?? [];
+	const body = directiveRows(node, cx, Math.max(1, cx.width - 2 * pad.length), false) ?? [];
 	const hits: Hit[] = [];
-	for (const [row, line] of rows.entries()) {
+	const rows = body.map((line, row) => {
+		if (typeof line !== "string") return line.literal;
 		const taken = takeExtensionLinks(line);
 		for (const link of taken.links)
 			hits.push({
@@ -187,8 +202,8 @@ defineRolePainter("col", "omp.directive", (node, cx) => {
 				node,
 				item: link.href,
 			});
-		rows[row] = pad + taken.row;
-	}
+		return pad + taken.row;
+	});
 	return hits.length ? { rows, hits } : { rows };
 });
 

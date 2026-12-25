@@ -117,6 +117,7 @@ interface LiteralRow {
 
 /** A content row: styled text placed by its containers, or a literal code row. */
 type Row = string | LiteralRow;
+export type { Row as MarkdownRow };
 
 /** `rows` with `first` before the first text row and `rest` before the others; literal rows pass through. */
 function prefixRows(rows: readonly Row[], first: string, rest: string): Row[] {
@@ -140,7 +141,7 @@ const SGR_RESET = "\x1b[0m";
 
 interface Renderer {
 	/** Mounted panel contents, when a reply includes non-Markdown children. */
-	readonly panel?: (index: number, width: number, cellsOnly: boolean) => readonly string[] | undefined;
+	readonly panel?: (index: number, width: number, cellsOnly: boolean) => readonly Row[] | undefined;
 	readonly options: MarkdownOptions;
 	readonly styles: MarkdownStyles;
 	readonly inline: InlineEnvironment;
@@ -302,15 +303,22 @@ function styledInline(r: Renderer, tokens: readonly Token[], style: (text: strin
 	return style(renderInline(r.inline, tokens, { text: text => text, restore: stylePrefix(style) }));
 }
 
+/** Leave literal code rows intact until the outermost directive applies its padding. */
+export function renderMountedProse(source: string, width: number, fullWidth: number, options: MarkdownOptions): Row[] {
+	const tokens = lexMarkdown(source);
+	const r = createRenderer(tokens, fullWidth, options);
+	return renderBlocks(r, tokens, width, r.prose, false);
+}
+
 /** Draw a directive around mounted children. A child that cannot share cells requests a stacked layout. */
 export function renderMountedDirective(
 	token: DirectiveToken,
 	width: number,
 	options: MarkdownOptions,
 	panel: NonNullable<Renderer["panel"]>,
-): string[] {
+): Row[] {
 	const r = { ...createRenderer([], width, options), panel };
-	return renderDirective(r, token, width, r.prose).map(rowText);
+	return renderDirective(r, token, width, r.prose);
 }
 
 function renderDirective(r: Renderer, token: DirectiveToken, width: number, ctx: InlineContext): Row[] {
@@ -517,7 +525,7 @@ function renderCards(
 	for (const [index, panel] of panels.entries()) {
 		const inner = Math.max(1, limit - 4);
 		const body = r.panel
-			? r.panel(index, inner, true)
+			? r.panel(index, inner, true)?.map(rowText)
 			: renderBlocks(inColumn, panel.blocks, inner, ctx, false).map(rowText);
 		if (!body) return renderTabs(r, token, member, width, ctx);
 		const title = panel.member.title ? styledInline(r, panel.member.titleTokens, titleStyle) : "";

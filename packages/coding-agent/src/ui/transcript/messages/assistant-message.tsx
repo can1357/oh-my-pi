@@ -604,6 +604,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					renderSvg,
 					renderEmbeds,
 					directives: true,
+					streaming,
 					linked,
 				});
 				if (figures.every(figure => figure.kind === "md")) {

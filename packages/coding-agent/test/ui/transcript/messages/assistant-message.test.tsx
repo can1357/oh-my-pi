@@ -2,6 +2,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isSettled, type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -92,9 +93,9 @@ test("an aborted reply tells the host it was interrupted, an Esc interrupt drawi
 let transcript: Transcript | undefined;
 afterEach(() => transcript?.clear());
 
-/** Mounts one assistant block on a SIXEL terminal, 80 columns wide. */
-function mountSixel(factory: () => JSXNode) {
-	const caps = signal({ ...KITTY, images: "sixel" } satisfies typeof KITTY);
+/** Mounts one assistant block on an 80-column terminal with anchored images. */
+function mountSixel(factory: () => JSXNode, protocol: "sixel" | "iterm" = "sixel") {
+	const caps = signal({ ...KITTY, images: protocol } satisfies typeof KITTY);
 	const images = new TerminalImages({ capabilities: caps });
 	const env = staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps), hyperlinks: true });
 	const shell = new Transcript();
@@ -309,6 +310,70 @@ test("a fold preserves resolved links and routes clicks at the indented label", 
 	} finally {
 		setLinkSchemes(previous);
 	}
+});
+
+test("a figure-free alert does not hold a streaming reply out of scrollback", () => {
+	const prose = "One more paragraph.\n\n".repeat(30);
+	const alert = "> [!NOTE]\n> Still writing";
+	const env = staticEnvironment(loadThemeSync("dark"));
+	for (const text of [`${alert}\n\n${prose}`, `${prose}${alert}`]) {
+		const message = assistant([{ type: "text", text }], 2);
+		const node = single(
+			<AssistantMessageBlock
+				model={{ message, transient: true, finalized: false, renderEmbeds: true, renderSvg: true }}
+			/>,
+		);
+		const frame = paintNode(env, node, 80);
+		expect(frame.stable ?? 0).toBeGreaterThan(50);
+	}
+});
+
+for (const protocol of ["sixel", "iterm"] as const) {
+	test(`callout bars leave the reserved rows above a ${protocol} draw intact`, async () => {
+		const png = await new Bun.Image(Buffer.from(PNG_1X1, "base64")).resize(16, 48).png().toBase64();
+		const text = `:::note Preview\n${img("Tall", png)}\n:::`;
+		const message = assistant([{ type: "text", text }], 2);
+		const view = mountSixel(
+			() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />,
+			protocol,
+		);
+		const rows = (await view.draw()).split("\n");
+		const draw = rows.findIndex(row => row.includes("\x1b7\x1b[2A"));
+		expect(draw).toBeGreaterThan(1);
+		expect(rows.slice(draw - 2, draw).map(row => row.trim())).toEqual([RESERVED_ROW, RESERVED_ROW]);
+		expect(stripEscapes(rows[draw]!)).not.toContain("┃");
+	});
+}
+
+test("a nested figure leaves the surrounding code and its fences at column zero", async () => {
+	const code = "```js\nconst a = 1;\n```";
+	const rows = stripEscapes(
+		await drawEmbeds(`::::details Example\n:::note Code\n${code}\n\n${img("Result")}\n:::\n::::`),
+	);
+	expect(rows.split("\n").map(row => row.trimEnd())).toContain("const a = 1;");
+	expect(rows).toMatch(/^```js/m);
+});
+
+test("Tern streams the same prose node after a nested image until its container closes", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const start = `:::note Example\n${img("Result")}\n\n`;
+	const reply = (tail: string) => assistant([{ type: "text", text: start + tail }], 2);
+	const message = signal(reply("Hello **bo"));
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized: false, renderEmbeds: true, now: () => 0 }} />
+	));
+	const prose = ui.node("md");
+	expect(prose.p.stream).toBe(true);
+	message.set(reply("Hello **bold**"));
+	expect(ui.get(prose.id).p.text).toContain("bold");
+	const table = "Hello **bold**\n\n| Item | Count |\n|---|---|\n| Complete | 1 |\n| Partial";
+	message.set(reply(table));
+	expect(ui.get(prose.id).p.text).toContain("Complete");
+	expect(ui.get(prose.id).p.text).not.toContain("Partial");
+	message.set(reply(`${table} | 2 |\n:::`));
+	expect(ui.get(prose.id).p.text).toContain("Partial");
+	expect(ui.get(prose.id).p.stream).not.toBe(true);
 });
 
 test("a quoted embed stays hidden until the streaming alert closes the tag", async () => {

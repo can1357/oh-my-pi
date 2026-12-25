@@ -33,6 +33,7 @@ import {
 	linkDefinitions,
 	type Token,
 } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { groupPanels } from "@oh-my-pi/pi-tui/text/markdown/render";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "./embed";
 import { fenced, type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
@@ -48,7 +49,7 @@ export type DirectiveRun = {
 
 type Segment =
 	| DirectiveRun
-	| { readonly kind: "md"; readonly text: string }
+	| { readonly kind: "md"; readonly text: string; readonly stream?: boolean }
 	| { readonly kind: "svg"; readonly source: string }
 	| { readonly kind: "chart"; readonly table: string }
 	| { readonly kind: "embed"; readonly html: string };
@@ -64,16 +65,13 @@ export interface FigureMarkdownOptions extends FigureOptions {
 	readonly host?: EmbedHost;
 }
 
-const SVG_FENCE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*svg[ \t]*(?=[\r\n]|$)/m;
+const SVG_FENCE = /^(?: {0,3}>[ \t]?)? {0,3}(?:`{3,}|~{3,})[ \t]*svg[ \t]*(?=[\r\n]|$)/m;
+const EMBED_CANDIDATE = /^(?: {0,3}>[ \t]?)? {0,3}<(?:img|iframe)\b/im;
 const EMBED_LINE = /^ {0,3}<(?:img|iframe)\b/im;
 
 /** Cheap check before lexing a reply; false positives stay Markdown. */
 export function mightHaveFigures(text: string, svg: boolean, embeds: boolean): boolean {
-	return (
-		(svg && SVG_FENCE.test(text)) ||
-		(embeds && EMBED_LINE.test(text)) ||
-		((svg || embeds) && /^ {0,3}> *\[!/m.test(text))
-	);
+	return (svg && SVG_FENCE.test(text)) || (embeds && EMBED_CANDIDATE.test(text));
 }
 
 /**
@@ -95,6 +93,7 @@ function closedFence(raw: string): boolean {
 type SplitOptions = Pick<FigureMarkdownOptions, "charts" | "showImages" | "renderSvg" | "renderEmbeds"> & {
 	/** Flat overlays leave directives in Markdown. */
 	directives?: boolean;
+	streaming?: boolean;
 	/** Resolve prose links only, never an embed's source. */
 	linked?: (text: string) => string;
 };
@@ -102,18 +101,30 @@ type SplitOptions = Pick<FigureMarkdownOptions, "charts" | "showImages" | "rende
 /** Split a reply, preserving each figure's owning panel. */
 export function figureSegments(text: string, options: SplitOptions): Segment[] {
 	const tokens = lexMarkdown(text);
-	return splitBlocks(tokens, options);
+	return splitBlocks(tokens, options, options.streaming === true);
 }
 
-function splitBlocks(tokens: readonly Token[], options: SplitOptions, inherited?: string): Segment[] {
+function splitBlocks(
+	tokens: readonly Token[],
+	options: SplitOptions,
+	streaming: boolean,
+	inherited?: string,
+): Segment[] {
 	const nested = inherited !== undefined;
 	const local = linkDefinitions(tokens);
 	const definitions = inherited && local ? `${inherited}\n${local}` : inherited || local;
 	const segments: Segment[] = [];
 	let prose = "";
-	const flush = (): void => {
-		const trimmed = prose.replace(/^\n+/, "").trimEnd();
-		if (trimmed) segments.push({ kind: "md", text: nested && options.linked ? options.linked(trimmed) : trimmed });
+	const flush = (stream = false): void => {
+		const trimmed = (stream ? holdPartialTableRow(prose) : prose).replace(/^\n+/, "").trimEnd();
+		if (trimmed) {
+			const text = stream
+				? speculativeStreamingSource(trimmed)
+				: nested && options.linked
+					? options.linked(trimmed)
+					: trimmed;
+			segments.push({ kind: "md", text, stream });
+		}
 		prose = "";
 	};
 	const addEmbed = (html: string): boolean => {
@@ -126,9 +137,10 @@ function splitBlocks(tokens: readonly Token[], options: SplitOptions, inherited?
 		if (options.directives && isDirective(token)) {
 			const kind = DIRECTIVES[token.name].kind;
 			if (kind !== "steps" && kind !== "stats" && kind !== "tree") {
-				const panels = groupPanels(token, GROUP_MEMBER[token.name])?.map(({ member, blocks }) => ({
+				const tail = streaming && token === tokens.at(-1) && !token.closed;
+				const panels = groupPanels(token, GROUP_MEMBER[token.name])?.map(({ member, blocks }, index, group) => ({
 					title: member.title,
-					body: splitBlocks(blocks, options, definitions),
+					body: splitBlocks(blocks, options, tail && index === group.length - 1 && !member.closed, definitions),
 				}));
 				if (panels?.some(panel => panel.body.some(run => run.kind !== "md"))) {
 					flush();
@@ -185,10 +197,10 @@ function splitBlocks(tokens: readonly Token[], options: SplitOptions, inherited?
 			segments.push({ kind: "chart", table: token.raw.trimEnd() });
 		}
 	}
-	flush();
+	flush(nested && streaming);
 	if (definitions && (nested || segments.some(segment => segment.kind !== "md"))) {
 		return segments.map(segment =>
-			segment.kind === "md" ? { kind: "md", text: `${definitions}\n\n${segment.text}` } : segment,
+			segment.kind === "md" ? { ...segment, text: `${definitions}\n\n${segment.text}` } : segment,
 		);
 	}
 	return segments;
@@ -200,7 +212,7 @@ function keyOf(segment: Segment, index: number): string {
 		case "directive":
 			return `directive\0${index}:${segment.token.name}`;
 		case "md":
-			return `md\0${segment.text}`;
+			return `md\0${index}`;
 		case "svg":
 			return `svg\0${segment.source}`;
 		case "chart":
@@ -332,7 +344,9 @@ export function FigureMarkdown(
 	props: { readonly text: Reactive<string>; readonly streaming?: Reactive<boolean> } & FigureMarkdownOptions,
 ): JSXNode {
 	const streaming = (): boolean => read(props.streaming) === true;
-	const runs = computed(() => (streaming() ? [] : figureSegments(read(props.text), { ...props, directives: true })));
+	const runs = computed(() =>
+		streaming() ? [] : figureSegments(read(props.text), { ...props, streaming: false, directives: true }),
+	);
 	return (
 		<col role="omp.figures">
 			<Show when={streaming} fallback={<FigureRuns {...props} runs={runs} />}>
@@ -360,8 +374,14 @@ function FigureRuns(props: Omit<DirectiveProps, "run" | "nodeKey"> & { runs: () 
 					/>
 				);
 			}
-			case "md":
-				return <md text={initial.text} />;
+			case "md": {
+				const prose = () => {
+					const run = runs()[index()];
+					return run?.kind === "md" ? run : initial;
+				};
+				const stream = () => prose().stream || undefined;
+				return <md text={() => prose().text} stream={stream} prepared={stream} />;
+			}
 			case "svg":
 				return () =>
 					read(props.showImages) ? (
