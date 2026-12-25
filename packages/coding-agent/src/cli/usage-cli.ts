@@ -33,8 +33,8 @@ import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { actionableDisables, shortDisableCause } from "../config/auth-diagnostics";
 import { ModelRegistry } from "../config/model-registry";
-import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
@@ -623,69 +623,7 @@ function formatReloginDeadline(
 	return `  ${chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${label} — re-login within ${formatDuration(remaining)} (${reason})`)}`;
 }
 
-/**
- * Tombstones worth a row in `omp usage`: OAuth credentials torn down
- * automatically (refresh failure, upstream invalidation) and not since
- * restored. Rows the user replaced or deleted deliberately are lifecycle
- * noise, not lost capacity.
- *
- * `activeAccounts` MUST be every active stored credential, not only the
- * usage-reportable ones: a re-login restores a tombstone whether or not its
- * provider has a usage endpoint (e.g. `mcp_oauth:*` servers).
- */
-export function actionableDisables(
-	disabled: DisabledCredentialSummary[],
-	activeAccounts: UsageAccountIdentity[],
-): DisabledCredentialSummary[] {
-	return disabled.filter(summary => isActionableDisable(summary, activeAccounts));
-}
-
-function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
-	if (summary.type !== "oauth") return false;
-	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
-
-	// Do not display tombstone if there is an active account for the same provider
-	// matching the same identity (email, accountId, or org).
-	const summaryEmail = summary.email?.toLowerCase();
-	const summaryAccountId = summary.accountId?.toLowerCase();
-	const summaryOrgId = summary.orgId?.toLowerCase();
-	// A managed MCP OAuth provider id names one server login, so an identity-less
-	// tombstone there is restored by any identity-less login of that provider.
-	// Elsewhere identity-less logins can coexist (e.g. two Devin browser logins)
-	// and a sibling is not a re-login.
-	const anonymousRestorable =
-		!summaryEmail && !summaryAccountId && !summaryOrgId && isManagedMCPOAuthCredentialId(summary.provider);
-
-	const matchesActive = activeAccounts.some(account => {
-		if (account.provider !== summary.provider || account.type !== "oauth") return false;
-
-		const accountEmail = account.email?.toLowerCase();
-		const accountAccountId = account.accountId?.toLowerCase();
-		const accountOrgId = account.orgId?.toLowerCase();
-
-		if (anonymousRestorable && !accountEmail && !accountAccountId && !accountOrgId) return true;
-
-		// If email or accountId match, it's the same identity
-		if (summaryEmail && accountEmail && summaryEmail === accountEmail) return true;
-		if (summaryAccountId && accountAccountId && summaryAccountId === accountAccountId) return true;
-
-		// Fallback: if orgId matches and neither email nor accountId contradicts
-		if (summaryOrgId && accountOrgId && summaryOrgId === accountOrgId) return true;
-
-		return false;
-	});
-
-	return !matchesActive;
-}
-
-/** Human-sized disable cause: the upstream `error_description` when embedded, else the first clause. */
-function shortDisableCause(cause: string): string {
-	const description = cause.match(/\\?"error_description\\?"\s*:\s*\\?"([^"\\]+)/)?.[1];
-	if (description) return description;
-	const stripped = cause.replace(/^oauth refresh failed:\s*/i, "");
-	const clause = stripped.split(/[;\n]/, 1)[0] ?? stripped;
-	return clause.length > 80 ? `${clause.slice(0, 77)}…` : clause;
-}
+export { actionableDisables };
 
 /** Label for a disabled tombstone, masking each identity part under `--redact`. */
 function disabledIdentityLabel(summary: DisabledCredentialSummary, redaction?: Map<string, string>): string {

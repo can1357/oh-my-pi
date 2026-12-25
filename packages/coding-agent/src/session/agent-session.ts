@@ -184,6 +184,7 @@ import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SessionAccountPoolScope } from "../config/account-pools";
+import { describeUnavailableProviderAuth } from "../config/auth-diagnostics";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -12444,11 +12445,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
 			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
 				if (setupAbort.signal.aborted) return false;
+				const unavailableReason = await describeUnavailableProviderAuth(
+					this.#modelRegistry.authStorage,
+					model.provider,
+					{ signal: setupAbort.signal },
+				);
+				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
-					this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
-						? new AIError.SealedCredentialError(model.provider).message
-						: `No API key found for ${model.provider}.\n\n` +
-								`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
+					unavailableReason ??
+						`No API key found for ${model.provider}.\n\n` +
+							`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
 				);
 			}
 
