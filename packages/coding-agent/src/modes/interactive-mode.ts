@@ -1482,6 +1482,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#planReviewOverlayHandle: OverlayHandle | undefined;
 	#sessionInfoOverlayHandle: OverlayHandle | undefined;
 	#spotlightSheetHandle: OverlayHandle | undefined;
+	#spotlightPicker: OverlayHandle | undefined;
 	#jobsSheetHandle: OverlayHandle | undefined;
 	#jobsSheetTimer: NodeJS.Timeout | undefined;
 	/** The last frame presented (seeds a new recorder or stream viewer). */
@@ -1677,6 +1678,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	clearTransientSessionUi(options?: { viewOnly?: boolean; sessionReplaced?: boolean }): void {
 		this.#hideSessionInfo();
+		// Its results' originals belong to the session in view.
+		this.#spotlightPicker?.close();
 		this.#working.clear();
 		this.#presenter.clearPendingExecRuns();
 		this.hud.queue.groups.set([]);
@@ -7317,22 +7320,24 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	async #showSpotlightSheet(spotlight: SpotlightDetails, reduced: string, onDone?: () => void): Promise<void> {
 		if (this.#spotlightSheetHandle || !hasSpotlightOriginal(spotlight)) return;
-		const session = this.viewSession;
+		const { sessionManager } = this.viewSession;
+		const inView = this.#spotlightView();
 		const { url, shapedUrl } = spotlight.original;
 		const heldOut = spotlight.holdout || spotlight.gated;
 		let original: string | null;
 		let shaped: string | null = null;
 		try {
-			original = await readArtifactText(session.sessionManager, url);
-			if (original !== null && heldOut && shapedUrl)
-				shaped = await readArtifactText(session.sessionManager, shapedUrl);
+			original = await readArtifactText(sessionManager, url);
+			if (original !== null && heldOut && shapedUrl) shaped = await readArtifactText(sessionManager, shapedUrl);
 		} catch (error) {
 			// The connection to a session on a worker dropped.
-			if (this.viewSession !== session) return;
+			if (!inView()) return;
 			this.showWarning(`The original of this result cannot be read: ${errorMessage(error)}`);
 			onDone?.();
 			return;
 		}
+		// Another session came into view: spill names are its own there, and may name other results.
+		if (!inView()) return;
 		if (original === null) {
 			this.showWarning(`The original of this result is gone (${url}).`);
 			onDone?.();
@@ -7361,19 +7366,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	/** Whether the session in view now is still the one in view, for work that outlasts a view change. */
+	#spotlightView(): () => boolean {
+		const session = this.viewSession;
+		const id = session.sessionManager.getSessionId();
+		return () => this.viewSession === session && session.sessionManager.getSessionId() === id;
+	}
+
 	/**
 	 * Choose among a read group's shaped files, or a run's results under its `summary`; closing the chosen one's sheet
-	 * returns here with it selected (unless a dialog took the composer's place meanwhile: the picker never displaces one).
+	 * returns here with it selected (unless a dialog took the composer's place meanwhile: the picker never displaces
+	 * one). A view change ends it: the results belong to the session in view.
 	 */
-	#showSpotlightGroup(items: readonly SpotlightGroupItem[], selected?: string, summary?: string): void {
+	#showSpotlightGroup(items: readonly SpotlightGroupItem[], selected?: SpotlightGroupItem, summary?: string): void {
 		if (this.#spotlightSheetHandle) return;
-		this.#selectorController.showSpotlightPicker(
+		const inView = this.#spotlightView();
+		this.#spotlightPicker = this.#selectorController.showSpotlightPicker(
 			items,
 			selected,
 			item => {
-				void this.#showSpotlightSheet(item.spotlight, item.reduced, () =>
-					this.#showSpotlightGroup(items, item.toolCallId, summary),
-				);
+				if (!inView()) return;
+				void this.#showSpotlightSheet(item.spotlight, item.reduced, () => {
+					if (inView()) this.#showSpotlightGroup(items, item, summary);
+				});
 			},
 			summary,
 		);
@@ -7381,17 +7396,17 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Open the shaped results of a whole work run: the only one with an original left, or a choice among several. */
 	async #showSpotlightRun(items: readonly SpotlightGroupItem[]): Promise<void> {
-		const session = this.viewSession;
+		const { sessionManager } = this.viewSession;
+		const inView = this.#spotlightView();
 		let available: boolean[];
 		try {
-			available = await Promise.all(items.map(item => spotlightAvailable(session.sessionManager, item.spotlight)));
+			available = await Promise.all(items.map(item => spotlightAvailable(sessionManager, item.spotlight)));
 		} catch (error) {
 			// The connection to a session on a worker dropped.
-			if (this.viewSession === session)
-				this.showWarning(`The originals of this run's results cannot be read: ${errorMessage(error)}`);
+			if (inView()) this.showWarning(`The originals of this run's results cannot be read: ${errorMessage(error)}`);
 			return;
 		}
-		if (this.viewSession !== session) return;
+		if (!inView()) return;
 		const listed = items.filter((_, i) => available[i]);
 		const only = listed[0];
 		if (!only) this.showWarning("The originals of this run's results are gone.");

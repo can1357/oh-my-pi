@@ -89,6 +89,14 @@ describe("Spotlight results of a work run", () => {
 	const picker = (ui: NativeUi) => ui.node("picker").p as unknown as TspPickerProps;
 	const rows = (ui: NativeUi) => (picker(ui).items ?? []).map(item => [item.label, item.detail]);
 
+	/** Open the chooser's row `label`. */
+	const pick = (ui: NativeUi, label: string) => {
+		const item = picker(ui).items?.find(row => row.label === label)?.id;
+		if (item === undefined) throw new Error(`no row ${label}`);
+		ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item });
+	};
+	const selectedLabel = (ui: NativeUi) => picker(ui).items?.find(row => row.id === picker(ui).selected)?.label;
+
 	/** Show a session that stores its spills in `sessionManager` instead of the main one. */
 	function viewAnother(sessionManager: SessionManager): void {
 		const viewed = new Proxy(harness.session, {
@@ -143,12 +151,12 @@ describe("Spotlight results of a work run", () => {
 			"saved 725 toks in all · 1 held back, would save 300 toks · 1 not listed, original gone (saved 200 toks)",
 		);
 
-		ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item: "r2" });
+		pick(ui, "src/c.ts");
 		await shows(ui, "omp.overlay.spotlight");
 		expect(overlays(ui)).toHaveLength(1);
 		ui.type("\x1b");
 		await shows(ui, "picker");
-		expect(picker(ui).selected).toBe("r2");
+		expect(selectedLabel(ui)).toBe("src/c.ts");
 		expect(rows(ui)).toHaveLength(5);
 		ui.type("\x1b");
 		await until(() => overlays(ui).length === 0);
@@ -194,6 +202,74 @@ describe("Spotlight results of a work run", () => {
 		clickTotal(ui, notes(ui).slice(1));
 		await shows(ui, "picker");
 		expect(rows(ui).map(([label]) => label)).toEqual(["bash · new", "bash · next"]);
+	});
+
+	it("lists and opens each of several results that share a call id in one run", async () => {
+		for (const name of ["first", "second", "third"])
+			call("bash", "c1", { command: name }, await shaped(100, `${name} original\nrest`));
+		await using ui = await nativeShell(harness.mode.shell);
+		clickTotal(ui);
+		await shows(ui, "picker");
+		expect(rows(ui).map(([label]) => label)).toEqual(["bash · first", "bash · second", "bash · third"]);
+		for (const name of ["second", "third", "first"]) {
+			pick(ui, `bash · ${name}`);
+			await shows(ui, "omp.overlay.spotlight");
+			expect(JSON.stringify(ui.node("code").p)).toContain(`${name} original`);
+			ui.type("\x1b");
+			await shows(ui, "picker");
+			expect(selectedLabel(ui)).toBe(`bash · ${name}`);
+		}
+	});
+
+	it("names a file with control characters or a long path on one short line", async () => {
+		reads([
+			["r1", "src/a\tb\nc.ts", await shaped(65, "a\nb", { tool: "read" })],
+			["r2", `src/${"long/".repeat(80)}d.ts`, await shaped(90, "c\nd", { tool: "read" })],
+		]);
+		await using ui = await nativeShell(harness.mode.shell);
+		clickTotal(ui);
+		await shows(ui, "picker");
+		const labels = rows(ui).map(([label]) => String(label));
+		expect(labels).toHaveLength(2);
+		for (const label of labels) {
+			expect(label).not.toMatch(/[\t\r\n]/);
+			expect(label.length).toBeLessThanOrEqual(120);
+		}
+	});
+
+	it("closes the chooser when another agent comes into view", async () => {
+		const { mode, dir } = harness;
+		call("bash", "c1", { command: "one" }, await shaped(100, "main one\nrest"));
+		call("bash", "c2", { command: "two" }, await shaped(50, "main two\nrest"));
+		await using ui = await nativeShell(mode.shell);
+		clickTotal(ui);
+		await shows(ui, "picker");
+		viewAnother(SessionManager.create(dir, `${dir}/agent`));
+		mode.clearTransientSessionUi({ viewOnly: true });
+		await until(() => overlays(ui).length === 0);
+	});
+
+	it("opens no original read for a session that has left the view", async () => {
+		const { mode, session, dir } = harness;
+		const other = SessionManager.create(dir, `${dir}/agent`);
+		// Both sessions have a spill of the same name.
+		const trace = await shaped(100, "main original\nrest");
+		await other.saveArtifact("other original\nrest");
+		call("bash", "c1", { command: "one" }, trace);
+		await using ui = await nativeShell(mode.shell);
+		const lookup = session.sessionManager.getArtifactPath.bind(session.sessionManager);
+		const link = Promise.withResolvers<void>();
+		const held = vi.spyOn(session.sessionManager, "getArtifactPath");
+		held.mockImplementationOnce(lookup).mockImplementationOnce(async id => {
+			await link.promise;
+			return lookup(id);
+		});
+		clickTotal(ui);
+		await until(() => held.mock.calls.length === 2);
+		viewAnother(other);
+		link.resolve();
+		await Bun.sleep(100);
+		expect(overlays(ui)).toEqual([]);
 	});
 
 	it("reads the originals of the subagent in view", async () => {
@@ -269,11 +345,11 @@ describe("Spotlight results of a work run", () => {
 		await shows(ui, "picker");
 		const warned = vi.spyOn(mode, "showWarning");
 		vi.spyOn(session.sessionManager, "getArtifactPath").mockImplementation(dropped);
-		ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item: "c2" });
+		pick(ui, "bash · two");
 		await until(() => warned.mock.calls.length > 0);
 		expect(warned.mock.calls).toEqual([["The original of this result cannot be read: worker link closed"]]);
 		await shows(ui, "picker");
-		expect(picker(ui).selected).toBe("c2");
+		expect(selectedLabel(ui)).toBe("bash · two");
 	});
 
 	it("leaves a question in the composer's place alone", async () => {

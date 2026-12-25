@@ -181,14 +181,19 @@ export interface PresenterHost {
 	readonly messages: MessageFaceEnv;
 }
 
-/** Cells of a call's summary in its Spotlight label. */
+/** Cells of a result's name in its Spotlight label. */
 const SPOTLIGHT_LABEL_WIDTH = 120;
+
+/** `text` as one line of a Spotlight label: a file name may hold tabs and newlines, a multi-file read runs long. */
+function spotlightLabel(text: string): string {
+	return truncate(sanitizeDisplaySingleLine(text), SPOTLIGHT_LABEL_WIDTH);
+}
 
 /** How a call other than a read is named among a run's shaped results: its tool, then its intent or what it ran on. */
 function callLabel(call: ToolCall): string {
 	const summary = activitySummary(toolCallSummary(call.name, providerDisplayData(call.facts.args())));
-	const line = sanitizeDisplaySingleLine(shortenEmbeddedPaths(summary));
-	return line && line !== call.name ? `${call.name} · ${truncate(line, SPOTLIGHT_LABEL_WIDTH)}` : call.name;
+	const line = spotlightLabel(shortenEmbeddedPaths(summary));
+	return line && line !== call.name ? `${call.name} · ${line}` : call.name;
 }
 
 /** A settled card's shaped result, if it has one. */
@@ -202,13 +207,13 @@ function callItems(call: ToolCall): readonly SpotlightGroupItem[] {
 function groupItems(group: ReadGroup): readonly SpotlightGroupItem[] {
 	const shaped: SpotlightGroupItem[] = [];
 	for (const read of group.entries()) {
-		const item = read.result && spotlightItem(read.id, readLabel(read), read.result);
+		const item = read.result && spotlightItem(read.id, spotlightLabel(readLabel(read)), read.result);
 		if (item) shaped.push(item);
 	}
 	const unattached = group.unattached();
 	if (unattached)
 		for (const [id, result] of unattached) {
-			const label = shortenPath(spotlightDetails(result.details)?.original?.path ?? id);
+			const label = spotlightLabel(shortenPath(spotlightDetails(result.details)?.original?.path ?? id));
 			const item = spotlightItem(id, label, result);
 			if (item) shaped.push(item);
 		}
@@ -271,6 +276,9 @@ export class TranscriptPresenter {
 	readonly #rendererRevision = signal(0);
 	/** Per presented id: bumped when a refresh names it (see {@link refreshPresentation}). */
 	readonly #idRevisions = new Map<string, Signal<number>>();
+	/** Each tool block's Spotlight notice key, and how many were given out. */
+	readonly #spotlightKeys = new WeakMap<TranscriptBlock, string>();
+	#spotlightNotices = 0;
 	/** A history replay asked for and not yet drawn (one per frame however many retired blocks changed). */
 	#replayOwed = false;
 	/** The host whose frames clear {@link #replayOwed}, and how to stop watching them. */
@@ -938,13 +946,13 @@ export class TranscriptPresenter {
 			this.#watchPresentation(() => block, answer);
 			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
 			const shaped = computed(() => callItems(call));
-			const run = this.#spotlightRun(() => block, shaped);
+			const run = this.#spotlightRun(shaped);
 			const notice = (): JSXNode => {
 				const item = shaped()[0];
 				if (!item) return undefined;
 				return (
 					<SpotlightNotice
-						toolCallId={item.toolCallId}
+						noticeKey={noticeKey}
 						spotlight={item.spotlight}
 						hidden={() => display.toolActivity() === "hidden"}
 						onOpen={() => this.#host.openSpotlight?.(item.spotlight, item.reduced)}
@@ -954,7 +962,9 @@ export class TranscriptPresenter {
 			};
 			return [<ToolBlock call={call} />, notice];
 		};
+		const noticeKey = spotlightKey(++this.#spotlightNotices);
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
+		this.#spotlightKeys.set(block, noticeKey);
 		if (striking) (block as EntryTagged)[kToolStrike] = striking.peek;
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
@@ -1134,9 +1144,10 @@ export class TranscriptPresenter {
 				onChoose: items => this.#host.openSpotlightGroup?.(items),
 			};
 			const items = computed(() => groupItems(group));
-			const run = this.#spotlightRun(() => block, items);
+			const run = this.#spotlightRun(items);
 			const notice = (): JSXNode => (
 				<GroupedSpotlightNotice
+					noticeKey={noticeKey}
 					items={items()}
 					hidden={() => display.toolActivity() === "hidden"}
 					{...openers}
@@ -1146,7 +1157,9 @@ export class TranscriptPresenter {
 			const spotlight = () => (nativeRendering() && items().length > 0 ? { items: items(), openers } : undefined);
 			return [ReadGroupBlock({ group, spotlight }), notice];
 		};
+		const noticeKey = spotlightKey(++this.#spotlightNotices);
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
+		this.#spotlightKeys.set(block, noticeKey);
 		const pending: PendingTool = {
 			block,
 			group,
@@ -1173,10 +1186,10 @@ export class TranscriptPresenter {
 	}
 
 	/**
-	 * What the notice of `block`'s shaped results `items` offers for its whole work run. It is in while one of them
+	 * What the notice of a block's shaped results `items` offers for its whole work run. It is in while one of them
 	 * has an original whose saved texts exist: a run with none left keeps a plain total.
 	 */
-	#spotlightRun(block: () => TranscriptBlock, items: Accessor<readonly SpotlightGroupItem[]>): SpotlightRunProps {
+	#spotlightRun(items: Accessor<readonly SpotlightGroupItem[]>): SpotlightRunProps {
 		const host = this.#host;
 		const gone = signal<ReadonlySet<SpotlightDetails>>(new Set());
 		const checked = new Set<SpotlightDetails>();
@@ -1196,31 +1209,17 @@ export class TranscriptPresenter {
 		});
 		return {
 			inRun: () => items().some(({ spotlight }) => spotlight.original !== undefined && !gone().has(spotlight)),
-			onRun:
-				host.openSpotlightRun && (keys => host.openSpotlightRun?.(untrack(() => this.#runItems(block(), keys)))),
+			onRun: host.openSpotlightRun && (keys => host.openSpotlightRun?.(untrack(() => this.#runItems(keys)))),
 		};
 	}
 
-	/**
-	 * The shaped results of the work run holding `from`, whose notices have `keys`, in transcript order. Each is
-	 * looked up outward from `from`: another turn's call may reuse an id, and the run's own is the nearest.
-	 */
-	#runItems(from: TranscriptBlock, keys: readonly string[]): SpotlightGroupItem[] {
-		const blocks = this.#host.shell.transcript.shownBlocks();
-		const at = blocks.indexOf(from);
-		const own = at < 0 ? [] : this.#spotlightItems(from);
-		if (own.length === 0) return [];
-		const split = Math.max(0, keys.indexOf(spotlightKey(own[0]!.toolCallId)));
-		const collect = (wanted: Set<string>, step: 1 | -1): (readonly SpotlightGroupItem[])[] => {
-			const found: (readonly SpotlightGroupItem[])[] = [];
-			for (let i = at + step; wanted.size > 0 && i >= 0 && i < blocks.length; i += step) {
-				const items = this.#spotlightItems(blocks[i]!);
-				if (items.length > 0 && wanted.delete(spotlightKey(items[0]!.toolCallId))) found.push(items);
-			}
-			return found;
-		};
-		const before = collect(new Set(keys.slice(0, split)), -1).reverse();
-		return [...before, own, ...collect(new Set(keys.slice(split + 1)), 1)].flat();
+	/** The shaped results of the work run whose notices have `keys`, in transcript order. */
+	#runItems(keys: readonly string[]): SpotlightGroupItem[] {
+		const wanted = new Set(keys);
+		return this.#host.shell.transcript.shownBlocks().flatMap(block => {
+			const key = this.#spotlightKeys.get(block);
+			return key !== undefined && wanted.has(key) ? this.#spotlightItems(block) : [];
+		});
 	}
 
 	/** The shaped results a tool block's notice stands for, as a run's chooser names them. */

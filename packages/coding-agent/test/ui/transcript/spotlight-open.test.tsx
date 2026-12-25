@@ -119,7 +119,7 @@ const READ_B: SpotlightDetails = {
 describe("Spotlight notice", () => {
 	it("activates its opener through the spotlight action when it has an original", () => {
 		let opened = 0;
-		const node = single(<SpotlightNotice toolCallId="c1" spotlight={SHAPED} onOpen={() => opened++} />);
+		const node = single(<SpotlightNotice noticeKey="spotlight:1" spotlight={SHAPED} onOpen={() => opened++} />);
 		expect(node.props().actions).toEqual({ click: "spotlight" });
 		node.handlers.onAction?.("spotlight", { type: "action", key: "", act: "spotlight", mods: [] });
 		expect(opened).toBe(1);
@@ -127,9 +127,11 @@ describe("Spotlight notice", () => {
 
 	it("has no action without an original or an opener", () => {
 		const { original: _, ...held } = SHAPED;
-		const bare = single(<SpotlightNotice toolCallId="c1" spotlight={{ ...held, holdout: true }} onOpen={() => {}} />);
+		const bare = single(
+			<SpotlightNotice noticeKey="spotlight:1" spotlight={{ ...held, holdout: true }} onOpen={() => {}} />,
+		);
 		expect(bare.props().actions).toBeUndefined();
-		const unhosted = single(<SpotlightNotice toolCallId="c1" spotlight={SHAPED} />);
+		const unhosted = single(<SpotlightNotice noticeKey="spotlight:1" spotlight={SHAPED} />);
 		expect(unhosted.props().actions).toBeUndefined();
 	});
 });
@@ -304,7 +306,7 @@ describe("Spotlight picker", () => {
 		const ctx = createInteractiveModeContext();
 		const dialog = ctx.showEditorAreaDialog(() => <text spans={[{ t: "waiting for an answer" }]} />);
 		const picked: SpotlightGroupItem[] = [];
-		new SelectorController(ctx).showSpotlightPicker(files, "b", item => picked.push(item));
+		new SelectorController(ctx).showSpotlightPicker(files, files[1], item => picked.push(item));
 		expect(ctx.showEditorAreaDialog).toHaveBeenCalledTimes(1);
 		expect(dialog.closed).toBe(false);
 		expect(picked).toEqual([]);

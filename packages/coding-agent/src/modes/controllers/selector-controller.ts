@@ -469,7 +469,10 @@ export class SelectorController {
 	 * the keys back (in Tern, a click on its row folded under the picker) the picker closes, as a menu
 	 * does on a click outside it, instead of staying open where Esc no longer reaches it.
 	 */
-	#showInEditorArea(build: (done: () => void) => JSXNode, focus: OverlayOptions["focus"] = pickerFocus): void {
+	#showInEditorArea(
+		build: (done: () => void) => JSXNode,
+		focus: OverlayOptions["focus"] = pickerFocus,
+	): OverlayHandle {
 		const done = (): void => handle.close();
 		const handle = this.ctx.showEditorAreaDialog(() => build(done), { focus, onClose: () => stopDismiss() });
 		const { shell, composer } = this.ctx;
@@ -479,6 +482,7 @@ export class SelectorController {
 			});
 			return dispose;
 		});
+		return handle;
 	}
 
 	/**
@@ -811,17 +815,17 @@ export class SelectorController {
 
 	/**
 	 * Choose among a read group's shaped files, or a whole run's results under its `summary` (`selected` first, the
-	 * one last viewed); `onPick` gets the chosen one once the picker closed.
+	 * one last viewed); `onPick` gets the chosen one once the picker closed. Returns the open picker, if any.
 	 */
 	showSpotlightPicker(
 		items: readonly SpotlightGroupItem[],
-		selected: string | undefined,
+		selected: SpotlightGroupItem | undefined,
 		onPick: (item: SpotlightGroupItem) => void,
 		summary?: string,
-	): void {
+	): OverlayHandle | undefined {
 		// The picker takes the composer's place, which would close the dialog holding it unanswered.
-		if (this.ctx.editorAreaDialogOpen()) return;
-		this.#showInEditorArea(done =>
+		if (this.ctx.editorAreaDialogOpen()) return undefined;
+		return this.#showInEditorArea(done =>
 			SpotlightPicker({
 				items,
 				summary,

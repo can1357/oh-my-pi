@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The Spotlight notice under a shaped tool result: one native line (role
- * `omp.tool.spotlight`, key `spotlight:<toolCallId>`) saying what shaping
+ * `omp.tool.spotlight`, key `spotlight:<n>`, its own) saying what shaping
  * saved, with a hover card charting the original's heat. Muted for a cut
  * that was held back (held out, or kept whole for editing) or carries no
  * original, accent with a pulsing star for an applied one. The terminal
@@ -145,9 +145,9 @@ function noticeSpans(spotlight: SpotlightDetails): TspSpan[] {
 	return heldBackOf(spotlight) ? [words] : [starSpan(savingOf(spotlight)), words];
 }
 
-/** The wire key of the notice whose first (or only) result is `toolCallId`'s. */
-export function spotlightKey(toolCallId: string): string {
-	return `spotlight:${toolCallId}`;
+/** The wire key of the transcript's `n`th notice: its own, as several calls may share an id. */
+export function spotlightKey(n: number): string {
+	return `spotlight:${n}`;
 }
 
 /** What a notice offers for the whole work run it belongs to. */
@@ -179,7 +179,8 @@ function noticeActions(open: (() => void) | undefined, props: SpotlightRunProps)
 /** The notice of one shaped result. */
 export function SpotlightNotice(
 	props: SpotlightRunProps & {
-		readonly toolCallId: string;
+		/** The notice's wire key ({@link spotlightKey}). */
+		readonly noticeKey: string;
 		readonly spotlight: SpotlightDetails;
 		readonly hidden?: Reactive<boolean | undefined>;
 		/** Open the result's Spotlight sheet: a notice with an original activates it (click, Enter). */
@@ -191,7 +192,7 @@ export function SpotlightNotice(
 	return (
 		<text
 			role="omp.tool.spotlight"
-			propKey={spotlightKey(props.toolCallId)}
+			propKey={props.noticeKey}
 			tone={spotlight.original && !heldBack ? "accent" : "muted"}
 			spans={noticeSpans(spotlight)}
 			aria={heldBack ? undefined : exactAria(savingOf(spotlight))}
@@ -353,13 +354,15 @@ function indicatorCard(items: readonly SpotlightGroupItem[]): TspPropNode {
 
 /**
  * The one notice of a read group's shaped results (none: nothing). One result draws its own
- * {@link SpotlightNotice}; several share one line keyed by the first, carrying only the applied net savings (none when
+ * {@link SpotlightNotice}; several share one line, carrying only the applied net savings (none when
  * every result was held back), what held-back ones would save in its hover card beside each file's outcome.
  * Activating it opens the only result with an original through `onOpen`, or hands several to `onChoose`.
  */
 export function GroupedSpotlightNotice(
 	props: SpotlightOpeners &
 		SpotlightRunProps & {
+			/** The notice's wire key ({@link spotlightKey}). */
+			readonly noticeKey: string;
 			readonly items: readonly SpotlightGroupItem[];
 			readonly hidden?: Reactive<boolean | undefined>;
 		},
@@ -370,7 +373,7 @@ export function GroupedSpotlightNotice(
 	if (props.items.length === 1)
 		return (
 			<SpotlightNotice
-				toolCallId={first.toolCallId}
+				noticeKey={props.noticeKey}
 				spotlight={first.spotlight}
 				hidden={props.hidden}
 				onOpen={open}
@@ -382,7 +385,7 @@ export function GroupedSpotlightNotice(
 	return (
 		<text
 			role="omp.tool.spotlight"
-			propKey={spotlightKey(first.toolCallId)}
+			propKey={props.noticeKey}
 			tone={applied ? "accent" : "muted"}
 			spans={groupSpans(props.items)}
 			aria={applied ? exactAria(totalsOf(props.items).net) : undefined}
