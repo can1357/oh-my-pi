@@ -1358,6 +1358,7 @@ impl AxBackend for MacAx {
 		// The guard reads the user's front app before the element is read.
 		skylight::with_background_guard(element_pid(element)?, || {
 			require_element_read_as(element)?;
+			control::check()?;
 			control::intervention::check_press()?;
 			set_focused(element)
 		})
@@ -1863,7 +1864,9 @@ fn perform_choosing(
 /// reads its `AXEnabled`, `None` when it reports none) is refused before
 /// anything is sent: a disabled `AppKit` button still lists `AXPress` and
 /// answers it with success while its action never runs. Other actions, such as
-/// a scroll into view or a raise, still act on a disabled element.
+/// a scroll into view or a raise, still act on a disabled element. A run
+/// cancelled during the reads before, which a slow app can hold for its whole
+/// AX timeout, performs nothing.
 fn choose_action(
 	actions: &[String],
 	action: &str,
@@ -1879,6 +1882,7 @@ fn choose_action(
 			 enabled, or do what enables it first",
 		));
 	}
+	control::check()?;
 	perform(native)
 }
 
@@ -2499,7 +2503,9 @@ fn set_date_value(element: &AXUIElement, text: &str, current: f64) -> CoreResult
 		.ok_or_else(|| DesktopError::ax_failed("creating the CFDate to write failed"))?;
 	let attribute = CFString::from_str("AXValue");
 	skylight::with_background_guard(element_pid(element)?, || {
-		// The probes before can block; an app the user used meanwhile is theirs.
+		// The probes before can block; a run cancelled meanwhile writes nothing,
+		// and an app the user used meanwhile is theirs.
+		control::check()?;
 		control::intervention::check_press()?;
 		// SAFETY: The element, attribute and date remain retained for the setter.
 		let error = unsafe { element.set_attribute_value(&attribute, &value) };
@@ -2949,6 +2955,7 @@ fn insert_selected_text(
 	};
 	behind_user()?;
 	skylight::with_background_guard(pid, || {
+		control::check()?;
 		control::intervention::check_press()?;
 		set_string_value(element, "AXSelectedText", text)?;
 		verify_text_value(element, text, &expected)?;
@@ -3209,7 +3216,7 @@ fn scroll_before_press<'a>(
 }
 
 /// Sends `native`, after `scroll` when given. A failed scroll leaves the
-/// action to report its own outcome; a run cancelled during the scroll sends
+/// action to report its own outcome. A run cancelled before either sends
 /// nothing more, and nothing is sent once the user has pressed a key or
 /// clicked in the app since the call was admitted
 /// ([`control::intervention::check_press`]).
@@ -3218,6 +3225,7 @@ fn press_into_view(
 	scroll: Option<&str>,
 	mut send: impl FnMut(&str) -> AXError,
 ) -> CoreResult<()> {
+	control::check()?;
 	control::intervention::check_press()?;
 	if let Some(scroll) = scroll {
 		let _ = send(scroll);
@@ -5702,6 +5710,40 @@ mod tests {
 			run(&lower, AXError::Success, true),
 			(Err(ErrorCode::Cancelled), sent(&["axscrolltovisible"]))
 		);
+	}
+
+	#[test]
+	fn a_run_cancelled_before_the_send_sends_no_action() {
+		use super::{SCROLL_TO_VISIBLE, choose_action, press_into_view};
+		use crate::desktop::control;
+
+		// Cancelled while the reads that chose the action blocked on a slow app.
+		let source = control::CancellationSource::default();
+		let token = source.token();
+		source.cancel();
+		control::with_token_for_test(&token, || {
+			let mut sent = Vec::new();
+			let pressed = press_into_view("AXPress", Some(SCROLL_TO_VISIBLE), |action| {
+				sent.push(action.to_owned());
+				AXError::Success
+			});
+			assert_eq!(pressed.unwrap_err().code, ErrorCode::Cancelled);
+			let mut raise = || {
+				choose_action(
+					&["AXRaise".to_owned()],
+					"AXRaise",
+					|| None,
+					|native| {
+						sent.push(native.clone());
+						Ok(())
+					},
+				)
+			};
+			assert_eq!(raise().unwrap_err().code, ErrorCode::Cancelled);
+			// Takeover puts back the window it covered from inside cleanup.
+			assert!(control::cleanup(raise).is_ok());
+			assert_eq!(sent, ["AXRaise"]);
+		});
 	}
 
 	#[test]
