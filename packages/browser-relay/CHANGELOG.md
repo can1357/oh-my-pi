@@ -4,7 +4,7 @@
 
 ### Added
 
-- Extensions that sign the user in, such as password managers, can ask omp to stay out of a tab until it closes.
+- Extensions that sign the user in, such as password managers, can ask omp to stay out of a tab until it closes ([#24362](https://github.com/can1357/oh-my-pi/pull/24362) by [@prodigy4440](https://github.com/prodigy4440)).
 
 ## [19.8.13] - 2026-12-24
 
