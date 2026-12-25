@@ -45,6 +45,7 @@ import systemStub from "../prompts/system/snapcompact-system-stub.md" with { typ
 import toolResultNote from "../prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
 import { BRACKET_CONTEXT_ELLIPSIS } from "../tools/read-format";
 import { steppedExcess } from "./provider-image-budget";
+import type { SentImages, SentToolResultForms } from "./sent-images";
 
 export type SnapcompactSystemPromptMode = "none" | "agents-md" | "all";
 
@@ -778,15 +779,6 @@ export async function estimateInlineSavings(input: {
 // Provider-request transform
 // ============================================================================
 
-/** What one model was sent for each tool result during one sent-form epoch. */
-interface SentToolResultForms {
-	epoch: number;
-	/** toolCallId → sent as frames (true) or text (false). */
-	forms: Map<string, boolean>;
-	/** toolCallId → `prunedAt` stamped when the cap backstop retracted it to text. */
-	stamps: Map<string, number>;
-}
-
 interface FrameCacheEntry {
 	hash: number | bigint;
 	/** Serialized shape the frames were rendered with; a shape change re-renders. */
@@ -808,22 +800,18 @@ export class SnapcompactInlineTransformer {
 	/** Rendered tool-result frames keyed by toolCallId. */
 	#toolCache = new Map<string, FrameCacheEntry>();
 	#systemCache?: FrameCacheEntry;
-	/** Tool-result forms sent per model (`provider/id`), valid for one sent-form epoch. */
-	#sentForms = new Map<string, SentToolResultForms>();
 
-	/**
-	 * @param sentFormEpoch The model's sent-form epoch (`AgentSession.sentFormEpochFor`).
-	 *   With it, each tool result keeps the form it was first sent in, per model,
-	 *   until the epoch moves; without it, every request is planned afresh.
-	 */
 	constructor(
 		private readonly options: SnapcompactInlineOptions,
 		private readonly onToolResultSavings?: SnapcompactSavingsSink,
 		private readonly frameSink?: SnapcompactFrameSink,
-		private readonly sentFormEpoch?: (model: Model) => number,
 	) {}
 
-	async transform(context: Context, model: Model): Promise<Context> {
+	/**
+	 * With `conversation`, the conversation the request belongs to, each tool result keeps the form it was first sent in, per
+	 * model, until the epoch moves; without it, every request is planned afresh.
+	 */
+	async transform(context: Context, model: Model, conversation?: SentImages): Promise<Context> {
 		// One consistent snapshot per request, even if settings change mid-transform.
 		const options: SnapcompactInlineOptions = {
 			renderSystemPrompt: this.options.renderSystemPrompt,
@@ -833,7 +821,7 @@ export class SnapcompactInlineTransformer {
 		};
 		if (!options.renderToolResults) {
 			this.#toolCache.clear();
-			this.#sentForms.clear();
+			conversation?.toolResults.clear();
 		}
 		if (options.renderSystemPrompt === "none") this.#systemCache = undefined;
 		if (!options.renderToolResults && options.renderSystemPrompt === "none") return context;
@@ -852,7 +840,7 @@ export class SnapcompactInlineTransformer {
 		const imageReadResults = snapcompact.readerImagesReadResults(model);
 		const scan = await scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults);
 		const targets = new Map(scan.toolResults.map(built => [built.candidate.id, built]));
-		const sent = options.renderToolResults ? this.#sentFormsFor(model) : undefined;
+		const sent = options.renderToolResults ? conversation?.toolResultsFor(model) : undefined;
 
 		let systemPromptTarget: SystemPromptImageTarget | undefined;
 		let systemPromptCandidate: InlineSystemPromptCandidate | undefined;
@@ -986,19 +974,6 @@ export class SnapcompactInlineTransformer {
 
 		if (!changed) return context;
 		return { ...context, systemPrompt, messages };
-	}
-
-	/** The model's sent-form memory for its current epoch; undefined without an epoch source. */
-	#sentFormsFor(model: Model): SentToolResultForms | undefined {
-		if (!this.sentFormEpoch) return undefined;
-		const epoch = this.sentFormEpoch(model);
-		const key = `${model.provider}/${model.id}`;
-		let sent = this.#sentForms.get(key);
-		if (sent?.epoch !== epoch) {
-			sent = { epoch, forms: new Map(), stamps: new Map() };
-			this.#sentForms.set(key, sent);
-		}
-		return sent;
 	}
 
 	async #framesFor(
