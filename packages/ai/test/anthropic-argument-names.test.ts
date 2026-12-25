@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { parseLocalRefPointer } from "@oh-my-pi/omptype";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { AssistantMessage, Message, Tool } from "@oh-my-pi/pi-ai/types";
+import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	anthropicSonnet,
 	type CreateCall,
@@ -21,8 +22,7 @@ type WireTool = { name: string; input_schema: WireSchema };
 
 const ACCEPTED_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
 
-const mcpTool = (name: string, parameters: Record<string, unknown>): Tool =>
-	({ name, description: name, parameters }) as Tool;
+const mcpTool = (name: string, parameters: Record<string, unknown>): Tool => ({ name, description: name, parameters });
 
 const wireTools = (call: CreateCall): WireTool[] => call.params.tools as WireTool[];
 
@@ -118,28 +118,28 @@ describe("Anthropic tool argument names", () => {
 			...messageEnd("tool_use"),
 		]);
 		const stream = streamAnthropic(anthropicSonnet, { ...sayHiContext, tools }, { client: fragmented.client });
-		const shown = new Set<string>();
+		const previews: string[] = [];
 		for await (const event of stream) {
 			if (event.type !== "toolcall_delta") continue;
 			const [block] = event.partial.content;
-			if (block?.type === "toolCall") for (const name in block.arguments) shown.add(name);
+			if (block?.type !== "toolCall") continue;
+			previews.push(getStreamingPartialJson(block) ?? "", JSON.stringify(block.arguments));
 		}
-		// Previews are throttled, so a late argument may never show; a stand-in name never may.
-		expect(shown).toContain("$filter");
-		expect(shown).not.toContain("_filter");
+		// The TUI renders the raw text and the parsed arguments: neither may show a stand-in.
+		expect(previews.some(preview => preview.includes('"$filter"'))).toBe(true);
+		expect(previews.filter(preview => preview.includes("_filter"))).toEqual([]);
 
 		const whole = fakeClient((_attempt, call) => [
 			messageStart(),
 			...wholeBlock(0, { ...start, input: input(call) }),
 			...messageEnd("tool_use"),
 		]);
-		const result = await streamAnthropic(
-			anthropicSonnet,
-			{ ...sayHiContext, tools },
-			{ client: whole.client },
-		).result();
 		const expected = [{ arguments: { $filter: "a eq 1 ".repeat(200), top: 5 } }];
-		expect(contentOf(result)).toMatchObject(expected);
+		const wholeStream = streamAnthropic(anthropicSonnet, { ...sayHiContext, tools }, { client: whole.client });
+		for await (const event of wholeStream) {
+			if (event.type === "toolcall_start") expect(contentOf(event.partial)).toMatchObject(expected);
+		}
+		expect(contentOf(await wholeStream.result())).toMatchObject(expected);
 		expect(contentOf(await stream.result())).toMatchObject(expected);
 	});
 
@@ -260,5 +260,76 @@ describe("Anthropic tool argument names", () => {
 		const sent = wireMessages.flatMap(message => message.content).find(block => block.type === "tool_use");
 		expect(sent?.input).toEqual({ [filter]: "a eq 1", top: 5 });
 		expect(contentOf(result)).toEqual(before);
+	});
+
+	it("still rejects malformed input when an argument is named like the parse-error marker", async () => {
+		const tool = mcpTool("query", { type: "object", properties: { $_parseError: { type: "string" } } });
+		const { client } = fakeClient((attempt, call) => {
+			const [name] = Object.keys(wireTools(call)[0].input_schema.properties);
+			const json = attempt === 1 ? `{"${name}": "cut of` : `{"${name}": "fine"}`;
+			return [messageStart(), ...toolUseBlock(0, "toolu_1", "query", json), ...messageEnd("tool_use")];
+		});
+		const send = () => streamAnthropic(anthropicSonnet, { ...sayHiContext, tools: [tool] }, { client }).result();
+
+		const [malformed] = contentOf(await send()) as Array<{ arguments: Record<string, unknown> }>;
+		expect(Object.keys(malformed.arguments)).toEqual(["__parseError", "__rawJson"]);
+		expect(contentOf(await send())).toMatchObject([{ arguments: { $_parseError: "fine" } }]);
+	});
+
+	it.each([
+		["both names", { $filter: "declared", _filter: "extra" }],
+		["only the undeclared one", { _filter: "extra" }],
+	])("keeps an undeclared key apart from a stand-in in an open schema: %s", async (_label, args) => {
+		const tool = mcpTool("query", {
+			type: "object",
+			properties: { $filter: { type: "string" } },
+			additionalProperties: true,
+		});
+		const { result } = await callFirstTool([tool], () => ({}));
+		const [call] = result.content;
+		if (call.type !== "toolCall") throw new Error("expected a tool call");
+		call.arguments = args;
+		// The model repeats its earlier call exactly as the history shows it.
+		const { client } = fakeClient((_attempt, { params }) => {
+			const blocks = (params.messages as Array<{ content: Array<{ type: string; input?: unknown }> }>).flatMap(
+				message => message.content,
+			);
+			const input = JSON.stringify(blocks.find(block => block.type === "tool_use")?.input);
+			return [messageStart(), ...toolUseBlock(0, "toolu_2", "query", input), ...messageEnd("tool_use")];
+		});
+		const messages: Message[] = [
+			...sayHiContext.messages,
+			result,
+			{
+				role: "toolResult",
+				toolCallId: "toolu_1",
+				toolName: "query",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+		];
+		const repeated = await streamAnthropic(anthropicSonnet, { messages, tools: [tool] }, { client }).result();
+		expect(contentOf(repeated)).toMatchObject([{ arguments: args }]);
+		expect(Object.keys((repeated.content[0] as typeof call).arguments)).toEqual(Object.keys(args));
+	});
+
+	it("fixes whole-input constraints to the names it declares", async () => {
+		const input = { $filter: "active", nested: { $filter: 1 } };
+		const { wire } = await callFirstTool(
+			[
+				mcpTool("query", {
+					type: "object",
+					properties: { $filter: { type: "string" }, nested: {} },
+					required: ["$filter"],
+					const: input,
+					enum: [input, null],
+				}),
+			],
+			() => ({}),
+		);
+		const [filter] = Object.keys(wire[0].input_schema.properties);
+		const renamed = { [filter]: "active", nested: { $filter: 1 } };
+		expect(wire[0].input_schema).toMatchObject({ required: [filter], const: renamed, enum: [renamed, null] });
 	});
 });

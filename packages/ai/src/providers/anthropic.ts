@@ -173,7 +173,7 @@ import {
 	resolveCopilotRequestIdentity,
 	wrapFetchForCopilotFallback,
 } from "./github-copilot-headers";
-import { AnthropicArgumentNames } from "./anthropic-argument-names";
+import { AnthropicArgumentNames, type TopLevelKeyRewriter } from "./anthropic-argument-names";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
@@ -1869,6 +1869,8 @@ const streamAnthropicOnce = (
 					: undefined;
 			let replayResponse: AnthropicResponseReplay | undefined;
 			let argumentNames: ReadonlyMap<string, AnthropicArgumentNames> | undefined;
+			/** Restores the tool's argument names in the text of the calls that need it. */
+			const argumentDecoders = new WeakMap<Block, TopLevelKeyRewriter>();
 			const wireRequestDump = (body: MessageCreateParamsStreaming): RawHttpRequestDump => ({
 				provider: model.provider,
 				api: output.api,
@@ -2060,13 +2062,10 @@ const streamAnthropicOnce = (
 					}
 					clearStreamingPartialJson(block);
 				} else if (block.type === "toolCall") {
-					const finalJson =
-						block[kStreamingPartialJson].length > 0
-							? block[kStreamingPartialJson]
-							: JSON.stringify(block.arguments ?? {});
+					const streamedJson = block[kStreamingPartialJson] + (argumentDecoders.get(block)?.flush() ?? "");
+					const finalJson = streamedJson.length > 0 ? streamedJson : JSON.stringify(block.arguments ?? {});
 					// Keep malformed calls non-fatal, but never execute their auto-closed previews.
-					const parsed = parseToolCallArguments(finalJson);
-					block.arguments = argumentNames?.get(block.name)?.decode(parsed) ?? parsed;
+					block.arguments = parseToolCallArguments(finalJson);
 					if (isRecord(block.arguments) && "__parseError" in block.arguments) {
 						reportAnthropicEnvelopeAnomaly(
 							`tool_use ${block.id} arguments are not valid JSON: ${block.arguments.__parseError}`,
@@ -2554,17 +2553,22 @@ const streamAnthropicOnce = (
 									...blockIndex,
 								});
 							} else if (contentBlock.type === "tool_use") {
-								const contentIndex = openBlock(event.index, "toolCall", {
+								const name =
+									isOAuthToken || model.compat.escapeBuiltinToolNames
+										? stripClaudeToolPrefix(contentBlock.name)
+										: contentBlock.name;
+								const names = argumentNames?.get(name);
+								const input = contentBlock.input ?? {};
+								const block: Block = {
 									type: "toolCall",
 									id: contentBlock.id,
-									name:
-										isOAuthToken || model.compat.escapeBuiltinToolNames
-											? stripClaudeToolPrefix(contentBlock.name)
-											: contentBlock.name,
-									arguments: contentBlock.input ?? {},
+									name,
+									arguments: names && isRecord(input) ? names.decode(input) : input,
 									[kStreamingPartialJson]: "",
 									...blockIndex,
-								});
+								};
+								if (names) argumentDecoders.set(block, names.decodeStream());
+								const contentIndex = openBlock(event.index, "toolCall", block);
 								pushToolCallEvent({ type: "toolcall_start", contentIndex, partial: output });
 							} else if (contentBlock.type === "compaction") {
 								compactionPayload = parseAnthropicCompactionBlock(contentBlock, sourceModel.provider);
@@ -2614,19 +2618,20 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								streamedReplayUnsafeContent = true;
-								block[kStreamingPartialJson] += delta.partial_json;
+								const partialJson = argumentDecoders.get(block)?.push(delta.partial_json) ?? delta.partial_json;
+								block[kStreamingPartialJson] += partialJson;
 								const throttled = parseStreamingJsonThrottled(
 									block[kStreamingPartialJson],
 									block[kStreamingLastParseLen] ?? 0,
 								);
 								if (throttled) {
-									block.arguments = argumentNames?.get(block.name)?.decode(throttled.value) ?? throttled.value;
+									block.arguments = throttled.value;
 									block[kStreamingLastParseLen] = throttled.parsedLen;
 								}
 								pushToolCallEvent({
 									type: "toolcall_delta",
 									contentIndex,
-									delta: delta.partial_json,
+									delta: partialJson,
 									partial: output,
 								});
 							} else if (delta.type === "signature_delta") {
