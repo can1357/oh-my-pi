@@ -75,6 +75,7 @@ interface SessionOptions {
 	model?: Model;
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
+	settings?: Record<string, unknown>;
 }
 
 const FIRST_MODEL = createModel();
@@ -139,7 +140,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const session = new AgentSession({
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
 		agentKind: options.agentKind,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
@@ -343,6 +344,35 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(resumed.wireTools[0]).toEqual(READ);
 			// No byte change, no fold: the inherited cache key still routes to the cached prefix.
 			expect(resumed.promptCacheKeys[0]).toBe("parent-cache-key");
+		});
+
+		it.each([
+			["security.enabled", true],
+			["secrets.enabled", "off"],
+		])("folds a warm head when %s changed while the session was closed", async (setting, value) => {
+			const transcript = await liveTranscript(READ);
+			const resumed = fixture({
+				sessionManager: transcript.sessionManager,
+				settings: { [setting]: value },
+			});
+			resumed.changePromptInputs();
+			await roster(resumed, READ);
+			await resumed.session.prompt("second");
+
+			expect(resumed.systemPrompts[0]).toEqual(["tools:read;changed"]);
+		});
+
+		it("records a security change that renders the same head, so a later resume holds it", async () => {
+			const settings = { "secrets.enabled": "off" };
+			const transcript = await liveTranscript(READ);
+			const changed = await resume(transcript.sessionManager, { settings });
+			await changed.session.prompt("second");
+			const resumed = fixture({ sessionManager: transcript.sessionManager, settings });
+			resumed.changePromptInputs();
+			await roster(resumed, READ);
+			await resumed.session.prompt("third");
+
+			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
 		});
 
 		it("holds the head after a resumed request when /tree returns to the restored reply", async () => {

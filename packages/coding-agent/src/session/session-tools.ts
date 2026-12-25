@@ -24,7 +24,9 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import { combine } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { cfgSecretsEnabled } from "../secrets/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
@@ -414,6 +416,15 @@ interface ToolRosterNoticeDetails {
 
 const NO_ROSTER_DIFFERENCE: ToolRosterNoticeDetails = { added: [], removed: [], changed: [] };
 
+/**
+ * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
+ * holds (see the session's listener).
+ */
+export const cfgSecuritySettings = combine({
+	security: cfgSecurityEnabled,
+	secrets: cfgSecretsEnabled,
+});
+
 const parameterHashes = new WeakMap<object, string>();
 
 /** Content hash of a tool's live parameter schema as the wire renders it, memoized per schema object. */
@@ -533,6 +544,8 @@ interface CommittedHead {
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
+	/** See {@link PersistedHeadData.security}. */
+	readonly security: string | undefined;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -569,6 +582,8 @@ export interface PersistedHeadData {
 	 * still tells the model about a schema that changed under the same name. Absent in older entries.
 	 */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** The security settings the head was rendered under, serialized. Absent in older entries. */
+	readonly security?: string;
 }
 
 /** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
@@ -591,6 +606,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		}
 	}
 	const version = typeof data.version === "string" ? data.version : undefined;
+	const security = typeof data.security === "string" ? data.security : undefined;
 	const wire = data.wire;
 	if (wire === undefined) {
 		return {
@@ -599,6 +615,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			systemPrompt,
 			wire: undefined,
 			parameterHashes,
+			security,
 			...headHashes(systemPrompt, undefined),
 		};
 	}
@@ -620,6 +637,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		systemPrompt,
 		wire: restored,
 		parameterHashes,
+		security,
 		...headHashes(systemPrompt, restored),
 	};
 }
@@ -640,6 +658,8 @@ export interface HeadFold {
 	readonly toolsHash: string;
 	/** See {@link PersistedHeadData.parameterHashes}. */
 	readonly parameterHashes?: Readonly<Record<string, string>>;
+	/** See {@link PersistedHeadData.security}. */
+	readonly security?: string;
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -2160,8 +2180,8 @@ export class SessionTools {
 		);
 	}
 
-	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+	#foldOf(head: CommittedHead): PersistedHead {
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, security } = head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2169,18 +2189,24 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			security,
 		};
+	}
+
+	#securityKey(): string {
+		return JSON.stringify(cfgSecuritySettings.get(this.#host.settings));
 	}
 
 	/**
 	 * Stores the committed fields as the current model's head; `sent` when its bytes are already on the
-	 * wire. `restored` is a head the branch persisted earlier: its fold sequence and declared schemas.
+	 * wire. `restored` is a head the branch persisted earlier: its fold sequence, declared schemas and
+	 * security settings.
 	 */
 	#recordCommittedHead(
 		wire: WireTools | undefined,
 		activeToolNames: readonly string[],
 		sent: boolean,
-		restored?: { foldedAtSeq: number; parameterHashes: Readonly<Record<string, string>> | undefined },
+		restored?: Pick<PersistedHead, "parameterHashes" | "security"> & { foldedAtSeq: number },
 	): CommittedHead | undefined {
 		const model = this.#host.model();
 		if (!model) return undefined;
@@ -2199,6 +2225,7 @@ export class SessionTools {
 			parameterHashes: restored?.parameterHashes
 				? new Map(Object.entries(restored.parameterHashes))
 				: this.#liveParameterHashes(),
+			security: restored ? restored.security : this.#securityKey(),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2222,7 +2249,11 @@ export class SessionTools {
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
+			{
+				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
+				parameterHashes: restored.parameterHashes,
+				security: restored.security,
+			},
 		);
 		this.#headDrift = true;
 	}
@@ -2231,10 +2262,12 @@ export class SessionTools {
 	 * The fold sequence a persisted head counts as folded at: the restart, so a fold needs a forced event
 	 * or a cold cache. A head another omp version rendered (or one without a version) counts as folded
 	 * before the restart's forced events: an upgrade is a forced event, so it folds at its next use when
-	 * this version renders different bytes, and an identical render keeps its cache.
+	 * this version renders different bytes, and an identical render keeps its cache. So does a head
+	 * rendered under other security settings: they changed while the session was closed.
 	 */
 	#persistedFoldedAtSeq(persisted: PersistedHead): number {
-		return persisted.version === VERSION ? this.#restartSeq : this.#restartSeq - 1;
+		const sameSecurity = persisted.security === undefined || persisted.security === this.#securityKey();
+		return persisted.version === VERSION && sameSecurity ? this.#restartSeq : this.#restartSeq - 1;
 	}
 
 	/** Makes `head` (folded earlier for the now-current model) the committed head again, bytes unchanged. */
@@ -2313,16 +2346,7 @@ export class SessionTools {
 	/** The current model's committed head, as persisted. */
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
-		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
-		return {
-			modelKey,
-			systemPrompt,
-			wire,
-			promptHash,
-			toolsHash,
-			parameterHashes: Object.fromEntries(parameterHashes),
-		};
+		return head && this.#foldOf(head);
 	}
 
 	/**

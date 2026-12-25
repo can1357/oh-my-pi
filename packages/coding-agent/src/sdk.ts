@@ -315,6 +315,7 @@ import {
 	startSpotlightExperiment,
 } from "./spotlight/session";
 import {
+	cfgSecuritySettings,
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
@@ -566,15 +567,6 @@ import {
 } from "./task/settings";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
-
-/**
- * Security settings: each change applies at once, as a forced head fold, whatever the prompt cache
- * holds (see the session's listener).
- */
-const cfgSecuritySettings = combine({
-	security: cfgSecurityEnabled,
-	secrets: cfgSecretsEnabled,
-});
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
