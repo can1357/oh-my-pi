@@ -12,7 +12,11 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
-import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
+import {
+	formatProviderImageOmission,
+	parseProviderImageOmission,
+	PROVIDER_IMAGE_OMISSION_TEXT,
+} from "@oh-my-pi/pi-ai/images/shared";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -119,30 +123,19 @@ function sentImageBytes(message: Message, model: Model, metadataWire: boolean): 
 	return bytes;
 }
 
-/**
- * Images the provider-image clamps evicted for one model, valid while that model's provider prefix stays warm.
- *
- * A stateless clamp recomputes its drops per request, so a request with fewer images (a pruned result, a removed
- * attachment) brings an evicted image back and rewrites the cached prefix from there. Passing {@link for}'s set to
- * {@link clampProviderContextImages} and {@link clampProviderContextImageBytes} keeps every evicted image evicted until
- * the epoch moves (compaction, a forced head event, another sanctioned prefix rewrite). Memory is per model: epochs
- * are, and a switch back to a still-warm model must resend what its cache holds.
- */
-export class ImageEvictionMemory {
-	readonly #scopes = new Map<string, { epoch: number; evicted: Set<string> }>();
+/** On a snapcompact frame sent in place of text. */
+const kTextFrame = Symbol("providerImageBudget.textFrame");
 
-	/**
-	 * The evicted image keys of `model` for `epoch`, to pass to both clamps of one request. A moved epoch forgets the
-	 * previous evictions; the clamps prune keys whose message left the context.
-	 */
-	for(model: Pick<Model, "provider" | "id">, epoch: number): Set<string> {
-		const id = `${model.provider}/${model.id}`;
-		const scope = this.#scopes.get(id);
-		if (scope?.epoch === epoch) return scope.evicted;
-		const evicted = new Set<string>();
-		this.#scopes.set(id, { epoch, evicted });
-		return evicted;
-	}
+interface TextFrame extends ImageContent {
+	[kTextFrame]?: true;
+}
+
+/**
+ * Marks `frames` as the only copy of the text they replaced: {@link clampProviderContextImageBytes} never drops them.
+ * Set on the blocks themselves, which a frame sink finds by identity; copies made by spreading keep the mark.
+ */
+export function markTextFrames(frames: readonly TextFrame[]): void {
+	for (const frame of frames) frame[kTextFrame] = true;
 }
 
 /** Where an image's eviction key starts: the message's stable identity across requests. */
@@ -243,7 +236,7 @@ interface ImageBudgetState {
 	kept?: ReadonlySet<Message>;
 	/** Where set, accrues the text bytes evicted computer screenshots send instead ({@link clampToolResultMessage}). */
 	fallbackTextBytes?: number;
-	/** Image keys always dropped; every image this clamp drops joins them ({@link ImageEvictionMemory}). */
+	/** Image keys always dropped; every image this clamp drops joins them (`SentImages.evictedFor`). */
 	evicted?: Set<string>;
 }
 
@@ -274,7 +267,10 @@ function clampContent(
 			}
 			if (needsImageDrop(state)) {
 				const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : inlineImageBytes(part, state.model);
-				if (state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0)) {
+				if (
+					state.remainingDrops > 0 ||
+					(state.inlineBytes > state.byteBudget && bytes > 0 && !(part as TextFrame)[kTextFrame])
+				) {
 					clamped ??= content.slice(0, index);
 					if (state.remainingDrops > 0) state.remainingDrops--;
 					state.inlineBytes -= bytes;
@@ -287,6 +283,14 @@ function clampContent(
 		clamped?.push(part);
 	}
 	if (!clamped) return undefined;
+	// One note per message, whichever pass dropped the images: the next request drops them all in one pass, and must
+	// send the same bytes.
+	const last = clamped.at(-1);
+	const noted = last?.type === "text" ? parseProviderImageOmission(last.text) : undefined;
+	if (noted !== undefined) {
+		clamped.pop();
+		dropped += noted;
+	}
 	// An image-only message would otherwise go out empty; converters skip
 	// zero-block messages, silently losing the turn (e.g. an oversized pasted image).
 	if (clamped.length === 0) return [IMAGE_OMISSION];
@@ -391,7 +395,7 @@ export function steppedExcess(excess: number, budget: number, stepPercent = DEFA
  * budget is always fully spendable and the clamp never evicts an input image
  * on behalf of a model output.
  *
- * With `evicted` ({@link ImageEvictionMemory.for}), images it holds are always dropped, the steps are counted over the
+ * With `evicted` (`SentImages.evictedFor`), images it holds are always dropped, the steps are counted over the
  * rest, and every newly dropped image joins it: fewer images never bring an evicted one back.
  */
 export function clampProviderContextImages(
@@ -534,7 +538,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
  * budget and, where the host sets a `request-body-byte-limit`, what the request's other bytes leave of that limit.
  * Runs after URL/provider-file decoration: blocks the provider receives as references carry no inline bytes.
  *
- * With `evicted` ({@link ImageEvictionMemory.for}), images it holds are always dropped, even from the newest messages
+ * With `evicted` (`SentImages.evictedFor`), images it holds are always dropped, even from the newest messages
  * a body limit protects; the budget is spent on the rest, and every newly dropped image joins it.
  */
 export function clampProviderContextImageBytes(
