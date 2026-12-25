@@ -604,6 +604,7 @@ export class CredentialSelector {
 		providerKey: string;
 		provider: string;
 		order: number[];
+		spread: boolean;
 		planGate: PlanGate | undefined;
 		tier: ServiceTierPreference | undefined;
 		waitForTierUsage: boolean;
@@ -686,6 +687,12 @@ export class CredentialSelector {
 			}
 		}
 
+		// Inference-only accounts learn quota only after serving a request. Without
+		// exploration the first account with headers wins every cold conversation.
+		const headersOnly =
+			args.spread &&
+			usageResults.every(result => !result?.usage || result.usage.metadata?.source === "ratelimit-headers");
+
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
@@ -726,6 +733,7 @@ export class CredentialSelector {
 					remainingFraction !== undefined &&
 					remainingFraction * 100 >= policy.reclaimAbovePct,
 				usageMeasured,
+				sampleUnmeasured: headersOnly && orderPos === 0 && !usageMeasured,
 				hasPriorityBoost:
 					strategy?.hasPriorityBoost?.(primary, primaryUncapped, args.rankingContext, usage) ?? false,
 				planPriority: planPriority(args.planGate, usage),
@@ -867,16 +875,24 @@ export class CredentialSelector {
 		// sibling — this respects the residual value of a same-account shared static prefix that other
 		// workspace traffic may have kept warm, while still rotating away from a clearly-worse account.
 		const baseRankingOrder = credentials.map((_credential, index) => index);
+		const spread =
+			provider === "anthropic" &&
+			sessionPreferredIndex === undefined &&
+			this.#deps.affinity.spreads(provider, sessionId);
+		// A spread conversation keeps its hashed order inside each priority tier, so
+		// equal priorities still spread new conversations across the accounts.
+		const tierOrder = spread ? order : baseRankingOrder;
 		const policyOrder = hasPriorityPolicy
-			? [...baseRankingOrder].sort((leftIndex, rightIndex) => {
+			? // The sort is stable: equal priorities keep their `tierOrder` position.
+				[...tierOrder].sort((leftIndex, rightIndex) => {
 					const leftPriority =
 						this.#deps.policies.forCredential(provider, credentials[leftIndex]!.credential)?.priority ?? 0;
 					const rightPriority =
 						this.#deps.policies.forCredential(provider, credentials[rightIndex]!.credential)?.priority ?? 0;
-					return rightPriority - leftPriority || leftIndex - rightIndex;
+					return rightPriority - leftPriority;
 				})
 			: order;
-		let rankingOrder = shouldRank && sessionId ? baseRankingOrder : policyOrder;
+		let rankingOrder = shouldRank && sessionId && !spread ? baseRankingOrder : policyOrder;
 		const sessionPreferredRankingPos =
 			shouldRank && sessionId && sessionPreferredIndex !== undefined && !hasPlanRequirement
 				? credentials.findIndex(entry => entry.index === sessionPreferredIndex)
@@ -895,6 +911,7 @@ export class CredentialSelector {
 					tier,
 					waitForTierUsage: !sessionPinIsExplicit,
 					order: rankingOrder,
+					spread,
 					credentials,
 					credentialIds,
 					options,
