@@ -2976,7 +2976,11 @@ describe("agentLoop passive additionalContext", () => {
 		const notice = createUserMessage("a job finished");
 		const stream = agentLoopContinue(
 			{ systemPrompt: [""], messages: [createUserMessage("start over"), tail], tools: [echoTool()] },
-			{ model: mock.model, convertToLlm: identityConverter, ...asideOnce("hasQueuedAsides", () => true, notice) },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getAsideMessages: async boundary => (boundary === "work" ? [() => notice] : []),
+			},
 			undefined,
 			mock.stream,
 		);
