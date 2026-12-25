@@ -668,9 +668,14 @@ describe("tool roster changes against a warm prompt cache", () => {
 			baseUrl: "https://api.openai.com/v1",
 			compat: { ...FIRST_MODEL.compat, supportsAdditionalTools: true },
 		} as Model;
+		/** Anthropic tool controls, which can also take a tool back. */
+		const REMOVING_MODEL = {
+			...CARRYING_MODEL,
+			compat: { ...FIRST_MODEL.compat, supportsMidConversationToolChanges: true },
+		} as Model;
 
-		async function removedAfterFirstTurn(sessionManager = SessionManager.inMemory()) {
-			const harness = fixture({ model: CARRYING_MODEL, sessionManager });
+		async function removedAfterFirstTurn(sessionManager = SessionManager.inMemory(), model = CARRYING_MODEL) {
+			const harness = fixture({ model, sessionManager });
 			harness.session.getToolByName("bash")!.parameters = parameters(PATH_FIRST);
 			await roster(harness);
 			await harness.session.prompt("first");
@@ -727,7 +732,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		});
 
 		it("offers a tool that returned while another model was current after the switch back", async () => {
-			const harness = await removedAfterFirstTurn();
+			const harness = await removedAfterFirstTurn(undefined, REMOVING_MODEL);
 			await harness.session.prompt("removed");
 			harness.session.agent.setModel(SECOND_MODEL);
 			await harness.session.prompt("on the second model");
@@ -735,7 +740,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 			await harness.session.prompt("returned on the second model");
 			const before = notices(harness).length;
 
-			harness.session.agent.setModel(CARRYING_MODEL);
+			harness.session.agent.setModel(REMOVING_MODEL);
 			await harness.session.prompt("back on the first");
 
 			expect(harness.wireTools.at(-1)).toEqual(BOTH);
@@ -746,16 +751,43 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 		it("offers a removed tool that is back when the session resumes, without a notice", async () => {
 			const sessionManager = SessionManager.inMemory();
-			const live = await removedAfterFirstTurn(sessionManager);
+			const live = await removedAfterFirstTurn(sessionManager, REMOVING_MODEL);
 			await live.session.prompt("removed");
 
-			const resumed = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: BOTH });
+			const resumed = fixture({ model: REMOVING_MODEL, sessionManager, startupTools: BOTH });
 			resumed.session.getToolByName("bash")!.parameters = parameters(PATH_FIRST);
 			await resumed.session.prompt("returned");
 
 			expect(resumed.wireTools).toEqual([BOTH]);
 			expect(resumed.wireSchemas[0]?.bash).toEqual(live.wireSchemas[0]?.bash);
 			expect(notices(resumed)).toHaveLength(0);
+		});
+
+		it.each([
+			["another model was current", false],
+			["the session was closed", true],
+		])("tells a model that cannot take a tool back about one removed while %s", async (_label, resumes) => {
+			const sessionManager = SessionManager.inMemory();
+			const live = fixture({ model: CARRYING_MODEL, sessionManager });
+			await roster(live);
+			await live.session.prompt("first");
+			let harness = live;
+			if (resumes) {
+				harness = fixture({ model: CARRYING_MODEL, sessionManager, startupTools: READ });
+			} else {
+				live.session.agent.setModel(SECOND_MODEL);
+				// Before the second model's first request, so its head folds without a notice.
+				await roster(live, READ);
+				await live.session.prompt("on the second model");
+				expect(notices(live)).toHaveLength(0);
+				live.session.agent.setModel(CARRYING_MODEL);
+			}
+
+			await harness.session.prompt("back");
+			await harness.session.prompt("again");
+
+			expect(harness.wireTools.at(-1)).toEqual(BOTH);
+			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: ["bash"], changed: [] } }]);
 		});
 
 		it("tells changed parameters of two tools once while one of them is removed and returns", async () => {

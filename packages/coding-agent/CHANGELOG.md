@@ -12,7 +12,7 @@
 - A parent and its subagents no longer sit blocked for minutes when all of them `wait` on each other: the last one to wait is told at once who is waiting on it ([#24146](https://github.com/can1357/oh-my-pi/issues/24146), [#24224](https://github.com/can1357/oh-my-pi/pull/24224) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - The setup wizard's composer step again previews each layout with its status line, including the default Status Band ([#23640](https://github.com/can1357/oh-my-pi/issues/23640), [#24171](https://github.com/can1357/oh-my-pi/pull/24171) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - In `bash` on Linux, `cmd | diff - <(program)` and `cmd | while read f; do program "$f" & done` no longer skip or reorder input that a running program inherited but never read ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- Fixed a tool that was removed mid-session and came back, such as after an MCP server reconnects, staying unavailable to Claude and GPT until the prompt cache expired. If it comes back with other parameters, the model is now told.
+- Fixed a tool that was removed mid-session and came back, such as after an MCP server reconnects, staying unavailable to Claude and GPT until the prompt cache expired. If it comes back with other parameters, the model is now told. On GPT, a tool that comes back while another model is in use or the session is closed can still wait for the cache to expire.
 - Fixed an MCP server's changed tool parameters never reaching the model when the tool's description stayed the same. The new parameters are now declared once the prompt cache has expired.
 ### Added
 

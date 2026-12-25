@@ -108,7 +108,7 @@ import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
-import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
+import { carriesToolChanges, sendsAdditionalTools } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { cfgApplyToolChangesImmediately } from "./context-settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import {
@@ -2196,6 +2196,15 @@ export class SessionTools {
 	}
 
 	/**
+	 * {@link #carryRoster} for a roster that moved while another model was current, or before a resume. OpenAI's
+	 * `additional_tools` cannot take a tool back, so there the difference stays held and the roster notice tells it.
+	 */
+	#carryMissedRoster(): void {
+		const model = this.#host.model();
+		if (model && !sendsAdditionalTools(model)) this.#carryRoster();
+	}
+
+	/**
 	 * Schema hashes of each live tool; names `kept` declares keep the hashes they were declared with, also while
 	 * withdrawn: a carried removal leaves the tool declared, so it returns with that schema.
 	 */
@@ -2352,8 +2361,7 @@ export class SessionTools {
 				return;
 			}
 			if (!this.#headDrift || !this.#headFoldAllowed(false)) {
-				// The roster may have moved while another model was current, or before a resume.
-				this.#carryRoster();
+				this.#carryMissedRoster();
 				return;
 			}
 			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
@@ -2573,7 +2581,7 @@ export class SessionTools {
 		// request's model call: it declares the live roster itself, so there is nothing to tell.
 		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
 		// A roster the reconcile before this request's model call would carry is no news either.
-		this.#carryRoster();
+		this.#carryMissedRoster();
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
 		const declared = new Set(head.activeToolNames);
