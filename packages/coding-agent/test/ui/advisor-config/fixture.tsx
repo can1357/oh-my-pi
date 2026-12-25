@@ -9,6 +9,7 @@ import { createRoot, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { WatchdogConfigDoc } from "../../../src/advisor/advisor-config-types";
 import { resolveModelOverride } from "../../../src/config/model-resolver";
+import { Settings } from "../../../src/config/settings";
 import {
 	AdvisorConfigOverlay,
 	type AdvisorConfigCallbacks,
@@ -120,6 +121,27 @@ const CASES: Record<string, CaseOptions> = {
 			],
 		}),
 		withData: false,
+	},
+	// Selectors that only resolve to a model: role aliases, fallback lists and a partial name.
+	"indirect-models": {
+		doc: () => ({
+			advisors: [
+				{ name: "Alias", model: "@smol" },
+				{ name: "List", model: "anthropic/claude-haiku:off, ollama/llama-3.1-70b" },
+				{ name: "Partial name", model: "haiku" },
+				{ name: "Alias with levels", model: "@deep" },
+				{ name: "List with levels", model: "anthropic/claude-sonnet-4-5:high, anthropic/claude-haiku" },
+			],
+		}),
+		withData: false,
+		deps: {
+			resolveModel: selector =>
+				resolveModelOverride(
+					[selector],
+					{ getAvailable: () => models },
+					Settings.isolated({ modelRoles: { deep: "anthropic/claude-sonnet-4-5" } }),
+				).model,
+		},
 	},
 	"scope-switch-dirty": { doc: mainDoc, withData: false },
 	"empty-seeded": {

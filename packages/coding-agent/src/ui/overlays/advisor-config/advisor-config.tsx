@@ -37,6 +37,7 @@ import {
 	formatCompactQuota,
 	type WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
+import { normalizeModelPatternList } from "../../../config/model-resolver";
 import { getThinkingLevelMetadata, parseThinkingLevel } from "../../../thinking/levels";
 import { fuzzyRank } from "../../../utils/fuzzy";
 import { sanitizeDisplayWarning, sanitizeDisplayWarnings } from "../../../utils/render-utils";
@@ -462,9 +463,21 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		showDetail(index);
 	};
 
-	/** Whether `selector` is the model already configured, whatever its spelling or level (`:auto`, `:off`). */
-	const isConfiguredModel = (index: number, selector: string): boolean =>
-		untrack(() => modelChoice(advisors()[index])?.selected) === selector;
+	/**
+	 * Whether the advisor names the model `selector` itself, by full or bare id and at any level (`:auto`, `:off`)
+	 * or upstream pin. A role alias, fallback list or partial name only resolves to it for now, so a pick replaces it.
+	 */
+	const isConfiguredModel = (index: number, selector: string): boolean => {
+		const advisor = untrack(advisors)[index];
+		if (untrack(() => modelChoice(advisor)?.selected) !== selector) return false;
+		const patterns = normalizeModelPatternList(advisor?.model);
+		if (patterns.length !== 1) return false;
+		const configured = patterns[0]!.toLowerCase();
+		const full = selector.toLowerCase();
+		return [full, full.slice(full.indexOf("/") + 1)].some(
+			name => configured === name || configured.startsWith(`${name}:`) || configured.startsWith(`${name}@`),
+		);
+	};
 
 	const pickModel = (index: number, selector: string): void => {
 		const entry = untrack(models).find(candidate => candidate.selector === selector);

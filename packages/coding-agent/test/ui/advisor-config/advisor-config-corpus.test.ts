@@ -204,6 +204,32 @@ test("picking a configured model without thinking levels again is no change, ano
 	expect(model).toBe("ollama/llama-3.1-70b");
 });
 
+for (const [index, name, pick, levels] of [
+	[0, "a role alias", "anthropic/claude-haiku", false],
+	[1, "a fallback list", "anthropic/claude-haiku", false],
+	[2, "a partial name", "anthropic/claude-haiku", false],
+	[3, "a role alias, with thinking levels", "anthropic/claude-sonnet-4-5", true],
+	[4, "a fallback list, with thinking levels", "anthropic/claude-sonnet-4-5", true],
+] as const) {
+	test(`picking the model it resolves to replaces ${name}`, async () => {
+		let model: string | undefined;
+		await using sheet = await openNative(async doc => {
+			model = doc.advisors[index]?.model;
+		}, "indirect-models");
+		sheet.act("page", `advisor:${index}`);
+		sheet.openRow("model");
+		// The picker opens on the pick: the selector resolves to it.
+		expect(sheet.ui.node("picker").p.selected).toBe(pick);
+		await sheet.choose(pick);
+		if (levels) expect(sheet.ui.node("picker").p.title).toBe("Thinking level");
+		sheet.close();
+		expect(sheet.overlay.closed).toBe(false);
+		await sheet.choose("save");
+		expect(model).toBe(pick);
+		expect(sheet.overlay.closed).toBe(true);
+	});
+}
+
 test("closing over a highlighted option does not pick it", async () => {
 	for (const [row, item] of [
 		["model", "anthropic/claude-haiku"],
