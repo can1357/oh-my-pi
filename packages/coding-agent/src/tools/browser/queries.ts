@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type { ElementHandle, Page } from "puppeteer-core";
@@ -151,34 +152,49 @@ export function enrichElementQueries<T extends ElementHandle>(
 	return enriched;
 }
 
+/** What `tab.waitForText` tests text with: a string matches in any case, or all of the text with `exact`. */
+export function waitTextPattern(text: string | RegExp, exact = false): { source: string; flags: string } {
+	if (types.isRegExp(text)) return { source: text.source, flags: text.flags };
+	const literal = RegExp.escape(String(text));
+	return exact ? { source: `^${literal}$`, flags: "" } : { source: literal, flags: "i" };
+}
+
+/** `tab.waitForText(…)` as its errors name it. */
+export function waitTextLabel(text: string | RegExp): string {
+	return `tab.waitForText(${types.isRegExp(text) ? String(text) : JSON.stringify(text)})`;
+}
+
+/**
+ * Page-side: whether a {@link waitTextPattern} matches the trimmed text of `element` (the body when null). The page
+ * runs the pattern, so one that backtracks for long cannot stall omp. Self-contained, so cmux embeds its source.
+ */
+export function textMatches(element: Element | null, source: string, flags: string): boolean {
+	type TextNode = { innerText?: string; textContent: string | null };
+	const page = globalThis as unknown as { document: { body: TextNode | null } };
+	const node: TextNode | null = element ?? page.document.body;
+	return new RegExp(source, flags).test((node?.innerText ?? node?.textContent ?? "").trim());
+}
+
 /** Wait until text appears in the document body or a scoped element. */
 export async function waitForPageText(
 	page: Page,
-	text: string,
+	text: string | RegExp,
 	opts: { timeout: number; selector?: string; exact?: boolean; signal: AbortSignal },
 ): Promise<void> {
 	const deadline = Date.now() + opts.timeout;
-	const readBody = () =>
-		page.evaluate(
-			() =>
-				(globalThis as unknown as { document: { body?: { innerText?: string } } }).document.body?.innerText ?? "",
-		);
+	const { selector, signal } = opts;
+	const { source, flags } = waitTextPattern(text, opts.exact);
 	while (Date.now() <= deadline) {
-		let content: string | null;
 		try {
-			content = opts.selector
-				? await queryText(page, opts.selector, opts.signal)
-				: await untilAborted(opts.signal, readBody);
+			const found = selector
+				? await withFirst(page, selector, signal, false, handle => handle.evaluate(textMatches, source, flags))
+				: await untilAborted(signal, () => page.evaluate(textMatches, null, source, flags));
+			if (found) return;
 		} catch (error) {
 			// The text may well be on the page a navigation is bringing in; read that one on the next poll.
-			if (opts.signal.aborted || !isNavigatedContextError(error)) throw error;
-			content = null;
+			if (signal.aborted || !isNavigatedContextError(error)) throw error;
 		}
-		if (content !== null) {
-			const candidate = content.trim();
-			if (opts.exact ? candidate === text : candidate.includes(text)) return;
-		}
-		await untilAborted(opts.signal, () => Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now()))));
+		await untilAborted(signal, () => Bun.sleep(Math.min(100, Math.max(1, deadline - Date.now()))));
 	}
-	throw new ToolError(`tab.waitForText(${JSON.stringify(text)}) timed out after ${opts.timeout}ms`);
+	throw new ToolError(`${waitTextLabel(text)} timed out after ${opts.timeout}ms`);
 }
