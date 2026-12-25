@@ -6,7 +6,13 @@ import { isRosterManagedModel, providerEntry } from "@oh-my-pi/pi-catalog/compat
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
-import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import {
+	apiServesKind,
+	type InputModality,
+	modelKind,
+	type ModelKind,
+	runnerApiKind,
+} from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER, stencilModelBaseUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createConfigHeaderResolver } from "./resolve-config-value";
@@ -249,7 +255,7 @@ export interface ModelPatch {
 	kind?: ModelKind;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	imageInputDecoder?: Model<Api>["imageInputDecoder"];
 	imageCountBudget?: number;
 	snapcompactShape?: Model<Api>["snapcompactShape"];
@@ -298,7 +304,10 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		if (result.thinking?.unverified) delete result.thinking;
 	}
 	if (patch.thinking !== undefined) result.thinking = patch.thinking;
-	if (patch.input !== undefined) result.input = patch.input;
+	if (patch.input !== undefined) {
+		result.input = patch.input;
+		result.inputConfig = patch.input;
+	}
 	if (patch.tokenizer !== undefined) result.tokenizer = patch.tokenizer;
 	if (patch.imageInputDecoder !== undefined) result.imageInputDecoder = patch.imageInputDecoder;
 	if (patch.imageCountBudget !== undefined) result.imageCountBudget = patch.imageCountBudget;
@@ -380,8 +389,6 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	// compat must not replace it with the catalog's baseline limits.
 	built.contextWindow = result.contextWindow;
 	built.maxTokens = result.maxTokens;
-	// Explicit input and cost patches outrank catalog corrections.
-	if (patch.input !== undefined) built.input = patch.input;
 	// Patches never change model identity. Preserve already-resolved pricing,
 	// including earlier custom prices and the deliberate absence of a schedule.
 	built.cost = result.cost;
