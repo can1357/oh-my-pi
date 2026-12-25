@@ -32,6 +32,7 @@ export interface KeybindingConflict {
 const YIELDING_DEFAULTS: Partial<Record<Keybinding, KeyId>> = {
 	"app.message.followUp": "ctrl+q",
 	"app.message.dequeue": "shift+up",
+	"tui.input.cyclePrediction": "alt+.",
 };
 
 /** Chords lowercased (config chords are case-insensitive) and deduplicated, in configured order. */

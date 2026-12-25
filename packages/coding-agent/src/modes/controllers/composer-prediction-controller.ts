@@ -83,6 +83,7 @@ export class ComposerPredictionController {
 	#abort: AbortController | undefined;
 	/** Reactive: the composer's ghost reads {@link choices}, so offering or retiring repaints it. */
 	readonly #prediction = signal<Prediction | undefined>(undefined);
+	#unsubscribeMessages: (() => void) | undefined;
 	#restoredBranch: { entryId: string; leafId: string | null; current: boolean } | undefined;
 
 	constructor(ctx: PredictionContext, options: { deadlineMs?: number; meterProvider?: MeterProvider } = {}) {
@@ -148,7 +149,7 @@ export class ComposerPredictionController {
 					leafId: session.sessionManager.getLeafId(),
 					current: true,
 				};
-				this.#prediction.set({
+				this.#publish({
 					choices,
 					source: {
 						session,
@@ -226,6 +227,8 @@ export class ComposerPredictionController {
 	cancel(): void {
 		this.#abort?.abort();
 		this.#abort = undefined;
+		this.#unsubscribeMessages?.();
+		this.#unsubscribeMessages = undefined;
 		const prediction = this.#prediction.peek();
 		this.#restoredBranch = undefined;
 		if (!prediction) return;
@@ -284,6 +287,10 @@ export class ComposerPredictionController {
 				},
 			});
 			const choices = parseComposerPredictionReply(replyText, alternatives);
+			// The user can disable alternatives while the multi-line request is in flight.
+			if (choices && choices.length > 1 && !cfgComposerPredictionAlternatives.get(this.#ctx.settings)) {
+				choices.length = 1;
+			}
 			if (!choices && assistantMessage.stopReason === "length") {
 				logger.debug("Composer prediction ran out of output tokens before a usable reply", {
 					model: source.model,
@@ -293,7 +300,7 @@ export class ComposerPredictionController {
 			outcome = this.#offer(source, abort, choices);
 			if (outcome === "offered") {
 				offered = choices?.length;
-				offeredReply = replyText;
+				offeredReply = choices?.join("\n");
 			}
 		} catch (error) {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
@@ -311,8 +318,16 @@ export class ComposerPredictionController {
 		if (!this.#isCurrent(source)) return "stale";
 		if (!choices) return "skipped";
 		// Counted as shown by the composer's first frame that paints it (`shown()`), not here.
-		this.#prediction.set({ choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
+		this.#publish({ choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
 		return "offered";
+	}
+
+	#publish(prediction: Prediction): void {
+		// Idle context appends need not start a turn or change the draft. Retire the cached ghost and counter together.
+		this.#unsubscribeMessages = prediction.source.session.sessionManager.onMessagesChanged?.(() => {
+			if (!this.#isCurrent(prediction.source)) this.cancel();
+		});
+		this.#prediction.set(prediction);
 	}
 
 	/**

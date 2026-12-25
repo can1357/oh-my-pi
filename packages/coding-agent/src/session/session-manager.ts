@@ -1489,6 +1489,7 @@ export class SessionManager {
 	 * back to the most-recent session instead of being treated as a fresh crumb.
 	 */
 	#breadcrumbFresh = false;
+	#messagesChangedCallbacks = new Set<() => void>();
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
@@ -2728,6 +2729,15 @@ export class SessionManager {
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
+		if (this.#messagesChangedCallbacks.size && (entry.type === "message" || entry.type === "custom_message")) {
+			for (const callback of Array.from(this.#messagesChangedCallbacks)) {
+				try {
+					callback();
+				} catch (err) {
+					logger.warn("SessionManager: message change hook failed", { error: String(err) });
+				}
+			}
+		}
 		const callback = this.onEntryAppended;
 		if (callback) {
 			try {
@@ -4540,6 +4550,13 @@ export class SessionManager {
 
 	getSessionName(): string | undefined {
 		return this.#sessionName;
+	}
+
+	onMessagesChanged(cb: () => void): () => void {
+		this.#messagesChangedCallbacks.add(cb);
+		return () => {
+			this.#messagesChangedCallbacks.delete(cb);
+		};
 	}
 
 	onSessionNameChanged(cb: () => void): () => void {
