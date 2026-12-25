@@ -12445,8 +12445,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!apiKey && !(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))) {
 				if (setupAbort.signal.aborted) return false;
 				throw new PromptPreflightError(
-					`No API key found for ${model.provider}.\n\n` +
-						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
+					this.#modelRegistry.authStorage.credentials.isSealed(model.provider)
+						? new AIError.SealedCredentialError(model.provider).message
+						: `No API key found for ${model.provider}.\n\n` +
+								`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
 				);
 			}
 
