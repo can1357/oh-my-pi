@@ -49,6 +49,8 @@ function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean {
 
 /** When a send went out: wall-clock `ts`, and `seq` to order sends within one millisecond. */
 interface SendMark {
+	from: string;
+	kind: "direct" | "progress" | "relay" | "broadcast" | "job";
 	ts: number;
 	seq: number;
 	/** The message's opening text (see {@link excerptOf}), for notices that quote an ask or a promise. */
@@ -56,8 +58,87 @@ interface SendMark {
 	/** A registry name can be reused by a different agent, even within one millisecond. */
 	senderGeneration?: number;
 	recipientGeneration?: number;
-	/** It answered what the recipient had asked the sender; see {@link UnansweredSend.answerSeq}. */
-	answer?: boolean;
+	/** The recipient's run when delivery began, before the message could wake it. */
+	recipientRunStartedAt?: number;
+	/** Pending until the receiver returns. Failed sends have no effect on the exchange. */
+	delivered?: boolean;
+}
+
+interface OpenSend {
+	mark: SendMark;
+	answer: boolean;
+	promise?: string;
+	jobReplied?: boolean;
+}
+
+/** A parked launch may have no registry ref yet. */
+function sameGeneration(left: number | undefined, right: number | undefined): boolean {
+	return left === undefined || right === undefined || left === right;
+}
+
+/** Each direct send settles the reverse direction, leaving at most one open message between two agents. */
+function advanceExchange(open: OpenSend | undefined, mark: SendMark): OpenSend | undefined {
+	if (mark.kind === "broadcast") return open;
+	const reverse =
+		open &&
+		open.mark.from !== mark.from &&
+		sameGeneration(open.mark.senderGeneration, mark.recipientGeneration) &&
+		sameGeneration(open.mark.recipientGeneration, mark.senderGeneration);
+	if (mark.kind === "direct") {
+		// An answer may ask a question back. The original asker still awaits
+		// the outcome after responding to that follow-up.
+		const answer =
+			!!reverse &&
+			open.mark.ts >= (mark.recipientRunStartedAt ?? 0) &&
+			(open.promise !== undefined || (!open.jobReplied && !open.answer));
+		return { mark, answer };
+	}
+	if (!reverse) return open;
+	if (mark.kind === "relay") return undefined;
+	if (mark.kind === "progress") return { ...open, promise: mark.excerpt };
+	return { ...open, jobReplied: true };
+}
+
+/**
+ * Receivers may send and await more messages before returning. Never block
+ * delivery on an older receipt. Fold the settled prefix in send order and
+ * project successful overlapping sends on reads until their predecessors settle.
+ */
+class PeerExchange {
+	#settled: OpenSend | undefined;
+	readonly #pending: SendMark[] = [];
+
+	get hasPending(): boolean {
+		return this.#pending.length > 0;
+	}
+
+	begin(mark: SendMark): void {
+		this.#pending.push(mark);
+	}
+
+	settle(mark: SendMark, delivered: boolean): void {
+		mark.delivered = delivered;
+		let count = 0;
+		for (const item of this.#pending) {
+			if (item.delivered === undefined) break;
+			if (item.delivered) this.#settled = advanceExchange(this.#settled, item);
+			count++;
+		}
+		if (count) this.#pending.splice(0, count);
+	}
+
+	current(): OpenSend | undefined {
+		let open = this.#settled;
+		for (const item of this.#pending) if (item.delivered) open = advanceExchange(open, item);
+		return open;
+	}
+}
+
+interface PeerHistory {
+	/** Shared by the two directions, unlike delivery timestamps. */
+	exchange: PeerExchange;
+	sentAt?: number;
+	reply?: SendMark;
 }
 
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
@@ -69,6 +150,12 @@ const EXCERPT_MAX_CHARS = 280;
 function excerptOf(body: string): string {
 	const text = body.replace(/\s+/g, " ").trim();
 	return text.length <= EXCERPT_MAX_CHARS ? text : `${text.slice(0, EXCERPT_MAX_CHARS - 1)}…`;
+}
+
+/** An answer can double as a question. Only a wait before the next direct send can insist on that reply. */
+export interface AnswerMark {
+	seq: number;
+	lastDirectSeq: number;
 }
 
 /** A direct message still waiting for its answer; see {@link IrcBusApi.unansweredSends}. */
@@ -84,10 +171,10 @@ export interface UnansweredSend {
 	/** Opening text of the agent's latest progress note since, when `promised`. */
 	promise?: string;
 	/**
-	 * Send sequence of a message that answered what the agent asked, so it may ask nothing back. Unset once `promised`. A message
+	 * This message answered what the agent asked, so it may ask nothing back. Unset once `promised`. A message
 	 * that follows up on such an answer asks again: whoever asked first still waits for what it asked for.
 	 */
-	answerSeq?: number;
+	answer?: AnswerMark;
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
@@ -177,16 +264,9 @@ export class IrcBus implements IrcBusApi {
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
-	/** The latest successful non-progress send per `from` → `to`; see {@link sentSince}. */
-	readonly #lastSent = new Map<string, Map<string, SendMark>>();
-	/** The latest non-broadcast, non-progress reply per `from` → `to`, including wake relays. */
-	readonly #lastReply = new Map<string, Map<string, SendMark>>();
-	/** The latest direct (non-broadcast, non-progress, non-relay) send per `from` → `to`; see {@link unansweredSends}. */
-	readonly #lastDirect = new Map<string, Map<string, SendMark>>();
-	/** The latest progress message per `from` → `to`: a promise that a reply will follow. */
-	readonly #lastProgress = new Map<string, Map<string, SendMark>>();
-	/** The latest job-carried reply per agent → owner; see {@link IrcBus.recordReply}. */
-	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
+	readonly #history = new Map<string, Map<string, PeerHistory>>();
+	/** Last successful direct send per sender, even when its question has since been answered. */
+	readonly #lastDirectSeq = new Map<string, number>();
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
 	readonly #receivers = new Map<string, IrcReceiver>();
@@ -214,11 +294,15 @@ export class IrcBus implements IrcBusApi {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
-		const mark = this.#mark(message);
-		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome === "revived") mark.recipientGeneration = this.#registry.get(message.to)?.generation;
-		if (receipt.outcome !== "failed") this.#recordSend(message, mark);
-		return receipt;
+		const { history, mark } = this.#beginSend(message);
+		let receipt: IrcDeliveryReceipt | undefined;
+		try {
+			receipt = await this.#deliver(message, { localOnly });
+			if (receipt.outcome === "revived") mark.recipientGeneration = this.#registry.get(message.to)?.generation;
+			return receipt;
+		} finally {
+			this.#finishSend(history, message.to, mark, receipt !== undefined && receipt.outcome !== "failed");
+		}
 	}
 
 	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
@@ -241,64 +325,69 @@ export class IrcBus implements IrcBusApi {
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
-		const mark = this.#mark(message);
+		const { history, mark } = this.#beginSend(message);
 		this.#enqueue(message);
 		// Counts as sent: a reply wait on the recipient blocks for its answer.
-		this.#recordSend(message, mark);
+		this.#finishSend(history, message.to, mark, true);
 		return message;
 	}
 
-	#mark({ from, to, ts, body }: IrcMessage): SendMark {
-		return {
+	#beginSend({ from, to, ts, body, progress, broadcast, wakeRelay }: IrcMessage) {
+		let peers = this.#history.get(from);
+		if (!peers) {
+			peers = new Map();
+			this.#history.set(from, peers);
+		}
+		let history = peers.get(to);
+		if (!history) {
+			history = { exchange: this.#history.get(to)?.get(from)?.exchange ?? new PeerExchange() };
+			peers.set(to, history);
+		}
+		const recipient = this.#registry.get(to);
+		const mark: SendMark = {
+			from,
+			kind: progress ? "progress" : broadcast ? "broadcast" : wakeRelay ? "relay" : "direct",
 			ts,
 			seq: ++this.#sendSeq,
 			excerpt: excerptOf(body),
 			senderGeneration: this.#registry.get(from)?.generation,
-			recipientGeneration: this.#registry.get(to)?.generation,
+			recipientGeneration: recipient?.generation,
+			recipientRunStartedAt: recipient?.session?.runStartedAt,
 		};
+		history.exchange.begin(mark);
+		return { history, mark };
 	}
 
-	#recordSend({ from, to, progress, broadcast, wakeRelay }: IrcMessage, mark: SendMark): void {
-		if (progress) {
-			this.#record(this.#lastProgress, from, to, mark);
+	#finishSend(history: PeerHistory, to: string, mark: SendMark, delivered: boolean): void {
+		history.exchange.settle(mark, delivered);
+		if (!delivered) {
+			if (history.sentAt === undefined && !history.exchange.hasPending) this.#history.get(mark.from)?.delete(to);
 			return;
 		}
-		this.#record(this.#lastSent, from, to, mark);
-		if (broadcast) return;
-		if (!wakeRelay && this.#record(this.#lastDirect, from, to, mark)) {
-			// A receiver may reply before delivery returns. Pair the two successful
-			// messages in send order, even when the question settles last.
-			const reverse = this.#lastDirect.get(to)?.get(from);
-			if (reverse) {
-				if (reverse.seq < mark.seq) this.#pairAnswer(to, from, reverse, mark);
-				else this.#pairAnswer(from, to, mark, reverse);
-			}
+		history.sentAt = Math.max(history.sentAt ?? 0, mark.ts);
+		if (mark.kind === "direct" || mark.kind === "relay") {
+			if (!history.reply || history.reply.seq < mark.seq) history.reply = mark;
 		}
-		this.#record(this.#lastReply, from, to, mark);
-	}
-
-	#pairAnswer(from: string, to: string, earlier: SendMark, later: SendMark): void {
-		const since = this.#registry.get(from)?.session?.runStartedAt ?? 0;
-		if (earlier.ts < since) return;
-		const question = this.#unanswered(from, to, earlier, later.seq);
-		if (question && question.answerSeq === undefined) later.answer = true;
-	}
-
-	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): boolean {
-		let sent = table.get(from);
-		if (!sent) {
-			sent = new Map();
-			table.set(from, sent);
+		if (mark.kind === "direct") {
+			this.#lastDirectSeq.set(mark.from, Math.max(this.#lastDirectSeq.get(mark.from) ?? 0, mark.seq));
 		}
-		// Deliveries can settle out of order; keep the latest send.
-		if ((sent.get(to)?.seq ?? 0) >= mark.seq) return false;
-		sent.set(to, mark);
-		return true;
 	}
 
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */
 	recordReply(from: string, to: string): void {
-		this.#record(this.#lastJobReply, from, to, { ts: Date.now(), seq: ++this.#sendSeq, excerpt: "" });
+		const exchange = this.#history.get(to)?.get(from)?.exchange;
+		if (!exchange) return;
+		const mark: SendMark = {
+			from,
+			kind: "job",
+			ts: Date.now(),
+			seq: ++this.#sendSeq,
+			excerpt: "",
+			senderGeneration: this.#registry.get(from)?.generation,
+			recipientGeneration: this.#registry.get(to)?.generation,
+		};
+		exchange.begin(mark);
+		exchange.settle(mark, true);
 	}
 
 	/**
@@ -307,7 +396,7 @@ export class IrcBus implements IrcBusApi {
 	 * answered their waker themselves, or promised it a later answer.
 	 */
 	sentSince(from: string, to: string, sinceTs: number): boolean {
-		return [this.#lastSent, this.#lastProgress].some(table => (table.get(from)?.get(to)?.ts ?? -1) >= sinceTs);
+		return (this.#history.get(from)?.get(to)?.sentAt ?? -1) >= sinceTs;
 	}
 
 	/**
@@ -323,34 +412,23 @@ export class IrcBus implements IrcBusApi {
 	 * latest progress note.
 	 */
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
-		const sends = this.#lastDirect.get(from);
-		if (!sends) return [];
+		const peers = this.#history.get(from);
+		if (!peers) return [];
+		const sender = this.#registry.get(from);
 		const unanswered: UnansweredSend[] = [];
-		for (const [to, sent] of sends) {
-			if (sent.ts < sinceTs) continue;
-			const row = this.#unanswered(from, to, sent);
-			if (row) unanswered.push(row);
+		for (const [to, history] of peers) {
+			const open = history.exchange.current();
+			if (!open || open.mark.from !== from || open.mark.ts < sinceTs) continue;
+			if (open.jobReplied && open.promise === undefined) continue;
+			const { mark } = open;
+			if (!sameGeneration(mark.senderGeneration, sender?.generation)) continue;
+			if (!sameGeneration(mark.recipientGeneration, this.#registry.get(to)?.generation)) continue;
+			const row: UnansweredSend = { to, sentAt: mark.ts, promised: open.promise !== undefined, ask: mark.excerpt };
+			if (open.promise !== undefined) row.promise = open.promise;
+			else if (open.answer) row.answer = { seq: mark.seq, lastDirectSeq: this.#lastDirectSeq.get(from) ?? mark.seq };
+			unanswered.push(row);
 		}
 		return unanswered;
-	}
-
-	/** Was this direct message still open just before `before`? A parked launch may not have a ref yet. */
-	#unanswered(from: string, to: string, sent: SendMark, before = Infinity): UnansweredSend | undefined {
-		const sender = this.#registry.get(from);
-		const recipient = this.#registry.get(to);
-		if (sender && sent.senderGeneration !== undefined && sent.senderGeneration !== sender.generation) return;
-		if (recipient && sent.recipientGeneration !== undefined && sent.recipientGeneration !== recipient.generation)
-			return;
-		const after = (table: Map<string, Map<string, SendMark>>) => {
-			const seq = table.get(to)?.get(from)?.seq ?? 0;
-			return seq > sent.seq && seq < before;
-		};
-		const promised = after(this.#lastProgress);
-		if (after(this.#lastReply) || (!promised && after(this.#lastJobReply))) return;
-		const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
-		if (promised) row.promise = this.#lastProgress.get(to)?.get(from)?.excerpt;
-		else if (sent.answer) row.answerSeq = sent.seq;
-		return row;
 	}
 
 	/**
@@ -359,7 +437,7 @@ export class IrcBus implements IrcBusApi {
 	 * block `to` took before then is ending, however long its release takes.
 	 */
 	lastMessageAt(from: string, to: string): number | undefined {
-		return this.#lastReply.get(from)?.get(to)?.ts;
+		return this.#history.get(from)?.get(to)?.reply?.ts;
 	}
 
 	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {

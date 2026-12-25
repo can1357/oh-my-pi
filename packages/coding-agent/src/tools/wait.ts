@@ -7,7 +7,7 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
-import { IrcBus } from "../irc/bus";
+import { type AnswerMark, IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
@@ -158,7 +158,7 @@ interface PendingReplies {
 	/** The caller's live parent, when it is in these lists without having been asked. */
 	parent?: string;
 	/** Agents whose own question the caller's latest message to them answered, which no wait reported yet (see `WaitTool.#toldNoReply`); empty while an agent asked can still answer. */
-	answered: { to: string; seq: number }[];
+	answered: { to: string; answer: AnswerMark }[];
 	/** Agents asked that cannot answer before the caller acts: they wait on it (see `AgentAwaits.blockedVia`). */
 	blocked: BlockedOnCaller[];
 	/** Agents asked that cannot answer before the user does: a dialog of theirs waits on the user (`ask`, an approval), or a top-level agent is idle with nothing to wake it. */
@@ -183,9 +183,10 @@ interface PendingReplies {
  * (a woken subagent's relayed output) has arrived by then. An idle promiser
  * (or parent) with nothing to wake it acts only once messaged: a top-level
  * agent waits on the user, a subagent is stalled. An agent whose own question
- * the caller answered counts as asked once `toldNoReply` holds that message.
+ * the caller answered counts as asked only while the caller has sent
+ * nothing else directly since the notice about that answer.
  */
-function pendingReplies(messaging: WaitMessaging, toldNoReply: ReadonlyMap<string, number>): PendingReplies {
+function pendingReplies(messaging: WaitMessaging, toldNoReply: ReadonlyMap<string, AnswerMark>): PendingReplies {
 	const { registry, senderId } = messaging;
 	const replies: PendingReplies = {
 		from: [],
@@ -202,14 +203,18 @@ function pendingReplies(messaging: WaitMessaging, toldNoReply: ReadonlyMap<strin
 	let answeredParentAt = 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
-	for (const { to, sentAt, promised, answerSeq } of IrcBus.global().unansweredSends(senderId, since)) {
-		if (answerSeq !== undefined && to === parent) {
+	for (const { to, sentAt, promised, answer } of IrcBus.global().unansweredSends(senderId, since)) {
+		if (answer && to === parent) {
 			answeredParentAt = sentAt;
 			continue;
 		}
-		if (answerSeq !== undefined && toldNoReply.get(to) !== answerSeq) {
-			replies.answered.push({ to, seq: answerSeq });
-			continue;
+		if (answer) {
+			const notice = toldNoReply.get(to);
+			if (notice?.seq !== answer.seq) {
+				replies.answered.push({ to, answer });
+				continue;
+			}
+			if (notice.lastDirectSeq !== answer.lastDirectSeq) continue;
 		}
 		asked.add(to);
 		const peer = mesh && parsePeerAddress(to);
@@ -448,8 +453,9 @@ function skipLateRead(error: unknown, what: string): void {
  * the reply to a message it sent this run, or (for a subagent) its live
  * parent's next message. Other agents' work never sustains a wait: a peer
  * owes no message. A message that answered an agent's own question may ask
- * nothing back, so the first wait after it says so and returns; a further one
- * blocks for the reply. A reply wait ends once no agent asked can
+ * nothing back, so the first wait after it says so and returns. A further
+ * wait can block for the reply until the caller sends a new direct message.
+ * A reply wait ends once no agent asked can
  * still answer soon: each one finished its turn, is blocked on the caller
  * itself (the cycle that would park both sides), is waiting on the user, or
  * is idle with nothing but a message to wake it. A wait that would block on
@@ -486,10 +492,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	readonly intent = "optional";
 	#idle: IdleStreak | undefined;
 	/**
-	 * Per agent, the send sequence already reported as an answer. It may have
-	 * asked something back, so a further wait can block for that same send.
+	 * Remember the answer and the last outgoing direct message at notice
+	 * time. Another wait can ask for that answer only until a new send.
 	 */
-	readonly #toldNoReply = new Map<string, number>();
+	readonly #toldNoReply = new Map<string, AnswerMark>();
 	/** The top-level interactive session: every result and message starts its next turn, so it ends its turn instead of waiting. */
 	readonly #endTurn: boolean;
 	/** Subagents and `/tan` forks keep waiting while their assignment is blocked. */
@@ -512,7 +518,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				"no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own."
 			);
 		}
-		for (const { to, seq } of replies.answered) this.#toldNoReply.set(to, seq);
+		for (const { to, answer } of replies.answered) this.#toldNoReply.set(to, answer);
 		const peers = idList(replies.answered.map(({ to }) => to));
 		const notice = `your last message to ${peers} answered what they asked, so they owe you no reply. If you asked a question back, call \`wait\` again for the answer.`;
 		return reason ? `${reason}\n${notice}` : notice;

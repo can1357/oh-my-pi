@@ -1417,7 +1417,7 @@ describe("wait", () => {
 			expect(await idleText(childWait())).toContain(OWES_NONE);
 			// A wake relay asks for no reply back; an answer may.
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject(
-				wakeRelay ? [] : [{ to: "Child", answerSeq: expect.any(Number) }],
+				wakeRelay ? [] : [{ to: "Child", answer: { seq: expect.any(Number) } }],
 			);
 		});
 
@@ -1476,6 +1476,49 @@ describe("wait", () => {
 			expect(await stillPending(again)).toBe(true);
 			await send("Peer", "Child", "auth.ts");
 			expect((await again).details?.interrupted).toBe(true);
+		});
+
+		test("a new question supersedes an earlier offer to wait for a reply to an answer", async () => {
+			const { registry, main } = registerParentAndChild();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: new LiveSession().session });
+			vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+			await send("Peer", "Child", "which branch?");
+			await send("Child", "Peer", "main");
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			expect(report(await tool.execute("notice", {}))).toContain("owe you no reply");
+			await ask();
+			const waiting = tool.execute("question", {});
+			expect(await stillPending(waiting)).toBe(true);
+			main.endTurn();
+			if (await stillPending(waiting)) await send("Peer", "Child", "unrelated");
+			expect(report(await waiting)).toContain("`Main` finished its turn without replying");
+		});
+
+		test("a failed send does not cancel a follow-up wait for the last delivered question", async () => {
+			const { child } = registerParentAndChild();
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			await answer("which branch?");
+			await send("Child", "Main", "main, which file?");
+			await tool.execute("notice", {});
+			expect((await send("Child", "Missing", "available?")).outcome).toBe("failed");
+			expect(await blocksUntilAnswer(tool.execute("again", {}), child, "auth.ts")).toMatchObject([
+				{ body: "which branch?" },
+				{ body: "auth.ts" },
+			]);
+		});
+
+		test("a settled later question cannot bring back an old wait on another peer", async () => {
+			const { registry } = registerParentAndChild();
+			registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: new LiveSession().session });
+			await send("Peer", "Child", "which branch?");
+			await send("Child", "Peer", "main");
+			const tool = new WaitTool(session(quietManager(), "Child"));
+			await tool.execute("notice", {});
+			await ask();
+			await answer();
+			const waiting = tool.execute("after-answer", {});
+			if (await stillPending(waiting)) await send("Peer", "Child", "unrelated");
+			expect(report(await waiting)).toContain(OWES_NONE);
 		});
 
 		test("a peer finishing without a reply does not silently turn a question into a wait for the parent", async () => {
