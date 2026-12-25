@@ -475,6 +475,8 @@ type TaggedModel = Model<Api> & {
 /** Age past which a cached provider slice reads as stale. */
 const STANDARD_MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
+const STARTUP_MODEL_CACHE_PROVIDER_IDS_LOOKUP: ReadonlySet<string> = new Set(STARTUP_MODEL_CACHE_PROVIDER_IDS);
+
 /**
  * Records `state` on `row` under `key`. Non-enumerable: object spreads that
  * derive a new row from `row` must not carry its memo along.
@@ -3545,13 +3547,56 @@ export class ModelRegistry {
 		);
 	}
 
+	/**
+	 * `discovery` without the cache hits of built-in providers that have no
+	 * credential. Nothing can call their models, and building thousands of rows
+	 * for them is most of the work of a warm launch, so until something composes
+	 * the full catalog they stay in the model cache: their slice is pending
+	 * again, and the first reader loads it through {@link #getCachedStandardModels}.
+	 * Rows a provider just returned land as usual.
+	 */
+	#withoutUnavailableCacheHits(discovery: BuiltInDiscoveryResult): BuiltInDiscoveryResult {
+		if (this.#hasFullSnapshot || this.#owner) return discovery;
+		const isAvailable = this.#createProviderAvailabilityCheck();
+		const landed = new Set(this.#runtimeDiscoveredModels.map(model => model.provider));
+		const deferred = new Set<string>();
+		for (const provider of new Set(discovery.models.map(model => model.provider))) {
+			if (
+				this.#providerDiscoveryStates.get(provider)?.source !== "cache" ||
+				!STARTUP_MODEL_CACHE_PROVIDER_IDS_LOOKUP.has(provider) ||
+				isCredentialScopedModelCacheProvider(provider) ||
+				this.#runtimeModelManagers.has(provider) ||
+				this.#replacedCacheProviders.has(provider) ||
+				landed.has(provider) ||
+				isAvailable(provider) ||
+				this.#hasStartupDiscoveryAuth(provider)
+			) {
+				continue;
+			}
+			deferred.add(provider);
+			// A slice read before this pass may predate the cached row the pass just read.
+			this.#cachedStandardModelsByProvider.delete(provider);
+			this.#cachedAuthoritativeProviders.delete(provider);
+			this.#pendingStandardCacheProviders.add(provider);
+			this.#invalidateProviderModelCache(provider);
+		}
+		if (deferred.size === 0) return discovery;
+		const kept = (provider: string) => !deferred.has(provider);
+		return {
+			models: discovery.models.filter(model => kept(model.provider)),
+			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(kept)),
+			replaceRuntimeProviders: discovery.replaceRuntimeProviders,
+		};
+	}
+
 	/** Prepares and lands discovery results, after every landing already under way. */
 	async #landDiscoveryPass(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
-		builtInDiscovery: BuiltInDiscoveryResult,
+		allBuiltInDiscovery: BuiltInDiscoveryResult,
 		metrics: { rows: readonly Model<Api>[]; replace: boolean },
 		startup: StartupModelCachePass | undefined,
 	): Promise<void> {
+		const builtInDiscovery = this.#withoutUnavailableCacheHits(allBuiltInDiscovery);
 		// A pass whose fetch finished while an earlier one still prepares lands after it,
 		// preserving the land order of fetch completion.
 		const precedingLanding = this.#discoveryLandingTail;
