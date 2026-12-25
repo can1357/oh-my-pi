@@ -14,7 +14,7 @@ provider "bitdeer" {
 	// `/v1/models` rows carry only ids, so discovery takes everything else from
 	// these rows. Limits, modalities and prices are from the model pages at
 	// https://www.bitdeer.ai/en/model/explore (2026-12-25). Prices are the
-	// discounted rates Bitdeer bills; it announces no end date for them.
+	// discounted rates Bitdeer bills; no model page gives an end date for them.
 	seed api="openai-completions" base-url="https://api-inference.bitdeer.ai/v1" bundle="always" precedence="seed" {
 		model "zai-org/GLM-5.4" name="GLM 5.4" {
 			reasoning #true
@@ -72,7 +72,9 @@ provider "bitdeer" {
 	supports-developer-role #false
 	reasoning-content-field "reasoning_content"
 	// Every model takes OpenAI `reasoning_effort`, and `none` turns reasoning off
-	// where the model allows it. GLM 5.3+ does not; classes/glm.kdl owns that.
+	// where the model allows it. The GLM 5.3, 5.3 Flash and 5.4 model pages report
+	// that reasoning cannot be disabled (`canDisableReasoning: false`), which is
+	// what classes/glm.kdl already sets.
 	thinking-mode "effort"
 	reasoning-disable-mode "none-effort"
 
