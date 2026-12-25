@@ -101,10 +101,15 @@ export async function readArchive(
 	let pdfImageRead: PdfImageReadTarget | null = null;
 	let node = archive.getNode(archiveSubPath);
 	// A literal member containing `?` wins; only a miss admits a JSON query.
-	const jsonTarget = node ? null : splitJsonQueryTarget(archiveSubPath);
-	const jsonSelector = jsonTarget ? parseJsonSelector(jsonTarget.queryString) : null;
-	if (jsonTarget && jsonSelector) {
-		archiveSubPath = jsonTarget.jsonPath;
+	let jsonQuery = node ? null : resolvedArchivePath.jsonQuery;
+	if (jsonQuery === undefined) {
+		const target = splitJsonQueryTarget(archiveSubPath);
+		const selector = target && parseJsonSelector(target.queryString);
+		jsonQuery = target && selector ? { memberPath: target.jsonPath, selector } : null;
+	}
+	const jsonSelector = jsonQuery?.selector;
+	if (jsonQuery) {
+		archiveSubPath = jsonQuery.memberPath;
 		node = archive.getNode(archiveSubPath);
 	}
 	if (!node && archiveSubPath) {
