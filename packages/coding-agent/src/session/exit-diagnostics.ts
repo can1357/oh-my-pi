@@ -126,7 +126,7 @@ export function continuingFromLastBatch(entries: readonly SessionEntry[], contin
 /**
  * Whether a call of the branch's last tool batch since its last user prompt started
  * running (a `tool_execution_start` marker follows the batch). Its effects may have
- * landed even when its result did not, so a restored turn must not replay the batch.
+ * landed even when its result did not, so replay requires an explicit exception.
  */
 export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
 	const batch = lastToolBatch(entries);
@@ -137,6 +137,16 @@ export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
 		if (marker && callIds.has(marker.toolCallId)) return true;
 	}
 	return false;
+}
+
+/** Active history can omit an unpaired sibling, so authorize standalone Ask from the journal. */
+export function lastStandaloneAskId(entries: readonly SessionEntry[]): string | undefined {
+	const batch = lastToolBatch(entries);
+	if (batch?.callIds.length !== 1) return undefined;
+	const entry = entries[batch.index]!;
+	if (entry.type !== "message" || entry.message.role !== "assistant") return undefined;
+	const call = entry.message.content.find(block => block.type === "toolCall");
+	return call?.name === "ask" && call.id === batch.callIds[0] ? call.id : undefined;
 }
 
 /** The branch's last tool batch since its last user prompt: its assistant entry's index and call ids. */
@@ -159,6 +169,7 @@ function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callI
 
 /** Why an interrupted-turn abort record ends a turn its process never finished. */
 export const INTERRUPTED_TURN_ERROR = "Previous OMP process exited before completing the turn.";
+export const INTERRUPTED_TOOL_ERROR = "Previous OMP process exited before this tool returned; its outcome is unknown.";
 
 /** How exit recovery reads a branch whose last process may have died without recording its exit. */
 export interface InterruptedTurnOptions {
@@ -412,7 +423,7 @@ export function createInterruptedToolResults(
 					text:
 						context === "fork"
 							? "Owned by the parent session, which may still be running this tool; its outcome is unknown."
-							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
+							: INTERRUPTED_TOOL_ERROR,
 				},
 			],
 			isError: true,

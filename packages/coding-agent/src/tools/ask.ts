@@ -70,6 +70,7 @@ const HEADLESS_FORK_ASK_ERROR = prompt.render(askHeadlessForkMessage);
 const NO_NAMED_CONTROLS_ERROR =
 	"Error: the form has no named controls. Put at least one <input>, <select> or <textarea> with a `name` attribute inside the <form>.";
 
+export const ASK_INPUT_CANCELLED = "Ask input was cancelled";
 const ASK_TIMED_OUT_UNANSWERED = "The ask timed out before the user answered its required fields; no answer was given.";
 const INVALID_ASK_ERROR = "Error: ask takes one `html` string holding a <form>.";
 
@@ -636,7 +637,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		// What the user answered before a message closed the form; the model gets it with the interruption.
 		let given: ExtensionFormDialogResult | undefined;
 		const abortError = (): ToolAbortError => {
-			if (!userSteering.signal.aborted) return new ToolAbortError("Ask input was cancelled");
+			if (!userSteering.signal.aborted) return new ToolAbortError(ASK_INPUT_CANCELLED);
 			if (!given) return new ToolAbortError("Ask interrupted by message");
 			const notes = given.notes?.map(({ images: _images, ...note }) => ({
 				...note,

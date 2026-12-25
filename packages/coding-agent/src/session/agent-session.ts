@@ -511,6 +511,7 @@ import {
 	type ContinuingSubagents,
 	continuingFromLastBatch,
 	lastBatchStarted,
+	lastStandaloneAskId,
 	recordSessionActivation,
 	restoreTerminatedBashJobs,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -710,7 +711,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type RetryToolOptions, type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -17134,12 +17135,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#retry();
 	}
 
-	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+	async #retry(options?: RetryToolOptions): Promise<boolean> {
 		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
 		if (didRetry) this.#advisors.autoResumeSuppressed = false;
 		return didRetry;
+	}
+
+	/** Replay runs the entire batch. Only a lone built-in form lost to process exit is safe to reopen. */
+	#restoreReplayPolicy(branch: readonly SessionEntry[]): NonNullable<RetryToolOptions["replayTools"]> {
+		if (!lastBatchStarted(branch)) return true;
+		const interruptedAskId = lastStandaloneAskId(branch);
+		const tools = this.#evalToolSession;
+		if (
+			!interruptedAskId ||
+			!this.#interactivePrompts ||
+			!(tools?.canPromptUser ?? tools?.hasUI) ||
+			!this.hasBuiltInTool("ask") ||
+			!this.agent.state.tools.some(tool => tool.name === "ask")
+		) {
+			return false;
+		}
+		return { interruptedAskId };
 	}
 
 	/**
@@ -17150,12 +17168,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * its unfinished tool calls get "outcome unknown" results and an interrupted-turn
 	 * abort ends it. That turn is then retried as `/retry` does: a batch whose every
 	 * call was cut off before any of them started runs again, otherwise the model
-	 * answers from where the transcript stops. A batch with a call that started never
-	 * runs again: its effects may have landed (a `pkill` that took this process down
-	 * would take the restored one down too). Nor does a batch holding a call whose
-	 * subagents go on as background jobs (`continuing`); a hidden notice names those
-	 * subagents instead. A turn that finished, failed, or the user interrupted stays
-	 * as it is.
+	 * answers from where the transcript stops. Only an unanswered standalone Ask
+	 * can run again after starting: other calls' effects may have landed (a `pkill`
+	 * could take the restored process down too). A batch with continuing subagents
+	 * is never replayed; a hidden notice names those subagents instead. A turn
+	 * that finished, failed, or the user interrupted stays as it is.
 	 *
 	 * @returns whether a continuation was scheduled; false while a turn runs, without
 	 * a model, or with nothing left unfinished.
@@ -17186,7 +17203,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: Date.now(),
 			});
 		}
-		const restored = await this.#retry({ replayTools: ids.length === 0 && !lastBatchStarted(branch) });
+		const replayTools = ids.length === 0 && this.#restoreReplayPolicy(branch);
+		const restored = await this.#retry({ replayTools });
 		if (restored && this.#asyncJobManager) {
 			restoreTerminatedBashJobs(branch, this.#asyncJobManager, this.getAgentId());
 		}
