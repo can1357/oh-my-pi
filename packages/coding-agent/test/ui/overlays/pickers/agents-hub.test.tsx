@@ -127,7 +127,8 @@ test("native /agents and /hub open under different titles", async () => {
 			onDone={() => {}}
 		/>
 	));
-	expect(settings.ui.node("picker").p.title).not.toBe(hub.node("picker").p.title);
+	expect(settings.ui.node("picker").p.title).toBe("Agent settings");
+	expect(hub.node("picker").p.title).toBe("Agents");
 });
 
 test("native /agents selection targets the clicked agent in its fullscreen menu", async () => {
