@@ -57,7 +57,7 @@ No checkpoint ID, artifact URI, job handle, file path, or restore token is retur
    - Sets `AgentSession.#checkpointState` in memory.
    - Records the checkpoint boundary as a message count plus the persisted checkpoint tool-result entry ID.
    - The ordinary successful tool-result entry is enough to reconstruct an unfinished checkpoint after resume; there is no separate checkpoint-marker entry.
-   - Enables the later settle guard: if a checkpoint is active and no rewind report is pending, `#enforceRewindBeforeYield()` injects a developer-role warning and schedules another turn.
+   - Enables the later settle guard: if a checkpoint is active, `rewind` is enabled (vibe mode removes it) and no rewind report is pending, `#enforceRewindBeforeYield()` injects a developer-role warning and schedules another turn.
 - User-visible prompts / interactive UI
    - The tool prompt and hidden checkpoint-active reminder tell the model to call `rewind` after the investigation.
    - If the agent tries to `yield` first, `AgentSession` injects:

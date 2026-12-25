@@ -37,6 +37,7 @@
 import type { AssistantMessage, Message, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import {
 	compactShakeText,
+	DEFAULT_PROSE_MIN_TOKENS,
 	shakeBlockRanges,
 	shakeCompactFooter,
 	shakePlaceholder,
@@ -154,8 +155,6 @@ function collapsedExchangeNote(toolName: string, replacement: string): string {
 }
 /** Default {@link ShakeConfig.toolCallArgMinTokens}. */
 const DEFAULT_TOOL_CALL_ARG_MIN_TOKENS = 200;
-/** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
-const DEFAULT_PROSE_MIN_TOKENS = 600;
 /** Fraction of non-dead-weight eligible regions kept structurally compacted in unbudgeted progressive `/shake`. */
 const UNBUDGETED_COMPACT_TOP_FRACTION = 0.3;
 /** Minimum relative token reduction required for Stage 2 structural compaction to beat keeping/eliding. */
