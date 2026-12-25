@@ -2441,12 +2441,6 @@ describe("BtwController inject", () => {
 		const note = noteIn(ctx.shell);
 		expect(note.text()).toContain(BTW_INJECT_LABEL);
 		expect(note.menu).toContain("btw-inject");
-		// One menu offers both sends, so each says how much it sends.
-		const menuLabels = note.node
-			.children()
-			.flatMap(child => propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(child).actions?.menu ?? [])
-			.flatMap(entry => (typeof entry === "object" && "id" in entry ? [entry.label] : []));
-		expect(menuLabels).toEqual(expect.arrayContaining(["Send whole side chat", "Send this request"]));
 		expect(note.clicks("btw-inject")).toContain("omp.btw.inject.action");
 		note.press("btw-inject");
 		note.press("btw-inject");
@@ -2465,6 +2459,32 @@ describe("BtwController inject", () => {
 		expect(second.controller.handleInject()).toBe(true);
 		expect(second.session.prompt).toHaveBeenCalledTimes(1);
 		expect(second.session.prompt).toHaveBeenCalledWith(steeringPrompt, expect.anything());
+	});
+
+	it("in Tern offers sending the drafted request and the whole side chat as two differently labelled menu entries", async () => {
+		const { ctx, session } = await steer({ native: true });
+		const note = noteIn(ctx.shell);
+		const labels = note.node
+			.children()
+			.flatMap(child => propsOf<{ actions?: { menu?: readonly TspMenuEntry[] } }>(child).actions?.menu ?? [])
+			.flatMap(entry =>
+				typeof entry === "object" && "id" in entry && (entry.id === "btw-inject" || entry.id === "btw-steer")
+					? [entry.label]
+					: [],
+			);
+		expect(labels).toHaveLength(2);
+		expect(new Set(labels).size).toBe(2);
+
+		note.press("btw-inject");
+		await drain();
+		expect(session.prompt.mock.calls.map(call => call[0])).toEqual([steeringPrompt]);
+		note.press("btw-steer");
+		await drain();
+		expect(session.prompt).toHaveBeenCalledTimes(2);
+		const conversation = session.prompt.mock.calls[1]?.[0];
+		expect(conversation).toContain(`Q: ${question}`);
+		expect(conversation).toContain("It keeps retrying the flaky build.");
+		expect(conversation).toContain(steeringPrompt);
 	});
 
 	it("offers no inject for answers saved by an earlier run; their blocks read as plain text", async () => {
