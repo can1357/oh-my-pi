@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `read` result links and labels now keep URL endings like `/item:42` and `?at=08:30` intact.
+- `read` result links and labels now keep URL endings like `/item:42` and `?at=08:30` intact ([#24317](https://github.com/can1357/oh-my-pi/pull/24317) by [@jorgoose](https://github.com/jorgoose)).
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
