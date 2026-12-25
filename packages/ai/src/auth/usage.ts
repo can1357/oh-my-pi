@@ -57,6 +57,7 @@ import {
 	scopedUsageLimits,
 	usageReportMetadataValue,
 	usageReportScopeAccountId,
+	windowResetAt,
 } from "./usage-report";
 
 /** Convert an OAuth usage credential into a refreshable stored shape; used by probes and health. */
@@ -140,6 +141,19 @@ export interface UsageServiceDeps {
 }
 
 type UsageReportsOptions = NonNullable<Parameters<UsageApi["reports"]>[0]>;
+
+/** A partial header update advances fetchedAt for the report, not for every window. */
+function currentEnvHeaderReport(
+	report: UsageReport | null,
+	request: UsageRequestDescriptor,
+	now: number,
+): UsageReport | null {
+	if (request.credential.type !== "api_key" || report?.metadata?.source !== "ratelimit-headers") return report;
+	if (!Array.isArray(report.limits)) return null;
+	const limits = report.limits.filter(limit => (windowResetAt(limit.window) ?? Infinity) > now);
+	if (limits.length === 0) return null;
+	return limits.length === report.limits.length ? report : { ...report, limits };
+}
 
 /**
  * Copy of `report` carrying the durable row id of the stored credential the
@@ -815,7 +829,7 @@ export class UsageService implements UsageApi {
 			if (this.#deps.store.fetchUsageReports) return false;
 		}
 		const priorEntry = this.#deps.cache.getStale<UsageReport | null>(cacheKey);
-		const prior = priorEntry?.value;
+		const prior = currentEnvHeaderReport(priorEntry?.value ?? null, request, now);
 		let merged = report;
 		if (prior && Array.isArray(prior.limits)) {
 			const headerLimitsById = new Map(report.limits.map(limit => [limit.id, limit]));
@@ -1203,7 +1217,13 @@ export class UsageService implements UsageApi {
 				);
 				return current;
 			}),
-		).then(reports => reports.map((report, index) => tagReportCredentialId(report, requests[index])));
+		).then(reports => {
+			const now = Date.now();
+			return reports.map((report, index) => {
+				const request = requests[index];
+				return tagReportCredentialId(currentEnvHeaderReport(report, request, now), request);
+			});
+		});
 	}
 
 	/**

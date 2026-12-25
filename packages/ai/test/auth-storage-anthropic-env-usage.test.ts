@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import { usageCacheIdentity } from "@oh-my-pi/pi-ai/auth/usage-cache";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
@@ -82,6 +83,59 @@ describe("Anthropic environment usage", () => {
 					expect(await reports()).toEqual([]);
 				});
 			} finally {
+				storage.close();
+			}
+		});
+	});
+
+	it("expires setup-token windows independently even when only weekly headers keep arriving", async () => {
+		const apiKey = "sk-ant-oat-weekly";
+		await withEnv({ ANTHROPIC_OAUTH_TOKEN: apiKey, ANTHROPIC_API_KEY: undefined }, async () => {
+			const storage = await AuthStorage.create(":memory:", {
+				usageFetch: Object.assign(async () => new Response(null, { status: 403 }), {
+					preconnect: fetch.preconnect,
+				}),
+			});
+			const start = Math.floor(Date.now() / 1000);
+			const clock = vi.spyOn(Date, "now").mockReturnValue(start * 1000);
+			try {
+				const envUsageIdentity = usageCacheIdentity({ type: "api_key", apiKey });
+				const ingest = (weekly: string, extra: Record<string, string> = {}) =>
+					storage.usage.ingestHeaders(
+						"anthropic",
+						{
+							"anthropic-ratelimit-unified-7d-utilization": weekly,
+							"anthropic-ratelimit-unified-7d-reset": String(start + 600),
+							...extra,
+						},
+						{ envUsageIdentity },
+					);
+				const reports = () => storage.usage.reports({ provider: "anthropic" });
+				const windows = async () =>
+					(await reports())?.[0]?.limits.map(limit => [limit.id, limit.amount.usedFraction]);
+				ingest("0.42", {
+					"anthropic-ratelimit-unified-5h-utilization": "0.21",
+					"anthropic-ratelimit-unified-5h-reset": String(start + 122),
+				});
+				clock.mockReturnValue((start + 61) * 1000);
+				ingest("0.48");
+				expect(await windows()).toEqual([
+					["anthropic:5h", 0.21],
+					["anthropic:7d", 0.48],
+				]);
+
+				clock.mockReturnValue((start + 122) * 1000);
+				expect(await windows()).toEqual([["anthropic:7d", 0.48]]);
+
+				clock.mockReturnValue((start + 123) * 1000);
+				ingest("0.63");
+				expect(await windows()).toEqual([["anthropic:7d", 0.63]]);
+
+				// No new message arrives at the next reset. A cache read alone must drop the last window.
+				clock.mockReturnValue((start + 600) * 1000);
+				expect(await reports()).toEqual([]);
+			} finally {
+				clock.mockRestore();
 				storage.close();
 			}
 		});
