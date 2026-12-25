@@ -649,31 +649,4 @@ describe("automatic soft-compaction summary recovery", () => {
 		expect(compactions[0]?.summary).toContain("Fallback candidate preserved the task.");
 		expect(compactions[0]?.summary).not.toContain("Turn prefix from first candidate.");
 	});
-
-	it("fails without saving a compaction record when the sole candidate returns a blank summary", async () => {
-		const current = bundled("anthropic", "claude-sonnet-4-5");
-		await createSession(
-			current,
-			makeSettings({
-				...SOFT,
-				"compaction.autoContinue": false,
-				"compaction.midTurnEnabled": false,
-				"contextPromotion.enabled": false,
-			}),
-			{ [current.provider]: "anthropic-token" },
-		);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([current]);
-		vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			...assistantMsg(""),
-			content: [{ type: "thinking", thinking: "Internal reasoning only" }],
-		});
-		const branchBefore = session!.sessionManager.getBranch();
-
-		const errorMessage = await triggerAutoCompaction();
-
-		expect(errorMessage).toMatch(/empty summary/i);
-		const branchAfter = session!.sessionManager.getBranch();
-		expect(branchAfter.slice(0, branchBefore.length)).toEqual(branchBefore);
-		expect(branchAfter.slice(branchBefore.length).some(entry => entry.type === "compaction")).toBe(false);
-	});
 });

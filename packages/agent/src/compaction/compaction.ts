@@ -1059,9 +1059,7 @@ export async function generateSummary(
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}
-		if (!carriedSummary.trim() && (currentMessages.length > 0 || previousSummary)) {
-			throw new Error("Summarization failed: empty summary");
-		}
+		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		start = end;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";

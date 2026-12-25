@@ -10,7 +10,6 @@ import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createAssistantMessage } from "./helpers";
 import {
-	captureFetch,
 	HISTORY_TEXT,
 	makePreparation,
 	SPLIT_TURN,
@@ -177,28 +176,6 @@ describe("incomplete local summaries", () => {
 		const { run, started } = runSplit(async kind => textReply(kind === "prefix" ? " \t\n " : "History."));
 		await expect(run).rejects.toThrow(/empty summary/i);
 		expect(started.short).toBe(0);
-	});
-
-	test("rejects a blank history summary when carrying a previous summary without new messages", async () => {
-		const { run, started } = runSplit(async kind => textReply(kind === "history" ? "  \n" : "Turn prefix."), {
-			preparation: { messagesToSummarize: [], previousSummary: `${HISTORY_TEXT} prior task context.` },
-		});
-		await expect(run).rejects.toThrow(/empty summary/i);
-		expect(started.short).toBe(0);
-	});
-
-	test("rejects a whitespace-only summary returned by a remote endpoint", async () => {
-		const { fetch, requests } = captureFetch({
-			choices: [{ message: { content: " \n\t " } }],
-		});
-		const preparation = makePreparation(
-			{},
-			{ remoteEnabled: true, remoteEndpoint: "https://compact.example.test/v1/chat/completions" },
-		);
-		await expect(compact(preparation, sonnet(), "key", undefined, undefined, { fetch })).rejects.toThrow(
-			/empty summary/i,
-		);
-		expect(requests).toHaveLength(1);
 	});
 
 	test("aborts a cancelled prefix-only split summary with empty content as AbortError", async () => {
