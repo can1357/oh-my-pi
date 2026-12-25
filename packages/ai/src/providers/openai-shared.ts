@@ -3054,9 +3054,9 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		(requiresReasoningReplayForAllTurns ||
 			(requiresReasoningReplayForToolCalls && assistantMsg.content.some(block => block.type === "toolCall")));
 	// The server only accepts a stored `rs_` id followed by the item it was issued
-	// with. When no call replays as that item (auth-gateway clients send a bare call
-	// id; an unsupported computer or video call becomes a message), the turn goes out
-	// without item ids, as native stateless replay does.
+	// with. When no call replays as that item (the auth gateway keeps only a call's
+	// `call_id`; an unsupported computer or video call becomes a message), the turn
+	// goes out without item ids, as native stateless replay does.
 	let replaysComputerCall = false;
 	let replaysVideoCall = false;
 	let lostItemId = false;
