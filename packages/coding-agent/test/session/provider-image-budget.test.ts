@@ -22,6 +22,7 @@ import { decorateContextImages } from "@oh-my-pi/pi-coding-agent/blob-broker/con
 import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
+	markTextFrames,
 	clampProviderContextImages,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { restoreEnvValue } from "../helpers/settings-test-state";
@@ -346,6 +347,24 @@ describe("provider context image budgets", () => {
 			const before = send(2);
 			expect(before[0].content).toEqual([text("turn 0"), text(omitted(3))]);
 			expect(send(0).slice(0, before.length)).toEqual(before);
+		});
+
+		it("drops the conversation's images before frames that replaced text", () => {
+			const claude = testModel(
+				"anthropic-messages",
+				"nanogpt",
+				"claude-opus-5-5",
+				"https://nano-gpt.com/api/v1",
+				200_000,
+			);
+			const frame = image("f".repeat(1_300_000));
+			markTextFrames([frame]);
+			const shots = ["a", "b", "c"].map(name => image(name.repeat(1_300_000)));
+			// 5.2 MB over the 4.5 MB nano-gpt.com takes, less the envelope: one screenshot goes.
+			const context = ctx([user([text("result"), frame], 0), ...shots.map((shot, i) => user([shot], i + 1))]);
+			expect(imageData(clampProviderContextImageBytes(context, claude, 0))).toEqual(
+				[frame, ...shots.slice(1)].map(part => part.data),
+			);
 		});
 
 		it("resends the same bytes after both clamps dropped images of one message", () => {
