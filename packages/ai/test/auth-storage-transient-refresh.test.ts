@@ -122,11 +122,7 @@ describe("AuthStorage transient OAuth refresh failure", () => {
 	});
 
 	it("rejects with a retryable error when a lapsed-lease takeover replays a spent refresh token", async () => {
-		// A peer took the refresh lease, spent the stored refresh token, and is
-		// still saving its successor when its lease lapses. The takeover's
-		// exchange then fails with invalid_grant: that must surface as a
-		// transient refresh failure, not as a missing key, and the login must
-		// stay stored for the peer to save into.
+		// The peer spent the refresh token and lost its lease before saving the successor.
 		const store = await SqliteAuthCredentialStore.open(":memory:");
 		const auth = new AuthStorage(store);
 		storage = auth;
