@@ -381,6 +381,7 @@ export type SettingsMirrorWrite =
 	| { readonly op: "clearOverrideValue"; readonly id: string }
 	| { readonly op: "setModelRole"; readonly role: string; readonly modelId: string | undefined }
 	| { readonly op: "setProjectModelRole"; readonly role: string; readonly modelId: string }
+	| { readonly op: "holdProjectModelRole"; readonly role: string; readonly modelId: string }
 	| { readonly op: "clearProjectModelRole"; readonly role: string }
 	| { readonly op: "overrideModelRoles"; readonly roles: ReadOnlyDict<string> }
 	| { readonly op: "setSessionModelPreset"; readonly preset: SessionModelPreset | undefined }
@@ -2392,6 +2393,27 @@ export class Settings {
 		this.#setProjectModelRoleValue(role, modelId);
 		this.#captureRuntimeModelRoleOverride(role);
 		this.#updateRuntimeModelRoleOverride(role, modelId);
+	}
+
+	/**
+	 * Beat a config overlay with `modelId` for this cwd only. The runtime slot is
+	 * captured like a project edit, so {@link reloadForCwd} and {@link cloneForCwd}
+	 * put back the previous override, or its absence. A raw {@link overrideModelRoles}
+	 * would keep the pick in every later project.
+	 */
+	holdProjectModelRole(role: ModelRole | string, modelId: string): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "holdProjectModelRole", role, modelId });
+		if (!this.#savedRuntimeModelRoleOverrides.has(role)) {
+			const runtimeOverrides = getByPath(this.#overrides, ["modelRoles"]);
+			const current =
+				isRecord(runtimeOverrides) && Object.hasOwn(runtimeOverrides, role)
+					? this.#runtimeModelRoleOverridesForEdit()[role]
+					: undefined;
+			this.#savedRuntimeModelRoleOverrides.set(role, current);
+		}
+		const next = this.#runtimeModelRoleOverridesForEdit();
+		next[role] = modelId;
+		this.#setRuntimeModelRoleOverrides(next);
 	}
 	/**
 	 * Clear a model role from the current project's settings layer.
