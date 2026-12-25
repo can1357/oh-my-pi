@@ -991,6 +991,10 @@ interface SummaryRequest {
 	customInstructions?: string;
 }
 
+function summaryLabel(kind: SummaryRequest["kind"]): string {
+	return kind === "compaction_turn_prefix" ? "Turn prefix summarization" : "Summarization";
+}
+
 /** Each of the parallel history and turn-prefix requests carries its own summary across windows. */
 async function foldSummary(
 	currentMessages: AgentMessage[],
@@ -1043,7 +1047,8 @@ async function foldSummary(
 	}
 	do {
 		// Cancellation ends the fold: no window starts on an aborted signal.
-		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
+		if (signal?.aborted)
+			throw new AIError.AbortError(`${summaryLabel(request.kind)} aborted`, { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
 		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
@@ -1062,9 +1067,6 @@ async function foldSummary(
 				signal,
 				options,
 			);
-			if (prefix && (start > 0 || end < llmMessages.length) && !carriedSummary.trim()) {
-				throw new Error("Turn prefix summarization failed: empty summary");
-			}
 		} catch (error) {
 			if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)) throw error;
 			// A prefix can shrink past the history floor while it still
@@ -1087,6 +1089,7 @@ async function foldSummary(
 			inputBudget = carriedTokens + Math.max(floor, Math.floor(sent / 2));
 			continue;
 		}
+		if (!carriedSummary.trim()) throw new Error(`${summaryLabel(request.kind)} failed: empty summary`);
 		start = end;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
@@ -1193,12 +1196,12 @@ async function summarizeConversationWindow(
 	}
 
 	const response = await completeSummaryPrompt(promptText, model, maxTokens, apiKey, signal, options, kind);
-	const errorPrefix = prefix ? "Turn prefix summarization failed" : "Summarization failed";
+	const errorPrefix = `${summaryLabel(kind)} failed`;
 
 	// Providers report cancellation as a resolved message with partial output.
 	// It is no summary, and the next window would start on the same aborted signal.
 	if (response.stopReason === "aborted") {
-		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
+		throw new AIError.AbortError(`${summaryLabel(kind)} aborted`, { cause: signal?.reason });
 	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError(errorPrefix, response);
