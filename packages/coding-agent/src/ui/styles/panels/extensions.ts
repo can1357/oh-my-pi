@@ -1,8 +1,7 @@
 /**
  * The extension control center's terminal look: a box titled "Extension
  * Control Center" holding the provider tabs, the inventory list beside the
- * inspector, and the key hints; the list and the inspector also draw alone
- * (roles `omp.extensions.list`, `omp.extensions.inspector`).
+ * inspector, and the key hints.
  */
 import * as os from "node:os";
 import type { UiNode } from "@oh-my-pi/pi-tui";
@@ -660,20 +659,6 @@ export function dashboardLayout(
 }
 
 // ─── Registration ───────────────────────────────────────────────────────────
-
-defineRolePainter("col", "omp.extensions.list", (node, cx): Block => {
-	const list = termOf<{ list: ExtensionListModel }>(node).list;
-	if (!list) return { rows: [] };
-	list.rev();
-	return { rows: listRows(list, cx.width, cx.theme) };
-});
-
-defineRolePainter("col", "omp.extensions.inspector", (node, cx): Block => {
-	const inspector = termOf<{ inspector: ExtensionInspectorModel }>(node).inspector;
-	if (!inspector) return { rows: [] };
-	inspector.rev();
-	return { rows: inspectorRows(inspector, cx.width, cx.theme) };
-});
 
 function dashboardOf(node: UiNode): ExtensionDashboardModel | undefined {
 	return termOf<{ dashboard: ExtensionDashboardModel }>(node).dashboard;
