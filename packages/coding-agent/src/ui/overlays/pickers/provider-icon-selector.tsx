@@ -20,9 +20,9 @@ import {
 	providerIconPictureFailed,
 	PROVIDER_ICON_SIDE,
 	type ProviderIconChoice,
+	availableTernLogos,
 	providerIconPng,
 	resolveUserPath,
-	TERN_LOGOS,
 	ternLogo,
 } from "../../../config/provider-icons";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -101,7 +101,7 @@ export function ProviderIconSheet(props: ProviderIconSheetProps): JSXNode {
 		icon: name,
 		choice: { kind: "icon", name },
 	}));
-	const logoTiles: Tile[] = TERN_LOGOS.map(id => ({
+	const logoTiles: Tile[] = availableTernLogos().map(id => ({
 		id: `logo:${id}`,
 		title: providerDisplayName(id),
 		icon: `provider:${id}`,

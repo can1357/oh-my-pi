@@ -6,9 +6,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
+import { nativeTernVersion } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
-import { expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { compareVersions, expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { isMap, isScalar, parseDocument } from "yaml";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { icoLargestImage } from "../utils/ico";
@@ -90,6 +91,7 @@ export const TERN_LOGOS: readonly string[] = [
 	"kilo",
 	"opencode",
 	"opencode-zen",
+	"openkodo",
 	"stencil",
 	"openrouter",
 	"vercel-ai-gateway",
@@ -142,6 +144,30 @@ export const TERN_LOGOS: readonly string[] = [
 ];
 
 /**
+ * The first Tern release that ships a logo, by the id its `provider-<id>` icon
+ * takes, for logos added after Tern began reporting its version in the TSP
+ * `hello` reply. An older Tern draws initials for the icon, so offering the
+ * logo there would also hide the provider's Set icon action while no logo
+ * draws. Logos not listed here are in every Tern that has the rest.
+ */
+const TERN_LOGO_SINCE: Readonly<Record<string, string>> = {
+	openkodo: "1.0.5",
+};
+
+/** Whether the Tern build in front of the program ships the logo `id`. */
+function ternShipsLogo(id: string): boolean {
+	const since = TERN_LOGO_SINCE[id];
+	if (since === undefined) return true;
+	const version = nativeTernVersion();
+	return version !== undefined && compareVersions(version, since) >= 0;
+}
+
+/** The `TERN_LOGOS` the running Tern build draws. */
+export function availableTernLogos(): readonly string[] {
+	return TERN_LOGOS.filter(ternShipsLogo);
+}
+
+/**
  * The id of the logo `provider` shows, as Tern spells it: the provider its auth
  * rules borrow a logo from, else itself (`kimi-code-global` → `kimi-code`,
  * `llama.cpp` → `llama-cpp`).
@@ -155,10 +181,10 @@ export function logoIcon(provider: string): string {
 	return `provider:${logoId(provider)}`;
 }
 
-/** Tern's logo icon for `provider`, when it ships one (`llama.cpp` → `provider:llama-cpp`). */
+/** Tern's logo icon for `provider`, when this Tern build ships one (`llama.cpp` → `provider:llama-cpp`). */
 export function ternLogo(provider: string): string | undefined {
 	const id = logoId(provider);
-	return TERN_LOGOS.includes(id) ? `provider:${id}` : undefined;
+	return TERN_LOGOS.includes(id) && ternShipsLogo(id) ? `provider:${id}` : undefined;
 }
 
 /** The parts of a picker mark a configured icon supplies. */

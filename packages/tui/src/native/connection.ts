@@ -151,6 +151,7 @@ export class TspConnection {
 	 */
 	readonly audioEndpoints: Signal<TspAudioEndpoints | undefined>;
 	readonly #features: Signal<ReadonlySet<string>>;
+	readonly #version: Signal<string | undefined>;
 	readonly #reader = new TspChunkReader();
 	readonly #listeners = new Set<EventListener>();
 	readonly #replyListeners = new Set<ReplyListener>();
@@ -184,6 +185,7 @@ export class TspConnection {
 		this.checkout = signal(false);
 		this.audioEndpoints = signal<TspAudioEndpoints | undefined>(undefined);
 		this.#features = signal<ReadonlySet<string>>(new Set(hello.features ?? []));
+		this.#version = signal(hello.ver);
 		this.#kinds = signal<ReadonlySet<string>>(new Set(hello.kinds));
 		this.#unsubscribe = driver.onInput(event => this.#onInput(event));
 	}
@@ -248,6 +250,11 @@ export class TspConnection {
 	/** The terminal's `hello` reply (the assumed one until the terminal confirms it). */
 	get hello(): TspHelloReply {
 		return this.#hello;
+	}
+
+	/** The terminal's program version from its `hello` reply (reactive; undefined when it names none). */
+	get version(): string | undefined {
+		return this.#version();
 	}
 
 	/** Largest APC body sent unchunked. */
@@ -376,6 +383,7 @@ export class TspConnection {
 				if (reply.dark !== undefined) this.dark.set(reply.dark);
 				this.reduceMotion.set(reply.reduceMotion === true);
 				this.#features.set(new Set(reply.features ?? []));
+				this.#version.set(reply.ver);
 			});
 		} else {
 			logger.debug("TSP: unsupported protocol version", { version: reply.v, term: reply.term });
