@@ -17,6 +17,7 @@ import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
+import { MCP_URI_PROMPT_DOC } from "../internal-urls/mcp-protocol";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -259,6 +260,18 @@ export function createPersistedSubagentReviverFactory(
 	};
 }
 
+/** Drop the saved `mcp://` prompt line so a `--no-mcp` revive does not advertise resources it cannot read. */
+function withoutMcpUriGuidance(blocks: readonly string[]): string[] {
+	const line = `- ${MCP_URI_PROMPT_DOC}`;
+	return blocks.map(block => {
+		if (!block.includes(MCP_URI_PROMPT_DOC)) return block;
+		return block
+			.replace(`${line}\n`, "")
+			.replace(line, "")
+			.replace(/\n{3,}/g, "\n\n");
+	});
+}
+
 /**
  * The fixed skill list of a revived subagent whose spawn narrowed it with an agent `skills` allowlist: the skills a
  * fresh discovery finds under the names recorded in `session_init.skills`, with those in `hiddenSkills` kept
@@ -458,7 +471,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;
-	// A subagent limited to no MCP server revives without one, as it spawned.
+	// A subagent limited to no MCP server, or a run launched with --no-mcp, revives without one, as it spawned.
 	const mcpServers = spec.enableMCP === false ? [] : init.mcpServers;
 	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
@@ -541,7 +554,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
-			systemPrompt: () => [...init.systemPrompt],
+			systemPrompt: () =>
+				spec.enableMCP === false ? withoutMcpUriGuidance(init.systemPrompt) : [...init.systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,

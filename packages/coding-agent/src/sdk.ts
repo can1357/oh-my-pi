@@ -1034,6 +1034,12 @@ export interface CreateAgentSessionOptions {
 	 * true.
 	 */
 	enableMCP?: boolean;
+	/**
+	 * Advertise `mcp://` resource guidance in the system prompt. Defaults to the effective MCP
+	 * enablement; a host that attaches MCP servers after creating the session (ACP) sets this true
+	 * unless the launch disabled MCP.
+	 */
+	mcpUriAccess?: boolean;
 	/** Existing MCP manager to reuse when MCP is enabled (skips discovery, propagates to toolSession). */
 	mcpManager?: MCPManagerApi;
 	/**
@@ -5247,7 +5253,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				interactiveChrome: options.printMode !== true,
 				subagent: agentKind === "sub",
 				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
-				mcpUriAccess: enableMCP,
+				mcpUriAccess: options.mcpUriAccess ?? enableMCP,
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),
 				renderEmbeds: tuiTranscript && cfgTuiRenderEmbeds.get(settings),

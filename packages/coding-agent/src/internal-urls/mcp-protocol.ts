@@ -3,6 +3,9 @@ import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
 import type { MCPElicitHandler, MCPResourceReadResult } from "../mcp/types";
 import mcpDoc from "../prompts/internal-urls/mcp.md" with { type: "text" };
+
+/** Prompt line advertising `mcp://` resources; shared with cold-revive prompt filtering. */
+export const MCP_URI_PROMPT_DOC = mcpDoc.trim();
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeHost, SchemeSpec } from "./types";
 
 export interface McpResourceReadOptions {
@@ -245,10 +248,11 @@ export class McpProtocolHandler implements ProtocolHandler {
 	 * Advertised whether or not servers are connected yet: the system prompt is built before MCP discovery settles
 	 * (`MCPManager.instance()` and its server set are populated asynchronously),
 	 * so there is no reliable synchronous "has servers" signal at prompt time.
-	 * Only an agent limited to no MCP server (`mcp: none`) leaves it out.
+	 * Only an agent limited to no MCP server (`mcp: none`) or a launch that disabled MCP
+	 * (`--no-mcp`) leaves it out.
 	 */
 	promptDoc(host: SchemeHost): string | undefined {
-		return host.mcpUriAccess === false ? undefined : mcpDoc.trim();
+		return host.mcpUriAccess === false ? undefined : MCP_URI_PROMPT_DOC;
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
