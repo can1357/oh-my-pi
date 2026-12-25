@@ -2215,15 +2215,17 @@ export class SessionTools {
 	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
+		// Cursor requests also declare the mounted bash commands, which have no schema hash on record.
+		const declared = restored.wire?.tools
+			.map(tool => tool.name)
+			.filter(name => !restored.parameterHashes || restored.parameterHashes[name] !== undefined);
 		this.#baseSystemPrompt = restored.systemPrompt;
 		this.#applyAgentSystemPrompt(restored.systemPrompt);
 		this.#host.agent.setWireTools(restored.wire);
-		this.#recordCommittedHead(
-			restored.wire,
-			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
-			true,
-			{ foldedAtSeq: this.#persistedFoldedAtSeq(restored), parameterHashes: restored.parameterHashes },
-		);
+		this.#recordCommittedHead(restored.wire, declared ?? this.getActiveToolNames(), true, {
+			foldedAtSeq: this.#persistedFoldedAtSeq(restored),
+			parameterHashes: restored.parameterHashes,
+		});
 		this.#headDrift = true;
 	}
 
