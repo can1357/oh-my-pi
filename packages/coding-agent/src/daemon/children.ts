@@ -11,7 +11,7 @@ import type { ChildExit, ChildSpawn, ManagedChild, ManagedChildState } from "./m
 const OUTPUT_DRAIN_GRACE_MS = 2_000;
 
 /** Allowed skew between a recorded and an observed process start time. */
-const START_TIME_TOLERANCE_MS = 1_000;
+export const START_TIME_TOLERANCE_MS = 1_000;
 
 /** Start time of a live `pid` (ms since epoch), or undefined when it is gone or unknown. */
 export function processStartTime(pid: number): number | undefined {

@@ -173,6 +173,7 @@ export const resolveSnapcompactFont = nativeBindings.resolveSnapcompactFont ?? m
 export const restoreConsoleInputMode = nativeBindings.restoreConsoleInputMode ?? missingNativeExport("restoreConsoleInputMode");
 export const runShellMain = nativeBindings.runShellMain ?? missingNativeExport("runShellMain");
 export const search = nativeBindings.search ?? missingNativeExport("search");
+export const sessionLeader = nativeBindings.sessionLeader ?? missingNativeExport("sessionLeader");
 export const setHangulCompatJamoWidthOverride = nativeBindings.setHangulCompatJamoWidthOverride ?? missingNativeExport("setHangulCompatJamoWidthOverride");
 export const shellBuiltins = nativeBindings.shellBuiltins ?? missingNativeExport("shellBuiltins");
 export const shellReservedCommandNames = nativeBindings.shellReservedCommandNames ?? missingNativeExport("shellReservedCommandNames");

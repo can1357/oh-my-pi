@@ -284,11 +284,12 @@ fn start_to_epoch_ms() -> Option<impl Fn(u64) -> f64> {
 	Some(|micros: u64| micros as f64 / 1000.0)
 }
 
-/// Start time of `pid` in milliseconds since the Unix epoch.
+/// Start time of `pid`, any user's process, in milliseconds since the Unix
+/// epoch.
 #[cfg(target_os = "macos")]
 fn start_time_ms(pid: i32) -> Option<f64> {
-	let info = omp_builtins::proc_sys::bsdinfo(pid)?;
-	Some((info.pbi_start_tvsec as f64).mul_add(1000.0, info.pbi_start_tvusec as f64 / 1000.0))
+	let (seconds, micros) = omp_builtins::proc_sys::bsd_start_time(pid)?;
+	Some((seconds as f64).mul_add(1000.0, micros as f64 / 1000.0))
 }
 
 /// Start time of `pid` in milliseconds since the Unix epoch.
@@ -306,6 +307,32 @@ fn start_time_ms(pid: i32) -> Option<f64> {
 /// Start time of `pid` in milliseconds since the Unix epoch.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn start_time_ms(_pid: i32) -> Option<f64> {
+	None
+}
+
+/// The process leading a POSIX session, normally a terminal's shell or the
+/// `login` that started it.
+#[napi(object)]
+pub struct SessionLeader {
+	pub pid:        i32,
+	/// ms since the epoch; tells the leader from a later process with its pid
+	pub started_at: f64,
+}
+
+/// The leader of the caller's POSIX session, whichever user it runs as. Null
+/// once the leader exited, and on Windows.
+#[napi]
+pub fn session_leader() -> Option<SessionLeader> {
+	#[cfg(unix)]
+	{
+		// SAFETY: plain syscall without pointer arguments.
+		let pid = unsafe { libc::getsid(0) };
+		if pid <= 0 {
+			return None;
+		}
+		Some(SessionLeader { pid, started_at: start_time_ms(pid)? })
+	}
+	#[cfg(not(unix))]
 	None
 }
 
@@ -700,6 +727,14 @@ mod tests {
 				.unwrap()
 				.is_empty()
 		);
+	}
+
+	/// A terminal's session leader can be root's `login` (#24289), whose full
+	/// BSD info macOS denies to other users; pid 1 is root's too.
+	#[test]
+	fn start_time_is_readable_for_another_users_process() {
+		let started_at = super::start_time_ms(1).expect("pid 1 has a start time");
+		assert!(started_at > 0.0 && started_at <= now_ms() + 1_000.0, "{started_at}");
 	}
 
 	#[test]

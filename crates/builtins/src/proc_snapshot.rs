@@ -746,9 +746,10 @@ pub mod sys {
 		(status == 0 && size == size_of::<KinfoProc>()).then_some(info)
 	}
 
-	/// BSD `ps` reads this record to get start times even when libproc denies
-	/// full BSD info for another user's process.
-	pub(super) fn bsd_start_time(pid: i32) -> Option<(u64, u64)> {
+	/// Start time of `pid` as seconds and microseconds since the epoch, the
+	/// values `proc_bsdinfo` holds. BSD `ps` reads this record to get start
+	/// times even when libproc denies full BSD info for another user's process.
+	pub fn bsd_start_time(pid: i32) -> Option<(u64, u64)> {
 		let info = kinfo_proc(pid)?;
 		// SAFETY: the record holds a timeval at this offset; the read does not
 		// rely on the byte array's alignment.

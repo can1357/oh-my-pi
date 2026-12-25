@@ -2,7 +2,8 @@ import { CString, dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { classifyMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
-import { isSameProcess, processStartTime } from "../daemon/children";
+import { sessionLeader, type SessionLeader } from "@oh-my-pi/pi-natives";
+import { START_TIME_TOLERANCE_MS } from "../daemon/children";
 
 /** Resolve the TTY device path for stdin (fd 0) via POSIX `ttyname(3)`. */
 export function getTtyPath(): string | null {
@@ -42,50 +43,18 @@ function getTtyId(): string | null {
 	return ttyPath?.startsWith("/dev/") ? ttyPath.slice(5).replace(/\//g, "-") : null;
 }
 
-/** This process's POSIX session id, or null where it cannot be read. */
-function getSessionId(): number | null {
-	try {
-		if (process.platform === "linux") {
-			const stat = fs.readFileSync("/proc/self/stat", "utf8");
-			// The command name (field 2) may hold spaces and parens; the session is the 4th field after it.
-			return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[3]) || null;
-		}
-		if (process.platform === "darwin") {
-			const lib = dlopen("libSystem.B.dylib", { getsid: { args: [FFIType.i32], returns: FFIType.i32 } });
-			try {
-				const sid = lib.symbols.getsid(0);
-				return sid > 0 ? sid : null;
-			} finally {
-				lib.close();
-			}
-		}
-	} catch {}
-	return null;
-}
-
-/** The process leading a terminal's session, normally its shell. */
-export interface TtySessionLeader {
-	pid: number;
-	/** Start time in ms since the epoch; tells the leader from a later process with its pid. */
-	startedAt: number;
-}
-
 /**
  * The leader of the session on the stdin TTY. The OS gives a closed terminal's
  * device name to a later one, so the name alone does not identify a terminal.
- * Undefined without a TTY, after the leader exited, or where the OS does not say.
+ * Null without a TTY, after the leader exited, or where the OS does not say.
  */
-export function getTtySessionLeader(): TtySessionLeader | undefined {
-	if (!getTtyId()) return undefined;
-	const pid = getSessionId();
-	if (pid === null) return undefined;
-	const startedAt = processStartTime(pid);
-	return startedAt === undefined ? undefined : { pid, startedAt };
+export function getTtySessionLeader(): SessionLeader | null {
+	return getTtyId() ? sessionLeader() : null;
 }
 
 /** Whether `recorded` is the process `current` names. */
-export function isSameSessionLeader(recorded: TtySessionLeader, current: TtySessionLeader): boolean {
-	return recorded.pid === current.pid && isSameProcess(current.pid, recorded.startedAt);
+export function isSameSessionLeader(recorded: SessionLeader, current: SessionLeader): boolean {
+	return recorded.pid === current.pid && Math.abs(recorded.startedAt - current.startedAt) <= START_TIME_TOLERANCE_MS;
 }
 
 /**

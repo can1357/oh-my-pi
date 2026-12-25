@@ -5327,6 +5327,22 @@ export interface SearchResult {
   error?: string
 }
 
+/**
+ * The leader of the caller's POSIX session, whichever user it runs as. Null
+ * once the leader exited, and on Windows.
+ */
+export declare function sessionLeader(): SessionLeader | null
+
+/**
+ * The process leading a POSIX session, normally a terminal's shell or the
+ * `login` that started it.
+ */
+export interface SessionLeader {
+  pid: number
+  /** ms since the epoch; tells the leader from a later process with its pid */
+  startedAt: number
+}
+
 export declare function setHangulCompatJamoWidthOverride(value: number): void
 
 /**

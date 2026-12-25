@@ -1,13 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	getPersistentPaneId,
-	getTerminalId,
-	getTtySessionLeader,
-	isSameSessionLeader,
-	type TtySessionLeader,
-} from "../utils/ttyid";
+import type { SessionLeader } from "@oh-my-pi/pi-natives";
+import { getPersistentPaneId, getTerminalId, getTtySessionLeader, isSameSessionLeader } from "../utils/ttyid";
 import {
 	getCustomSessionFilesDir,
 	getSessionsDir,
@@ -455,11 +450,11 @@ export function hasPositiveMovedProjectEvidence(cwdIdentity: CwdIdentity | undef
 function parseBreadcrumbExtras(lines: string[]): {
 	fresh: boolean;
 	cwdIdentity: CwdIdentity | undefined;
-	leader: TtySessionLeader | undefined;
+	leader: SessionLeader | undefined;
 } {
 	let fresh = false;
 	let cwdIdentity: CwdIdentity | undefined;
-	let leader: TtySessionLeader | undefined;
+	let leader: SessionLeader | undefined;
 	for (const extra of lines.slice(2)) {
 		if (extra === "fresh") {
 			fresh = true;
@@ -486,7 +481,7 @@ export interface ParsedTerminalBreadcrumb {
 	fresh: boolean;
 	cwdIdentity: CwdIdentity | undefined;
 	/** Leader of the TTY session that wrote the breadcrumb, when known. */
-	leader: TtySessionLeader | undefined;
+	leader: SessionLeader | undefined;
 }
 
 /** Parse breadcrumb file content; null when it lacks the cwd and session lines. */

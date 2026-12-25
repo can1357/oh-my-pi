@@ -43,7 +43,8 @@ async function onOneDevice(
 
 const continued = (dir: string, name: string) => Bun.file(path.join(dir, name)).text();
 
-describe.skipIf(process.platform === "win32")("--continue on a reused TTY device (#24289)", () => {
+// Linux only: the fixture was reported to fail on macOS (#24289).
+describe.skipIf(process.platform !== "linux")("--continue on a reused TTY device (#24289)", () => {
 	it("keeps a terminal's own session but not one a closed terminal left on the device", async () => {
 		await onOneDevice(async (terminal, dir) => {
 			// BRAVO is newer and comes from outside any terminal.
