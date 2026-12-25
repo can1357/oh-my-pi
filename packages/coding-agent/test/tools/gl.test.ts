@@ -644,6 +644,16 @@ describe("GitlabTool CI pipelines & jobs", () => {
 		);
 	});
 
+	it("preserves UTC time and milliseconds when clamping GitLab calendar bounds without changing now", () => {
+		const now = new Date("2024-02-29T23:45:12.345Z");
+		expect(toGitlabIsoDateBound("1y", "end", now)).toBe("2023-02-28T23:45:12.345Z");
+		expect(now.toISOString()).toBe("2024-02-29T23:45:12.345Z");
+
+		const march = new Date("2025-03-31T01:02:03.456Z");
+		expect(toGitlabIsoDateBound("13mo", "start", march)).toBe("2024-02-29T01:02:03.456Z");
+		expect(march.toISOString()).toBe("2025-03-31T01:02:03.456Z");
+	});
+
 	it("preserves relative date timestamps, passes assignee_username[], rejects multi-reviewer, and includes project_id in search_commits", async () => {
 		const now = new Date("2026-06-15T18:30:00Z");
 		expect(toGitlabIsoDateBound("12h", "start", now)).toBe("2026-06-15T06:30:00.000Z");
