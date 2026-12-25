@@ -188,6 +188,7 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- The macOS daemon broker now exits when its login session has ended (the `os.userInfo()` lookup fails after GUI logout) instead of spawning jobs in the dead session, so the next `omp` starts a broker in the live session ([#19668](https://github.com/can1357/oh-my-pi/issues/19668)).
 
 ## [19.8.10] - 2026-12-22
 
