@@ -786,6 +786,46 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(requestText(harness, 1)).toContain("Parameters changed");
 	});
 
+	describe("when a server changes only a tool's parameters", () => {
+		const parameters = (properties: Record<string, unknown>) => ({ type: "object", properties }) as never;
+		const PATH_FIRST = { path: { type: "string", description: "File" }, limit: { type: "integer" } };
+		const LIMIT_FIRST = { limit: { type: "integer" }, path: { description: "File", type: "string" } };
+
+		async function reshaped(properties: Record<string, unknown>) {
+			const harness = await firstTurn({ readParameters: parameters(PATH_FIRST) });
+			harness.session.getToolByName("read")!.parameters = parameters(properties);
+			return harness;
+		}
+
+		it("holds and announces the change while the cache is warm, then declares it once the cache is cold", async () => {
+			const harness = await reshaped({ url: { type: "string" } });
+			await roster(harness, READ);
+			expect(harness.session.headChangeHeld).toBe(true);
+			await harness.session.prompt("warm");
+
+			expect(harness.wireSchemas[1]).toEqual(harness.wireSchemas[0]);
+			expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+			expect(notices(harness)).toMatchObject([{ details: { added: [], removed: [], changed: ["read"] } }]);
+
+			setSystemTime(new Date(Date.now() + 60 * 60_000));
+			await harness.session.prompt("cold");
+			expect(harness.wireSchemas[2]?.read).toMatchObject({ properties: { url: { type: "string" } } });
+			expect(harness.session.headChangeHeld).toBe(false);
+		});
+
+		it("keeps the head when the same schema lists its keys in another order", async () => {
+			const harness = await reshaped(LIMIT_FIRST);
+			setSystemTime(new Date(Date.now() + 60 * 60_000));
+			const renders = harness.rebuild.mock.calls.length;
+			await roster(harness, READ);
+			expect(harness.session.headChangeHeld).toBe(false);
+			await harness.session.prompt("cold");
+
+			expect(harness.rebuild).toHaveBeenCalledTimes(renders);
+			expect(JSON.stringify(harness.wireSchemas[1])).toBe(JSON.stringify(harness.wireSchemas[0]));
+		});
+	});
+
 	it("folds a change made after a forced fold for free while that head is unsent, with no notice", async () => {
 		const harness = await firstTurn();
 

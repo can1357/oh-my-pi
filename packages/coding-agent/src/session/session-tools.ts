@@ -14,6 +14,7 @@ import {
 	isRecord,
 	logger,
 	prompt,
+	stableStringifyJson,
 	stringProperty,
 	structuredCloneJSON,
 	untilAborted,
@@ -427,6 +428,27 @@ function parameterHash(tool: AgentTool): string {
 			hash = "";
 		}
 		parameterHashes.set(parameters, hash);
+	}
+	return hash;
+}
+
+const schemaSignatures = new WeakMap<object, string>();
+
+/**
+ * Hash of a tool's live parameter schema for the head signature, memoized per schema object. Unlike
+ * {@link parameterHash}, whose values are persisted, it ignores key order: a server that lists the same schema in
+ * another order must not move the head.
+ */
+function schemaSignature(tool: AgentTool): string {
+	const parameters = tool.parameters as object;
+	let hash = schemaSignatures.get(parameters);
+	if (hash === undefined) {
+		try {
+			hash = Bun.hash(stableStringifyJson(toolWireSchema(tool))).toString(36);
+		} catch {
+			hash = "";
+		}
+		schemaSignatures.set(parameters, hash);
 	}
 	return hash;
 }
@@ -3415,15 +3437,16 @@ export class SessionTools {
 	 *
 	 * The signature covers:
 	 *   1. Active tool names in order (the prompt renders them in this order).
-	 *   2. Active tool labels, descriptions, wire-visible names, and `skill://`
-	 *      read capability — all are rendered into the prompt body (see
+	 *   2. Active tool labels, descriptions, input schemas, wire-visible names, and `skill://`
+	 *      read capability — all but the schemas are rendered into the prompt body (see
 	 *      `system-prompt.md` `{{label}}: \`{{name}}\`` and `toolPromptNames` in
 	 *      `buildSystemPrompt`). The wire name comes from `tool.customWireName` and
 	 *      overrides the internal name on the model wire (e.g. `edit` exposes itself
 	 *      as `apply_patch` to GPT-5 in apply_patch mode); a stale wire name would
 	 *      desync prompt guidance from actual tool routing. Likewise a flipped
 	 *      `readsSkillUris` changes skill catalog/URI guidance with identical
-	 *      names and descriptions, so it must rebuild too.
+	 *      names and descriptions, so it must rebuild too. A schema is declared with
+	 *      the tool, so a server that changes only that still moves the head.
 	 *   3. The bounded mounted-MCP projection: escaped original-name labels,
 	 *      command names, and the omission flag in catalog order. These are
 	 *      the exact values rendered by the global command guidance; catalog
@@ -3443,7 +3466,7 @@ export class SessionTools {
 	 * the next time {@link applyActiveToolsByName} runs. Do not refactor `describeTool`
 	 * to cache per-tool strings without preserving this property.
 	 *
-	 * Inputs NOT covered: tool input schemas and other settings-driven render inputs
+	 * Inputs NOT covered: other settings-driven render inputs
 	 * (their setting listeners propose through {@link proposeHeadRefresh}); memory
 	 * instructions read from disk; and SDK-init-time closure constants in `sdk.ts`.
 	 * A fold re-renders everything regardless of the signature.
@@ -3462,7 +3485,7 @@ export class SessionTools {
 		// the rebuild fires and the new tool list reaches the API.
 		const nameSegment = toolNames.join("\u0001");
 		const describeTool = (tool: AgentTool): string =>
-			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}`;
+			`${tool.name}=${tool.label ?? ""}|${tool.description ?? ""}|${tool.customWireName ?? ""}|${toolReadsSkillUris(tool)}|${schemaSignature(tool)}`;
 		const descriptionSegment = tools.map(describeTool).join("\u0002");
 		// MCP inputs come from the surface in scope, so a trigger can hold the committed ones.
 		const surface = this.#promptSurfaceScope.getStore() ?? this.#promptSurface;
