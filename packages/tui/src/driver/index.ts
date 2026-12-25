@@ -256,7 +256,7 @@ export function createTerminalDriver(
 	// drain, zero forward progress still declares the terminal stalled.
 	const nativeWatchdog = new StallWatchdog(0, 0, watchdog.stallMs);
 	let nativeWaiters = 0;
-	let stallPoll: ReturnType<typeof setInterval> | undefined;
+	let stallPoll: Timer | undefined;
 	const stopStallPoll = (): void => {
 		clearInterval(stallPoll);
 		stallPoll = undefined;
