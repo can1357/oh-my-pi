@@ -1171,6 +1171,7 @@ pub fn kill_process_group(pgid: i32, signal: i32) -> bool {
 /// Whether signalling `pgid` would hit the harness or, for 1 (`kill(-1)`),
 /// every permitted process. A predicate of its own so tests can check the guard
 /// without sending a signal.
+#[allow(clippy::missing_const_for_fn, reason = "Dispatches to platform-specific implementation")]
 fn is_protected_pgid(pgid: i32) -> bool {
 	pgid <= 1 || is_self_process_group(pgid)
 }
