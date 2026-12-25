@@ -5,9 +5,10 @@ import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
+import * as configOverlays from "@oh-my-pi/pi-coding-agent/config/config-overlays";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { isSettingsInitialized, resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
@@ -101,8 +102,21 @@ describe("guarded prepaint shutdown", () => {
 	);
 });
 
+/** `Settings.instance`, or undefined where that throws: before an init publishes, after a reset or a failed init. */
+function currentSettings(): Settings | undefined {
+	return isSettingsInitialized() ? Settings.instance : undefined;
+}
+
+/** The latest case's `Settings.init`, settled: each case's reset waits for it (`StartupCase.resetSettings`). */
+let lastSettingsInit: Promise<unknown> = Promise.resolve();
+
 class StartupCase {
 	readonly owned = new DisposableStack();
+	/**
+	 * Resolved by the statement in `resetSettings` that waits for the earlier init; the order-(b) case reads it as the
+	 * point to check that the reset has not run yet.
+	 */
+	readonly settingsWait = Promise.withResolvers<void>();
 	#stops = new DisposableStack();
 	#pending: Promise<PromiseSettledResult<unknown>>[] = [];
 	#settingsInit: Promise<Settings> | undefined;
@@ -112,10 +126,16 @@ class StartupCase {
 		// Bun does not cancel a timed-out body; register cleanup before the case changes any shared state.
 		onTestFinished(() => this.finish());
 		// Disposed last: startup, stops and frees started before it may still read settings, and a reset cannot undo
-		// this case's pending singleton publication. The other restorations do not wait for it.
+		// this case's pending singleton publication. So the reset waits for them and for this case's own init, and runs
+		// only while the singleton is still the one that init published: a later case may have published its own by then.
 		this.owned.defer(() => {
 			const started = [...this.#pending, Promise.allSettled([this.#settingsInit])];
-			this.#observe(Promise.all(started).then(() => resetSettingsForTest()));
+			this.#observe(
+				Promise.all(started).then(async () => {
+					const own = await this.#settingsInit?.catch(() => undefined);
+					if (own !== undefined && currentSettings() === own) resetSettingsForTest();
+				}),
+			);
 		});
 	}
 
@@ -130,9 +150,25 @@ class StartupCase {
 		return result;
 	}
 
+	/** `resetSettingsForTest()`, once the latest case's `Settings.init` has settled. */
+	async resetSettings(): Promise<void> {
+		// Settings.init publishes its singleton, or on rejection clears it, when it settles, even after a reset: an
+		// earlier case's init that outlived that case would otherwise replace or clear this case's settings. An earlier
+		// init that never settles holds each later case here until that case's own limit.
+		await this.wait(this.#waitingOn(lastSettingsInit));
+		resetSettingsForTest();
+	}
+
+	/** Signals from inside the wait's own statement, so deleting the wait deletes the signal. */
+	#waitingOn<T>(pending: Promise<T>): Promise<T> {
+		this.settingsWait.resolve();
+		return pending;
+	}
+
 	initSettings(options: Parameters<typeof Settings.init>[0]): Promise<Settings> {
 		this.check();
 		this.#settingsInit = Settings.init(options);
+		lastSettingsInit = Promise.allSettled([this.#settingsInit]);
 		return this.wait(this.#settingsInit);
 	}
 
@@ -208,7 +244,7 @@ describe("outer startup collaboration gate", () => {
 		owned.defer(() => {
 			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
 		});
-		resetSettingsForTest();
+		await lifetime.resetSettings();
 		initTheme();
 		// The in-memory session takes the project dir as its cwd, and interactive startup reads that tree's git state
 		// in the background: set the project dir first, or startup reads the checkout running the tests.
@@ -459,7 +495,7 @@ class PrepaintCase extends StartupCase {
 			vi.restoreAllMocks();
 		});
 		this.stop(stopPendingStartupComposer);
-		resetSettingsForTest();
+		await this.resetSettings();
 		initTheme();
 		this.#settings = await this.initSettings({ inMemory: true });
 		this.#config = {
@@ -528,6 +564,89 @@ class PrepaintCase extends StartupCase {
 		return this.term.screen().join("\n");
 	}
 }
+
+describe("startup case settings", () => {
+	it("keeps a later case's settings when an earlier case's settings init outlives that case", async () => {
+		// Spies must not outlive this case, even when it fails before the later case's setup registers its restore.
+		onTestFinished(() => {
+			vi.restoreAllMocks();
+		});
+		using project = TempDir.createSync("omp-startup-settings-");
+		const init = Settings.init;
+		const inits: Promise<Settings>[] = [];
+		const laterCalled = Promise.withResolvers<void>();
+		vi.spyOn(Settings, "init").mockImplementation(options => {
+			const pending = init.call(Settings, options);
+			inits.push(pending);
+			if (inits.length === 2) laterCalled.resolve();
+			return pending;
+		});
+		const overlayRead = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(configOverlays, "readConfigOverlay").mockImplementationOnce(async () => {
+			overlayRead.resolve();
+			await release.promise;
+			return {};
+		});
+		const earlier = new StartupCase();
+		await earlier.resetSettings();
+		const earlierSettings = earlier.initSettings({ inMemory: true, cwd: project.path(), configFiles: ["held.yml"] });
+		const earlierLoad = Settings.current;
+		// Its wait resumes into the ended case and rejects, maybe while this test still waits for the later case: a
+		// handler from the start keeps that rejection from being an unhandled one.
+		const earlierSettled = Promise.allSettled([earlierSettings]);
+		await overlayRead.promise;
+		// The earlier case ends with its own init still pending, as a case does once its limits passed.
+		const ended = earlier.finish();
+		const later = new PrepaintCase();
+		const settingUp = later.setup();
+		// Before the release, the later case either waits for the earlier init or, when its reset does not wait, starts
+		// its own init: whichever comes first is the branch.
+		const branch = await Promise.race([
+			later.settingsWait.promise.then(() => "reset-waits"),
+			laterCalled.promise.then(() => "later-init-started"),
+		]);
+		// Without the wait, let the later init publish first, so that the earlier init settles over it. With it, the
+		// later case cannot have reset yet, so the earlier load is still the in-flight singleton, whatever resolved the
+		// signal. The release comes even when that check fails: the earlier case's cleanup waits for its init.
+		try {
+			if (branch === "later-init-started") await inits[1];
+			else
+				expect(
+					Settings.current,
+					`order-b branch: ${branch}; the later case reset or began its init while the earlier init was in flight`,
+				).toBe(earlierLoad);
+		} catch (error) {
+			// On this failure the later setup resumes into the ended case and rejects: no second fault to report.
+			settingUp.catch(() => undefined);
+			throw error;
+		} finally {
+			release.resolve();
+		}
+		await settingUp;
+		await earlierSettled;
+		await expect(earlierSettings).rejects.toThrow("the case ended before setup completed");
+		await ended;
+		expect(currentSettings(), `order-b branch: ${branch}`).toBe(later.settings);
+	});
+
+	it("keeps a later case's settings when an earlier case's other work outlives that case", async () => {
+		using project = TempDir.createSync("omp-startup-settings-");
+		const earlier = new StartupCase();
+		await earlier.resetSettings();
+		await earlier.initSettings({ inMemory: true, cwd: project.path() });
+		// Stands in for startup work the case outlived, as a mode init held past the case's limit: the deferred reset
+		// waits for it.
+		const held = Promise.withResolvers<void>();
+		earlier.stop(() => held.promise);
+		const ended = earlier.finish();
+		const later = new PrepaintCase();
+		await later.setup();
+		held.resolve();
+		await ended;
+		expect(currentSettings()).toBe(later.settings);
+	});
+});
 
 describe("startup prepaint frame", () => {
 	it("holds Enter until adoption and keeps the live draft and terminal while applying final preferences", async () => {
