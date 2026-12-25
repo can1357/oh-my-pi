@@ -1,11 +1,11 @@
 import * as path from "node:path";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import {
 	type SnapcompactArchiveSpan,
 	snapcompactArchiveItems,
 	snapcompactArchiveSpan,
 } from "../internal-urls/snapcompact-archive";
 import recoveryHint from "../prompts/system/snapcompact-recovery.md" with { type: "text" };
-import { splitPathAndSel } from "../tools/details/read";
 import { normalizePathLikeInput } from "../tools/path-utils";
 import type { ToolSession } from "../tools/registry";
 import { splitTopLevelDelimitedPath } from "../utils/render-utils";
