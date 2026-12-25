@@ -1,11 +1,13 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
+import { pathToFileURL } from "node:url";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { nativeShell } from "../../../helpers/native-shell";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { AgentActivityRow } from "../../../../src/modes/view-model/overlays/agent-activity";
 import type { AgentRecordLike } from "../../../../src/registry/agent-hub-types";
 import { AgentHub } from "../../../../src/ui/overlays/pickers/agent-hub";
+import { applyFileLinkSetting } from "../../../../src/utils/file-links";
 
 const NOW = CORPUS_NOW;
 
@@ -91,11 +93,9 @@ function activityRows(): AgentActivityRow[] {
 	}));
 }
 
-test("Clear search restores the roster and activity results on their respective tabs", async () => {
-	await using ui = await nativeShell();
-	const agents = roster();
+function hubView(agents: AgentRecordLike[]) {
 	const activity = activityRows();
-	ui.shell.overlays.show(() => (
+	return (
 		<AgentHub
 			registry={{ list: () => agents, get: id => agents.find(agent => agent.id === id), onChange: () => () => {} }}
 			observers={{ getSessions: () => [], getSession: () => undefined, onChange: () => () => {} }}
@@ -112,7 +112,35 @@ test("Clear search restores the roster and activity results on their respective 
 			rows={() => 30}
 			onDone={() => {}}
 		/>
-	));
+	);
+}
+
+test("output links honor the configured handler and leave relative paths unlinked", async () => {
+	await using ui = await nativeShell();
+	const outputPath = "/tmp/C#/intro%20text/what now?.md";
+	applyFileLinkSetting({ scheme: "editor", host: "workstation" });
+	try {
+		const agents = [
+			agent("Alpha", { history: { outputPath } }),
+			agent("Beta", { history: { outputPath: "out.md" } }),
+		];
+		ui.shell.overlays.show(() => hubView(agents));
+		const { id } = ui.node("picker");
+		ui.send({ ev: "select", sf: ui.sf, id, item: "Alpha" });
+		expect(ui.node("kv", "facts").p.items).toContainEqual({
+			k: "Output",
+			v: [{ t: outputPath, s: "path", href: `editor://workstation${pathToFileURL(outputPath).pathname}` }],
+		});
+		ui.send({ ev: "select", sf: ui.sf, id, item: "Beta" });
+		expect(ui.node("kv", "facts").p.items).toContainEqual({ k: "Output", v: [{ t: "out.md", s: "path" }] });
+	} finally {
+		applyFileLinkSetting();
+	}
+});
+
+test("Clear search restores the roster and activity results on their respective tabs", async () => {
+	await using ui = await nativeShell();
+	ui.shell.overlays.show(() => hubView(roster()));
 	const picker = ui.node("picker");
 	const shown = (): TspPickerProps => ui.node("picker").p;
 	for (const tab of ["agents", "activity"]) {
