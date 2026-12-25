@@ -3,7 +3,7 @@
  * ({@link ./host}) and Antigravity image generation (`images/antigravity-cli`).
  */
 import * as path from "node:path";
-import { ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
+import { ClientSideConnection, ndJsonStream, RequestError, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
 import { agyCredentialEnv } from "./credentials";
 
@@ -24,6 +24,16 @@ export function quotaNotice(notice: RegExp, text: string): string | undefined {
 /** The 429 that lets omp rotate credentials or fall back on an exhausted agy account. */
 export function rateLimitError(detail: string): ProviderHttpError {
 	return new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, { code: "RESOURCE_EXHAUSTED" });
+}
+
+/** The 401 that lets chat retries and `withAuth` refresh or rotate a rejected agy sign-in. */
+export function mapAgyError(error: unknown): Error {
+	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
+		return new ProviderHttpError("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.", 401, {
+			cause: error,
+		});
+	}
+	return error instanceof Error ? error : new Error(String(error));
 }
 
 /** One `agy acp` launch in an omp-owned `--gemini-dir`. */
