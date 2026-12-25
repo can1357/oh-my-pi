@@ -325,6 +325,16 @@ describe("archive activity", () => {
 		}
 	});
 
+	it("session://<id> reads a dash turn range like the comma form", async () => {
+		const read = async (turns: string) =>
+			(await InternalUrlRouter.instance().resolve(`session://${sessionId}?turns=${turns}`, { cwd: app })).content;
+		const comma = await read("1,2");
+		expect(comma).toContain("clean the build");
+		expect(comma).toContain("now the tests");
+		for (const range of ["1-2", "-2--1"]) expect(await read(range)).toBe(comma);
+		await expect(read("1-")).rejects.toThrow("range like 3-5");
+	});
+
 	it("tool-run SDK transcript snapshots omit private text while native replay and ordinary display still see the archive", async () => {
 		const manager = await SessionManager.open(mainFile, undefined, undefined, {
 			suppressBreadcrumb: true,

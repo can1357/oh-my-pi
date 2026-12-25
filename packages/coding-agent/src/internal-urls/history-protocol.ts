@@ -119,7 +119,7 @@ const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
  * every turn. `?detail=` (`brief`, `user:full,call:brief`, or `brief,user:full`), `?budget=`
  * (characters; kinds left to `auto` compact until it fits), and `?turns=`
- * (`-1`, `3,5`) work as in `archive.transcript`.
+ * (`-1`, `3-5`, `3,5`) work as in `archive.transcript`.
  * @throws {Error} when a parameter is malformed.
  */
 function historyViewOptions(
@@ -186,10 +186,10 @@ function parseBudget(text: string): number {
 	return budget;
 }
 
-/** `3` (one turn), `3,5` (inclusive); negatives count back from the last turn. */
+/** `3` (one turn), `3-5` or `3,5` (inclusive); negatives count back from the last turn. */
 function parseTurns(text: string): number | [number, number] {
-	const match = /^(-?\d+)(?:,(-?\d+))?$/.exec(text);
-	if (!match) throw new Error(`history:// turns takes a turn or a range like 3,5 or -3,-1; got "${text}"`);
+	const match = /^(-?\d+)(?:[-,](-?\d+))?$/.exec(text);
+	if (!match) throw new Error(`history:// turns takes a turn or a range like 3-5 or -3,-1; got "${text}"`);
 	return match[2] === undefined ? Number(match[1]) : [Number(match[1]), Number(match[2])];
 }
 
