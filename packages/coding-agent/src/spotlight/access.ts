@@ -63,7 +63,8 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 export type SpotlightSessionAccess = "granted" | "unknown" | "unavailable";
 
 /**
- * What is known, without hitting the network, of whether Spotlight serves this session:
+ * What is known, without hitting the network, of whether Spotlight serves this session at `url` (defaults to
+ * `spotlight.url`):
  * - `unavailable`: {@link spotlightAllowed} forbids it, no Stencil credential exists (`STENCIL_API_KEY`,
  *   `authStorage`, or Tern), or Cloud refused the account (403 `waitlisted`/`forbidden`, or a 402).
  * - `granted`: permitted, and the account's verdict ({@link spotlightAccess}, shared through agent.db) grants it.
@@ -74,8 +75,8 @@ export function spotlightSessionAccess(
 	authStorage?: AuthStorage,
 	sessionProvider?: string,
 	env: Record<string, string | undefined> = process.env,
+	url = cfgSpotlightUrl.get(settings),
 ): SpotlightSessionAccess {
-	const url = cfgSpotlightUrl.get(settings);
 	if (!spotlightAllowed(settings, sessionProvider, url)) return "unavailable";
 	const auth = peekStencilAuth(authStorage, env);
 	if (auth.status === "missing") return "unavailable";

@@ -10,13 +10,11 @@ import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/route
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	type SpotlightClient,
-	SpotlightError,
-	type SpotlightRequest,
-} from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import { SpotlightClient, SpotlightError, type SpotlightRequest } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { standaloneFindSpotlight, startSpotlightExperiment } from "@oh-my-pi/pi-coding-agent/spotlight/session";
+import { cfgSpotlightUrl } from "@oh-my-pi/pi-coding-agent/spotlight/settings";
 import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
+import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
 import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import { type CascadeOptions, type CascadeSpotlight, runCascade } from "@oh-my-pi/pi-coding-agent/tools/jfind/cascade";
 import { keywordsFromQuery } from "@oh-my-pi/pi-coding-agent/tools/jfind/keywords";
@@ -36,6 +34,7 @@ import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { Semaphore } from "@oh-my-pi/pi-coding-agent/task/parallel";
 import * as natives from "@oh-my-pi/pi-natives";
 import { formatDuration, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { withEnv } from "../helpers/Ucodingagen4";
 import { rejectionOf } from "../helpers/rejection";
@@ -293,11 +292,36 @@ function findTool(cwd: string, settings: Record<string, unknown> = {}, modelRegi
 	});
 }
 
-async function spotlightFindSettings(cwd: string, find?: boolean): Promise<Settings> {
+async function spotlightFindSettings(cwd: string, find?: boolean, url?: string): Promise<Settings> {
 	const agentDir = path.join(cwd, ".agent");
 	const findLine = find === undefined ? "" : `      find: ${find}\n`;
 	await Bun.write(path.join(agentDir, "config.yml"), `spotlight:\n   experiment:\n      enabled: true\n${findLine}`);
-	return Settings.loadReadOnly({ cwd, agentDir, overrides: { "find.enabled": "on" } });
+	return Settings.loadReadOnly({
+		cwd,
+		agentDir,
+		overrides: { "find.enabled": "on", ...(url && { "spotlight.url": url }) },
+	});
+}
+
+async function seedSpotlightDenial(
+	url: string,
+	auth: ReturnType<typeof createInMemoryAuthStorage>,
+	settings: Settings,
+): Promise<void> {
+	const seeder = new SpotlightClient({
+		url,
+		timeoutMs: 5_000,
+		credential: new StencilCredential(auth),
+		storage: settings.getStorage(),
+		fetch: (async () =>
+			new Response(JSON.stringify({ error: "waitlisted", message: "No Spotlight access yet." }), {
+				status: 403,
+				headers: { "content-type": "application/json" },
+			})) as unknown as typeof fetch,
+	});
+	await expect(seeder.rank({ state: {}, source: "test", items: ["line"], questions: { q: "probe" } })).rejects.toThrow(
+		"403",
+	);
 }
 
 const firstText = (result: { content: Array<{ type: string; text?: string }> }) =>
@@ -915,11 +939,9 @@ describe("jfind cascade", () => {
 		const cwd = await tree({ "token.ts": "export const token = 1;\n" });
 		const settings = await spotlightFindSettings(cwd);
 		const manager = SessionManager.inMemory(cwd);
-		const experiment = startSpotlightExperiment(settings, manager)!;
 		const auth = createInMemoryAuthStorage();
-		const rank = vi
-			.spyOn(experiment.client, "rank")
-			.mockRejectedValue(new SpotlightError("spotlight HTTP 403: waitlisted", 403, "waitlisted"));
+		const experiment = startSpotlightExperiment(settings, manager, undefined, auth)!;
+		const rank = vi.spyOn(experiment.client, "rank");
 		const judge = new FakeJudge(() => 0.9);
 		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
 		try {
@@ -939,11 +961,121 @@ describe("jfind cascade", () => {
 
 			expect(rank).not.toHaveBeenCalled();
 			expect(countWave(judge, "tree")).toBe(1);
+			expect(firstText(result)).toContain("token.ts");
 			expect(result.details?.stats.failures).toEqual([]);
 			expect(firstText(result)).not.toContain("failures:");
 		} finally {
 			experiment.client.close();
 			auth.close();
+			await manager.close();
+		}
+	});
+
+	it("skips Spotlight filename ranking for a credentialed account with a cached 403 denial", async () => {
+		const cwd = await tree({ "token.ts": "export const token = 1;\n" });
+		const deniedUrl = "http://waitlisted-jfind.test/v1/spotlight";
+		const settings = await spotlightFindSettings(cwd, undefined, deniedUrl);
+		const manager = SessionManager.inMemory(cwd);
+		const auth = createInMemoryAuthStorage();
+		await auth.credentials.set(STREAM_AUTH_PROVIDER, { type: "api_key", key: "test-waitlisted-token" });
+		const experiment = startSpotlightExperiment(settings, manager, undefined, auth)!;
+		const rank = vi.spyOn(experiment.client, "rank");
+		const judge = new FakeJudge(() => 0.9);
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+		try {
+			const { result, standalone } = await withEnv(
+				{ STENCIL_API_KEY: undefined, TERN_PANE: undefined, TERN_PANE_SOCKET: undefined },
+				async () => {
+					await seedSpotlightDenial(deniedUrl, auth, settings);
+					const result = await new FindTool({
+						cwd,
+						hasUI: false,
+						getSessionFile: () => null,
+						getSessionSpawns: () => "*",
+						settings,
+						modelRegistry: new ModelRegistry(auth),
+						spotlight: experiment,
+					}).execute("search", { query: "parse a token", grep_keywords: [] });
+					return { result, standalone: standaloneFindSpotlight(settings, auth) };
+				},
+			);
+			standalone?.client.close();
+
+			expect(rank).not.toHaveBeenCalled();
+			expect(standalone).toBeUndefined();
+			expect(countWave(judge, "tree")).toBe(1);
+			expect(firstText(result)).toContain("token.ts");
+			expect(result.details?.stats.failures).toEqual([]);
+			expect(firstText(result)).not.toContain("failures:");
+		} finally {
+			experiment.client.close();
+			auth.close();
+			await manager.close();
+		}
+	});
+
+	it("checks Spotlight access against the client's endpoint and credential store after settings or registry diverge", async () => {
+		const cwd = await tree({ "token.ts": "export const token = 1;\n" });
+		const clientUrl = "http://jfind-client-url.test/v1/spotlight";
+		const reloadedUrl = "http://jfind-reloaded-url.test/v1/spotlight";
+		const settings = await spotlightFindSettings(cwd, undefined, clientUrl);
+		const manager = SessionManager.inMemory(cwd);
+		const clientAuth = createInMemoryAuthStorage();
+		const emptyAuth = createInMemoryAuthStorage();
+		await clientAuth.credentials.set(STREAM_AUTH_PROVIDER, { type: "api_key", key: "test-client-token" });
+		const experiment = startSpotlightExperiment(settings, manager, undefined, clientAuth)!;
+		// Reloaded settings point at a denied URL, and ModelRegistry holds a different empty auth store.
+		cfgSpotlightUrl.override(settings, reloadedUrl);
+		const rank = vi.spyOn(experiment.client, "rank").mockResolvedValue({
+			scores: { files: [0.9] },
+			inputTokens: 100,
+			costUsd: 0,
+			ms: 1,
+			requestId: null,
+		});
+		const judge = new FakeJudge(() => 0.9);
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+		try {
+			await withEnv({ STENCIL_API_KEY: undefined, TERN_PANE: undefined, TERN_PANE_SOCKET: undefined }, async () => {
+				await seedSpotlightDenial(reloadedUrl, clientAuth, settings);
+				await new FindTool({
+					cwd,
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => "*",
+					settings,
+					modelRegistry: new ModelRegistry(emptyAuth),
+					spotlight: experiment,
+				}).execute("search", { query: "parse a token", grep_keywords: [] });
+			});
+			expect(rank).toHaveBeenCalledTimes(1);
+
+			// Now deny the client's own endpoint while the reloaded URL stays healthy.
+			rank.mockClear();
+			cfgSpotlightUrl.override(settings, "http://jfind-healthy-reloaded.test/v1/spotlight");
+			const result = await withEnv(
+				{ STENCIL_API_KEY: undefined, TERN_PANE: undefined, TERN_PANE_SOCKET: undefined },
+				async () => {
+					await seedSpotlightDenial(clientUrl, clientAuth, settings);
+					return new FindTool({
+						cwd,
+						hasUI: false,
+						getSessionFile: () => null,
+						getSessionSpawns: () => "*",
+						settings,
+						modelRegistry: new ModelRegistry(clientAuth),
+						spotlight: experiment,
+					}).execute("search", { query: "parse a token", grep_keywords: [] });
+				},
+			);
+			expect(rank).not.toHaveBeenCalled();
+			expect(firstText(result)).toContain("token.ts");
+			expect(result.details?.stats.failures).toEqual([]);
+			expect(firstText(result)).not.toContain("failures:");
+		} finally {
+			experiment.client.close();
+			clientAuth.close();
+			emptyAuth.close();
 			await manager.close();
 		}
 	});

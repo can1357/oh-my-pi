@@ -154,7 +154,13 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const spotlight =
 			experiment &&
 			cfgSpotlightExperimentFind.get(this.session.settings) &&
-			spotlightSessionAccess(this.session.settings, registry.authStorage, sessionModel?.provider) !== "unavailable"
+			spotlightSessionAccess(
+				this.session.settings,
+				experiment.client.authStorage,
+				sessionModel?.provider,
+				undefined,
+				experiment.client.url,
+			) !== "unavailable"
 				? { client: experiment.client, thinking: experiment.thinking }
 				: undefined;
 		const started = performance.now();

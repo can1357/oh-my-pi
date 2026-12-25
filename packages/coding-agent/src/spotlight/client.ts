@@ -5,6 +5,7 @@ import { STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT, withFileLock } from "@oh-my-pi/pi-utils";
 import { MAX_SPOTLIGHT_BODY_BYTES, STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { AgentStorageApi } from "../session/agent-storage";
+import type { AuthStorage } from "../session/auth-storage";
 import { StencilCredential } from "../stencil/credential";
 import type { SpotlightThinking } from "./types";
 
@@ -297,6 +298,11 @@ export class SpotlightClient {
 		this.#sessionId = options.sessionId;
 		this.#storage = options.storage;
 		this.#probeLockPath = options.probeLockPath;
+	}
+
+	/** The borrowed auth store of this client's credential, or `undefined` when it opens the default store. */
+	get authStorage(): AuthStorage | undefined {
+		return this.#credential.authStorage;
 	}
 
 	/**

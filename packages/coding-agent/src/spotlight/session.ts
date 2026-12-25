@@ -206,11 +206,13 @@ export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
 	getSessionProvider?: () => string | undefined,
+	authStorage?: AuthStorage,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
 	const client = createSpotlightClient(settings, {
 		sessionProvider: getSessionProvider,
 		sessionId: () => sessionManager.getSessionId(),
+		credential: authStorage ? new StencilCredential(authStorage) : undefined,
 	});
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
