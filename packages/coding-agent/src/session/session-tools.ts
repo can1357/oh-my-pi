@@ -534,11 +534,6 @@ interface CommittedHead {
 	readonly activeToolNames: readonly string[];
 	/** {@link parameterHash} of each declared tool's live schema when it was declared. */
 	readonly parameterHashes: ReadonlyMap<string, string>;
-	/**
-	 * Names in {@link activeToolNames} a restored head recorded no schema hash for: the mounted bash
-	 * commands Cursor requests declare beside the top-level tools, callable while they are mounted.
-	 */
-	readonly declaredCommandNames: ReadonlySet<string>;
 	/** {@link SessionToolsHost.forcedSeq} when this head was folded. */
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
@@ -2204,7 +2199,6 @@ export class SessionTools {
 			activeToolNames: [...activeToolNames],
 			// Older entries did not persist the declared schemas: the live ones are the best guess.
 			parameterHashes: recordedHashes ?? this.#liveParameterHashes(),
-			declaredCommandNames: new Set(recordedHashes ? activeToolNames.filter(name => !recordedHashes.has(name)) : []),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
@@ -2501,28 +2495,24 @@ export class SessionTools {
 		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
 		const declared = new Set(head.activeToolNames);
 		const liveTools = this.#host.agent.state.tools;
-		const live = liveTools.map(tool => tool.name);
-		const liveSet = new Set(live);
+		const live = new Map(liveTools.map(tool => [tool.name, tool]));
 		const commands = this.#toolCommands;
-		// Read now, not when the head was adopted: MCP tools can mount later.
-		const callable = (name: string): boolean =>
-			liveSet.has(name) ||
-			(commands !== undefined &&
-				head.declaredCommandNames.has(name) &&
-				resolveMountedToolCommand(commands, name) !== undefined);
-		const added = live.filter(name => !declared.has(name));
+		// A mounted command runs when called by its tool name. Read now, not when the head was adopted: MCP
+		// tools can mount later.
+		const callable = (name: string): AgentTool | undefined =>
+			live.get(name) ?? (commands && resolveMountedToolCommand(commands, name));
+		const reshaped = (tool: AgentTool): boolean => {
+			const declaredHash = head.parameterHashes.get(tool.name);
+			return declaredHash !== undefined && declaredHash !== parameterHash(tool);
+		};
+		const added = [...live.keys()].filter(name => !declared.has(name));
 		// Calls are checked against the live schema while the model still sees the declared one.
-		const changed = liveTools
-			.filter(tool => {
-				const declaredHash = head.parameterHashes.get(tool.name);
-				return declaredHash !== undefined && declaredHash !== parameterHash(tool);
-			})
-			.map(tool => tool.name);
+		const changed = liveTools.filter(reshaped).map(tool => tool.name);
 		const advertised = this.#rosterAdvertised;
 		// A tool announced as enabled and disabled again before a fold is withdrawn like a declared one.
 		const removed = [
 			...head.activeToolNames.filter(name => !callable(name)),
-			...advertised.added.filter(name => !liveSet.has(name) && !declared.has(name)),
+			...advertised.added.filter(name => !callable(name) && !declared.has(name)),
 		];
 		if (
 			samePromptBlocks(added, advertised.added) &&
@@ -2531,11 +2521,11 @@ export class SessionTools {
 		) {
 			return undefined;
 		}
-		const changedSet = new Set(changed);
-		const restored = [...advertised.removed, ...advertised.changed].filter(
-			(name, index, names) =>
-				names.indexOf(name) === index && declared.has(name) && callable(name) && !changedSet.has(name),
-		);
+		const restored = [...advertised.removed, ...advertised.changed].filter((name, index, names) => {
+			if (names.indexOf(name) !== index || !declared.has(name)) return false;
+			const tool = callable(name);
+			return tool !== undefined && !reshaped(tool);
+		});
 		this.#rosterAdvertised = { added, removed, changed };
 		if (added.length === 0 && removed.length === 0 && changed.length === 0 && restored.length === 0) {
 			return undefined;

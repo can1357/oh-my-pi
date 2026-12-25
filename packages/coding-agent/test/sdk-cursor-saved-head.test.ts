@@ -1,15 +1,18 @@
 import { describe, expect, it } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgAstGrepEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgAstGrepEnabled, cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 interface RosterDetails {
 	added: string[];
 	removed: string[];
+	changed: string[];
 	restored?: string[];
 }
 
@@ -21,21 +24,26 @@ function rosterNotices(session: AgentSession): RosterDetails[] {
 	);
 }
 
+const cursorModel = getBundledModel("cursor", "composer-1.5");
+
+async function start(
+	kit: LeanSessionKit,
+	sessionManager: SessionManager,
+	overrides: Record<string, unknown> = {},
+	model: Model = cursorModel,
+) {
+	const settings = Settings.isolated({ "compaction.enabled": false, "astGrep.enabled": true, ...overrides });
+	const session = await kit.start({ sessionManager, model, settings });
+	const mock = createMockModel({
+		provider: model.provider,
+		id: model.id,
+		handler: { content: ["ok"], usage: { input: 10, cacheWrite: 40_000 } },
+	});
+	session.agent.streamFn = mock.stream;
+	return { session, mock, settings };
+}
+
 describe("a Cursor session resumed with a warm cache", () => {
-	const model = getBundledModel("cursor", "composer-1.5");
-
-	async function start(kit: LeanSessionKit, sessionManager: SessionManager, overrides: Record<string, unknown> = {}) {
-		const settings = Settings.isolated({ "compaction.enabled": false, "astGrep.enabled": true, ...overrides });
-		const session = await kit.start({ sessionManager, model, settings });
-		const mock = createMockModel({
-			provider: model.provider,
-			id: model.id,
-			handler: { content: ["ok"], usage: { input: 10, cacheWrite: 40_000 } },
-		});
-		session.agent.streamFn = mock.stream;
-		return { session, mock, settings };
-	}
-
 	/** Sends a turn with `ast_grep` mounted, then resumes its transcript under `overrides` and sends another. */
 	async function resume(kit: LeanSessionKit, overrides?: Record<string, unknown>) {
 		const sessionManager = SessionManager.inMemory(kit.dir.path());
@@ -77,5 +85,107 @@ describe("a Cursor session resumed with a warm cache", () => {
 		expect(session.getActiveToolNames()).toContain("ast_grep");
 		const added = rosterNotices(session).flatMap(notice => notice.added);
 		expect(added.filter(name => mounted.includes(name))).toEqual([]);
+	});
+});
+
+describe.each([
+	["Cursor", cursorModel],
+	["OpenAI", getBundledModel("openai", "gpt-4o-mini")],
+] as const)("top-level tools that become mounted commands on %s", (_label, model) => {
+	/** Sends a turn with every tool top-level, then resumes its transcript with commands on and sends another. */
+	async function resumeMounted(kit: LeanSessionKit, overrides: Record<string, unknown> = {}) {
+		const sessionManager = SessionManager.inMemory(kit.dir.path());
+		const live = await start(kit, sessionManager, { "tools.commands": false }, model);
+		expect(live.session.getActiveToolNames()).toContain("ast_grep");
+		await live.session.prompt("first");
+		const sent = live.mock.calls[0]!.context.tools;
+		expect(sent?.map(tool => tool.name)).toContain("ast_grep");
+
+		const resumed = await start(kit, sessionManager, overrides, model);
+		resumed.mock.push({
+			content: [
+				{ type: "toolCall", name: "ast_grep", arguments: { pat: "missing($A)", path: kit.dir.path() } },
+				{ type: "toolCall", name: "resolve", arguments: { reason: "done" } },
+			],
+			usage: { input: 10, cacheWrite: 40_000 },
+		});
+		await resumed.session.prompt("second");
+		expect(resumed.mock.calls[0]!.context.tools).toEqual(sent);
+		const refused = resumed.session.agent.state.messages.flatMap(message =>
+			message.role === "toolResult" && message.isError ? [message.toolName] : [],
+		);
+		return { ...resumed, refused };
+	}
+
+	it("are not called removed, and still run", async () => {
+		await using kit = new LeanSessionKit("pi-mounted-head-", { keys: [model.provider] });
+		const { session, refused } = await resumeMounted(kit);
+		const mounted = session.getMountedToolCommandNames();
+		expect(mounted).toContain("ast_grep");
+		// `resolve` runs only as a bash command here, so a call by its declared name is refused.
+		expect(refused).toEqual(["resolve"]);
+		const removed = rosterNotices(session).flatMap(notice => notice.removed);
+		expect(removed).toContain("resolve");
+		expect(removed.filter(name => mounted.includes(name))).toEqual([]);
+	});
+
+	it("are called removed when switched off, and available again once they mount", async () => {
+		await using kit = new LeanSessionKit("pi-mounted-head-", { keys: [model.provider] });
+		const { session, settings, refused } = await resumeMounted(kit, { "astGrep.enabled": false });
+		expect(refused).toEqual(["ast_grep", "resolve"]);
+		const removed = rosterNotices(session).flatMap(notice => notice.removed);
+		expect(removed).toContain("ast_grep");
+		expect(removed).not.toContain("ast_edit");
+
+		cfgAstGrepEnabled.override(settings, true);
+		await session.reconcileBuiltinTools();
+		expect(session.getMountedToolCommandNames()).toContain("ast_grep");
+		await session.prompt("third");
+		expect(rosterNotices(session).at(-1)).toMatchObject({ added: [], restored: ["ast_grep"] });
+	});
+
+	it("are not called removed when they were announced as enabled before they mounted", async () => {
+		await using kit = new LeanSessionKit("pi-mounted-head-", { keys: [model.provider] });
+		const { session, settings } = await start(
+			kit,
+			SessionManager.inMemory(kit.dir.path()),
+			{ "tools.commands": false, "astGrep.enabled": false },
+			model,
+		);
+		await session.prompt("first");
+		cfgAstGrepEnabled.override(settings, true);
+		await session.reconcileBuiltinTools();
+		await session.prompt("second");
+		expect(rosterNotices(session)).toMatchObject([{ added: ["ast_grep"], removed: [] }]);
+
+		cfgToolsCommands.override(settings, true);
+		await session.reconcileBuiltinTools();
+		const mounted = session.getMountedToolCommandNames();
+		expect(mounted).toContain("ast_grep");
+		await session.prompt("third");
+		const removed = rosterNotices(session).flatMap(notice => notice.removed);
+		expect(removed.filter(name => mounted.includes(name))).toEqual([]);
+	});
+
+	it("are not called available as declared when their parameters changed before they mounted", async () => {
+		await using kit = new LeanSessionKit("pi-mounted-head-", { keys: [model.provider] });
+		const { session, settings } = await start(
+			kit,
+			SessionManager.inMemory(kit.dir.path()),
+			{ "tools.commands": false },
+			model,
+		);
+		await session.prompt("first");
+		const astGrep = session.agent.state.tools.find(tool => tool.name === "ast_grep")!;
+		Object.defineProperty(astGrep, "parameters", { value: type({ query: "string" }) });
+		await session.proposeHeadRefresh();
+		await session.prompt("second");
+		expect(rosterNotices(session)).toMatchObject([{ added: [], removed: [], changed: ["ast_grep"] }]);
+
+		cfgToolsCommands.override(settings, true);
+		await session.reconcileBuiltinTools();
+		expect(session.getMountedToolCommandNames()).toContain("ast_grep");
+		await session.prompt("third");
+		expect(rosterNotices(session).flatMap(notice => notice.restored ?? [])).toEqual([]);
 	});
 });
