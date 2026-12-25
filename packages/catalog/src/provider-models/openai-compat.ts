@@ -28,11 +28,13 @@ import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
-import { costReference, resolveModelReference } from "../identity/reference";
+import { SNAPSHOT_SUFFIX_PATTERN } from "../identity/metrics";
+import { costReference, inheritReferenceInput, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
 import {
+	type InputModality,
 	KIND_API_KINDS,
 	MODEL_KINDS,
 	SAMPLING_PARAMETER_NAMES,
@@ -437,11 +439,17 @@ function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record
 	};
 }
 
+/** Input modalities from a `/v1/models` row's `capabilities`. */
+function anthropicInputCapabilities(capabilities: unknown): ("text" | "image")[] {
+	const imageInput = isRecord(capabilities) ? capabilities.image_input : undefined;
+	return isRecord(imageInput) && imageInput.supported === true ? ["text", "image"] : ["text"];
+}
+
 function buildAnthropicReferenceMap(
 	modelsDevModels: readonly ModelSpec<"anthropic-messages">[],
 ): Map<string, ModelSpec<"anthropic-messages">> {
 	const merged = new Map(modelsDevModels.map(model => [model.id, model]));
-	// /v1/models carries no token limits: bundled metadata stays canonical; models.dev fills new ids.
+	// Bundled metadata stays canonical; models.dev fills new ids.
 	for (const model of getBundledModels("anthropic")) {
 		if (model.api === "anthropic-messages") merged.set(model.id, toModelSpec(model as Model<"anthropic-messages">));
 	}
@@ -471,6 +479,7 @@ function mapWithBundledReference<TApi extends Api>(
 		api: defaults.api,
 		provider: defaults.provider,
 		baseUrl: defaults.baseUrl,
+		input: inheritReferenceInput(reference, defaults.provider),
 		contextWindow: toPositiveNumber(entry.context_length, reference.contextWindow),
 		maxTokens: toPositiveNumber(entry.max_completion_tokens, reference.maxTokens),
 	};
@@ -1340,7 +1349,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image" | "audio")[] =
+	const input: InputModality[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -1865,8 +1874,11 @@ async function fetchFireworksNexusModels(
 
 			const suffix = id.slice(id.lastIndexOf("-") + 1);
 			const lane = Object.hasOwn(FIREWORKS_NEXUS_LANES, suffix) ? FIREWORKS_NEXUS_LANES[suffix] : undefined;
-			const reference = referenceFor(id) ?? (lane ? referenceFor(id.slice(0, -suffix.length - 1)) : undefined);
-			const name = toModelName(entry.display_name, reference?.name ?? id);
+			const baseId = lane ? id.slice(0, -suffix.length - 1) : id;
+			const ownReference = referenceFor(id) ?? referenceFor(baseId);
+			// A dated snapshot has its undated model's capabilities, but must not take its name.
+			const reference = ownReference ?? referenceFor(baseId.replace(SNAPSHOT_SUFFIX_PATTERN, ""));
+			const name = toModelName(entry.display_name, ownReference?.name ?? id);
 			const cost = fireworksSkuCost(entry.pricing);
 			const model: ModelSpec<"openai-completions"> = {
 				...defaults,
@@ -4235,7 +4247,9 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 					? supportsVision
 						? ["text", "image"]
 						: ["text"]
-					: (reference?.input ?? ["text"]),
+					: reference
+						? inheritReferenceInput(reference, options.provider)
+						: ["text"],
 			reasoning: typeof supportsReasoning === "boolean" ? supportsReasoning : reference?.reasoning,
 			thinking: reference?.thinking,
 			cost:
@@ -4945,7 +4959,9 @@ function mapCopilotModel(
 			? ["text", "image"]
 			: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
 				? ["text"]
-				: (reference?.input ?? defaults.input);
+				: reference
+					? inheritReferenceInput(reference, "github-copilot")
+					: defaults.input;
 	const adaptiveThinking = toBoolean(supports.adaptive_thinking);
 	const maxThinkingBudget = toNumber(supports.max_thinking_budget);
 	const discoveredEfforts = parseWireEfforts(supports.reasoning_effort);
@@ -5153,19 +5169,31 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					.then(payload => mapAnthropicModelsDev(payload, baseUrl))
 					.catch(() => []);
 				const references = buildAnthropicReferenceMap(modelsDevModels);
+				const bundledIds = new Set(getBundledModels("anthropic").map(model => model.id));
 				return fetchOpenAICompatibleModels({
 					api: "anthropic-messages",
 					provider: "anthropic",
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
-					mapModel: (entry, defaults) => ({
-						...(references.get(defaults.id) ?? defaults),
-						id: defaults.id,
-						name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
-						api: "anthropic-messages",
-						provider: "anthropic",
-						baseUrl,
-					}),
+					mapModel: (entry, defaults) => {
+						// A model released after this build has no reference row, or a partial one, until models.dev completes it.
+						const known = references.get(defaults.id) ?? defaults;
+						return {
+							...known,
+							id: defaults.id,
+							name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
+							api: "anthropic-messages",
+							provider: "anthropic",
+							baseUrl,
+							// A bundled row states its modalities; models.dev may have left them out.
+							input:
+								bundledIds.has(defaults.id) || known.input.includes("image")
+									? known.input
+									: anthropicInputCapabilities(entry.capabilities),
+							contextWindow: known.contextWindow ?? toPositiveNumber(entry.max_input_tokens, null),
+							maxTokens: known.maxTokens ?? toPositiveNumber(entry.max_tokens, null),
+						};
+					},
 					fetch: config?.fetch,
 				});
 			},

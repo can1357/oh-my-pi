@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
-import { Process, Shell, type ShellJobEvent, type ShellJobInfo } from "@oh-my-pi/pi-natives";
+import { Process, RunTrace, Shell, type ShellJobEvent, type ShellJobInfo } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { isShellTrace } from "@oh-my-pi/pi-wire";
 
 it("cancels a disowned nohup unit during another native run without disturbing its sibling or root", async () => {
 	const dir = TempDir.createSync("omp-unit-transport-");
@@ -101,6 +102,87 @@ it.skipIf(process.platform === "win32")(
 	},
 	15_000,
 );
+
+it("does not attribute background output to the function that launched the job", async () => {
+	const command = "f() { echo background & wait; }; f; echo foreground";
+	const trace = new RunTrace(command);
+	await new Shell().run({ command, observeJobs: true, trace });
+	const snapshot: unknown = JSON.parse(trace.snapshot());
+	if (!isShellTrace(snapshot)) throw new Error("Invalid shell trace");
+	const output = snapshot.history?.filter(event => event.kind === "Output");
+	expect(output?.map(event => [event.text, event.command?.vpid === snapshot.rootVpid])).toEqual([
+		["background\n", false],
+		["foreground\n", true],
+	]);
+});
+
+function nextSettlement(shell: Shell): Promise<ShellJobEvent> {
+	const { promise, resolve, reject } = Promise.withResolvers<ShellJobEvent>();
+	shell.onJobEvent((error, event) => {
+		if (error) reject(error);
+		else if (event.kind === "settled") resolve(event);
+	});
+	return promise;
+}
+
+it("keeps waited children's output in the settled background group's stream", async () => {
+	using dir = TempDir.createSync("omp-nested-job-");
+	const shell = new Shell();
+	const settled = nextSettlement(shell);
+	try {
+		// Hold the first child across the run boundary; start the second after it.
+		const { jobs } = await shell.run({
+			cwd: dir.path(),
+			observeJobs: true,
+			command: `(
+				(until test -e go; do sleep 0.01; done; echo first) &
+				wait
+				(echo second >&2 & wait) &
+				wait
+				echo done
+			) &`,
+		});
+		await Bun.write(dir.join("go"), "");
+		expect(jobs).toHaveLength(1);
+		const { token } = jobs[0];
+		expect(await settled).toMatchObject({ token, exit: { status: 0 }, children: [] });
+		expect(shell.jobStreams(token)?.read(0)?.data.toString()).toBe("first\nsecond\ndone\n");
+		shell.releaseJob(token);
+	} finally {
+		shell.onJobEvent(null);
+	}
+});
+
+it("keeps a surviving child's later output out of its settled parent's stream", async () => {
+	using dir = TempDir.createSync("omp-surviving-job-");
+	const shell = new Shell();
+	const parentDone = nextSettlement(shell);
+	try {
+		const { jobs } = await shell.run({
+			cwd: dir.path(),
+			observeJobs: true,
+			command: `(
+				(until test -e child; do sleep 0.01; done; echo late) &
+				until test -e parent; do sleep 0.01; done
+				echo early
+			) &`,
+		});
+		// Let the run publish the parent, then let the parent publish the child.
+		await Bun.write(dir.join("parent"), "");
+		const parent = await parentDone;
+		const childDone = nextSettlement(shell);
+		await Bun.write(dir.join("child"), "");
+		expect(parent).toMatchObject({ token: jobs[0].token, children: [{ parent: jobs[0].token }] });
+		const child = await childDone;
+		expect(parent.children?.[0].token).toBe(child.token);
+		expect(shell.jobStreams(parent.token)?.read(0)?.data.toString()).toBe("early\n");
+		expect(shell.jobStreams(child.token)?.read(0)?.data.toString()).toBe("late\n");
+		shell.releaseJob(child.token);
+		shell.releaseJob(parent.token);
+	} finally {
+		shell.onJobEvent(null);
+	}
+});
 
 it("does not publish an in-command wait as a new shell job", async () => {
 	const shell = new Shell();

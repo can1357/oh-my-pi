@@ -48,8 +48,8 @@ interface ExactEntry {
 
 /** Trailing tokens Bedrock-style ids append without changing the model: `-v1:0`, `-v2`, `:0`, `-20251001`, `-2026-04-23`. */
 const STRIPPABLE_SUFFIX_PATTERN = /(?:-v\d+(?::\d+)?|:\d+|-\d{2,})$/;
-/** Dated snapshot suffixes on a canonical key: `-1017`, `-20250805`, `-2025-08-05`. */
-const SNAPSHOT_SUFFIX_PATTERN = /-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})$/;
+/** Dated snapshot suffixes on a bare model id: `-1017`, `-20250805`, `-2025-08-05`. */
+export const SNAPSHOT_SUFFIX_PATTERN = /-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})$/;
 /** Leading alphabetic dotted namespaces: `global.anthropic.`, `us-gov.`, `openai.`. */
 const DOTTED_PREFIX_PATTERN = /^[a-z][a-z-]*\./;
 
