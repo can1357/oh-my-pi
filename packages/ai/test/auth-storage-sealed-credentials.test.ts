@@ -13,6 +13,8 @@ import {
 	serializeCredential,
 } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import type { AuthCredential } from "@oh-my-pi/pi-ai/auth/types";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER = "anthropic";
@@ -201,6 +203,93 @@ describe("sealed credential rows", () => {
 		await auto.upsertAuthCredential("perplexity", { type: "api_key", key: "pplx-new" });
 		auto.close();
 		expect(rawRows().map(row => row.salt === null)).toEqual([false, false]);
+	});
+
+	describe("in a session whose vault was locked at startup", () => {
+		const live: AuthCredential = { ...login, expires: Date.now() + 3_600_000 };
+		const refreshed: AuthCredential = { ...live, access: "ya29.refreshed", refresh: "1//refreshed" };
+		let auth: AuthStorage;
+		let nowMs: number;
+
+		/** Starts the session without a key, then lets a peer that has it refresh the session's login. */
+		async function loseLoginToPeer(): Promise<void> {
+			const session = await SqliteAuthCredentialStore.open(dbPath, { encrypt: true });
+			auth = new AuthStorage(session);
+			await auth.credentials.set(PROVIDER, [live]);
+			expect(await auth.keys.get(PROVIDER)).toBe("ya29.secret-access");
+			const peer = open({ cipher, encrypt: true });
+			peer.updateAuthCredential(peer.listAuthCredentials(PROVIDER)[0]!.id, refreshed);
+			peer.close();
+		}
+
+		beforeEach(() => {
+			nowMs = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+			auth.close();
+		});
+
+		it("serves the login a peer sealed once the vault is unlocked, and seals its own writes from then on", async () => {
+			const load = vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(undefined);
+			await loseLoginToPeer();
+			load.mockResolvedValue(cipher);
+
+			expect(await auth.keys.get(PROVIDER)).toBe("ya29.refreshed");
+			// Only `unlock` may create a key: a locked vault can look like an empty one.
+			expect(load.mock.lastCall?.[0]?.create).toBeFalsy();
+
+			await auth.credentials.set("zai", [{ type: "api_key", key: "zai-secret" }]);
+			expect(rawRows().map(row => row.salt === null)).toEqual([false, false]);
+		});
+
+		it("reports an undecryptable login while the vault stays locked, and recovers after it opens", async () => {
+			const load = vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(undefined);
+			await loseLoginToPeer();
+
+			const error = await auth.keys.getWithCredential(PROVIDER).catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(AIError.SealedCredentialError);
+			expect(await auth.keys.get(PROVIDER)).toBeUndefined();
+			expect(auth.credentials.isSealed(PROVIDER)).toBe(true);
+			expect(await auth.keys.getWithCredential("zai")).toBeUndefined();
+
+			load.mockResolvedValue(cipher);
+			nowMs += 60_000;
+			expect(await auth.keys.get(PROVIDER)).toBe("ya29.refreshed");
+			expect(auth.credentials.isSealed(PROVIDER)).toBe(false);
+		});
+
+		it("does not hang a request on an unanswered vault dialog, and adopts the key when it is answered", async () => {
+			const load = vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(undefined);
+			await loseLoginToPeer();
+			const dialog = Promise.withResolvers<vault.CredentialCipher | undefined>();
+			load.mockClear();
+			load.mockReturnValue(dialog.promise);
+
+			vi.useFakeTimers();
+			const request = auth.keys.getWithCredential(PROVIDER).catch((caught: unknown) => caught);
+			vi.advanceTimersByTime(60_000);
+			vi.useRealTimers();
+			expect(await request).toBeInstanceOf(AIError.SealedCredentialError);
+			// The dialog is still open: a second request must not raise another.
+			expect(await auth.keys.get(PROVIDER)).toBeUndefined();
+			expect(load).toHaveBeenCalledTimes(1);
+
+			dialog.resolve(cipher);
+			await dialog.promise;
+			expect(await auth.keys.get(PROVIDER)).toBe("ya29.refreshed");
+		});
+
+		it("reports a login sealed under another key as undecryptable", async () => {
+			const load = vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(undefined);
+			await loseLoginToPeer();
+			load.mockResolvedValue(foreignCipher);
+
+			const error = await auth.keys.getWithCredential(PROVIDER).catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(AIError.SealedCredentialError);
+		});
 	});
 
 	it("opting out writes plaintext but still opens rows sealed earlier", async () => {
