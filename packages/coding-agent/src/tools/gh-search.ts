@@ -42,8 +42,8 @@ export function resolveSearchLimit(value: number | undefined): number {
 		return SEARCH_LIMIT_DEFAULT;
 	}
 
-	if (!Number.isFinite(value) || value <= 0) {
-		throw new ToolError("limit must be a positive number");
+	if (!Number.isFinite(value) || value < 1) {
+		throw new ToolError("limit must be a finite number greater than or equal to 1");
 	}
 
 	return Math.min(Math.floor(value), SEARCH_LIMIT_MAX);

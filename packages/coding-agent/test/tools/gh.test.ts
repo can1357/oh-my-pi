@@ -817,7 +817,19 @@ describe("github tool", () => {
 	});
 
 	it.each([
+		[undefined, 10],
+		[1, 1],
+		[1.9, 1],
+		[51, 50],
+	] as const)("search sends the normalized page size for limit %s", async (limit, expected) => {
+		const spy = mockJson({ items: [] });
+		await ghTool().execute("search", { op: "search_code", repo: "owner/repo", query: "foo", limit });
+		expect(argsOf(spy)).toContain(`per_page=${expected}`);
+	});
+
+	it.each([
 		[{ op: "search_prs", repo: "owner/repo" }, /query is required/],
+		[{ op: "search_code", repo: "owner/repo", query: "foo", limit: 0.5 }, /limit.*greater than or equal to 1/],
 		[{ op: "search_code", query: "foo", since: "3d" }, /search_code does not support since\/until/],
 		[{ op: "search_code", query: "foo", until: "2026-05-01" }, /search_code does not support since\/until/],
 	])("search rejects %o", async (args, message) => {
