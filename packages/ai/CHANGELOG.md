@@ -5,6 +5,7 @@
 ### Added
 
 - Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+- Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 

@@ -1862,6 +1862,11 @@ export interface ContextSnapshot {
 	 */
 	compactionEpoch?: number;
 	lastMessageTimestamp?: number;
+	/**
+	 * Snapcompact archive frames the request carried once every image limit had applied, never overstated. Absent when
+	 * its archive had none to send, or when that was not recorded.
+	 */
+	archiveFrames?: number;
 }
 
 /** A received Anthropic frame or SDK event. Only structural metadata is retained. */

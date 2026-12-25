@@ -593,6 +593,17 @@ export function clampProviderContextImageBytes(
 	}
 }
 
+/** Image blocks of `context`; with `archiveOnly`, those of summary (rewritten-history) messages, as {@link capArchiveFrameBytes}. */
+export function countImageBlocks(context: Context, archiveOnly = false): number {
+	let count = 0;
+	for (const message of context.messages) {
+		if (!Array.isArray(message.content)) continue;
+		if (archiveOnly && (message.role !== "user" || message.historyRewriteAt === undefined)) continue;
+		for (const part of message.content) if (part.type === "image") count++;
+	}
+	return count;
+}
+
 /**
  * Caps snapcompact archive frames at `model`'s frame payload budget.
  *
