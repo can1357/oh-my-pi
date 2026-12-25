@@ -4,6 +4,12 @@
 
 ### Added
 
+- Added DeepSeek-Flash to `minimax-code` and `minimax-code-cn` (Token Plan / M Plan only; 1M context, 393,216 max output, thinking can be turned off); Token Plan login now validates the key with DeepSeek-Flash ([#22799](https://github.com/can1357/oh-my-pi/pull/22799) by [@SaladDay](https://github.com/SaladDay))
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam))
+- Added the Grok Imagine Image 2.0 and Grok Imagine Image models to the Stencil provider.
+- Added Gemini Decision 2 as a judge model on Stencil Cloud, up to 1,000 questions per request.
+- Added Claude Opus 5.6 on OpenCode Console, and Claude Opus 5.6 and Sonnet 5.6 on Command Code, to the bundled catalog.
+- Added the `fireworks-nexus` provider: the `auto` router plus the open models and serving lanes your Nexus plan includes ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 - Added `many-image-max-edge`, the longest image edge a model takes at any image count ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Added the `video` input modality; Gemini models on Google's APIs and OpenCode, MiMo V2.6 Flash and GLM 5.3 Flash on OpenCode Go declare the audio and video they take ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
 
