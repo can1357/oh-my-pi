@@ -122,6 +122,16 @@ describe("AgentSession.resume", () => {
 		expect(transcript(session)).toEqual(["user: finish this request", "assistant: answer"]);
 	});
 
+	it("tells a prompt whose login cannot be decrypted so, not that no key exists", async () => {
+		spyOn(harness.modelRegistry, "getApiKey").mockResolvedValue(undefined);
+		spyOn(harness.modelRegistry.authStorage.credentials, "isSealed").mockReturnValue(true);
+		const { session } = createSession();
+
+		await expect(session.prompt("finish this request")).rejects.toThrow(
+			"The stored login for anthropic cannot be decrypted",
+		);
+	});
+
 	it.each<[string, string, (session: AgentSession) => Promise<void>]>([
 		[
 			"a `/skill:` prompt",

@@ -1067,6 +1067,10 @@ function streamSimpleRequest<TApi extends Api>(
 				initial = await apiKeyResolver({ lastChance: false, error: undefined, signal });
 				lastKey = resolvedApiKeyBearer(initial);
 			} catch (error) {
+				if (error instanceof AIError.SealedCredentialError) {
+					outer.fail(error);
+					return;
+				}
 				// A thrown resolver is a broker/OAuth/network failure, not a missing
 				// key — surface the cause instead of masking it as "No API key".
 				outer.fail(
