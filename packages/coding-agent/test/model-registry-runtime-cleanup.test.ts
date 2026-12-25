@@ -80,6 +80,31 @@ describe("ModelRegistry runtime source cleanup", () => {
 		expect(registered(registry, "kept-provider").model).toBe(true);
 	});
 
+	test("clearing a provider that only installed a request handler drops the handler without rebuilding the catalog", () => {
+		const registry = isolatedRegistry();
+		const handler: ProviderConfigInput = { api: customApiProvider.api, streamSimple: customApiProvider.streamSimple };
+		const rows = registry.getAll();
+		const clearConfig = vi.spyOn(registry.authStorage.keys, "clearConfig");
+		// Two rebind cycles, as two child sessions of one parent make them.
+		for (let cycle = 0; cycle < 2; cycle++) {
+			registry.registerProvider("anthropic", handler, sourceId);
+			expect(registered(registry).api).toBe(true);
+			registry.clearSourceRegistrations(sourceId);
+			expect(registered(registry).api).toBe(false);
+		}
+		expect(clearConfig).not.toHaveBeenCalled();
+		expect(registry.getAll()).toBe(rows);
+
+		// A second registration that does shape rows brings the full cleanup back.
+		registry.registerProvider("anthropic", handler, sourceId);
+		registry.registerProvider("anthropic", { baseUrl: "https://gateway.example.com" }, sourceId);
+		const baseUrls = () => new Set(registry.getAll().flatMap(m => (m.provider === "anthropic" ? [m.baseUrl] : [])));
+		expect(baseUrls()).toEqual(new Set(["https://gateway.example.com"]));
+		registry.clearSourceRegistrations(sourceId);
+		expect(clearConfig).toHaveBeenCalledTimes(1);
+		expect(baseUrls().has("https://gateway.example.com")).toBe(false);
+	});
+
 	test("rebinding or unloading override-only extensions preserves credential-scoped cached models", async () => {
 		const provider = "opencode-go";
 		const apiKey = "opencode-go-test-key";

@@ -6008,6 +6008,16 @@ export class ModelRegistry {
 		this.#runtimeChange({ kind: "clearSources", sourceIds: ids }, () => this.#clearSourceRegistrations(ids));
 	}
 
+	/**
+	 * Whether every registration of `providerName` only installed request handlers, which no model row is built from.
+	 * A child session rebinds its parent's extensions, so such a provider must not cost a catalog rebuild per child.
+	 * A mirror records no registrations and answers false.
+	 */
+	#registeredHandlersOnly(providerName: string): boolean {
+		const registrations = this.#runtimeRegistrations.filter(change => change.name === providerName);
+		return registrations.length > 0 && registrations.every(change => installsHandlersOnly(change.config));
+	}
+
 	#clearSourceRegistrations(sourceIds: readonly string[]): void {
 		let cleared = false;
 		for (const sourceId of sourceIds) {
@@ -6017,18 +6027,23 @@ export class ModelRegistry {
 			if (!sourceProviders || sourceProviders.size === 0) {
 				continue;
 			}
-			// A mirror restores the owner's already-landed discovery layer after replay.
-			// Don't read every startup cache (and ask main for keys) just to discard it.
-			if (!this.#owner) this.#ensureFullSnapshot();
 			this.#runtimeProvidersBySource.delete(sourceId);
 			for (const providerName of sourceProviders) {
 				if (this.#runtimeProviderSourceByName.get(providerName) !== sourceId) {
 					continue;
 				}
 				this.#runtimeProviderSourceByName.delete(providerName);
+				if (this.#registeredHandlersOnly(providerName)) {
+					setProviderHooks(providerName, undefined);
+					this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
+					continue;
+				}
+				// A mirror restores the owner's already-landed discovery layer after replay.
+				// Don't read every startup cache (and ask main for keys) just to discard it.
+				if (!this.#owner) this.#ensureFullSnapshot();
 				this.#clearRuntimeProviderState(providerName);
+				cleared = true;
 			}
-			cleared = true;
 		}
 		if (cleared) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
@@ -6710,6 +6725,14 @@ export interface ProviderDiscoveryContext {
 	/** Base URL configured for the provider, if any. */
 	baseUrl?: string;
 	fetch: FetchImpl;
+}
+
+/** Fields of a provider registration that install a request handler and leave the provider's model rows alone. */
+const kHandlerFields: ReadonlySet<string> = new Set(["api", "streamSimple", "stream", "generateImage"]);
+
+/** Whether `config` sets handler fields only. An unknown field counts as one that may shape the catalog. */
+function installsHandlersOnly(config: ProviderConfigInput): boolean {
+	return Object.entries(config).every(([field, value]) => value === undefined || kHandlerFields.has(field));
 }
 
 /** The config's rules as one directive record, without the optional directives this build does not know. */
