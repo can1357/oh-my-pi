@@ -224,7 +224,13 @@ fn open_menu(
 			continue;
 		}
 		// The probes before can block; an app the user used meanwhile is left
-		// to them ([`control::intervention::check_press`]).
+		// to them ([`control::intervention::check_press`]), and a run cancelled
+		// meanwhile sends nothing. Once an attempt went out, even one the app
+		// did not answer in time may still open the menu: the next one finds
+		// it, and the run's cancel then closes it instead of choosing.
+		if attempts.is_empty() {
+			control::check()?;
+		}
 		control::intervention::check_press()?;
 		if let Err(error) = perform_action(popup, action) {
 			attempts.push(error.message);
@@ -287,6 +293,7 @@ fn press_option(
 		title,
 		CHOICE_SETTLE_WAIT,
 		|| {
+			control::check()?;
 			control::intervention::check_press()?;
 			perform_action(item, "AXPress")
 		},
