@@ -3,6 +3,7 @@ import { withEnv } from "./helpers";
 import { testModel } from "./helpers/uai2";
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { parseRequest } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
 import { carriesToolChanges } from "@oh-my-pi/pi-ai/utils/tool-carry";
 import { simplePayload } from "./helpers/uai4";
 import type { AnthropicCompat, AssistantMessage, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
@@ -242,6 +243,73 @@ describe("Anthropic preserved-thinking request shaping", () => {
 			});
 		},
 	);
+
+	describe("an Anthropic Messages client's own tool changes on an endpoint not known to take them", () => {
+		const schema = { type: "object", properties: {} };
+		const change = (type: "tool_addition" | "tool_removal", name: string) => ({
+			type,
+			tool: { type: "tool_reference", name },
+		});
+		const request = async (system: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+			const { context, options } = parseRequest({
+				model: "claude-opus-5-6",
+				max_tokens: 1024,
+				tools: [
+					{ name: "read", input_schema: schema },
+					{ name: "lookup", input_schema: schema, defer_loading: true },
+					{ name: "search", input_schema: schema, defer_loading: true },
+				],
+				messages: [
+					{ role: "user", content: "a" },
+					{ role: "assistant", content: "ok" },
+					{ role: "user", content: "b" },
+					{ role: "system", ...system },
+				],
+				...extra,
+			});
+			const toolChoice = options.toolChoice === "auto" ? "auto" : undefined;
+			const model = makeAnthropicModel("claude-opus-5-6", { baseUrl: "https://proxy.example" });
+			let payload: CapturedPayload = {};
+			await withEnv({ ANTHROPIC_BASE_URL: undefined }, async () => {
+				payload = await capturePayload(model, { isOAuth: false, toolChoice }, context);
+			});
+			return payload;
+		};
+		const swap = [change("tool_addition", "lookup"), change("tool_removal", "read")];
+
+		it.each<[string, Record<string, unknown>]>([
+			["alone", { content: swap }],
+			["turn-scoped", { content: swap, clear_at: "next_user_message" }],
+		])("declares the active tools and drops the emptied message: %s", async (_, system) => {
+			const payload = await request(system);
+
+			expect(payload.tools?.map(tool => tool.name)).toEqual(["lookup"]);
+			expect(JSON.stringify(payload)).not.toContain("defer_loading");
+			expect(payload.messages?.map(message => message.role)).toEqual(["user", "assistant", "user"]);
+		});
+
+		it("keeps the text and effort sent beside the changes", async () => {
+			const payload = await request({
+				content: [{ type: "text", text: "Be brief." }, ...swap],
+				output_config: { effort: "low" },
+			});
+
+			expect(payload.messages?.at(-1)).toMatchObject({ role: "system", output_config: { effort: "low" } });
+			const content = payload.messages?.at(-1)?.content;
+			if (!Array.isArray(content)) throw new Error("expected block message content");
+			expect(content.map(block => block.type)).toEqual(["text"]);
+		});
+
+		it("sends no tool_choice once every tool is removed", async () => {
+			const payload = await request(
+				{ content: [change("tool_removal", "read")] },
+				{ tool_choice: { type: "auto" } },
+			);
+
+			expect(payload.tools ?? []).toEqual([]);
+			expect(payload.tool_choice).toBeUndefined();
+		});
+	});
 
 	it("never caches a turn-scoped system message", async () => {
 		const payload = await capturePayload(

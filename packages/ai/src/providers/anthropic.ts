@@ -179,7 +179,12 @@ import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
 import { applyStencilSpeedHeader, recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import {
+	hasAnthropicMessageControls,
+	isReplayTurnBoundary,
+	redactSensitiveCredentials,
+	transformMessages,
+} from "./transform-messages";
 import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -3862,16 +3867,41 @@ function controlRecordsOf<K extends "tools" | "effort">(
 }
 
 /**
+ * The plain list for a request that sends no tool-change blocks: the tools left active by the deferrals and
+ * changes a caller wrote itself (an Anthropic Messages client of the auth gateway), in declaration order.
+ * `ignoreDeferral` starts from every tool: the beta kill switch sends deferred tools as ordinary ones.
+ */
+function foldCallerToolChanges(tools: Tool[], messages: readonly Message[], ignoreDeferral: boolean): Tool[] {
+	let active: Set<string> | undefined;
+	for (const message of messages) {
+		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") continue;
+		const changes = message.providerPayload.toolChanges;
+		if (!changes) continue;
+		for (const change of changes) {
+			active ??= new Set(tools.filter(tool => ignoreDeferral || !tool.deferLoading).map(tool => tool.name));
+			if (change.type === "tool_addition") active.add(change.name);
+			else active.delete(change.name);
+		}
+	}
+	if (!active && !tools.some(tool => tool.deferLoading)) return tools;
+	const folded: Tool[] = [];
+	for (const tool of tools) {
+		if (active ? !active.has(tool.name) : tool.deferLoading && !ignoreDeferral) continue;
+		folded.push(tool.deferLoading ? { ...tool, deferLoading: undefined } : tool);
+	}
+	return folded;
+}
+
+/**
  * Keep top-level `tools` byte-stable: the latest declaration plus newly active
  * tools deferred; live records' active-set changes replay as controls.
  */
 function planAnthropicToolControls(
 	context: Context,
 	records: readonly AnthropicControlRecord[],
-	enabled: boolean,
 	ownChange: boolean,
 ): { tools: Tool[] | undefined; inserts: AnthropicControlInsert[]; record: AnthropicToolControls | undefined } {
-	if (!enabled || !context.tools) return { tools: context.tools, inserts: [], record: undefined };
+	if (!context.tools) return { tools: undefined, inserts: [], record: undefined };
 	const definitions = new Map<string, Tool>();
 	for (const tool of context.tools) definitions.set(tool.name, tool);
 	for (const tool of context.inactiveTools ?? []) {
@@ -4243,12 +4273,15 @@ function buildParams(
 	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
 	const toolPlan = suppressToolsForNone
 		? { tools: undefined, inserts: [], record: undefined }
-		: planAnthropicToolControls(
-				context,
-				records,
-				model.compat.supportsMidConversationToolChanges === true,
-				!compactionRequest,
-			);
+		: model.compat.supportsMidConversationToolChanges
+			? planAnthropicToolControls(context, records, !compactionRequest)
+			: {
+					tools:
+						context.tools &&
+						foldCallerToolChanges(context.tools, context.messages, experimentalBetasDisabled(model)),
+					inserts: [],
+					record: undefined,
+				};
 	const tools = suppressToolsForNone
 		? undefined
 		: toolPlan.tools
@@ -4450,7 +4483,9 @@ function buildParams(
 	}
 	if (anthropicSendsFastMode(model.provider, model.compat, options?.serviceTier)) params.speed = "fast";
 
-	const toolChoice = suppressToolsForNone ? undefined : options?.toolChoice;
+	// `tool_choice` without tools is a 400: folding the caller's removals can leave none.
+	const foldedToNone = !!context.tools?.length && toolPlan.tools?.length === 0;
+	const toolChoice = suppressToolsForNone || foldedToNone ? undefined : options?.toolChoice;
 	if (toolChoice) {
 		if (typeof toolChoice === "string") {
 			params.tool_choice = { type: toolChoice };
@@ -4616,6 +4651,29 @@ function collapseFallbackSegments(content: AssistantMessage["content"]): Assista
 	return collapsed;
 }
 
+/**
+ * `messages` without the tool changes a caller wrote on them, for a request that sends none. A message left with
+ * nothing to send loses its whole payload, so it is dropped like any other empty turn instead of going out as an
+ * empty `system` one.
+ */
+function withoutCallerToolChanges(messages: Message[], model: Model<"anthropic-messages">): Message[] {
+	let result: Message[] | undefined;
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i];
+		if (message.role !== "developer" || message.providerPayload?.type !== "anthropicMessage") continue;
+		const payload = message.providerPayload;
+		if (!payload.toolChanges) continue;
+		const bare = { ...message, providerPayload: undefined };
+		const sendsEffort = payload.effort !== undefined && model.compat.supportsPerMessageEffort === true;
+		result ??= messages.slice();
+		result[i] =
+			sendsEffort || isReplayTurnBoundary(bare)
+				? { ...message, providerPayload: { ...payload, toolChanges: undefined } }
+				: bare;
+	}
+	return result ?? messages;
+}
+
 /** History serialization choices {@link convertAnthropicMessages} applies to a request. */
 export type AnthropicConversionOptions = {
 	/** Drop foreign reasoning that would otherwise replay as text on an unclassified endpoint. */
@@ -4682,15 +4740,10 @@ function encodeAnthropicMessages(
 		? { model, legacy: opts.replayLegacyCompaction !== false }
 		: undefined;
 
-	const inputMessages = opts?.omitToolChanges
-		? messages.map(msg =>
-				msg.role === "developer" &&
-				msg.providerPayload?.type === "anthropicMessage" &&
-				msg.providerPayload.toolChanges
-					? { ...msg, providerPayload: { ...msg.providerPayload, toolChanges: undefined } }
-					: msg,
-			)
-		: messages;
+	const inputMessages =
+		opts?.omitToolChanges || !model.compat.supportsMidConversationToolChanges
+			? withoutCallerToolChanges(messages, model)
+			: messages;
 	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
 		targetCredentialId: opts?.credentialId,
 	});
@@ -4775,7 +4828,7 @@ function encodeAnthropicMessages(
 			} else if (typeof msg.content === "string") {
 				content = msg.content.toWellFormed();
 			}
-			if (payload?.toolChanges && model.compat.supportsMidConversationToolChanges) {
+			if (payload?.toolChanges) {
 				content = [
 					...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
 					...anthropicToolChangeBlocks(payload.toolChanges, isOAuthToken, model),
