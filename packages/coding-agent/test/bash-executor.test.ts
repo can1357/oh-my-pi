@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import {
 	applyDirenvPreflight,
 	type BashExecutorOptions,
@@ -36,6 +37,7 @@ import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { fileToolSession } from "./helpers/Ucodingagen24";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -309,6 +311,15 @@ describe("executeBash", () => {
 		expect(result.outputIncomplete).toBe(true);
 		expect(result.output).toStartWith("[output incomplete:");
 		expect(result.output).toContain("first");
+
+		const session = { ...fileToolSession(tempDir, Settings.isolated({})), getSessionId: () => tempDir };
+		try {
+			const cell = await runEvalShell({ command: "printf 'first\\n'; sleep 1; printf 'last\\n'" }, { session });
+			expect(cell.exitCode).toBe(0);
+			expect(cell.output).toBe(result.output);
+		} finally {
+			releaseShellSessions(tempDir);
+		}
 	});
 
 	it("omits minimizer options when the feature is disabled", () => {
