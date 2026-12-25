@@ -1292,6 +1292,10 @@ impl AxBackend for MacAx {
 		})
 	}
 
+	fn drops_press(&mut self, h: &AxHandle) -> bool {
+		mac_handle(h).is_ok_and(enablement::drops_press)
+	}
+
 	fn set_value(&mut self, h: &AxHandle, value: &str) -> CoreResult<()> {
 		let element = mac_handle(h)?;
 		let entry_front = input::EntryFront::now();
@@ -2025,7 +2029,7 @@ pub(super) fn scroll_clipped_for_click(
 	let Some(bounds) = placement::Placement::bounds(&app, &node) else {
 		return Ok(false);
 	};
-	if placement::pointer_place(&app, &node, bounds)? != placement::Place::Clipped {
+	if !placement::needs_scroll(&app, &node, bounds)? {
 		return Ok(false);
 	}
 	if refuse_menu && open_menu::may_open("AXPress", || open_menu::role_of(element)) {

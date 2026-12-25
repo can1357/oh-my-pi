@@ -15,7 +15,7 @@ use std::{
 
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSRunningApplication;
-use objc2_foundation::{NSBundle, ns_string};
+use objc2_foundation::{NSBundle, NSString, ns_string};
 use parking_lot::Mutex;
 
 /// `proc_pidinfo` flavor for file-backed regions only
@@ -202,17 +202,30 @@ fn linked_tk(image: &mut (impl Read + Seek)) -> Option<TkImage> {
 /// Whether `pid` runs inside an Electron app bundle, whose renderer drops
 /// pid-routed wheel events while its window is in the background.
 pub(super) fn is_electron(pid: libc::pid_t) -> bool {
+	electron_framework(pid).is_some()
+}
+
+/// The major version of the Electron that `pid`'s app bundle ships.
+pub(super) fn electron_major(pid: libc::pid_t) -> Option<u32> {
+	let framework = electron_framework(pid)?;
+	autoreleasepool(|_| {
+		let version = NSBundle::bundleWithPath(&NSString::from_str(framework.to_str()?))?
+			.objectForInfoDictionaryKey(ns_string!("CFBundleVersion"))?
+			.downcast::<NSString>()
+			.ok()?
+			.to_string();
+		version.split('.').next()?.parse().ok()
+	})
+}
+
+fn electron_framework(pid: libc::pid_t) -> Option<PathBuf> {
 	// `<App>.app/Contents/MacOS/<exe>` ships its runtime beside it in
 	// `<App>.app/Contents/Frameworks`.
-	executable_path(pid)
-		.as_deref()
-		.and_then(Path::parent)
-		.and_then(Path::parent)
-		.is_some_and(|contents| {
-			contents
-				.join("Frameworks/Electron Framework.framework")
-				.exists()
-		})
+	let framework = executable_path(pid)?
+		.parent()?
+		.parent()?
+		.join("Frameworks/Electron Framework.framework");
+	framework.exists().then_some(framework)
 }
 
 fn executable_path(pid: libc::pid_t) -> Option<PathBuf> {
