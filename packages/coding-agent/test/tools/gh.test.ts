@@ -836,6 +836,48 @@ describe("github tool", () => {
 			"q=is:open repo:acme/widgets is:pr",
 		],
 		[
+			"keeps the checkout for a literal repo qualifier in code",
+			{ op: "search_code", query: '"configure repo:example/demo"' },
+			true,
+			true,
+			'q="configure repo:example/demo" repo:acme/widgets',
+		],
+		[
+			"keeps the checkout after an escaped quote in an issue phrase",
+			{ op: "search_issues", query: String.raw`"say \" org:example here"` },
+			true,
+			true,
+			String.raw`q="say \" org:example here" repo:acme/widgets is:issue`,
+		],
+		[
+			"keeps the checkout for a quoted user in a dated commit search",
+			{ op: "search_commits", query: '"rename user:demo"', since: "2026-05-01" },
+			true,
+			true,
+			'q="rename user:demo" committer-date:>=2026-05-01 repo:acme/widgets',
+		],
+		[
+			"honors a real repo after a quoted owner",
+			{ op: "search_code", query: '"set owner:demo" repo:other/project' },
+			true,
+			false,
+			'q="set owner:demo" repo:other/project',
+		],
+		[
+			"honors a scope qualifier with a quoted value",
+			{ op: "search_issues", query: 'bug repo:"other/project"' },
+			true,
+			false,
+			'q=bug repo:"other/project" is:issue',
+		],
+		[
+			"skips the checkout for a negated repo",
+			{ op: "search_prs", query: "fix -repo:other/project" },
+			true,
+			false,
+			"q=fix -repo:other/project is:pr",
+		],
+		[
 			"skips the default when the query carries a scope qualifier",
 			{ op: "search_issues", query: "is:open org:torvalds" },
 			true,
@@ -1411,10 +1453,14 @@ describe("github tool on a GitHub Enterprise host", () => {
 		vi.spyOn(github, "text").mockResolvedValue(`${ENTERPRISE_URL}\n`);
 		const jsonSpy = mockJson({ items: [] });
 
-		await ghTool("/tmp/gh-enterprise-search").execute("search-prs", { op: "search_prs", query: "is:open", limit: 1 });
+		await ghTool("/tmp/gh-enterprise-search").execute("search-prs", {
+			op: "search_prs",
+			query: '"change owner:demo"',
+			limit: 1,
+		});
 
 		// GitHub rejects `repo:host/owner/name`; the host belongs in --hostname.
-		expect(argsOf(jsonSpy)).toContain("q=is:open repo:acme/widgets is:pr");
+		expect(argsOf(jsonSpy)).toContain('q="change owner:demo" repo:acme/widgets is:pr');
 		expectHostname(argsOf(jsonSpy));
 	});
 
@@ -1533,9 +1579,9 @@ describe("github search_code repo scoping", () => {
 		[
 			"keeps the scope when repo: sits inside a quoted phrase",
 			"acme/app",
-			'"repo:acme/app" bug',
+			'"configure repo:acme/app here" bug',
 			[],
-			'q="repo:acme/app" bug repo:acme/app',
+			'q="configure repo:acme/app here" bug repo:acme/app',
 		],
 		[
 			"keeps the scope beside a different repo:",
