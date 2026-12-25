@@ -58,6 +58,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
+import rpcPlanNotApprovedPrompt from "../../prompts/system/rpc-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
@@ -2995,21 +2996,30 @@ export class AcpAgent implements Agent {
 		const approved =
 			session.getPlanModeState() === state &&
 			(await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent));
-		const stale = session.getPlanModeState() !== state;
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
 			planExists: true,
 		};
-		if (!approved || stale) {
+		const current = session.getPlanModeState();
+		if (current !== state) {
+			const stillPlanning = current?.enabled === true;
+			if (stillPlanning) session.awaitUserBeforePlanDecision();
+			const text = prompt.render(rpcPlanNotApprovedPrompt, {
+				stillPlanning,
+				title: normalizePlanTitle(resolvedTitle).title,
+			});
+			return { content: [{ type: "text" as const, text }], details };
+		}
+		if (!approved) {
 			// A refinement continues on the reviewed file, including after a resume.
-			if (!stale && state.planFilePath !== planFilePath) {
+			if (state.planFilePath !== planFilePath) {
 				session.setPlanModeState({ ...state, planFilePath });
 				session.sessionManager.appendModeChange("plan", this.#planJournalData(record, planFilePath));
 			}
 			const text = prompt.render(acpPlanNotApprovedPrompt, {
-				stale,
 				noForm: this.#clientCapabilities?.elicitation?.form == null,
+				stillPlanning: true,
 				title: normalizePlanTitle(resolvedTitle).title,
 			});
 			return { content: [{ type: "text" as const, text }], details };

@@ -30,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
+import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -158,7 +159,6 @@ const messageUpdate = (message: object, assistantMessageEvent: object) => ({
 const textDelta = (message: object, delta: string) => messageUpdate(message, { type: "text_delta", delta });
 
 type QueuedText = { text: string; images: unknown[] };
-type PlanProposalHandler = (title: string) => Promise<unknown> | unknown;
 type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
@@ -409,6 +409,10 @@ class FakeAgentSession {
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};
 	setPlanModeState(state: PlanModeState | undefined): void {
 		this.planModeState = state;
+	}
+	planDecisionAwaitsUser = false;
+	awaitUserBeforePlanDecision(): void {
+		this.planDecisionAwaitsUser = true;
 	}
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
 		this.planProposalHandler = handler ?? undefined;
@@ -1282,8 +1286,9 @@ describe("ACP agent", () => {
 		const newPath = session.planModeState!.planFilePath;
 		answer.resolve(action === "accept" ? { action, content: { value: "Approve and execute" } } : { action });
 
-		const result = (await pending) as PlanResult;
-		expect(result.content[0]?.text).not.toMatch(/Plan approved|Plan refinement requested/);
+		const [block] = (await pending).content;
+		expect(block?.type === "text" && block.text).toMatch(/did not approve plan/);
+		expect(session.planDecisionAwaitsUser).toBe(true);
 		expect(session.planModeState?.planFilePath).toBe(newPath);
 		expect(session.planReferencePath).toBeUndefined();
 		expect(session.sessionManager.buildSessionContext().modeData?.planFilePath).toBe(newPath);
@@ -1304,8 +1309,8 @@ describe("ACP agent", () => {
 		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
 		answer.resolve({ action: "accept", content: { value: "Approve and execute" } });
 
-		const result = (await pending) as PlanResult;
-		expect(result.content[0]?.text).toMatch(/Plan approved/);
+		const [block] = (await pending).content;
+		expect(block?.type === "text" && block.text).toMatch(/Plan approved/);
 		expect(session.planModeState).toBeUndefined();
 	});
 
